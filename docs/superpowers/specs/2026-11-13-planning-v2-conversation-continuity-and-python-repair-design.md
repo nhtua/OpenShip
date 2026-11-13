@@ -29,6 +29,10 @@ It is not a dependency, task, or acceptance gate for this work.
 
 **Review status:** the direction above is agreed; the concrete contracts,
 defaults, and migration choices below are proposals for written-spec review.
+**Roadmap sequencing agreed 2026-11-13:** this work is a Phase 7A follow-up.
+Phase 7B is paused until these improvements are implemented, verified and
+accepted. Phase IDs and Phase 7B's saved-workflow scope remain unchanged;
+task-specific decisions here do not deliver Phase 8's general workflow nodes.
 This is not an implementation or live-qualification claim. It proposes a
 successor to the relevant parts of the
 [Phase 7A design](./2026-11-08-phase7a-agentic-planning-and-execution-design.md)
