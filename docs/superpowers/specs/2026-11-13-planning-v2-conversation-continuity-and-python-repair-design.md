@@ -201,7 +201,7 @@ admit input / reconcile resume
        -> validate process, outputs and goal checks
           -> passed -> next eligible step / final verification
           -> known repairable failure -> diagnose -> corrected source -> execute
-          -> missing intent / exhausted repairs -> prepare decision -> interrupt
+          -> missing intent / exhausted repairs / allowance boundary -> decision -> interrupt
           -> uncertain dispatch -> diagnose retained evidence -> recovery interrupt
           -> denied / incompatible / hard limit -> truthful blocked disposition
   -> publish verified outcome or partial result -> END
@@ -377,45 +377,96 @@ keeps its pins. A deliberately new continuation run revalidates current
 configuration and records any change; an old approval does not approve a
 materially changed plan, profile or authority.
 
-Maintain three separate bounds:
+Separate renewable execution allowances from non-overridable safety limits:
 
-1. **Run limits:** existing model/tool/cost/active-time ceilings for one episode.
-2. **Task limits:** enforced cumulative ceilings across every member run:
-   plan steps, logical model turns, generation attempts, tool executions,
-   output-token reservations, active time, and total tokens/cost where
-   configured, plus explicit per-step repair-cycle allowances. Another
-   message, run, lease or redelivery cannot reset them.
+1. **Run:** bounded execution with pinned configuration and an episode
+   allowance. Waiting releases capacity; a continuation grant may admit a
+   successor without reopening or silently repinning a terminal run.
+2. **Task:** cumulative usage/reservations across all member runs, a pinned
+   base allowance, explicit continuation grants and independent repair-cycle
+   allowances. Another message, run, lease or redelivery grants nothing.
 3. **Conversation:** persistent context and aggregate usage, not a lifetime
    execution timer that eventually prevents all future unrelated tasks.
+4. **Hard controls:** operator/provider maximums, configured absolute token/
+   cost/time caps, per-request/output/context limits, current authority,
+   cancellation, credential validity and sandbox lifetime. A generic user
+   continuation cannot override these controls.
 
-Pin the initial task-wide budget at task admission. **V2 ceilings confirmed
-by the user on 2026-11-13:**
+Pin these **base task allowances**, as directed by the user on 2026-11-13:
 
-| Task limit | Ceiling |
+| Renewable allowance | Base amount |
 | --- | --- |
 | Plan steps | 32 |
 | Tool calls | 64 |
-| Generation attempts | 96 |
+| Model turns | 128 |
+| Generation attempts | 256 |
 
-Other limits remain unchanged: 20 model turns, 4,000 output tokens/request
-and 48,000 total reserved output tokens. Effective operator/profile limits
-may narrow these ceilings; independent model-turn, token, cost and active-time
-limits may bind before the new ceilings are reached. These V2 changes do not
-rewrite historical v5 limits or existing runs' pinned allowances.
-Pin the task active-time ceiling from the admitted execution
-limits and any configured total-token/cost ceilings at the same boundary.
-Reserve/charge against both task and current-run remaining allowances before
-dispatch; usage in earlier runs is not only informational accounting.
-Re-entry uses the same reservation identity.
+The initial cumulative output-token reservation allowance remains **48,000**;
+the per-request output limit remains **4,000** and is not renewable. Pin the
+base task active-time allowance from admitted execution settings. Aggregate
+output-token and active-time allowances follow the continuation rule below,
+subject to separately configured absolute hard caps. Any absolute total-token
+or cost ceiling remains an operator control, not an implicitly renewable grant.
+Another allowance or hard cap can bind before 128 model turns; the agent must
+name the actual limiting dimension rather than promise 128 turns regardless.
+These V2 choices do not rewrite legacy v5 or historical pinned executions.
 
-Continuation runs may narrow these task ceilings under current policy, never
-raise them by selecting another profile or resetting a counter. A repair-cycle
-decision can grant only a bounded additional **per-step execution-attempt
-allowance**, still within every task/run ceiling. It does not grant more
-generations, tool-call budget, tokens, cost or active time than the task has
-left. Exhausted task-wide hard ceilings block further execution for that task;
-this slice includes no user budget override. A deliberately new user task is
-newly authorized work, not an automatic way around the old task's limits.
+### Allowance exhaustion and explicit continuation
+
+Before admitting work that would exceed an execution allowance, stop new
+dispatch, commit progress and prepare a durable **Continue / Stop** decision.
+Do not fail or discard the task merely because it reached its allowance.
+Use deterministic retained usage/progress to ask; asking consumes no extra
+model generation. Preserve the plan, completed results, source versions,
+diagnostics and exact remaining work, and release execution capacity.
+
+Keep lifetime usage monotonic. **Do not reset accounting counters.** Record
+`approved_continuations = 0` at task admission, and derive cumulative limits
+from the pinned base, not the previous expanded limit:
+
+```text
+allowance_multiplier = 1 + approved_continuations
+cumulative_limit[dimension] = base_allowance[dimension] * allowance_multiplier
+remaining[dimension] = cumulative_limit[dimension] - cumulative_usage[dimension]
+```
+
+Thus model-turn limits are **128 → 256 → 384**, and generation-attempt limits
+are **256 → 512 → 768**. Do not multiply the current expanded limit by a growing
+count: that compounds allowances and can make a first continuation add nothing.
+Each valid Continue grants one more base block across the renewable dimensions;
+uncharged allowance carries forward rather than being erased or counted as use.
+Grant more only after an authorized user decision, not automatically.
+
+Bind the request to session/epoch, task, originating run, current allowance
+revision, consumed usage/reservations, limiting dimensions and the proposed
+next limits. Display both the new allowance and applicable hard caps.
+Consume it atomically with the continuation-count increment, recorded grant,
+task transition and outbox/successor-run intent. Repeated clicks/redelivery
+return that same grant; stale/conflicting commands cannot increment twice.
+Revalidate ownership, policy, current usage, hard caps and pending uncertainty
+before releasing work.
+
+Continue retains the same goal and exact unfinished step; it does not rerun
+completed work, authorize a materially changed plan or grant another Python
+repair cycle. Stop cancels the remaining task and retains partial results,
+leaving the conversation available. Reject/expire/cancel never grants work.
+Repeated authorized continuations can extend the task; there is no automatic
+unbounded loop or erased history.
+
+Reserve/charge against both the current-run remaining allowance and the
+task's effective granted allowance before dispatch, including reservations
+from earlier runs. Re-entry uses the same reservation identity. A run change
+cannot bypass the current cumulative threshold; a continuation grant cannot
+alter historical run configuration. Where an episode's pinned limits are
+spent, admit a bounded successor under the handoff below.
+
+Policy/profile changes may narrow effective allowances or hard caps, not
+expand them implicitly. A repair-cycle decision grants only the displayed
+additional per-step attempt allowance; a general Continue grants only the
+displayed execution allowance. If both are exhausted, show one explicitly
+combined decision identifying both grants, rather than hiding one inside
+the other. Absolute hard caps still block dispatch: show why Continue is
+unavailable and allow stopping or an authorized configuration action.
 
 Human waiting and idle session time consume no worker slot or active-time
 allowance. Credential expiry, pending-request expiry and sandbox lifetime
@@ -585,8 +636,8 @@ deterministic report from retained diagnostics and validation findings,
 explicitly stating that no fresh model diagnosis ran. Preserve the actionable
 blocker/guidance request without an extra generation or speculative repair.
 User guidance can be retained without inference; assessment waits until an
-eligible episode has remaining task budget. A model failure cannot suppress
-the known Python error.
+eligible episode has an explicitly granted remaining allowance and fits hard
+controls. A model failure cannot suppress the known Python error.
 
 Attempts are “settled” independently of steps being “verified.” A failed
 attempt does not remove its step from eligibility for repair. Replace the
@@ -610,7 +661,8 @@ cycle, and display “attempt 2 of 3.” This draft does not assume that “thre
 retries” means three additional executions. Any user-selected different default
 must update this default and the acceptance tests before implementation.
 
-Stop sooner for hard budgets, cancellation, policy denial, unsafe/uncertain
+Pause sooner at an execution-allowance boundary as specified in §8. Stop new
+dispatch for hard caps, cancellation, policy denial, unsafe/uncertain
 execution, or two consecutive attempts with the same normalized failure and
 no useful new evidence/correction. Failure fingerprints use category,
 exception/output reason and normalized location—not random operation IDs,
@@ -637,9 +689,11 @@ spend an unnecessary attempt.
 ### Cross-run continuation handoff
 
 Distinguish **repair-cycle exhaustion** (the current step has spent its
-attempt allowance) from **episode-limit exhaustion** (this run cannot do more
-work) and **task-budget exhaustion** (no run may execute more of this task).
-A successor is eligible only with remaining task-wide allowance.
+attempt allowance), **episode-limit exhaustion** (this run cannot do more
+work), **task-allowance exhaustion** (an explicit Continue grant is needed)
+and **hard-cap exhaustion** (user continuation cannot override the control).
+A successor is eligible only within the task's remaining or newly granted
+allowance and all current hard controls.
 
 For a run that must terminate before guidance/continuation:
 
@@ -653,7 +707,8 @@ For a run that must terminate before guidance/continuation:
    authorized, the same graph thread can already be parked at the dedicated
    wait node. A task-wide hard stop requires no new inference to publish it.
 3. Consuming a continuation command atomically records its exact grant
-   (remaining work only, or a bounded additional repair allowance), creates
+   (remaining work, a §8 execution allowance, an additional repair-cycle
+   allowance, or an explicitly combined grant), creates
    or identifies **one** successor run/task binding, and records outbox
    intent. An idempotent retry returns the same successor and allowance
    result. Guidance alone creates neither a grant nor an execution run.
@@ -672,7 +727,7 @@ For a run that must terminate before guidance/continuation:
    command commit through its existing successor/outbox; never create a
    second run or resume effects under the terminal origin.
 
-If hard task ceilings leave no successor eligible, show that reason and
+If absolute hard caps leave no successor eligible, show that reason and
 permit retained guidance or stopping the task, not an “authorize more”
 option that silently resets a budget. Stop can settle the task and leave
 the session ready for another explicitly requested task.
@@ -785,7 +840,8 @@ Expected integration surfaces, not a line-by-line implementation plan:
 | Conversation journeys | Discuss → plan → clarify over several messages → approve → execute → follow-up using exact earlier files/results without re-upload; gateway admits those specific earlier-run refs; ordinary chat needs no plan; two tasks share context without sharing execution authority. |
 | Task loop | Real client/gateway/graph integration with deterministic synthetic provider transport: Python exception → retained report → fresh diagnosis → new source → corrected execution → verified outcome. Selector-only tests do not satisfy this lane. |
 | Verification | Zero exit and valid image but wrong mean remains failed; missing outputs name exact aliases; unsupported semantic checks stay unverified; dependent work cannot use failed/skipped inputs; task-wide completion covers the goal. |
-| Limits/escalation | Attempts 1–3 under the proposed default; no automatic fourth; no-progress early stop; deterministic diagnostics/escalation when inference is exhausted; one durable guidance request; explicitly granted next cycle. Two individually admissible runs that together exceed task generation/tool/token/cost/active-time ceilings must be refused; configuration changes and cycle grants cannot raise those ceilings. |
+| Limits/escalation | Attempts 1–3 under the proposed repair default; no automatic fourth; no-progress early stop; deterministic diagnostics/escalation without inference; separate repair and execution allowance grants. Two individually admissible runs that together exceed the task's currently granted allowance must pause for Continue/Stop, not bypass the threshold. |
+| Allowance continuation | Base allowances: 32 steps, 64 tools, 128 model turns, 256 generation attempts. Pause before exceeding any allowance; no paid call to ask. Two approvals produce model limits 256 then 384 and generation limits 512 then 768, without resetting lifetime usage. Duplicate/stale/wrong-actor/expired decisions grant nothing extra; Stop preserves partial results. General Continue does not reset repair attempts or bypass context, per-request, policy or absolute token/cost/time caps. |
 | Cross-run handoff | Terminate an episode-limited run, reload/restart, then consume a bound continuation command: exactly one successor and allowance grant across duplicate commands/crashes; same thread/task, preserved usage and monotonic source/attempt numbers; origin stays terminal. Guidance alone grants nothing; stale/expired/incompatible commands dispatch nothing. |
 | PostgreSQL ownership | Competing runs, duplicate/out-of-order messages, stale leases during `put` and `put_writes`, including lease expiry before takeover, cancellation and archive; process death around checkpoint/head publication; one accepted lineage with no stale pending writes or duplicate effects. |
 | Wait/restart | Approval/clarification/repair waits survive process death and browser absence; long waits do not consume active time; expiry leaves session recoverable; crash before/after decision commit/checkpoint never infers consent. |
