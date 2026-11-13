@@ -7,6 +7,12 @@ date: 2026-11-08
 
 # Phase 7A — Agentic Planning and Continuous Execution
 
+> **Proposed successor:** [Planning V2 — Conversation Continuity and Python
+> Self-Repair](./2026-11-13-planning-v2-conversation-continuity-and-python-repair-design.md)
+> reviews the delivered run/thread model and proposes conversation-scoped
+> state plus diagnostic-driven repair. It awaits written-spec review; this
+> document remains the historical v5 contract, not an implicitly migrated design.
+
 ## 1. Intent and review status
 
 A user should describe a desired result, not supply every tool call. OpenShip must understand the request, clarify material uncertainty, present a feasible plan, execute it continuously, diagnose repairable failures and verify the actual result. Downloading an input is not completion of a request to produce a chart.
