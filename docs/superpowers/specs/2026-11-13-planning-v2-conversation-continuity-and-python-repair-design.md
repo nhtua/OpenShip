@@ -388,11 +388,21 @@ Maintain three separate bounds:
 3. **Conversation:** persistent context and aggregate usage, not a lifetime
    execution timer that eventually prevents all future unrelated tasks.
 
-Pin the initial task-wide budget at task admission, using the existing Phase
-7A ceilings (8 plan steps, 16 tool calls, 20 model turns, 24 generation
-attempts, 4,000 output tokens/request and 48,000 total reserved output tokens)
-as proposed starting defaults, narrowed by the initial effective operator/
-profile limits. Pin the task active-time ceiling from the admitted execution
+Pin the initial task-wide budget at task admission. **V2 ceilings confirmed
+by the user on 2026-11-13:**
+
+| Task limit | Ceiling |
+| --- | --- |
+| Plan steps | 32 |
+| Tool calls | 64 |
+| Generation attempts | 96 |
+
+Other limits remain unchanged: 20 model turns, 4,000 output tokens/request
+and 48,000 total reserved output tokens. Effective operator/profile limits
+may narrow these ceilings; independent model-turn, token, cost and active-time
+limits may bind before the new ceilings are reached. These V2 changes do not
+rewrite historical v5 limits or existing runs' pinned allowances.
+Pin the task active-time ceiling from the admitted execution
 limits and any configured total-token/cost ceilings at the same boundary.
 Reserve/charge against both task and current-run remaining allowances before
 dispatch; usage in earlier runs is not only informational accounting.
