@@ -51,6 +51,7 @@ class DatabaseAttemptRecorder:
         self._commit_each = commit_each
         #: Statements waiting for the run's commit point, in the order made.
         self._pending: list[tuple[uuid.UUID, str, dict]] = []
+        self.last_attempt_id: uuid.UUID | None = None
 
     def _run(self, session) -> Run:
         """The run, only while this worker still holds its lease."""
@@ -145,6 +146,7 @@ class DatabaseAttemptRecorder:
 
             ordinal = self._next_ordinal(session)
             attempt_id = uuid.uuid4()
+            self.last_attempt_id = attempt_id
             session.add(
                 ProviderAttempt(
                     id=attempt_id,

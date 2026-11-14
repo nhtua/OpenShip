@@ -410,10 +410,12 @@ class Worker:
             )
 
             class Clients:
+                last_attempt_id = None
+
                 @staticmethod
                 def answer(request):
                     pinned = model_config.model_copy(update={"fallbacks": ()})
-                    return asyncio.run(
+                    result = asyncio.run(
                         run_model_turn(
                             request,
                             pinned,
@@ -422,6 +424,22 @@ class Worker:
                             authorize_profile=authorize_current_profile,
                         )
                     )
+                    Clients.last_attempt_id = recorder.last_attempt_id
+                    return result
+
+                @staticmethod
+                def publish(response):
+                    from .transcript import commit_public_response
+                    with self.Session() as db:
+                        entry = commit_public_response(
+                            db,
+                            session_id=run.session_id,
+                            conversation_id=run.conversation_id,
+                            run_id=run.id,
+                            response=response,
+                        )
+                        db.commit()
+                        return entry
 
             return SessionRuntime(
                 owner=SessionOwner(session.id, session.epoch, claim.run_id, claim.fence),
@@ -1565,31 +1583,56 @@ class Worker:
                 )
                 if finalized:
                     # Only save assistant message if we own the run
-                    assistant_msg = Message(
-                        id=(
-                            published_entry_id
-                            if run.graph_version == 6
-                            else uuid.uuid4()
-                        ),
-                        conversation_id=conv.id,
-                        run_id=run_id,
-                        role="assistant",
-                        content=cleaned_response,
+                    assistant_msg = (
+                        job.get(Message, published_entry_id)
+                        if run.graph_version == 6
+                        else None
                     )
-                    job.add(assistant_msg)
-                    job.flush()
+                    if assistant_msg is None:
+                        assistant_msg = Message(
+                            id=(
+                                published_entry_id
+                                if run.graph_version == 6
+                                else uuid.uuid4()
+                            ),
+                            conversation_id=conv.id,
+                            run_id=run_id,
+                            role="assistant",
+                            content=cleaned_response,
+                        )
+                        job.add(assistant_msg)
+                        job.flush()
+                    elif (
+                        assistant_msg.content != cleaned_response
+                        or assistant_msg.conversation_id != conv.id
+                        or assistant_msg.run_id != run_id
+                    ):
+                        raise ProviderError(
+                            "invalid_response",
+                            safe_message="The committed public response conflicts with this run.",
+                        )
                     if run.graph_version == 6:
                         from .sessions.history import append_session_entry
+                        from .sessions.models import SessionEntry
 
-                        append_session_entry(
-                            job,
-                            session_id=run.session_id,
-                            stable_id=f"message:{assistant_msg.id}",
-                            provenance="message",
-                            reference_type="message",
-                            reference_id=assistant_msg.id,
-                            entry_id=assistant_msg.id,
+                        session_entry = (
+                            job.query(SessionEntry)
+                            .filter_by(
+                                session_id=run.session_id,
+                                stable_id=f"message:{assistant_msg.id}",
+                            )
+                            .one_or_none()
                         )
+                        if session_entry is None:
+                            append_session_entry(
+                                job,
+                                session_id=run.session_id,
+                                stable_id=f"message:{assistant_msg.id}",
+                                provenance="message",
+                                reference_type="message",
+                                reference_id=assistant_msg.id,
+                                entry_id=assistant_msg.id,
+                            )
 
                     # Update conversation title if this was the first message
                     if is_first and new_title:

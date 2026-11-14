@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable
 from typing import Annotated, Any, Literal, get_args
@@ -214,8 +215,85 @@ def build_conversation_graph(
         answer_call = getattr(client, "answer", None)
         if answer_call is None:
             raise ProviderError("configuration_error")
-        result = answer_call(request)
-        text, finish_reason, usage = _text_result(result)
+        from .sessions.stages import (
+            StageKey,
+            StageResult,
+            commit_stage_result,
+            load_committed_stage,
+            mark_uncommitted_generation_dispositions,
+        )
+
+        digest = lambda value: hashlib.sha256(
+            json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        binding = json.dumps(runtime.model_binding, separators=(",", ":"))
+        stage_key = StageKey(
+            session_id=runtime.execution.session_id,
+            epoch=runtime.execution.session_epoch,
+            run_id=runtime.run_id,
+            purpose="generation",
+            plan_revision=0,
+            step_id="ordinary-answer",
+            attempt=1,
+            input_digest=digest(
+                [
+                    entry.model_dump(mode="json")
+                    for entry in entries
+                    if not (
+                        entry.provenance.kind == "transcript"
+                        and entry.provenance.run_id == runtime.run_id
+                        and entry.message.role == "assistant"
+                    )
+                ]
+            ),
+            evidence_digest=digest(
+                [item.model_dump(mode="json") for item in runtime.execution.selected_artifacts]
+            ),
+            model_binding=binding,
+        )
+        result = None
+        session_factory = runtime.session_factory
+        if session_factory is not None:
+            db = session_factory()
+            if db is not None:
+                with db:
+                    result = load_committed_stage(db, stage_key)
+        if result is not None:
+            result = result.payload
+        else:
+            if session_factory is not None:
+                db = session_factory()
+                if db is not None:
+                    with db:
+                        mark_uncommitted_generation_dispositions(
+                            db, run_id=runtime.run_id
+                        )
+                        db.commit()
+            generated = answer_call(request)
+            text, finish_reason, usage = _text_result(generated)
+            payload = {
+                "text": text,
+                "finish_reason": finish_reason,
+                "usage": usage,
+            }
+            references = {}
+            attempt_id = getattr(client, "last_attempt_id", None)
+            if attempt_id is not None:
+                references["attempt_id"] = str(attempt_id)
+            if session_factory is not None:
+                db = session_factory()
+                if db is not None:
+                    with db:
+                        commit_stage_result(
+                            db,
+                            key=stage_key,
+                            result=StageResult(payload=payload, references=references),
+                        )
+                        db.commit()
+            result = payload
+        text = result["text"]
+        finish_reason = result["finish_reason"]
+        usage = result["usage"]
         return {
             "assistant_response": text,
             "finish_reason": finish_reason,

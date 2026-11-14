@@ -9,6 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from ..chat.models import Message
 from ..providers.contracts import ChatMessage
 from ..providers.errors import ProviderError
 from .models import RunTranscriptRecord
@@ -231,3 +232,63 @@ def append_transcript(
     db.add(row)
     db.flush()
     return _decode(row)
+
+
+def commit_public_response(
+    db: Session,
+    *,
+    session_id: UUID,
+    conversation_id: UUID,
+    run_id: UUID,
+    response: str,
+):
+    """Commit a stable public response identity before its checkpoint reference."""
+    import uuid
+
+    from .sessions.history import append_session_entry
+    from .sessions.models import ConversationSession, SessionEntry
+    from .sessions.state import ConversationEntry, EntryProvenance
+
+    session = db.get(ConversationSession, session_id)
+    if session is None or session.conversation_id != conversation_id:
+        raise ProviderError("configuration_error")
+    identity = uuid.uuid5(session.id, f"run:{run_id}:final-response")
+    message = db.get(Message, identity)
+    if message is None:
+        message = Message(
+            id=identity,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            role="assistant",
+            content=response,
+        )
+        db.add(message)
+        db.flush()
+    elif (
+        message.content != response
+        or message.conversation_id != conversation_id
+        or message.run_id != run_id
+    ):
+        raise ProviderError("invalid_response")
+
+    entry = (
+        db.query(SessionEntry)
+        .filter_by(session_id=session_id, stable_id=f"message:{identity}")
+        .one_or_none()
+    )
+    if entry is None:
+        entry = append_session_entry(
+            db,
+            session_id=session_id,
+            stable_id=f"message:{identity}",
+            provenance="message",
+            reference_type="message",
+            reference_id=identity,
+            entry_id=identity,
+        )
+    return ConversationEntry(
+        id=identity,
+        sequence=entry.sequence,
+        provenance=EntryProvenance(kind="message", record_id=identity, run_id=run_id),
+        message=ChatMessage(role="assistant", content=response),
+    )
