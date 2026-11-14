@@ -1,6 +1,7 @@
 """Bounded, fail-closed Rayloc redaction for sandbox diagnostics."""
 
 import asyncio
+import secrets
 import shutil
 from typing import Literal
 
@@ -8,6 +9,8 @@ from .contracts import Contract
 
 _MAX_BYTES = 256 * 1024
 _MAX_LINE_BYTES = 64 * 1024
+_HEAD_BYTES = 64 * 1024
+_TAIL_BYTES = 64 * 1024
 _REDACTION_TIMEOUT_SECONDS = 2.0
 
 
@@ -46,6 +49,10 @@ class DiagnosticCapture:
         for value in self._raw.values():
             value.clear()
 
+    def discard(self) -> None:
+        """Clear unredacted capture when command collection is interrupted."""
+        self._discard()
+
     def feed(self, stream: Literal["stdout", "stderr"], text: str) -> None:
         data = text.encode("utf-8")
         self._input_bytes += len(data)
@@ -68,6 +75,9 @@ class DiagnosticCapture:
         self._raw[stream].extend(data)
 
     async def _redact(self, data: bytes) -> tuple[bytes, bool] | None:
+        marker = b"OPENSHIP_RAYLOC_END_" + secrets.token_hex(32).encode("ascii")
+        separator = b"" if data.endswith(b"\n") else b"\n"
+        payload = data + separator + marker + b"\n"
         try:
             process = await asyncio.create_subprocess_exec(
                 self._rayloc,
@@ -79,23 +89,25 @@ class DiagnosticCapture:
         except OSError:
             return None
 
-        async def send_input() -> None:
+        async def send_input() -> bool:
+            delivered = True
             try:
-                process.stdin.write(data)
+                process.stdin.write(payload)
                 await process.stdin.drain()
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                delivered = False
             finally:
                 process.stdin.close()
                 try:
                     await process.stdin.wait_closed()
                 except (BrokenPipeError, ConnectionResetError):
-                    pass
+                    delivered = False
+            return delivered
 
         async def read_output() -> bytes | None:
             output = bytearray()
             while chunk := await process.stdout.read(8192):
-                if len(output) + len(chunk) > _MAX_BYTES:
+                if len(output) + len(chunk) > _MAX_BYTES + len(marker) + 1:
                     if process.returncode is None:
                         process.kill()
                     return None
@@ -104,11 +116,14 @@ class DiagnosticCapture:
 
         writer = asyncio.create_task(send_input())
         reader = asyncio.create_task(read_output())
+
+        async def lifecycle() -> tuple[bool, bytes | None, int]:
+            delivered, output = await asyncio.gather(writer, reader)
+            return_code = await process.wait()
+            return delivered, output, return_code
+
         try:
-            completed = await asyncio.wait_for(
-                asyncio.gather(writer, reader), timeout=self._timeout
-            )
-            await process.wait()
+            completed = await asyncio.wait_for(lifecycle(), timeout=self._timeout)
         except TimeoutError:
             if process.returncode is None:
                 process.kill()
@@ -133,10 +148,22 @@ class DiagnosticCapture:
             reader.cancel()
             await asyncio.gather(writer, reader, return_exceptions=True)
             return None
-        output = completed[1]
-        if output is None or process.returncode not in (0, 1):
+        delivered, output, return_code = completed
+        marker_suffix = marker + b"\n"
+        if (
+            not delivered
+            or output is None
+            or return_code not in (0, 1)
+            or not output.endswith(marker_suffix)
+            or output.count(marker) != 1
+        ):
             return None
-        return output, process.returncode == 1
+        output = output[: -len(marker_suffix)]
+        if separator:
+            if not output.endswith(separator):
+                return None
+            output = output[: -len(separator)]
+        return output, return_code == 1
 
     async def finish(self, *, source_name: str) -> SanitizedDiagnostics:
         del source_name  # Script paths are not rewritten by this best-effort redactor.
@@ -151,17 +178,29 @@ class DiagnosticCapture:
             for value in self._raw.values():
                 value.clear()
             raise
-        for value in self._raw.values():
-            value.clear()
+        finally:
+            for value in self._raw.values():
+                value.clear()
         if any(value is None for value in redacted.values()):
             return SanitizedDiagnostics(diagnostics_available=False)
         stdout, stdout_changed = redacted["stdout"]
         stderr, stderr_changed = redacted["stderr"]
         if len(stdout) + len(stderr) > _MAX_BYTES:
             return SanitizedDiagnostics(diagnostics_available=False)
+
+        def retain_head_tail(data: bytes) -> tuple[bytes, bool]:
+            capacity = _HEAD_BYTES + _TAIL_BYTES
+            if len(data) <= capacity:
+                return data, False
+            return data[:_HEAD_BYTES] + data[-_TAIL_BYTES:], True
+
+        stdout, stdout_truncated = retain_head_tail(stdout)
+        stderr, stderr_truncated = retain_head_tail(stderr)
         return SanitizedDiagnostics(
             stdout=stdout.decode("utf-8", errors="replace"),
             stderr=stderr.decode("utf-8", errors="replace"),
+            stdout_truncated=stdout_truncated,
+            stderr_truncated=stderr_truncated,
             stdout_redacted=stdout_changed,
             stderr_redacted=stderr_changed,
         )

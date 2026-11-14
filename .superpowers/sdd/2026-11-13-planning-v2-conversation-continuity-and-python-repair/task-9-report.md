@@ -376,5 +376,64 @@ detected. No claim of complete redaction is made.
   were separately verified.
 - Task 8 remains open. There is still no authorized v6 production typed-report
   consumer; v6 remains gated off. Task 11 owns durable failed-report
-  publication. No schema migration, live container mutation, Dev Stack
-  recreation, live/paid provider call, or production deployment was performed.
+publication. No schema migration, live container mutation, Dev Stack
+recreation, live/paid provider call, or production deployment was performed.
+
+## Scoped hardening after review of 4ebbf35
+
+### RED evidence
+
+Before production edits, ran the six targeted tests:
+
+`uv run pytest -q tests/test_sandbox_diagnostics.py::test_partial_output_with_success_status_is_unavailable tests/test_sandbox_diagnostics.py::test_early_stdin_close_without_sentinel_fails_closed tests/test_sandbox_diagnostics.py::test_child_wait_is_inside_redaction_deadline_and_child_is_reaped tests/test_sandbox_diagnostics.py::test_redacted_head_tail_keeps_traceback_and_marks_omission tests/sandboxes/test_client.py::test_cancellation_during_command_clears_diagnostic_capture tests/sandboxes/test_client.py::test_legacy_combined_diagnostics_over_limit_fail_without_result`
+
+Result: **5 failed, 1 passed**. The synthetic exit-0 partial-output child was
+accepted; a child that closed stdout/stderr then slept exceeded the expected
+deadline by 60 seconds; head/tail omission flags were absent; client
+cancellation left 18 bytes of raw capture reachable. The combined-limit case
+passed with per-line inputs under 64 KiB and combined input at 256 KiB + 1.
+
+### Changes
+
+- Each Rayloc invocation now appends a cryptographically unpredictable
+  per-invocation end marker generated only after sandbox input capture. The
+  marker is placed on its own final line and must appear exactly once as the
+  exact output suffix. Broken pipe/write-close errors, missing/malformed marker,
+  and incomplete delivery fail closed with empty diagnostics.
+- The lifecycle deadline now covers writer, bounded output reader, and process
+  wait. Timeout/cancellation kills and reaps the child; tests cover a child
+  closing its pipes before sleeping and a child that exits early.
+- `DiagnosticCapture.discard()` clears transient raw bytes. Command collection
+  cancellation invokes it before propagating.
+- Head/tail retention happens only after successful redaction. Each stream
+  retains up to 64 KiB head and 64 KiB tail; truncation flags identify omitted
+  middle content. The combined retained result remains at most 256 KiB. The
+  regression keeps long stdout separate from a stderr traceback so the latter
+  remains available at the tail. An oversized line still fails closed at the
+  pre-existing 64 KiB line bound.
+- No Rayloc pin, feature gate, legacy mapping, schema, migration, authorization,
+  or credential-injection policy changed.
+
+### GREEN evidence
+
+- `uv run pytest -q tests/test_sandbox_diagnostics.py tests/test_python_execution_reports.py tests/sandboxes`
+  — **229 passed**, one existing SQLAlchemy deprecation warning.
+- The same 229-test command with the pinned `2026.11.7` binary first on `PATH`
+  — **229 passed**, one existing SQLAlchemy deprecation warning.
+- `uv run ruff check src/openship/sandboxes/diagnostics.py src/openship/sandboxes/client.py tests/test_sandbox_diagnostics.py tests/sandboxes/test_client.py`
+  — **All checks passed**. `git diff --check` passed.
+- No image recipe changed in this follow-up. The previous report’s isolated
+  production/development image-build evidence remains applicable to the same
+  pinned Rayloc installation. No container was started or replaced here.
+
+### Integrity limits
+
+The unpredictable suffix verifies that input was delivered through its final
+marker and that Rayloc returned a complete-looking terminated output; it
+detects truncation before the marker and partial output that omits it. It does
+not cryptographically prove that every byte before the marker was transformed
+or preserved faithfully. Rayloc exposes no transform-integrity protocol, so
+the implementation does not claim stronger integrity or universal secret
+detection. A malformed/missing marker is unavailable, never partial output.
+Task 8 and the v6 production typed-report consumer remain open; the feature
+gate remains off.

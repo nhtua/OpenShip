@@ -356,9 +356,10 @@ class OpenSandboxClient:
                             buffer = b""
                             offset = newline + 1
             except asyncio.CancelledError:
+                if not completion_settled:
+                    diagnostics.discard()
                 if command_dispatched and not completion_settled:
                     self._command_uncertain = True
-                    raise
                 raise
             except Exception as failure:
                 if command_dispatched and not completion_settled:
