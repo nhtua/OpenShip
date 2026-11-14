@@ -374,6 +374,13 @@ async def analysis_execute(arguments, invocation, control):
             sandbox_id=handle.sandbox_id,
             operation_id=invocation.operation_id,
         )
+        # The legacy analysis capability has no typed failed-report replay
+        # contract. Keep its historical failure vocabulary until v6 is enabled.
+        if (
+            result.exit_code != 0 or result.infrastructure_error is not None
+            or result.output_findings
+        ):
+            raise SandboxUnavailable("sandbox execution did not produce legacy outputs")
         outputs = validate_outputs(request, result)
         model_context = None
         if any(spec.kind == "source" for spec in request.outputs) and model_configuration:

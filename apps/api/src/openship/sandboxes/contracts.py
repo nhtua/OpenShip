@@ -107,6 +107,11 @@ class ExecutionResult(Contract):
     stdout: str
     stderr: str
     outputs: dict[str, bytes]
+    completion_observed: bool = True
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    infrastructure_error: str | None = None
+    output_findings: tuple[str, ...] = ()
 
 
 class ReviewDecision(Contract):

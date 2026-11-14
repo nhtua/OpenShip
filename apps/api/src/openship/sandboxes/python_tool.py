@@ -307,6 +307,13 @@ async def python_execute(arguments: PythonArguments, invocation, control) -> Pyt
             raise
         clear_command_uncertain(invocation.session_factory, claim=claim,
                                 sandbox_id=handle.sandbox_id, operation_id=invocation.operation_id)
+        # Legacy Python tool versions still expose the v1-v5 provider failure
+        # contract; v6 can consume the client-owned process observation.
+        if (
+            result.exit_code != 0 or result.infrastructure_error is not None
+            or result.output_findings
+        ):
+            raise ProviderError("provider_unavailable")
         return PythonObservation(source=source, outputs=validate_outputs(request, result),
                                  exit_code=result.exit_code, stdout=result.stdout, stderr=result.stderr)
     finally:
