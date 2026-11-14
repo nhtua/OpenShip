@@ -4,6 +4,7 @@ import struct
 import zlib
 from uuid import uuid4
 
+import pytest
 from PIL import Image
 
 from src.openship.runs.tasks.checks import evaluate_criterion
@@ -43,6 +44,28 @@ def criterion(kind, binding, **kwargs):
         required=True,
         evidence_bindings=(binding,),
         **kwargs,
+    )
+
+
+def png_chunk(kind: bytes, payload: bytes) -> bytes:
+    body = kind + payload
+    return (
+        struct.pack(">I", len(payload))
+        + body
+        + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+    )
+
+
+def png_with_chunks(before_idat=(), after_idat=()) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", ihdr)
+        + b"".join(png_chunk(kind, payload) for kind, payload in before_idat)
+        + png_chunk(b"IDAT", idat)
+        + b"".join(png_chunk(kind, payload) for kind, payload in after_idat)
+        + png_chunk(b"IEND", b"")
     )
 
 
@@ -168,7 +191,7 @@ def test_malformed_image_is_unverified():
     assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
 
 
-def test_multiframe_image_is_unverified():
+def test_multiframe_apng_is_unverified():
     output = io.BytesIO()
     Image.new("RGB", (1, 1)).save(
         output,
@@ -180,7 +203,6 @@ def test_multiframe_image_is_unverified():
     check = criterion(ImageStructureCriterion, ref, minimum_width=1, minimum_height=1)
     result = evaluate_criterion(check, evidence=evidence)
     assert result.status == "needs_input"
-    assert result.explanation == "multi-frame images are not supported"
 
 
 def test_pillow_decompression_bomb_warning_stays_unverified(monkeypatch):
@@ -232,6 +254,29 @@ def test_png_truncated_adler32_with_valid_chunk_crc_is_unverified():
         + chunk(b"IEND", b"")
     )
     ref, evidence = binding(data)
+    check = criterion(ImageStructureCriterion, ref, minimum_width=1, minimum_height=1)
+    assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
+
+
+@pytest.mark.parametrize(
+    ("before_idat", "after_idat"),
+    [
+        ((), ((b"fdAT", b"\x00\x00\x00\x00orphan"),)),
+        (((b"fcTL", struct.pack(">IIIIIHHBB", 0, 1, 1, 0, 0, 1, 10, 0, 0)),), ()),
+        ((), ((b"tRNS", b"\x00\x00\x00"),)),
+        (((b"sRGB", b"\x00"), (b"sRGB", b"\x00")), ()),
+        (((b"abcd", b"x"),), ()),
+    ],
+    ids=(
+        "orphan-fdat",
+        "orphan-fctl",
+        "transparency-after-idat",
+        "duplicate-srgb",
+        "invalid-reserved-bit",
+    ),
+)
+def test_png_unsupported_chunk_sequences_are_unverified(before_idat, after_idat):
+    ref, evidence = binding(png_with_chunks(before_idat, after_idat))
     check = criterion(ImageStructureCriterion, ref, minimum_width=1, minimum_height=1)
     assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
 

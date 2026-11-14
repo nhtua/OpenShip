@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import math
+import struct
 import warnings
 import zlib
 from collections.abc import Mapping
@@ -114,7 +115,6 @@ def _strict_png_dimensions(data: bytes) -> tuple[int, int] | None:
     dimensions = None
     channels = None
     idat_started = False
-    idat_ended = False
     idat_chunks: list[bytes] = []
     ended = False
     chunk_count = 0
@@ -163,10 +163,8 @@ def _strict_png_dimensions(data: bytes) -> tuple[int, int] | None:
                 raise ValueError("unsupported PNG image parameters")
             dimensions = width, height
             channels = PNG_CHANNELS[color]
-        elif kind == b"IHDR":
-            raise ValueError("duplicate PNG IHDR")
         elif kind == b"IDAT":
-            if idat_ended or ended:
+            if ended:
                 raise ValueError("nonconsecutive PNG IDAT chunks")
             idat_started = True
             idat_chunks.append(payload)
@@ -179,11 +177,7 @@ def _strict_png_dimensions(data: bytes) -> tuple[int, int] | None:
                 raise ValueError("trailing bytes after PNG IEND")
             break
         else:
-            if idat_started:
-                idat_ended = True
-            # Unknown critical chunks can affect image interpretation.
-            if not kind[0] & 0x20:
-                raise ValueError("unsupported critical PNG chunk")
+            raise ValueError("unsupported or ancillary PNG chunk")
 
         offset = chunk_end
 
@@ -358,6 +352,9 @@ def evaluate_criterion(
         Image.DecompressionBombWarning,
         RecursionError,
         zlib.error,
+        SyntaxError,
+        struct.error,
+        EOFError,
     ) as exc:
         return _result(
             check,
