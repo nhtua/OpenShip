@@ -919,4 +919,31 @@ format = %(message)s
                 "FROM task_input_bindings LIMIT 1"
             )
         ).one() == (8, "text/plain")
+    reupgraded = alembic("upgrade", "planning042")
+    assert reupgraded.returncode == 0
+    with engine.connect() as connection:
+        assert connection.execute(
+            text(
+                "SELECT task_id, step_id FROM python_source_series "
+                "WHERE series_id=:series"
+            ),
+            {"series": series_id},
+        ).one() == (task_id, "inspect")
+    standalone_series_id = str(uuid.uuid4())
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO python_source_series (series_id, task_id, step_id) "
+                "VALUES (:series, :task, 'standalone')"
+            ),
+            {"series": standalone_series_id, "task": task_id},
+        )
+    refused_mapping_downgrade = alembic("downgrade", "planning041")
+    assert refused_mapping_downgrade.returncode != 0
+    assert "mapping" in refused_mapping_downgrade.stderr.lower()
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT COUNT(*) FROM python_source_series WHERE series_id=:series"),
+            {"series": standalone_series_id},
+        ).scalar_one() == 1
     engine.dispose()

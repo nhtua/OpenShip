@@ -299,6 +299,21 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    unrecoverable_mappings = bind.execute(
+        sa.text(
+            "SELECT COUNT(*) FROM python_source_series series "
+            "WHERE NOT EXISTS ("
+            "SELECT 1 FROM python_source_versions source "
+            "WHERE source.series_id = series.series_id "
+            "AND source.task_id = series.task_id "
+            "AND source.step_id = series.step_id)"
+        )
+    ).scalar_one()
+    if unrecoverable_mappings:
+        raise RuntimeError(
+            "refusing to downgrade: source series mappings without source rows "
+            "would be discarded"
+        )
     if bind.dialect.name == "sqlite":
         for trigger in (
             "ck_python_source_series_mapping_insert",

@@ -1551,6 +1551,33 @@ format = %(message)s
                 ),
                 {"task": task_id},
             ).one() == (8, "text/plain")
+        upgraded_hardening = alembic("upgrade", "planning042")
+        assert upgraded_hardening.returncode == 0, upgraded_hardening.stderr
+        with engine.connect() as connection:
+            assert connection.execute(
+                text(
+                    "SELECT task_id, step_id FROM python_source_series "
+                    "WHERE series_id=:series"
+                ),
+                {"series": series_id},
+            ).one() == (uuid.UUID(task_id), "step")
+        standalone_series_id = uuid.uuid4()
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO python_source_series (series_id, task_id, step_id) "
+                    "VALUES (:series, :task, 'standalone')"
+                ),
+                {"series": standalone_series_id, "task": task_id},
+            )
+        refused_mapping_downgrade = alembic("downgrade", "planning041")
+        assert refused_mapping_downgrade.returncode != 0
+        assert "mapping" in refused_mapping_downgrade.stderr.lower()
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT COUNT(*) FROM python_source_series WHERE series_id=:series"),
+                {"series": standalone_series_id},
+            ).scalar_one() == 1
     finally:
         if engine is not None:
             engine.dispose()

@@ -195,3 +195,33 @@ pointers, or complete input references.
   for that interval is not qualified here.
 - Consequently, no dependency approval is bypassed, no v6 feature gate is
   enabled, and Task 10 is not marked complete.
+
+## Round 4 — non-destructive 042 downgrade
+
+- Root cause: migration 042 backfills `python_source_series` mappings from
+  source-version rows, but its downgrade dropped the mapping table without
+  checking whether a mapping could be reconstructed on re-upgrade.
+- Migration 042 now refuses downgrade before dropping triggers or tables when
+  any mapping has no source-version row with the same series, task, and step.
+  It does not rewrite or discard the mapping or its associated user data.
+- Populated SQLite regression adds a standalone mapping beside a source-backed
+  mapping, verifies downgrade refusal and mapping preservation, and separately
+  verifies source-backed mapping roundtrip. RED: the focused test failed before
+  the preflight with downgrade return code 0. GREEN:
+  `uv run pytest -q tests/test_task_run_bindings.py::test_migration_preserves_v5_rows`
+  — **1 passed**, 1 existing SQLAlchemy deprecation warning.
+- Populated PostgreSQL integration regression exercises the same refusal and
+  preservation assertions plus the source-backed mapping roundtrip. Run:
+  `uv run pytest -q tests/integration/test_task10_migration_postgres.py` —
+  **1 skipped** because `TEST_POSTGRES_URL` is not configured; PostgreSQL
+  behavior is therefore not verified in this round.
+- `uv run ruff check alembic/versions/042_harden_python_source_lineage.py
+  tests/test_task_run_bindings.py
+  tests/integration/test_task10_migration_postgres.py` — **clean**.
+- Not completed: real two-connection PostgreSQL `capture_source_version`
+  contention for first mapping/version allocation and same-operation replay.
+  PostgreSQL was unavailable, and no speculative concurrency result is
+  claimed. Reservation takeover/expiry after flush and finalization
+  cancellation/attempts during locks remain open race-matrix cases as well.
+  Storage retry/reconciliation, Tasks 8 and 9, production wiring, and v6 gate
+  qualification remain open.
