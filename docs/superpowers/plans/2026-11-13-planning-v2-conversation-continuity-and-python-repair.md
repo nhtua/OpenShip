@@ -83,9 +83,10 @@ Current head is `inbox038`. Reserve the following sequence; if the base moves be
 | --- | --- | --- |
 | `039_conversation_sessions.py` | `planning039` / `inbox038` | Session, accepted-checkpoint receipts, stable conversation-entry ordering and committed-stage index; nullable run session reference. |
 | `040_task_run_bindings.py` | `planning040` / `planning039` | v6 task/run membership, exact task input bindings, repair-cycle records, version-aware task/attempt constraints, task-owned revision uniqueness and dispositions. |
-| `041_python_evidence.py` | `planning041` / `planning040` | Source series/versions, attempt source binding, diagnostic report reference/digest on operations. |
-| `042_task_allowances.py` | `planning042` / `planning041` | Pinned task base, allowance revisions, grants, idempotent reservation indexes and active intervals. |
-| `043_task_continuation_decisions.py` | `planning043` / `planning042` | Versioned task-owned decisions/commands, origin/resuming run association and successor intent uniqueness. |
+| `041_python_source_lineage.py` | `planning041` / `planning040` | Source series/versions, attempt source binding, diagnostic report reference/digest on operations. |
+| `042_harden_python_source_lineage.py` | `planning042` / `planning041` | Normalized immutable series mapping, ready-reference and parent-scope enforcement. |
+| `043_task_allowances.py` | `planning043` / `planning042` | Pinned task base, allowance revisions, grants, idempotent reservation indexes and active intervals. |
+| `044_task_continuation_decisions.py` | `planning044` / `planning043` | Versioned task-owned decisions/commands, origin/resuming run association and successor intent uniqueness. |
 
 Migrations add nullable/versioned fields without manufacturing v6 sessions or rewriting old snapshots. Widen CHECKs only conditionally for v6, preserving legacy attempt 1–3 semantics. Downgrade refuses when it would discard v6 data. Test fresh installation and populated upgrade from `inbox038` on SQLite and real PostgreSQL.
 
@@ -311,7 +312,7 @@ def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None: ...
 
 **Dependencies:** 2, 5, 7. **Deliverable:** monotonic task-wide accounting, active-time waits and distinct limits.
 
-**Files:** Create migration 042, `runs/tasks/allowances.py`, `v6_clock.py`; modify `runs/budget.py`, `providers/runner.py`, execution-admission hooks, config; test `apps/api/tests/test_task_allowances_v6.py`, `test_task_active_time_v6.py`.
+**Files:** Create migration 043, `runs/tasks/allowances.py`, `v6_clock.py`; modify `runs/budget.py`, `providers/runner.py`, execution-admission hooks, config; test `apps/api/tests/test_task_allowances_v6.py`, `test_task_active_time_v6.py`.
 
 **Interfaces:** `TaskBaseAllowance(steps=32, tool_calls=64, model_turns=128, generation_attempts=256, output_tokens=48000, active_ms=<pinned>)`; `AllowanceSnapshot` carries base/count/revision/usage/reservations/effective limits/hard caps. `evaluate_allowance(snapshot: AllowanceSnapshot, charge: WorkCharge) -> AllowanceAdmission` distinguishes allowed, episode, task and hard blockers. `reserve_task_work(db: Session, *, claim: Claim, task_id: UUID, reservation_key: str, charge: WorkCharge) -> WorkReservation`; `open_active_interval(db: Session, *, claim: Claim, task_id: UUID, now: datetime) -> datetime` returns the active deadline; `close_active_interval(db: Session, *, claim: Claim, task_id: UUID, now: datetime) -> None` charges once.
 
@@ -355,7 +356,7 @@ def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None: ...
 
 **Dependencies:** 2, 12–14. **Deliverable:** explicit independent grants, idempotency and guidance without dispatch.
 
-**Files:** Create migration 043, `runs/tasks/v6_decisions.py`; modify v6 contracts, task routes; test `apps/api/tests/test_task_decisions_v6.py`.
+**Files:** Create migration 044, `runs/tasks/v6_decisions.py`; modify v6 contracts, task routes; test `apps/api/tests/test_task_decisions_v6.py`.
 
 **Interfaces:** the exact command/result/request types are defined in the API section above. `apply_task_decision_v2(db: Session, *, principal_id: UUID, task_id: UUID, command: TaskDecisionCommandV2, now: datetime) -> TaskDecisionResultV2`. Caller commits. `prepare_continuation_request(db: Session, *, task_id: UUID, originating_run_id: UUID, kind: Literal["execution_continuation","repair_cycle","combined_continuation"], now: datetime) -> TaskDecisionRequestV2` reads retained usage/evidence, allocates at most one current request and consumes no generation.
 

@@ -617,6 +617,69 @@ format = %(message)s
             },
         )
 
+    at_041 = alembic("upgrade", "planning041")
+    assert at_041.returncode == 0, at_041.stderr
+    parent_id, child_id, parent_series_id, child_operation_id = (
+        str(uuid.uuid4()) for _ in range(4)
+    )
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO tool_operations "
+                "(id, run_id, project_id, conversation_id, principal_id, logical_call_id, "
+                "capability_id, capability_version, manifest_digest, arguments_json, "
+                "arguments_digest, request_digest, input_artifact_refs, configuration_revision, "
+                "execution_bundle_digest, status, output_artifact_ids) "
+                "SELECT :id, run_id, project_id, conversation_id, principal_id, :call, "
+                "capability_id, capability_version, manifest_digest, arguments_json, "
+                "arguments_digest, request_digest, input_artifact_refs, configuration_revision, "
+                "execution_bundle_digest, status, output_artifact_ids FROM tool_operations "
+                "WHERE id=:existing"
+            ),
+            {
+                "id": child_operation_id,
+                "call": "migration-child",
+                "existing": operation_id,
+            },
+        )
+        for row_id, row_series, row_operation, parent in (
+            (parent_id, parent_series_id, operation_id, None),
+            (child_id, parent_series_id, child_operation_id, parent_id),
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO python_source_versions "
+                    "(id, series_id, task_id, step_id, version, source_sha256, "
+                    "capture_state, parent_source_id, originating_operation_id, reason_digest) "
+                    "VALUES (:id, :series, :task, 'legacy-chain', :version, :digest, "
+                    "'capturing', :parent, :operation, :reason)"
+                ),
+                {
+                    "id": row_id,
+                    "series": row_series,
+                    "task": task_id,
+                    "version": 1 if parent is None else 2,
+                    "digest": "a" * 64,
+                    "parent": parent,
+                    "operation": row_operation,
+                    "reason": "b" * 64,
+                },
+            )
+    rejected_parent = alembic("upgrade", "planning042")
+    assert rejected_parent.returncode != 0
+    assert "existing rows violate" in rejected_parent.stderr
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT COUNT(*) FROM python_source_versions WHERE id IN (:parent, :child)"),
+            {"parent": parent_id, "child": child_id},
+        ).scalar_one() == 2
+    with engine.begin() as connection:
+        connection.execute(
+            text("DELETE FROM python_source_versions WHERE id=:id"), {"id": child_id}
+        )
+        connection.execute(
+            text("DELETE FROM python_source_versions WHERE id=:id"), {"id": parent_id}
+        )
     upgraded = alembic("upgrade", "head")
     assert upgraded.returncode == 0, upgraded.stderr
     with engine.connect() as connection:

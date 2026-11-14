@@ -68,7 +68,10 @@ def test_capture_source_version_reuses_operation_idempotently(tmp_path):
     from src.openship.runs.tasks.contracts import TaskPlan
     from src.openship.runs.tasks.models import TaskPlanRecord, TaskRecord
     from src.openship.sandboxes.python_tool import PythonArguments
-    from src.openship.sandboxes.source_versions import capture_source_version
+    from src.openship.sandboxes.source_versions import (
+        SourceSeries,
+        capture_source_version,
+    )
     from tests.tools.test_download_gateway import DownloadLane
 
     lane = DownloadLane(tmp_path)
@@ -154,6 +157,15 @@ def test_capture_source_version_reuses_operation_idempotently(tmp_path):
             )
         )
         lane.db.commit()
+        persisted_series_id = uuid4()
+        lane.db.add(
+            SourceSeries(
+                series_id=persisted_series_id,
+                task_id=task.id,
+                step_id="analysis",
+            )
+        )
+        lane.db.commit()
         reference = capture_source_version(
             lane.context(),
             lane.claim,
@@ -175,6 +187,7 @@ def test_capture_source_version_reuses_operation_idempotently(tmp_path):
             reason_digest=hashlib.sha256(b"initial").hexdigest(),
         )
         assert reference.version == replay.version == 1
+        assert reference.series_id == persisted_series_id
         assert reference == replay
         assert reference.artifact.sha256 == hashlib.sha256(source).hexdigest()
         artifact = lane.db.get(Artifact, reference.artifact.id)

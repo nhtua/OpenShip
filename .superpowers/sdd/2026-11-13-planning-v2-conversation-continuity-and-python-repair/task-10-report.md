@@ -46,6 +46,11 @@ creation. The v6 gate remains unchanged/off.
   against the database clock after flush. PostgreSQL uses `clock_timestamp()`;
   SQLite uses `julianday('now')`. No storage read or write occurs while these
   authority locks are held.
+- Round 3 treats the migrated `(task_id, step_id) → series_id` row as
+  authoritative; only a step without a persisted mapping gets the deterministic
+  initial UUID, created under the task lock. Migration 042 preflight now rejects
+  existing child rows whose parent is not `ready`, without deleting or
+  rewriting populated source rows.
 
 ## Compatibility and migration
 
@@ -115,6 +120,37 @@ pointers, or complete input references.
   populated 042→041 downgrade preserves source values and that 041→040 refuses
   to discard lineage and pointers. These PostgreSQL cases—not SQLite—are the
   fencing evidence.
+- Round-3 RED: the populated SQLite 039→041 migration test inserted a
+  same-series child pointing to a `capturing` parent; 042 upgraded successfully
+  instead of refusing the invalid history. The series-ID capture regression
+  also failed because capture tried to insert its UUID5 mapping despite an
+  existing arbitrary mapping.
+- Round-3 GREEN SQLite:
+  `uv run pytest -q tests/test_task_run_bindings.py::test_migration_preserves_v5_rows
+  tests/test_python_source_versions.py::test_capture_source_version_reuses_operation_idempotently`
+  — **2 passed**, 1 existing SQLAlchemy deprecation warning. The migration
+  refuses the invalid child without removing either row; after test-only
+  cleanup, it upgrades. The capture regression extends the persisted series ID.
+- Round-3 authorized disposable PostgreSQL:
+  `TEST_POSTGRES_URL=<authorized disposable PostgreSQL URL> uv run pytest -q
+  tests/integration/test_task10_migration_postgres.py` — **1 passed**, 1
+  existing SQLAlchemy deprecation warning. Populated 041 data with a same-series
+  child of a `capturing` parent is preserved and causes 042 upgrade refusal.
+  A separate valid non-derived series row is seeded at 041, backfilled by 042,
+  then extended by production `capture_source_version` through the real local
+  artifact store as version 2. A `FOR UPDATE NOWAIT` probe during storage
+  proves the task row is not held. Further production-path
+  PostgreSQL cases inject reservation-time cancellation, finalization takeover,
+  and expiry after the final lineage flush; they verify no reservation is
+  committed for the cancelled claimant and expiry rolls finalization back to
+  `capturing`. These race assertions invoke `capture_source_version`, not only
+  the helper or hand-written reservation SQL.
+- Migration sequencing review found the implementation plan still reserved
+  planning042/043 for Task 12 allowances/continuations. The plan now names the
+  existing committed migration 041 accurately, records 042 hardening, and
+  moves future allowances to 043 and continuation decisions to 044. No
+  committed migration revision was rewritten and no future migration was
+  fabricated.
 - `uv run ruff check` on scoped changed Python files — **clean**; `git diff
   --check` — clean.
 - First commit-hook full API lane (8 shards): **2,342 passed, 1 skipped,
@@ -123,12 +159,11 @@ pointers, or complete input references.
   which expected the migration head to be `planning040`; updated the assertion
   to `planning041` and verified that test individually (**1 passed**). This is
   the pre-correction full-lane result.
-- The normal commit-hook attempt failed the API unit-test lane after 2,342
-  passed, 1 skipped, and 1 failed because
-  `tests/test_task_state.py::test_upgrade_keeps_old_history_without_fabricating_tasks`
-  still expected `planning041` after migration 042 was added. Updated the
-  assertion to `planning042`; the test passes individually (**1 passed**).
-  A fresh full normal hook retry is pending; no full-lane success is claimed.
+- Corrected record of the round-2 normal commit-hook retry: the observed output
+  showed API Ruff **Passed**, API Unit Tests **Passed**, and Rayloc staged scan
+  **Passed**. The hook emitted no shard counts, so no total is claimed. The
+  earlier failed hook run and its `planning041` assertion failure are recorded
+  above; the assertion was corrected to `planning042`.
 - Real authorized disposable PostgreSQL migration upgrade to `planning041`,
   empty-schema downgrade to `planning040`, and re-upgrade to head all exited
   successfully. No production database, live call, deployment, or v6 dispatch

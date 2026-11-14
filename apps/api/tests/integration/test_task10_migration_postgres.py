@@ -16,7 +16,9 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 
-def test_041_preserves_existing_input_and_refuses_populated_downgrade(tmp_path):
+def test_041_preserves_existing_input_and_refuses_populated_downgrade(
+    tmp_path, monkeypatch
+):
     service_url = os.environ.get("TEST_POSTGRES_URL")
     if not service_url:
         pytest.skip("TEST_POSTGRES_URL is required for PostgreSQL migration evidence")
@@ -214,10 +216,216 @@ format = %(message)s
                 text("DELETE FROM python_source_versions WHERE id=:id"),
                 {"id": legacy_nullable_source},
             )
+        parent_id, child_id, parent_series_id, child_operation_id = (
+            str(uuid.uuid4()) for _ in range(4)
+        )
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO tool_operations "
+                    "(id, run_id, project_id, conversation_id, principal_id, logical_call_id, "
+                    "capability_id, capability_version, manifest_digest, arguments_json, "
+                    "arguments_digest, request_digest, input_artifact_refs, configuration_revision, "
+                    "execution_bundle_digest, status, output_artifact_ids) "
+                    "SELECT :id, run_id, project_id, conversation_id, principal_id, :call, "
+                    "capability_id, capability_version, manifest_digest, arguments_json, "
+                    "arguments_digest, request_digest, input_artifact_refs, configuration_revision, "
+                    "execution_bundle_digest, status, output_artifact_ids FROM tool_operations "
+                    "WHERE id=:existing"
+                ),
+                {
+                    "id": child_operation_id,
+                    "call": f"migration-child-{child_operation_id}",
+                    "existing": operation_id,
+                },
+            )
+            for row_id, row_operation, parent, version in (
+                (parent_id, operation_id, None, 1),
+                (child_id, child_operation_id, parent_id, 2),
+            ):
+                connection.execute(
+                    text(
+                        "INSERT INTO python_source_versions "
+                        "(id, series_id, task_id, step_id, version, source_sha256, "
+                        "capture_state, parent_source_id, originating_operation_id, reason_digest) "
+                        "VALUES (:id, :series, :task, 'legacy-chain', :version, :digest, "
+                        "'capturing', :parent, :operation, :reason)"
+                    ),
+                    {
+                        "id": row_id,
+                        "series": parent_series_id,
+                        "task": task_id,
+                        "version": version,
+                        "digest": "a" * 64,
+                        "parent": parent,
+                        "operation": row_operation,
+                        "reason": "b" * 64,
+                    },
+                )
+        rejected_pending_parent = alembic("upgrade", "planning042")
+        assert rejected_pending_parent.returncode != 0
+        assert "ready-parent scope" in rejected_pending_parent.stderr
+        with engine.connect() as connection:
+            assert connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM python_source_versions "
+                    "WHERE id IN (:parent, :child)"
+                ),
+                {"parent": parent_id, "child": child_id},
+            ).scalar_one() == 2
+        with engine.begin() as connection:
+            connection.execute(
+                text("DELETE FROM python_source_versions WHERE id=:id"),
+                {"id": child_id},
+            )
+            connection.execute(
+                text("DELETE FROM python_source_versions WHERE id=:id"),
+                {"id": parent_id},
+            )
+        # Keep one valid 041-era source row so the production capture below
+        # consumes the mapping actually backfilled by migration 042.
+        import hashlib
+        import json
+
+        from src.openship.capabilities.contracts import canonical_digest
+        from src.openship.runs.tasks.contracts import TaskPlan
+        from src.openship.sandboxes.python_tool import PythonArguments
+
+        migrated_capture_operation = str(uuid.uuid4())
+        migrated_parent_source = str(uuid.uuid4())
+        migrated_series_id = str(uuid.uuid4())
+        migrated_source_bytes = b"print('captured after migration')"
+        migrated_arguments_json = json.dumps(
+            {
+                "source": migrated_source_bytes.decode(),
+                "input_ids": {},
+                "parameters": {},
+                "output_media": {},
+            }
+        )
+        migrated_arguments = PythonArguments.model_validate_json(
+            migrated_arguments_json
+        )
+        migrated_plan = TaskPlan.model_validate_json(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "revision": 1,
+                    "intent": "continue migrated source lineage",
+                    "steps": [
+                        {
+                            "schema_version": 1,
+                            "id": "migrated-step",
+                            "intent": "continue migrated source lineage",
+                            "completion_checks": ["source remains versioned"],
+                        }
+                    ],
+                    "status": "validated",
+                }
+            )
+        )
+        migrated_call_id = "model:10:call:1"
+        migrated_reason = hashlib.sha256(b"migration continuation").hexdigest()
+        with engine.begin() as connection:
+            connection.execute(
+                text("UPDATE runs SET status='running', fence=17 WHERE id=:run"),
+                {"run": run_id},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO run_jobs (id, run_id, owner_id, fence, lease_until) "
+                    "VALUES (:id, :run, 'migrated-capture-owner', 17, "
+                    "clock_timestamp() + interval '90 seconds')"
+                ),
+                {"id": str(uuid.uuid4()), "run": run_id},
+            )
+            connection.execute(
+                text(
+                    "UPDATE task_records SET graph_version=6, mode='auto', "
+                    "current_revision=1, digest=:digest, call_bindings_json=:bindings "
+                    "WHERE id=:task"
+                ),
+                {
+                    "digest": migrated_plan.digest,
+                    "bindings": json.dumps(
+                        [
+                            {
+                                "schema_version": 1,
+                                "plan_revision": 1,
+                                "step_id": "migrated-step",
+                                "attempt": 1,
+                                "logical_call_id": migrated_call_id,
+                            }
+                        ]
+                    ),
+                    "task": task_id,
+                },
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO task_plans "
+                    "(id, task_id, run_id, revision, digest, status, plan_json) "
+                    "VALUES (:id, :task, :run, 1, :digest, 'validated', :plan)"
+                ),
+                {
+                    "id": str(uuid.uuid4()),
+                    "task": task_id,
+                    "run": run_id,
+                    "digest": migrated_plan.digest,
+                    "plan": migrated_plan.model_dump_json(),
+                },
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO tool_operations "
+                    "(id, run_id, project_id, conversation_id, principal_id, logical_call_id, "
+                    "capability_id, capability_version, manifest_digest, arguments_json, "
+                    "arguments_digest, request_digest, input_artifact_refs, configuration_revision, "
+                    "execution_bundle_digest, status, output_artifact_ids) "
+                    "VALUES (:id, :run, :project, :conversation, :user, :call, "
+                    "'python_execute', '1.0.0', :manifest, :arguments, :args_digest, "
+                    ":request, '[]', '1', :bundle, 'running', '[]')"
+                ),
+                {
+                    "id": migrated_capture_operation,
+                    "run": run_id,
+                    "project": project_id,
+                    "conversation": conversation_id,
+                    "user": user_id,
+                    "call": migrated_call_id,
+                    "manifest": "c" * 64,
+                    "arguments": migrated_arguments_json,
+                    "args_digest": canonical_digest(
+                        migrated_arguments.model_dump(mode="json")
+                    ),
+                    "request": "d" * 64,
+                    "bundle": "e" * 64,
+                },
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO python_source_versions "
+                    "(id, series_id, task_id, step_id, version, source_sha256, capture_state, "
+                    "artifact_id, artifact_sha256, artifact_size_bytes, artifact_media_type, "
+                    "originating_operation_id, reason_digest) "
+                    "VALUES (:id, :series, :task, 'migrated-step', 1, :digest, 'ready', "
+                    ":artifact, :digest, 8, 'text/plain', :operation, :reason)"
+                ),
+                {
+                    "id": migrated_parent_source,
+                    "series": migrated_series_id,
+                    "task": task_id,
+                    "digest": digest,
+                    "artifact": artifact_id,
+                    "operation": operation_id,
+                    "reason": "b" * 64,
+                },
+            )
         upgraded = alembic("upgrade", "head")
         assert upgraded.returncode == 0, upgraded.stderr
         source_id, series_id = str(uuid.uuid4()), str(uuid.uuid4())
         attempt_id = str(uuid.uuid4())
+        source_operation_id = str(uuid.uuid4())
         concurrent_series = str(uuid.uuid4())
         competing_operations = (str(uuid.uuid4()), str(uuid.uuid4()))
         with engine.begin() as connection:
@@ -318,6 +526,21 @@ format = %(message)s
             )
             connection.execute(
                 text(
+                    "INSERT INTO tool_operations "
+                    "(id, run_id, project_id, conversation_id, principal_id, logical_call_id, "
+                    "capability_id, capability_version, manifest_digest, arguments_json, "
+                    "arguments_digest, request_digest, input_artifact_refs, configuration_revision, "
+                    "execution_bundle_digest, status, output_artifact_ids) "
+                    "SELECT :id, run_id, project_id, conversation_id, principal_id, "
+                    "'lineage-source-operation', capability_id, capability_version, "
+                    "manifest_digest, arguments_json, arguments_digest, request_digest, "
+                    "input_artifact_refs, configuration_revision, execution_bundle_digest, "
+                    "status, output_artifact_ids FROM tool_operations WHERE id=:existing"
+                ),
+                {"id": source_operation_id, "existing": operation_id},
+            )
+            connection.execute(
+                text(
                     "INSERT INTO python_source_versions "
                     "(id, series_id, task_id, step_id, version, source_sha256, capture_state, "
                     "artifact_id, artifact_sha256, artifact_size_bytes, artifact_media_type, "
@@ -331,7 +554,7 @@ format = %(message)s
                     "task": task_id,
                     "digest": digest,
                     "artifact": artifact_id,
-                    "operation": operation_id,
+                    "operation": source_operation_id,
                     "reason": "b" * 64,
                 },
             )
@@ -857,6 +1080,445 @@ format = %(message)s
         # before commit; rollback removes reservation and reverts finalization.
         assert_expiry_rolls_back_lineage("reservation-expiry", finalization=False)
         assert_expiry_rolls_back_lineage("finalization-expiry", finalization=True)
+
+        # Exercise the production capture entry point against PostgreSQL and
+        # the real local artifact store. Each injected race happens at an
+        # explicit transaction boundary in capture_source_version itself.
+        import hashlib
+        import json
+        from types import SimpleNamespace
+
+        from src.openship.artifacts.filesystem import LocalArtifactStore
+        from src.openship.capabilities.contracts import canonical_digest
+        from src.openship.chat.models import Conversation
+        from src.openship.execution.models import ToolOperation
+        from src.openship.runs.models import Run, RunJob
+        from src.openship.runs.tasks.contracts import TaskPlan
+        from src.openship.runs.tasks.models import TaskPlanRecord, TaskRecord
+        from src.openship.sandboxes import python_tool, source_versions
+        from src.openship.sandboxes.python_tool import PythonArguments
+        from src.openship.sandboxes.source_versions import (
+            SourceSeries,
+            SourceVersion,
+            capture_source_version,
+        )
+
+        def seed_production_capture(label, *, lease_seconds=30, existing_series=False):
+            run_uuid, task_uuid, operation_uuid = (uuid.uuid4() for _ in range(3))
+            series_uuid, parent_uuid = uuid.uuid4(), uuid.uuid4()
+            parent_operation_uuid = uuid.uuid4()
+            run_conversation_uuid = uuid.uuid4()
+            source = f"print('{label}')".encode()
+            logical_call_id = f"model:9:call:{uuid.uuid4().int % 999 + 1}"
+            plan = TaskPlan.model_validate_json(
+                json.dumps({
+                    "schema_version": 1,
+                    "revision": 1,
+                    "intent": "capture approved python",
+                    "steps": [
+                        {
+                            "schema_version": 1,
+                            "id": "analysis",
+                            "intent": "capture approved python",
+                            "completion_checks": ["source is captured"],
+                        }
+                    ],
+                    "status": "validated",
+                })
+            )
+            arguments_json = json.dumps(
+                {
+                    "source": source.decode(),
+                    "input_ids": {},
+                    "parameters": {},
+                    "output_media": {},
+                }
+            )
+            with Session(engine) as session:
+                session.add(
+                    Conversation(
+                        id=run_conversation_uuid,
+                        user_id=uuid.UUID(user_id),
+                        project_id=uuid.UUID(project_id),
+                        title=f"capture-{label}",
+                    )
+                )
+                session.flush()
+                run = Run(
+                    id=run_uuid,
+                    conversation_id=run_conversation_uuid,
+                    project_id=uuid.UUID(project_id),
+                    status="running",
+                    fence=17,
+                    kind="tool",
+                    graph_version=6,
+                )
+                session.add(run)
+                session.flush()
+                session.add(
+                    RunJob(
+                        run_id=run_uuid,
+                        fence=17,
+                        owner_id=f"capture-owner-{label}",
+                        lease_until=datetime.now(UTC)
+                        + timedelta(seconds=lease_seconds),
+                    )
+                )
+                task = TaskRecord(
+                    id=task_uuid,
+                    run_id=run_uuid,
+                    project_id=uuid.UUID(project_id),
+                    conversation_id=run_conversation_uuid,
+                    initiator_id=uuid.UUID(user_id),
+                    mode="auto",
+                    graph_version=6,
+                    current_revision=1,
+                    digest=plan.digest,
+                    call_bindings_json=json.dumps(
+                        [
+                            {
+                                "schema_version": 1,
+                                "plan_revision": 1,
+                                "step_id": "analysis",
+                                "attempt": 1,
+                                "logical_call_id": logical_call_id,
+                            }
+                        ]
+                    ),
+                )
+                session.add(task)
+                session.flush()
+                session.add(
+                    TaskPlanRecord(
+                        task_id=task_uuid,
+                        run_id=run_uuid,
+                        revision=1,
+                        digest=plan.digest,
+                        status="validated",
+                        plan_json=plan.model_dump_json(),
+                    )
+                )
+                parsed_arguments = PythonArguments.model_validate_json(arguments_json)
+                session.add(
+                    ToolOperation(
+                        id=operation_uuid,
+                        run_id=run_uuid,
+                        project_id=uuid.UUID(project_id),
+                        conversation_id=run_conversation_uuid,
+                        principal_id=uuid.UUID(user_id),
+                        logical_call_id=logical_call_id,
+                        capability_id="python_execute",
+                        capability_version="1.0.0",
+                        manifest_digest="c" * 64,
+                        arguments_json=arguments_json,
+                        arguments_digest=canonical_digest(
+                            parsed_arguments.model_dump(mode="json")
+                        ),
+                        request_digest="d" * 64,
+                        configuration_revision="1",
+                        execution_bundle_digest="e" * 64,
+                        status="running",
+                    )
+                )
+                if existing_series:
+                    session.add(
+                        ToolOperation(
+                            id=parent_operation_uuid,
+                            run_id=run_uuid,
+                            project_id=uuid.UUID(project_id),
+                                conversation_id=run_conversation_uuid,
+                            principal_id=uuid.UUID(user_id),
+                            logical_call_id=f"parent:{label}",
+                            capability_id="python_execute",
+                            capability_version="1.0.0",
+                            manifest_digest="c" * 64,
+                            arguments_json=arguments_json,
+                            arguments_digest=canonical_digest(
+                                parsed_arguments.model_dump(mode="json")
+                            ),
+                            request_digest="f" * 64,
+                            configuration_revision="1",
+                            execution_bundle_digest="e" * 64,
+                            status="succeeded",
+                        )
+                    )
+                    session.flush()
+                    session.add(
+                        SourceSeries(
+                            series_id=series_uuid,
+                            task_id=task_uuid,
+                            step_id="analysis",
+                        )
+                    )
+                    session.add(
+                        SourceVersion(
+                            id=parent_uuid,
+                            series_id=series_uuid,
+                            task_id=task_uuid,
+                            step_id="analysis",
+                            version=1,
+                            source_sha256=digest,
+                            capture_state="ready",
+                            artifact_id=uuid.UUID(artifact_id),
+                            artifact_sha256=digest,
+                            artifact_size_bytes=8,
+                            artifact_media_type="text/plain",
+                            originating_operation_id=parent_operation_uuid,
+                            reason_digest="b" * 64,
+                        )
+                    )
+                session.commit()
+            claim = Claim(
+                run_id=run_uuid,
+                fence=17,
+                lease_until=datetime.now(UTC) + timedelta(seconds=lease_seconds),
+                worker_id=f"capture-owner-{label}",
+                user_id=uuid.UUID(user_id),
+            )
+            store = LocalArtifactStore(
+                tmp_path / f"production-capture-{label}",
+                uuid.uuid4(),
+            )
+            store.initialize()
+            context = SimpleNamespace(
+                session_factory=lambda: Session(engine),
+                artifact_store=store,
+            )
+            return run_uuid, task_uuid, operation_uuid, series_uuid, parent_uuid, claim, context, source
+
+        # Migration 042 backfilled this arbitrary 041 series ID from a
+        # populated ready source row. Production capture must extend that exact
+        # migrated lineage as v2 instead of inventing UUID5.
+        migrated_task = uuid.UUID(task_id)
+        migrated_operation = uuid.UUID(migrated_capture_operation)
+        migrated_series = uuid.UUID(migrated_series_id)
+        migrated_parent = uuid.UUID(migrated_parent_source)
+        migrated_claim = Claim(
+            run_id=uuid.UUID(run_id),
+            fence=17,
+            lease_until=datetime.now(UTC) + timedelta(seconds=90),
+            worker_id="migrated-capture-owner",
+            user_id=uuid.UUID(user_id),
+        )
+        migrated_store = LocalArtifactStore(
+            tmp_path / "production-capture-migrated-lineage",
+            uuid.uuid4(),
+        )
+        migrated_store.initialize()
+        migrated_context = SimpleNamespace(
+            session_factory=lambda: Session(engine),
+            artifact_store=migrated_store,
+        )
+        migrated_source = migrated_source_bytes
+        real_capture = python_tool.capture_python_source
+
+        def assert_storage_has_no_task_lock(context, claim, op_id, source):
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "SELECT id FROM task_records WHERE id=:task FOR UPDATE NOWAIT"
+                    ),
+                    {"task": migrated_task},
+                )
+            return real_capture(context, claim, op_id, source)
+
+        monkeypatch.setattr(
+            python_tool,
+            "capture_python_source",
+            assert_storage_has_no_task_lock,
+        )
+        migrated_ref = capture_source_version(
+            migrated_context,
+            migrated_claim,
+            operation_id=migrated_operation,
+            task_id=migrated_task,
+            step_id="migrated-step",
+            source=migrated_source,
+            parent_source_id=migrated_parent,
+            reason_digest=migrated_reason,
+        )
+        assert migrated_ref.series_id == migrated_series
+        assert migrated_ref.version == 2
+        assert migrated_ref.parent_source_id == migrated_parent
+        monkeypatch.setattr(
+            python_tool, "capture_python_source", real_capture
+        )
+
+        def take_over(run_uuid, *, cancelled):
+            with engine.begin() as connection:
+                connection.execute(
+                    text("UPDATE runs SET status=:status, fence=18 WHERE id=:run"),
+                    {
+                        "status": "cancelled" if cancelled else "running",
+                        "run": run_uuid,
+                    },
+                )
+                connection.execute(
+                    text(
+                        "UPDATE run_jobs SET owner_id='capture-takeover', fence=18 "
+                        "WHERE run_id=:run"
+                    ),
+                    {"run": run_uuid},
+                )
+
+        # The reservation transaction is paused at the production authority
+        # lock boundary after non-locking preflight. A committed cancellation
+        # makes the subsequent real production lock/recheck reject reservation.
+        (
+            reservation_run,
+            reservation_task,
+            reservation_operation,
+            _,
+            _,
+            reservation_claim,
+            reservation_context,
+            reservation_source,
+        ) = seed_production_capture("prod-reservation-cancel")
+        reached_lock = Event()
+        release_lock = Event()
+        real_lock_claim = source_versions._lock_capture_claim
+
+        def pause_then_lock(session, claim):
+            reached_lock.set()
+            assert release_lock.wait(timeout=10)
+            return real_lock_claim(session, claim)
+
+        monkeypatch.setattr(
+            source_versions, "_lock_capture_claim", pause_then_lock
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending_capture = pool.submit(
+                capture_source_version,
+                reservation_context,
+                reservation_claim,
+                operation_id=reservation_operation,
+                task_id=reservation_task,
+                step_id="analysis",
+                source=reservation_source,
+                parent_source_id=None,
+                reason_digest=hashlib.sha256(b"reservation cancellation").hexdigest(),
+            )
+            assert reached_lock.wait(timeout=10)
+            take_over(reservation_run, cancelled=True)
+            release_lock.set()
+            with pytest.raises(HTTPException):
+                pending_capture.result(timeout=20)
+        with engine.connect() as connection:
+            assert connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM python_source_versions "
+                    "WHERE originating_operation_id=:operation"
+                ),
+                {"operation": reservation_operation},
+            ).scalar_one() == 0
+
+        monkeypatch.setattr(
+            source_versions, "_lock_capture_claim", real_lock_claim
+        )
+
+        # For finalization, the production storage path returns a ready artifact,
+        # then an independent transaction takes over the claim. Source lineage
+        # stays capturing; no ready pointer is committed by the stale owner.
+        (
+            final_run,
+            final_task,
+            final_operation,
+            _,
+            _,
+            final_claim,
+            final_context,
+            final_source,
+        ) = seed_production_capture("prod-final-takeover")
+
+        def capture_then_take_over(context, claim, op_id, source):
+            artifact_ref = real_capture(context, claim, op_id, source)
+            take_over(final_run, cancelled=False)
+            return artifact_ref
+
+        monkeypatch.setattr(
+            python_tool, "capture_python_source", capture_then_take_over
+        )
+        with pytest.raises(HTTPException):
+            capture_source_version(
+                final_context,
+                final_claim,
+                operation_id=final_operation,
+                task_id=final_task,
+                step_id="analysis",
+                source=final_source,
+                parent_source_id=None,
+                reason_digest=hashlib.sha256(b"final takeover").hexdigest(),
+            )
+        with engine.connect() as connection:
+            assert connection.execute(
+                text(
+                    "SELECT capture_state FROM python_source_versions "
+                    "WHERE originating_operation_id=:operation"
+                ),
+                {"operation": final_operation},
+            ).scalar_one() == "capturing"
+
+        monkeypatch.setattr(
+            python_tool, "capture_python_source", real_capture
+        )
+
+        # Expiry is induced inside the real final ready transaction after the
+        # UPDATE/flush but before the final database-clock check; the exception
+        # closes the Session and rolls the lineage update back to capturing.
+        (
+            expiry_run,
+            expiry_task,
+            expiry_operation,
+            _,
+            _,
+            expiry_claim,
+            expiry_context,
+            expiry_source,
+        ) = seed_production_capture("prod-final-expiry", lease_seconds=2)
+        real_expiry_check = source_versions._assert_capture_claim_live_at_db_clock
+        expiry_check_count = 0
+
+        def expire_on_final_check(session, claim):
+            nonlocal expiry_check_count
+            expiry_check_count += 1
+            if expiry_check_count == 2:
+                remaining = session.execute(
+                    text(
+                        "SELECT GREATEST(0, EXTRACT(EPOCH FROM "
+                        "(lease_until-clock_timestamp()))) FROM run_jobs WHERE run_id=:run"
+                    ),
+                    {"run": expiry_run},
+                ).scalar_one()
+                session.execute(
+                    text("SELECT pg_sleep(:seconds)"),
+                    {"seconds": float(remaining) + 0.15},
+                )
+            return real_expiry_check(session, claim)
+
+        monkeypatch.setattr(
+            source_versions,
+            "_assert_capture_claim_live_at_db_clock",
+            expire_on_final_check,
+        )
+        with pytest.raises(ValueError, match="expired or changed"):
+            capture_source_version(
+                expiry_context,
+                expiry_claim,
+                operation_id=expiry_operation,
+                task_id=expiry_task,
+                step_id="analysis",
+                source=expiry_source,
+                parent_source_id=None,
+                reason_digest=hashlib.sha256(b"final expiry").hexdigest(),
+            )
+        with engine.connect() as connection:
+            assert connection.execute(
+                text(
+                    "SELECT capture_state FROM python_source_versions "
+                    "WHERE originating_operation_id=:operation"
+                ),
+                {"operation": expiry_operation},
+            ).scalar_one() == "capturing"
 
         hardened_downgrade = alembic("downgrade", "planning041")
         assert hardened_downgrade.returncode == 0, hardened_downgrade.stderr

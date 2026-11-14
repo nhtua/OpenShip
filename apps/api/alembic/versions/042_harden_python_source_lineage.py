@@ -33,7 +33,8 @@ def _assert_existing_rows_are_compatible(bind) -> None:
             "OR source.source_sha256 <> source.artifact_sha256)) "
             "OR (source.parent_source_id IS NOT NULL AND "
             "(parent.id IS NULL OR parent.series_id <> source.series_id "
-            "OR parent.task_id <> source.task_id OR parent.step_id <> source.step_id))"
+            "OR parent.task_id <> source.task_id OR parent.step_id <> source.step_id "
+            "OR parent.capture_state <> 'ready'))"
         )
     ).scalar_one()
     duplicate_task_steps = bind.execute(
@@ -52,7 +53,7 @@ def _assert_existing_rows_are_compatible(bind) -> None:
     if invalid or duplicate_task_steps or duplicate_series:
         raise RuntimeError(
             "cannot harden python source lineage: existing rows violate ready-reference, "
-            "parent-scope, or stable-series invariants"
+            "ready-parent scope, or stable-series invariants"
         )
 
 

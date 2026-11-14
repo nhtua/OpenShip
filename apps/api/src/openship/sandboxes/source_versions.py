@@ -235,7 +235,6 @@ def capture_source_version(
         raise ValueError("invalid source version input")
 
     digest = hashlib.sha256(source).hexdigest()
-    series_id = uuid.uuid5(_SERIES_NAMESPACE, f"{task_id}:{step_id}")
 
     def validate(db, *, lock_task: bool, lock_operation: bool):
         # Global lock order is run -> job -> task -> operation. These authority
@@ -327,6 +326,14 @@ def capture_source_version(
     # any artifact reservation or storage operation.
     with context.session_factory() as db:
         _, task = validate(db, lock_task=False, lock_operation=False)
+        persisted_series = db.query(SourceSeries).filter_by(
+            task_id=task_id, step_id=step_id
+        ).one_or_none()
+        series_id = (
+            persisted_series.series_id
+            if persisted_series is not None
+            else uuid.uuid5(_SERIES_NAMESPACE, f"{task_id}:{step_id}")
+        )
         existing = db.query(SourceVersion).filter_by(
             originating_operation_id=operation_id
         ).first()
@@ -387,7 +394,7 @@ def capture_source_version(
                 ):
                     raise ValueError("source series changed during version allocation")
                 series_row = db.query(SourceSeries).filter_by(
-                    series_id=series_id
+                    task_id=task_id, step_id=step_id
                 ).first()
                 if series_row is None:
                     db.add(
@@ -398,11 +405,8 @@ def capture_source_version(
                         )
                     )
                     db.flush()
-                elif (
-                    series_row.task_id != task_id
-                    or series_row.step_id != step_id
-                ):
-                    raise ValueError("source series identity conflicts with its task step")
+                elif series_row.series_id != series_id:
+                    raise ValueError("source series mapping changed during allocation")
                 row = SourceVersion(
                     series_id=series_id,
                     task_id=task_id,
