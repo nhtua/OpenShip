@@ -437,3 +437,42 @@ the implementation does not claim stronger integrity or universal secret
 detection. A malformed/missing marker is unavailable, never partial output.
 Task 8 and the v6 production typed-report consumer remain open; the feature
 gate remains off.
+
+## Scoped follow-up to 80d5dbd: framing and UTF-8 boundary corrections
+
+### RED evidence
+
+Added real-subprocess regressions and ran them with pinned Rayloc 2026.11.7:
+
+`PATH="/tmp/rayloc-2026.11.7/rayloc-2026.11.7-x86_64-unknown-linux-musl:$PATH" uv run pytest -q tests/test_sandbox_diagnostics.py::test_installed_rayloc_accepts_maximum_unterminated_input_when_available tests/test_sandbox_diagnostics.py::test_installed_rayloc_head_tail_preserves_utf8_boundaries`
+
+Initial result: **3 failed**. The 256 KiB unterminated input was marked
+unavailable; both stdout and stderr head retention split a multibyte UTF-8 code
+point and decoded it as U+FFFD. Expanded boundary coverage checks head and tail
+cuts independently in both streams.
+
+### Changes
+
+- Output allowance now includes the optional separator newline as well as the
+  generated marker and its terminating newline. Marker removal and optional
+  separator removal restore an originally unterminated final input line.
+- Head/tail byte limits are adjusted inward to UTF-8 code-point boundaries.
+  The concatenated retained text is strictly decoded; invalid UTF-8 fails
+  closed instead of expanding through replacement characters. Truncation
+  remains flagged whenever input bytes were omitted, including boundary
+  adjustment. Stream order is preserved and the final encoded combined size is
+  bounded by 256 KiB.
+- Marker verification, process timeout, cancellation cleanup, schema, Rayloc
+  pin, and feature gate remain unchanged.
+
+### GREEN evidence
+
+- Pinned-Rayloc focused regressions:
+  `PATH="/tmp/rayloc-2026.11.7/rayloc-2026.11.7-x86_64-unknown-linux-musl:$PATH" uv run pytest -q tests/test_sandbox_diagnostics.py::test_installed_rayloc_accepts_maximum_unterminated_input_when_available tests/test_sandbox_diagnostics.py::test_installed_rayloc_head_tail_preserves_utf8_boundaries`
+  — **5 passed**, one existing SQLAlchemy deprecation warning.
+- Pinned-Rayloc sandbox/report lane:
+  `PATH="/tmp/rayloc-2026.11.7/rayloc-2026.11.7-x86_64-unknown-linux-musl:$PATH" uv run pytest -q tests/test_sandbox_diagnostics.py tests/test_python_execution_reports.py tests/sandboxes`
+  — **234 passed**, one existing SQLAlchemy deprecation warning.
+- `uv run ruff check src/openship/sandboxes/diagnostics.py tests/test_sandbox_diagnostics.py`
+  — **All checks passed**. `git diff --check` passed.
+- No provider calls, schema/gate changes, deployment, push, or merge.

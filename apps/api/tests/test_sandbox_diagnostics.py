@@ -291,3 +291,63 @@ async def test_installed_rayloc_redacts_unterminated_final_line_when_available()
     assert result.diagnostics_available
     assert result.stderr_redacted
     assert "sk_test_abcdefghijklmnop" not in result.stderr
+
+
+@pytest.mark.asyncio
+async def test_installed_rayloc_accepts_maximum_unterminated_input_when_available():
+    executable = shutil.which("rayloc")
+    if executable is None:
+        pytest.skip("Rayloc is not installed in the test environment")
+    capture = DiagnosticCapture(rayloc_executable=executable)
+    # 256 KiB exactly; every line is within the 64 KiB per-line bound.
+    data = ("x" * 65_536 + "\n") * 3 + "y" * 65_533
+    capture.feed("stderr", data)
+
+    result = await capture.finish(source_name="main.py")
+
+    assert result.diagnostics_available
+    assert result.stderr.endswith("y" * 65_533)
+    assert not result.stderr.endswith("\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("boundary", ["head", "tail"])
+async def test_installed_rayloc_head_tail_preserves_utf8_boundaries(stream, boundary):
+    executable = shutil.which("rayloc")
+    if executable is None:
+        pytest.skip("Rayloc is not installed in the test environment")
+    capture = DiagnosticCapture(rayloc_executable=executable)
+    other = "stderr" if stream == "stdout" else "stdout"
+    # Cross both the 64 KiB head and tail cuts with multibyte UTF-8 characters.
+    if boundary == "head":
+        data = (
+            "a" * 65_534
+            + "\n€"
+            + "b" * 65_000
+            + "\n"
+            + "c" * 65_000
+            + "\n"
+        )
+    else:
+        data = (
+            "a" * 65_535
+            + "\n"
+            + "b" * 65_534
+            + "\n€"
+            + "c" * 65_533
+            + "\n"
+        )
+    capture.feed(stream, data)
+    capture.feed(other, "diagnostic\n")
+
+    result = await capture.finish(source_name="main.py")
+    retained = getattr(result, stream)
+
+    assert result.diagnostics_available
+    assert getattr(result, f"{stream}_truncated")
+    assert "\ufffd" not in retained
+    assert len(result.stdout.encode("utf-8")) + len(result.stderr.encode("utf-8")) <= 256 * 1024
+    if boundary == "head":
+        assert retained.startswith("a" * 65_534)
+    assert retained.endswith("\n")

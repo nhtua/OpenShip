@@ -107,7 +107,8 @@ class DiagnosticCapture:
         async def read_output() -> bytes | None:
             output = bytearray()
             while chunk := await process.stdout.read(8192):
-                if len(output) + len(chunk) > _MAX_BYTES + len(marker) + 1:
+                framing_bytes = len(separator) + len(marker) + 1
+                if len(output) + len(chunk) > _MAX_BYTES + framing_bytes:
                     if process.returncode is None:
                         process.kill()
                     return None
@@ -192,13 +193,24 @@ class DiagnosticCapture:
             capacity = _HEAD_BYTES + _TAIL_BYTES
             if len(data) <= capacity:
                 return data, False
-            return data[:_HEAD_BYTES] + data[-_TAIL_BYTES:], True
+            head_end = _HEAD_BYTES
+            while head_end and data[head_end] & 0xC0 == 0x80:
+                head_end -= 1
+            tail_start = len(data) - _TAIL_BYTES
+            while tail_start < len(data) and data[tail_start] & 0xC0 == 0x80:
+                tail_start += 1
+            return data[:head_end] + data[tail_start:], True
 
         stdout, stdout_truncated = retain_head_tail(stdout)
         stderr, stderr_truncated = retain_head_tail(stderr)
+        try:
+            stdout_text = stdout.decode("utf-8")
+            stderr_text = stderr.decode("utf-8")
+        except UnicodeDecodeError:
+            return SanitizedDiagnostics(diagnostics_available=False)
         return SanitizedDiagnostics(
-            stdout=stdout.decode("utf-8", errors="replace"),
-            stderr=stderr.decode("utf-8", errors="replace"),
+            stdout=stdout_text,
+            stderr=stderr_text,
             stdout_truncated=stdout_truncated,
             stderr_truncated=stderr_truncated,
             stdout_redacted=stdout_changed,
