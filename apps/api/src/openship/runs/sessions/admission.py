@@ -137,6 +137,7 @@ def _claim_rows(
         db.query(Run)
         .filter(
             Run.id == claim.run_id,
+            Run.kind == "chat",
             Run.session_id == session.id,
             Run.conversation_id == conversation.id,
             Run.project_id == project.id,
@@ -174,6 +175,13 @@ def _claim_rows(
     ):
         raise SessionAdmissionError("claim no longer owns the session")
     return session, run, job
+
+
+def lock_session_claim(
+    db: Session, *, claim: Claim
+) -> tuple[ConversationSession, Run, RunJob]:
+    """Lock the current graph-6 session claim in canonical scope-to-job order."""
+    return _claim_rows(db, claim=claim, require_owner=True)
 
 
 def admit_session_input(

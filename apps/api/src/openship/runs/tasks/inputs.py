@@ -59,23 +59,46 @@ def _verify_artifact_bytes(row: Artifact, reference: ArtifactRef) -> None:
 
 
 def require_current_plan_step(
-    db: Session, *, task: TaskRecord, plan_revision: int, step_id: str
-) -> None:
+    db: Session,
+    *,
+    task: TaskRecord,
+    plan_revision: int,
+    step_id: str,
+    lock: bool = False,
+) -> TaskRecord:
     """Require an exact step from the task's current, persisted validated plan."""
+    task_query = (
+        db.query(TaskRecord)
+        .filter(TaskRecord.id == task.id)
+        .populate_existing()
+    )
+    if lock:
+        task_query = task_query.with_for_update()
+    task = task_query.one_or_none()
+    if task is None:
+        raise _refused("task_input_step_unapproved", "The task is unavailable")
     if plan_revision != task.current_revision:
         raise _refused(
             "task_input_step_unapproved",
             "Task inputs must target a step in the current validated plan",
         )
-    row = (
+    plan_query = (
         db.query(TaskPlanRecord)
         .filter(
             TaskPlanRecord.task_id == task.id,
             TaskPlanRecord.revision == task.current_revision,
         )
-        .one_or_none()
+        .populate_existing()
     )
-    if row is None or row.status != "validated" or row.digest != task.digest:
+    if lock:
+        plan_query = plan_query.with_for_update()
+    row = plan_query.one_or_none()
+    if (
+        row is None
+        or row.run_id != task.run_id
+        or row.status != "validated"
+        or row.digest != task.digest
+    ):
         raise _refused(
             "task_input_step_unapproved",
             "The current task plan is not validated",
@@ -95,6 +118,7 @@ def require_current_plan_step(
             "task_input_step_unapproved",
             "Task input step is not in the current validated plan",
         )
+    return task
 
 
 def bind_task_input(
@@ -133,6 +157,7 @@ def bind_task_input(
     task = db.get(TaskRecord, task_id)
     if (
         task is None
+        or run.kind != "chat"
         or task.graph_version != 6
         or task.project_id != run.project_id
         or task.conversation_id != run.conversation_id
@@ -179,8 +204,60 @@ def bind_task_input(
     _verify_artifact_bytes(row, artifact)
 
     # Recheck mutable authority after byte I/O; no database lock spans storage I/O.
-    current_run = require_live_claim(db, claim, lock=False)
-    current = db.query(Artifact).filter(Artifact.id == artifact.id).with_for_update().first()
+    from ...runs.sessions.admission import SessionAdmissionError, lock_session_claim
+
+    try:
+        _, current_run, _ = lock_session_claim(db, claim=claim)
+    except SessionAdmissionError:
+        raise _refused(
+            "task_input_authority_changed",
+            "The active conversation session no longer authorizes this task input",
+        ) from None
+    current_task = require_current_plan_step(
+        db,
+        task=task,
+        plan_revision=plan_revision,
+        step_id=step_id,
+        lock=True,
+    )
+    current_binding = (
+        db.query(TaskRunBinding)
+        .filter_by(run_id=current_run.id, task_id=current_task.id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if current_task.run_id != current_run.id and current_binding is None:
+        raise _refused(
+            "task_input_authority_changed",
+            "The active run is no longer bound to this task",
+        )
+    origin = (
+        db.query(Run)
+        .filter(Run.id == current_task.run_id)
+        .populate_existing()
+        .first()
+    )
+    if (
+        origin is None
+        or origin.session_id != current_run.session_id
+        or current_task.project_id != current_run.project_id
+        or current_task.conversation_id != current_run.conversation_id
+    ):
+        raise _refused(
+            "task_input_authority_changed",
+            "The task no longer belongs to the active conversation session",
+        )
+    current = (
+        db.query(Artifact)
+        .filter(Artifact.id == artifact.id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    from ...execution.admission import require_live_claim_at_db_clock
+
+    require_live_claim_at_db_clock(db, claim)
     if (
         current_run.project_id != run.project_id
         or current_run.conversation_id != run.conversation_id

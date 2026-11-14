@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,8 @@ from src.openship.chat.models import Conversation
 from src.openship.config import settings
 from src.openship.execution.admission import resolve_chat_inputs
 from src.openship.execution.publication import ToolPublicationError
-from src.openship.runs.models import Run
+from src.openship.runs.models import Run, RunJob
+from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
 from src.openship.runs.tasks.inputs import bind_task_input
 from src.openship.runs.tasks.models import (
@@ -29,6 +31,20 @@ def _v6_task(lane: Lane, monkeypatch) -> TaskRecord:
     monkeypatch.setattr(settings, "artifact_root", lane.store.root)
     monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
     lane.run.graph_version = 6
+    lane.run.kind = "chat"
+    session = ConversationSession(
+        conversation_id=lane.conversation.id,
+        project_id=lane.project.id,
+        epoch=1,
+        graph_version=6,
+        state_version=1,
+        owner_run_id=lane.run.id,
+        owner_fence=lane.claim.fence,
+        status="active",
+    )
+    lane.db.add(session)
+    lane.db.flush()
+    lane.run.session_id = session.id
     task = TaskRecord(
         run_id=lane.run.id,
         project_id=lane.project.id,
@@ -114,28 +130,7 @@ def test_prior_run_workspace_read_can_bind_exact_file(tmp_path, monkeypatch):
         with lane.context().session_factory() as fresh:
             reloaded = fresh.get(TaskInputBinding, binding.id)
             assert reloaded.artifact == ref
-        assert resolve_chat_inputs(
-            lane.db,
-            claim=lane.claim,
-            requested_ids=(artifact.id,),
-            selected=(),
-            step_id="analyze",
-        ) == (ref,)
-        with pytest.raises(HTTPException) as wrong_step:
-            resolve_chat_inputs(
-                lane.db,
-                claim=lane.claim,
-                requested_ids=(artifact.id,),
-                selected=(),
-                step_id="another-step",
-            )
-        assert wrong_step.value.detail["error"]["code"] == "tool_input_unavailable"
-        with lane.context().session_factory() as fresh:
-            incomplete = fresh.get(TaskInputBinding, binding.id)
-            incomplete.artifact_size_bytes = None
-            fresh.commit()
-        lane.db.expire_all()
-        with pytest.raises(HTTPException) as incomplete_reference:
+        with pytest.raises(HTTPException) as staging_refused:
             resolve_chat_inputs(
                 lane.db,
                 claim=lane.claim,
@@ -143,22 +138,9 @@ def test_prior_run_workspace_read_can_bind_exact_file(tmp_path, monkeypatch):
                 selected=(),
                 step_id="analyze",
             )
-        assert incomplete_reference.value.detail["error"]["code"] == "tool_input_unavailable"
-        with lane.context().session_factory() as fresh:
-            complete = fresh.get(TaskInputBinding, binding.id)
-            complete.artifact_size_bytes = ref.size_bytes
-            complete.artifact_media_type = "application/json"
-            fresh.commit()
-        lane.db.expire_all()
-        with pytest.raises(HTTPException) as changed_reference:
-            resolve_chat_inputs(
-                lane.db,
-                claim=lane.claim,
-                requested_ids=(artifact.id,),
-                selected=(),
-                step_id="analyze",
-            )
-        assert changed_reference.value.detail["error"]["code"] == "tool_input_unavailable"
+        assert staging_refused.value.detail["error"]["code"] == (
+            "task_input_authority_unavailable"
+        )
         with lane.store.open_verified(artifact) as stream:
             assert stream.read() == content
     finally:
@@ -190,7 +172,9 @@ def test_listing_name_grants_no_input_or_source_authority(tmp_path, monkeypatch)
             resolve_chat_inputs(
                 lane.db, claim=lane.claim, requested_ids=(artifact.id,), selected=()
             )
-        assert execute_refused.value.detail["error"]["code"] == "tool_input_unavailable"
+        assert execute_refused.value.detail["error"]["code"] == (
+            "task_input_authority_unavailable"
+        )
     finally:
         lane.db.close()
 
@@ -224,7 +208,146 @@ def test_binding_requires_a_step_in_the_current_validated_plan(tmp_path, monkeyp
         lane.db.close()
 
 
-def test_dispatch_revalidates_current_plan_after_binding(tmp_path, monkeypatch):
+def test_binding_rejects_plan_record_from_another_run(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"candidate")
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        plan_row = lane.db.query(TaskPlanRecord).filter_by(task_id=task.id).one()
+        plan_row.run_id = _prior_run(lane).id
+        lane.db.commit()
+
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+
+        assert refused.value.detail["error"]["code"] == "task_input_step_unapproved"
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+    finally:
+        lane.db.close()
+
+
+def test_binding_rejects_non_chat_graph_six_run(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        lane.run.kind = "tool"
+        artifact = lane.store_artifact(b"candidate")
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+
+        assert refused.value.detail["error"]["code"] == "task_input_scope_mismatch"
+    finally:
+        lane.db.close()
+
+
+def test_binding_rechecks_plan_after_artifact_io(tmp_path, monkeypatch):
+    from src.openship.runs.tasks import inputs
+
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"candidate")
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        verify = inputs._verify_artifact_bytes
+
+        def revoke_plan(row, reference):
+            verify(row, reference)
+            plan = lane.db.query(TaskPlanRecord).filter_by(task_id=task.id).one()
+            plan.status = "proposed"
+            lane.db.commit()
+
+        monkeypatch.setattr(inputs, "_verify_artifact_bytes", revoke_plan)
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+
+        assert refused.value.detail["error"]["code"] == "task_input_step_unapproved"
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+    finally:
+        lane.db.close()
+
+
+def test_binding_rechecks_database_lease_after_artifact_io(tmp_path, monkeypatch):
+    from src.openship.runs.tasks import inputs
+
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"candidate")
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        verify = inputs._verify_artifact_bytes
+
+        def expire_lease(row, reference):
+            verify(row, reference)
+            job = lane.db.query(RunJob).filter_by(run_id=lane.run.id).one()
+            job.lease_until = datetime.now(UTC).replace(tzinfo=None)
+            lane.db.commit()
+
+        monkeypatch.setattr(inputs, "_verify_artifact_bytes", expire_lease)
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+
+        assert refused.value.detail["error"]["code"] == "task_input_authority_changed"
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+    finally:
+        lane.db.close()
+
+
+def test_admission_refuses_binding_without_durable_session_pins(tmp_path, monkeypatch):
     lane = Lane(tmp_path)
     try:
         task = _v6_task(lane, monkeypatch)
@@ -257,7 +380,63 @@ def test_dispatch_revalidates_current_plan_after_binding(tmp_path, monkeypatch):
                 step_id="analyze",
             )
 
-        assert refused.value.detail["error"]["code"] == "task_input_step_unapproved"
+        assert refused.value.detail["error"]["code"] == (
+            "task_input_authority_unavailable"
+        )
+    finally:
+        lane.db.close()
+
+
+def test_sandbox_staging_fails_closed_without_pinned_task_authority(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        _v6_task(lane, monkeypatch)
+        source = lane.store_artifact(b"source bytes")
+        candidate = lane.store_artifact(b"candidate data")
+        request = SimpleNamespace(
+            root_run_id=lane.run.id,
+            source=ArtifactRef(
+                id=source.id,
+                sha256=source.sha256,
+                size_bytes=source.size_bytes,
+                media_type=source.media_type,
+            ),
+            inputs=(
+                SimpleNamespace(
+                    alias="data",
+                    artifact=ArtifactRef(
+                        id=candidate.id,
+                        sha256=candidate.sha256,
+                        size_bytes=candidate.size_bytes,
+                        media_type=candidate.media_type,
+                    ),
+                ),
+            ),
+        )
+
+        with pytest.raises(ToolPublicationError) as refused:
+            prepare_execution(
+                lane.db, claim=lane.claim, request=request, store=lane.store
+            )
+
+        assert refused.value.code == "task_input_authority_unavailable"
+    finally:
+        lane.db.close()
+
+
+def test_sandbox_staging_reports_disabled_v6_gate(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        _v6_task(lane, monkeypatch)
+        monkeypatch.setattr(settings, "planning_v2_enabled", False)
+        request = SimpleNamespace(root_run_id=lane.run.id, source=None, inputs=())
+
+        with pytest.raises(ToolPublicationError) as refused:
+            prepare_execution(
+                lane.db, claim=lane.claim, request=request, store=lane.store
+            )
+
+        assert refused.value.code == "planning_v2_disabled"
     finally:
         lane.db.close()
 
@@ -309,14 +488,11 @@ def test_missing_or_changed_bytes_blocks_only_current_work(tmp_path, monkeypatch
         )
         if change == "pruned":
             artifact.status = "unavailable"
-            expected_code = "task_input_unavailable"
         elif change == "missing":
             (lane.store.root / artifact.relative_storage_key).unlink()
-            expected_code = "task_input_bytes_unavailable"
         else:
             path = lane.store.root / artifact.relative_storage_key
             path.write_bytes(b"altered evidence")
-            expected_code = "task_input_digest_changed"
         lane.db.commit()
 
         if change == "pruned":
@@ -325,7 +501,9 @@ def test_missing_or_changed_bytes_blocks_only_current_work(tmp_path, monkeypatch
                     lane.db, claim=lane.claim, requested_ids=(artifact.id,),
                     selected=(), step_id="analyze",
                 )
-            assert refused.value.detail["error"]["code"] == expected_code
+            assert refused.value.detail["error"]["code"] == (
+                "task_input_authority_unavailable"
+            )
         else:
             source = lane.store_artifact(b"valid source")
             request = SimpleNamespace(
@@ -342,7 +520,7 @@ def test_missing_or_changed_bytes_blocks_only_current_work(tmp_path, monkeypatch
                 prepare_execution(
                     lane.db, claim=lane.claim, request=request, store=lane.store
                 )
-            assert refused.value.code == expected_code
+            assert refused.value.code == "task_input_authority_unavailable"
         assert lane.db.get(TaskRecord, task.id).status == "unknown"
         assert lane.db.get(TaskInputBinding, binding.id) is not None
         assert lane.db.get(Conversation, lane.conversation.id) is not None
@@ -380,13 +558,17 @@ def test_foreign_scope_and_duplicate_names_do_not_alias(tmp_path, monkeypatch):
         )
         assert first_binding.artifact_id != second_binding.artifact_id
         assert first_binding.artifact_sha256 != second_binding.artifact_sha256
-        assert resolve_chat_inputs(
-            lane.db,
-            claim=lane.claim,
-            requested_ids=(first.id, second.id),
-            selected=(),
-            step_id="analyze",
-        ) == (first_ref, second_ref)
+        with pytest.raises(HTTPException) as refused:
+            resolve_chat_inputs(
+                lane.db,
+                claim=lane.claim,
+                requested_ids=(first.id, second.id),
+                selected=(),
+                step_id="analyze",
+            )
+        assert refused.value.detail["error"]["code"] == (
+            "task_input_authority_unavailable"
+        )
 
         other_conversation = Conversation(
             user_id=lane.user.id, project_id=lane.project.id, title="other"

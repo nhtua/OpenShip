@@ -31,7 +31,6 @@ from ..chat.models import Conversation
 from ..config import settings
 from ..runs.models import Run, RunJob
 from ..runs.queue import Claim
-from ..runs.tasks.models import TaskInputBinding
 from ..runs.tasks.v6_state import task_for_run
 from .errors import CapabilityError
 from .models import ExecutionSlot, ToolOperation
@@ -119,99 +118,60 @@ def resolve_chat_inputs(
     """Authorize submission-pinned inputs or committed outputs of this exact run."""
     run = require_live_claim(db, claim, lock=True)
     selected_by_id = {item.id: item for item in selected}
-    task = task_for_run(db, run.id) if run.graph_version == 6 else None
-    v6_bindings_enabled = task is not None and settings.planning_v2_enabled
     result = []
     for artifact_id in requested_ids:
+        pinned = selected_by_id.get(artifact_id)
+        if pinned is None and run.graph_version == 6:
+            if not settings.planning_v2_enabled:
+                raise _refused(
+                    409,
+                    "planning_v2_disabled",
+                    "Planning v2 task inputs are disabled",
+                )
+            raise _refused(
+                409,
+                "task_input_authority_unavailable",
+                "Task input admission is unavailable until durable task/session pins are supported",
+            )
         query = db.query(Artifact).filter(
             Artifact.id == artifact_id,
             Artifact.project_id == run.project_id,
             Artifact.conversation_id == run.conversation_id,
         )
-        if not v6_bindings_enabled:
+        if run.graph_version != 6:
             query = query.filter(Artifact.status == "ready").with_for_update()
         row = query.first()
         if row is None:
             raise _refused(409, "tool_input_unavailable", "A selected tool input is no longer available")
         actual = ArtifactRef(id=row.id, sha256=row.sha256, size_bytes=row.size_bytes,
                              media_type=row.media_type)
-        pinned = selected_by_id.get(artifact_id)
         if pinned is not None:
             authorized = pinned == actual and row.status == "ready"
         else:
-            binding = None
-            if v6_bindings_enabled:
-                binding = (
-                    db.query(TaskInputBinding)
-                    .filter(
-                        TaskInputBinding.task_id == task.id,
-                        TaskInputBinding.plan_revision == task.current_revision,
-                        TaskInputBinding.step_id == step_id,
-                        TaskInputBinding.artifact_id == artifact_id,
-                        TaskInputBinding.purpose == "data",
-                    )
-                    .first()
-                )
-            if binding is not None:
-                from ..runs.tasks.inputs import require_current_plan_step
-
-                require_current_plan_step(
-                    db,
-                    task=task,
-                    plan_revision=binding.plan_revision,
-                    step_id=binding.step_id,
-                )
-                if row.status != "ready":
-                    raise _refused(
-                        409,
-                        "task_input_unavailable",
-                        "The exact task input is no longer available",
-                    )
+            producer = db.query(ToolOperation).filter(
+                ToolOperation.id == row.originating_operation_id,
+                ToolOperation.run_id == run.id, ToolOperation.status == "succeeded",
+                ToolOperation.project_id == run.project_id,
+                ToolOperation.conversation_id == run.conversation_id,
+            ).first()
+            try:
+                output_ids = json.loads(producer.output_artifact_ids) if producer else []
+                result_data = json.loads(producer.result_json) if producer else {}
+                candidates = []
+                if isinstance(result_data, dict):
+                    candidates.append(result_data.get("artifact"))
+                    outputs = result_data.get("outputs")
+                    if isinstance(outputs, dict):
+                        candidates.extend(outputs.values())
                 authorized = (
-                    binding.artifact_sha256 == actual.sha256
-                    and binding.artifact_size_bytes is not None
-                    and binding.artifact_size_bytes == actual.size_bytes
-                    and binding.artifact_media_type is not None
-                    and binding.artifact_media_type == actual.media_type
+                    row.originating_run_id == run.id and isinstance(output_ids, list)
+                    and str(artifact_id) in output_ids
+                    and hashlib.sha256(producer.result_json.encode("utf-8")).hexdigest()
+                    == producer.result_digest
+                    and actual.model_dump(mode="json") in candidates
                 )
-                authorized = (
-                    authorized
-                    and binding.producer_run_id == row.originating_run_id
-                )
-                if authorized and row.originating_run_id is not None:
-                    producer = db.query(Run).filter(
-                        Run.id == row.originating_run_id,
-                        Run.project_id == run.project_id,
-                        Run.conversation_id == run.conversation_id,
-                    ).first()
-                    authorized = producer is not None
-            else:
+            except (TypeError, ValueError):
                 authorized = False
-            if not v6_bindings_enabled:
-                producer = db.query(ToolOperation).filter(
-                    ToolOperation.id == row.originating_operation_id,
-                    ToolOperation.run_id == run.id, ToolOperation.status == "succeeded",
-                    ToolOperation.project_id == run.project_id,
-                    ToolOperation.conversation_id == run.conversation_id,
-                ).first()
-                try:
-                    output_ids = json.loads(producer.output_artifact_ids) if producer else []
-                    result_data = json.loads(producer.result_json) if producer else {}
-                    candidates = []
-                    if isinstance(result_data, dict):
-                        candidates.append(result_data.get("artifact"))
-                        outputs = result_data.get("outputs")
-                        if isinstance(outputs, dict):
-                            candidates.extend(outputs.values())
-                    authorized = (
-                        row.originating_run_id == run.id and isinstance(output_ids, list)
-                        and str(artifact_id) in output_ids
-                        and hashlib.sha256(producer.result_json.encode("utf-8")).hexdigest()
-                        == producer.result_digest
-                        and actual.model_dump(mode="json") in candidates
-                    )
-                except (TypeError, ValueError):
-                    authorized = False
         if not authorized:
             raise _refused(409, "tool_input_unavailable", "A selected tool input is no longer available")
         result.append(actual)

@@ -104,6 +104,8 @@ _ERROR_MESSAGES = {
     "task_input_unavailable": "A bound task input is no longer available.",
     "task_input_bytes_unavailable": "The stored bytes for a bound task input are unavailable.",
     "task_input_digest_changed": "A bound task input no longer matches its approved digest.",
+    "task_input_authority_unavailable": "Task inputs are not authorized for sandbox staging.",
+    "planning_v2_disabled": "Planning v2 task inputs are disabled.",
     "lease_lost": "The active run was interrupted before the result could be published.",
     "execution_interrupted": "The tool execution was interrupted and will not be repeated automatically.",
 }

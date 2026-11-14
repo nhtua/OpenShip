@@ -270,7 +270,11 @@ def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> Prepare
     run = db.query(Run).filter(Run.id == request.root_run_id).first()
     if run is None:
         raise ToolPublicationError("execution_interrupted")
-    task_input_errors = run.graph_version == 6 and settings.planning_v2_enabled
+    if run.graph_version == 6:
+        if not settings.planning_v2_enabled:
+            raise ToolPublicationError("planning_v2_disabled")
+        raise ToolPublicationError("task_input_authority_unavailable")
+    task_input_errors = False
 
     def load(ref: ArtifactRef, *, task_input: bool = False) -> bytes:
         row = db.query(Artifact).filter(Artifact.id == ref.id).first()
