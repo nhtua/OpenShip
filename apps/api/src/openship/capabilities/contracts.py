@@ -19,6 +19,7 @@ from src.openship.artifacts.contracts import ArtifactRef
 
 if TYPE_CHECKING:
     from src.openship.runs.tasks.contracts import ExecutionConfigV5
+    from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
 
 TOOL_ID_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
 SHA256_PATTERN = r"^[0-9a-f]{64}$"
@@ -327,6 +328,7 @@ ExecutionConfigLike: TypeAlias = Union[
     ExecutionConfigV3,
     ExecutionConfigV4,
     "ExecutionConfigV5",
+    "ExecutionConfigV6",
 ]
 
 
@@ -349,6 +351,10 @@ def decode_execution_config(
         from src.openship.runs.tasks.contracts import ExecutionConfigV5
 
         return ExecutionConfigV5.model_validate_json(encoded)
+    if version == 6:
+        from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+
+        return ExecutionConfigV6.model_validate_json(encoded)
     raise ValueError("unsupported execution configuration version")
 
 
@@ -358,6 +364,10 @@ def __getattr__(name: str) -> Any:
         from src.openship.runs.tasks.contracts import ExecutionConfigV5
 
         return ExecutionConfigV5
+    if name == "ExecutionConfigV6":
+        from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+
+        return ExecutionConfigV6
     raise AttributeError(name)
 
 
