@@ -33,7 +33,9 @@ def _failed_report(*, available=True):
 
 
 def test_failed_report_codec_replays_versioned_evidence():
-    report = _failed_report()
+    report = _failed_report().model_copy(update={
+        "evidence_refs": ("artifact:chart-7",),
+    })
     encoded = encode_python_report(report)
     restored = decode_python_report(encoded)
 
@@ -41,6 +43,7 @@ def test_failed_report_codec_replays_versioned_evidence():
     assert restored.outcome == "python_exception"
     assert restored.diagnostics.exception_type == "KeyError"
     assert restored.source_digest == report.source_digest
+    assert restored.evidence_refs == ("artifact:chart-7",)
 
 
 def test_incomplete_diagnostics_cannot_be_encoded_or_decoded():
@@ -64,6 +67,33 @@ def test_encode_revalidates_mutated_report_invariants():
 
     with pytest.raises(ValueError, match="invalid Python execution report"):
         encode_python_report(invalid)
+
+
+def test_encode_invalid_copied_report_never_warns_or_retains_secret(recwarn):
+    secret = "RAW_SECRET=synthetic-secret"
+    invalid = _failed_report().model_copy(update={"exit_code": secret})
+
+    with pytest.raises(ValueError, match="invalid Python execution report") as failure:
+        encode_python_report(invalid)
+
+    assert not recwarn
+    _assert_secret_absent_from_exception_graph(failure.value, secret)
+
+
+def _assert_secret_absent_from_exception_graph(error, secret):
+    pending = [error]
+    visited = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        assert secret not in repr(current.args)
+        assert secret not in str(current)
+        pending.extend(
+            linked for linked in (current.__cause__, current.__context__)
+            if linked is not None
+        )
 
 
 @pytest.mark.parametrize("available", [True, False])
@@ -125,8 +155,7 @@ def test_decoder_bounds_utf8_input_before_json_parsing():
 def test_invalid_input_errors_do_not_expose_payload_or_chain(payload):
     with pytest.raises(ValueError, match="invalid Python execution report") as failure:
         decode_python_report(payload)
-    assert failure.value.__cause__ is None
-    assert "RAW_SECRET" not in str(failure.value)
+    _assert_secret_absent_from_exception_graph(failure.value, "RAW_SECRET")
     assert "RAW_SECRET" not in "".join(traceback.format_exception(failure.value))
 
 

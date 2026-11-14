@@ -8,6 +8,7 @@ import json
 from typing import Any
 
 from pydantic import ValidationError
+from pydantic_core import PydanticSerializationError
 
 from src.openship.sandboxes.reports import PythonExecutionReportV1
 
@@ -17,6 +18,15 @@ _SAFE_FINDINGS = frozenset({
     "output listing exceeded limit",
     "unexpected output file",
 })
+_INVALID_REPORT_ERRORS = (
+    ValidationError,
+    PydanticSerializationError,
+    TypeError,
+    ValueError,
+    UnicodeError,
+    RecursionError,
+    OverflowError,
+)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -49,7 +59,7 @@ def encode_python_report(report: PythonExecutionReportV1) -> str:
     """Serialize a valid report; caller remains responsible for redaction provenance."""
     try:
         encoded = json.dumps(
-            report.model_dump(mode="json"),
+            report.model_dump(mode="json", warnings="error"),
             ensure_ascii=False,
             separators=(",", ":"),
             sort_keys=True,
@@ -59,8 +69,12 @@ def encode_python_report(report: PythonExecutionReportV1) -> str:
         # model_copy(update=...) bypasses Pydantic validation; use the decoder
         # as the single validation boundary for serialized data.
         decode_python_report(encoded)
-    except (ValidationError, TypeError, ValueError, UnicodeError, RecursionError, OverflowError):
-        raise ValueError("invalid Python execution report") from None
+    except _INVALID_REPORT_ERRORS:
+        invalid = True
+    else:
+        invalid = False
+    if invalid:
+        raise ValueError("invalid Python execution report")
     return encoded
 
 
@@ -77,6 +91,11 @@ def decode_python_report(encoded: str) -> PythonExecutionReportV1:
             raise ValueError("unsupported schema version")
         report = PythonExecutionReportV1.model_validate_json(encoded)
         _validate_diagnostic_availability(report)
-    except (ValidationError, TypeError, ValueError, UnicodeError, RecursionError, OverflowError):
-        raise ValueError("invalid Python execution report") from None
+    except _INVALID_REPORT_ERRORS:
+        invalid = True
+        report = None
+    else:
+        invalid = False
+    if invalid:
+        raise ValueError("invalid Python execution report")
     return report

@@ -100,3 +100,57 @@ validated and retained independently of diagnostic availability.
 - Tasks 7, 9, and 10 remain partial/open. No full-suite qualification is
   claimed; the previously recorded full suite had 2399 passed, 143 skipped,
   3 failed, and 60 errors with causes unqualified.
+
+## Fix round 2 — exception isolation and identity trust boundary
+
+Independent RED reproduced both exception-channel findings. An invalid
+`model_copy(update=...)` exit code emitted Pydantic's
+`PydanticSerializationUnexpectedValue` warning with the synthetic
+`RAW_SECRET=synthetic-secret`; decode errors raised `ValueError` with
+`ValidationError` still reachable through `__context__`, including the raw
+sentinel in Pydantic's rendered error text.
+
+Encoding now asks Pydantic to treat serializer mismatches as errors rather
+than emitting warnings. Encode and decode catch only expected validation,
+serialization, parse, Unicode, recursion, and numeric failures, leave the
+exception handler, then raise the sanitized public error with no cause or
+context. Regression tests inspect warning capture and recursively inspect
+exception args, string representations, `__cause__`, `__context__`, and
+formatted traceback for the sentinel. The no-warning behavior is local to
+Pydantic's serialization call; no process-wide warning filter is changed.
+
+The identity/reference review found a limit the isolated codec cannot close
+safely: UUID authority fields and the source digest have syntax/shape
+validation, but `step_id` is only bounded text and `evidence_refs` are
+syntactically constrained identifiers, not provenance-authorized references.
+Identifiers can still be arbitrary sensitive-looking text while matching the
+contract. The codec must not claim general raw-text/secret detection or
+authorization. Production publication must validate these fields against
+trusted task/source lineage and authorized evidence before persistence or
+projection, and fail closed until that integration exists. This round retains
+valid identifier behavior (including `artifact:chart-7`) and does not invent a
+new identifier grammar.
+
+### Exact RED/GREEN and verification
+
+- RED, from `apps/api`:
+  `uv run pytest -q tests/test_python_failed_publication.py::test_encode_invalid_copied_report_never_warns_or_retains_secret tests/test_python_failed_publication.py::test_invalid_input_errors_do_not_expose_payload_or_chain`
+  — **2 failed, 2 passed**. The invalid encode emitted a warning; decode's
+  `__context__` included the sentinel. The other malformed inputs had no
+  sentinel-bearing exception state.
+- GREEN same command — **4 passed**, one pre-existing SQLAlchemy deprecation
+  warning.
+- Existing valid-reference roundtrip:
+  `uv run pytest -q tests/test_python_failed_publication.py::test_failed_report_codec_replays_versioned_evidence`
+  — **1 passed**, one pre-existing SQLAlchemy deprecation warning.
+- Full focused lane, from `apps/api`:
+  `uv run pytest -q tests/test_python_failed_publication.py tests/test_python_execution_reports.py tests/test_sandbox_diagnostics.py tests/sandboxes/test_client.py tests/sandboxes/test_tool.py tests/sandboxes/test_python_tool.py`
+  — **200 passed**, one pre-existing SQLAlchemy deprecation warning.
+- `uv run ruff check src/openship/execution/python_publication.py tests/test_python_failed_publication.py`
+  — **All checks passed**; `git diff --check` — **clean**.
+- Normal commit hooks — pending commit.
+
+Open risk: syntactically valid but externally supplied task/evidence identity
+strings remain untrusted by the codec alone. No durable publisher is wired,
+so this is an explicit production publication gate, not an assertion that the
+codec sanitized or authorized those values.
