@@ -263,6 +263,94 @@ def test_planning044_upgrades_populated_postgres_043_schema(tmp_path):
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one() == "planning044"
+
+        task_id = "50000000-0000-0000-0000-000000000001"
+        owner_run_id = "60000000-0000-0000-0000-000000000001"
+        with lane_engine.begin() as connection:
+            connection.execute(
+                text("INSERT INTO runs VALUES (:run_id)"), {"run_id": owner_run_id}
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO task_work_reservations "
+                    "(id, task_id, reservation_key, charge_json, run_id) "
+                    "VALUES (:id, :task_id, 'pg-owned-key', '{}', :run_id)"
+                ),
+                {
+                    "id": "70000000-0000-0000-0000-000000000001",
+                    "task_id": task_id,
+                    "run_id": owner_run_id,
+                },
+            )
+            connection.execute(
+                text(
+                    "UPDATE task_allowances SET active_started_at=clock_timestamp(), "
+                    "active_deadline_at=clock_timestamp() + interval '1 minute', "
+                    "active_run_id=:run_id, active_fence=1 WHERE task_id=:task_id"
+                ),
+                {"run_id": owner_run_id, "task_id": task_id},
+            )
+
+        def downgrade_to_043():
+            return subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "alembic",
+                    "-c",
+                    str(ini),
+                    "downgrade",
+                    "planning043",
+                ],
+                cwd=api_root,
+                env={**os.environ, "PYTHONPATH": f"{api_root / 'src'}:{api_root}"},
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+
+        refused_reservation = downgrade_to_043()
+        assert refused_reservation.returncode != 0
+        assert "run-scoped reservations exist" in refused_reservation.stderr
+        with lane_engine.begin() as connection:
+            assert connection.execute(
+                text("SELECT COUNT(*) FROM task_work_reservations")
+            ).scalar_one() == 1
+            active_owner = connection.execute(
+                text(
+                    "SELECT active_run_id, active_fence FROM task_allowances "
+                    "WHERE task_id=:task_id"
+                ),
+                {"task_id": task_id},
+            ).one()
+            assert (str(active_owner.active_run_id), active_owner.active_fence) == (
+                owner_run_id,
+                1,
+            )
+            connection.execute(text("DELETE FROM task_work_reservations"))
+        refused_interval = downgrade_to_043()
+        assert refused_interval.returncode != 0
+        assert "fenced active intervals exist" in refused_interval.stderr
+        with lane_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE task_allowances SET active_started_at=NULL, "
+                    "active_deadline_at=NULL, active_run_id=NULL, active_fence=NULL "
+                    "WHERE task_id=:task_id"
+                ),
+                {"task_id": task_id},
+            )
+        reversed_migration = downgrade_to_043()
+        assert reversed_migration.returncode == 0, reversed_migration.stderr
+        with lane_engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT active_ms FROM task_allowances WHERE task_id=:task_id"),
+                {"task_id": task_id},
+            ).scalar_one() == 37
+            assert connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one() == "planning043"
     finally:
         if lane_engine is not None:
             lane_engine.dispose()
@@ -1033,30 +1121,68 @@ def test_backward_database_clock_does_not_clear_persisted_interval(
         assert row.active_ms == 0
 
 
-def test_expired_episode_deadline_does_not_persist_active_interval(allowance_pg):
+@pytest.mark.parametrize("allowance_exists", [False, True])
+def test_expired_episode_deadline_catch_and_commit_does_not_mutate_allowance(
+    allowance_pg, allowance_exists
+):
     with allowance_pg() as db:
         task, run, claim = _create_task_claim(
             db, worker="expired-episode-clock-worker"
         )
+        if allowance_exists:
+            allowance_row(db, task.id)
+            db.commit()
+            before = db.get(TaskAllowanceRecord, task.id)
+            before_state = (
+                before.base_json,
+                before.consumed_json,
+                before.reserved_json,
+                before.usage_json,
+                before.active_ms,
+                before.active_started_at,
+                before.active_deadline_at,
+                before.active_run_id,
+                before.active_fence,
+            )
+        else:
+            before_state = None
+        expired_at = db.execute(
+            text("SELECT clock_timestamp() - interval '1 second'")
+        ).scalar_one()
         run.execution_configuration = _pinned_v6_configuration(
             run.id,
             run.project_id,
             run.conversation_id,
             claim.user_id,
-            active_deadline_at=datetime.now(UTC) - timedelta(seconds=1),
+            active_deadline_at=expired_at,
         )
         db.commit()
-        with pytest.raises(ValueError, match="episode active deadline has expired"):
+        try:
             open_active_interval(
                 db,
                 claim=claim,
                 task_id=task.id,
                 now=datetime.now(UTC),
             )
-        db.rollback()
+        except ValueError as error:
+            assert str(error) == "episode active deadline has expired"
+        else:
+            pytest.fail("expired episode deadline was accepted")
+        # A caller may catch the refusal and commit unrelated outer work.
+        db.commit()
         row = db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one_or_none()
-        assert row is None or (
-            row.active_started_at is None
-            and row.active_deadline_at is None
-            and row.active_run_id is None
-        )
+        if not allowance_exists:
+            assert row is None
+        else:
+            assert row is not None
+            assert (
+                row.base_json,
+                row.consumed_json,
+                row.reserved_json,
+                row.usage_json,
+                row.active_ms,
+                row.active_started_at,
+                row.active_deadline_at,
+                row.active_run_id,
+                row.active_fence,
+            ) == before_state

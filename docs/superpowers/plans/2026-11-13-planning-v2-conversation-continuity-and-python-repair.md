@@ -40,7 +40,7 @@
 
 ## Status and execution order
 
-**Planning only:** repository surfaces and locked saver implementation inspected; no v6 implementation, database/service qualification or live acceptance is claimed.
+**Implementation in progress:** the allowance foundation and planning044 compatibility migration exist, but Task 12 remains open pending safe production active-time accounting and dispatch/usage integration. The v6 feature gate remains disabled; no production/service qualification or live acceptance is claimed.
 
 The subsystems form one acceptance journey rather than independent deliverables: continuity must survive the same repair/continuation/reload path. Keep one plan, with independently reviewable tasks and staged gates:
 
@@ -77,7 +77,7 @@ Do not rewrite `runs/task_graph.py` into v6 or change its historical transitions
 
 ### Additive migration sequence
 
-Current head is `inbox038`. Reserve the following sequence; if the base moves before execution, re-number the **new** files and update this table before implementation.
+The sequence was planned from `inbox038`; the current implementation head is `planning044`. Revisions 039–044 are present in this branch; future migration work begins at planning045. If the base moves, re-number only new files and update this table.
 
 | File under `apps/api/alembic/versions/` | Revision / parent | Contents |
 | --- | --- | --- |
@@ -86,7 +86,8 @@ Current head is `inbox038`. Reserve the following sequence; if the base moves be
 | `041_python_source_lineage.py` | `planning041` / `planning040` | Source series/versions, attempt source binding, diagnostic report reference/digest on operations. |
 | `042_harden_python_source_lineage.py` | `planning042` / `planning041` | Normalized immutable series mapping, ready-reference and parent-scope enforcement. |
 | `043_task_allowances.py` | `planning043` / `planning042` | Pinned task base, allowance revisions, grants, idempotent reservation indexes and active intervals. |
-| `044_task_continuation_decisions.py` | `planning044` / `planning043` | Versioned task-owned decisions/commands, origin/resuming run association and successor intent uniqueness. |
+| `044_task_allowance_clock_ownership.py` | `planning044` / `planning043` | Forward compatibility for committed planning043 variants; fenced clock ownership and run-scoped reservation identity. Refuses legacy rows whose owner provenance cannot be established. |
+| `045_task_continuation_decisions.py` | `planning045` / `planning044` | Versioned task-owned decisions/commands, origin/resuming run association and successor intent uniqueness. |
 
 Migrations add nullable/versioned fields without manufacturing v6 sessions or rewriting old snapshots. Widen CHECKs only conditionally for v6, preserving legacy attempt 1–3 semantics. Downgrade refuses when it would discard v6 data. Test fresh installation and populated upgrade from `inbox038` on SQLite and real PostgreSQL.
 
@@ -310,9 +311,9 @@ def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None: ...
 
 ### Task 12: Charge run and task allowances before dispatch
 
-**Dependencies:** 2, 5, 7. **Deliverable:** monotonic task-wide accounting, active-time waits and distinct limits.
+**Dependencies:** 2, 5, 7. **Deliverable:** task-wide accounting foundation and distinct limits. Production active-time admission remains blocked until elapsed time can be bounded by a monotonic runtime source and crash-recovery lifecycle; current database-wall-clock helpers are experimental and unwired.
 
-**Files:** Create migration 043, `runs/tasks/allowances.py`, `v6_clock.py`; modify `runs/budget.py`, `providers/runner.py`, execution-admission hooks, config; test `apps/api/tests/test_task_allowances_v6.py`, `test_task_active_time_v6.py`.
+**Files:** Create migration 043 and its compatibility successor 044, `runs/tasks/allowances.py`, `v6_clock.py`; modify `runs/budget.py`, `providers/runner.py`, execution-admission hooks, config; test `apps/api/tests/test_task_allowances_v6.py`, `test_task_active_time_v6.py`.
 
 **Interfaces:** `TaskBaseAllowance(steps=32, tool_calls=64, model_turns=128, generation_attempts=256, output_tokens=48000, active_ms=<pinned>)`; `AllowanceSnapshot` carries base/count/revision/usage/reservations/effective limits/hard caps. `evaluate_allowance(snapshot: AllowanceSnapshot, charge: WorkCharge) -> AllowanceAdmission` distinguishes allowed, episode, task and hard blockers. `reserve_task_work(db: Session, *, claim: Claim, task_id: UUID, reservation_key: str, charge: WorkCharge) -> WorkReservation`; `open_active_interval(db: Session, *, claim: Claim, task_id: UUID, now: datetime) -> datetime` returns the active deadline; `close_active_interval(db: Session, *, claim: Claim, task_id: UUID, now: datetime) -> None` charges once.
 
@@ -356,7 +357,9 @@ def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None: ...
 
 **Dependencies:** 2, 12–14. **Deliverable:** explicit independent grants, idempotency and guidance without dispatch.
 
-**Files:** Create migration 044, `runs/tasks/v6_decisions.py`; modify v6 contracts, task routes; test `apps/api/tests/test_task_decisions_v6.py`.
+**Migration dependency:** continuation decisions use `planning045` after the Task 12 ownership compatibility migration `planning044`.
+
+**Files:** Create migration 045, `runs/tasks/v6_decisions.py`; modify v6 contracts, task routes; test `apps/api/tests/test_task_decisions_v6.py`.
 
 **Interfaces:** the exact command/result/request types are defined in the API section above. `apply_task_decision_v2(db: Session, *, principal_id: UUID, task_id: UUID, command: TaskDecisionCommandV2, now: datetime) -> TaskDecisionResultV2`. Caller commits. `prepare_continuation_request(db: Session, *, task_id: UUID, originating_run_id: UUID, kind: Literal["execution_continuation","repair_cycle","combined_continuation"], now: datetime) -> TaskDecisionRequestV2` reads retained usage/evidence, allocates at most one current request and consumes no generation.
 

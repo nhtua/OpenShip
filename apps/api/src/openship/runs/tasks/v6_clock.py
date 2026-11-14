@@ -152,7 +152,7 @@ def _active_owner_is_live(db: Session, row) -> bool:
     )
 
 
-def open_active_interval(
+def _open_active_interval(
     db: Session, *, claim: Claim, task_id: UUID, now: datetime
 ) -> datetime:
     row, run = _row_for_claim(db, claim, task_id)
@@ -201,6 +201,19 @@ def open_active_interval(
     row.active_fence = claim.fence
     db.flush()
     return deadline
+
+
+def open_active_interval(
+    db: Session, *, claim: Claim, task_id: UUID, now: datetime
+) -> datetime:
+    """Open an interval atomically, rolling back allowance initialization on refusal.
+
+    Callers may catch a refusal and commit unrelated work in their transaction.
+    The savepoint ensures that a missing allowance row inserted during admission
+    does not survive an expired deadline or any other failed open.
+    """
+    with db.begin_nested():
+        return _open_active_interval(db, claim=claim, task_id=task_id, now=now)
 
 
 def close_active_interval(

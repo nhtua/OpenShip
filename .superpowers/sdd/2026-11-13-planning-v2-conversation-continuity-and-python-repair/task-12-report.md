@@ -108,3 +108,37 @@ Abandoned active intervals are conservatively recovered on the next fenced `open
 - `uv run ruff check` on all changed Python files and `git diff --check` —
   **passed**. No full all-lanes run was made; no production or end-to-end
   admission claim is made.
+
+## Fix round 3 — caller-caught expiry and migration lineage
+
+- Wrapped active interval opening in a savepoint. If the caller catches an
+  expired-deadline refusal and commits its outer transaction, a newly initialized
+  allowance row is rolled back; an existing allowance row remains byte/value
+  unchanged. The deadline is set from PostgreSQL `clock_timestamp()` in the
+  behavioral test.
+- PostgreSQL owned-schema migration coverage now proves planning044 downgrade
+  refuses populated run-scoped reservations and fenced intervals without
+  deleting data, then safely reverses the migration after those ownership rows
+  are explicitly resolved.
+- Reconciled the main plan and Task 12 brief: continuation decisions now use
+  planning045 after planning044. Task 12 remains open; active-time helpers remain
+  experimental/unwired, wall-clock rollback remains unresolved, and v6 remains
+  disabled.
+- RED: `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q
+  tests/integration/test_task_allowances_postgres.py::test_expired_episode_deadline_catch_and_commit_does_not_mutate_allowance`
+  — **1 failed, 1 passed**; missing allowance initialization survived the
+  caught refusal and caller commit.
+- GREEN: the same command — **2 passed**. PostgreSQL migration and full focused
+  regression results:
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q
+  tests/integration/test_task_allowances_postgres.py` — **18 passed**, including
+  PostgreSQL-clock expiry with caller commit and owned-schema downgrade refusals
+  for both reservations and fenced intervals, with data retained.
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q
+  tests/test_task_allowances_v6.py tests/test_task_active_time_v6.py
+  tests/integration/test_task_allowances_postgres.py tests/test_task_state.py
+  tests/test_task_v6_contracts.py tests/test_session_admission.py
+  tests/test_tool_run_commands.py tests/test_run_transcript.py`
+  — **136 passed**, one existing SQLAlchemy deprecation warning. Ruff and
+  `git diff --check` passed. Task 12 remains open; no monotonic-clock guarantee,
+  production wiring, or v6 enablement is claimed.
