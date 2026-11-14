@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from uuid import UUID
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ...chat.models import Message
+from ...execution.models import ToolOperation
 from ...providers.contracts import ChatMessage
-from ..models import RunTranscriptRecord
+from ..models import Run, RunTranscriptRecord
 from .models import ConversationSession, SessionEntry
 from .state import ConversationEntry, ConversationIntegrityError, EntryProvenance
 
@@ -35,6 +37,15 @@ def append_session_entry(
     )
     if session is None:
         raise ConversationIntegrityError(f"session {session_id} does not exist")
+    if (
+        db.query(SessionEntry.id)
+        .filter(
+            SessionEntry.session_id == session_id,
+            SessionEntry.stable_id == stable_id,
+        )
+        .first()
+    ):
+        raise ConversationIntegrityError(f"session entry stable ID {stable_id!r} already exists")
     last = (
         db.query(SessionEntry.sequence)
         .filter(SessionEntry.session_id == session_id)
@@ -49,8 +60,14 @@ def append_session_entry(
         reference_type=reference_type,
         reference_id=str(reference_id),
     )
-    db.add(row)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(row)
+            db.flush()
+    except IntegrityError as invalid:
+        raise ConversationIntegrityError(
+            f"session entry stable ID {stable_id!r} conflicts with an existing entry"
+        ) from invalid
     return row
 
 
@@ -67,7 +84,14 @@ def read_session_delta(
     replies represented by both stores are emitted once, preferring Message.
     """
     if after_sequence < -1 or through_sequence < after_sequence:
-        raise ValueError("invalid session sequence range")
+        raise ConversationIntegrityError("invalid session sequence range")
+    session = (
+        db.query(ConversationSession)
+        .filter(ConversationSession.id == session_id)
+        .one_or_none()
+    )
+    if session is None:
+        raise ConversationIntegrityError(f"session {session_id} does not exist")
     rows = (
         db.query(SessionEntry)
         .filter(
@@ -86,6 +110,10 @@ def read_session_delta(
                 message_row = db.query(Message).filter(Message.id == UUID(reference_id)).one_or_none()
                 if message_row is None:
                     raise ConversationIntegrityError(f"missing message reference {reference_id}")
+                if message_row.conversation_id != session.conversation_id:
+                    raise ConversationIntegrityError(
+                        f"message reference {reference_id} belongs to another conversation"
+                    )
                 message = ChatMessage(role=message_row.role, content=message_row.content)
                 run_id = message_row.run_id
             elif row.reference_type == "transcript":
@@ -96,12 +124,46 @@ def read_session_delta(
                 )
                 if transcript is None:
                     raise ConversationIntegrityError(f"missing transcript reference {reference_id}")
+                transcript_run = (
+                    db.query(Run).filter(Run.id == transcript.run_id).one_or_none()
+                )
+                if (
+                    transcript_run is None
+                    or transcript_run.conversation_id != session.conversation_id
+                ):
+                    raise ConversationIntegrityError(
+                        f"transcript reference {reference_id} belongs to another conversation"
+                    )
                 message = ChatMessage.model_validate_json(transcript.message_json)
                 run_id = transcript.run_id
             elif row.reference_type == "operation":
-                # Operation outcomes remain in their owning store and are not
-                # copied into conversation messages.
-                continue
+                operation_id = UUID(reference_id)
+                operation = (
+                    db.query(ToolOperation)
+                    .filter(ToolOperation.id == operation_id)
+                    .one_or_none()
+                )
+                operation_run = (
+                    db.query(Run).filter(Run.id == operation.run_id).one_or_none()
+                    if operation is not None else None
+                )
+                if operation is None:
+                    raise ConversationIntegrityError(
+                        f"missing operation reference {reference_id}"
+                    )
+                if (
+                    operation.conversation_id != session.conversation_id
+                    or operation_run is None
+                    or operation_run.conversation_id != session.conversation_id
+                ):
+                    raise ConversationIntegrityError(
+                        f"operation reference {reference_id} belongs to another conversation"
+                    )
+                # The operation is valid, but operation-only entries do not
+                # carry a message-bearing reference into conversation state.
+                raise ConversationIntegrityError(
+                    f"operation reference {reference_id} has no message-bearing reference"
+                )
             else:
                 raise ConversationIntegrityError(
                     f"unsupported reference type {row.reference_type!r}"
@@ -110,10 +172,36 @@ def read_session_delta(
             if message.role == "tool":
                 try:
                     payload = json.loads(message.content)
-                    if isinstance(payload, dict) and payload.get("operation_id"):
-                        op_id = UUID(str(payload["operation_id"]))
                 except (ValueError, TypeError):
-                    pass
+                    payload = None
+                if isinstance(payload, dict) and "operation_id" in payload:
+                    try:
+                        op_id = UUID(str(payload["operation_id"]))
+                    except (ValueError, TypeError, AttributeError) as invalid:
+                        raise ConversationIntegrityError(
+                            f"invalid operation_id in transcript reference {reference_id}"
+                        ) from invalid
+                    operation = (
+                        db.query(ToolOperation)
+                        .filter(ToolOperation.id == op_id)
+                        .one_or_none()
+                    )
+                    operation_run = (
+                        db.query(Run).filter(Run.id == operation.run_id).one_or_none()
+                        if operation is not None else None
+                    )
+                    if operation is None:
+                        raise ConversationIntegrityError(
+                            f"missing operation reference {op_id}"
+                        )
+                    if (
+                        operation.conversation_id != session.conversation_id
+                        or operation_run is None
+                        or operation_run.conversation_id != session.conversation_id
+                    ):
+                        raise ConversationIntegrityError(
+                            f"operation reference {op_id} belongs to another conversation"
+                        )
             provenance_kind = row.provenance
             kind = provenance_kind if provenance_kind in {
                 "message", "transcript", "operation", "historical"

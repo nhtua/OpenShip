@@ -12,7 +12,7 @@ from src.openship.runs.sessions.state import (
     ExecutionCursor,
     merge_entries,
 )
-from src.openship.runs.transcript import RunTranscriptEntry, paired_call_map
+from src.openship.runs.transcript import RunTranscriptEntry, _call_map, paired_call_map
 
 
 def _entry(sequence=0, content="hello", entry_id=None):
@@ -123,6 +123,30 @@ def test_complete_multi_call_pairing_tracks_each_result():
     assert paired[(run_id, 4, "a")][2] is True
     assert paired[(run_id, 4, "b")][0].endswith("call:1")
     assert paired[(run_id, 4, "b")][2] is True
+
+
+def test_tool_result_with_mismatched_name_does_not_resolve_call():
+    transcript = (
+        RunTranscriptEntry(
+            ordinal=0,
+            model_turn_ordinal=0,
+            message=ChatMessage(
+                role="assistant",
+                content="",
+                tool_calls=(ToolCall(provider_call_id="id", name="lookup", arguments={}),),
+            ),
+            created_at=datetime.now(UTC),
+        ),
+        RunTranscriptEntry(
+            ordinal=1,
+            model_turn_ordinal=0,
+            message=ChatMessage(
+                role="tool", name="other_tool", tool_call_id="id", content="result"
+            ),
+            created_at=datetime.now(UTC),
+        ),
+    )
+    assert _call_map(transcript)[(0, "id")][2] is False
 
 
 def test_state_rejects_provider_private_continuation():

@@ -70,7 +70,7 @@ def _call_map(entries: tuple[RunTranscriptEntry, ...]):
                 )
         elif message.role == "tool" and message.tool_call_id:
             key = (entry.model_turn_ordinal, message.tool_call_id)
-            if key in calls:
+            if key in calls and calls[key][1] == message.name:
                 logical_id, name, _ = calls[key]
                 calls[key] = (logical_id, name, True)
     return calls
