@@ -25,6 +25,7 @@ from src.openship.runs.tasks.allowances import (
     TaskAllowanceRecord,
     TaskWorkReservation,
     WorkCharge,
+    allowance_row,
     reserve_task_work,
 )
 from src.openship.runs.tasks.models import TaskRecord, TaskRunBinding
@@ -138,8 +139,18 @@ def test_two_runs_share_atomic_task_allowance_and_replay(allowance_pg):
         db.add(task)
         db.flush()
         db.commit()
+        init_barrier = threading.Barrier(2)
 
-        db.commit()
+        def initialize_allowance(_):
+            init_barrier.wait(timeout=5)
+            with allowance_pg() as worker_db:
+                allowance_row(worker_db, task.id)
+                worker_db.commit()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(initialize_allowance, range(2)))
+        assert db.query(TaskAllowanceRecord).filter_by(task_id=task.id).count() == 1
+
         barrier = threading.Barrier(2)
 
         def reserve(key: str, amount: int):

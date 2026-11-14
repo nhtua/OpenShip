@@ -8,7 +8,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from ...execution.admission import require_live_claim
-from .allowances import TaskAllowanceRecord, TaskBaseAllowance, active_deadline
+from .allowances import active_deadline, allowance_row
 from .v6_state import task_for_run
 
 
@@ -17,13 +17,7 @@ def _row_for_claim(db: Session, claim, task_id: UUID):
     task = task_for_run(db, run.id)
     if run.graph_version != 6 or task is None or task.id != task_id:
         raise ValueError("task allowance is unavailable for this run")
-    row = db.query(TaskAllowanceRecord).filter_by(task_id=task_id).with_for_update().one_or_none()
-    if row is None:
-        base = TaskBaseAllowance()
-        row = TaskAllowanceRecord(task_id=task_id, base_json=__import__("json").dumps(base.__dict__, sort_keys=True))
-        db.add(row)
-        db.flush()
-    return row
+    return allowance_row(db, task_id)
 
 
 def open_active_interval(db: Session, *, claim, task_id: UUID, now: datetime) -> datetime:

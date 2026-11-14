@@ -133,6 +133,42 @@ def _json(value: str | None) -> dict:
     return result
 
 
+def allowance_row(db: Session, task_id: uuid.UUID) -> TaskAllowanceRecord:
+    """Get or initialize the shared row without racing first-use inserts."""
+    base = TaskBaseAllowance()
+    values = {
+        "task_id": task_id,
+        "base_json": json.dumps(base.__dict__, sort_keys=True),
+    }
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+
+        db.execute(
+            insert(TaskAllowanceRecord)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=["task_id"])
+        )
+    elif dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert
+
+        db.execute(
+            insert(TaskAllowanceRecord)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=["task_id"])
+        )
+    else:
+        if db.get(TaskAllowanceRecord, task_id) is None:
+            db.add(TaskAllowanceRecord(**values))
+            db.flush()
+    return (
+        db.query(TaskAllowanceRecord)
+        .filter_by(task_id=task_id)
+        .with_for_update()
+        .one()
+    )
+
+
 def reserve_task_work(
     db: Session, *, claim, task_id: uuid.UUID, reservation_key: str, charge: WorkCharge
 ) -> WorkReservation:
@@ -143,12 +179,7 @@ def reserve_task_work(
     if not reservation_key or len(reservation_key) > 192:
         raise ValueError("reservation key must be non-empty and at most 192 characters")
     values = charge.values()
-    row = db.query(TaskAllowanceRecord).filter_by(task_id=task_id).with_for_update().one_or_none()
-    if row is None:
-        base = TaskBaseAllowance()
-        row = TaskAllowanceRecord(task_id=task_id, base_json=json.dumps(base.__dict__, sort_keys=True))
-        db.add(row)
-        db.flush()
+    row = allowance_row(db, task_id)
     existing = db.query(TaskWorkReservation).filter_by(
         task_id=task_id, reservation_key=reservation_key
     ).one_or_none()
