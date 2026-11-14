@@ -1,4 +1,11 @@
-"""Transactionally guarded LangGraph PostgreSQL checkpoint saver."""
+"""Fenced PostgreSQL saver for one live conversation session.
+
+Receipt encoding uses the existing schema: checkpoint receipts have an empty
+``write_digest`` and their payload digest in ``checkpoint_digest``. Pending
+write receipts put the writes-content digest in ``write_digest`` and the
+identity digest (task ID, task path, target checkpoint, sorted channels) in
+``checkpoint_digest``. ``accepted_head_id`` references the accepting receipt.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +15,7 @@ import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
+from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
@@ -29,49 +37,106 @@ class OwnershipError(RuntimeError):
 
 
 class GuardedPostgresSaver(PostgresSaver):
-    """Maintained PostgreSQL codecs/SQL with strict owner-checked transactions."""
+    """Maintained saver SQL/codecs inside ownership-checked transactions.
+
+    The caller owns the connection lifecycle. The connection must be open and
+    use autocommit; each saver mutation establishes its own explicit transaction.
+    """
 
     def __init__(self, conn: Connection, *, owner: SessionOwner) -> None:
+        if conn.autocommit is not True:
+            raise ValueError("GuardedPostgresSaver requires a connection with autocommit=True")
         super().__init__(conn)
         self.owner = owner
         self._guard_lock = threading.RLock()
         self._active_cursor: Cursor[DictRow] | None = None
+        self._write_intent = False
 
     @contextmanager
     def _cursor(self, *, pipeline: bool = False) -> Iterator[Cursor[DictRow]]:
-        # Superclass put()/put_writes() acquire their own cursor. Reuse this
-        # cursor while our explicit outer transaction is active.
+        if pipeline and not self._write_intent:
+            raise OwnershipError("pipeline cursor requires a guarded write intent")
         if self._active_cursor is not None:
             yield self._active_cursor
             return
+        if pipeline:
+            raise OwnershipError("pipeline cursor requires an active guarded transaction")
         with self.lock, self.conn.cursor(binary=True, row_factory=dict_row) as cur:
             yield cur
 
     def _validate_owner(self, cur: Cursor[DictRow]) -> None:
+        # Lock each row sequentially to honor conversation -> project -> session
+        # -> run -> run_job, matching the application's admission/archive paths.
+        cur.execute(
+            "SELECT conversation_id, project_id FROM conversation_sessions WHERE id = %s",
+            (self.owner.session_id,),
+        )
+        session_ref = cur.fetchone()
+        if session_ref is None:
+            raise OwnershipError("session is unavailable")
+        conversation_id, project_id = session_ref["conversation_id"], session_ref["project_id"]
+
+        cur.execute(
+            "SELECT id FROM conversations WHERE id=%s AND project_id=%s "
+            "AND archived_at IS NULL FOR UPDATE",
+            (conversation_id, project_id),
+        )
+        if cur.fetchone() is None:
+            raise OwnershipError("conversation is archived or outside session scope")
+        cur.execute(
+            "SELECT id FROM projects WHERE id=%s AND archived_at IS NULL FOR UPDATE",
+            (project_id,),
+        )
+        if cur.fetchone() is None:
+            raise OwnershipError("project is archived")
         cur.execute(
             """
-            SELECT 1
-              FROM conversation_sessions s
-              JOIN runs r ON r.id = s.owner_run_id
-              JOIN run_jobs j ON j.run_id = r.id
-             WHERE s.id = %s AND s.epoch = %s
-               AND s.owner_run_id = %s AND s.owner_fence = %s
-               AND r.session_id = s.id AND r.fence = %s
-               AND r.status = 'running' AND j.fence = %s
-               AND j.lease_until > clock_timestamp()
-             FOR UPDATE OF s, r, j
+            SELECT id, conversation_id, project_id, owner_run_id, owner_fence,
+                   graph_version, status
+              FROM conversation_sessions
+             WHERE id=%s AND epoch=%s AND owner_run_id=%s AND owner_fence=%s
+               AND status='active' AND graph_version=6
+             FOR UPDATE
             """,
             (
                 self.owner.session_id,
                 self.owner.epoch,
                 self.owner.run_id,
                 self.owner.fence,
+            ),
+        )
+        session = cur.fetchone()
+        if session is None:
+            raise OwnershipError("session ownership or eligibility changed")
+        cur.execute(
+            """
+            SELECT id FROM runs
+             WHERE id=%s AND session_id=%s AND conversation_id=%s AND project_id=%s
+               AND fence=%s AND status='running' AND graph_version=6
+               AND graph_version=%s
+             FOR UPDATE
+            """,
+            (
+                self.owner.run_id,
+                self.owner.session_id,
+                conversation_id,
+                project_id,
                 self.owner.fence,
-                self.owner.fence,
+                session["graph_version"],
             ),
         )
         if cur.fetchone() is None:
-            raise OwnershipError("session owner or live run lease is unavailable")
+            raise OwnershipError("run is not the live session owner")
+        cur.execute(
+            """
+            SELECT run_id FROM run_jobs
+             WHERE run_id=%s AND fence=%s AND lease_until > clock_timestamp()
+             FOR UPDATE
+            """,
+            (self.owner.run_id, self.owner.fence),
+        )
+        if cur.fetchone() is None:
+            raise OwnershipError("run lease is expired or ownership changed")
 
     def _write_transaction(self, operation):
         with (
@@ -86,13 +151,49 @@ class GuardedPostgresSaver(PostgresSaver):
                 self._validate_owner(cur)
                 return result
             finally:
+                self._write_intent = False
                 self._active_cursor = None
 
-    @staticmethod
-    def _digest(value: Any) -> str:
-        return hashlib.sha256(
-            json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
-        ).hexdigest()
+    def _strict_digest(self, value: Any) -> str:
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    def _typed(self, value: Any) -> tuple[str, str]:
+        type_name, payload = self.serde.dumps_typed(value)
+        return type_name, payload.hex()
+
+    def _checkpoint_digest(
+        self,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> str:
+        channels = {
+            channel: self._typed(value)
+            for channel, value in sorted(checkpoint["channel_values"].items())
+        }
+        payload = {
+            "id": checkpoint["id"],
+            "ts": checkpoint["ts"],
+            "v": checkpoint["v"],
+            "channel_versions": checkpoint.get("channel_versions", {}),
+            "versions_seen": checkpoint.get("versions_seen", {}),
+            "updated_channels": checkpoint.get("updated_channels", []),
+            "channel_values": channels,
+            "metadata": metadata,
+            "new_versions": new_versions,
+        }
+        return self._strict_digest(payload)
+
+    def _next_config(self, config: RunnableConfig, checkpoint_id: str) -> RunnableConfig:
+        configurable = config["configurable"]
+        return {
+            "configurable": {
+                "thread_id": configurable["thread_id"],
+                "checkpoint_ns": configurable.get("checkpoint_ns", ""),
+                "checkpoint_id": checkpoint_id,
+            }
+        }
 
     def put(
         self,
@@ -102,55 +203,78 @@ class GuardedPostgresSaver(PostgresSaver):
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
         configurable = config["configurable"]
-        session_id = str(self.owner.session_id)
-        if configurable.get("thread_id") != session_id:
+        if configurable.get("thread_id") != str(self.owner.session_id):
             raise OwnershipError("checkpoint thread does not match session")
+        payload_digest = self._checkpoint_digest(checkpoint, metadata, new_versions)
 
         def write() -> RunnableConfig:
             cur = self._active_cursor
             assert cur is not None
-            cur.execute(
-                "SELECT accepted_checkpoint_id, accepted_head_id FROM conversation_sessions WHERE id = %s",
-                (self.owner.session_id,),
-            )
-            head = cur.fetchone()
-            if head is None or configurable.get("checkpoint_id") != head["accepted_checkpoint_id"]:
-                raise OwnershipError("checkpoint parent is not the accepted head")
-
-            # Invoke the upstream implementation while its cursor is routed to
-            # this same transaction.
-            PostgresSaver.put(self, config, checkpoint, metadata, new_versions)
-            payload_digest = self._digest((checkpoint, metadata, new_versions))
+            checkpoint_id = checkpoint["id"]
             parent_id = configurable.get("checkpoint_id")
             cur.execute(
                 """
-                INSERT INTO session_checkpoint_receipts
-                    (session_id, parent_checkpoint_id, checkpoint_id, write_digest, checkpoint_digest)
-                VALUES (%s, %s, %s, %s, %s)
-                RETURNING id
+                SELECT parent_checkpoint_id, checkpoint_digest
+                  FROM session_checkpoint_receipts
+                 WHERE session_id=%s AND checkpoint_id=%s AND write_digest=''
+                 FOR UPDATE
                 """,
-                (self.owner.session_id, parent_id, checkpoint["id"], "", payload_digest),
+                (self.owner.session_id, checkpoint_id),
             )
-            receipt = cur.fetchone()
+            prior = cur.fetchone()
+            if prior is not None:
+                if (
+                    prior["parent_checkpoint_id"] == parent_id
+                    and prior["checkpoint_digest"] == payload_digest
+                ):
+                    return self._next_config(config, checkpoint_id)
+                raise OwnershipError("checkpoint ID replay conflicts with its receipt")
+            cur.execute(
+                "SELECT accepted_checkpoint_id FROM conversation_sessions WHERE id=%s",
+                (self.owner.session_id,),
+            )
+            head = cur.fetchone()
+            if head is None or head["accepted_checkpoint_id"] != parent_id:
+                raise OwnershipError("checkpoint parent is not the accepted head")
+            self._write_intent = True
+            try:
+                PostgresSaver.put(self, config, checkpoint, metadata, new_versions)
+            finally:
+                self._write_intent = False
+            receipt_id = uuid4()
+            cur.execute(
+                """
+                INSERT INTO session_checkpoint_receipts
+                    (id, session_id, parent_checkpoint_id, checkpoint_id,
+                     write_digest, checkpoint_digest)
+                VALUES (%s, %s, %s, %s, '', %s)
+                """,
+                (
+                    receipt_id,
+                    self.owner.session_id,
+                    parent_id,
+                    checkpoint_id,
+                    payload_digest,
+                ),
+            )
             cur.execute(
                 """
                 UPDATE conversation_sessions
-                   SET accepted_head_id = %s, accepted_checkpoint_id = %s,
-                       accepted_checkpoint_digest = %s, updated_at = clock_timestamp()
-                 WHERE id = %s AND epoch = %s
+                   SET accepted_head_id=%s, accepted_checkpoint_id=%s,
+                       accepted_checkpoint_digest=%s, updated_at=clock_timestamp()
+                 WHERE id=%s AND epoch=%s
                 """,
-                (receipt["id"], checkpoint["id"], payload_digest,
-                 self.owner.session_id, self.owner.epoch),
+                (
+                    receipt_id,
+                    checkpoint_id,
+                    payload_digest,
+                    self.owner.session_id,
+                    self.owner.epoch,
+                ),
             )
             if cur.rowcount != 1:
-                raise OwnershipError("accepted head update failed")
-            return {
-                "configurable": {
-                    "thread_id": configurable["thread_id"],
-                    "checkpoint_ns": configurable.get("checkpoint_ns", ""),
-                    "checkpoint_id": checkpoint["id"],
-                }
-            }
+                raise OwnershipError("accepted-head update did not affect exactly one session")
+            return self._next_config(config, checkpoint_id)
 
         return self._write_transaction(write)
 
@@ -161,27 +285,68 @@ class GuardedPostgresSaver(PostgresSaver):
         task_id: str,
         task_path: str = "",
     ) -> None:
+        configurable = config["configurable"]
+        if configurable.get("thread_id") != str(self.owner.session_id):
+            raise OwnershipError("pending-write thread does not match session")
+        target = configurable.get("checkpoint_id")
+        sorted_writes = sorted(
+            ((channel, index, value) for index, (channel, value) in enumerate(writes)),
+            key=lambda item: (item[0], item[1]),
+        )
+        content_digest = self._strict_digest(
+            [(channel, index, self._typed(value)) for channel, index, value in sorted_writes]
+        )
+        identity_digest = self._strict_digest(
+            (task_id, task_path, target, sorted({channel for channel, _ in writes}))
+        )
+
         def write() -> None:
             cur = self._active_cursor
             assert cur is not None
             cur.execute(
-                "SELECT accepted_checkpoint_id FROM conversation_sessions WHERE id = %s AND epoch = %s",
+                "SELECT accepted_checkpoint_id FROM conversation_sessions WHERE id=%s AND epoch=%s",
                 (self.owner.session_id, self.owner.epoch),
             )
             head = cur.fetchone()
-            target = config["configurable"].get("checkpoint_id")
             if head is None or head["accepted_checkpoint_id"] != target:
-                raise OwnershipError("pending writes target is not the accepted checkpoint")
-            PostgresSaver.put_writes(self, config, writes, task_id, task_path)
-            digest = self._digest((config, writes, task_id, task_path))
+                raise OwnershipError(
+                    "pending writes target is not the accepted checkpoint: "
+                    f"target={target!r}, accepted="
+                    f"{head['accepted_checkpoint_id'] if head else None!r}"
+                )
+            cur.execute(
+                """
+                SELECT write_digest FROM session_checkpoint_receipts
+                 WHERE session_id=%s AND checkpoint_id=%s AND checkpoint_digest=%s
+                 FOR UPDATE
+                """,
+                (self.owner.session_id, target, identity_digest),
+            )
+            prior = cur.fetchone()
+            if prior is not None:
+                if prior["write_digest"] == content_digest:
+                    return
+                raise OwnershipError("pending-write replay conflicts with its receipt")
+            self._write_intent = True
+            try:
+                PostgresSaver.put_writes(self, config, writes, task_id, task_path)
+            finally:
+                self._write_intent = False
             cur.execute(
                 """
                 INSERT INTO session_checkpoint_receipts
-                    (session_id, parent_checkpoint_id, checkpoint_id, write_digest, checkpoint_digest)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT DO NOTHING
+                    (id, session_id, parent_checkpoint_id, checkpoint_id,
+                     write_digest, checkpoint_digest)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 """,
-                (self.owner.session_id, target, target, digest, digest),
+                (
+                    uuid4(),
+                    self.owner.session_id,
+                    target,
+                    target,
+                    content_digest,
+                    identity_digest,
+                ),
             )
 
         self._write_transaction(write)
@@ -197,24 +362,29 @@ class GuardedPostgresSaver(PostgresSaver):
         ):
             self._validate_owner(cur)
             cur.execute(
-                "SELECT accepted_checkpoint_id FROM conversation_sessions WHERE id = %s AND epoch = %s",
+                "SELECT accepted_checkpoint_id FROM conversation_sessions WHERE id=%s AND epoch=%s",
                 (self.owner.session_id, self.owner.epoch),
             )
             row = cur.fetchone()
-            if row is None or row["accepted_checkpoint_id"] is None:
+            if row is None:
+                raise OwnershipError("accepted checkpoint state is unavailable")
+            if row["accepted_checkpoint_id"] is None:
                 return None
-            accepted = row["accepted_checkpoint_id"]
-            if get_checkpoint_id(config) not in (None, accepted):
+            accepted_id = row["accepted_checkpoint_id"]
+            if get_checkpoint_id(config) not in (None, accepted_id):
                 return None
-            config = {
+            local_config = {
                 **config,
-                "configurable": {**configurable, "checkpoint_id": accepted},
+                "configurable": {**configurable, "checkpoint_id": accepted_id},
             }
             self._active_cursor = cur
             try:
-                return PostgresSaver.get_tuple(self, config)
+                result = PostgresSaver.get_tuple(self, local_config)
             finally:
                 self._active_cursor = None
+            if result is None:
+                raise OwnershipError("accepted checkpoint row is unavailable")
+            return result
 
     def list(self, *args, **kwargs):
         raise NotImplementedError("listing is not available through the execution saver")

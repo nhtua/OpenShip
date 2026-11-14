@@ -31,3 +31,13 @@ The adapter's owner query does not yet lock project/conversation rows or validat
 ## Commit
 
 See commit SHA in the task handoff; the implementation commit contains this report.
+
+## Fix round 1
+
+- Reworked the saver to reject non-autocommit connections, route only guarded upstream pipeline cursor requests into the active outer transaction, and perform ordered conversation → project → session → run → run-job locks with live-lease, graph-version, cancellation, archive, status, and scope validation before and after each mutation.
+- Added strict serializer-based checkpoint/write digests, idempotent receipt lookups and conflict rejection, accepted-head receipt linkage, and local-config accepted-lineage reads. `get_checkpointer` now checks locked dependency signatures/versions and required relations; maintenance setup uses the raw upstream saver path.
+- Replaced placeholder integration tests with a disposable migrated PostgreSQL database fixture and behavioral coverage for live/stale/expired owners, post-write expiry, cancellation/archive rollback, accepted lineage, receipt/head failures, transaction death, exact replay/conflicts, actual parallel-node graph checkpoint ordering/resume, concurrent other-session progress, readiness, and strict serializer values.
+- **RED evidence:** the expanded unit lane initially reported **2 failed / 4 passed** for unguarded pipeline cursor and autocommit enforcement. The PostgreSQL lane first exposed test harness issues (URL options/trigger setup); after those were corrected, the behavioral lane reported **11 failed / 2 passed** against the pre-fix behavior.
+- **GREEN evidence:** `uv run pytest -q tests/test_guarded_checkpointer.py` → **7 passed**; `TEST_POSTGRES_URL=<authorized disposable PostgreSQL URL> uv run pytest -q -m postgres tests/integration/test_session_checkpoints_postgres.py` → **13 passed**; focused Ruff check → **All checks passed**. Each pytest lane emitted one existing SQLAlchemy deprecation warning.
+- Remaining gaps: no full API suite was run by request. These tests do not qualify process crashes outside the tested `pg_terminate_backend` trigger, production traffic/deadlock behavior, or shared-thread rollout. Checkpoint A is not claimed.
+- Fix-round commit: see the follow-up report commit; prior implementation commit `8203780` remains unchanged.
