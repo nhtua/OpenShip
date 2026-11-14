@@ -328,10 +328,9 @@ async def test_execute_rejects_undeclared_output_before_returning_success():
                            expires_at=datetime(2026, 11, 3, 13, tzinfo=UTC))
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         client = OpenSandboxClient("http://sandbox.test", "test-key", http=http)
-        result = await client.execute(handle, req, PreparedFiles(source=b"print('hello')", inputs={}),
-                                      InvocationControl())
-    assert result.completion_observed
-    assert result.output_findings == ("unexpected output file",)
+        with pytest.raises(SandboxUnavailable):
+            await client.execute(handle, req, PreparedFiles(source=b"print('hello')", inputs={}),
+                                 InvocationControl())
 
 
 @pytest.mark.asyncio
@@ -343,7 +342,7 @@ async def test_execute_rejects_undeclared_output_before_returning_success():
     '[1,2]\n\n',
     '{"type":"stdout","text":12}\n\n',
 ])
-async def test_execute_preserves_nonzero_completion_and_rejects_invalid_completion(stream):
+async def test_legacy_execute_preserves_nonzero_failure_and_rejects_invalid_completion(stream):
     commands = []
 
     def handler(req):
@@ -357,14 +356,8 @@ async def test_execute_preserves_nonzero_completion_and_rejects_invalid_completi
                            requirements_key=req.requirements.key,
                            expires_at=datetime(2026, 11, 3, 13, tzinfo=UTC))
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        if '"type":"execution_complete","exit_code":1' in stream:
-            result = await OpenSandboxClient("http://sandbox.test", "test-key", http=http).execute(
-                handle, req, PreparedFiles(source=b"print('hello')", inputs={}), InvocationControl()
-            )
-            assert result.completion_observed and result.exit_code == 1
-        else:
-            with pytest.raises(SandboxUnavailable):
-                await OpenSandboxClient("http://sandbox.test", "test-key", http=http).execute(
+        with pytest.raises(SandboxUnavailable):
+            await OpenSandboxClient("http://sandbox.test", "test-key", http=http).execute(
                 handle, req, PreparedFiles(source=b"print('hello')", inputs={}), InvocationControl()
             )
     assert len(commands) == 1
@@ -442,7 +435,8 @@ async def test_execute_collects_declared_regular_output():
                            expires_at=datetime(2026, 11, 3, 13, tzinfo=UTC))
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         result = await OpenSandboxClient("http://sandbox.test", "test-key", http=http).execute(
-            handle, req, PreparedFiles(source=b"print('hello')", inputs={}), InvocationControl()
+            handle, req, PreparedFiles(source=b"print('hello')", inputs={}),
+            InvocationControl(), diagnostics_mode="typed",
         )
     assert result.outputs == {"report.txt": b"report"}
 
@@ -466,7 +460,8 @@ async def test_output_fetch_failure_preserves_observed_completion():
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         result = await OpenSandboxClient("http://sandbox.test", "test-key", http=http).execute(
-            handle, req, PreparedFiles(source=b"print('hello')", inputs={}), InvocationControl()
+            handle, req, PreparedFiles(source=b"print('hello')", inputs={}),
+            InvocationControl(), diagnostics_mode="typed",
         )
     assert result.completion_observed and result.exit_code == 0
     assert result.infrastructure_error == "output evidence unavailable"
@@ -500,14 +495,8 @@ async def test_execute_rejects_invalid_or_oversized_declared_output(case):
                            requirements_key=req.requirements.key,
                            expires_at=datetime(2026, 11, 3, 13, tzinfo=UTC))
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        if case in ("missing", "extra"):
-            result = await OpenSandboxClient("http://sandbox.test", "test-key", http=http).execute(
-                handle, req, PreparedFiles(source=b"print('hello')", inputs={}), InvocationControl()
-            )
-            assert result.completion_observed and result.output_findings
-        else:
-            with pytest.raises(SandboxUnavailable):
-                await OpenSandboxClient("http://sandbox.test", "test-key", http=http).execute(
+        with pytest.raises(SandboxUnavailable):
+            await OpenSandboxClient("http://sandbox.test", "test-key", http=http).execute(
                 handle, req, PreparedFiles(source=b"print('hello')", inputs={}), InvocationControl()
             )
 
@@ -663,7 +652,7 @@ async def test_invocation_deadline_interrupts_pending_command():
 
 
 @pytest.mark.asyncio
-async def test_combined_diagnostics_over_limit_are_bounded():
+async def test_legacy_combined_diagnostics_over_limit_fail_without_result():
     events = (json.dumps({"type": "stdout", "text": "a" * (128 * 1024)}) + "\n\n" +
               json.dumps({"type": "stderr", "text": "b" * (128 * 1024 + 1)}) + "\n\n" +
               '{"type":"execution_complete","exit_code":0}\n\n')
@@ -677,10 +666,10 @@ async def test_combined_diagnostics_over_limit_are_bounded():
     handle = SandboxHandle(provider_id="local", sandbox_id="sbx-1", requirements_key=req.requirements.key,
                            expires_at=datetime(2026, 11, 3, 13, tzinfo=UTC))
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        result = await OpenSandboxClient("http://sandbox.test", "test-key", http=http).execute(
+        with pytest.raises(SandboxUnavailable, match="diagnostics"):
+            await OpenSandboxClient("http://sandbox.test", "test-key", http=http).execute(
                 handle, req, PreparedFiles(source=b"print('hello')", inputs={}), InvocationControl()
             )
-    assert len((result.stdout + result.stderr).encode()) <= 256 * 1024
 
 
 @pytest.mark.asyncio

@@ -57,5 +57,68 @@ Result: **All checks passed**.
 - Durable publication of the typed report/artifact is owned by later tasks;
   this task adds client observations and backend identity binding but does not
   add schema or migration changes.
-- The focused tests and Ruff above ran. No whole suite, integration, live, or
-  paid lanes are claimed.
+- No integration, live, or paid lanes are claimed.
+
+## Fix round 1 (d7b3273)
+
+### RED evidence and root cause
+
+The exact controller reproduction
+`feed("stderr", "token=secret" + "x" * 250)` failed: carry began after the
+credential label, so finishing sanitized only the suffix and leaked the value.
+The exact RED command for the two controller cases reported **2 failed**:
+credential text leaked from carry, and source-path normalization lost the
+script filename after a split OSC sequence. A separate quoted-secret RED
+reported the unquoted continuation (including `private`) in retained output.
+An internal-state assertion also demonstrated a split Windows host path was
+retained verbatim between feeds.
+An end-to-end synthetic chart test reported `succeeded` for invalid PNG bytes.
+Added tests for long credentials across feed/head-tail boundaries, quoted values
+with spaces, split OSC/path sequences, Windows host paths, and retained memory
+containing no raw synthetic credential. Envelope/report REDs also caught
+discarded references, missing observation flags/findings, and certainty
+inconsistency.
+
+### Round changes
+
+- Replaced raw text carry with a bounded per-character sanitizer state machine
+  for credential labels/quoted values, ANSI CSI/OSC sequences, host paths and
+  source-line normalization. Path state stores only a source-name matcher and
+  bounded numeric line state, not path text. Only sanitized data enters the
+  head/tail buffers; unfinished secrets/escapes are discarded.
+- Fixed truncation flags to report data actually omitted, not data retained in
+  the tail. Combined retained stdout/stderr remains at most 256 KiB.
+- Wired `ExecutionResult` through client-owned `PythonProcessObservationV1`
+  into backend-bound `PythonExecutionReportV1`. Findings and redaction flags
+  survive conversion; reports parse traceback type/message/source line and
+  enforce completion, outcome and task identity invariants.
+- The four required report behavior tests now run synthetic OpenSandbox
+  transport frames through the client, observation conversion and report
+  classification.
+- Malformed/trailing frames after a terminal event remain uncertain; a provider
+  `error` frame is not terminal and a later valid completion is honored.
+- Known completion survives malformed output listings, unsupported download
+  encodings, oversized outputs and incomplete/failed downloads, classified as
+  output findings or infrastructure failure. No rerun occurs.
+- Added explicit `diagnostics_mode="legacy"|"typed"`: v1-v5 defaults retain the
+  prior over-limit failure behavior; typed capture clips while preserving
+  completion. The v6 gate remains off.
+- The failure envelope clips UTF-8/JSON-escaped values and retains bounded
+  findings/evidence references plus truncation flags within 16 KiB.
+- Declared output bytes now go through the existing validators before report
+  classification; invalid content is reported by alias and validator code.
+  Legacy analysis retains its established `invalid_tool_output` mapping.
+
+### Round GREEN evidence
+
+`uv run pytest -q tests/test_python_execution_reports.py tests/test_sandbox_diagnostics.py tests/sandboxes/test_client.py tests/sandboxes/test_tool.py tests/sandboxes/test_python_tool.py`
+
+Result: **153 passed**, one existing SQLAlchemy deprecation warning.
+
+`uv run ruff check src/openship/sandboxes/diagnostics.py src/openship/sandboxes/reports.py src/openship/sandboxes/contracts.py src/openship/sandboxes/client.py src/openship/sandboxes/outputs.py src/openship/sandboxes/tool.py src/openship/sandboxes/python_tool.py tests/test_sandbox_diagnostics.py tests/test_python_execution_reports.py tests/sandboxes/test_client.py`
+
+Result: **All checks passed**.
+
+Round 1 is an additional commit on top of d7b3273. Commit-hook verification
+remains to be run; no whole-suite results are claimed outside what that hook
+requires.

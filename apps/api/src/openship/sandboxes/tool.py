@@ -374,6 +374,8 @@ async def analysis_execute(arguments, invocation, control):
             sandbox_id=handle.sandbox_id,
             operation_id=invocation.operation_id,
         )
+        if any(item.startswith("invalid:") for item in result.output_findings):
+            raise OutputValidationFailed("declared sandbox output failed validation")
         # The legacy analysis capability has no typed failed-report replay
         # contract. Keep its historical failure vocabulary until v6 is enabled.
         if (

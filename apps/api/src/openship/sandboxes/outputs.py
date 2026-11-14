@@ -108,7 +108,9 @@ async def review_source_output(
 class OutputValidationFailed(Exception):
     """The received bytes are not the declared data outputs."""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, code: str = "invalid_output", alias: str | None = None):
+        self.code = code
+        self.alias = alias
         self.reason = reason
         super().__init__(reason)
 
@@ -148,15 +150,21 @@ def validate_outputs(request: ExecutionRequest, result: ExecutionResult) -> dict
     """
     declared = {spec.alias: spec for spec in request.outputs}
     if set(result.outputs) != set(declared):
-        raise OutputValidationFailed("outputs do not match the declared set")
+        raise OutputValidationFailed(
+            "outputs do not match the declared set", code="output_set_mismatch"
+        )
     total = sum(len(data) for data in result.outputs.values())
     if total > _MAX_TOTAL_OUTPUT_BYTES:
-        raise OutputValidationFailed("total output bytes exceeded the bound")
+        raise OutputValidationFailed(
+            "total output bytes exceeded the bound", code="total_size_limit"
+        )
     validated: dict[str, bytes] = {}
     for alias, spec in declared.items():
         data = result.outputs[alias]
         if len(data) > _MAX_OUTPUT_BYTES:
-            raise OutputValidationFailed(f"output {alias!r} exceeded its bound")
+            raise OutputValidationFailed(
+                f"output {alias!r} exceeded its bound", code="output_size_limit", alias=alias
+            )
         if spec.kind == "source":
             validated[alias] = data
             continue
@@ -165,7 +173,8 @@ def validate_outputs(request: ExecutionRequest, result: ExecutionResult) -> dict
                 validate_image(data, spec.media_type)
             except OutputValidationFailed as failure:
                 raise OutputValidationFailed(
-                    f"output {alias!r} is not a validated image"
+                    f"output {alias!r} is not a validated image",
+                    code="image_invalid", alias=alias,
                 ) from failure
             validated[alias] = data
             continue
@@ -174,14 +183,16 @@ def validate_outputs(request: ExecutionRequest, result: ExecutionResult) -> dict
                 json.loads(data.decode("utf-8"))
             except (UnicodeError, ValueError, RecursionError) as failure:
                 raise OutputValidationFailed(
-                    f"output {alias!r} is not well-formed JSON"
+                    f"output {alias!r} is not well-formed JSON",
+                    code="json_invalid", alias=alias,
                 ) from failure
         else:
             try:
                 _text(data)
             except (UnicodeError, ValueError) as failure:
                 raise OutputValidationFailed(
-                    f"output {alias!r} is not valid UTF-8 text"
+                    f"output {alias!r} is not valid UTF-8 text",
+                    code="text_invalid", alias=alias,
                 ) from failure
         validated[alias] = data
     return validated

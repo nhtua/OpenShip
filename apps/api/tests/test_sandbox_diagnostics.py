@@ -13,6 +13,12 @@ def test_capture_sanitizes_secrets_split_across_chunks_and_bounds_combined_bytes
     assert "main.py:8" in result.stderr
 
     capture = DiagnosticCapture()
+    capture.feed("stdout", "a" * (100 * 1024))
+    below_per_stream_capacity = capture.finish(source_name="main.py")
+    assert not below_per_stream_capacity.stdout_truncated
+    assert len(below_per_stream_capacity.stdout) == 100 * 1024
+
+    capture = DiagnosticCapture()
     capture.feed("stdout", "x" * (300 * 1024))
     result = capture.finish(source_name="main.py")
     assert len((result.stdout + result.stderr).encode()) <= 256 * 1024
@@ -28,3 +34,74 @@ def test_secret_split_after_capture_carry_does_not_leak_continuation():
     assert "s" * 20 not in result.stderr
     assert "[REDACTED]" in result.stderr
     assert "done" in result.stderr
+
+
+def test_long_secret_cannot_escape_when_capture_splits_inside_credential_prefix():
+    capture = DiagnosticCapture()
+    capture.feed("stderr", "token=secret" + "x" * 250)
+    retained = (
+        "".join(capture._head.values()) + "".join(capture._tail.values())
+        + "".join(capture._pending.values())
+    )
+    assert "secret" not in retained
+    result = capture.finish(source_name="main.py")
+    assert "secret" not in result.stderr
+    assert "x" * 20 not in result.stderr
+
+
+def test_long_secret_and_osc_path_are_safe_across_feed_boundaries():
+    capture = DiagnosticCapture()
+    capture.feed("stderr", "api_key=" + "z" * 700)
+    capture.feed("stderr", "\x1b]0;ignored title")
+    capture.feed("stderr", "\x07 /home/private-user/job/main.py:12\n")
+    result = capture.finish(source_name="analysis.py")
+    assert "z" * 20 not in result.stderr
+    assert "/home/private-user" not in result.stderr
+    assert "\x1b" not in result.stderr
+    assert "analysis.py:12" in result.stderr
+
+
+def test_quoted_secret_with_spaces_and_boundary_split_is_fully_redacted():
+    capture = DiagnosticCapture()
+    capture.feed("stderr", 'password="first')
+    capture.feed("stderr", ' private word" done\n')
+    result = capture.finish(source_name="main.py")
+    assert "first" not in result.stderr
+    assert "private" not in result.stderr
+    assert "done" in result.stderr
+
+
+def test_secret_is_sanitized_when_it_crosses_the_head_tail_capture_boundary():
+    capture = DiagnosticCapture()
+    capture.feed("stderr", "a" * 65_530 + "token=secret" + "x" * 1000 + " done\n")
+    result = capture.finish(source_name="main.py")
+    assert "secret" not in result.stderr
+    assert "x" * 20 not in result.stderr
+    assert result.stderr.endswith("done\n")
+
+
+def test_common_compound_credential_names_are_sanitized():
+    capture = DiagnosticCapture()
+    capture.feed(
+        "stderr",
+        "AWS_SECRET_ACCESS_KEY=synthetic-one "
+        "client_secret:synthetic-two "
+        "OPENAI_API_KEY=synthetic-three\n",
+    )
+    result = capture.finish(source_name="main.py")
+    for value in ("synthetic-one", "synthetic-two", "synthetic-three"):
+        assert value not in result.stderr
+    assert result.stderr_redacted
+
+
+def test_windows_host_script_path_is_normalized_across_frames():
+    capture = DiagnosticCapture()
+    capture.feed("stderr", '  File "C:\\Users\\private\\')
+    retained = repr(capture.__dict__)
+    assert "private" not in retained
+    capture.feed("stderr", 'job\\main.py", line 19, in <module>\n')
+    result = capture.finish(source_name="analysis.py")
+    assert "C:\\Users" not in result.stderr
+    assert "private" not in result.stderr
+    assert "analysis.py" in result.stderr
+    assert "19" in result.stderr

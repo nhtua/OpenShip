@@ -110,8 +110,11 @@ class ExecutionResult(Contract):
     completion_observed: bool = True
     stdout_truncated: bool = False
     stderr_truncated: bool = False
+    stdout_redacted: bool = False
+    stderr_redacted: bool = False
     infrastructure_error: str | None = None
     output_findings: tuple[str, ...] = ()
+    execution_report: dict[str, Any] | None = None
 
 
 class ReviewDecision(Contract):
