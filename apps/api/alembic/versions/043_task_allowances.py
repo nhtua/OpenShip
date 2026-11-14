@@ -1,0 +1,47 @@
+"""Add task-wide v6 allowance and immutable work reservation ledgers."""
+
+from collections.abc import Sequence
+
+import sqlalchemy as sa
+
+from alembic import op
+
+revision: str = "planning043"
+down_revision: str | None = "planning042"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+
+def upgrade() -> None:
+    op.create_table(
+        "task_allowances",
+        sa.Column("task_id", sa.Uuid(), nullable=False),
+        sa.Column("base_json", sa.Text(), nullable=False),
+        sa.Column("consumed_json", sa.Text(), server_default="{}", nullable=False),
+        sa.Column("reserved_json", sa.Text(), server_default="{}", nullable=False),
+        sa.Column("usage_json", sa.Text(), server_default="{}", nullable=False),
+        sa.Column("revision", sa.Integer(), server_default="1", nullable=False),
+        sa.Column("count", sa.Integer(), server_default="1", nullable=False),
+        sa.Column("active_started_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("active_deadline_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("active_ms", sa.BigInteger(), server_default="0", nullable=False),
+        sa.CheckConstraint("revision >= 1 AND count >= 1 AND active_ms >= 0", name="ck_task_allowances_counts"),
+        sa.ForeignKeyConstraint(["task_id"], ["task_records.id"], ondelete="CASCADE"),
+        sa.PrimaryKeyConstraint("task_id"),
+    )
+    op.create_table(
+        "task_work_reservations",
+        sa.Column("id", sa.Uuid(), nullable=False),
+        sa.Column("task_id", sa.Uuid(), nullable=False),
+        sa.Column("reservation_key", sa.String(192), nullable=False),
+        sa.Column("charge_json", sa.Text(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.ForeignKeyConstraint(["task_id"], ["task_allowances.task_id"], ondelete="CASCADE"),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("task_id", "reservation_key", name="uq_task_work_reservation_key"),
+    )
+
+
+def downgrade() -> None:
+    op.drop_table("task_work_reservations")
+    op.drop_table("task_allowances")
