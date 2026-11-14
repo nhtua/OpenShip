@@ -270,6 +270,7 @@ def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> Prepare
     run = db.query(Run).filter(Run.id == request.root_run_id).first()
     if run is None:
         raise ToolPublicationError("execution_interrupted")
+    task_input_errors = run.graph_version == 6 and settings.planning_v2_enabled
 
     def load(ref: ArtifactRef, *, task_input: bool = False) -> bytes:
         row = db.query(Artifact).filter(Artifact.id == ref.id).first()
@@ -313,7 +314,10 @@ def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> Prepare
 
     return PreparedFiles(
         source=load(request.source),
-        inputs={item.alias: load(item.artifact, task_input=True) for item in request.inputs},
+        inputs={
+            item.alias: load(item.artifact, task_input=task_input_errors)
+            for item in request.inputs
+        },
     )
 
 
