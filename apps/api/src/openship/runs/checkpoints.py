@@ -24,12 +24,8 @@ def get_checkpointer(database_url: str) -> Generator:
     """
     from langgraph.checkpoint.postgres import PostgresSaver
 
-    saver = PostgresSaver.from_conn_string(database_url)
-    try:
+    with PostgresSaver.from_conn_string(database_url) as saver:
         yield saver
-    finally:
-        # Clean up the connection pool
-        saver.close()
 
 
 def setup_checkpointer(database_url: str):
