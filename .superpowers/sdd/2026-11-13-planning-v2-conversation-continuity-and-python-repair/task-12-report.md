@@ -195,3 +195,38 @@ Abandoned active intervals are conservatively recovered on the next fenced `open
   `git diff --check` passed.
 - No monotonic-clock guarantee, grants, production lifecycle integration, or
   v6 enablement is claimed. Task 9's separate unstaged report edit is preserved.
+
+## Fix round 5 — reject caller-owned SQLite savepoints
+
+- Reproduced the nested-caller case against the configured SQLite SQLAlchemy
+  session: entering `db.begin_nested()` emits a first SAVEPOINT, making the
+  DBAPI `in_transaction` flag true despite there being no physical outer
+  `BEGIN`. The round-4 guard therefore skipped its `BEGIN`; releasing the
+  caller savepoint could commit interval writes before a later outer rollback.
+- SQLite's exposed DBAPI transaction flag does not distinguish a top-level
+  SAVEPOINT from an explicit physical `BEGIN` with a nested savepoint. The
+  helper now fails closed before its own savepoint or any admission mutation
+  whenever SQLite reports an active caller-owned nested Session transaction.
+  This intentionally also rejects the physical-outer-plus-nested case; safe
+  support cannot be established with the available transaction state. The
+  SQLite path without caller nesting is unchanged, and PostgreSQL code/path is
+  unchanged.
+- RED:
+  `uv run pytest -q tests/test_task_active_time_v6.py::test_sqlite_caller_nested_savepoint_fails_closed_without_mutation tests/test_task_active_time_v6.py::test_sqlite_caller_nested_savepoint_refusal_can_be_caught_and_committed tests/test_task_active_time_v6.py::test_sqlite_preexisting_physical_transaction_nested_call_fails_closed`
+  — **4 failed**, each because the expected early refusal did not occur.
+- GREEN: same command — **4 passed**. Tests exercise caller nested savepoints
+  with/without pending work, caller-caught refusal followed by commit, and a
+  pre-existing physical transaction plus nested savepoint. Independent sessions
+  verify no allowance mutation; caller pending work is rolled back or committed
+  only according to the caller's own transaction decision.
+- Full scoped regression:
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q
+  tests/test_task_allowances_v6.py tests/test_task_active_time_v6.py
+  tests/integration/test_task_allowances_postgres.py tests/test_task_state.py
+  tests/test_task_v6_contracts.py tests/test_session_admission.py
+  tests/test_tool_run_commands.py tests/test_run_transcript.py`
+  — **145 passed**, one existing SQLAlchemy deprecation warning. Final active-time
+  module — **13 passed**. Ruff and `git diff --check` passed. PostgreSQL
+  integration tests were included; the change itself is restricted to SQLite.
+- Monotonic clock, grants, production lifecycle integration, and v6 enablement
+  remain open.

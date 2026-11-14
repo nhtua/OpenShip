@@ -177,3 +177,83 @@ def test_sqlite_expired_refusal_caught_and_committed_preserves_pending_work(
         else:
             assert row is not None
             assert (row.base_json, row.consumed_json, row.active_ms) == before
+
+
+@pytest.mark.parametrize("pending_work", [False, True])
+def test_sqlite_caller_nested_savepoint_fails_closed_without_mutation(pending_work):
+    from src.openship.auth.models import User
+
+    task_id, claim = _sqlite_clock_case(deadline_offset=timedelta(hours=1))
+    with TestSessionLocal() as db:
+        unrelated = None
+        if pending_work:
+            unrelated = User(
+                username=f"nested_{uuid.uuid4().hex}",
+                email=f"{uuid.uuid4().hex}@test",
+                password_hash="x",
+            )
+            db.add(unrelated)
+        with (
+            db.begin_nested(),
+            pytest.raises(ValueError, match="caller-owned SQLite savepoint"),
+        ):
+            open_active_interval(
+                db, claim=claim, task_id=task_id, now=datetime.now(UTC)
+            )
+        unrelated_id = unrelated.id if unrelated else None
+        db.rollback()
+
+    with TestSessionLocal() as db:
+        assert db.scalar(
+            select(TaskAllowanceRecord).where(TaskAllowanceRecord.task_id == task_id)
+        ) is None
+        if unrelated_id is not None:
+            assert db.get(User, unrelated_id) is None
+
+
+def test_sqlite_caller_nested_savepoint_refusal_can_be_caught_and_committed():
+    from src.openship.auth.models import User
+
+    task_id, claim = _sqlite_clock_case(deadline_offset=timedelta(hours=1))
+    with TestSessionLocal() as db:
+        unrelated = User(
+            username=f"nested_{uuid.uuid4().hex}",
+            email=f"{uuid.uuid4().hex}@test",
+            password_hash="x",
+        )
+        db.add(unrelated)
+        with (
+            db.begin_nested(),
+            pytest.raises(ValueError, match="caller-owned SQLite savepoint"),
+        ):
+            open_active_interval(
+                db, claim=claim, task_id=task_id, now=datetime.now(UTC)
+            )
+        unrelated_id = unrelated.id
+        db.commit()
+
+    with TestSessionLocal() as db:
+        assert db.get(User, unrelated_id) is not None
+        assert db.scalar(
+            select(TaskAllowanceRecord).where(TaskAllowanceRecord.task_id == task_id)
+        ) is None
+
+
+def test_sqlite_preexisting_physical_transaction_nested_call_fails_closed():
+    task_id, claim = _sqlite_clock_case(deadline_offset=timedelta(hours=1))
+    with TestSessionLocal() as db:
+        connection = db.connection()
+        connection.exec_driver_sql("BEGIN")
+        with (
+            db.begin_nested(),
+            pytest.raises(ValueError, match="caller-owned SQLite savepoint"),
+        ):
+            open_active_interval(
+                db, claim=claim, task_id=task_id, now=datetime.now(UTC)
+            )
+        db.rollback()
+
+    with TestSessionLocal() as db:
+        assert db.scalar(
+            select(TaskAllowanceRecord).where(TaskAllowanceRecord.task_id == task_id)
+        ) is None

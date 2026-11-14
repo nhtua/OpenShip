@@ -213,6 +213,14 @@ def open_active_interval(
     does not survive an expired deadline or any other failed open.
     """
     if db.get_bind().dialect.name == "sqlite":
+        if db.in_nested_transaction():
+            # SQLite does not expose whether an active DBAPI transaction began
+            # with BEGIN or with a top-level SAVEPOINT. Do not risk releasing a
+            # caller-owned top-level savepoint and committing outside its outer
+            # transaction.
+            raise ValueError(
+                "active interval opening does not support a caller-owned SQLite savepoint"
+            )
         # SQLite legacy transaction mode can leave SELECT-only ORM work without
         # a physical transaction. A first SAVEPOINT is then top-level, and
         # RELEASE commits it beyond the caller's rollback. Start the transaction
