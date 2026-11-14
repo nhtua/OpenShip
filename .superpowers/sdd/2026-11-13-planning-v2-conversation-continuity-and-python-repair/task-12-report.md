@@ -48,3 +48,63 @@ Abandoned active intervals are conservatively recovered on the next fenced `open
 - Prior row-init race fix: `dac1127abc85b9ec305f3fb41fc84ad515f1d022`
 - Fix-round code: `3f7c0d4d2819aa032d5981784115d858655de350`
 - Fix-round report: recorded in the following documentation commit.
+
+## Fix round 2 — additional safety review
+
+- Added the successor `planning044` compatibility migration for databases
+  that applied the earlier `planning043` shape. It preserves populated allowance
+  counters, but refuses to infer owners for legacy open intervals or
+  reservations; it performs refusal checks before schema mutation and guards
+  reversal while new ownership-bearing rows exist. Continuation
+  reservation work moves to `planning045`.
+- Active-clock ownership checks now query the recorded run/fence lease using
+  the database clock while holding the serialized allowance row, then use a
+  PostgreSQL NOWAIT row lock on the recorded owner run/job so a claim transition
+  cannot race recovery (lock contention fails closed rather than deadlocking).
+  Two concurrently valid runs race to open an interval; only one succeeds, and
+  a live owner cannot be displaced. Same-run fence takeover remains recoverable.
+  Already-expired pinned episode deadlines are rejected before the row is
+  changed. The PostgreSQL fixture now uses a schema-only search path so missing
+  local relations cannot fall through into `public`.
+- Rollback review found no safe way to infer a backward wall-clock adjustment
+  that occurs and recovers between persisted endpoint observations. A focused
+  behavioral test demonstrates the indistinguishable timestamp pair. Active
+  clock helpers remain experimental and unintegrated; production active-time
+  admission is not safe or enabled until a monotonic runtime source and bounded
+  crash contract exist. A crash is conservatively charged through its stored
+  deadline on the next valid fenced open, but this does not solve wall-clock
+  rollback.
+- RED evidence: concurrent live-run ownership, already-expired episode deadline,
+  and schema search-path checks failed before their corresponding fixes:
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q
+  tests/integration/test_task_allowances_postgres.py::test_second_live_run_cannot_steal_task_active_interval
+  tests/integration/test_task_allowances_postgres.py::test_expired_episode_deadline_does_not_persist_active_interval
+  tests/integration/test_task_allowances_postgres.py::test_missing_local_relation_never_falls_through_to_public`
+  — **3 failed** (the expected unsafe behaviors were observed).
+- Migration RED → GREEN: the legacy-shape SQLite migration tests first exposed a
+  test-fixture JSON bind issue, then SQLite's constraint-alter limitation; after
+  corrections, `uv run pytest -q
+  tests/test_task_state.py::test_planning044_upgrades_populated_legacy_allowance_without_data_loss
+  tests/test_task_state.py::test_planning044_refuses_unknown_legacy_provenance_without_mutation`
+  — **3 passed** (populated preservation and both refusal policies).
+- PostgreSQL migration GREEN:
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q
+  tests/integration/test_task_allowances_postgres.py` — **17 passed**, including
+  populated planning043-to-044 upgrade inside a unique owned schema, concurrent
+  two-run clock ownership, same-run takeover, post-lock lease revalidation,
+  deadline expiry refusal, and schema-only search-path isolation.
+- Guarded reversal GREEN: `uv run pytest -q
+  tests/test_task_state.py::test_planning044_downgrade_restores_legacy_shape_without_losing_counters`
+  — **1 passed**. The migration records which fields it introduced and refuses
+  reversal when new run-scoped reservations or fenced intervals would lose
+  ownership information.
+- Round-two regression GREEN:
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q
+  tests/test_task_allowances_v6.py tests/test_task_active_time_v6.py
+  tests/integration/test_task_allowances_postgres.py tests/test_task_state.py
+  tests/test_task_v6_contracts.py tests/test_session_admission.py
+  tests/test_tool_run_commands.py tests/test_run_transcript.py`
+  — **135 passed**, one existing SQLAlchemy deprecation warning.
+- `uv run ruff check` on all changed Python files and `git diff --check` —
+  **passed**. No full all-lanes run was made; no production or end-to-end
+  admission claim is made.

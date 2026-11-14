@@ -1,4 +1,11 @@
-"""Task-scoped active-time accounting; durable waits never spend active time."""
+"""Experimental task-scoped active-time accounting.
+
+These helpers are not production-integrated. Persisted DB wall-clock endpoints
+cannot reveal a backward clock adjustment that happened and recovered between
+observations, so they do not provide a monotonic-time security guarantee.
+Production use remains disabled until a bounded monotonic runtime source and
+crash-recovery contract are available.
+"""
 
 from __future__ import annotations
 
@@ -7,12 +14,14 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from ...execution.admission import (
     require_live_claim,
     require_live_claim_at_db_clock,
 )
+from ..models import Run, RunJob
 from ..queue import Claim
 from .allowances import (
     MAX_DB_INTEGER,
@@ -112,6 +121,37 @@ def _row_for_claim(db: Session, claim: Claim, task_id: UUID):
     return row, run
 
 
+def _active_owner_is_live(db: Session, row) -> bool:
+    if row.active_run_id is None or row.active_fence is None:
+        raise ValueError("active interval owner is incomplete")
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        lease_live = RunJob.lease_until > func.clock_timestamp()
+    elif dialect == "sqlite":
+        lease_live = func.julianday(RunJob.lease_until) > func.julianday("now")
+    else:
+        raise RuntimeError(f"database-clock active time is unsupported on {dialect}")
+    query = (
+        select(Run.status, Run.fence, RunJob.fence, lease_live)
+        .join(RunJob, RunJob.run_id == Run.id)
+        .where(Run.id == row.active_run_id, RunJob.fence == row.active_fence)
+    )
+    if dialect == "postgresql":
+        query = query.with_for_update(nowait=True, of=(Run, RunJob))
+    try:
+        owner = db.execute(query).one_or_none()
+    except OperationalError as locked:
+        raise ValueError(
+            "active interval owner is changing; retry after its claim transition"
+        ) from locked
+    return bool(
+        owner is not None
+        and owner.status == "running"
+        and owner.fence == row.active_fence
+        and owner[3]
+    )
+
+
 def open_active_interval(
     db: Session, *, claim: Claim, task_id: UUID, now: datetime
 ) -> datetime:
@@ -121,11 +161,24 @@ def open_active_interval(
         raise ValueError(
             "continuation grant authority is not integrated; allowance count must remain one"
         )
+    try:
+        execution = ExecutionConfigV6.model_validate_json(
+            run.execution_configuration or ""
+        )
+    except (TypeError, ValueError) as invalid:
+        raise ValueError("pinned v6 active episode deadline is unavailable") from invalid
+    episode_deadline = execution.episode_limits.active_deadline_at
+    if episode_deadline is not None and _utc(episode_deadline) <= current:
+        raise ValueError("episode active deadline has expired")
     if row.active_started_at is not None:
         if row.active_run_id == claim.run_id and row.active_fence == claim.fence:
             return _utc(row.active_deadline_at)
-        # A different fence owns the persisted interval. Charge the whole
-        # previous deadline before recovery; worker death time is unknowable.
+        # The task row serializes clock transitions. Do not steal an interval
+        # while its recorded run/fence still has a live lease.
+        if _active_owner_is_live(db, row):
+            raise ValueError("another live run owns the active interval")
+        # Recovery is permitted only after the previous run is terminal,
+        # replaced by a different fence, missing, or its lease has expired.
         _settle_interval(
             row, until=_utc(row.active_deadline_at), conservative=True
         )
@@ -138,15 +191,9 @@ def open_active_interval(
         active_ms=int(row.active_ms),
         base_active_ms=base_active_ms,
     )
-    try:
-        execution = ExecutionConfigV6.model_validate_json(
-            run.execution_configuration or ""
-        )
-    except (TypeError, ValueError) as invalid:
-        raise ValueError("pinned v6 active episode deadline is unavailable") from invalid
-    if execution.episode_limits.active_deadline_at is not None:
+    if episode_deadline is not None:
         deadline = min(
-            deadline, _utc(execution.episode_limits.active_deadline_at)
+            deadline, _utc(episode_deadline)
         )
     row.active_started_at = current
     row.active_deadline_at = deadline

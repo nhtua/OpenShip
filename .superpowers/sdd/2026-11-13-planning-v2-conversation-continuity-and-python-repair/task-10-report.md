@@ -148,7 +148,8 @@ pointers, or complete input references.
 - Migration sequencing review found the implementation plan still reserved
   planning042/043 for Task 12 allowances/continuations. The plan now names the
   existing committed migration 041 accurately, records 042 hardening, and
-  moves future allowances to 043 and continuation decisions to 044. No
+  moves future allowances to 043 and continuation decisions to 045 (044 is
+  reserved for the Task 12 allowance ownership successor migration). No
   committed migration revision was rewritten and no future migration was
   fabricated.
 - `uv run ruff check` on scoped changed Python files — **clean**; `git diff

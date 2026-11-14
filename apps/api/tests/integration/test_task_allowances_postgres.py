@@ -49,7 +49,13 @@ pytestmark = pytest.mark.postgres
 
 
 def _pinned_v6_configuration(
-    run_id, project_id, conversation_id, user_id, *, episode_tool_calls=64
+    run_id,
+    project_id,
+    conversation_id,
+    user_id,
+    *,
+    episode_tool_calls=64,
+    active_deadline_at=None,
 ):
     catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
     context = TaskContext(
@@ -76,6 +82,7 @@ def _pinned_v6_configuration(
             max_model_turns=128,
             max_generation_attempts=256,
             max_output_tokens=48_000,
+            active_deadline_at=active_deadline_at,
         ),
     ).model_dump_json()
 
@@ -125,6 +132,144 @@ def test_disposable_schema_names_are_unique_and_cleanup_is_ownership_gated():
     assert engine.statements == [f'DROP SCHEMA "{first}" CASCADE']
 
 
+def test_missing_local_relation_never_falls_through_to_public(allowance_pg):
+    service_url = bounded_postgres_url(
+        os.environ["TEST_POSTGRES_URL"]
+    )
+    parsed = make_url(service_url)
+    schema = _new_schema_name()
+    admin = create_engine(service_url)
+    created = False
+    lane_engine = None
+    try:
+        with admin.begin() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+        created = True
+        options = parsed.query.get("options", "")
+        isolated = parsed.update_query_dict(
+            {"options": f"{options} -c search_path={schema}".strip()},
+            append=False,
+        )
+        lane_engine = create_engine(isolated)
+        with lane_engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT to_regclass('public.runs')::oid")
+            ).scalar_one_or_none() is not None
+            assert connection.execute(text("SELECT current_schema()")).scalar_one() == schema
+            assert connection.execute(
+                text("SELECT to_regclass('runs')::oid")
+            ).scalar_one_or_none() is None
+    finally:
+        if lane_engine is not None:
+            lane_engine.dispose()
+        _drop_owned_schema(admin, schema, created=created)
+        admin.dispose()
+
+
+def test_planning044_upgrades_populated_postgres_043_schema(tmp_path):
+    bounded = bounded_postgres_url(os.environ["TEST_POSTGRES_URL"])
+    parsed = make_url(bounded)
+    schema = _new_schema_name()
+    admin = create_engine(bounded)
+    created = False
+    lane_engine = None
+    try:
+        with admin.begin() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+        created = True
+        options = parsed.query.get("options", "")
+        lane_url = parsed.update_query_dict(
+            {"options": f"{options} -c search_path={schema}".strip()},
+            append=False,
+        ).render_as_string(hide_password=False)
+        lane_engine = create_engine(lane_url)
+        with lane_engine.begin() as connection:
+            assert connection.execute(text("SELECT current_schema()")).scalar_one() == schema
+            connection.execute(
+                text("CREATE TABLE alembic_version "
+                     "(version_num VARCHAR(32) PRIMARY KEY)")
+            )
+            connection.execute(
+                text("INSERT INTO alembic_version VALUES ('planning043')")
+            )
+            connection.execute(text("CREATE TABLE runs (id UUID PRIMARY KEY)"))
+            connection.execute(text("CREATE TABLE task_records (id UUID PRIMARY KEY)"))
+            connection.execute(
+                text(
+                    "CREATE TABLE task_allowances ("
+                    "task_id UUID PRIMARY KEY, base_json TEXT NOT NULL, "
+                    "consumed_json TEXT NOT NULL, reserved_json TEXT NOT NULL, "
+                    "usage_json TEXT NOT NULL, revision INTEGER NOT NULL, "
+                    "count INTEGER NOT NULL, active_started_at TIMESTAMPTZ, "
+                    "active_deadline_at TIMESTAMPTZ, active_ms BIGINT NOT NULL)"
+                )
+            )
+            connection.execute(
+                text(
+                    "CREATE TABLE task_work_reservations ("
+                    "id UUID PRIMARY KEY, task_id UUID NOT NULL, "
+                    "reservation_key VARCHAR(192) NOT NULL, charge_json TEXT NOT NULL, "
+                    "created_at TIMESTAMPTZ NOT NULL DEFAULT now(), "
+                    "CONSTRAINT uq_task_work_reservation_key "
+                    "UNIQUE(task_id, reservation_key))"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO task_allowances VALUES "
+                    "('50000000-0000-0000-0000-000000000001', '{}', "
+                    ":consumed, '{}', '{}', 1, 1, NULL, NULL, 37)"
+                ),
+                {"consumed": '{"tool_calls":2}'},
+            )
+        lane_engine.dispose()
+        lane_engine = None
+
+        api_root = Path(__file__).parents[2]
+        ini = tmp_path / "legacy-planning043.ini"
+        ini.write_text(
+            f"[alembic]\nscript_location = {api_root / 'alembic'}\n"
+            f"sqlalchemy.url = {lane_url.replace('%', '%%')}\n"
+            "[loggers]\nkeys = root,sqlalchemy,alembic\n"
+            "[handlers]\nkeys = console\n"
+            "[formatters]\nkeys = generic\n"
+            "[logger_root]\nlevel = WARN\nhandlers = console\n"
+            "[logger_sqlalchemy]\nlevel = WARN\nhandlers =\nqualname = sqlalchemy.engine\n"
+            "[logger_alembic]\nlevel = WARN\nhandlers =\nqualname = alembic\n"
+            "[handler_console]\nclass = StreamHandler\nargs = (sys.stderr,)\n"
+            "[formatter_generic]\nformat = %(levelname)-5.5s [%(name)s] %(message)s\n"
+        )
+        upgraded = subprocess.run(
+            [sys.executable, "-m", "alembic", "-c", str(ini), "upgrade", "head"],
+            cwd=api_root,
+            env={**os.environ, "PYTHONPATH": f"{api_root / 'src'}:{api_root}"},
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        assert upgraded.returncode == 0, upgraded.stderr
+        lane_engine = create_engine(lane_url)
+        with lane_engine.connect() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT active_ms, consumed_json, active_run_id, active_fence "
+                    "FROM task_allowances"
+                )
+            ).one()
+            assert row.active_ms == 37
+            assert row.consumed_json == '{"tool_calls":2}'
+            assert row.active_run_id is None and row.active_fence is None
+            assert connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one() == "planning044"
+    finally:
+        if lane_engine is not None:
+            lane_engine.dispose()
+        _drop_owned_schema(admin, schema, created=created)
+        admin.dispose()
+
+
 @pytest.fixture(scope="module")
 def allowance_pg(tmp_path_factory):
     service_url = os.environ.get("TEST_POSTGRES_URL")
@@ -135,7 +280,7 @@ def allowance_pg(tmp_path_factory):
     schema = _new_schema_name()
     original_options = parsed.query.get("options", "")
     schema_url = parsed.update_query_dict(
-        {"options": f"{original_options} -c search_path={schema},public".strip()},
+        {"options": f"{original_options} -c search_path={schema}".strip()},
         append=False,
     )
     lane_url = schema_url.render_as_string(hide_password=False)
@@ -490,6 +635,55 @@ def test_expired_lease_after_allowance_lock_wait_is_rejected(allowance_pg):
     assert outcome == "lease_lost"
 
 
+def test_active_clock_revalidates_lease_after_allowance_lock_wait(allowance_pg):
+    sessions = allowance_pg
+    engine = sessions.kw["bind"]
+    with sessions() as setup_db:
+        task, _, claim = _create_task_claim(setup_db)
+        allowance_row(setup_db, task.id)
+        setup_db.commit()
+
+    blocker = sessions()
+    blocker.query(TaskAllowanceRecord).filter_by(task_id=task.id).with_for_update().one()
+    reached_allowance_lock = threading.Event()
+
+    def observe_lock(_conn, _cursor, statement, _parameters, _context, _many):
+        if "FROM task_allowances" in statement and "FOR UPDATE" in statement:
+            reached_allowance_lock.set()
+
+    event.listen(engine, "before_cursor_execute", observe_lock)
+
+    def attempt():
+        with sessions() as worker_db:
+            try:
+                open_active_interval(
+                    worker_db,
+                    claim=claim,
+                    task_id=task.id,
+                    now=datetime.now(UTC),
+                )
+                worker_db.commit()
+                return "opened"
+            except HTTPException as error:
+                worker_db.rollback()
+                return error.detail["error"]["code"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(attempt)
+        try:
+            assert reached_allowance_lock.wait(timeout=5)
+            time.sleep(2.2)
+        finally:
+            blocker.rollback()
+            blocker.close()
+            event.remove(engine, "before_cursor_execute", observe_lock)
+        assert pending.result(timeout=5) == "lease_lost"
+    with sessions() as verify_db:
+        row = verify_db.get(TaskAllowanceRecord, task.id)
+        assert row.active_started_at is None
+        assert row.active_deadline_at is None
+
+
 def test_preloaded_allowance_row_is_refreshed_after_other_session_commits(allowance_pg):
     with allowance_pg() as setup_db:
         task, _, claim = _create_task_claim(setup_db, worker="stale-row-worker")
@@ -727,6 +921,90 @@ def test_new_fence_recovers_abandoned_interval_once(allowance_pg):
         assert new_deadline <= datetime.now(UTC) + timedelta(milliseconds=20)
 
 
+def test_second_live_run_cannot_steal_task_active_interval(allowance_pg):
+    sessions = allowance_pg
+    with allowance_pg() as db:
+        task, _, first_claim = _create_task_claim(
+            db, worker="first-live-clock-worker"
+        )
+        original_run = db.get(Run, first_claim.run_id)
+        original_conversation = db.get(Conversation, original_run.conversation_id)
+        project = db.get(Project, original_run.project_id)
+        second_conversation = Conversation(
+            user_id=original_conversation.user_id,
+            project_id=project.id,
+            title="parallel task allowance episode",
+        )
+        db.add(second_conversation)
+        db.flush()
+        second_run = Run(
+            id=uuid.uuid4(),
+            conversation_id=second_conversation.id,
+            project_id=project.id,
+            status="running",
+            kind="chat",
+            graph_version=6,
+            fence=1,
+        )
+        second_run.execution_configuration = _pinned_v6_configuration(
+            second_run.id,
+            project.id,
+            second_conversation.id,
+            original_conversation.user_id,
+        )
+        db.add(second_run)
+        db.flush()
+        second_lease = datetime.now(UTC) + timedelta(minutes=2)
+        db.add(
+            RunJob(
+                run_id=second_run.id,
+                fence=1,
+                owner_id="second-live-clock-worker",
+                lease_until=second_lease,
+            )
+        )
+        db.add(TaskRunBinding(task_id=task.id, run_id=second_run.id))
+        db.commit()
+        second_claim = Claim(
+            second_run.id,
+            1,
+            second_lease,
+            "second-live-clock-worker",
+            original_conversation.user_id,
+        )
+
+    barrier = threading.Barrier(2)
+
+    def open_for(claim):
+        barrier.wait(timeout=5)
+        with sessions() as worker_db:
+            try:
+                open_active_interval(
+                    worker_db,
+                    claim=claim,
+                    task_id=task.id,
+                    now=datetime.now(UTC),
+                )
+                worker_db.commit()
+                return ("opened", claim.run_id)
+            except ValueError as error:
+                worker_db.rollback()
+                return (str(error), claim.run_id)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(open_for, (first_claim, second_claim)))
+    opened = [run_id for result, run_id in outcomes if result == "opened"]
+    rejected = [result for result, _ in outcomes if result != "opened"]
+    assert len(opened) == 1
+    assert rejected == ["another live run owns the active interval"]
+    with sessions() as verify_db:
+        row = verify_db.get(TaskAllowanceRecord, task.id)
+        assert row.active_run_id == opened[0]
+        assert row.active_fence == 1
+        assert row.active_started_at is not None
+        assert row.active_deadline_at is not None
+
+
 def test_backward_database_clock_does_not_clear_persisted_interval(
     allowance_pg, monkeypatch
 ):
@@ -753,3 +1031,32 @@ def test_backward_database_clock_does_not_clear_persisted_interval(
         row = db.get(TaskAllowanceRecord, task.id)
         assert row.active_started_at == started
         assert row.active_ms == 0
+
+
+def test_expired_episode_deadline_does_not_persist_active_interval(allowance_pg):
+    with allowance_pg() as db:
+        task, run, claim = _create_task_claim(
+            db, worker="expired-episode-clock-worker"
+        )
+        run.execution_configuration = _pinned_v6_configuration(
+            run.id,
+            run.project_id,
+            run.conversation_id,
+            claim.user_id,
+            active_deadline_at=datetime.now(UTC) - timedelta(seconds=1),
+        )
+        db.commit()
+        with pytest.raises(ValueError, match="episode active deadline has expired"):
+            open_active_interval(
+                db,
+                claim=claim,
+                task_id=task.id,
+                now=datetime.now(UTC),
+            )
+        db.rollback()
+        row = db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one_or_none()
+        assert row is None or (
+            row.active_started_at is None
+            and row.active_deadline_at is None
+            and row.active_run_id is None
+        )
