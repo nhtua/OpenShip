@@ -119,6 +119,8 @@ Result: **153 passed**, one existing SQLAlchemy deprecation warning.
 
 Result: **All checks passed**.
 
-Round 1 is an additional commit on top of d7b3273. Commit-hook verification
-remains to be run; no whole-suite results are claimed outside what that hook
-requires.
+Round 1 implementation commit: `6697f8e` (on top of `d7b3273`). Its required
+commit hook passed API Ruff, the selected API unit-test lane, and the staged
+secret scan. Vue checks were skipped because no frontend files changed. The
+hook did not provide a test count in its summary; the exact focused count above
+is the reported count. No integration/live/paid calls were run.
