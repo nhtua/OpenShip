@@ -71,6 +71,41 @@ def _text_result(result) -> tuple[str, str | None, dict | None]:
     )
 
 
+def _generation_stage_key(entries, runtime):
+    from .sessions.stages import StageKey
+
+    def digest(value):
+        return hashlib.sha256(
+            json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+
+    # Ordinary answers have one purpose/step/attempt. The input digest binds
+    # the admitted context while excluding this run's own public assistant
+    # materialization, which may appear after resume or recovery.
+    bound_entries = [
+        entry.model_dump(mode="json")
+        for entry in entries
+        if not (
+            entry.provenance.run_id == runtime.run_id
+            and entry.message.role == "assistant"
+        )
+    ]
+    return StageKey(
+        session_id=runtime.execution.session_id,
+        epoch=runtime.execution.session_epoch,
+        run_id=runtime.run_id,
+        purpose="generation",
+        plan_revision=0,
+        step_id="ordinary-answer",
+        attempt=1,
+        input_digest=digest(bound_entries),
+        evidence_digest=digest(
+            [item.model_dump(mode="json") for item in runtime.execution.selected_artifacts]
+        ),
+        model_binding=json.dumps(runtime.model_binding, separators=(",", ":")),
+    )
+
+
 def build_conversation_graph(
     checkpointer: BaseCheckpointSaver,
     *,
@@ -205,70 +240,37 @@ def build_conversation_graph(
         except ProviderError as refused:
             if refused.code != "context_limit_exceeded":
                 raise
-            return {
-                "assistant_response": refused.safe_message,
-                "finish_reason": "context_limit_exceeded",
-                "error": "context_limit_exceeded",
-                "usage": None,
-            }
+            raise
         client = runtime.clients
         answer_call = getattr(client, "answer", None)
         if answer_call is None:
             raise ProviderError("configuration_error")
+        session_factory = runtime.session_factory
+        if session_factory is None:
+            raise ProviderError("configuration_error")
         from .sessions.stages import (
-            StageKey,
             StageResult,
             commit_stage_result,
             load_committed_stage,
             mark_uncommitted_generation_dispositions,
         )
 
-        digest = lambda value: hashlib.sha256(
-            json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
-        ).hexdigest()
-        binding = json.dumps(runtime.model_binding, separators=(",", ":"))
-        stage_key = StageKey(
-            session_id=runtime.execution.session_id,
-            epoch=runtime.execution.session_epoch,
-            run_id=runtime.run_id,
-            purpose="generation",
-            plan_revision=0,
-            step_id="ordinary-answer",
-            attempt=1,
-            input_digest=digest(
-                [
-                    entry.model_dump(mode="json")
-                    for entry in entries
-                    if not (
-                        entry.provenance.kind == "transcript"
-                        and entry.provenance.run_id == runtime.run_id
-                        and entry.message.role == "assistant"
-                    )
-                ]
-            ),
-            evidence_digest=digest(
-                [item.model_dump(mode="json") for item in runtime.execution.selected_artifacts]
-            ),
-            model_binding=binding,
-        )
+        stage_key = _generation_stage_key(entries, runtime)
         result = None
-        session_factory = runtime.session_factory
-        if session_factory is not None:
-            db = session_factory()
-            if db is not None:
-                with db:
-                    result = load_committed_stage(db, stage_key)
+        db = session_factory()
+        if db is not None:
+            with db:
+                result = load_committed_stage(db, stage_key)
         if result is not None:
             result = result.payload
         else:
-            if session_factory is not None:
-                db = session_factory()
-                if db is not None:
-                    with db:
-                        mark_uncommitted_generation_dispositions(
-                            db, run_id=runtime.run_id
-                        )
-                        db.commit()
+            db = session_factory()
+            if db is not None:
+                with db:
+                    mark_uncommitted_generation_dispositions(
+                        db, session_id=runtime.execution.session_id, run_id=runtime.run_id
+                    )
+                    db.commit()
             generated = answer_call(request)
             text, finish_reason, usage = _text_result(generated)
             payload = {
@@ -280,16 +282,15 @@ def build_conversation_graph(
             attempt_id = getattr(client, "last_attempt_id", None)
             if attempt_id is not None:
                 references["attempt_id"] = str(attempt_id)
-            if session_factory is not None:
-                db = session_factory()
-                if db is not None:
-                    with db:
-                        commit_stage_result(
-                            db,
-                            key=stage_key,
-                            result=StageResult(payload=payload, references=references),
-                        )
-                        db.commit()
+            db = session_factory()
+            if db is not None:
+                with db:
+                    commit_stage_result(
+                        db,
+                        key=stage_key,
+                        result=StageResult(payload=payload, references=references),
+                    )
+                    db.commit()
             result = payload
         text = result["text"]
         finish_reason = result["finish_reason"]
@@ -309,7 +310,11 @@ def build_conversation_graph(
         if publisher is not None:
             entry = publisher(response)
             if entry is not None:
-                published = _entry(entry)
+                published = (
+                    entry
+                    if isinstance(entry, ConversationEntry)
+                    else _entry(entry)
+                )
                 return {
                     "entries": [published.model_dump(mode="json")],
                     "published_entry_id": str(published.id),

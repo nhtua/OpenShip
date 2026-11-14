@@ -336,6 +336,7 @@ def test_provider_cannot_switch_inside_active_episode():
 
 
 def test_context_overflow_retains_input_and_stops_before_generation():
+    from src.openship.providers.errors import ProviderError
     from src.openship.runs.worker import Worker
     clients = FakeClients(["must not be used"])
     graph = build_conversation_graph(
@@ -344,22 +345,17 @@ def test_context_overflow_retains_input_and_stops_before_generation():
     )
     config = {"configurable": {"thread_id": str(uuid4())}}
 
-    state = graph.invoke(
-        {"new_input": _input("large " * 100, 0)},
-        config=config,
-        durability="sync",
-    )
-
-    assert state["finish_reason"] == "context_limit_exceeded"
-    assert state["error"] == "context_limit_exceeded"
+    with pytest.raises(ProviderError) as refused:
+        graph.invoke(
+            {"new_input": _input("large " * 100, 0)},
+            config=config,
+            durability="sync",
+        )
+    assert refused.value.code == "context_limit_exceeded"
     assert clients.requests == []
     checkpoint = graph.get_state(config)
     assert checkpoint.values["entries"][0]["message"]["content"] == "large " * 100
-    assert checkpoint.values["entries"][1]["message"]["content"].startswith(
-        "the full conversation exceeds the context limit"
-    )
-    assert checkpoint.values.get("cursor") is None
-    assert Worker._v6_checkpoint_disposition(checkpoint) == "new_input"
+    assert Worker._v6_checkpoint_disposition(checkpoint) == "recover"
 
 
 def test_dispatch_keeps_planning_v2_behind_disabled_gate(monkeypatch):

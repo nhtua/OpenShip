@@ -1510,11 +1510,40 @@ class Worker:
             published_entry_id = None
             if run.graph_version == 6 and failure is None:
                 try:
-                    published_entry_id = self._v6_published_entry_id(
-                        graph_state, result.assistant_response
+                    from .sessions.reconcile import reconcile_publication
+
+                    checkpoint_identity = None
+                    existing_identity = None
+                    existing_message = None
+                    deterministic_identity = uuid.uuid5(
+                        run.session_id, f"run:{run.id}:final-response"
                     )
+                    existing_message = job.get(Message, deterministic_identity)
+                    if existing_message is not None:
+                        existing_identity = existing_message.id
+                        if existing_message.content != result.assistant_response:
+                            raise ProviderError("invalid_response")
+                    try:
+                        checkpoint_identity = self._v6_published_entry_id(
+                            graph_state, result.assistant_response
+                        )
+                    except ProviderError:
+                        if existing_identity is None:
+                            raise
+                    reconciled_publication = reconcile_publication(
+                        content=result.assistant_response,
+                        checkpoint_identity=checkpoint_identity,
+                        existing_identity=existing_identity,
+                    )
+                    published_entry_id = reconciled_publication.identity
                 except ProviderError as refused:
                     failure = refused
+                except ValueError as refused:
+                    failure = ProviderError(
+                        "invalid_response",
+                        safe_message="The committed public response could not be reconciled.",
+                        cause=refused,
+                    )
 
             # Auto-title the conversation if this is the first message
             new_title = None

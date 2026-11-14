@@ -1,24 +1,39 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
 from src.openship.auth.models import User
-from src.openship.chat.models import Conversation
+from src.openship.chat.models import Conversation, Message
 from src.openship.database.session import SessionLocal
-from src.openship.providers.contracts import RunLimits
-from src.openship.runs.conversation_graph import build_conversation_graph
-from src.openship.runs.sessions.models import ConversationSession
+from src.openship.events.service import append_event
+from src.openship.providers.attempts import DatabaseAttemptRecorder
+from src.openship.providers.contracts import ChatMessage, RunLimits, pin_profile
+from src.openship.providers.errors import ProviderError
+from src.openship.runs.conversation_graph import (
+    _generation_stage_key,
+    build_conversation_graph,
+)
+from src.openship.runs.models import Event, Outbox, ProviderAttempt, Run
+from src.openship.runs.sessions.history import append_session_entry
+from src.openship.runs.sessions.models import (
+    ConversationSession,
+    SessionEntry,
+    SessionStageRecord,
+)
 from src.openship.runs.sessions.runtime import SessionRuntime
 from src.openship.runs.sessions.stages import (
     StageKey,
     StageResult,
     commit_stage_result,
     load_committed_stage,
+    mark_uncommitted_generation_dispositions,
 )
+from src.openship.runs.sessions.state import ConversationEntry, EntryProvenance
 from src.openship.runs.tasks.v6_contracts import (
     ConversationEpisodeLimits,
     ExecutionConfigV6,
@@ -27,16 +42,47 @@ from src.openship.workspace.models import Project
 
 
 class _Clients:
-    def __init__(self, answer="saved answer"):
+    def __init__(self, answer="saved answer", publish=None):
         self.calls = 0
         self.answer_text = answer
+        self.publish_call = publish
 
     def answer(self, request):
         self.calls += 1
         return self.answer_text
 
+    def publish(self, response):
+        if self.publish_call:
+            return self.publish_call(response)
+        return None
 
-def _runtime(clients, session_id, run_id):
+
+class _FailAfterStageSaver(InMemorySaver):
+    def __init__(self, session_id):
+        super().__init__()
+        self.session_id = session_id
+        self.failed = False
+
+    def put(self, config, checkpoint, metadata, new_versions):
+        db = SessionLocal()
+        try:
+            has_stage = db.query(SessionStageRecord).filter(
+                SessionStageRecord.session_id == self.session_id
+            ).count() > 0
+        finally:
+            db.close()
+        if has_stage and not self.failed:
+            self.failed = True
+            raise RuntimeError("checkpoint write injected")
+        return super().put(config, checkpoint, metadata, new_versions)
+
+
+class _FailPublication:
+    def __call__(self, response):
+        raise RuntimeError("publication injected")
+
+
+def _runtime(clients, session_id, run_id, *, context_bytes=10000, session_factory=SessionLocal):
     execution = ExecutionConfigV6.model_construct(
         session_id=session_id,
         session_epoch=1,
@@ -47,94 +93,15 @@ def _runtime(clients, session_id, run_id):
             max_model_turns=1, max_generation_attempts=1, max_output_tokens=32),
     )
     model_config = SimpleNamespace(primary=SimpleNamespace(id="profile", profile_revision="r1", model="m1"),
-        limits=RunLimits(max_output_tokens=32, max_context_bytes=10000))
+        limits=RunLimits(max_output_tokens=32, max_context_bytes=context_bytes))
     return SessionRuntime(owner=object(), claim=object(), execution=execution,
-        model_config=model_config, session_factory=SessionLocal, clients=clients, run_id=run_id)
+        model_config=model_config, session_factory=session_factory, clients=clients, run_id=run_id)
 
 
-def _input():
+def _input(content="hello"):
     return {"id": str(uuid4()), "sequence": 0, "provenance": {"kind": "message",
         "record_id": str(uuid4()), "run_id": None, "operation_id": None},
-        "message": {"role": "user", "content": "hello"}}
-
-
-def _key(**changes):
-    values = {
-        "session_id": uuid4(),
-        "epoch": 1,
-        "run_id": uuid4(),
-        "purpose": "assessment",
-        "plan_revision": 1,
-        "step_id": "step-1",
-        "attempt": 1,
-        "input_digest": "a" * 64,
-        "evidence_digest": "b" * 64,
-        "model_binding": "profile@r1/m1",
-    }
-    values.update(changes)
-    return StageKey(**values)
-
-
-def test_committed_generation_survives_checkpoint_lag():
-    clients = _Clients()
-    db, session = _database_session()
-    session_id, run_id = session.id, uuid4()
-    db.close()
-    runtime = _runtime(clients, session_id, run_id)
-    graph = build_conversation_graph(InMemorySaver(), runtime_factory=lambda: runtime)
-    config = {"configurable": {"thread_id": str(session_id)}}
-    new_input = _input()
-    graph.invoke({"new_input": new_input}, config=config, durability="sync")
-    graph.invoke({"new_input": new_input}, config=config, durability="sync")
-    assert clients.calls == 1
-
-
-def test_operation_commit_before_checkpoint_does_not_redispatch():
-    dispatches = []
-    from src.openship.runs.sessions.reconcile import reconcile_pending_dispatch
-
-    outcome = reconcile_pending_dispatch(dispatches, committed_operation_ids={"operation-1"})
-    assert outcome == ("operation-1",)
-    assert dispatches == []
-
-
-def test_unsettled_dispatch_becomes_uncertain():
-    dispatches = [{"operation_id": "operation-1", "status": "pending"}]
-    from src.openship.runs.sessions.reconcile import reconcile_pending_dispatch
-
-    outcome = reconcile_pending_dispatch(dispatches, committed_operation_ids=set())
-    assert outcome[0]["status"] == "uncertain"
-    assert outcome[0]["automatic_executions"] == 0
-
-
-def test_final_publication_reconciles_both_commit_orders():
-    from src.openship.runs.sessions.reconcile import reconcile_publication
-    from src.openship.runs.transcript import commit_public_response
-
-    db, session = _database_session()
-    run_id = uuid4()
-    try:
-        first = commit_public_response(
-            db, session_id=session.id, conversation_id=session.conversation_id,
-            run_id=run_id, response="answer",
-        )
-        db.commit()
-        second = commit_public_response(
-            db, session_id=session.id, conversation_id=session.conversation_id,
-            run_id=run_id, response="answer",
-        )
-        db.commit()
-        assert first.id == second.id
-        assert reconcile_publication(
-            identity=first.id, content="answer", checkpoint_identity=None,
-            existing_identity=second.id,
-        ) == (first.id, "answer")
-        assert reconcile_publication(
-            identity=first.id, content="answer", checkpoint_identity=second.id,
-            existing_identity=None,
-        ) == (first.id, "answer")
-    finally:
-        db.close()
+        "message": {"role": "user", "content": content}}
 
 
 def _database_session():
@@ -149,50 +116,440 @@ def _database_session():
     conversation = Conversation(user_id=user.id, project_id=project.id, title="Stage")
     db.add(conversation)
     db.flush()
+    run = Run(conversation_id=conversation.id, project_id=project.id, status="running",
+        kind="chat", graph_version=6, fence=1)
+    db.add(run)
+    db.flush()
     session = ConversationSession(conversation_id=conversation.id, project_id=project.id,
-        epoch=1, graph_version=6, state_version=1)
+        epoch=1, graph_version=6, state_version=1, owner_run_id=run.id, owner_fence=1)
     db.add(session)
     db.commit()
-    return db, session
+    return db, session, run, conversation
+
+
+def _key(session, run, **changes):
+    values = {
+        "session_id": session.id,
+        "epoch": session.epoch,
+        "run_id": run.id,
+        "purpose": "generation",
+        "plan_revision": 0,
+        "step_id": "ordinary-answer",
+        "attempt": 1,
+        "input_digest": "a" * 64,
+        "evidence_digest": "b" * 64,
+        "model_binding": "profile@r1/m1",
+    }
+    values.update(changes)
+    return StageKey(**values)
+
+
+def test_committed_generation_survives_checkpoint_lag():
+    clients = _Clients()
+    db, session, run, _ = _database_session()
+    session_id, run_id = session.id, run.id
+    db.close()
+    runtime = _runtime(clients, session_id, run_id)
+    saver = _FailAfterStageSaver(session_id)
+    graph = build_conversation_graph(saver, runtime_factory=lambda: runtime)
+    config = {"configurable": {"thread_id": str(session_id)}}
+    new_input = _input()
+    with pytest.raises(RuntimeError, match="checkpoint write injected"):
+        graph.invoke({"new_input": new_input}, config=config, durability="sync")
+    checkpoint = graph.get_state(config).values
+    graph.invoke(
+        {
+            "invocation_mode": "recover",
+            "cursor": checkpoint.get("cursor") or {"stage": "answer"},
+            "active_run_id": str(run_id),
+            "entries": checkpoint.get("entries", ()),
+        },
+        config=config,
+        durability="sync",
+    )
+    assert clients.calls == 1
+
+
+def test_operation_commit_before_checkpoint_does_not_redispatch():
+    # Production operation dispatch wiring is deferred to Task 11.
+    from src.openship.runs.sessions.reconcile import (
+        DispatchRecord,
+        reconcile_pending_dispatch,
+    )
+
+    committed, pending, terminal, orphan = uuid4(), uuid4(), uuid4(), uuid4()
+    dispatches = tuple(DispatchRecord(operation_id=identity, status=status) for identity, status in (
+        (committed, "pending"), (pending, "dispatched"), (terminal, "failed")))
+    outcome = reconcile_pending_dispatch(
+        dispatches, committed_operation_ids={committed, orphan}
+    )
+    assert outcome.committed == (committed,)
+    assert outcome.uncertain == (pending,)
+    assert outcome.preserved == (terminal,)
+    assert outcome.automatic_executions == 0
+    assert outcome.dispatches == dispatches
+
+
+def test_final_publication_reconciles_both_commit_orders():
+    from src.openship.runs.sessions.reconcile import reconcile_publication
+    from src.openship.runs.transcript import commit_public_response
+
+    db, session, run, conversation = _database_session()
+    try:
+        committed_message = commit_public_response(db, session_id=session.id,
+            conversation_id=session.conversation_id, run_id=run.id, response="answer")
+        db.commit()
+        message_first = reconcile_publication(content="answer", checkpoint_identity=None,
+            existing_identity=committed_message.id)
+        checkpoint_first = reconcile_publication(content="answer",
+            checkpoint_identity=committed_message.id, existing_identity=None)
+        reconciled = commit_public_response(db, session_id=session.id,
+            conversation_id=session.conversation_id, run_id=run.id, response=message_first.content)
+        append_event(db, conversation.id, run.id, "test.response.published",
+            {"message_id": str(reconciled.id)})
+        db.commit()
+        assert message_first.identity == checkpoint_first.identity == reconciled.id
+        assert message_first.created is False and checkpoint_first.created is True
+        assert db.query(Message).filter(Message.id == reconciled.id).count() == 1
+        assert db.query(SessionEntry).filter(SessionEntry.id == reconciled.id).count() == 1
+        assert db.query(Event).filter_by(run_id=run.id, type="test.response.published").count() == 1
+        assert db.query(Outbox).filter_by(run_id=run.id, type="test.response.published").count() == 1
+    finally:
+        db.close()
+
+
+def test_committed_stage_survives_injected_failure(monkeypatch):
+    db, session, run, _ = _database_session()
+    clients = _Clients(publish=_FailPublication())
+    runtime = _runtime(clients, session.id, run.id)
+    graph = build_conversation_graph(InMemorySaver(), runtime_factory=lambda: runtime)
+    config = {"configurable": {"thread_id": str(session.id)}}
+    with pytest.raises(RuntimeError, match="publication injected"):
+        graph.invoke({"new_input": _input()}, config=config, durability="sync")
+    assert db.query(SessionStageRecord).filter(SessionStageRecord.session_id == session.id).count() == 1
+    assert clients.calls == 1
+    db.close()
+
+
+def test_final_outbox_preparation_failure_reconciles_committed_message(monkeypatch):
+    from src.openship.runs.sessions.reconcile import reconcile_publication
+    from src.openship.runs.transcript import commit_public_response
+
+    db, session, run, conversation = _database_session()
+    session_id, run_id = session.id, run.id
+    conversation_id = conversation.id
+    user_message = Message(
+        id=uuid4(), conversation_id=conversation_id, run_id=run_id,
+        role="user", content="hello",
+    )
+    db.add(user_message)
+    db.flush()
+    user_message_id = user_message.id
+    append_session_entry(
+        db, session_id=session_id, stable_id=f"message:{user_message.id}",
+        provenance="message", reference_type="message", reference_id=user_message.id,
+        entry_id=user_message.id,
+    )
+    db.commit()
+    db.close()
+
+    def publish(response):
+        with SessionLocal() as publication_db:
+            entry = commit_public_response(
+                publication_db,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                response=response,
+            )
+            publication_db.commit()
+            return entry
+
+    runtime = _runtime(_Clients(publish=publish), session_id, run_id)
+    graph = build_conversation_graph(InMemorySaver(), runtime_factory=lambda: runtime)
+    config = {"configurable": {"thread_id": str(session_id)}}
+    result = graph.invoke(
+        {"new_input": {
+        "id": str(user_message_id),
+        "sequence": 0,
+        "provenance": {"kind": "message", "record_id": str(user_message_id),
+                "run_id": None, "operation_id": None},
+            "message": {"role": "user", "content": "hello"},
+        }},
+        config=config,
+        durability="sync",
+    )
+    identity = result["published_entry_id"]
+    identity_uuid = UUID(identity)
+
+    from src.openship.messaging import outbox
+
+    def fail_enqueue(*args, **kwargs):
+        raise RuntimeError("outbox preparation injected")
+
+    with monkeypatch.context() as injected:
+        injected.setattr(outbox, "enqueue_event", fail_enqueue)
+        with SessionLocal() as event_db:
+            with pytest.raises(RuntimeError, match="outbox preparation injected"):
+                append_event(event_db, conversation_id, run_id, "test.response.published",
+                    {"message_id": identity})
+            event_db.rollback()
+
+    with SessionLocal() as reconcile_db:
+        event_db_message = reconcile_db.get(Message, identity_uuid)
+        reconciled = reconcile_publication(
+            content=result["assistant_response"],
+            checkpoint_identity=identity_uuid,
+            existing_identity=event_db_message.id,
+        )
+        assert reconciled.created is False
+        assert reconcile_db.query(Event).filter_by(run_id=run_id).count() == 0
+        assert reconcile_db.query(Outbox).filter_by(run_id=run_id).count() == 0
+        append_event(reconcile_db, conversation_id, run_id, "test.response.published",
+            {"message_id": identity})
+        reconcile_db.commit()
+        assert reconcile_db.query(Message).filter_by(id=identity_uuid).count() == 1
+        assert reconcile_db.query(SessionEntry).filter_by(id=identity_uuid).count() == 1
+        assert reconcile_db.query(Event).filter_by(run_id=run_id).count() == 1
+        assert reconcile_db.query(Outbox).filter_by(run_id=run_id).count() == 1
+
+
+def test_decision_commit_failure_does_not_dispatch_generation():
+    db, session, run, _ = _database_session()
+
+    class RejectDecision(_Clients):
+        @staticmethod
+        def validate_decision(request_id, decision):
+            raise RuntimeError("decision commit injected")
+
+    clients = RejectDecision()
+    runtime = _runtime(clients, session.id, run.id)
+    graph = build_conversation_graph(InMemorySaver(), runtime_factory=lambda: runtime)
+    config = {"configurable": {"thread_id": str(session.id)}}
+    parked = graph.invoke(
+        {"new_input": _input(), "committed_request": {"request_id": str(uuid4())}},
+        config=config,
+        durability="sync",
+    )
+    assert parked["__interrupt__"]
+    with pytest.raises(RuntimeError, match="decision commit injected"):
+        graph.invoke(Command(resume={"request_id": parked["cursor"]["request_id"]}),
+            config=config, durability="sync")
+    assert clients.calls == 0
+    assert db.query(SessionStageRecord).filter_by(session_id=session.id).count() == 0
+    assert db.query(ProviderAttempt).filter_by(run_id=run.id).count() == 0
+    db.close()
+
+
+def test_provider_response_commit_failure_disposes_charged_attempt(monkeypatch):
+    from src.openship.runs.sessions import stages
+    from tests.conftest import profile_spec
+
+    db, session, run, _ = _database_session()
+    session_id, run_id = session.id, run.id
+    db.close()
+    recorder = DatabaseAttemptRecorder(SessionLocal, run_id, 1, commit_each=True)
+
+    class RecorderClient:
+        last_attempt_id = None
+
+        def answer(self, request):
+            self.last_attempt_id = recorder.start(
+                pin_profile(profile_spec("primary-fixture")), reason="initial"
+            )
+            recorder.finish(self.last_attempt_id, "succeeded")
+            return "answer"
+
+    original_commit = stages.commit_stage_result
+    fail_once = True
+
+    def fail_provider_response_commit(*args, **kwargs):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("provider response commit injected")
+        return original_commit(*args, **kwargs)
+
+    monkeypatch.setattr(stages, "commit_stage_result", fail_provider_response_commit)
+    clients = RecorderClient()
+    runtime = _runtime(clients, session_id, run_id)
+    graph = build_conversation_graph(InMemorySaver(), runtime_factory=lambda: runtime)
+    config = {"configurable": {"thread_id": str(session_id)}}
+    new_input = _input()
+    with pytest.raises(RuntimeError, match="provider response commit injected"):
+        graph.invoke({"new_input": new_input}, config=config, durability="sync")
+    checkpoint = graph.get_state(config).values
+    graph.invoke(
+        {
+            "invocation_mode": "recover",
+            "cursor": checkpoint.get("cursor") or {"stage": "answer"},
+            "active_run_id": str(run_id),
+            "entries": checkpoint.get("entries", ()),
+        },
+        config=config,
+        durability="sync",
+    )
+    with SessionLocal() as verify:
+        attempts = verify.query(ProviderAttempt).filter_by(run_id=run_id).order_by(
+            ProviderAttempt.ordinal
+        ).all()
+        assert len(attempts) == 2
+        assert attempts[0].outcome == "failed"
+        assert attempts[0].error_code == "response_not_committed"
+        assert attempts[0].usage is None
+        assert attempts[1].outcome == "succeeded"
+        stage = verify.query(SessionStageRecord).filter_by(session_id=session_id).one()
+        assert StageResult.model_validate_json(stage.result_reference).references[
+            "attempt_id"
+        ] == str(attempts[1].id)
 
 
 def test_stage_bindings_are_exact_and_result_is_reused():
-    db, session = _database_session()
-    key = _key()
-    key = StageKey(**(key.model_dump() | {"session_id": session.id}))
+    db, session, run, _ = _database_session()
+    key = _key(session, run)
     result = StageResult(payload={"assessment": "ok"}, references={"attempt_id": str(uuid4())})
     try:
         commit_stage_result(db, key=key, result=result)
         db.commit()
         assert load_committed_stage(db, key) == result
-        assert load_committed_stage(db, _key_from(key, evidence_digest="c" * 64)) is None
-        assert load_committed_stage(db, _key_from(key, plan_revision=2)) is None
-        assert load_committed_stage(db, _key_from(key, model_binding="profile@r2/m2")) is None
-        assert load_committed_stage(db, _key_from(key, step_id="step-2")) is None
-        assert load_committed_stage(db, _key_from(key, attempt=2)) is None
-        assert load_committed_stage(db, _key_from(key, input_digest="d" * 64)) is None
+        assert load_committed_stage(db, _key(session, run, evidence_digest="c" * 64)) is None
+        assert load_committed_stage(db, _key(session, run, plan_revision=2)) is None
+        assert load_committed_stage(db, _key(session, run, model_binding="profile@r2/m2")) is None
+        assert load_committed_stage(db, _key(session, run, step_id="step-2")) is None
+        assert load_committed_stage(db, _key(session, run, attempt=2)) is None
+        assert load_committed_stage(db, _key(session, run, input_digest="d" * 64)) is None
     finally:
         db.close()
 
 
-def _key_from(key, **changes):
-    values = key.model_dump()
-    values.update(changes)
-    return StageKey(**values)
-
-
-@pytest.mark.parametrize("failure_point", ["provider_response_commit", "tool_publication",
-    "checkpoint_commit", "decision_commit", "final_outbox_preparation"])
-def test_committed_stage_survives_injected_failure(failure_point):
-    db, session = _database_session()
-    key = _key(purpose=failure_point)
-    key = StageKey(**(key.model_dump() | {"session_id": session.id}))
-    result = StageResult(payload={"answer": "durable"}, references={"attempt_id": str(uuid4())})
+def test_prior_committed_generation_attempt_is_not_relabelled():
+    db, session, run, _ = _database_session()
+    first, second, unsettled = uuid4(), uuid4(), uuid4()
     try:
-        commit_stage_result(db, key=key, result=result)
+        for attempt_id, ordinal in ((first, 1), (second, 2), (unsettled, 3)):
+            db.add(ProviderAttempt(id=attempt_id, run_id=run.id, ordinal=ordinal, fence=1,
+                profile_id="p", profile_revision="r", adapter="openai", requested_model="m",
+                outcome="succeeded", reserved_total_tokens=40, usage='{"total_tokens":12}'))
+        for attempt_id, ordinal in ((first, 1), (second, 2)):
+            stage_key = _key(session, run, attempt=ordinal, step_id=f"step-{ordinal}")
+            commit_stage_result(db, key=stage_key, result=StageResult(
+                payload={"text": f"answer-{ordinal}"},
+                references={"attempt_id": str(attempt_id)}))
         db.commit()
-        with pytest.raises(RuntimeError):
-            raise RuntimeError(failure_point)
-        assert load_committed_stage(db, key) == result
+        assert mark_uncommitted_generation_dispositions(db, session_id=session.id, run_id=run.id) == 1
+        db.commit()
+        assert db.get(ProviderAttempt, first).outcome == "succeeded"
+        assert db.get(ProviderAttempt, first).error_code is None
+        assert db.get(ProviderAttempt, second).outcome == "succeeded"
+        assert db.get(ProviderAttempt, second).error_code is None
+        assert db.get(ProviderAttempt, unsettled).outcome == "failed"
+        assert db.get(ProviderAttempt, unsettled).error_code == "response_not_committed"
+        assert db.get(ProviderAttempt, unsettled).usage == '{"total_tokens":12}'
+        assert db.get(ProviderAttempt, unsettled).reserved_total_tokens == 40
+    finally:
+        db.close()
+
+
+def test_overflow_is_refused_without_publication():
+    db, session, run, conversation = _database_session()
+    clients = _Clients()
+    runtime = _runtime(clients, session.id, run.id, context_bytes=20)
+    graph = build_conversation_graph(InMemorySaver(), runtime_factory=lambda: runtime)
+    with pytest.raises(ProviderError) as raised:
+        graph.invoke({"new_input": _input("too large" * 100)},
+            config={"configurable": {"thread_id": str(session.id)}}, durability="sync")
+    assert raised.value.code == "context_limit_exceeded"
+    assert clients.calls == 0
+    assert db.query(Message).filter(Message.conversation_id == conversation.id).count() == 0
+    assert db.query(SessionEntry).filter(SessionEntry.session_id == session.id).count() == 0
+    assert db.query(SessionStageRecord).filter(SessionStageRecord.session_id == session.id).count() == 0
+    db.close()
+
+
+def test_stage_capture_requires_session_factory():
+    db, session, run, _ = _database_session()
+    runtime = _runtime(_Clients(), session.id, run.id, session_factory=None)
+    graph = build_conversation_graph(InMemorySaver(), runtime_factory=lambda: runtime)
+    with pytest.raises(ProviderError) as raised:
+        graph.invoke({"new_input": _input()},
+            config={"configurable": {"thread_id": str(session.id)}}, durability="sync")
+    assert raised.value.code == "configuration_error"
+    db.close()
+
+
+def test_generation_digest_stable_across_resume_and_recover():
+    db, session, run, _conversation = _database_session()
+    runtime = _runtime(_Clients(), session.id, run.id)
+    user = ConversationEntry(
+        id=uuid4(),
+        sequence=0,
+        provenance=EntryProvenance(kind="message", record_id=uuid4()),
+        message=ChatMessage(role="user", content="input"),
+    )
+    public_assistant = ConversationEntry(
+        id=uuid4(),
+        sequence=1,
+        provenance=EntryProvenance(kind="message", record_id=uuid4(), run_id=run.id),
+        message=ChatMessage(role="assistant", content="answer"),
+    )
+    transcript_assistant = public_assistant.model_copy(
+        update={
+            "id": uuid4(),
+            "provenance": public_assistant.provenance.model_copy(
+                update={"kind": "transcript", "record_id": uuid4()}
+            ),
+        }
+    )
+    try:
+        original = _generation_stage_key((user,), runtime)
+        resumed = _generation_stage_key((user, public_assistant), runtime)
+        recovered = _generation_stage_key((user, transcript_assistant), runtime)
+        assert original.identity == resumed.identity == recovered.identity
+    finally:
+        db.close()
+
+
+def test_database_attempt_reference_is_persisted_in_generation_stage():
+    from tests.conftest import profile_spec
+
+    db, session, run, _ = _database_session()
+    session_id, run_id = session.id, run.id
+    db.close()
+    recorder = DatabaseAttemptRecorder(SessionLocal, run_id, 1, commit_each=True)
+
+    class RecorderClient:
+        last_attempt_id = None
+
+        def answer(self, request):
+            self.last_attempt_id = recorder.start(
+                pin_profile(profile_spec("primary-fixture")), reason="initial"
+            )
+            recorder.finish(self.last_attempt_id, "succeeded")
+            return "answer"
+
+    runtime = _runtime(RecorderClient(), session_id, run_id)
+    graph = build_conversation_graph(InMemorySaver(), runtime_factory=lambda: runtime)
+    graph.invoke(
+        {"new_input": _input()},
+        config={"configurable": {"thread_id": str(session_id)}},
+        durability="sync",
+    )
+    with SessionLocal() as verify:
+        stage = verify.query(SessionStageRecord).filter_by(session_id=session_id).one()
+        attempt = verify.query(ProviderAttempt).filter_by(run_id=run_id).one()
+        assert StageResult.model_validate_json(stage.result_reference).references[
+            "attempt_id"
+        ] == str(attempt.id)
+
+
+def test_malformed_committed_stage_fails_closed():
+    db, session, run, _ = _database_session()
+    key = _key(session, run)
+    db.add(SessionStageRecord(session_id=session.id, stage_key=key.identity,
+        digest=key.identity, result_reference=""))
+    db.commit()
+    try:
+        with pytest.raises(ValueError, match="committed session stage is malformed"):
+            load_committed_stage(db, key)
     finally:
         db.close()

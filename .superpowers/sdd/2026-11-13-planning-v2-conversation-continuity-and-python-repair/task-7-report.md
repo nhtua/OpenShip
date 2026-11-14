@@ -55,3 +55,65 @@ implementation.
 `feat: reconcile committed conversation stage effects`
 
 Commit SHA: `f745cc5`
+
+## Fix round 1
+
+### Findings → changes → evidence
+
+- **R7 — publication reconciliation was not wired at worker finalization.**
+  Worker v6 now reconciles checkpoint and deterministic existing-message
+  identities before finalization. Publication tests cover both orders, message
+  and session-entry identity uniqueness, and a failed outbox enqueue followed
+  by materialization of one event/outbox intent.
+- **R8 — lost responses were mislabeled and committed attempts could be swept.**
+  The disposition sweep now scopes references to the session, parses
+  `references.attempt_id`, skips all stage-referenced attempts, and changes only
+  unreferenced succeeded attempts with no error to `failed` /
+  `response_not_committed`. Usage and reservation fields remain unchanged.
+  A test preserves two referenced attempts and disposes a third.
+- **R9 — overflow was emitted as assistant text.** The graph now propagates
+  `context_limit_exceeded`; the refusal test verifies no generation, message,
+  session entry, or stage is produced.
+- **R10 — stage capture could silently skip persistence.** A missing factory
+  now fails with `configuration_error`; empty committed stage payloads fail
+  closed. The production graph test verifies a real `DatabaseAttemptRecorder`
+  attempt ID is stored in stage references.
+- **Input/replay — digest omitted current-run assistant messages only for one
+  provenance.** Key construction now excludes current-run assistant entries
+  regardless of `message` or `transcript` provenance. A focused test verifies
+  identity stability across those replay representations. Ordinary answer
+  purpose/step/attempt are documented as fixed.
+- **Dispatch reconciliation — mixed return types could invent committed IDs.**
+  It now returns a frozen typed result, preserves original dispatch records,
+  and reports only committed IDs present in the dispatch set. Production
+  operation dispatch wiring remains deferred to Task 11.
+
+### Verification
+
+- RED run after test changes: 7 expected failures exposed missing typed
+  dispatch/publication interfaces, unsafe disposition behavior, overflow
+  behavior, missing factory handling, and malformed-stage handling. The first
+  run also exposed a saver test-double type mismatch; the test was corrected
+  before implementation verification.
+- `tests/test_session_stage_replay.py`: **14 passed**.
+- `tests/test_conversation_graph.py tests/test_session_context.py`: **13 passed**.
+- `tests/test_provider_worker.py tests/test_tool_worker.py tests/test_run_transcript.py`:
+  **53 passed**.
+- `tests/test_session_admission.py tests/test_guarded_checkpointer.py`:
+  **29 passed**.
+- Focused Ruff check: **passed**.
+
+### Remaining gaps
+
+- Decision failure coverage injects failure at the graph's committed-decision
+  validation boundary and verifies no generation or stage is created. This
+  graph does not own the upstream decision transaction, so a crash inside that
+  transaction itself is not exercised here.
+- The event/outbox recovery test uses the production graph publication hook
+  and event service, but not a multi-process worker restart.
+- Operation dispatch reconciliation remains intentionally unwired until
+  Task 11. Multi-process PostgreSQL crash recovery is not claimed.
+
+### Fix commits
+
+Commit SHAs are recorded in the final fix-round commit.

@@ -51,7 +51,7 @@ def load_committed_stage(db: Session, key: StageKey) -> StageResult | None:
     if row is None:
         return None
     if not row.result_reference:
-        return None
+        raise ValueError("committed session stage is malformed")
     try:
         return StageResult.model_validate_json(row.result_reference)
     except ValueError as invalid:
@@ -75,8 +75,25 @@ def commit_stage_result(db: Session, *, key: StageKey, result: StageResult) -> S
     return result
 
 
-def mark_uncommitted_generation_dispositions(db: Session, *, run_id: UUID) -> int:
+def mark_uncommitted_generation_dispositions(
+    db: Session, *, session_id: UUID, run_id: UUID
+) -> int:
     """Make successful-but-unreferenced paid attempts explicit, not recoverable."""
+    referenced_attempts: set[str] = set()
+    references = (
+        db.query(SessionStageRecord.result_reference)
+        .filter(SessionStageRecord.session_id == session_id)
+        .all()
+    )
+    for (raw_result,) in references:
+        try:
+            result = StageResult.model_validate_json(raw_result)
+        except (TypeError, ValueError) as invalid:
+            raise ValueError("committed session stage is malformed") from invalid
+        attempt_id = result.references.get("attempt_id")
+        if attempt_id:
+            referenced_attempts.add(attempt_id)
+
     attempts = (
         db.query(ProviderAttempt)
         .filter(
@@ -87,7 +104,12 @@ def mark_uncommitted_generation_dispositions(db: Session, *, run_id: UUID) -> in
         .with_for_update()
         .all()
     )
+    updated = 0
     for attempt in attempts:
+        if str(attempt.id) in referenced_attempts:
+            continue
+        attempt.outcome = "failed"
         attempt.error_code = "response_not_committed"
+        updated += 1
     db.flush()
-    return len(attempts)
+    return updated
