@@ -1,7 +1,6 @@
 import os
 import subprocess
 import sys
-import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -38,7 +37,6 @@ def test_session_is_not_run_identity():
         session = ConversationSession(
             conversation_id=conversation.id,
             project_id=project.id,
-            thread_id=uuid.uuid4(),
             epoch=1,
             graph_version=6,
             state_version=1,
@@ -55,7 +53,7 @@ def test_session_is_not_run_identity():
         assert runs[0].id != runs[1].id
         assert runs[0].session_id == runs[1].session_id == session.id
         assert runs[0].fence != runs[1].fence
-        assert runs[0].session_id == runs[1].session_id
+        assert session.thread_id == session.id
 
 
 def test_session_cleanup_does_not_delete_thread(monkeypatch):
@@ -86,7 +84,6 @@ def test_session_cleanup_does_not_delete_thread(monkeypatch):
         session = ConversationSession(
             conversation_id=conversation.id,
             project_id=project.id,
-            thread_id=uuid.uuid4(),
             epoch=1,
             graph_version=6,
             state_version=1,
@@ -98,7 +95,7 @@ def test_session_cleanup_does_not_delete_thread(monkeypatch):
             conversation_id=conversation.id,
             project_id=project.id,
             session_id=session.id,
-            graph_thread_id=str(session.thread_id),
+            graph_thread_id=str(session.id),
             status="completed",
             ended_at=datetime.now(UTC) - timedelta(days=60),
         )

@@ -27,7 +27,6 @@ class ConversationSession(Base):
     project_id = Column(
         UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
     )
-    thread_id = Column(UUID(as_uuid=True), nullable=False, unique=True, default=uuid.uuid4)
     epoch = Column(Integer, nullable=False)
     graph_version = Column(Integer, nullable=False)
     state_version = Column(Integer, nullable=False)
@@ -40,6 +39,11 @@ class ConversationSession(Base):
     owner_fence = Column(Integer, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    @property
+    def thread_id(self):
+        """The stable checkpoint thread is the session's ownable identity."""
+        return self.id
 
     __table_args__ = (
         UniqueConstraint("conversation_id", "epoch", name="uq_conversation_session_epoch"),

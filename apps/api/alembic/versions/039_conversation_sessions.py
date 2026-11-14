@@ -19,7 +19,6 @@ def upgrade() -> None:
         sa.Column("id", UUID(as_uuid=True), primary_key=True),
         sa.Column("conversation_id", UUID(as_uuid=True), sa.ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False),
         sa.Column("project_id", UUID(as_uuid=True), sa.ForeignKey("projects.id", ondelete="CASCADE"), nullable=False),
-        sa.Column("thread_id", UUID(as_uuid=True), nullable=False, unique=True),
         sa.Column("epoch", sa.Integer(), nullable=False),
         sa.Column("graph_version", sa.Integer(), nullable=False),
         sa.Column("state_version", sa.Integer(), nullable=False),
