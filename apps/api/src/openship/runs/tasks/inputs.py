@@ -150,6 +150,15 @@ def bind_task_input(
         raise _refused("task_input_binding_invalid", "Task input binding identity is invalid")
     if not settings.planning_v2_enabled:
         raise _refused("planning_v2_disabled", "Planning v2 task inputs are disabled")
+    current_transaction = db.get_transaction()
+    if (
+        current_transaction is not None
+        and db.info.get("_task_input_locked_transaction") is current_transaction
+    ):
+        raise _refused(
+            "task_input_transaction_commit_required",
+            "Commit or roll back this task input before binding another input",
+        )
 
     from ...execution.admission import require_live_claim
 
@@ -213,6 +222,9 @@ def bind_task_input(
             "task_input_authority_changed",
             "The active conversation session no longer authorizes this task input",
         ) from None
+    current_transaction = db.get_transaction()
+    if current_transaction is not None:
+        db.info["_task_input_locked_transaction"] = current_transaction
     current_task = require_current_plan_step(
         db,
         task=task,

@@ -266,10 +266,38 @@ def _execution_request(
 
 
 def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> PreparedFiles:
-    """Read the pinned current bytes for one execution request."""
-    run = db.query(Run).filter(Run.id == request.root_run_id).first()
+    """Read current bytes only for the live claim that owns this request."""
+    from fastapi import HTTPException
+
+    from src.openship.execution.admission import (
+        require_live_claim,
+        require_live_claim_at_db_clock,
+    )
+
+    if claim is None or request.root_run_id != claim.run_id:
+        raise ToolPublicationError("execution_interrupted")
+    run = (
+        db.query(Run)
+        .filter(Run.id == claim.run_id)
+        .populate_existing()
+        .first()
+    )
     if run is None:
         raise ToolPublicationError("execution_interrupted")
+    try:
+        require_live_claim(db, claim, lock=False)
+    except HTTPException:
+        raise ToolPublicationError("execution_interrupted") from None
+    run_identity = (
+        run.id,
+        run.status,
+        run.kind,
+        run.graph_version,
+        run.project_id,
+        run.conversation_id,
+        run.session_id,
+        run.fence,
+    )
     if run.graph_version == 6:
         if not settings.planning_v2_enabled:
             raise ToolPublicationError("planning_v2_disabled")
@@ -316,13 +344,35 @@ def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> Prepare
             raise ToolPublicationError("artifact_unavailable")
         return data
 
-    return PreparedFiles(
+    prepared = PreparedFiles(
         source=load(request.source),
         inputs={
             item.alias: load(item.artifact, task_input=task_input_errors)
             for item in request.inputs
         },
     )
+    current = (
+        db.query(Run)
+        .filter(Run.id == claim.run_id)
+        .populate_existing()
+        .first()
+    )
+    if current is None or (
+        current.id,
+        current.status,
+        current.kind,
+        current.graph_version,
+        current.project_id,
+        current.conversation_id,
+        current.session_id,
+        current.fence,
+    ) != run_identity:
+        raise ToolPublicationError("execution_interrupted")
+    try:
+        require_live_claim_at_db_clock(db, claim)
+    except HTTPException:
+        raise ToolPublicationError("execution_interrupted") from None
+    return prepared
 
 
 async def analysis_execute(arguments, invocation, control):

@@ -347,6 +347,59 @@ def test_binding_rechecks_database_lease_after_artifact_io(tmp_path, monkeypatch
         lane.db.close()
 
 
+def test_repeated_bind_in_locked_transaction_refuses_before_storage_io(
+    tmp_path, monkeypatch
+):
+    from src.openship.runs.tasks import inputs
+
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        first = lane.store_artifact(b"first")
+        second = lane.store_artifact(b"second")
+        verified = []
+        verify = inputs._verify_artifact_bytes
+
+        def count_verification(row, reference):
+            verified.append(row.id)
+            verify(row, reference)
+
+        monkeypatch.setattr(inputs, "_verify_artifact_bytes", count_verification)
+        bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ArtifactRef(
+                id=first.id, sha256=first.sha256,
+                size_bytes=first.size_bytes, media_type=first.media_type,
+            ),
+            purpose="data",
+        )
+
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ArtifactRef(
+                    id=second.id, sha256=second.sha256,
+                    size_bytes=second.size_bytes, media_type=second.media_type,
+                ),
+                purpose="data",
+            )
+
+        assert refused.value.detail["error"]["code"] == (
+            "task_input_transaction_commit_required"
+        )
+        assert verified == [first.id]
+    finally:
+        lane.db.close()
+
+
 def test_admission_refuses_binding_without_durable_session_pins(tmp_path, monkeypatch):
     lane = Lane(tmp_path)
     try:
@@ -437,6 +490,105 @@ def test_sandbox_staging_reports_disabled_v6_gate(tmp_path, monkeypatch):
             )
 
         assert refused.value.code == "planning_v2_disabled"
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.parametrize(
+    ("claim_graph", "request_graph"),
+    [(1, 6), (6, 5)],
+)
+def test_prepare_execution_rejects_claim_request_root_mismatch(
+    tmp_path, monkeypatch, claim_graph, request_graph
+):
+    lane = Lane(tmp_path)
+    try:
+        if claim_graph == 6:
+            _v6_task(lane, monkeypatch)
+        else:
+            lane.run.graph_version = claim_graph
+            lane.db.commit()
+        other_root = Run(
+            conversation_id=lane.conversation.id,
+            project_id=lane.project.id,
+            client_request_id=str(uuid.uuid4()),
+            status="completed",
+            kind="chat" if request_graph in (5, 6) else "tool",
+            graph_version=request_graph,
+        )
+        lane.db.add(other_root)
+        lane.db.flush()
+        source = lane.store_artifact(b"source bytes")
+        request = SimpleNamespace(
+            root_run_id=other_root.id,
+            source=ArtifactRef(
+                id=source.id,
+                sha256=source.sha256,
+                size_bytes=source.size_bytes,
+                media_type=source.media_type,
+            ),
+            inputs=(),
+        )
+        lane.db.commit()
+
+        with pytest.raises(ToolPublicationError) as refused:
+            prepare_execution(
+                lane.db, claim=lane.claim, request=request, store=lane.store
+            )
+
+        assert refused.value.code == "execution_interrupted"
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.parametrize("graph_version", [1, 2, 3, 4, 5])
+def test_prepare_execution_keeps_matching_legacy_claim_root(tmp_path, graph_version):
+    lane = Lane(tmp_path)
+    try:
+        lane.run.graph_version = graph_version
+        source = lane.store_artifact(b"legacy source")
+        request = lane.request(source, [], [])
+
+        prepared = prepare_execution(
+            lane.db, claim=lane.claim, request=request, store=lane.store
+        )
+
+        assert prepared.source == b"legacy source"
+        assert prepared.inputs == {}
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "changed"),
+    [("status", "cancelled"), ("graph_version", 6)],
+)
+def test_prepare_execution_rechecks_run_after_artifact_io(
+    tmp_path, monkeypatch, field, changed
+):
+    from contextlib import contextmanager
+
+    lane = Lane(tmp_path)
+    try:
+        source = lane.store_artifact(b"source bytes")
+        request = lane.request(source, [], [])
+        original_open = lane.store.open_verified
+
+        @contextmanager
+        def change_run_after_read(row):
+            with original_open(row) as stream:
+                yield stream
+            setattr(lane.run, field, changed)
+            lane.db.commit()
+
+        monkeypatch.setattr(lane.store, "open_verified", change_run_after_read)
+
+        with pytest.raises(ToolPublicationError) as refused:
+            prepare_execution(
+                lane.db, claim=lane.claim, request=request, store=lane.store
+            )
+
+        assert refused.value.code == "execution_interrupted"
     finally:
         lane.db.close()
 
@@ -552,6 +704,7 @@ def test_foreign_scope_and_duplicate_names_do_not_alias(tmp_path, monkeypatch):
             lane.db, claim=lane.claim, task_id=task.id, plan_revision=1,
             step_id="analyze", artifact=first_ref, purpose="data",
         )
+        lane.db.commit()
         second_binding = bind_task_input(
             lane.db, claim=lane.claim, task_id=task.id, plan_revision=1,
             step_id="analyze", artifact=second_ref, purpose="data",
@@ -607,10 +760,12 @@ def test_rebind_is_idempotent_and_plan_revision_preserves_step_identity(tmp_path
             lane.db, claim=lane.claim, task_id=task.id, plan_revision=1,
             step_id="analyze", artifact=ref, purpose="data",
         )
+        lane.db.commit()
         again = bind_task_input(
             lane.db, claim=lane.claim, task_id=task.id, plan_revision=1,
             step_id="analyze", artifact=ref, purpose="data",
         )
+        lane.db.commit()
         task.current_revision = 2
         plan = TaskPlan(
             revision=2,
