@@ -243,11 +243,9 @@ class TaskStepAttempt(Base):
         ),
         UniqueConstraint(
             "task_id",
-            "plan_revision",
             "step_id",
-            "cycle_id",
-            "cycle_ordinal",
-            name="uq_task_step_attempts_task_cycle_identity",
+            "ordinal",
+            name="uq_task_step_attempts_task_step_ordinal",
         ),
         CheckConstraint(
             _in("status", ATTEMPT_STATUSES), name="ck_task_step_attempts_status"

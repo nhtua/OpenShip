@@ -3,15 +3,16 @@ from __future__ import annotations
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from src.openship.artifacts.models import Artifact
-from src.openship.auth.models import User
+from src.openship.auth.models import Base, User
 from src.openship.chat.models import Conversation
 from src.openship.execution.models import ToolOperation
 from src.openship.runs.models import Run
@@ -30,6 +31,24 @@ from src.openship.runs.tasks.v6_state import (
 )
 from src.openship.workspace.models import Project
 from tests.conftest import TestSessionLocal
+
+
+@contextmanager
+def _foreign_key_session():
+    import src.openship.database.models  # noqa: F401
+
+    engine = create_engine("sqlite://")
+
+    @event.listens_for(engine, "connect")
+    def _enable_foreign_keys(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    Base.metadata.create_all(engine)
+    try:
+        with sessionmaker(bind=engine)() as db:
+            yield db
+    finally:
+        engine.dispose()
 
 
 def _identity(db, *, graph_version: int = 6):
@@ -154,6 +173,10 @@ def test_v6_attempt_four_requires_new_cycle():
             attempt_ordinal=4, cycle_ordinal=1, total_attempts=3, grant_id=None
         )
 
+    with pytest.raises(TaskCycleError, match="grant"):
+        validate_attempt_cycle(
+            attempt_ordinal=4, cycle_ordinal=2, total_attempts=3, grant_id=None
+        )
     validate_attempt_cycle(
         attempt_ordinal=4,
         cycle_ordinal=2,
@@ -191,6 +214,58 @@ def test_v6_attempt_four_requires_new_cycle():
             )
         )
         db.commit()
+
+
+def test_multiple_attempts_per_cycle_use_task_step_global_ordinal():
+    with TestSessionLocal() as db:
+        user, _, _, run, task = _identity(db)
+        first_operation = _operation(db, run, user)
+        second_operation = _operation(db, run, user)
+        cycle = TaskRepairCycle(
+            task_id=task.id, ordinal=1, total_attempts=3, status="active"
+        )
+        db.add(cycle)
+        db.flush()
+        for ordinal, operation in ((1, first_operation), (2, second_operation)):
+            db.add(
+                TaskStepAttempt(
+                    task_id=task.id,
+                    run_id=run.id,
+                    plan_revision=1,
+                    step_id="inspect",
+                    ordinal=ordinal,
+                    graph_version=6,
+                    cycle_id=cycle.id,
+                    cycle_ordinal=1,
+                    status="succeeded",
+                    operation_id=operation.id,
+                )
+            )
+        db.commit()
+        assert (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=task.id, step_id="inspect")
+            .count()
+            == 2
+        )
+
+        duplicate_operation = _operation(db, run, user)
+        db.add(
+            TaskStepAttempt(
+                task_id=task.id,
+                run_id=run.id,
+                plan_revision=1,
+                step_id="inspect",
+                ordinal=2,
+                graph_version=6,
+                cycle_id=cycle.id,
+                cycle_ordinal=1,
+                status="succeeded",
+                operation_id=duplicate_operation.id,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
 
 
 def test_v5_attempt_limit_still_holds():
@@ -249,8 +324,7 @@ def test_v6_plan_revision_is_unique_per_task():
 
 
 def test_input_binding_binds_exact_artifact_digest_and_rejects_duplicate_identity():
-    with TestSessionLocal() as db:
-        db.connection().exec_driver_sql("PRAGMA foreign_keys=ON")
+    with _foreign_key_session() as db:
         assert db.connection().exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
         artifact_fk = db.connection().exec_driver_sql(
             "PRAGMA foreign_key_list(task_input_bindings)"
@@ -322,6 +396,7 @@ def test_input_binding_binds_exact_artifact_digest_and_rejects_duplicate_identit
         )
         with pytest.raises(IntegrityError, match="FOREIGN KEY"):
             db.commit()
+        db.rollback()
 
 
 def test_repair_cycle_requires_grant_after_initial():

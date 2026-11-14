@@ -45,8 +45,8 @@ def upgrade() -> None:
             "(cycle_id IS NOT NULL AND cycle_ordinal >= 1)",
         )
         batch.create_unique_constraint(
-            "uq_task_step_attempts_task_cycle_identity",
-            ["task_id", "plan_revision", "step_id", "cycle_id", "cycle_ordinal"],
+            "uq_task_step_attempts_task_step_ordinal",
+            ["task_id", "step_id", "ordinal"],
         )
 
     with op.batch_alter_table("artifacts") as batch:
@@ -179,7 +179,7 @@ def downgrade() -> None:
         batch.drop_constraint("uq_artifacts_id_sha256", type_="unique")
     with op.batch_alter_table("task_step_attempts") as batch:
         batch.drop_constraint(
-            "uq_task_step_attempts_task_cycle_identity", type_="unique"
+            "uq_task_step_attempts_task_step_ordinal", type_="unique"
         )
         batch.drop_constraint("ck_task_step_attempts_cycle", type_="check")
         batch.drop_constraint(
