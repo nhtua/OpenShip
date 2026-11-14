@@ -52,6 +52,7 @@ def _v6_task(lane: Lane, monkeypatch) -> TaskRecord:
         initiator_id=lane.user.id,
         graph_version=6,
         current_revision=1,
+        status="planned",
     )
     lane.db.add(task)
     lane.db.commit()
@@ -308,6 +309,57 @@ def test_binding_rechecks_plan_after_artifact_io(tmp_path, monkeypatch):
         lane.db.close()
 
 
+@pytest.mark.parametrize(
+    ("field", "changed"),
+    [
+        ("status", "cancelled"),
+        ("status", "completed"),
+        ("status", "blocked"),
+        ("status", "failed"),
+        ("graph_version", 5),
+    ],
+)
+def test_binding_rechecks_task_status_and_version_after_artifact_io(
+    tmp_path, monkeypatch, field, changed
+):
+    from src.openship.runs.tasks import inputs
+
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"candidate")
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        verify = inputs._verify_artifact_bytes
+
+        def change_task(row, reference):
+            verify(row, reference)
+            current = lane.db.query(TaskRecord).filter_by(id=task.id).one()
+            setattr(current, field, changed)
+            lane.db.commit()
+
+        monkeypatch.setattr(inputs, "_verify_artifact_bytes", change_task)
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+
+        assert refused.value.detail["error"]["code"] == "task_input_authority_changed"
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+    finally:
+        lane.db.close()
+
+
 def test_binding_rechecks_database_lease_after_artifact_io(tmp_path, monkeypatch):
     from src.openship.runs.tasks import inputs
 
@@ -343,6 +395,67 @@ def test_binding_rechecks_database_lease_after_artifact_io(tmp_path, monkeypatch
 
         assert refused.value.detail["error"]["code"] == "task_input_authority_changed"
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+    finally:
+        lane.db.close()
+
+
+def test_failed_session_lock_marks_transaction_until_rollback(
+    tmp_path, monkeypatch
+):
+    from src.openship.runs.sessions import admission as session_admission
+    from src.openship.runs.sessions.admission import SessionAdmissionError
+    from src.openship.runs.tasks import inputs
+
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"candidate")
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        verify_calls = []
+        verify = inputs._verify_artifact_bytes
+        real_lock = session_admission.lock_session_claim
+
+        def count_verify(row, reference):
+            verify_calls.append(row.id)
+            verify(row, reference)
+
+        def fail_after_scope_lock(db, *, claim):
+            db.query(Conversation).filter_by(id=lane.conversation.id).with_for_update().first()
+            raise SessionAdmissionError("injected failure after scope lock")
+
+        monkeypatch.setattr(inputs, "_verify_artifact_bytes", count_verify)
+        monkeypatch.setattr(
+            session_admission, "lock_session_claim", fail_after_scope_lock
+        )
+        with pytest.raises(HTTPException) as first:
+            bind_task_input(
+                lane.db, claim=lane.claim, task_id=task.id, plan_revision=1,
+                step_id="analyze", artifact=ref, purpose="data",
+            )
+        assert first.value.detail["error"]["code"] == "task_input_authority_changed"
+
+        with pytest.raises(HTTPException) as retry:
+            bind_task_input(
+                lane.db, claim=lane.claim, task_id=task.id, plan_revision=1,
+                step_id="analyze", artifact=ref, purpose="data",
+            )
+        assert retry.value.detail["error"]["code"] == (
+            "task_input_transaction_commit_required"
+        )
+        assert verify_calls == [artifact.id]
+
+        lane.db.rollback()
+        monkeypatch.setattr(session_admission, "lock_session_claim", real_lock)
+        bind_task_input(
+            lane.db, claim=lane.claim, task_id=task.id, plan_revision=1,
+            step_id="analyze", artifact=ref, purpose="data",
+        )
+        assert verify_calls == [artifact.id, artifact.id]
     finally:
         lane.db.close()
 
@@ -593,6 +706,47 @@ def test_prepare_execution_rechecks_run_after_artifact_io(
         lane.db.close()
 
 
+def test_prepare_execution_locks_claim_before_database_clock_recheck(
+    tmp_path, monkeypatch
+):
+    from src.openship.execution import admission as execution_admission
+
+    lane = Lane(tmp_path)
+    try:
+        source = lane.store_artifact(b"source bytes")
+        request = lane.request(source, [], [])
+        events = []
+        require_live_claim = execution_admission.require_live_claim
+        require_live_claim_at_db_clock = (
+            execution_admission.require_live_claim_at_db_clock
+        )
+
+        def record_claim(db, claim, *, lock=True):
+            events.append(("claim", lock))
+            return require_live_claim(db, claim, lock=lock)
+
+        def record_clock(db, claim):
+            events.append(("clock", None))
+            return require_live_claim_at_db_clock(db, claim)
+
+        monkeypatch.setattr(
+            execution_admission, "require_live_claim", record_claim
+        )
+        monkeypatch.setattr(
+            execution_admission,
+            "require_live_claim_at_db_clock",
+            record_clock,
+        )
+        prepared = prepare_execution(
+            lane.db, claim=lane.claim, request=request, store=lane.store
+        )
+
+        assert prepared.source == b"source bytes"
+        assert events == [("claim", False), ("claim", True), ("clock", None)]
+    finally:
+        lane.db.close()
+
+
 def test_planning_v2_gate_blocks_input_binding_when_disabled(tmp_path, monkeypatch):
     lane = Lane(tmp_path)
     try:
@@ -673,7 +827,7 @@ def test_missing_or_changed_bytes_blocks_only_current_work(tmp_path, monkeypatch
                     lane.db, claim=lane.claim, request=request, store=lane.store
                 )
             assert refused.value.code == "task_input_authority_unavailable"
-        assert lane.db.get(TaskRecord, task.id).status == "unknown"
+        assert lane.db.get(TaskRecord, task.id).status == "planned"
         assert lane.db.get(TaskInputBinding, binding.id) is not None
         assert lane.db.get(Conversation, lane.conversation.id) is not None
     finally:

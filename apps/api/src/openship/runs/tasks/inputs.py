@@ -77,6 +77,14 @@ def require_current_plan_step(
     task = task_query.one_or_none()
     if task is None:
         raise _refused("task_input_step_unapproved", "The task is unavailable")
+    if (
+        task.graph_version != 6
+        or task.status not in {"planned", "running", "waiting", "verification_pending"}
+    ):
+        raise _refused(
+            "task_input_authority_changed",
+            "The task is no longer eligible to receive inputs",
+        )
     if plan_revision != task.current_revision:
         raise _refused(
             "task_input_step_unapproved",
@@ -215,6 +223,11 @@ def bind_task_input(
     # Recheck mutable authority after byte I/O; no database lock spans storage I/O.
     from ...runs.sessions.admission import SessionAdmissionError, lock_session_claim
 
+    # The scope/session locks can be acquired incrementally. Even if admission
+    # fails partway through, this transaction must not perform more storage I/O.
+    lock_transaction = db.get_transaction()
+    if lock_transaction is not None:
+        db.info["_task_input_locked_transaction"] = lock_transaction
     try:
         _, current_run, _ = lock_session_claim(db, claim=claim)
     except SessionAdmissionError:
@@ -222,9 +235,6 @@ def bind_task_input(
             "task_input_authority_changed",
             "The active conversation session no longer authorizes this task input",
         ) from None
-    current_transaction = db.get_transaction()
-    if current_transaction is not None:
-        db.info["_task_input_locked_transaction"] = current_transaction
     current_task = require_current_plan_step(
         db,
         task=task,

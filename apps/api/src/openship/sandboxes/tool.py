@@ -369,6 +369,10 @@ def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> Prepare
     ) != run_identity:
         raise ToolPublicationError("execution_interrupted")
     try:
+        # This path is legacy-only: graph 6 returned above before storage I/O.
+        # Acquire run/job locks in canonical order only after I/O, then perform
+        # the database-clock lease check while those locks remain held.
+        require_live_claim(db, claim, lock=True)
         require_live_claim_at_db_clock(db, claim)
     except HTTPException:
         raise ToolPublicationError("execution_interrupted") from None
