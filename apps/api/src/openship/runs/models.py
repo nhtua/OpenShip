@@ -386,7 +386,10 @@ from .sessions.models import (  # noqa: F401
 from .tasks.models import (  # noqa: F401
     TaskDecisionCommandRecord,
     TaskDecisionRecord,
+    TaskInputBinding,
     TaskPlanRecord,
     TaskRecord,
+    TaskRepairCycle,
+    TaskRunBinding,
     TaskStepAttempt,
 )

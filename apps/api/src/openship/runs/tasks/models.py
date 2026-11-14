@@ -19,6 +19,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -114,7 +115,7 @@ class TaskRecord(Base):
 
     __table_args__ = (
         UniqueConstraint("run_id", name="uq_task_records_run_id"),
-        CheckConstraint("graph_version = 5", name="ck_task_records_graph_version"),
+        CheckConstraint("graph_version IN (5, 6)", name="ck_task_records_graph_version"),
         CheckConstraint("current_revision >= 0", name="ck_task_records_revision"),
         CheckConstraint("fence >= 0", name="ck_task_records_fence"),
         CheckConstraint("active_ms >= 0", name="ck_task_records_active_ms"),
@@ -171,6 +172,7 @@ class TaskPlanRecord(Base):
 
     __table_args__ = (
         UniqueConstraint("run_id", "revision", name="uq_task_plans_run_revision"),
+        UniqueConstraint("task_id", "revision", name="uq_task_plans_task_revision"),
         CheckConstraint("revision >= 1", name="ck_task_plans_revision"),
         CheckConstraint(_in("status", PLAN_STATUSES), name="ck_task_plans_status"),
         Index("ix_task_plans_task_id", "task_id"),
@@ -196,6 +198,9 @@ class TaskStepAttempt(Base):
     plan_revision = Column(Integer, nullable=False)
     step_id = Column(String(64), nullable=False)
     ordinal = Column(Integer, nullable=False)
+    graph_version = Column(Integer, nullable=False, server_default="5")
+    cycle_id = Column(UUID(as_uuid=True), nullable=True)
+    cycle_ordinal = Column(Integer, nullable=True)
     status = Column(String(16), nullable=False)
     operation_id = Column(
         UUID(as_uuid=True),
@@ -224,7 +229,25 @@ class TaskStepAttempt(Base):
         ),
         CheckConstraint("plan_revision >= 1", name="ck_task_step_attempts_revision"),
         CheckConstraint(
-            "ordinal >= 1 AND ordinal <= 3", name="ck_task_step_attempts_ordinal"
+            "(graph_version = 5 AND ordinal BETWEEN 1 AND 3) OR "
+            "(graph_version = 6 AND ordinal >= 1)",
+            name="ck_task_step_attempts_ordinal",
+        ),
+        CheckConstraint(
+            "graph_version IN (5, 6)", name="ck_task_step_attempts_graph_version"
+        ),
+        CheckConstraint(
+            "(cycle_id IS NULL AND cycle_ordinal IS NULL) OR "
+            "(cycle_id IS NOT NULL AND cycle_ordinal >= 1)",
+            name="ck_task_step_attempts_cycle",
+        ),
+        UniqueConstraint(
+            "task_id",
+            "plan_revision",
+            "step_id",
+            "cycle_id",
+            "cycle_ordinal",
+            name="uq_task_step_attempts_task_cycle_identity",
         ),
         CheckConstraint(
             _in("status", ATTEMPT_STATUSES), name="ck_task_step_attempts_status"
@@ -339,4 +362,106 @@ class TaskDecisionCommandRecord(Base):
         ),
         Index("ix_task_decision_commands_task_id", "task_id"),
         Index("ix_task_decision_commands_decision_id", "decision_id"),
+    )
+
+
+class TaskRunBinding(Base):
+    """A run that continues a durable v6 task without changing its origin."""
+
+    __tablename__ = "task_run_bindings"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    task_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("task_records.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("runs.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("task_id", "run_id", name="uq_task_run_bindings_task_run"),
+        UniqueConstraint("run_id", name="uq_task_run_bindings_run"),
+        Index("ix_task_run_bindings_task_id", "task_id"),
+    )
+
+
+class TaskInputBinding(Base):
+    """An immutable reference to an exact artifact revision used by a task."""
+
+    __tablename__ = "task_input_bindings"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    task_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("task_records.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    plan_revision = Column(Integer, nullable=False)
+    step_id = Column(String(64), nullable=False)
+    artifact_id = Column(UUID(as_uuid=True), nullable=False)
+    producer_run_id = Column(
+        UUID(as_uuid=True), ForeignKey("runs.id", ondelete="SET NULL"), nullable=True
+    )
+    purpose = Column(String(64), nullable=False)
+    artifact_sha256 = Column(String(64), nullable=False)
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["artifact_id", "artifact_sha256"],
+            ["artifacts.id", "artifacts.sha256"],
+            ondelete="RESTRICT",
+            name="fk_task_input_bindings_exact_artifact",
+        ),
+        UniqueConstraint(
+            "task_id",
+            "plan_revision",
+            "step_id",
+            "artifact_id",
+            "purpose",
+            name="uq_task_input_bindings_identity",
+        ),
+        CheckConstraint("plan_revision >= 1", name="ck_task_input_bindings_revision"),
+        Index("ix_task_input_bindings_task_id", "task_id"),
+    )
+
+
+class TaskRepairCycle(Base):
+    """A bounded attempt cycle with its pinned total and optional grant."""
+
+    __tablename__ = "task_repair_cycles"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    task_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("task_records.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    ordinal = Column(Integer, nullable=False)
+    total_attempts = Column(Integer, nullable=False)
+    grant_id = Column(UUID(as_uuid=True), nullable=True)
+    status = Column(String(24), nullable=False)
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("task_id", "ordinal", name="uq_task_repair_cycles_task_ordinal"),
+        CheckConstraint("ordinal >= 1", name="ck_task_repair_cycles_ordinal"),
+        CheckConstraint(
+            "total_attempts >= 1", name="ck_task_repair_cycles_total_attempts"
+        ),
+        CheckConstraint(
+            "ordinal = 1 OR grant_id IS NOT NULL",
+            name="ck_task_repair_cycles_grant",
+        ),
     )

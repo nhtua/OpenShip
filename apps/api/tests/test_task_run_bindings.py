@@ -1,0 +1,518 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from src.openship.artifacts.models import Artifact
+from src.openship.auth.models import User
+from src.openship.chat.models import Conversation
+from src.openship.execution.models import ToolOperation
+from src.openship.runs.models import Run
+from src.openship.runs.tasks.models import (
+    TaskInputBinding,
+    TaskPlanRecord,
+    TaskRecord,
+    TaskRepairCycle,
+    TaskStepAttempt,
+)
+from src.openship.runs.tasks.v6_state import (
+    TaskCycleError,
+    bind_task_run,
+    task_for_run,
+    validate_attempt_cycle,
+)
+from src.openship.workspace.models import Project
+from tests.conftest import TestSessionLocal
+
+
+def _identity(db, *, graph_version: int = 6):
+    suffix = uuid.uuid4().hex[:12]
+    user = User(
+        username=f"bindings_{suffix}",
+        email=f"bindings_{suffix}@example.test",
+        password_hash="hash",
+    )
+    db.add(user)
+    db.flush()
+    project = Project(owner_user_id=user.id, name=f"bindings {suffix}")
+    db.add(project)
+    db.flush()
+    conversation = Conversation(
+        user_id=user.id, project_id=project.id, title="bindings"
+    )
+    db.add(conversation)
+    db.flush()
+    run = Run(
+        conversation_id=conversation.id,
+        project_id=project.id,
+        status="running",
+        kind="chat",
+        graph_version=graph_version,
+    )
+    db.add(run)
+    db.flush()
+    task = TaskRecord(
+        run_id=run.id,
+        project_id=project.id,
+        conversation_id=conversation.id,
+        initiator_id=user.id,
+        graph_version=graph_version,
+    )
+    db.add(task)
+    db.commit()
+    return user, project, conversation, run, task
+
+
+def _operation(db, run: Run, user: User):
+    operation = ToolOperation(
+        run_id=run.id,
+        project_id=run.project_id,
+        conversation_id=run.conversation_id,
+        principal_id=user.id,
+        logical_call_id=f"model:0:call:{uuid.uuid4().hex[:12]}",
+        capability_id="python_execute",
+        capability_version="1.0.0",
+        manifest_digest="b" * 64,
+        arguments_json="{}",
+        arguments_digest="d" * 64,
+        request_digest="e" * 64,
+        input_artifact_refs="[]",
+        configuration_revision="1",
+        execution_bundle_digest="f" * 64,
+        status="succeeded",
+        result_json='{"ok":true}',
+        result_digest="c" * 64,
+        output_artifact_ids="[]",
+    )
+    db.add(operation)
+    db.flush()
+    return operation
+
+
+def test_successor_resolves_same_task():
+    with TestSessionLocal() as db:
+        _, project, conversation, origin, task = _identity(db)
+        origin.status = "completed"
+        db.flush()
+        successor = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            status="running",
+            kind="chat",
+            graph_version=6,
+        )
+        db.add(successor)
+        db.flush()
+
+        binding = bind_task_run(db, task_id=task.id, run_id=successor.id)
+        db.commit()
+
+        assert binding.task_id == task.id
+        assert task_for_run(db, origin.id).id == task.id
+        assert task_for_run(db, successor.id).id == task.id
+        assert db.get(TaskRecord, task.id).run_id == origin.id
+
+
+def test_binding_is_idempotent_and_run_is_unique():
+    with TestSessionLocal() as db:
+        _, project, conversation, origin, task = _identity(db)
+        origin.status = "completed"
+        _, _, _, other_origin, other_task = _identity(db)
+        other_origin.status = "completed"
+        successor = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            status="running",
+            kind="chat",
+            graph_version=6,
+        )
+        db.add(successor)
+        db.flush()
+
+        first = bind_task_run(db, task_id=task.id, run_id=successor.id)
+        duplicate = bind_task_run(db, task_id=task.id, run_id=successor.id)
+        assert duplicate.id == first.id
+
+        with pytest.raises(ValueError, match="already bound"):
+            bind_task_run(db, task_id=other_task.id, run_id=successor.id)
+        db.rollback()
+        _, _, _, v5_run, v5_task = _identity(db, graph_version=5)
+        with pytest.raises(ValueError, match="v6 task"):
+            bind_task_run(db, task_id=v5_task.id, run_id=v5_run.id)
+
+
+def test_v6_attempt_four_requires_new_cycle():
+    with pytest.raises(TaskCycleError, match="pinned total"):
+        validate_attempt_cycle(
+            attempt_ordinal=4, cycle_ordinal=1, total_attempts=3, grant_id=None
+        )
+
+    validate_attempt_cycle(
+        attempt_ordinal=4,
+        cycle_ordinal=2,
+        total_attempts=3,
+        grant_id=uuid.uuid4(),
+    )
+    with TestSessionLocal() as db:
+        user, _, _, run, task = _identity(db)
+        operation = _operation(db, run, user)
+        grant_id = uuid.uuid4()
+        initial_cycle = TaskRepairCycle(
+            task_id=task.id, ordinal=1, total_attempts=3, status="exhausted"
+        )
+        repaired_cycle = TaskRepairCycle(
+            task_id=task.id,
+            ordinal=2,
+            total_attempts=3,
+            grant_id=grant_id,
+            status="active",
+        )
+        db.add_all((initial_cycle, repaired_cycle))
+        db.flush()
+        db.add(
+            TaskStepAttempt(
+                task_id=task.id,
+                run_id=run.id,
+                plan_revision=1,
+                step_id="inspect",
+                ordinal=4,
+                graph_version=6,
+                cycle_id=repaired_cycle.id,
+                cycle_ordinal=2,
+                status="succeeded",
+                operation_id=operation.id,
+            )
+        )
+        db.commit()
+
+
+def test_v5_attempt_limit_still_holds():
+    with TestSessionLocal() as db:
+        user, _, _, run, task = _identity(db, graph_version=5)
+        operation = _operation(db, run, user)
+        db.add(
+            TaskStepAttempt(
+                task_id=task.id,
+                run_id=run.id,
+                plan_revision=1,
+                step_id="inspect",
+                ordinal=4,
+                status="succeeded",
+                operation_id=operation.id,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+
+
+def test_v6_plan_revision_is_unique_per_task():
+    with TestSessionLocal() as db:
+        _, project, conversation, origin, task = _identity(db)
+        origin.status = "completed"
+        successor = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            status="running",
+            kind="chat",
+            graph_version=6,
+        )
+        db.add(successor)
+        db.flush()
+        db.add(
+            TaskPlanRecord(
+                task_id=task.id,
+                run_id=origin.id,
+                revision=1,
+                digest="a" * 64,
+                plan_json="{}",
+            )
+        )
+        db.flush()
+        db.add(
+            TaskPlanRecord(
+                task_id=task.id,
+                run_id=successor.id,
+                revision=1,
+                digest="b" * 64,
+                plan_json="{}",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+
+
+def test_input_binding_binds_exact_artifact_digest_and_rejects_duplicate_identity():
+    with TestSessionLocal() as db:
+        db.connection().exec_driver_sql("PRAGMA foreign_keys=ON")
+        assert db.connection().exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        artifact_fk = db.connection().exec_driver_sql(
+            "PRAGMA foreign_key_list(task_input_bindings)"
+        ).all()
+        assert {
+            (row[2], row[3], row[4]) for row in artifact_fk
+        } >= {
+            ("artifacts", "artifact_id", "id"),
+            ("artifacts", "artifact_sha256", "sha256"),
+        }
+        _, project, conversation, run, task = _identity(db)
+        operation = _operation(db, run, db.get(User, task.initiator_id))
+        artifact = Artifact(
+            project_id=project.id,
+            conversation_id=conversation.id,
+            originating_run_id=run.id,
+            originating_operation_id=operation.id,
+            kind="analysis_output",
+            media_type="text/plain",
+            display_name="source.txt",
+            size_bytes=1,
+            sha256="1" * 64,
+            relative_storage_key=f"bindings/{uuid.uuid4().hex}",
+            status="ready",
+            source="tool",
+        )
+        db.add(artifact)
+        db.flush()
+        binding = TaskInputBinding(
+            task_id=task.id,
+            plan_revision=1,
+            step_id="inspect",
+            artifact_id=artifact.id,
+            producer_run_id=run.id,
+            purpose="source",
+            artifact_sha256=artifact.sha256,
+        )
+        db.add(binding)
+        db.commit()
+        assert binding.artifact_sha256 == artifact.sha256
+
+        db.add(
+            TaskInputBinding(
+                task_id=task.id,
+                plan_revision=1,
+                step_id="inspect",
+                artifact_id=artifact.id,
+                producer_run_id=run.id,
+                purpose="source",
+                artifact_sha256=artifact.sha256,
+            )
+        )
+        with pytest.raises(IntegrityError, match="UNIQUE"):
+            db.commit()
+
+        db.rollback()
+        db.connection().exec_driver_sql("PRAGMA foreign_keys=ON")
+        assert db.connection().exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        db.add(
+            TaskInputBinding(
+                task_id=task.id,
+                plan_revision=1,
+                step_id="other",
+                artifact_id=artifact.id,
+                producer_run_id=run.id,
+                purpose="source",
+                artifact_sha256="2" * 64,
+            )
+        )
+        with pytest.raises(IntegrityError, match="FOREIGN KEY"):
+            db.commit()
+
+
+def test_repair_cycle_requires_grant_after_initial():
+    with TestSessionLocal() as db:
+        _, _, _, _, task = _identity(db)
+        db.add(
+            TaskRepairCycle(
+                task_id=task.id, ordinal=1, total_attempts=3, status="active"
+            )
+        )
+        db.commit()
+
+        db.add(
+            TaskRepairCycle(
+                task_id=task.id, ordinal=2, total_attempts=3, status="active"
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+
+
+class _LegacyBase(DeclarativeBase):
+    pass
+
+
+class _LegacyTask(_LegacyBase):
+    __tablename__ = "task_records"
+    id: Mapped[str] = mapped_column(primary_key=True)
+    run_id: Mapped[str] = mapped_column()
+    project_id: Mapped[str] = mapped_column()
+    conversation_id: Mapped[str] = mapped_column()
+    initiator_id: Mapped[str] = mapped_column()
+
+
+class _LegacyAttempt(_LegacyBase):
+    __tablename__ = "task_step_attempts"
+    id: Mapped[str] = mapped_column(primary_key=True)
+    task_id: Mapped[str] = mapped_column()
+    run_id: Mapped[str] = mapped_column()
+    plan_revision: Mapped[int] = mapped_column()
+    step_id: Mapped[str] = mapped_column()
+    ordinal: Mapped[int] = mapped_column()
+    status: Mapped[str] = mapped_column()
+    operation_id: Mapped[str] = mapped_column()
+
+
+def test_migration_preserves_v5_rows(tmp_path):
+    api_root = Path(__file__).parents[1]
+    db_path = tmp_path / "v5-preservation.db"
+    ini_path = tmp_path / "alembic.ini"
+    ini_path.write_text(
+        f"""[alembic]
+script_location = {api_root / "alembic"}
+sqlalchemy.url = sqlite:///{db_path}
+[loggers]
+keys = root,sqlalchemy,alembic
+[handlers]
+keys = console
+[formatters]
+keys = generic
+[logger_root]
+level = WARN
+handlers =
+[logger_sqlalchemy]
+level = WARN
+handlers =
+qualname = sqlalchemy.engine
+[logger_alembic]
+level = WARN
+handlers =
+qualname = alembic
+[handler_console]
+class = StreamHandler
+args = (sys.stderr,)
+level = NOTSET
+[formatter_generic]
+format = %(message)s
+"""
+    )
+
+    def alembic(*args: str):
+        return subprocess.run(
+            [sys.executable, "-m", "alembic", "-c", str(ini_path), *args],
+            cwd=api_root,
+            env={
+                "PYTHONPATH": str(api_root / "src"),
+                "ALEMBIC_CONFIG": str(ini_path),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert alembic("upgrade", "planning039").returncode == 0
+    engine = create_engine(f"sqlite:///{db_path}")
+    task_id = str(uuid.uuid4())
+    run_id = str(uuid.uuid4())
+    project_id = str(uuid.uuid4())
+    conversation_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    operation_id = str(uuid.uuid4())
+    # Seed the required parent rows and legacy task records using SQLAlchemy ORM.
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO users (id, username, email, password_hash) "
+                "VALUES (:id, 'preserve-v5', 'preserve-v5@example.test', 'hash')"
+            ),
+            {"id": user_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO projects (id, owner_user_id, name) "
+                "VALUES (:id, :owner, 'preserve-v5')"
+            ),
+            {"id": project_id, "owner": user_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO conversations (id, user_id, project_id, title) "
+                "VALUES (:id, :user, :project, 'preserve-v5')"
+            ),
+            {"id": conversation_id, "user": user_id, "project": project_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO runs (id, conversation_id, project_id, status) "
+                "VALUES (:id, :conversation, :project, 'completed')"
+            ),
+            {"id": run_id, "conversation": conversation_id, "project": project_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO tool_operations (id, run_id, project_id, conversation_id, "
+                "principal_id, logical_call_id, capability_id, capability_version, "
+                "manifest_digest, arguments_json, arguments_digest, request_digest, "
+                "input_artifact_refs, configuration_revision, execution_bundle_digest, "
+                "status, output_artifact_ids) VALUES (:id, :run, :project, :conversation, "
+                ":user, 'legacy-call', 'python_execute', '1.0.0', :manifest, '{}', :args, "
+                ":request, '[]', '1', :bundle, 'succeeded', '[]')"
+            ),
+            {
+                "id": operation_id,
+                "run": run_id,
+                "project": project_id,
+                "conversation": conversation_id,
+                "user": user_id,
+                "manifest": "b" * 64,
+                "args": "d" * 64,
+                "request": "e" * 64,
+                "bundle": "f" * 64,
+            },
+        )
+    from sqlalchemy.orm import Session
+
+    with Session(engine) as db:
+        task = _LegacyTask(
+            id=task_id,
+            run_id=run_id,
+            project_id=project_id,
+            conversation_id=conversation_id,
+            initiator_id=user_id,
+        )
+        db.add(task)
+        db.flush()
+        db.add(
+            _LegacyAttempt(
+                id=str(uuid.uuid4()),
+                task_id=task_id,
+                run_id=run_id,
+                plan_revision=1,
+                step_id="inspect",
+                ordinal=3,
+                status="succeeded",
+                operation_id=operation_id,
+            )
+        )
+        db.commit()
+
+    upgraded = alembic("upgrade", "head")
+    assert upgraded.returncode == 0, upgraded.stderr
+    with engine.connect() as connection:
+        task = connection.execute(
+            text("SELECT graph_version FROM task_records WHERE id=:id"),
+            {"id": task_id},
+        ).scalar_one()
+        attempt = connection.execute(
+            text("SELECT graph_version, ordinal FROM task_step_attempts WHERE task_id=:id"),
+            {"id": task_id},
+        ).one()
+    assert task == 5
+    assert attempt.graph_version == 5
+    assert attempt.ordinal == 3
+    engine.dispose()
