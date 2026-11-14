@@ -81,6 +81,9 @@ def test_prior_run_workspace_read_can_bind_exact_file(tmp_path, monkeypatch):
         assert binding.artifact_sha256 == ref.sha256
         assert binding.producer_run_id == producer.id
         assert binding.artifact == ref
+        lane.db.expire(binding)
+        reloaded = lane.db.get(TaskInputBinding, binding.id)
+        assert reloaded.artifact == ref
         assert resolve_chat_inputs(
             lane.db,
             claim=lane.claim,

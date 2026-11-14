@@ -377,6 +377,7 @@ class Outbox(Base):
 
 # Import the task tables for Alembic metadata discovery. They are declared in
 # their own module because they reference this module's tables by name only.
+from ..sandboxes.source_versions import SourceVersion  # noqa: F401
 from .sessions.models import (  # noqa: F401
     ConversationSession,
     SessionCheckpointReceipt,

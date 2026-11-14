@@ -166,6 +166,13 @@ def bind_task_input(
     if existing is not None:
         if existing.artifact_sha256 != artifact.sha256:
             raise _refused("task_input_digest_changed", "Bound artifact digest changed")
+        if (
+            existing.artifact_size_bytes not in (None, artifact.size_bytes)
+            or existing.artifact_media_type not in (None, artifact.media_type)
+        ):
+            raise _refused("task_input_reference_changed", "Bound artifact reference changed")
+        existing.artifact_size_bytes = artifact.size_bytes
+        existing.artifact_media_type = artifact.media_type
         existing.artifact = artifact
         return existing
     binding = TaskInputBinding(
@@ -176,6 +183,8 @@ def bind_task_input(
         producer_run_id=producer_run_id,
         purpose=purpose,
         artifact_sha256=artifact.sha256,
+        artifact_size_bytes=artifact.size_bytes,
+        artifact_media_type=artifact.media_type,
     )
     binding.artifact = artifact
     db.add(binding)

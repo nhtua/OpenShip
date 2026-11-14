@@ -209,6 +209,15 @@ class TaskStepAttempt(Base):
     )
     input_digest = Column(String(64), nullable=True)
     result_digest = Column(String(64), nullable=True)
+    source_version_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("python_source_versions.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    diagnostic_artifact_id = Column(
+        UUID(as_uuid=True), ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=True
+    )
+    diagnostic_digest = Column(String(64), nullable=True)
     evidence_json = Column(Text, nullable=False, server_default="[]")
     created_at = Column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -409,14 +418,28 @@ class TaskInputBinding(Base):
     )
     purpose = Column(String(64), nullable=False)
     artifact_sha256 = Column(String(64), nullable=False)
+    artifact_size_bytes = Column(Integer, nullable=True)
+    artifact_media_type = Column(String(127), nullable=True)
     created_at = Column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
     @property
     def artifact(self):
-        """The ArtifactRef supplied to bind_task_input (not an authority token)."""
-        return self.__dict__.get("_artifact_ref")
+        """Complete persisted artifact identity; old rows remain explicitly incomplete."""
+        cached = self.__dict__.get("_artifact_ref")
+        if cached is not None:
+            return cached
+        if self.artifact_size_bytes is None or self.artifact_media_type is None:
+            return None
+        from ...artifacts.contracts import ArtifactRef
+
+        return ArtifactRef(
+            id=self.artifact_id,
+            sha256=self.artifact_sha256,
+            size_bytes=self.artifact_size_bytes,
+            media_type=self.artifact_media_type,
+        )
 
     @artifact.setter
     def artifact(self, value) -> None:
