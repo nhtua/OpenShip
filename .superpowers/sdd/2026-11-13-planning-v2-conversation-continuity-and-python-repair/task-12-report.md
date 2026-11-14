@@ -142,3 +142,56 @@ Abandoned active intervals are conservatively recovered on the next fenced `open
   — **136 passed**, one existing SQLAlchemy deprecation warning. Ruff and
   `git diff --check` passed. Task 12 remains open; no monotonic-clock guarantee,
   production wiring, or v6 enablement is claimed.
+
+## Fix round 4 — SQLite savepoint transaction boundary
+
+- Reproduced the reported SQLite behavior with `open_active_interval` against
+  the configured SQLite test engine: with no pending writes, a successful open
+  followed by caller rollback previously left the newly initialized allowance
+  row persisted. The test first failed on that observable database mutation.
+- SQLite may not physically begin a transaction for preceding SELECT statements.
+  In that mode the first SAVEPOINT is top-level and releasing it commits the
+  allowance changes. `open_active_interval` now starts a physical SQLite
+  transaction before creating its nested transaction, while leaving PostgreSQL's
+  savepoint and locking path unchanged. SQLAlchemy's normal pre-savepoint flush
+  remains inside the caller transaction.
+- RED: `uv run pytest -q
+  tests/test_task_active_time_v6.py::test_sqlite_open_interval_remains_inside_caller_rollback`
+  — **1 failed** because a fresh session observed the allowance row after the
+  caller rollback.
+- GREEN: the same command — **1 passed**.
+- Regression lane:
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q
+  tests/test_task_allowances_v6.py
+  tests/test_task_active_time_v6.py
+  tests/integration/test_task_allowances_postgres.py tests/test_task_state.py
+  tests/test_task_v6_contracts.py tests/test_session_admission.py
+  tests/test_tool_run_commands.py tests/test_run_transcript.py`
+  — **137 passed**, one existing SQLAlchemy deprecation warning.
+- Added actual configured-SQLite session tests for caught expired-deadline
+  refusal followed by caller commit, parameterized over absent and existing
+  allowance rows. A fresh session verifies that allowance state is absent or
+  unchanged while unrelated pending ORM work (flushed by `begin_nested`) is
+  preserved by the caller commit.
+- Added successful-open outer-rollback tests with and without unrelated pending
+  ORM work. Fresh sessions verify the allowance insert and unrelated pending
+  object are both rolled back. These checks exercise a real SQLite connection
+  and inspect persisted outcomes from independent sessions.
+- Expanded RED: with the SQLite physical-BEGIN guard removed,
+  `uv run pytest -q tests/test_task_active_time_v6.py::test_sqlite_open_interval_remains_inside_caller_rollback tests/test_task_active_time_v6.py::test_sqlite_successful_open_rollback_with_or_without_pending_work tests/test_task_active_time_v6.py::test_sqlite_expired_refusal_caught_and_committed_preserves_pending_work`
+  — **2 failed, 3 passed**. The rollback cases observed committed allowance
+  rows; both caught-refusal cases and pending-work behavior already passed.
+- Final SQLite/GREEN:
+  `uv run pytest -q tests/test_task_active_time_v6.py` — **9 passed**, one
+  existing SQLAlchemy deprecation warning.
+- Full scoped regression:
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q
+  tests/test_task_allowances_v6.py
+  tests/test_task_active_time_v6.py
+  tests/integration/test_task_allowances_postgres.py tests/test_task_state.py
+  tests/test_task_v6_contracts.py tests/test_session_admission.py
+  tests/test_tool_run_commands.py tests/test_run_transcript.py`
+  — **141 passed**, one existing SQLAlchemy deprecation warning. Ruff and
+  `git diff --check` passed.
+- No monotonic-clock guarantee, grants, production lifecycle integration, or
+  v6 enablement is claimed. Task 9's separate unstaged report edit is preserved.

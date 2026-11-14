@@ -212,6 +212,16 @@ def open_active_interval(
     The savepoint ensures that a missing allowance row inserted during admission
     does not survive an expired deadline or any other failed open.
     """
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite legacy transaction mode can leave SELECT-only ORM work without
+        # a physical transaction. A first SAVEPOINT is then top-level, and
+        # RELEASE commits it beyond the caller's rollback. Start the transaction
+        # before begin_nested(); its normal pre-savepoint flush preserves pending
+        # caller work in this outer transaction.
+        connection = db.connection()
+        driver_connection = connection.connection.driver_connection
+        if not driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN")
     with db.begin_nested():
         return _open_active_interval(db, claim=claim, task_id=task_id, now=now)
 
