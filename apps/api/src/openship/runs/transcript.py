@@ -76,6 +76,26 @@ def _call_map(entries: tuple[RunTranscriptEntry, ...]):
     return calls
 
 
+def paired_call_map(
+    transcripts: tuple[tuple[UUID, tuple[RunTranscriptEntry, ...]], ...],
+) -> dict[tuple[UUID, int, str], tuple[str, str, bool]]:
+    """Pair calls only within their origin run and model turn.
+
+    Logical identities include the run UUID so provider call IDs reused by
+    another run can never alias.
+    """
+    calls: dict[tuple[UUID, int, str], tuple[str, str, bool]] = {}
+    for run_id, entries in transcripts:
+        for key, (logical_id, name, resolved) in _call_map(entries).items():
+            turn, provider_call_id = key
+            calls[(run_id, turn, provider_call_id)] = (
+                f"run:{run_id}:{logical_id}",
+                name,
+                resolved,
+            )
+    return calls
+
+
 def append_transcript(
     db: Session,
     claim: Claim,
