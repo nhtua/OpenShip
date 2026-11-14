@@ -8,7 +8,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import HTTPException
-from sqlalchemy import or_, update
+from sqlalchemy import func, or_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -53,10 +53,10 @@ def require_live_claim(db: Session, claim: Claim, *, lock: bool = True) -> Run:
     run_query = db.query(Run).filter(Run.id == claim.run_id)
     job_query = db.query(RunJob).filter(RunJob.run_id == claim.run_id)
     if lock:
-        run_query = run_query.with_for_update()
+        run_query = run_query.with_for_update().populate_existing()
     run = run_query.first()
     if lock:
-        job_query = job_query.with_for_update()
+        job_query = job_query.with_for_update().populate_existing()
     job = job_query.order_by(RunJob.id).first()
     now = datetime.now(UTC)
     if (
@@ -71,6 +71,38 @@ def require_live_claim(db: Session, claim: Claim, *, lock: bool = True) -> Run:
     ):
         raise _refused(409, "lease_lost", "This worker no longer owns the active run")
     return run
+
+
+def require_live_claim_at_db_clock(db: Session, claim: Claim) -> None:
+    """Recheck claim authority with database wall time after caller lock waits.
+
+    Call only after locking run, job, and any resource rows in that order. The
+    run/job locks prevent a concurrent cancel or takeover until this caller's
+    transaction ends; this final predicate closes the lease-expiry gap after a
+    later resource lock blocked.
+    """
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        lease_live = RunJob.lease_until > func.clock_timestamp()
+    elif dialect == "sqlite":
+        lease_live = func.julianday(RunJob.lease_until) > func.julianday("now")
+    else:
+        raise RuntimeError(f"database-clock claim checks are unsupported on {dialect}")
+    live = (
+        db.query(Run.id)
+        .join(RunJob, RunJob.run_id == Run.id)
+        .filter(
+            Run.id == claim.run_id,
+            Run.status == "running",
+            Run.fence == claim.fence,
+            RunJob.fence == claim.fence,
+            RunJob.owner_id == claim.worker_id,
+            lease_live,
+        )
+        .first()
+    )
+    if live is None:
+        raise _refused(409, "lease_lost", "This worker no longer owns the active run")
 
 
 def _input_refs(inputs: tuple[ArtifactRef, ...]) -> tuple[dict, ...]:

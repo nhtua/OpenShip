@@ -25,7 +25,25 @@ def upgrade() -> None:
         sa.Column("active_started_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("active_deadline_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("active_ms", sa.BigInteger(), server_default="0", nullable=False),
-        sa.CheckConstraint("revision >= 1 AND count >= 1 AND active_ms >= 0", name="ck_task_allowances_counts"),
+        sa.Column("active_run_id", sa.Uuid(), nullable=True),
+        sa.Column("active_fence", sa.Integer(), nullable=True),
+        sa.CheckConstraint(
+            "revision BETWEEN 1 AND 2147483647 "
+            "AND count BETWEEN 1 AND 2147483647",
+            name="ck_task_allowances_counts",
+        ),
+        sa.CheckConstraint(
+            "active_ms BETWEEN 0 AND 9223372036854775807",
+            name="ck_task_allowances_active_ms_bounds",
+        ),
+        sa.CheckConstraint(
+            "(active_started_at IS NULL AND active_deadline_at IS NULL "
+            "AND active_run_id IS NULL AND active_fence IS NULL) OR "
+            "(active_started_at IS NOT NULL AND active_deadline_at IS NOT NULL "
+            "AND active_run_id IS NOT NULL AND active_fence IS NOT NULL "
+            "AND active_fence >= 1)",
+            name="ck_task_allowances_active_owner_shape",
+        ),
         sa.ForeignKeyConstraint(["task_id"], ["task_records.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("task_id"),
     )
@@ -33,12 +51,17 @@ def upgrade() -> None:
         "task_work_reservations",
         sa.Column("id", sa.Uuid(), nullable=False),
         sa.Column("task_id", sa.Uuid(), nullable=False),
+        sa.Column("run_id", sa.Uuid(), nullable=False),
         sa.Column("reservation_key", sa.String(192), nullable=False),
         sa.Column("charge_json", sa.Text(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.ForeignKeyConstraint(["task_id"], ["task_allowances.task_id"], ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(["run_id"], ["runs.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("task_id", "reservation_key", name="uq_task_work_reservation_key"),
+        sa.UniqueConstraint(
+            "task_id", "run_id", "reservation_key",
+            name="uq_task_work_reservation_run_key",
+        ),
     )
 
 

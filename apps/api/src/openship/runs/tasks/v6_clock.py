@@ -2,53 +2,168 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from uuid import UUID
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ...execution.admission import require_live_claim
-from .allowances import active_deadline, allowance_row
+from ...execution.admission import (
+    require_live_claim,
+    require_live_claim_at_db_clock,
+)
+from ..queue import Claim
+from .allowances import (
+    MAX_DB_INTEGER,
+    _base_from_json,
+    active_deadline,
+    allowance_row,
+)
+from .v6_contracts import ExecutionConfigV6
 from .v6_state import task_for_run
 
 
-def _row_for_claim(db: Session, claim, task_id: UUID):
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def elapsed_active_ms(started_at: datetime, ended_at: datetime) -> int:
+    """Round charged execution up to a millisecond; never erase backward time."""
+    started, ended = _utc(started_at), _utc(ended_at)
+    if ended < started:
+        raise ValueError("active interval end is before interval start")
+    elapsed = ended - started
+    milliseconds = (
+        elapsed.days * 86_400_000
+        + elapsed.seconds * 1000
+        + (elapsed.microseconds + 999) // 1000
+    )
+    if milliseconds > MAX_DB_INTEGER:
+        raise ValueError("active interval exceeds database integer bounds")
+    return milliseconds
+
+
+def _database_now(db: Session, fallback: datetime) -> datetime:
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        value = db.execute(select(func.clock_timestamp())).scalar_one()
+    elif dialect == "sqlite":
+        value = db.execute(
+            select(func.strftime("%Y-%m-%d %H:%M:%f", "now"))
+        ).scalar_one()
+        value = datetime.fromisoformat(value).replace(tzinfo=UTC)
+    else:
+        raise RuntimeError(f"database-clock active time is unsupported on {dialect}")
+    return _utc(value if value is not None else fallback)
+
+
+def _active_highwater(row) -> int:
+    consumed = json.loads(row.consumed_json or "{}")
+    persisted = row.active_ms
+    observed = consumed.get("active_ms", 0)
+    if any(
+        type(value) is not int or not 0 <= value <= MAX_DB_INTEGER
+        for value in (persisted, observed)
+    ):
+        raise ValueError("persisted active time is outside database bounds")
+    return max(persisted, observed)
+
+
+def _clear_active_interval(row) -> None:
+    row.active_started_at = None
+    row.active_deadline_at = None
+    row.active_run_id = None
+    row.active_fence = None
+
+
+def _settle_interval(row, *, until: datetime, conservative: bool) -> None:
+    if row.active_started_at is None or row.active_deadline_at is None:
+        raise ValueError("active interval is incomplete")
+    started, deadline, stop = (
+        _utc(row.active_started_at),
+        _utc(row.active_deadline_at),
+        _utc(until),
+    )
+    if deadline < started:
+        raise ValueError("active interval deadline precedes its start")
+    stop = deadline if conservative else min(stop, deadline)
+    elapsed = elapsed_active_ms(started, stop)
+    accumulated = _active_highwater(row) + elapsed
+    if accumulated > MAX_DB_INTEGER:
+        raise ValueError("active time exceeds database integer bounds")
+    row.active_ms = accumulated
+    consumed = json.loads(row.consumed_json or "{}")
+    observed = consumed.get("active_ms", 0)
+    if type(observed) is not int or not 0 <= observed <= MAX_DB_INTEGER:
+        raise ValueError("persisted active time is outside database bounds")
+    consumed["active_ms"] = max(observed, accumulated)
+    row.consumed_json = json.dumps(consumed, sort_keys=True)
+    _clear_active_interval(row)
+
+
+def _row_for_claim(db: Session, claim: Claim, task_id: UUID):
     run = require_live_claim(db, claim, lock=True)
     task = task_for_run(db, run.id)
     if run.graph_version != 6 or task is None or task.id != task_id:
         raise ValueError("task allowance is unavailable for this run")
-    return allowance_row(db, task_id)
+    row = allowance_row(db, task_id)
+    require_live_claim_at_db_clock(db, claim)
+    return row, run
 
 
-def open_active_interval(db: Session, *, claim, task_id: UUID, now: datetime) -> datetime:
-    row = _row_for_claim(db, claim, task_id)
-    if row.active_started_at is None:
-        deadline = active_deadline(now, active_ms=int(row.active_ms or 0))
-        row.active_started_at = now
-        row.active_deadline_at = deadline
-    else:
-        deadline = row.active_deadline_at
+def open_active_interval(
+    db: Session, *, claim: Claim, task_id: UUID, now: datetime
+) -> datetime:
+    row, run = _row_for_claim(db, claim, task_id)
+    current = _database_now(db, now)
+    if row.count != 1:
+        raise ValueError(
+            "continuation grant authority is not integrated; allowance count must remain one"
+        )
+    if row.active_started_at is not None:
+        if row.active_run_id == claim.run_id and row.active_fence == claim.fence:
+            return _utc(row.active_deadline_at)
+        # A different fence owns the persisted interval. Charge the whole
+        # previous deadline before recovery; worker death time is unknowable.
+        _settle_interval(
+            row, until=_utc(row.active_deadline_at), conservative=True
+        )
+    row.active_ms = _active_highwater(row)
+    base_active_ms = _base_from_json(row.base_json).active_ms * row.count
+    if base_active_ms > MAX_DB_INTEGER:
+        raise ValueError("active allowance exceeds database integer bounds")
+    deadline = active_deadline(
+        current,
+        active_ms=int(row.active_ms),
+        base_active_ms=base_active_ms,
+    )
+    try:
+        execution = ExecutionConfigV6.model_validate_json(
+            run.execution_configuration or ""
+        )
+    except (TypeError, ValueError) as invalid:
+        raise ValueError("pinned v6 active episode deadline is unavailable") from invalid
+    if execution.episode_limits.active_deadline_at is not None:
+        deadline = min(
+            deadline, _utc(execution.episode_limits.active_deadline_at)
+        )
+    row.active_started_at = current
+    row.active_deadline_at = deadline
+    row.active_run_id = claim.run_id
+    row.active_fence = claim.fence
     db.flush()
     return deadline
 
 
-def close_active_interval(db: Session, *, claim, task_id: UUID, now: datetime) -> None:
-    row = _row_for_claim(db, claim, task_id)
+def close_active_interval(
+    db: Session, *, claim: Claim, task_id: UUID, now: datetime
+) -> None:
+    row, _run = _row_for_claim(db, claim, task_id)
     if row.active_started_at is None or row.active_deadline_at is None:
         return
-    started = row.active_started_at
-    if started.tzinfo is None:
-        started = started.replace(tzinfo=UTC)
-    deadline = row.active_deadline_at
-    if deadline.tzinfo is None:
-        deadline = deadline.replace(tzinfo=UTC)
-    current = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
-    row.active_ms = int(row.active_ms or 0) + max(
-        0, int((min(current, deadline) - started).total_seconds() * 1000)
-    )
-    row.active_started_at = None
-    row.active_deadline_at = None
-    consumed = __import__("json").loads(row.consumed_json or "{}")
-    consumed["active_ms"] = int(row.active_ms)
-    row.consumed_json = __import__("json").dumps(consumed, sort_keys=True)
+    if row.active_run_id != claim.run_id or row.active_fence != claim.fence:
+        raise ValueError("active interval belongs to a different claim")
+    current = _database_now(db, now)
+    _settle_interval(row, until=current, conservative=False)
     db.flush()

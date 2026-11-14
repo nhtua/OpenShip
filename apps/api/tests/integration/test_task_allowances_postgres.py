@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, text
+from fastapi import HTTPException
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
@@ -28,11 +31,98 @@ from src.openship.runs.tasks.allowances import (
     allowance_row,
     reserve_task_work,
 )
+from src.openship.runs.tasks.contracts import TaskContext
 from src.openship.runs.tasks.models import TaskRecord, TaskRunBinding
+from src.openship.runs.tasks.v6_clock import (
+    close_active_interval,
+    open_active_interval,
+)
+from src.openship.runs.tasks.v6_contracts import (
+    ConversationEpisodeLimits,
+    ExecutionConfigV6,
+)
+from src.openship.sandboxes.profile_schema import ProfileCatalog, catalog_digest
 from src.openship.workspace.models import Project
 from tests.integration.postgres import bounded_postgres_url
 
 pytestmark = pytest.mark.postgres
+
+
+def _pinned_v6_configuration(
+    run_id, project_id, conversation_id, user_id, *, episode_tool_calls=64
+):
+    catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
+    context = TaskContext(
+        root_run_id=run_id,
+        project_id=project_id,
+        conversation_id=conversation_id,
+        initiator_id=user_id,
+        scope="conversation",
+        mode="copilot",
+        graph_version=6,
+        original_intent="Run allowance integration check.",
+    )
+    return ExecutionConfigV6(
+        session_id=uuid.uuid4(),
+        session_epoch=1,
+        input_frontier=0,
+        aws_read_catalog_digest="a" * 64,
+        task_context=context,
+        profile_catalog=catalog,
+        profile_catalog_digest=catalog_digest(catalog),
+        episode_limits=ConversationEpisodeLimits(
+            max_plan_steps=32,
+            max_tool_calls=episode_tool_calls,
+            max_model_turns=128,
+            max_generation_attempts=256,
+            max_output_tokens=48_000,
+        ),
+    ).model_dump_json()
+
+
+_SCHEMA_PREFIX = "openship_task_allowances_"
+
+
+def _new_schema_name() -> str:
+    return f"{_SCHEMA_PREFIX}{uuid.uuid4().hex}"
+
+
+def _drop_owned_schema(engine, schema: str, *, created: bool) -> None:
+    if not created:
+        return
+    if re.fullmatch(r"openship_task_allowances_[0-9a-f]{32}", schema) is None:
+        raise ValueError("refusing to drop a schema outside this test's namespace")
+    with engine.begin() as connection:
+        connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+
+
+def test_disposable_schema_names_are_unique_and_cleanup_is_ownership_gated():
+    first, second = _new_schema_name(), _new_schema_name()
+    assert first != second
+    assert first.startswith(_SCHEMA_PREFIX)
+    assert second.startswith(_SCHEMA_PREFIX)
+
+    class FakeEngine:
+        def __init__(self):
+            self.statements: list[str] = []
+
+        def begin(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, statement):
+            self.statements.append(str(statement))
+
+    engine = FakeEngine()
+    _drop_owned_schema(engine, first, created=False)
+    assert not engine.statements
+    _drop_owned_schema(engine, first, created=True)
+    assert engine.statements == [f'DROP SCHEMA "{first}" CASCADE']
 
 
 @pytest.fixture(scope="module")
@@ -42,16 +132,61 @@ def allowance_pg(tmp_path_factory):
         pytest.skip("TEST_POSTGRES_URL is required for PostgreSQL allowance evidence")
     bounded = bounded_postgres_url(service_url)
     parsed = make_url(bounded)
-    database = "task_allowances_v6_lane"
-    lane_url = parsed.set(database=database).render_as_string(hide_password=False)
-    admin = create_engine(service_url).execution_options(isolation_level="AUTOCOMMIT")
+    schema = _new_schema_name()
+    original_options = parsed.query.get("options", "")
+    schema_url = parsed.update_query_dict(
+        {"options": f"{original_options} -c search_path={schema},public".strip()},
+        append=False,
+    )
+    lane_url = schema_url.render_as_string(hide_password=False)
+    engine = create_engine(bounded)
+    schema_created = False
     try:
-        with admin.connect() as connection:
-            connection.execute(text(f'DROP DATABASE IF EXISTS "{database}"'))
-            connection.execute(text(f'CREATE DATABASE "{database}"'))
+        with engine.begin() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+        schema_created = True
+        yield from _migrate_and_test_session(
+            tmp_path_factory, lane_url, engine, schema
+        )
     finally:
-        admin.dispose()
+        _drop_owned_schema(engine, schema, created=schema_created)
+        if schema_created:
+            with engine.connect() as connection:
+                remaining = connection.execute(
+                    text("SELECT to_regnamespace(:schema)"),
+                    {"schema": schema},
+                ).scalar_one()
+                if remaining is not None:
+                    raise AssertionError("owned test schema cleanup did not complete")
+        engine.dispose()
+
+
+def _migrate_and_test_session(tmp_path_factory, lane_url, base_engine, schema):
+    with base_engine.connect() as connection:
+        public_version_before = connection.execute(
+            text("SELECT version_num FROM public.alembic_version")
+        ).scalar_one()
+        public_allowance_oid_before = connection.execute(
+            text("SELECT to_regclass('public.task_allowances')::oid")
+        ).scalar_one_or_none()
+        public_reservation_oid_before = connection.execute(
+            text("SELECT to_regclass('public.task_work_reservations')::oid")
+        ).scalar_one_or_none()
     api_root = Path(__file__).parents[2]
+    migration_engine = create_engine(lane_url)
+    try:
+        with migration_engine.begin() as connection:
+            current_schema = connection.execute(text("SELECT current_schema()")).scalar_one()
+            if not current_schema.startswith(_SCHEMA_PREFIX):
+                raise RuntimeError("migration connection escaped its owned schema")
+            connection.execute(
+                text(
+                    f'CREATE TABLE "{current_schema}".alembic_version '
+                    "(version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
+                )
+            )
+    finally:
+        migration_engine.dispose()
     ini = tmp_path_factory.mktemp("task-allowances") / "alembic.ini"
     ini.write_text(
         f"[alembic]\nscript_location = {api_root / 'alembic'}\n"
@@ -76,19 +211,25 @@ def allowance_pg(tmp_path_factory):
         check=False,
     )
     assert migrated.returncode == 0, migrated.stderr
-    engine = create_engine(lane_url)
+    with base_engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT version_num FROM public.alembic_version")
+        ).scalar_one() == public_version_before
+        assert connection.execute(
+            text("SELECT to_regclass('public.task_allowances')::oid")
+        ).scalar_one_or_none() == public_allowance_oid_before
+        assert connection.execute(
+            text("SELECT to_regclass('public.task_work_reservations')::oid")
+        ).scalar_one_or_none() == public_reservation_oid_before
+        assert connection.execute(
+            text("SELECT to_regclass(:qualified)::oid"),
+            {"qualified": f"{schema}.task_allowances"},
+        ).scalar_one_or_none() is not None
+    test_engine = create_engine(lane_url)
     try:
-        yield sessionmaker(bind=engine, expire_on_commit=False)
+        yield sessionmaker(bind=test_engine, expire_on_commit=False)
     finally:
-        engine.dispose()
-        admin = create_engine(service_url).execution_options(
-            isolation_level="AUTOCOMMIT"
-        )
-        try:
-            with admin.connect() as connection:
-                connection.execute(text(f'DROP DATABASE IF EXISTS "{database}"'))
-        finally:
-            admin.dispose()
+        test_engine.dispose()
 
 
 def test_two_runs_share_atomic_task_allowance_and_replay(allowance_pg):
@@ -110,12 +251,16 @@ def test_two_runs_share_atomic_task_allowance_and_replay(allowance_pg):
         db.add(conversation)
         db.flush()
         run = Run(
+            id=uuid.uuid4(),
             conversation_id=conversation.id,
             project_id=project.id,
             status="running",
             kind="chat",
             graph_version=6,
             fence=1,
+        )
+        run.execution_configuration = _pinned_v6_configuration(
+            run.id, project.id, conversation.id, user.id
         )
         db.add(run)
         db.flush()
@@ -196,12 +341,16 @@ def test_two_runs_share_atomic_task_allowance_and_replay(allowance_pg):
         run.status = "completed"
         db.flush()
         next_run = Run(
+            id=uuid.uuid4(),
             conversation_id=conversation.id,
             project_id=project.id,
             status="running",
             kind="chat",
             graph_version=6,
             fence=1,
+        )
+        next_run.execution_configuration = _pinned_v6_configuration(
+            next_run.id, project.id, conversation.id, user.id
         )
         db.add(next_run)
         db.flush()
@@ -224,7 +373,7 @@ def test_two_runs_share_atomic_task_allowance_and_replay(allowance_pg):
             db,
             claim=second_claim,
             task_id=task.id,
-            reservation_key="run-b:remaining",
+            reservation_key=winner.reservation_key,
             charge=WorkCharge(tool_calls=remaining),
         )
         with pytest.raises(ValueError, match="task_allowance_exhausted:tool_calls"):
@@ -235,3 +384,372 @@ def test_two_runs_share_atomic_task_allowance_and_replay(allowance_pg):
                 reservation_key="run-b:step:another-tool",
                 charge=WorkCharge(tool_calls=1),
             )
+
+
+def _create_task_claim(db, *, worker="allowance-worker"):
+    suffix = uuid.uuid4().hex
+    user = User(
+        username=f"allowance_{suffix}",
+        email=f"allowance_{suffix}@example.test",
+        password_hash="hash",
+    )
+    db.add(user)
+    db.flush()
+    project = Project(owner_user_id=user.id, name=f"allowance {suffix}")
+    db.add(project)
+    db.flush()
+    conversation = Conversation(
+        user_id=user.id, project_id=project.id, title="allowance lock test"
+    )
+    db.add(conversation)
+    db.flush()
+    run = Run(
+        id=uuid.uuid4(),
+        conversation_id=conversation.id,
+        project_id=project.id,
+        status="running",
+        kind="chat",
+        graph_version=6,
+        fence=1,
+    )
+    run.execution_configuration = _pinned_v6_configuration(
+        run.id, project.id, conversation.id, user.id
+    )
+    db.add(run)
+    db.flush()
+    lease_until = datetime.now(UTC) + timedelta(seconds=2)
+    db.add(
+        RunJob(
+            run_id=run.id,
+            fence=1,
+            owner_id=worker,
+            lease_until=lease_until,
+        )
+    )
+    task = TaskRecord(
+        run_id=run.id,
+        project_id=project.id,
+        conversation_id=conversation.id,
+        initiator_id=user.id,
+        graph_version=6,
+    )
+    db.add(task)
+    db.flush()
+    claim = Claim(run.id, 1, lease_until, worker, user.id)
+    db.commit()
+    return task, run, claim
+
+
+def test_expired_lease_after_allowance_lock_wait_is_rejected(allowance_pg):
+    sessions = allowance_pg
+    engine = sessions.kw["bind"]
+    with sessions() as setup_db:
+        task, _, claim = _create_task_claim(setup_db)
+        allowance_row(setup_db, task.id)
+        setup_db.commit()
+
+    blocker = sessions()
+    blocker.query(TaskAllowanceRecord).filter_by(task_id=task.id).with_for_update().one()
+    reached_allowance_lock = threading.Event()
+
+    def observe_lock(_conn, _cursor, statement, _parameters, _context, _many):
+        if "FROM task_allowances" in statement and "FOR UPDATE" in statement:
+            reached_allowance_lock.set()
+
+    event.listen(engine, "before_cursor_execute", observe_lock)
+
+    def attempt():
+        with sessions() as worker_db:
+            try:
+                reserve_task_work(
+                    worker_db,
+                    claim=claim,
+                    task_id=task.id,
+                    reservation_key="expiry-after-lock-wait",
+                    charge=WorkCharge(tool_calls=1),
+                )
+                worker_db.commit()
+                return "admitted"
+            except HTTPException as error:
+                worker_db.rollback()
+                return error.detail["error"]["code"]
+            except ValueError:
+                worker_db.rollback()
+                return None
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(attempt)
+        try:
+            assert reached_allowance_lock.wait(timeout=5)
+            time.sleep(2.2)
+        finally:
+            blocker.rollback()
+            blocker.close()
+            event.remove(engine, "before_cursor_execute", observe_lock)
+        outcome = pending.result(timeout=5)
+    assert outcome == "lease_lost"
+
+
+def test_preloaded_allowance_row_is_refreshed_after_other_session_commits(allowance_pg):
+    with allowance_pg() as setup_db:
+        task, _, claim = _create_task_claim(setup_db, worker="stale-row-worker")
+        allowance_row(setup_db, task.id)
+        setup_db.commit()
+
+    stale_session = allowance_pg()
+    stale_row = stale_session.get(TaskAllowanceRecord, task.id)
+    assert json.loads(stale_row.reserved_json or "{}").get("tool_calls", 0) == 0
+    with allowance_pg() as winning_session:
+        reserve_task_work(
+            winning_session,
+            claim=claim,
+            task_id=task.id,
+            reservation_key="winning-reservation",
+            charge=WorkCharge(tool_calls=64),
+        )
+        winning_session.commit()
+    try:
+        with pytest.raises(ValueError, match="task_allowance_exhausted:tool_calls"):
+            reserve_task_work(
+                stale_session,
+                claim=claim,
+                task_id=task.id,
+                reservation_key="stale-second-reservation",
+                charge=WorkCharge(tool_calls=1),
+            )
+    finally:
+        stale_session.rollback()
+        stale_session.close()
+
+
+def test_persisted_allowance_count_cannot_grant_continuations(allowance_pg):
+    with allowance_pg() as db:
+        task, _, claim = _create_task_claim(db, worker="no-grant-worker")
+        row = allowance_row(db, task.id)
+        row.count = 2
+        db.commit()
+        with pytest.raises(ValueError, match="continuation grant authority"):
+            reserve_task_work(
+                db,
+                claim=claim,
+                task_id=task.id,
+                reservation_key="unapproved-continuation",
+                charge=WorkCharge(tool_calls=65),
+            )
+
+
+def test_episode_limit_is_enforced_separately_from_task_limit(allowance_pg):
+    with allowance_pg() as db:
+        task, run, claim = _create_task_claim(db, worker="episode-limit-worker")
+        run.execution_configuration = _pinned_v6_configuration(
+            run.id,
+            run.project_id,
+            run.conversation_id,
+            claim.user_id,
+            episode_tool_calls=2,
+        )
+        allowance_row(db, task.id)
+        db.commit()
+        reserve_task_work(
+            db,
+            claim=claim,
+            task_id=task.id,
+            reservation_key="episode-first",
+            charge=WorkCharge(tool_calls=2),
+        )
+        db.commit()
+        with pytest.raises(ValueError, match="episode_allowance_exhausted:tool_calls"):
+            reserve_task_work(
+                db,
+                claim=claim,
+                task_id=task.id,
+                reservation_key="episode-over",
+                charge=WorkCharge(tool_calls=1),
+            )
+
+
+@pytest.mark.parametrize("transition", ["cancel", "takeover"])
+def test_waiting_stale_claim_cannot_reserve_after_cancel_or_takeover(
+    allowance_pg, transition
+):
+    sessions = allowance_pg
+    engine = sessions.kw["bind"]
+    with sessions() as setup_db:
+        task, run, claim = _create_task_claim(setup_db)
+        allowance_row(setup_db, task.id)
+        setup_db.commit()
+
+    blocker = sessions()
+    locked_run = blocker.query(Run).filter_by(id=run.id).with_for_update().one()
+    reached_run_lock = threading.Event()
+
+    def observe_run_lock(_conn, _cursor, statement, _parameters, _context, _many):
+        if "FROM runs" in statement and "FOR UPDATE" in statement:
+            reached_run_lock.set()
+
+    event.listen(engine, "before_cursor_execute", observe_run_lock)
+
+    def attempt():
+        with sessions() as worker_db:
+            # Preload both ORM identities to expose stale identity-map admission.
+            worker_db.get(Run, run.id)
+            worker_db.query(RunJob).filter_by(run_id=run.id).one()
+            try:
+                reserve_task_work(
+                    worker_db,
+                    claim=claim,
+                    task_id=task.id,
+                    reservation_key=f"stale-{transition}",
+                    charge=WorkCharge(tool_calls=1),
+                )
+                worker_db.commit()
+                return "admitted"
+            except HTTPException as error:
+                worker_db.rollback()
+                return error.detail["error"]["code"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(attempt)
+        try:
+            assert reached_run_lock.wait(timeout=5)
+            if transition == "cancel":
+                locked_run.status = "cancelled"
+            else:
+                locked_run.fence = 2
+                job = blocker.query(RunJob).filter_by(run_id=run.id).one()
+                job.fence = 2
+                job.owner_id = "replacement-worker"
+                job.lease_until = datetime.now(UTC) + timedelta(minutes=2)
+            blocker.commit()
+        finally:
+            blocker.rollback()
+            blocker.close()
+            event.remove(engine, "before_cursor_execute", observe_run_lock)
+        assert pending.result(timeout=5) == "lease_lost"
+
+
+def test_active_interval_persisted_wait_and_close_are_monotonic(allowance_pg):
+    with allowance_pg() as db:
+        task, _, claim = _create_task_claim(db, worker="active-clock-worker")
+        deadline = open_active_interval(
+            db, claim=claim, task_id=task.id, now=datetime.now(UTC)
+        )
+        db.commit()
+        first = db.get(TaskAllowanceRecord, task.id)
+        first_deadline = first.active_deadline_at
+        assert deadline == first_deadline
+
+        time.sleep(0.025)
+        close_active_interval(
+            db, claim=claim, task_id=task.id, now=datetime.now(UTC)
+        )
+        db.commit()
+        closed = db.get(TaskAllowanceRecord, task.id)
+        charged = closed.active_ms
+        assert charged > 0
+        assert json.loads(closed.consumed_json)["active_ms"] >= charged
+        assert closed.active_started_at is None
+
+        time.sleep(0.025)
+        resumed_deadline = open_active_interval(
+            db,
+            claim=claim,
+            task_id=task.id,
+            now=datetime.now(UTC) + timedelta(hours=23),
+        )
+        db.commit()
+        resumed = db.get(TaskAllowanceRecord, task.id)
+        assert resumed.active_ms == charged
+        assert resumed_deadline > datetime.now(UTC) + timedelta(hours=23)
+
+
+def test_active_clock_preserves_higher_consumed_highwater(allowance_pg):
+    with allowance_pg() as db:
+        task, _, claim = _create_task_claim(db, worker="active-highwater-worker")
+        row = allowance_row(db, task.id)
+        row.active_ms = 5
+        row.consumed_json = json.dumps({"active_ms": 123})
+        db.commit()
+        open_active_interval(
+            db, claim=claim, task_id=task.id, now=datetime.now(UTC)
+        )
+        db.commit()
+        assert db.get(TaskAllowanceRecord, task.id).active_ms == 123
+        time.sleep(0.005)
+        close_active_interval(
+            db, claim=claim, task_id=task.id, now=datetime.now(UTC)
+        )
+        db.commit()
+        row = db.get(TaskAllowanceRecord, task.id)
+        assert row.active_ms >= 123
+        assert json.loads(row.consumed_json)["active_ms"] >= 123
+
+
+def test_new_fence_recovers_abandoned_interval_once(allowance_pg):
+    with allowance_pg() as db:
+        task, run, old_claim = _create_task_claim(
+            db, worker="abandoned-clock-worker"
+        )
+        open_active_interval(
+            db, claim=old_claim, task_id=task.id, now=datetime.now(UTC)
+        )
+        db.commit()
+        old_row = db.get(TaskAllowanceRecord, task.id)
+        old_started = old_row.active_started_at
+        old_deadline = old_row.active_deadline_at
+        run.fence = 2
+        job = db.query(RunJob).filter_by(run_id=run.id).one()
+        job.fence = 2
+        job.owner_id = "replacement-clock-worker"
+        job.lease_until = datetime.now(UTC) + timedelta(minutes=2)
+        db.commit()
+        new_claim = Claim(
+            run.id,
+            2,
+            job.lease_until,
+            "replacement-clock-worker",
+            old_claim.user_id,
+        )
+        new_deadline = open_active_interval(
+            db, claim=new_claim, task_id=task.id, now=datetime.now(UTC)
+        )
+        db.commit()
+        recovered = db.get(TaskAllowanceRecord, task.id)
+        assert recovered.active_ms >= int(
+            (old_deadline - old_started).total_seconds() * 1000
+        )
+        recovered_total = recovered.active_ms
+        open_active_interval(
+            db, claim=new_claim, task_id=task.id, now=datetime.now(UTC)
+        )
+        db.commit()
+        assert db.get(TaskAllowanceRecord, task.id).active_ms == recovered_total
+        assert new_deadline <= datetime.now(UTC) + timedelta(milliseconds=20)
+
+
+def test_backward_database_clock_does_not_clear_persisted_interval(
+    allowance_pg, monkeypatch
+):
+    import src.openship.runs.tasks.v6_clock as clock
+
+    with allowance_pg() as db:
+        task, _, claim = _create_task_claim(db, worker="backward-clock-worker")
+        open_active_interval(
+            db, claim=claim, task_id=task.id, now=datetime.now(UTC)
+        )
+        db.commit()
+        row = db.get(TaskAllowanceRecord, task.id)
+        started = row.active_started_at
+        monkeypatch.setattr(
+            clock,
+            "_database_now",
+            lambda _db, _fallback: started - timedelta(microseconds=1),
+        )
+        with pytest.raises(ValueError, match="before interval start"):
+            close_active_interval(
+                db, claim=claim, task_id=task.id, now=datetime.now(UTC)
+            )
+        db.rollback()
+        row = db.get(TaskAllowanceRecord, task.id)
+        assert row.active_started_at == started
+        assert row.active_ms == 0
