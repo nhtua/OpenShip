@@ -1,0 +1,183 @@
+"""Exact, task-scoped bindings for artifacts used by v6 plan steps."""
+
+from __future__ import annotations
+
+import hashlib
+import uuid
+
+from fastapi import HTTPException
+from sqlalchemy.orm import Session
+
+from ...artifacts.contracts import ArtifactRef
+from ...artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
+from ...artifacts.models import Artifact
+from ...config import settings
+from ...runs.models import Run
+from ...runs.queue import Claim
+from .models import TaskInputBinding, TaskRecord, TaskRunBinding
+
+
+def _refused(code: str, message: str) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={"error": {"code": code, "message": message}},
+    )
+
+
+def _verify_artifact_bytes(row: Artifact, reference: ArtifactRef) -> None:
+    """Verify stored bytes outside a database lock/transactional row lock."""
+    store = LocalArtifactStore(settings.artifact_root, settings.artifact_storage_id)
+    try:
+        with store.open_verified(row) as stream:
+            digest = hashlib.sha256()
+            size = 0
+            while chunk := stream.read(64 * 1024):
+                digest.update(chunk)
+                size += len(chunk)
+    except ArtifactStorageError as exc:
+        message = str(exc)
+        if "changed" in message or "digest" in message or "size does not match" in message:
+            raise _refused(
+                "task_input_digest_changed",
+                "The stored task input no longer matches its approved digest",
+            ) from None
+        raise _refused(
+            "task_input_bytes_unavailable",
+            "The exact task input bytes are unavailable",
+        ) from None
+    except OSError:
+        raise _refused(
+            "task_input_bytes_unavailable",
+            "The exact task input bytes are unavailable",
+        ) from None
+    if digest.hexdigest() != reference.sha256 or size != reference.size_bytes:
+        raise _refused(
+            "task_input_digest_changed",
+            "The stored task input no longer matches its approved digest",
+        )
+
+
+def bind_task_input(
+    db: Session,
+    *,
+    claim: Claim,
+    task_id: uuid.UUID,
+    plan_revision: int,
+    step_id: str,
+    artifact: ArtifactRef,
+    purpose: str,
+) -> TaskInputBinding:
+    """Bind an exact, verified artifact to one v6 task step.
+
+    The caller owns transaction commit. Source execution approval is deliberately
+    separate; a data binding cannot authorize a file as executable source.
+    """
+    if not isinstance(artifact, ArtifactRef):
+        raise _refused(
+            "task_input_reference_required",
+            "Bind an exact artifact reference, not a filename",
+        )
+    if purpose != "data":
+        raise _refused(
+            "task_source_approval_required",
+            "Source use requires a separate current approval",
+        )
+    if plan_revision < 1 or not step_id or len(step_id) > 64:
+        raise _refused("task_input_binding_invalid", "Task input binding identity is invalid")
+    if not settings.planning_v2_enabled:
+        raise _refused("planning_v2_disabled", "Planning v2 task inputs are disabled")
+
+    from ...execution.admission import require_live_claim
+
+    run = require_live_claim(db, claim, lock=False)
+    task = db.get(TaskRecord, task_id)
+    if (
+        task is None
+        or task.graph_version != 6
+        or task.project_id != run.project_id
+        or task.conversation_id != run.conversation_id
+        or plan_revision > task.current_revision
+    ):
+        raise _refused("task_input_scope_mismatch", "Task input is outside the current task scope")
+    # The task may be rooted in an earlier run and continued by this run.
+    run_binding = db.query(TaskRunBinding).filter_by(run_id=run.id, task_id=task.id).first()
+    if task.run_id != run.id and run_binding is None:
+        raise _refused("task_input_scope_mismatch", "Run is not bound to this task")
+
+    row = db.query(Artifact).filter(Artifact.id == artifact.id).first()
+    if (
+        row is None
+        or row.project_id != run.project_id
+        or row.conversation_id != run.conversation_id
+    ):
+        raise _refused("task_input_scope_mismatch", "Artifact is outside the current conversation")
+    actual = ArtifactRef(
+        id=row.id,
+        sha256=row.sha256,
+        size_bytes=row.size_bytes,
+        media_type=row.media_type,
+    )
+    if row.status != "ready":
+        raise _refused("task_input_unavailable", "The exact task input is not ready")
+    if actual != artifact:
+        raise _refused("task_input_digest_changed", "Artifact metadata changed since it was read")
+    producer_run_id = row.originating_run_id
+    if producer_run_id is not None:
+        producer = db.get(Run, producer_run_id)
+        if (
+            producer is None
+            or producer.project_id != run.project_id
+            or producer.conversation_id != run.conversation_id
+        ):
+            raise _refused(
+                "task_input_scope_mismatch",
+                "Artifact producer is outside the current conversation",
+            )
+    _verify_artifact_bytes(row, artifact)
+
+    # Recheck mutable authority after byte I/O; no database lock spans storage I/O.
+    current_run = require_live_claim(db, claim, lock=False)
+    current = db.query(Artifact).filter(Artifact.id == artifact.id).with_for_update().first()
+    if (
+        current_run.project_id != run.project_id
+        or current_run.conversation_id != run.conversation_id
+        or current is None
+        or current.status != "ready"
+        or current.project_id != run.project_id
+        or current.conversation_id != run.conversation_id
+        or current.sha256 != artifact.sha256
+        or current.size_bytes != artifact.size_bytes
+        or current.media_type != artifact.media_type
+        or current.originating_run_id != producer_run_id
+    ):
+        raise _refused("task_input_changed", "Task input changed while it was being bound")
+
+    existing = (
+        db.query(TaskInputBinding)
+        .filter_by(
+            task_id=task.id,
+            plan_revision=plan_revision,
+            step_id=step_id,
+            artifact_id=artifact.id,
+            purpose=purpose,
+        )
+        .first()
+    )
+    if existing is not None:
+        if existing.artifact_sha256 != artifact.sha256:
+            raise _refused("task_input_digest_changed", "Bound artifact digest changed")
+        existing.artifact = artifact
+        return existing
+    binding = TaskInputBinding(
+        task_id=task.id,
+        plan_revision=plan_revision,
+        step_id=step_id,
+        artifact_id=artifact.id,
+        producer_run_id=producer_run_id,
+        purpose=purpose,
+        artifact_sha256=artifact.sha256,
+    )
+    binding.artifact = artifact
+    db.add(binding)
+    db.flush()
+    return binding

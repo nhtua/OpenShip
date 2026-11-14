@@ -413,6 +413,15 @@ class TaskInputBinding(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
+    @property
+    def artifact(self):
+        """The ArtifactRef supplied to bind_task_input (not an authority token)."""
+        return self.__dict__.get("_artifact_ref")
+
+    @artifact.setter
+    def artifact(self, value) -> None:
+        self.__dict__["_artifact_ref"] = value
+
     __table_args__ = (
         ForeignKeyConstraint(
             ["artifact_id", "artifact_sha256"],

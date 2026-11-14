@@ -271,7 +271,7 @@ def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> Prepare
     if run is None:
         raise ToolPublicationError("execution_interrupted")
 
-    def load(ref: ArtifactRef) -> bytes:
+    def load(ref: ArtifactRef, *, task_input: bool = False) -> bytes:
         row = db.query(Artifact).filter(Artifact.id == ref.id).first()
         if (
             row is None
@@ -281,22 +281,39 @@ def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> Prepare
             or row.sha256 != ref.sha256
             or row.size_bytes != ref.size_bytes
         ):
+            if task_input:
+                code = (
+                    "task_input_unavailable"
+                    if row is None or row.status != "ready"
+                    else "task_input_digest_changed"
+                )
+                raise ToolPublicationError(code)
             raise ToolPublicationError("artifact_not_found")
         try:
             with store.open_verified(row) as handle:
                 data = handle.read()
-        except ArtifactStorageError:
+        except ArtifactStorageError as exc:
+            if task_input and (
+                "changed" in str(exc)
+                or "digest" in str(exc)
+                or "size does not match" in str(exc)
+            ):
+                raise ToolPublicationError("task_input_digest_changed") from None
+            if task_input:
+                raise ToolPublicationError("task_input_bytes_unavailable") from None
             raise ToolPublicationError("artifact_unavailable") from None
         if (
             len(data) != row.size_bytes
             or hashlib.sha256(data).hexdigest() != row.sha256
         ):
+            if task_input:
+                raise ToolPublicationError("task_input_digest_changed")
             raise ToolPublicationError("artifact_unavailable")
         return data
 
     return PreparedFiles(
         source=load(request.source),
-        inputs={item.alias: load(item.artifact) for item in request.inputs},
+        inputs={item.alias: load(item.artifact, task_input=True) for item in request.inputs},
     )
 
 

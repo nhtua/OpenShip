@@ -101,6 +101,9 @@ _ERROR_MESSAGES = {
     "invalid_offset": "The requested byte offset is invalid.",
     "invalid_utf8_boundary": "The requested byte offset is not on a UTF-8 boundary.",
     "artifact_unavailable": "The saved file could not be verified in storage.",
+    "task_input_unavailable": "A bound task input is no longer available.",
+    "task_input_bytes_unavailable": "The stored bytes for a bound task input are unavailable.",
+    "task_input_digest_changed": "A bound task input no longer matches its approved digest.",
     "lease_lost": "The active run was interrupted before the result could be published.",
     "execution_interrupted": "The tool execution was interrupted and will not be repeated automatically.",
 }
