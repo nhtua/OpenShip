@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -24,6 +24,7 @@ def append_session_entry(
     provenance: str,
     reference_type: str,
     reference_id: UUID | str,
+    entry_id: UUID | None = None,
 ) -> SessionEntry:
     """Allocate a stable sequence while holding the session row lock.
 
@@ -53,6 +54,7 @@ def append_session_entry(
         .first()
     )
     row = SessionEntry(
+        id=entry_id or uuid4(),
         session_id=session_id,
         stable_id=stable_id,
         sequence=(last[0] + 1 if last else 0),

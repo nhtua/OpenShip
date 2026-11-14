@@ -9,12 +9,14 @@ through the configuration the run pinned, and finalizes the run with fence-
 based optimistic concurrency control.
 """
 
+import asyncio
 import json
 import logging
 import re
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -243,6 +245,7 @@ class Worker:
         self.worker_id = worker_id
         self.running = True
         self._closed = False
+        self._checkpointer_injected = checkpointer is not _INSTALLATION
         self.refresh_availability_during_run = refresh_availability_during_run
         # Load the mounted snapshot once per process, and only when enabled
         # mapping or deployment selection actually needs it.
@@ -323,6 +326,99 @@ class Worker:
                 self.checkpointer = None
 
         logger.info(f"Worker {self.worker_id} initialized")
+
+    def _v6_saver_context(self, session, claim):
+        """Use a guarded saver in production; explicit injected savers are fixtures."""
+        from contextlib import nullcontext
+
+        if self._checkpointer_injected:
+            if self.checkpointer is None:
+                raise ProviderError("configuration_error")
+            return nullcontext(self.checkpointer)
+        if self.checkpointer is None:
+            raise ProviderError(
+                "configuration_error",
+                safe_message="Conversation v6 requires its guarded durable checkpointer.",
+            )
+
+        @contextmanager
+        def guarded():
+            import psycopg
+            from psycopg.conninfo import make_conninfo
+
+            from .sessions.checkpointer import GuardedPostgresSaver
+            from .sessions.ownership import SessionOwner
+
+            fields = self.engine.url.translate_connect_args(username="user", database="dbname")
+            fields.update(self.engine.url.query)
+            connection = psycopg.connect(
+                make_conninfo(**fields),
+                autocommit=True,
+                connect_timeout=5,
+                application_name="openship-conversation-v6",
+            )
+            try:
+                yield GuardedPostgresSaver(
+                    connection,
+                    owner=SessionOwner(session.id, session.epoch, claim.run_id, claim.fence),
+                )
+            finally:
+                connection.close()
+
+        return guarded()
+
+    def _v6_runtime_factory(
+        self, *, claim, run, execution, model_config, deadline, supervision, recorder
+    ):
+
+        from ..providers.runner import run_model_turn
+        from .sessions.ownership import SessionOwner
+        from .sessions.runtime import SessionRuntime
+
+        def create():
+            from .sessions.models import ConversationSession
+
+            with self.Session() as db:
+                session = db.get(ConversationSession, run.session_id)
+                if (
+                    session is None
+                    or session.owner_run_id != run.id
+                    or session.owner_fence != claim.fence
+                    or session.epoch != execution.session_epoch
+                ):
+                    raise ProviderError("lease_lost")
+
+            control = InvocationControl(
+                deadline=deadline,
+                clock=time.monotonic,
+                stop=supervision.stop,
+            )
+
+            class Clients:
+                @staticmethod
+                def answer(request):
+                    pinned = model_config.model_copy(update={"fallbacks": ()})
+                    return asyncio.run(
+                        run_model_turn(
+                            request,
+                            pinned,
+                            control,
+                            recorder,
+                            authorize_profile=authorize_current_profile,
+                        )
+                    )
+
+            return SessionRuntime(
+                owner=SessionOwner(session.id, session.epoch, claim.run_id, claim.fence),
+                claim=claim,
+                execution=execution,
+                model_config=model_config,
+                session_factory=self.Session,
+                clients=Clients(),
+                run_id=run.id,
+            )
+
+        return create
 
     def close(self):
         """Release this resource's checkpointer and engine exactly once."""
@@ -827,7 +923,7 @@ class Worker:
             # of falling back to older routing. Older graphs keep their snapshot-free
             # resolution, so the pinned decode is only read for a v5 root.
             pinned_execution = None
-            if run.kind == "chat" and run.graph_version == 5:
+            if run.kind == "chat" and run.graph_version in (5, 6):
                 try:
                     pinned_execution = decode_execution_config(
                         run.execution_configuration or ""
@@ -900,10 +996,8 @@ class Worker:
             agent_execution = None
             try:
                 snapshot = bind_run_model_config(job, run, fence)
-                # Graph 5 is the task graph: it runs only against its own
-                # pinned ExecutionConfigV5 snapshot, which the resolver above
-                # already required, so one decode serves both maintained loops.
-                if run.kind == "chat" and run.graph_version in (2, 3, 4, 5):
+                # V5 and v6 run only against their exact pinned snapshots.
+                if run.kind == "chat" and run.graph_version in (2, 3, 4, 5, 6):
                     try:
                         agent_execution = decode_execution_config(
                             run.execution_configuration or ""
@@ -919,6 +1013,11 @@ class Worker:
                         or agent_execution.graph_version != run.graph_version
                     ):
                         raise ProviderError("configuration_error")
+                    if run.graph_version == 6:
+                        from ..runs.tasks.v6_contracts import ExecutionConfigV6
+
+                        if not isinstance(agent_execution, ExecutionConfigV6):
+                            raise ProviderError("configuration_error")
             except ProviderError as refused:
                 logger.warning(
                     f"[{self.worker_id}] Run {run_id} cannot be run: {refused.code}"
@@ -992,14 +1091,21 @@ class Worker:
             if agent_execution is not None:
                 state["execution_configuration"] = agent_execution.model_dump_json()
                 state["tool_policy_revision"] = run.tool_policy_revision
+                if run.graph_version == 6:
+                    thread_id = str(run.session_id)
 
             # The control and recorder are injected per invocation: neither is
             # ever serialized into graph state or a checkpoint.
             if agent_execution is not None:
+                deadline_seconds = (
+                    snapshot.limits.run_timeout_seconds
+                    if run.graph_version == 6
+                    else agent_execution.loop_limits.deadline_seconds
+                )
                 window = begin_execution_window(
                     job,
                     claim,
-                    deadline_seconds=agent_execution.loop_limits.deadline_seconds,
+                    deadline_seconds=deadline_seconds,
                     graph_thread_id=thread_id,
                 )
                 if window is None:
@@ -1075,37 +1181,57 @@ class Worker:
                 )
 
             if agent_execution is not None:
-                from ..runs.budget import RunBudget
+                if run.graph_version == 6:
+                    from .conversation_graph import build_conversation_graph
 
-                tool_context = self._tool_context(claim, run, conv, agent_execution)
-
-                def agent_invocation(_state):
-                    return SimpleNamespace(
+                    if self.checkpointer is None and self._checkpointer_injected:
+                        raise ProviderError("configuration_error")
+                    runtime_factory = self._v6_runtime_factory(
                         claim=claim,
-                        context=tool_context,
-                        control=InvocationControl(
-                            deadline=deadline,
-                            clock=time.monotonic,
-                            stop=supervision.stop,
-                        ),
+                        run=run,
+                        execution=agent_execution,
+                        model_config=snapshot,
+                        deadline=deadline,
+                        supervision=supervision,
                         recorder=recorder,
-                        budget=RunBudget(
-                            self.Session, claim, snapshot.limits, agent_execution
-                        ),
-                        session_factory=self.Session,
-                        authorize_profile=authorize_current_profile,
                     )
+                    graph_factory = lambda _checkpointer, **_kwargs: build_conversation_graph(
+                        _checkpointer, runtime_factory=runtime_factory
+                    )
+                    graph = None
+                else:
+                    from ..runs.budget import RunBudget
 
-                graph = graph_factory(
-                    self.checkpointer,
-                    gateway_factory=lambda: ToolGateway(self.Session),
-                    invocation_factory=agent_invocation,
-                )
+                    tool_context = self._tool_context(claim, run, conv, agent_execution)
+
+                    def agent_invocation(_state):
+                        return SimpleNamespace(
+                            claim=claim,
+                            context=tool_context,
+                            control=InvocationControl(
+                                deadline=deadline,
+                                clock=time.monotonic,
+                                stop=supervision.stop,
+                            ),
+                            recorder=recorder,
+                            budget=RunBudget(
+                                self.Session, claim, snapshot.limits, agent_execution
+                            ),
+                            session_factory=self.Session,
+                            authorize_profile=authorize_current_profile,
+                        )
+
+                    graph = graph_factory(
+                        self.checkpointer,
+                        gateway_factory=lambda: ToolGateway(self.Session),
+                        invocation_factory=agent_invocation,
+                    )
             else:
                 graph = graph_factory(self.checkpointer, invocation_factory=invocation)
 
             # Persist the graph thread on the Run record.
-            run.graph_thread_id = thread_id
+            if run.graph_version != 6:
+                run.graph_thread_id = thread_id
             job.flush()
 
             # Provider dispatch boundary: immediately before the generation request
@@ -1129,9 +1255,67 @@ class Worker:
             print(f"[worker] About to invoke graph for run {run_id}")
             failure = None
             try:
-                graph_state = graph.invoke(
-                    state, config={"configurable": {"thread_id": thread_id}}
-                )
+                if run.graph_version == 6:
+                    from ..providers.contracts import ChatMessage
+                    from .sessions.history import read_session_delta
+                    from .sessions.models import ConversationSession, SessionEntry
+                    from .sessions.state import ConversationEntry, EntryProvenance
+
+                    session = job.get(ConversationSession, run.session_id)
+                    if session is None or session.owner_run_id != run.id or session.owner_fence != fence:
+                        raise ProviderError("lease_lost")
+                    current = (
+                        job.query(SessionEntry)
+                        .filter(
+                            SessionEntry.session_id == session.id,
+                            SessionEntry.stable_id == f"input:{user_msg.id}",
+                        )
+                        .one_or_none()
+                    )
+                    if current is None:
+                        raise ProviderError("configuration_error")
+                    prior = read_session_delta(
+                        job,
+                        session_id=session.id,
+                        after_sequence=-1,
+                        through_sequence=current.sequence - 1,
+                    )
+                    new_input = ConversationEntry(
+                        id=current.id,
+                        sequence=current.sequence,
+                        provenance=EntryProvenance(
+                            kind="message", record_id=user_msg.id, run_id=run.id
+                        ),
+                        message=ChatMessage(role="user", content=user_msg.content),
+                    )
+                    saver_context = self._v6_saver_context(session, claim)
+                    with saver_context as v6_saver:
+                        graph = graph_factory(v6_saver)
+                        graph_config = {
+                            "configurable": {"thread_id": str(session.id)}
+                        }
+                        saved = graph.get_state(graph_config)
+                        if saved.next:
+                            graph_state = graph.invoke(
+                                None,
+                                config=graph_config,
+                                durability="sync",
+                            )
+                        else:
+                            graph_state = graph.invoke(
+                                {
+                                    "entries": [
+                                        entry.model_dump(mode="json") for entry in prior
+                                    ],
+                                    "new_input": new_input.model_dump(mode="json"),
+                                },
+                                config=graph_config,
+                                durability="sync",
+                            )
+                else:
+                    graph_state = graph.invoke(
+                        state, config={"configurable": {"thread_id": thread_id}}
+                    )
                 print("[worker] graph.invoke returned")
                 result = ModelResult(
                     assistant_response=graph_state.get("assistant_response", ""),
@@ -1164,6 +1348,17 @@ class Worker:
             # claim the task finished while it waits for a human decision, so
             # this turn's disposition is the wait itself.
             parked = graph_state.get("parked") if failure is None else None
+            if (
+                failure is None
+                and run.graph_version == 6
+                and graph_state.get("__interrupt__")
+            ):
+                logger.info(
+                    "[%s] Run %s reached a durable v6 wait interrupt; no answer is published",
+                    self.worker_id,
+                    run_id,
+                )
+                return True
             if parked:
                 logger.info(
                     f"[{self.worker_id}] Run {run_id} parked as {parked}; "
@@ -1174,7 +1369,7 @@ class Worker:
             # Auto-title the conversation if this is the first message
             new_title = None
             cleaned_response = result.assistant_response
-            if is_first and failure is None:
+            if is_first and failure is None and run.graph_version != 6:
                 new_title = self._extract_title_from_response(result.assistant_response)
                 # A blank title still needs to stay out of the visible answer;
                 # when no standalone marker exists, this leaves the response intact.
@@ -1239,6 +1434,11 @@ class Worker:
                 if finalized:
                     # Only save assistant message if we own the run
                     assistant_msg = Message(
+                        id=(
+                            uuid.UUID(graph_state["entries"][-1]["id"])
+                            if run.graph_version == 6
+                            else uuid.uuid4()
+                        ),
                         conversation_id=conv.id,
                         run_id=run_id,
                         role="assistant",
@@ -1246,6 +1446,18 @@ class Worker:
                     )
                     job.add(assistant_msg)
                     job.flush()
+                    if run.graph_version == 6:
+                        from .sessions.history import append_session_entry
+
+                        append_session_entry(
+                            job,
+                            session_id=run.session_id,
+                            stable_id=f"message:{assistant_msg.id}",
+                            provenance="message",
+                            reference_type="message",
+                            reference_id=assistant_msg.id,
+                            entry_id=assistant_msg.id,
+                        )
 
                     # Update conversation title if this was the first message
                     if is_first and new_title:
