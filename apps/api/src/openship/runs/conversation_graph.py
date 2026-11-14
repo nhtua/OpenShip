@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, get_args
 from uuid import UUID, uuid4
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -18,11 +18,13 @@ from .sessions.context import build_session_context
 from .sessions.runtime import SessionRuntime
 from .sessions.state import ConversationEntry, ConversationState, merge_entries
 
+InvocationMode = Literal["new_input", "resume_interrupt", "recover"]
+
 
 class ConversationGraphState(TypedDict, total=False):
     entries: Annotated[list[dict[str, Any]], lambda left, right: _merge_entry_dicts(left, right)]
     new_input: dict[str, Any]
-    invocation_mode: str
+    invocation_mode: InvocationMode
     committed_request: dict[str, Any]
     active_run_id: str
     session_id: str
@@ -39,6 +41,7 @@ class ConversationGraphState(TypedDict, total=False):
     draft: Any
     cursor: dict[str, Any] | None
     usage: dict[str, Any] | None
+    published_entry_id: str
 
 
 def _merge_entry_dicts(left, right):
@@ -98,7 +101,7 @@ def build_conversation_graph(
                 raise ProviderError("configuration_error")
         updates.update(identity)
         mode = state.get("invocation_mode", "new_input" if state.get("new_input") else "recover")
-        if mode not in {"new_input", "resume_interrupt", "recover"}:
+        if mode not in get_args(InvocationMode):
             raise ProviderError("invalid_request")
         if mode == "new_input":
             previous_cursor = state.get("cursor") or {}
@@ -228,7 +231,11 @@ def build_conversation_graph(
         if publisher is not None:
             entry = publisher(response)
             if entry is not None:
-                return {"entries": [_entry(entry).model_dump(mode="json")]}
+                published = _entry(entry)
+                return {
+                    "entries": [published.model_dump(mode="json")],
+                    "published_entry_id": str(published.id),
+                }
         # Framework-only invocation still writes the answer to persistent state.
         user_sequence = max(
             (item.get("sequence", -1) for item in state.get("entries", ())),
@@ -254,6 +261,7 @@ def build_conversation_graph(
         )
         return {
             "entries": [generated.model_dump(mode="json")],
+            "published_entry_id": str(generated.id),
             "cursor": None,
             "draft": None,
         }
@@ -268,6 +276,6 @@ def build_conversation_graph(
     builder.add_edge("entry_reconcile", "interpret")
     builder.add_conditional_edges("interpret", route, {"answer": "answer", "wait": "wait"})
     builder.add_edge("answer", "publish")
-    builder.add_edge("wait", END)
+    builder.add_edge("wait", "answer")
     builder.add_edge("publish", END)
     return builder.compile(checkpointer=checkpointer)

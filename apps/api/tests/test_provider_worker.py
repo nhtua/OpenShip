@@ -288,6 +288,149 @@ def _assistant(session, run_id) -> list[Message]:
     ).all()
 
 
+def test_v6_guarded_saver_merges_url_connection_options(monkeypatch):
+    from psycopg.conninfo import conninfo_to_dict
+    from sqlalchemy import create_engine
+
+    from src.openship.runs.sessions import checkpointer as checkpointer_module
+
+    worker = Worker.__new__(Worker)
+    worker.engine = create_engine(
+        "postgresql+psycopg://user:password@localhost/openship"
+        "?connect_timeout=3&application_name=fixture"
+    )
+    worker.checkpointer = object()
+    worker._checkpointer_injected = False
+    connection = SimpleNamespace(close=lambda: None)
+    calls = []
+
+    def connect(conninfo):
+        calls.append(conninfo)
+        return connection
+
+    class Saver:
+        def __init__(self, conn, *, owner):
+            self.conn = conn
+            self.owner = owner
+
+    monkeypatch.setattr("psycopg.connect", connect)
+    monkeypatch.setattr(checkpointer_module, "GuardedPostgresSaver", Saver)
+    session = SimpleNamespace(id=uuid.uuid4(), epoch=1)
+    claim = SimpleNamespace(run_id=uuid.uuid4(), fence=2)
+
+    with worker._v6_saver_context(session, claim) as saver:
+        assert saver.conn is connection
+
+    options = conninfo_to_dict(calls[0])
+    assert options["connect_timeout"] == "3"
+    assert options["application_name"] == "fixture"
+
+
+def test_v6_guarded_saver_connection_failure_is_safely_translated(monkeypatch):
+    from sqlalchemy import create_engine
+
+    from src.openship.providers.errors import ProviderError
+
+    worker = Worker.__new__(Worker)
+    worker.engine = create_engine(
+        "postgresql+psycopg://user:credential-marker@localhost/openship"
+    )
+    worker.checkpointer = object()
+    worker._checkpointer_injected = False
+
+    def connect(_conninfo):
+        raise OSError("failed to connect using credential-marker")
+
+    monkeypatch.setattr("psycopg.connect", connect)
+    with pytest.raises(ProviderError) as refused, worker._v6_saver_context(
+        SimpleNamespace(id=uuid.uuid4(), epoch=1),
+        SimpleNamespace(run_id=uuid.uuid4(), fence=1),
+    ):
+        pytest.fail("connection failure must prevent saver construction")
+
+    assert refused.value.code == "configuration_error"
+    assert "credential-marker" not in refused.value.safe_message
+
+
+def test_v6_guarded_saver_operation_failure_is_safely_translated(monkeypatch):
+    import psycopg
+    from sqlalchemy import create_engine
+
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.sessions import checkpointer as checkpointer_module
+
+    worker = Worker.__new__(Worker)
+    worker.engine = create_engine("postgresql+psycopg://user:password@localhost/openship")
+    worker.checkpointer = object()
+    worker._checkpointer_injected = False
+    connection = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr("psycopg.connect", lambda _conninfo: connection)
+
+    class Saver:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setattr(checkpointer_module, "GuardedPostgresSaver", Saver)
+    with pytest.raises(ProviderError) as refused, worker._v6_saver_context(
+        SimpleNamespace(id=uuid.uuid4(), epoch=1),
+        SimpleNamespace(run_id=uuid.uuid4(), fence=1),
+    ):
+        raise psycopg.OperationalError("credential-marker")
+
+    assert refused.value.code == "configuration_error"
+    assert "credential-marker" not in refused.value.safe_message
+
+
+def test_v6_worker_rejects_null_production_saver():
+    from src.openship.providers.errors import ProviderError
+
+    worker = Worker.__new__(Worker)
+    worker.engine = None
+    worker.checkpointer = None
+    worker._checkpointer_injected = False
+
+    with pytest.raises(ProviderError) as refused:
+        worker._v6_saver_context(None, None)
+
+    assert refused.value.code == "configuration_error"
+
+
+def test_v6_checkpoint_disposition_distinguishes_interrupt_and_recovery():
+    interrupt = SimpleNamespace(
+        next=("wait",),
+        tasks=(SimpleNamespace(interrupts=(object(),)),),
+    )
+    recovery = SimpleNamespace(
+        next=("answer",),
+        tasks=(SimpleNamespace(interrupts=()),),
+    )
+    finished = SimpleNamespace(next=(), tasks=())
+
+    assert Worker._v6_checkpoint_disposition(interrupt) == "interrupt"
+    assert Worker._v6_checkpoint_disposition(recovery) == "recover"
+    assert Worker._v6_checkpoint_disposition(finished) == "new_input"
+
+
+def test_v6_published_entry_lookup_ignores_history_order():
+    from src.openship.providers.errors import ProviderError
+
+    old_id, answer_id = uuid.uuid4(), uuid.uuid4()
+    state = {
+        "entries": [
+            {"id": str(old_id), "message": {"role": "assistant", "content": "prior"}},
+            {"id": str(uuid.uuid4()), "message": {"role": "user", "content": "next"}},
+            {"id": str(answer_id), "message": {"role": "assistant", "content": "answer"}},
+        ],
+        "published_entry_id": str(answer_id),
+    }
+    assert Worker._v6_published_entry_id(state, "answer") == answer_id
+
+    with pytest.raises(ProviderError):
+        Worker._v6_published_entry_id({"entries": state["entries"]}, "answer")
+
+    single = {"entries": [state["entries"][-1]]}
+    assert Worker._v6_published_entry_id(single, "answer") == answer_id
+
 def test_title_marker_in_answer_prose_is_not_treated_as_generated_title():
     """Only a title marker on its own line can change conversation metadata."""
     worker = object.__new__(Worker)

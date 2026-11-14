@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import get_args
 from uuid import uuid4
 
 import pytest
@@ -8,7 +9,10 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from src.openship.providers.contracts import ChatMessage, RunLimits, ToolCall
-from src.openship.runs.conversation_graph import build_conversation_graph
+from src.openship.runs.conversation_graph import (
+    InvocationMode,
+    build_conversation_graph,
+)
 from src.openship.runs.sessions.runtime import SessionRuntime
 from src.openship.runs.sessions.state import ConversationEntry, EntryProvenance
 from src.openship.runs.tasks.v6_contracts import (
@@ -135,23 +139,27 @@ def test_end_then_new_input_keeps_messages():
 
 
 def test_interrupt_is_not_final_answer():
+    from src.openship.runs.worker import Worker
+
     clients = FakeClients([])
     graph = build_conversation_graph(
         InMemorySaver(), runtime_factory=_runtime_factory(clients)
     )
 
+    config = {"configurable": {"thread_id": str(uuid4())}}
     result = graph.invoke(
         {
             "new_input": _input("needs a decision", 0),
             "committed_request": {"request_id": str(uuid4())},
         },
-        config={"configurable": {"thread_id": str(uuid4())}},
+        config=config,
         durability="sync",
     )
     assert result["assistant_response"] == ""
     assert result["finish_reason"] is None
     assert result["__interrupt__"]
     assert clients.requests == []
+    assert Worker._v6_checkpoint_disposition(graph.get_state(config)) == "interrupt"
 
 
 def test_new_episode_clears_cursor_not_history():
@@ -268,7 +276,7 @@ def test_wait_node_only_interrupts_precommitted_request():
 
 
 def test_committed_decision_resumes_only_its_wait_interrupt():
-    clients = FakeClients([])
+    clients = FakeClients(["answer after decision"])
     graph = build_conversation_graph(
         InMemorySaver(), runtime_factory=_runtime_factory(clients)
     )
@@ -291,8 +299,13 @@ def test_committed_decision_resumes_only_its_wait_interrupt():
     )
 
     assert not resumed.get("__interrupt__")
-    assert resumed["assistant_response"] == ""
-    assert clients.requests == []
+    assert resumed["assistant_response"] == "answer after decision"
+    assistant_entries = [
+        entry for entry in resumed["entries"] if entry["message"]["role"] == "assistant"
+    ]
+    assert len(assistant_entries) == 1
+    assert resumed["published_entry_id"] == assistant_entries[0]["id"]
+    assert len(clients.requests) == 1
 
 
 def test_provider_cannot_switch_inside_active_episode():
@@ -323,6 +336,7 @@ def test_provider_cannot_switch_inside_active_episode():
 
 
 def test_context_overflow_retains_input_and_stops_before_generation():
+    from src.openship.runs.worker import Worker
     clients = FakeClients(["must not be used"])
     graph = build_conversation_graph(
         InMemorySaver(),
@@ -345,6 +359,7 @@ def test_context_overflow_retains_input_and_stops_before_generation():
         "the full conversation exceeds the context limit"
     )
     assert checkpoint.values.get("cursor") is None
+    assert Worker._v6_checkpoint_disposition(checkpoint) == "new_input"
 
 
 def test_dispatch_keeps_planning_v2_behind_disabled_gate(monkeypatch):
@@ -359,3 +374,7 @@ def test_dispatch_keeps_planning_v2_behind_disabled_gate(monkeypatch):
 
     monkeypatch.setattr(settings, "planning_v2_enabled", True)
     assert resolve_graph("chat", 6, execution).__name__ == "build_conversation_graph"
+
+
+def test_invocation_mode_is_a_closed_literal():
+    assert get_args(InvocationMode) == ("new_input", "resume_interrupt", "recover")

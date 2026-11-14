@@ -100,6 +100,35 @@ def test_two_chat_modes_share_one_owner():
         db.rollback()
 
 
+def test_worker_parks_v6_interrupt_and_releases_session_claim():
+    from src.openship.chat.models import Message
+    from src.openship.runs.models import RunJob
+    from src.openship.runs.sessions.admission import acquire_session_owner
+    from src.openship.runs.worker import Worker
+
+    with TestSessionLocal() as db:
+        _, _, conversation, run, claim, session = _v6_identity(db)
+        acquire_session_owner(db, claim=claim)
+        db.commit()
+
+        worker = Worker.__new__(Worker)
+        worker.Session = TestSessionLocal
+        worker._park_v6_interrupt(db, claim=claim, run=run, session=session)
+
+        job = db.query(RunJob).filter_by(run_id=run.id).one()
+        assert run.status == "waiting_input"
+        assert session.owner_run_id is None
+        assert session.owner_fence is None
+        assert session.status == "waiting"
+        assert job.owner_id is None
+        assert job.lease_until is None
+        assert db.query(Message).filter_by(
+            conversation_id=conversation.id,
+            run_id=run.id,
+            role="assistant",
+        ).count() == 0
+
+
 @pytest.mark.parametrize("terminal_status", ["completed", "failed"])
 @pytest.mark.parametrize("already_archived", [False, True])
 def test_release_owner_after_terminal_status_and_cleared_lease_rejects_stale_token(

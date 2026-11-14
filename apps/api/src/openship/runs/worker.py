@@ -351,17 +351,29 @@ class Worker:
 
             fields = self.engine.url.translate_connect_args(username="user", database="dbname")
             fields.update(self.engine.url.query)
-            connection = psycopg.connect(
-                make_conninfo(**fields),
-                autocommit=True,
-                connect_timeout=5,
-                application_name="openship-conversation-v6",
-            )
+            fields.setdefault("connect_timeout", "5")
+            fields.setdefault("application_name", "openship-conversation-v6")
+            connection = None
             try:
-                yield GuardedPostgresSaver(
+                connection = psycopg.connect(make_conninfo(**fields))
+                saver = GuardedPostgresSaver(
                     connection,
                     owner=SessionOwner(session.id, session.epoch, claim.run_id, claim.fence),
                 )
+            except Exception:
+                if connection is not None:
+                    connection.close()
+                raise ProviderError(
+                    "configuration_error",
+                    safe_message="The guarded conversation checkpointer could not be opened.",
+                ) from None
+            try:
+                yield saver
+            except psycopg.Error:
+                raise ProviderError(
+                    "configuration_error",
+                    safe_message="The guarded conversation checkpointer operation failed.",
+                ) from None
             finally:
                 connection.close()
 
@@ -419,6 +431,80 @@ class Worker:
             )
 
         return create
+
+    @staticmethod
+    def _v6_checkpoint_disposition(snapshot) -> str:
+        """Separate a pending human interrupt from unfinished graph recovery."""
+        if any(getattr(task, "interrupts", ()) for task in getattr(snapshot, "tasks", ())):
+            return "interrupt"
+        if getattr(snapshot, "next", ()):
+            return "recover"
+        return "new_input"
+
+    @staticmethod
+    def _v6_published_entry_id(graph_state, response: str) -> uuid.UUID:
+        """Resolve the explicit publication identity, with a narrow old-state fallback."""
+        raw_id = graph_state.get("published_entry_id")
+        entries = graph_state.get("entries") or ()
+        if raw_id:
+            try:
+                entry_id = uuid.UUID(str(raw_id))
+            except (ValueError, TypeError, AttributeError) as invalid:
+                raise ProviderError("invalid_response", safe_message="The published answer identity is invalid.", cause=invalid) from invalid
+            if any(
+                str(entry.get("id")) == str(entry_id)
+                and (entry.get("message") or {}).get("role") == "assistant"
+                for entry in entries
+            ):
+                return entry_id
+            raise ProviderError("invalid_response", safe_message="The published answer identity is missing from conversation state.")
+        assistant_entries = [
+            entry for entry in entries
+            if (entry.get("message") or {}).get("role") == "assistant"
+        ]
+        if len(assistant_entries) == 1:
+            try:
+                return uuid.UUID(str(assistant_entries[0]["id"]))
+            except (KeyError, ValueError, TypeError, AttributeError) as invalid:
+                raise ProviderError("invalid_response", safe_message="The published answer identity is invalid.", cause=invalid) from invalid
+        raise ProviderError(
+            "invalid_response",
+            safe_message="The worker could not identify exactly one published assistant entry.",
+        )
+
+    def _park_v6_interrupt(self, db, *, claim, run, session) -> None:
+        """Durably park the interrupted episode and release its session writer."""
+        from .models import RunJob
+        from .sessions.admission import release_session_owner
+        from .sessions.ownership import SessionOwner
+
+        job = (
+            db.query(RunJob)
+            .filter(RunJob.run_id == run.id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if (
+            run.status != "running"
+            or run.fence != claim.fence
+            or job is None
+            or job.fence != claim.fence
+            or job.owner_id != claim.worker_id
+            or session.owner_run_id != run.id
+            or session.owner_fence != claim.fence
+        ):
+            raise ProviderError("lease_lost")
+        owner = SessionOwner(session.id, session.epoch, run.id, claim.fence)
+        release_session_owner(db, owner=owner, disposition="waiting")
+        run.status = "waiting_input"
+        run.error_code = None
+        run.ended_at = None
+        run.fence = claim.fence + 1
+        job.fence = run.fence
+        job.owner_id = None
+        job.lease_until = None
+        job.available_at = datetime.now(UTC)
+        db.commit()
 
     def close(self):
         """Release this resource's checkpointer and engine exactly once."""
@@ -1182,10 +1268,6 @@ class Worker:
 
             if agent_execution is not None:
                 if run.graph_version == 6:
-                    from .conversation_graph import build_conversation_graph
-
-                    if self.checkpointer is None and self._checkpointer_injected:
-                        raise ProviderError("configuration_error")
                     runtime_factory = self._v6_runtime_factory(
                         claim=claim,
                         run=run,
@@ -1194,9 +1276,6 @@ class Worker:
                         deadline=deadline,
                         supervision=supervision,
                         recorder=recorder,
-                    )
-                    graph_factory = lambda _checkpointer, **_kwargs: build_conversation_graph(
-                        _checkpointer, runtime_factory=runtime_factory
                     )
                     graph = None
                 else:
@@ -1290,12 +1369,25 @@ class Worker:
                     )
                     saver_context = self._v6_saver_context(session, claim)
                     with saver_context as v6_saver:
-                        graph = graph_factory(v6_saver)
+                        graph = graph_factory(
+                            v6_saver, runtime_factory=runtime_factory
+                        )
                         graph_config = {
                             "configurable": {"thread_id": str(session.id)}
                         }
                         saved = graph.get_state(graph_config)
-                        if saved.next:
+                        disposition = self._v6_checkpoint_disposition(saved)
+                        if disposition == "interrupt":
+                            interrupts = tuple(
+                                interrupt
+                                for task in saved.tasks
+                                for interrupt in task.interrupts
+                            )
+                            graph_state = {
+                                **(saved.values or {}),
+                                "__interrupt__": interrupts,
+                            }
+                        elif disposition == "recover":
                             graph_state = graph.invoke(
                                 None,
                                 config=graph_config,
@@ -1353,6 +1445,9 @@ class Worker:
                 and run.graph_version == 6
                 and graph_state.get("__interrupt__")
             ):
+                self._park_v6_interrupt(
+                    job, claim=claim, run=run, session=session
+                )
                 logger.info(
                     "[%s] Run %s reached a durable v6 wait interrupt; no answer is published",
                     self.worker_id,
@@ -1365,6 +1460,15 @@ class Worker:
                     "publishing no final message or completion"
                 )
                 return True
+
+            published_entry_id = None
+            if run.graph_version == 6 and failure is None:
+                try:
+                    published_entry_id = self._v6_published_entry_id(
+                        graph_state, result.assistant_response
+                    )
+                except ProviderError as refused:
+                    failure = refused
 
             # Auto-title the conversation if this is the first message
             new_title = None
@@ -1435,7 +1539,7 @@ class Worker:
                     # Only save assistant message if we own the run
                     assistant_msg = Message(
                         id=(
-                            uuid.UUID(graph_state["entries"][-1]["id"])
+                            published_entry_id
                             if run.graph_version == 6
                             else uuid.uuid4()
                         ),
