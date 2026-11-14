@@ -344,7 +344,7 @@ detected. No claim of complete redaction is made.
   `31f83e7ad5809f24c5876973101dbb4899284c51844353b5f8283bcb9aaa7a76`.
   The pinned binary detected a synthetic Stripe-format token and redacted it;
   the unterminated-final-line test also passed:
-  `PATH="/tmp/rayloc-2026.11.7/rayloc-2026.11.7-x86_64-unknown-linux-musl:$PATH" uv run pytest -q tests/test_sandbox_diagnostics.py::test_installed_rayloc_detects_synthetic_credential_when_available tests/test_sandbox_diagnostics.py::test_installed_rayloc_redacts_unterminated_final_line_when_available`
+  `PATH="<directory-containing-Rayloc-2026.11.7>:$PATH" uv run pytest -q tests/test_sandbox_diagnostics.py::test_installed_rayloc_detects_synthetic_credential_when_available tests/test_sandbox_diagnostics.py::test_installed_rayloc_redacts_unterminated_final_line_when_available`
   — **2 passed**.
 - Published Linux musl asset pins:
   - `amd64` / `x86_64`: SHA-256
