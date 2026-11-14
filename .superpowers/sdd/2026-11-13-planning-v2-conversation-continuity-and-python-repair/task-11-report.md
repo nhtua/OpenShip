@@ -198,7 +198,9 @@ local to the test/serialization call.
   — **202 passed**, one pre-existing SQLAlchemy deprecation warning.
 - `uv run ruff check src/openship/execution/python_publication.py tests/test_python_failed_publication.py`
   — **All checks passed**; `git diff --check` — **clean**.
-- Normal commit hooks — pending commit.
+- Normal hooks on implementation commit `39b25f6` — API Ruff, API unit tests,
+  and staged Rayloc secret scan **Passed**; Vue checks skipped because no
+  frontend files changed.
 
 The full suite remains unqualified: previously recorded 2399 passed, 143
 skipped, 3 failed, and 60 errors. Identity/reference provenance remains an
