@@ -14,7 +14,8 @@ from ...artifacts.models import Artifact
 from ...config import settings
 from ...runs.models import Run
 from ...runs.queue import Claim
-from .models import TaskInputBinding, TaskRecord, TaskRunBinding
+from .contracts import TaskPlan
+from .models import TaskInputBinding, TaskPlanRecord, TaskRecord, TaskRunBinding
 
 
 def _refused(code: str, message: str) -> HTTPException:
@@ -54,6 +55,45 @@ def _verify_artifact_bytes(row: Artifact, reference: ArtifactRef) -> None:
         raise _refused(
             "task_input_digest_changed",
             "The stored task input no longer matches its approved digest",
+        )
+
+
+def require_current_plan_step(
+    db: Session, *, task: TaskRecord, plan_revision: int, step_id: str
+) -> None:
+    """Require an exact step from the task's current, persisted validated plan."""
+    if plan_revision != task.current_revision:
+        raise _refused(
+            "task_input_step_unapproved",
+            "Task inputs must target a step in the current validated plan",
+        )
+    row = (
+        db.query(TaskPlanRecord)
+        .filter(
+            TaskPlanRecord.task_id == task.id,
+            TaskPlanRecord.revision == task.current_revision,
+        )
+        .one_or_none()
+    )
+    if row is None or row.status != "validated" or row.digest != task.digest:
+        raise _refused(
+            "task_input_step_unapproved",
+            "The current task plan is not validated",
+        )
+    try:
+        plan = TaskPlan.model_validate_json(row.plan_json)
+    except ValueError:
+        plan = None
+    if (
+        plan is None
+        or plan.status != "validated"
+        or plan.revision != row.revision
+        or plan.digest != row.digest
+        or step_id not in {step.id for step in plan.steps}
+    ):
+        raise _refused(
+            "task_input_step_unapproved",
+            "Task input step is not in the current validated plan",
         )
 
 
@@ -99,6 +139,9 @@ def bind_task_input(
         or plan_revision > task.current_revision
     ):
         raise _refused("task_input_scope_mismatch", "Task input is outside the current task scope")
+    require_current_plan_step(
+        db, task=task, plan_revision=plan_revision, step_id=step_id
+    )
     # The task may be rooted in an earlier run and continued by this run.
     run_binding = db.query(TaskRunBinding).filter_by(run_id=run.id, task_id=task.id).first()
     if task.run_id != run.id and run_binding is None:

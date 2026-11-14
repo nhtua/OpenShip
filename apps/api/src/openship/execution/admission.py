@@ -153,6 +153,14 @@ def resolve_chat_inputs(
                     .first()
                 )
             if binding is not None:
+                from ..runs.tasks.inputs import require_current_plan_step
+
+                require_current_plan_step(
+                    db,
+                    task=task,
+                    plan_revision=binding.plan_revision,
+                    step_id=binding.step_id,
+                )
                 if row.status != "ready":
                     raise _refused(
                         409,

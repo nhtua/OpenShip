@@ -13,8 +13,13 @@ from src.openship.config import settings
 from src.openship.execution.admission import resolve_chat_inputs
 from src.openship.execution.publication import ToolPublicationError
 from src.openship.runs.models import Run
+from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
 from src.openship.runs.tasks.inputs import bind_task_input
-from src.openship.runs.tasks.models import TaskInputBinding, TaskRecord
+from src.openship.runs.tasks.models import (
+    TaskInputBinding,
+    TaskPlanRecord,
+    TaskRecord,
+)
 from src.openship.sandboxes.tool import prepare_execution
 from tests.sandboxes.test_tool import Lane
 
@@ -33,6 +38,30 @@ def _v6_task(lane: Lane, monkeypatch) -> TaskRecord:
         current_revision=1,
     )
     lane.db.add(task)
+    lane.db.commit()
+    plan = TaskPlan(
+        revision=1,
+        intent="Analyze the approved workspace artifact.",
+        steps=(
+            TaskStep(
+                id="analyze",
+                intent="Analyze the selected data.",
+                completion_checks=("Produce a verified analysis.",),
+            ),
+        ),
+        status="validated",
+    )
+    lane.db.add(
+        TaskPlanRecord(
+            task_id=task.id,
+            run_id=lane.run.id,
+            revision=1,
+            digest=plan.digest,
+            status="validated",
+            plan_json=plan.model_dump_json(),
+        )
+    )
+    task.digest = plan.digest
     lane.db.commit()
     return task
 
@@ -162,6 +191,73 @@ def test_listing_name_grants_no_input_or_source_authority(tmp_path, monkeypatch)
                 lane.db, claim=lane.claim, requested_ids=(artifact.id,), selected=()
             )
         assert execute_refused.value.detail["error"]["code"] == "tool_input_unavailable"
+    finally:
+        lane.db.close()
+
+
+def test_binding_requires_a_step_in_the_current_validated_plan(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"candidate")
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="invented-step",
+                artifact=ref,
+                purpose="data",
+            )
+
+        assert refused.value.detail["error"]["code"] == "task_input_step_unapproved"
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+    finally:
+        lane.db.close()
+
+
+def test_dispatch_revalidates_current_plan_after_binding(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"approved data")
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ref,
+            purpose="data",
+        )
+        plan_row = lane.db.query(TaskPlanRecord).filter_by(task_id=task.id).one()
+        plan_row.status = "proposed"
+        lane.db.commit()
+
+        with pytest.raises(HTTPException) as refused:
+            resolve_chat_inputs(
+                lane.db,
+                claim=lane.claim,
+                requested_ids=(artifact.id,),
+                selected=(),
+                step_id="analyze",
+            )
+
+        assert refused.value.detail["error"]["code"] == "task_input_step_unapproved"
     finally:
         lane.db.close()
 
@@ -334,6 +430,29 @@ def test_rebind_is_idempotent_and_plan_revision_preserves_step_identity(tmp_path
             step_id="analyze", artifact=ref, purpose="data",
         )
         task.current_revision = 2
+        plan = TaskPlan(
+            revision=2,
+            intent="Analyze the approved workspace artifact.",
+            steps=(
+                TaskStep(
+                    id="analyze",
+                    intent="Analyze the selected data.",
+                    completion_checks=("Produce a verified analysis.",),
+                ),
+            ),
+            status="validated",
+        )
+        lane.db.add(
+            TaskPlanRecord(
+                task_id=task.id,
+                run_id=lane.run.id,
+                revision=2,
+                digest=plan.digest,
+                status="validated",
+                plan_json=plan.model_dump_json(),
+            )
+        )
+        task.digest = plan.digest
         lane.db.commit()
         revised = bind_task_input(
             lane.db, claim=lane.claim, task_id=task.id, plan_revision=2,
