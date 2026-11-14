@@ -1,7 +1,7 @@
 ---
 type: spec
 summary: Persistent conversation-scoped LangGraph state, bounded OpenShip runs, and evidence-driven Python execution, validation, and versioned repair.
-status: proposed-awaiting-review
+status: approved-awaiting-implementation-plan-review
 date: 2026-11-13
 ---
 
@@ -27,8 +27,12 @@ continuity and Python diagnostics/repair in this new specification.
 ability that changes model context without redefining session/run ownership.
 It is not a dependency, task, or acceptance gate for this work.
 
-**Review status:** the direction above is agreed; the concrete contracts,
-defaults, and migration choices below are proposals for written-spec review.
+**Review status:** the user approved this written specification and starting
+allowances on 2026-11-13 and requested the
+[implementation plan](../plans/2026-11-13-planning-v2-conversation-continuity-and-python-repair.md).
+Implementation still requires plan review and an execution-method choice.
+“Proposed” labels below record the design's drafting history, not a separate
+authorization to implement or a claim of qualification.
 **Roadmap sequencing agreed 2026-11-13:** this work is a Phase 7A follow-up.
 Phase 7B is paused until these improvements are implemented, verified and
 accepted. Phase IDs and Phase 7B's saved-workflow scope remain unchanged;
