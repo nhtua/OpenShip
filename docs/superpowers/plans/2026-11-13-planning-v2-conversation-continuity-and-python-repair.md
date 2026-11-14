@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Written spec and starting allowances were approved by the user on 2026-11-13. This implementation plan is **awaiting review**; no product implementation or execution method is authorized by its creation.
+- Written spec and starting allowances were approved by the user on 2026-11-13. The user reviewed this implementation plan and selected **subagent-driven execution** on 2026-11-13, with GPT-6 Luna as the implementation model and Beam Free as the review model. That authorizes the tasks below inside this worktree only; it does not authorize push, merge, production migration or paid/live calls.
 - This is a Phase 7A follow-up. Phase 7B stays paused until implementation, verification and user acceptance.
 - Base task allowances: **32 plan steps, 64 tool calls, 128 model turns, 256 generation attempts, 48,000 output-token reservations**; active-time base comes from admitted settings.
 - Cumulative renewable limits are `base × (1 + approved_continuations)`. Usage/reservations never reset. General Continue does not grant repair attempts.
@@ -549,7 +549,7 @@ Existing v5 live tests are not v6 proof. This lane has no model/source/sandbox t
 - [x] Spec §§12–14 mapped to payload changes, browser reload, additive migrations, retention/restore and separately selected qualification lanes.
 - [x] Review Focus conditions each have an owning test; cross-task interfaces and public version names are explicit.
 - [x] No compaction, new scheduler, broader sandbox authority or reinterpretation of legacy configuration included.
-- [ ] Human implementation-plan review and execution-method choice.
+- [x] Human implementation-plan review and execution-method choice: subagent-driven, implementation on GPT-6 Luna, review on Beam Free.
 - [ ] Product implementation, all qualification gates and user acceptance.
 
-**Execution handoff:** review this plan before implementation. Recommended: **subagent-driven**, with sequential task implementer/reviewer gates and final branch review, because stale checkpoint or continuation mistakes could duplicate paid/executable work. **Native** execution is also available: one implementer in this session, then an independent final review. Neither method is selected by this document.
+**Execution handoff:** the user selected **subagent-driven** execution, with sequential task implementer/reviewer gates and a final branch review, because stale checkpoint or continuation mistakes could duplicate paid/executable work. Implementation dispatches use GPT-6 Luna; task, fix and final reviews use Beam Free. Native execution is not selected.
