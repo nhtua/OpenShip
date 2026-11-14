@@ -372,7 +372,23 @@ def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> Prepare
         # This path is legacy-only: graph 6 returned above before storage I/O.
         # Acquire run/job locks in canonical order only after I/O, then perform
         # the database-clock lease check while those locks remain held.
-        require_live_claim(db, claim, lock=True)
+        locked_run = require_live_claim(db, claim, lock=True)
+        locked_identity = (
+            locked_run.id,
+            locked_run.status,
+            locked_run.kind,
+            locked_run.graph_version,
+            locked_run.project_id,
+            locked_run.conversation_id,
+            locked_run.session_id,
+            locked_run.fence,
+        )
+        if locked_run.graph_version == 6:
+            if not settings.planning_v2_enabled:
+                raise ToolPublicationError("planning_v2_disabled")
+            raise ToolPublicationError("task_input_authority_unavailable")
+        if locked_identity != run_identity:
+            raise ToolPublicationError("execution_interrupted")
         require_live_claim_at_db_clock(db, claim)
     except HTTPException:
         raise ToolPublicationError("execution_interrupted") from None

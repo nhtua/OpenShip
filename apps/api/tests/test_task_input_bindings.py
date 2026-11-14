@@ -706,6 +706,42 @@ def test_prepare_execution_rechecks_run_after_artifact_io(
         lane.db.close()
 
 
+def test_prepare_execution_rechecks_identity_after_locked_claim_refresh(
+    tmp_path, monkeypatch
+):
+    from src.openship.execution import admission as execution_admission
+
+    lane = Lane(tmp_path)
+    try:
+        monkeypatch.setattr(settings, "planning_v2_enabled", True)
+        source = lane.store_artifact(b"source bytes")
+        request = lane.request(source, [], [])
+        require_live_claim = execution_admission.require_live_claim
+        changed_at_lock = False
+
+        def change_run_before_lock(db, claim, *, lock=True):
+            nonlocal changed_at_lock
+            if lock and not changed_at_lock:
+                changed_at_lock = True
+                lane.run.graph_version = 6
+                db.commit()
+            return require_live_claim(db, claim, lock=lock)
+
+        monkeypatch.setattr(
+            execution_admission, "require_live_claim", change_run_before_lock
+        )
+
+        with pytest.raises(ToolPublicationError) as refused:
+            prepare_execution(
+                lane.db, claim=lane.claim, request=request, store=lane.store
+            )
+
+        assert refused.value.code == "task_input_authority_unavailable"
+        assert changed_at_lock
+    finally:
+        lane.db.close()
+
+
 def test_prepare_execution_locks_claim_before_database_clock_recheck(
     tmp_path, monkeypatch
 ):
