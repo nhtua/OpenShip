@@ -17,6 +17,12 @@ def upgrade() -> None:
         batch.add_column(sa.Column("artifact_size_bytes", sa.Integer(), nullable=True))
         batch.add_column(sa.Column("artifact_media_type", sa.String(127), nullable=True))
 
+    with op.batch_alter_table("artifacts") as batch:
+        batch.create_unique_constraint(
+            "uq_artifacts_exact_reference",
+            ["id", "sha256", "size_bytes", "media_type"],
+        )
+
     op.create_table(
         "python_source_versions",
         sa.Column("id", sa.Uuid(), nullable=False),
@@ -24,17 +30,31 @@ def upgrade() -> None:
         sa.Column("task_id", sa.Uuid(), nullable=False),
         sa.Column("step_id", sa.String(64), nullable=False),
         sa.Column("version", sa.Integer(), nullable=False),
-        sa.Column("artifact_id", sa.Uuid(), nullable=False),
-        sa.Column("artifact_sha256", sa.String(64), nullable=False),
-        sa.Column("artifact_size_bytes", sa.Integer(), nullable=False),
-        sa.Column("artifact_media_type", sa.String(127), nullable=False),
+        sa.Column("source_sha256", sa.String(64), nullable=False),
+        sa.Column(
+            "capture_state", sa.String(16), server_default="capturing", nullable=False
+        ),
+        sa.Column("artifact_id", sa.Uuid(), nullable=True),
+        sa.Column("artifact_sha256", sa.String(64), nullable=True),
+        sa.Column("artifact_size_bytes", sa.Integer(), nullable=True),
+        sa.Column("artifact_media_type", sa.String(127), nullable=True),
         sa.Column("parent_source_id", sa.Uuid(), nullable=True),
         sa.Column("originating_operation_id", sa.Uuid(), nullable=False),
         sa.Column("reason_digest", sa.String(64), nullable=False),
         sa.ForeignKeyConstraint(["task_id"], ["task_records.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(
-            ["artifact_id", "artifact_sha256"],
-            ["artifacts.id", "artifacts.sha256"],
+            [
+                "artifact_id",
+                "artifact_sha256",
+                "artifact_size_bytes",
+                "artifact_media_type",
+            ],
+            [
+                "artifacts.id",
+                "artifacts.sha256",
+                "artifacts.size_bytes",
+                "artifacts.media_type",
+            ],
             ondelete="RESTRICT",
             name="fk_python_source_versions_exact_artifact",
         ),
@@ -50,14 +70,32 @@ def upgrade() -> None:
             name="uq_python_source_versions_task_step_version",
         ),
         sa.UniqueConstraint(
+            "series_id", "version", name="uq_python_source_versions_series_version"
+        ),
+        sa.UniqueConstraint(
             "originating_operation_id", name="uq_python_source_versions_operation"
         ),
         sa.CheckConstraint("version >= 1", name="ck_python_source_versions_version"),
         sa.CheckConstraint(
-            "artifact_size_bytes >= 0", name="ck_python_source_versions_size"
+            "capture_state IN ('capturing', 'ready')",
+            name="ck_python_source_versions_capture_state",
         ),
         sa.CheckConstraint(
-            "length(artifact_sha256) = 64", name="ck_python_source_versions_digest"
+            "length(source_sha256) = 64",
+            name="ck_python_source_versions_source_digest",
+        ),
+        sa.CheckConstraint(
+            "(capture_state = 'capturing' AND artifact_id IS NULL "
+            "AND artifact_sha256 IS NULL AND artifact_size_bytes IS NULL "
+            "AND artifact_media_type IS NULL) OR "
+            "(capture_state = 'ready' AND artifact_id IS NOT NULL "
+            "AND artifact_sha256 IS NOT NULL AND artifact_size_bytes >= 0 "
+            "AND artifact_media_type IS NOT NULL)",
+            name="ck_python_source_versions_artifact_shape",
+        ),
+        sa.CheckConstraint(
+            "artifact_sha256 IS NULL OR length(artifact_sha256) = 64",
+            name="ck_python_source_versions_digest",
         ),
         sa.CheckConstraint(
             "length(reason_digest) = 64",
@@ -113,6 +151,8 @@ def downgrade() -> None:
         batch.drop_column("source_version_id")
     op.drop_index("ix_python_source_versions_series", table_name="python_source_versions")
     op.drop_table("python_source_versions")
+    with op.batch_alter_table("artifacts") as batch:
+        batch.drop_constraint("uq_artifacts_exact_reference", type_="unique")
     with op.batch_alter_table("task_input_bindings") as batch:
         batch.drop_column("artifact_media_type")
         batch.drop_column("artifact_size_bytes")

@@ -81,9 +81,10 @@ def test_prior_run_workspace_read_can_bind_exact_file(tmp_path, monkeypatch):
         assert binding.artifact_sha256 == ref.sha256
         assert binding.producer_run_id == producer.id
         assert binding.artifact == ref
-        lane.db.expire(binding)
-        reloaded = lane.db.get(TaskInputBinding, binding.id)
-        assert reloaded.artifact == ref
+        lane.db.commit()
+        with lane.context().session_factory() as fresh:
+            reloaded = fresh.get(TaskInputBinding, binding.id)
+            assert reloaded.artifact == ref
         assert resolve_chat_inputs(
             lane.db,
             claim=lane.claim,
@@ -100,6 +101,35 @@ def test_prior_run_workspace_read_can_bind_exact_file(tmp_path, monkeypatch):
                 step_id="another-step",
             )
         assert wrong_step.value.detail["error"]["code"] == "tool_input_unavailable"
+        with lane.context().session_factory() as fresh:
+            incomplete = fresh.get(TaskInputBinding, binding.id)
+            incomplete.artifact_size_bytes = None
+            fresh.commit()
+        lane.db.expire_all()
+        with pytest.raises(HTTPException) as incomplete_reference:
+            resolve_chat_inputs(
+                lane.db,
+                claim=lane.claim,
+                requested_ids=(artifact.id,),
+                selected=(),
+                step_id="analyze",
+            )
+        assert incomplete_reference.value.detail["error"]["code"] == "tool_input_unavailable"
+        with lane.context().session_factory() as fresh:
+            complete = fresh.get(TaskInputBinding, binding.id)
+            complete.artifact_size_bytes = ref.size_bytes
+            complete.artifact_media_type = "application/json"
+            fresh.commit()
+        lane.db.expire_all()
+        with pytest.raises(HTTPException) as changed_reference:
+            resolve_chat_inputs(
+                lane.db,
+                claim=lane.claim,
+                requested_ids=(artifact.id,),
+                selected=(),
+                step_id="analyze",
+            )
+        assert changed_reference.value.detail["error"]["code"] == "tool_input_unavailable"
         with lane.store.open_verified(artifact) as stream:
             assert stream.read() == content
     finally:

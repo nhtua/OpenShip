@@ -141,10 +141,14 @@ _SOURCE_NAMESPACE = uuid.UUID("b16569c2-80c8-43ae-ab92-f1e8d29ca43a")
 
 def capture_python_source(context, claim, operation_id: UUID, source: bytes) -> ArtifactRef:
     """Capture exact source once per authorized operation, before sandbox dispatch."""
+    from ..capabilities.contracts import canonical_digest
+
     if not source or len(source) > 256 * 1024:
         raise ProviderError("invalid_response", safe_message="Python source is empty or too large.")
     digest = hashlib.sha256(source).hexdigest()
     request_key = str(uuid.uuid5(_SOURCE_NAMESPACE, str(operation_id)))
+    store = context.artifact_store
+    existing_row = None
     with context.session_factory() as db:
         run = require_live_claim(db, claim, lock=True)
         operation = db.query(ToolOperation).filter(
@@ -155,6 +159,23 @@ def capture_python_source(context, claim, operation_id: UUID, source: bytes) -> 
         ).with_for_update().first()
         if operation is None:
             raise ProviderError("lease_lost")
+        try:
+            arguments = PythonArguments.model_validate_json(operation.arguments_json)
+        except ValueError:
+            raise ProviderError(
+                "invalid_response",
+                safe_message="Python source does not match its admitted operation.",
+            ) from None
+        if (
+            arguments.source is None
+            or arguments.source.encode("utf-8") != source
+            or operation.arguments_digest
+            != canonical_digest(arguments.model_dump(mode="json"))
+        ):
+            raise ProviderError(
+                "invalid_response",
+                safe_message="Python source does not match its admitted operation.",
+            )
         row = db.query(Artifact).filter(
             Artifact.conversation_id == run.conversation_id, Artifact.request_key == request_key,
         ).with_for_update().first()
@@ -162,26 +183,64 @@ def capture_python_source(context, claim, operation_id: UUID, source: bytes) -> 
             if (row.status != "ready" or row.sha256 != digest or row.size_bytes != len(source)
                     or row.originating_run_id != run.id or row.originating_operation_id != operation_id):
                 raise ProviderError("invalid_response", safe_message="Saved Python source cannot be reused safely.")
-            with context.artifact_store.open_verified(row) as existing:
-                if existing.read() != source:
-                    raise ProviderError("invalid_response", safe_message="Saved Python source cannot be verified.")
-            return ArtifactRef(id=row.id, sha256=row.sha256, size_bytes=row.size_bytes,
-                               media_type=row.media_type)
-        row = reserve_artifact(
-            db, conversation_id=run.conversation_id, project_id=run.project_id,
-            max_bytes=len(source), kind="upload", request_key=request_key,
-            display_name="generated-python.py", media_type="text/plain", source="generated",
-            originating_run_id=run.id, originating_operation_id=operation_id,
-        )
-        db.commit()
-        artifact_id, storage_key = row.id, row.relative_storage_key
-        project_id, conversation_id = run.project_id, run.conversation_id
+            existing_row = row
+            ref = ArtifactRef(id=row.id, sha256=row.sha256, size_bytes=row.size_bytes,
+                              media_type=row.media_type)
+        else:
+            row = reserve_artifact(
+                db, conversation_id=run.conversation_id, project_id=run.project_id,
+                max_bytes=len(source), kind="upload", request_key=request_key,
+                display_name="generated-python.py", media_type="text/plain", source="generated",
+                originating_run_id=run.id, originating_operation_id=operation_id,
+            )
+            db.commit()
+            artifact_id, storage_key = row.id, row.relative_storage_key
+            project_id, conversation_id = run.project_id, run.conversation_id
+    if existing_row is not None:
+        # Storage reads are outside the lease/operation/artifact row locks.
+        with store.open_verified(existing_row) as existing:
+            if existing.read() != source:
+                raise ProviderError("invalid_response", safe_message="Saved Python source cannot be verified.")
+        with context.session_factory() as db:
+            require_live_claim(db, claim, lock=False)
+            current = db.query(ToolOperation).filter_by(
+                id=operation_id, run_id=claim.run_id, status="running",
+                capability_id="python_execute",
+            ).first()
+            artifact = db.query(Artifact).filter_by(id=ref.id).first()
+            if (
+                current is None
+                or artifact is None
+                or artifact.status != "ready"
+                or artifact.sha256 != ref.sha256
+                or artifact.size_bytes != ref.size_bytes
+                or artifact.media_type != ref.media_type
+            ):
+                raise ProviderError("lease_lost")
+        return ref
     ref = ArtifactRef(id=artifact_id, sha256=digest, size_bytes=len(source), media_type="text/plain")
-    store = context.artifact_store
     commit_started = False
     try:
         staged = store.stage(artifact_id, (source,), ref, project_id=project_id,
                              conversation_id=conversation_id)
+        with context.session_factory() as db:
+            require_live_claim(db, claim, lock=False)
+            operation = db.query(ToolOperation).filter(
+                ToolOperation.id == operation_id, ToolOperation.run_id == claim.run_id,
+                ToolOperation.status == "running", ToolOperation.capability_id == "python_execute",
+            ).first()
+            reservation = db.query(Artifact).filter_by(
+                id=artifact_id,
+                status="staging",
+                originating_operation_id=operation_id,
+                originating_run_id=claim.run_id,
+            ).first()
+            if operation is None or reservation is None:
+                raise ProviderError("lease_lost")
+        # Publication is external I/O. If fencing changes after this check,
+        # finalization refuses readiness and cleanup/reconciliation retains the
+        # existing artifact reservation protocol.
+        store.publish_file(staged, storage_key)
         with context.session_factory() as db:
             require_live_claim(db, claim, lock=True)
             operation = db.query(ToolOperation).filter(
@@ -190,7 +249,6 @@ def capture_python_source(context, claim, operation_id: UUID, source: bytes) -> 
             ).with_for_update().first()
             if operation is None:
                 raise ProviderError("lease_lost")
-            store.publish_file(staged, storage_key)
             mark_artifact_ready(db, artifact_id, ref)
             commit_started = True
             db.commit()

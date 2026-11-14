@@ -67,6 +67,13 @@ class Artifact(Base):
         CheckConstraint("mutability = 'immutable'", name="ck_artifacts_mutability"),
         UniqueConstraint("relative_storage_key", name="uq_artifacts_storage_key"),
         UniqueConstraint("id", "sha256", name="uq_artifacts_id_sha256"),
+        UniqueConstraint(
+            "id",
+            "sha256",
+            "size_bytes",
+            "media_type",
+            name="uq_artifacts_exact_reference",
+        ),
         Index(
             "uq_artifacts_project_conversation_id",
             "project_id",

@@ -576,6 +576,47 @@ format = %(message)s
         )
         db.commit()
 
+    artifact_id = str(uuid.uuid4())
+    source_id = str(uuid.uuid4())
+    series_id = str(uuid.uuid4())
+    source_digest = "a" * 64
+    at_040 = alembic("upgrade", "planning040")
+    assert at_040.returncode == 0, at_040.stderr
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO artifacts (id, project_id, conversation_id, originating_run_id, "
+                "originating_operation_id, kind, media_type, display_name, size_bytes, sha256, "
+                "relative_storage_key, status, mutability, source, reserved_bytes) "
+                "VALUES (:id, :project, :conversation, :run, :operation, 'upload', "
+                "'text/plain', 'legacy-input.txt', 8, :digest, 'migration/source/legacy', "
+                "'ready', 'immutable', 'generated', 0)"
+            ),
+            {
+                "id": artifact_id,
+                "project": project_id,
+                "conversation": conversation_id,
+                "run": run_id,
+                "operation": operation_id,
+                "digest": source_digest,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO task_input_bindings "
+                "(id, task_id, plan_revision, step_id, artifact_id, producer_run_id, purpose, "
+                "artifact_sha256) "
+                "VALUES (:id, :task, 1, 'inspect', :artifact, :run, 'data', :digest)"
+            ),
+            {
+                "id": str(uuid.uuid4()),
+                "task": task_id,
+                "artifact": artifact_id,
+                "run": run_id,
+                "digest": source_digest,
+            },
+        )
+
     upgraded = alembic("upgrade", "head")
     assert upgraded.returncode == 0, upgraded.stderr
     with engine.connect() as connection:
@@ -590,4 +631,71 @@ format = %(message)s
     assert task == 5
     assert attempt.graph_version == 5
     assert attempt.ordinal == 3
+    with engine.begin() as connection:
+        assert connection.execute(
+            text(
+                "SELECT artifact_size_bytes, artifact_media_type "
+                "FROM task_input_bindings LIMIT 1"
+            )
+        ).one() == (None, None)
+        assert connection.execute(
+            text(
+                "SELECT source_version_id, diagnostic_artifact_id, diagnostic_digest "
+                "FROM task_step_attempts WHERE task_id=:id"
+            ),
+            {"id": task_id},
+        ).one() == (None, None, None)
+        connection.execute(
+            text(
+                "INSERT INTO python_source_versions "
+                "(id, series_id, task_id, step_id, version, source_sha256, capture_state, "
+                "artifact_id, artifact_sha256, artifact_size_bytes, artifact_media_type, "
+                "originating_operation_id, reason_digest) "
+                "VALUES (:id, :series, :task, 'inspect', 1, :digest, 'ready', :artifact, "
+                ":digest, 8, 'text/plain', :operation, :reason)"
+            ),
+            {
+                "id": source_id,
+                "series": series_id,
+                "task": task_id,
+                "digest": source_digest,
+                "artifact": artifact_id,
+                "operation": operation_id,
+                "reason": "b" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                "UPDATE task_step_attempts SET source_version_id=:source, "
+                "diagnostic_artifact_id=:artifact, diagnostic_digest=:digest WHERE task_id=:task"
+            ),
+            {
+                "source": source_id,
+                "artifact": artifact_id,
+                "digest": source_digest,
+                "task": task_id,
+            },
+        )
+        connection.execute(
+            text(
+                "UPDATE task_input_bindings SET artifact_size_bytes=8, "
+                "artifact_media_type='text/plain' WHERE artifact_id=:artifact"
+            ),
+            {"artifact": artifact_id},
+        )
+
+    refused = alembic("downgrade", "planning040")
+    assert refused.returncode != 0
+    assert "refusing to downgrade" in refused.stderr.lower()
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT source_version_id FROM task_step_attempts WHERE task_id=:task"),
+            {"task": task_id},
+        ).scalar_one() == source_id
+        assert connection.execute(
+            text(
+                "SELECT artifact_size_bytes, artifact_media_type "
+                "FROM task_input_bindings LIMIT 1"
+            )
+        ).one() == (8, "text/plain")
     engine.dispose()

@@ -127,7 +127,13 @@ def resolve_chat_inputs(
                         "task_input_unavailable",
                         "The exact task input is no longer available",
                     )
-                authorized = binding.artifact_sha256 == actual.sha256
+                authorized = (
+                    binding.artifact_sha256 == actual.sha256
+                    and binding.artifact_size_bytes is not None
+                    and binding.artifact_size_bytes == actual.size_bytes
+                    and binding.artifact_media_type is not None
+                    and binding.artifact_media_type == actual.media_type
+                )
                 authorized = (
                     authorized
                     and binding.producer_run_id == row.originating_run_id

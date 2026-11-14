@@ -57,7 +57,13 @@ def test_source_and_input_bounds():
 
 
 def test_source_capture_is_immutable_and_operation_scoped(monkeypatch, tmp_path):
-    from src.openship.sandboxes.python_tool import capture_python_source
+    import json
+
+    from src.openship.capabilities.contracts import canonical_digest
+    from src.openship.sandboxes.python_tool import (
+        PythonArguments,
+        capture_python_source,
+    )
 
     monkeypatch.setattr(settings, "tool_enabled_ids", "download_file")
     lane = DownloadLane(tmp_path)
@@ -71,9 +77,27 @@ def test_source_capture_is_immutable_and_operation_scoped(monkeypatch, tmp_path)
         operation = lane.db.get(ToolOperation, operation_id)
         operation.status = "running"
         operation.capability_id = "python_execute"
+        source = b"print('hello')\n"
+        operation.arguments_json = json.dumps(
+            {"source": source.decode(), "input_ids": {}, "parameters": {}, "output_media": {}}
+        )
+        operation.arguments_digest = canonical_digest(
+            PythonArguments.model_validate_json(operation.arguments_json).model_dump(mode="json")
+        )
         lane.db.commit()
         context = lane.context()
-        source = b"print('hello')\n"
+        operation.arguments_digest = "f" * 64
+        lane.db.commit()
+        with pytest.raises(ProviderError):
+            capture_python_source(context, lane.claim, operation_id, source)
+        lane.db.expire_all()
+        assert lane.db.query(Artifact).filter_by(
+            originating_operation_id=operation_id
+        ).count() == 0
+        lane.db.get(ToolOperation, operation_id).arguments_digest = canonical_digest(
+            PythonArguments.model_validate_json(operation.arguments_json).model_dump(mode="json")
+        )
+        lane.db.commit()
         ref = capture_python_source(context, lane.claim, operation_id, source)
         lane.db.expire_all()
         row = lane.db.get(Artifact, ref.id)
@@ -84,6 +108,155 @@ def test_source_capture_is_immutable_and_operation_scoped(monkeypatch, tmp_path)
         assert capture_python_source(context, lane.claim, operation_id, source) == ref
         with pytest.raises(ProviderError):
             capture_python_source(context, lane.claim, operation_id, b"print('changed')")
+    finally:
+        lane.db.close()
+
+
+def test_source_storage_io_runs_without_an_open_database_session(monkeypatch, tmp_path):
+    import json
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from src.openship.capabilities.contracts import canonical_digest
+    from src.openship.sandboxes.python_tool import (
+        PythonArguments,
+        capture_python_source,
+    )
+
+    monkeypatch.setattr(settings, "tool_enabled_ids", "download_file")
+    lane = DownloadLane(tmp_path)
+    active_sessions = 0
+
+    @contextmanager
+    def tracked_sessions():
+        nonlocal active_sessions
+        db = lane.context().session_factory()
+        active_sessions += 1
+        try:
+            yield db
+        finally:
+            active_sessions -= 1
+            db.close()
+
+    class StorageProbe:
+        def __getattr__(self, name):
+            return getattr(lane.store, name)
+
+        def _check(self):
+            assert active_sessions == 0, "storage I/O overlapped a database session"
+
+        def stage(self, *args, **kwargs):
+            self._check()
+            return lane.store.stage(*args, **kwargs)
+
+        def publish_file(self, *args, **kwargs):
+            self._check()
+            return lane.store.publish_file(*args, **kwargs)
+
+        def open_verified(self, *args, **kwargs):
+            self._check()
+            return lane.store.open_verified(*args, **kwargs)
+
+    try:
+        gateway = ToolGateway(lane.context().session_factory)
+        operation_id, _ = gateway._admit(
+            lane.claim, lane.context(), "capture:io-locks", lane.ref,
+            {"url": "https://example.com/source.py"}, (),
+        )
+        lane.db.query(ToolOperation).filter_by(id=operation_id).update(
+            {
+                "status": "running",
+                "capability_id": "python_execute",
+                "arguments_json": json.dumps(
+                    {
+                        "source": "print('outside locks')",
+                        "input_ids": {},
+                        "parameters": {},
+                        "output_media": {},
+                    }
+                ),
+            }
+        )
+        operation = lane.db.get(ToolOperation, operation_id)
+        operation.arguments_digest = canonical_digest(
+            PythonArguments.model_validate_json(operation.arguments_json).model_dump(mode="json")
+        )
+        lane.db.commit()
+        context = SimpleNamespace(
+            session_factory=tracked_sessions,
+            artifact_store=StorageProbe(),
+        )
+        source = b"print('outside locks')"
+        capture_python_source(context, lane.claim, operation_id, source)
+        capture_python_source(context, lane.claim, operation_id, source)
+    finally:
+        lane.db.close()
+
+
+def test_source_capture_fails_closed_after_storage_stage_failure(
+    monkeypatch, tmp_path
+):
+    import json
+    from types import SimpleNamespace
+
+    from src.openship.artifacts.filesystem import ArtifactStorageError
+    from src.openship.capabilities.contracts import canonical_digest
+    from src.openship.sandboxes.python_tool import (
+        PythonArguments,
+        capture_python_source,
+    )
+
+    monkeypatch.setattr(settings, "tool_enabled_ids", "download_file")
+    lane = DownloadLane(tmp_path)
+    try:
+        operation_id, _ = ToolGateway(lane.context().session_factory)._admit(
+            lane.claim,
+            lane.context(),
+            "capture:stage-retry",
+            lane.ref,
+            {"url": "https://example.com/source.py"},
+            (),
+        )
+        source = b"print('retry')"
+        arguments_json = json.dumps(
+            {
+                "source": source.decode(),
+                "input_ids": {},
+                "parameters": {},
+                "output_media": {},
+            }
+        )
+        operation = lane.db.get(ToolOperation, operation_id)
+        operation.status = "running"
+        operation.capability_id = "python_execute"
+        operation.arguments_json = arguments_json
+        operation.arguments_digest = canonical_digest(
+            PythonArguments.model_validate_json(arguments_json).model_dump(mode="json")
+        )
+        lane.db.commit()
+
+        class FailOnceStore:
+            failed = False
+
+            def __getattr__(self, name):
+                return getattr(lane.store, name)
+
+            def stage(self, *args, **kwargs):
+                if not self.failed:
+                    self.failed = True
+                    raise ArtifactStorageError("injected stage interruption")
+                return lane.store.stage(*args, **kwargs)
+
+        context = SimpleNamespace(
+            session_factory=lane.context().session_factory,
+            artifact_store=FailOnceStore(),
+        )
+        with pytest.raises(ArtifactStorageError):
+            capture_python_source(context, lane.claim, operation_id, source)
+        # The artifact reservation's cleanup tombstones this attempt; same-key
+        # retries must not silently resurrect a deleted immutable artifact.
+        with pytest.raises(ProviderError, match="cannot be reused safely"):
+            capture_python_source(context, lane.claim, operation_id, source)
     finally:
         lane.db.close()
 
