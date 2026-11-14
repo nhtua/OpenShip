@@ -13,6 +13,7 @@ from ...events.service import append_event
 from ...workspace.models import Project
 from ..models import ACTIVE_RUN_STATUSES, Run
 from ..service import _lock_active_conversation_scope, submit_turn
+from ..sessions.admission import SessionAdmissionError
 from .assignment import assign_next_message
 from .contracts import MessageAdmissionRequest
 from .models import ConversationInboxEntry
@@ -100,11 +101,19 @@ def promote_next_message(db: Session, *, conversation_id: uuid.UUID) -> Run | No
                 },
             )
         return run
-    except HTTPException as exc:
-        if exc.status_code >= 500:
+    except (HTTPException, SessionAdmissionError) as exc:
+        if isinstance(exc, HTTPException) and exc.status_code >= 500:
             raise
-        details = exc.detail if isinstance(exc.detail, dict) else {}
-        code = details.get("error", {}).get("code", "admission_failed")
+        details = (
+            exc.detail
+            if isinstance(exc, HTTPException) and isinstance(exc.detail, dict)
+            else {}
+        )
+        code = (
+            "session_admission_failed"
+            if isinstance(exc, SessionAdmissionError)
+            else details.get("error", {}).get("code", "admission_failed")
+        )
         entry.status = "failed"
         entry.failure_code = code
         db.flush()

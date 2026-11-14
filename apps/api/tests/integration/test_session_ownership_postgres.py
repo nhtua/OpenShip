@@ -168,6 +168,30 @@ def _running_claim(db, conversation, session, worker_id):
     )
 
 
+def _queued_v6_run(db, conversation, session):
+    from src.openship.messaging.models import MessageTransportState
+    from src.openship.messaging.outbox import enqueue_run
+
+    run = Run(
+        conversation_id=conversation.id,
+        project_id=conversation.project_id,
+        session_id=session.id,
+        status="queued",
+        kind="chat",
+        graph_version=6,
+        fence=0,
+    )
+    db.add(run)
+    db.flush()
+    job = RunJob(run_id=run.id, fence=0, available_at=datetime.now(UTC))
+    db.add(job)
+    state = db.get(MessageTransportState, 1)
+    state.active = state.execution_open = True
+    db.flush()
+    enqueue_run(db, run.id, job.dispatch_generation, epoch=state.transport_epoch)
+    return run, job, state
+
+
 def test_ownership_transfer_is_serialized_and_stale_claim_cannot_acquire(pg_lane):
     from src.openship.runs.sessions.admission import (
         SessionAdmissionError,
@@ -220,6 +244,129 @@ def test_ownership_transfer_is_serialized_and_stale_claim_cannot_acquire(pg_lane
         with pytest.raises(SessionAdmissionError):
             acquire_session_owner(db, claim=stale)
         db.rollback()
+
+
+def test_live_owner_defers_claim_then_successor_acquires_after_release(pg_lane):
+    from src.openship.runs.queue import claim_run
+    from src.openship.runs.sessions.admission import release_session_owner
+    from src.openship.runs.sessions.ownership import SessionOwner
+
+    sessions, _ = pg_lane
+    with sessions() as db:
+        _, _, conversation, session = _identity(db)
+        first, first_job, transport = _queued_v6_run(db, conversation, session)
+        db.commit()
+        first_claimed = claim_run(
+            db,
+            run_id=first.id,
+            generation=first_job.dispatch_generation,
+            epoch=transport.transport_epoch,
+            worker_id="first-writer",
+            lease_seconds=300,
+        )
+        assert first_claimed.kind == "claimed"
+        owner = SessionOwner(
+            session_id=session.id,
+            epoch=session.epoch,
+            run_id=first.id,
+            fence=first_claimed.claim.fence,
+        )
+        run_fence, job_fence = first_claimed.claim.fence, first_claimed.claim.fence
+        blocked = claim_run(
+            db,
+            run_id=first.id,
+            generation=first_job.dispatch_generation,
+            epoch=transport.transport_epoch,
+            worker_id="second-writer",
+            lease_seconds=300,
+        )
+        assert blocked.kind == "defer"
+        assert (db.get(Run, first.id).fence, db.query(RunJob).filter_by(run_id=first.id).one().fence) == (
+            run_fence,
+            job_fence,
+        )
+        assert session.owner_run_id == first.id
+        db.commit()
+
+        first = db.get(Run, first.id)
+        first.status = "completed"
+        first_job = db.query(RunJob).filter_by(run_id=first.id).one()
+        first_job.lease_until = None
+        release_session_owner(db, owner=owner, disposition="idle")
+        session.status = "active"
+        db.commit()
+
+        successor, successor_job, transport = _queued_v6_run(
+            db, conversation, session
+        )
+        db.commit()
+        decision = claim_run(
+            db,
+            run_id=successor.id,
+            generation=successor_job.dispatch_generation,
+            epoch=transport.transport_epoch,
+            worker_id="successor-writer",
+            lease_seconds=300,
+        )
+        assert decision.kind == "claimed"
+        assert session.owner_run_id == successor.id
+        assert session.owner_fence == decision.claim.fence
+
+
+def test_second_live_run_cannot_take_owned_session(pg_lane):
+    from src.openship.runs.sessions.admission import (
+        SessionAdmissionError,
+        acquire_session_owner,
+    )
+
+    sessions, engine = pg_lane
+    with sessions() as db:
+        _, _, conversation, session = _identity(db)
+        _first, first_claim = _running_claim(db, conversation, session, "owner")
+        db.commit()
+        owner = acquire_session_owner(db, claim=first_claim)
+        db.commit()
+
+    # The production partial unique index normally prevents two active runs in
+    # one conversation. Drop it only in this isolated lane to exercise the
+    # session-level fence as an independent defense; restore it in all paths.
+    with engine.begin() as connection:
+        connection.execute(text("DROP INDEX ix_runs_conversation_active"))
+    second_id = None
+    try:
+        with sessions() as db:
+            second, second_claim = _running_claim(
+                db, conversation, session, "contender"
+            )
+            second_id = second.id
+            db.commit()
+        with sessions() as db:
+            with pytest.raises(SessionAdmissionError, match="already has a live"):
+                acquire_session_owner(db, claim=second_claim)
+            db.rollback()
+        with sessions() as db:
+            persisted = db.get(ConversationSession, session.id)
+            assert (persisted.owner_run_id, persisted.owner_fence) == (
+                owner.run_id,
+                owner.fence,
+            )
+            db.get(Run, second_id).status = "completed"
+            db.commit()
+    finally:
+        if second_id is not None:
+            with sessions() as db:
+                second_run = db.get(Run, second_id)
+                if second_run is not None:
+                    second_run.status = "completed"
+                    db.commit()
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE UNIQUE INDEX ix_runs_conversation_active "
+                    "ON runs(conversation_id) "
+                    "WHERE status IN ('created', 'queued', 'running')"
+                )
+            )
 
 
 def test_different_conversations_can_acquire_concurrently(pg_lane):

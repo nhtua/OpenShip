@@ -146,13 +146,17 @@ def _claim_run_exact(
         .filter(
             Conversation.id == identity.conversation_id,
             Conversation.project_id == identity.project_id,
+            Conversation.archived_at.is_(None),
         )
         .with_for_update()
         .first()
     )
     project = (
         db.query(Project)
-        .filter(Project.id == identity.project_id)
+        .filter(
+            Project.id == identity.project_id,
+            Project.archived_at.is_(None),
+        )
         .with_for_update()
         .first()
     )
@@ -267,7 +271,9 @@ def _claim_run_exact(
         return ClaimDecision(
             "defer", delay=max(1.0, (available_at - now).total_seconds())
         )
-    fence = max(run.fence, job.fence) + 1
+    previous_run_fence = run.fence
+    previous_job_fence = job.fence
+    fence = max(previous_run_fence, previous_job_fence) + 1
     job.fence = fence
     job.owner_id = worker_id
     job.lease_until = now + timedelta(seconds=lease_seconds)
@@ -285,6 +291,8 @@ def _claim_run_exact(
             acquire_session_owner(db, claim=claim)
         except SessionAdmissionError:
             run.status = "queued"
+            run.fence = previous_run_fence
+            job.fence = previous_job_fence
             job.owner_id = None
             job.lease_until = None
             db.flush()

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -232,6 +231,19 @@ def admit_session_input(
     if active_legacy is not None:
         raise SessionAdmissionError("legacy execution boundary is active")
     if session is None:
+        # The conversation lock serializes normal bootstrap. Recheck both
+        # predicates explicitly so a missed/foreign session or orphan v6 run
+        # cannot be papered over by creating a second lineage.
+        non_archived_session = (
+            db.query(ConversationSession.id)
+            .filter(
+                ConversationSession.conversation_id == conversation.id,
+                ConversationSession.status != "archived",
+            )
+            .first()
+        )
+        if non_archived_session is not None:
+            raise SessionAdmissionError("a non-archived session appeared during bootstrap")
         active_v6 = (
             db.query(Run.id)
             .filter(
@@ -326,10 +338,15 @@ def admit_session_input(
     session.input_frontier = through_sequence
     session.status = "active"
     session.updated_at = datetime.now(UTC)
+    last_sequence = (
+        db.query(func.max(SessionEntry.sequence))
+        .filter(SessionEntry.session_id == session.id)
+        .scalar()
+    )
     entry = SessionEntry(
         session_id=session.id,
         stable_id=f"input:{message.id}",
-        sequence=through_sequence,
+        sequence=(last_sequence + 1 if last_sequence is not None else 0),
         provenance="message",
         reference_type="message",
         reference_id=str(message.id),
@@ -374,19 +391,67 @@ def release_session_owner(
     """Release a live owner and persist the session's durable disposition."""
     if disposition not in {"active", "idle", "waiting", "blocked", "archived"}:
         raise ValueError("unsupported session disposition")
-    claim = SimpleNamespace(
-        run_id=owner.run_id, fence=owner.fence, worker_id=None
+    identity = (
+        db.query(
+            ConversationSession.conversation_id,
+            ConversationSession.project_id,
+        )
+        .filter(ConversationSession.id == owner.session_id)
+        .one_or_none()
     )
-    # Read the persisted worker identity before validating the complete claim.
-    job_owner = (
-        db.query(RunJob.owner_id)
-        .filter(RunJob.run_id == owner.run_id, RunJob.fence == owner.fence)
-        .scalar()
-    )
-    claim.worker_id = job_owner
-    session, _, _ = _claim_rows(db, claim=claim, require_owner=True)
-    if session.id != owner.session_id or session.epoch != owner.epoch:
+    if identity is None:
         raise SessionAdmissionError("session owner token is stale")
+    conversation = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == identity.conversation_id,
+            Conversation.project_id == identity.project_id,
+        )
+        .with_for_update()
+        .one_or_none()
+    )
+    project = (
+        db.query(Project)
+        .filter(Project.id == identity.project_id)
+        .with_for_update()
+        .one_or_none()
+    )
+    if conversation is None or project is None:
+        raise SessionAdmissionError("session owner scope is unavailable")
+    session = (
+        db.query(ConversationSession)
+        .filter(
+            ConversationSession.id == owner.session_id,
+            ConversationSession.epoch == owner.epoch,
+            ConversationSession.conversation_id == conversation.id,
+            ConversationSession.project_id == project.id,
+            ConversationSession.owner_run_id == owner.run_id,
+            ConversationSession.owner_fence == owner.fence,
+        )
+        .with_for_update()
+        .one_or_none()
+    )
+    if session is None:
+        raise SessionAdmissionError("session owner token is stale")
+    run = (
+        db.query(Run)
+        .filter(
+            Run.id == owner.run_id,
+            Run.session_id == session.id,
+            Run.conversation_id == conversation.id,
+            Run.project_id == project.id,
+            Run.graph_version == 6,
+            Run.fence == owner.fence,
+        )
+        .with_for_update()
+        .one_or_none()
+    )
+    if run is None:
+        raise SessionAdmissionError("session owner token is stale")
+    db.query(RunJob).filter(
+        RunJob.run_id == owner.run_id,
+        RunJob.fence == owner.fence,
+    ).with_for_update().one_or_none()
     session.owner_run_id = None
     session.owner_fence = None
     session.status = disposition
@@ -432,7 +497,7 @@ def import_manual_outcome(
     entry = SessionEntry(
         session_id=session.id,
         stable_id=stable_id,
-        sequence=(last if last is not None else session.input_frontier) + 1,
+        sequence=(last + 1 if last is not None else 0),
         provenance="operation",
         reference_type="message",
         reference_id=str(message.id),

@@ -36,20 +36,58 @@ def test_two_chat_modes_share_one_owner():
     from src.openship.runs.sessions.admission import (
         SessionAdmissionError,
         acquire_session_owner,
-        release_session_owner,
     )
 
     with TestSessionLocal() as db:
-        _, _, _, run, claim, session = _v6_identity(db)
+        user, project, conversation, run, claim, session = _v6_identity(db)
         owner = acquire_session_owner(db, claim=claim)
         db.commit()
         assert owner.session_id == session.id
         assert owner.run_id == run.id
         assert session.owner_run_id == run.id
-        release_session_owner(db, owner=owner, disposition="idle")
+
+        # A distinct live run cannot take this session's slot, even when its
+        # own fence and lease are valid.
+        from src.openship.chat.models import Conversation
+        from src.openship.runs.models import Run as RunModel
+        from src.openship.runs.models import RunJob
+
+        other_conversation = Conversation(
+            user_id=user.id,
+            project_id=project.id,
+            title="other",
+        )
+        db.add(other_conversation)
+        db.flush()
+        run.conversation_id = other_conversation.id
+        second_run = RunModel(
+            conversation_id=conversation.id,
+            project_id=run.project_id,
+            session_id=session.id,
+            status="running",
+            kind="chat",
+            graph_version=6,
+            fence=1,
+        )
+        db.add(second_run)
+        db.flush()
+        second_job = RunJob(
+            run_id=second_run.id,
+            fence=1,
+            owner_id="second-mode",
+            lease_until=datetime.now(UTC) + timedelta(minutes=5),
+        )
+        db.add(second_job)
         db.commit()
-        assert session.owner_run_id is None
-        assert session.status == "idle"
+        live_claim = Claim(
+            run_id=second_run.id,
+            fence=1,
+            lease_until=second_job.lease_until,
+            worker_id="second-mode",
+        )
+        with pytest.raises(SessionAdmissionError, match="already has a live"):
+            acquire_session_owner(db, claim=live_claim)
+        db.rollback()
 
         stale_claim = Claim(
             run_id=run.id,
@@ -59,6 +97,342 @@ def test_two_chat_modes_share_one_owner():
         )
         with pytest.raises(SessionAdmissionError):
             acquire_session_owner(db, claim=stale_claim)
+        db.rollback()
+
+
+@pytest.mark.parametrize("terminal_status", ["completed", "failed"])
+@pytest.mark.parametrize("already_archived", [False, True])
+def test_release_owner_after_terminal_status_and_cleared_lease_rejects_stale_token(
+    terminal_status, already_archived
+):
+    from src.openship.runs.models import RunJob
+    from src.openship.runs.sessions.admission import (
+        SessionAdmissionError,
+        acquire_session_owner,
+        release_session_owner,
+    )
+
+    with TestSessionLocal() as db:
+        _, project, conversation, run, claim, session = _v6_identity(db)
+        owner = acquire_session_owner(db, claim=claim)
+        db.commit()
+        run.status = terminal_status
+        job = db.query(RunJob).filter_by(run_id=run.id).one()
+        job.lease_until = None
+        if already_archived:
+            session.status = "archived"
+            conversation.archived_at = datetime.now(UTC)
+            project.archived_at = datetime.now(UTC)
+        db.commit()
+
+        disposition = "archived" if already_archived else "idle"
+        release_session_owner(db, owner=owner, disposition=disposition)
+        db.commit()
+        assert session.owner_run_id is None
+        assert session.owner_fence is None
+        assert session.status == disposition
+
+        with pytest.raises(SessionAdmissionError, match="stale"):
+            release_session_owner(db, owner=owner, disposition="idle")
+        db.rollback()
+
+
+def test_session_entry_sequence_is_independent_of_inbox_frontier():
+    from src.openship.runs.models import Run, RunJob
+    from src.openship.runs.sessions.admission import (
+        acquire_session_owner,
+        admit_session_input,
+        import_manual_outcome,
+        release_session_owner,
+    )
+    from src.openship.runs.sessions.models import SessionEntry
+
+    with TestSessionLocal() as db:
+        user, _, conversation, prior_run, _, session = _v6_identity(db)
+        prior_run.status = "completed"
+        db.commit()
+
+        first_message = Message(
+            conversation_id=conversation.id, role="user", content="first"
+        )
+        db.add(first_message)
+        db.flush()
+        first_run = admit_session_input(
+            db,
+            user_id=user.id,
+            conversation_id=conversation.id,
+            message_id=first_message.id,
+            through_sequence=1,
+        )
+        db.commit()
+        assert first_run.session_id == session.id
+
+        first_run.status = "running"
+        first_run.fence = 1
+        job = db.query(RunJob).filter_by(run_id=first_run.id).one()
+        job.fence = 1
+        job.owner_id = "sequence-worker"
+        job.lease_until = datetime.now(UTC) + timedelta(minutes=5)
+        claim = Claim(
+            run_id=first_run.id,
+            fence=1,
+            lease_until=job.lease_until,
+            worker_id="sequence-worker",
+        )
+        db.flush()
+        owner = acquire_session_owner(db, claim=claim)
+        outcome = Message(
+            conversation_id=conversation.id,
+            run_id=first_run.id,
+            role="tool",
+            content='{"result":"ok"}',
+        )
+        db.add(outcome)
+        db.flush()
+        imported = import_manual_outcome(
+            db, session_id=session.id, claim=claim, outcome_id=outcome.id
+        )
+        assert imported.sequence == 1
+
+        first_run.status = "completed"
+        job.lease_until = None
+        release_session_owner(db, owner=owner, disposition="idle")
+        db.commit()
+
+        next_message = Message(
+            conversation_id=conversation.id, role="user", content="next"
+        )
+        db.add(next_message)
+        db.flush()
+        active_runs = (
+            db.query(Run)
+            .filter(
+                Run.session_id == session.id,
+                Run.status.in_(("created", "queued", "running", "waiting_connector",
+                                "waiting_plan", "waiting_input", "waiting_config")),
+            )
+            .all()
+        )
+        assert active_runs == [], [(row.id, row.status) for row in active_runs]
+        next_run = admit_session_input(
+            db,
+            user_id=user.id,
+            conversation_id=conversation.id,
+            message_id=next_message.id,
+            through_sequence=2,
+        )
+        db.commit()
+        entries = (
+            db.query(SessionEntry)
+            .filter_by(session_id=session.id)
+            .order_by(SessionEntry.sequence)
+            .all()
+        )
+        assert [entry.sequence for entry in entries] == [0, 1, 2]
+        assert session.input_frontier == 2
+        assert next_run.session_id == session.id
+
+
+def test_promotion_records_session_admission_refusal(monkeypatch):
+    import json
+
+    from src.openship.config import settings
+    from src.openship.runs.inbox.admission import submit_message
+    from src.openship.runs.inbox.contracts import MessageAdmissionRequest
+    from src.openship.runs.inbox.models import ConversationInboxEntry
+    from src.openship.runs.inbox.promotion import promote_next_message
+    from src.openship.runs.models import Event
+    from src.openship.runs.sessions.admission import SessionAdmissionError
+
+    with TestSessionLocal() as db:
+        user, _, conversation, run, _ = _identity(db)
+        response = submit_message(
+            db,
+            user_id=user.id,
+            conversation_id=conversation.id,
+            request=MessageAdmissionRequest(
+                content="waiting", client_request_id=str(uuid.uuid4())
+            ),
+        )
+        run.status = "completed"
+        db.commit()
+        monkeypatch.setattr(settings, "planning_v2_enabled", True)
+
+        def refused(*args, **kwargs):
+            raise SessionAdmissionError("busy")
+
+        monkeypatch.setattr(
+            "src.openship.runs.sessions.admission.admit_session_input", refused
+        )
+        assert promote_next_message(db, conversation_id=conversation.id) is None
+        entry = db.query(ConversationInboxEntry).filter_by(
+            message_id=response.message_id
+        ).one()
+        assert (entry.status, entry.failure_code) == (
+            "failed",
+            "session_admission_failed",
+        )
+        event = (
+            db.query(Event)
+            .filter_by(conversation_id=conversation.id, type="message.status_changed")
+            .order_by(Event.sequence.desc())
+            .first()
+        )
+        payload = json.loads(event.payload)
+        assert payload["status"] == "failed"
+        assert payload["reason"] == "session_admission_failed"
+
+
+def test_bootstrap_fails_if_a_non_archived_session_appears(monkeypatch):
+    from src.openship.runs.sessions import admission
+    from src.openship.runs.sessions.admission import (
+        SessionAdmissionError,
+        admit_session_input,
+    )
+    from src.openship.runs.sessions.models import ConversationSession
+
+    with TestSessionLocal() as db:
+        user, project, conversation, run, _ = _identity(db)
+        run.status = "completed"
+        message = Message(
+            conversation_id=conversation.id, role="user", content="first"
+        )
+        db.add(message)
+        db.commit()
+
+        def session_appears(_db, *, conversation_id):
+            appeared = ConversationSession(
+                conversation_id=conversation_id,
+                project_id=project.id,
+                epoch=1,
+                graph_version=6,
+                state_version=1,
+                status="active",
+            )
+            _db.add(appeared)
+            _db.flush()
+
+        monkeypatch.setattr(admission, "_session_for_update", session_appears)
+        with pytest.raises(SessionAdmissionError, match="session appeared"):
+            admit_session_input(
+                db,
+                user_id=user.id,
+                conversation_id=conversation.id,
+                message_id=message.id,
+                through_sequence=1,
+            )
+        db.rollback()
+
+
+def test_bootstrap_rejects_an_orphan_active_v6_run():
+    from src.openship.runs.sessions.admission import (
+        SessionAdmissionError,
+        admit_session_input,
+    )
+
+    with TestSessionLocal() as db:
+        user, _, conversation, run, _ = _identity(db)
+        run.graph_version = 6
+        run.status = "queued"
+        message = Message(
+            conversation_id=conversation.id, role="user", content="first"
+        )
+        db.add(message)
+        db.commit()
+        with pytest.raises(SessionAdmissionError, match="no eligible session"):
+            admit_session_input(
+                db,
+                user_id=user.id,
+                conversation_id=conversation.id,
+                message_id=message.id,
+                through_sequence=1,
+            )
+        db.rollback()
+
+
+@pytest.mark.parametrize("graph_version", [5, 6])
+@pytest.mark.parametrize("archived_scope", ["conversation", "project"])
+def test_archived_scope_cannot_be_claimed(archived_scope, graph_version):
+    from src.openship.messaging.models import MessageTransportState
+    from src.openship.messaging.outbox import enqueue_run
+    from src.openship.runs.models import RunJob
+    from src.openship.runs.queue import claim_run
+
+    with TestSessionLocal() as db:
+        _user, project, conversation, run, _ = _identity(db)
+        if graph_version == 6:
+            session = ConversationSession(
+                conversation_id=conversation.id,
+                project_id=project.id,
+                epoch=1,
+                graph_version=6,
+                state_version=1,
+                status="active",
+            )
+            db.add(session)
+            db.flush()
+            run.session_id = session.id
+        run.graph_version = graph_version
+        job = db.query(RunJob).filter_by(run_id=run.id).one()
+        run.status, run.fence = "queued", 0
+        job.fence, job.owner_id, job.lease_until = 0, None, None
+        state = db.get(MessageTransportState, 1)
+        state.active = state.execution_open = True
+        if archived_scope == "conversation":
+            conversation.archived_at = datetime.now(UTC)
+        else:
+            project.archived_at = datetime.now(UTC)
+        db.flush()
+        enqueue_run(db, run.id, job.dispatch_generation, epoch=state.transport_epoch)
+        db.commit()
+
+        decision = claim_run(
+            db,
+            run_id=run.id,
+            generation=job.dispatch_generation,
+            epoch=state.transport_epoch,
+            worker_id="archive-worker",
+            lease_seconds=30,
+        )
+        assert decision.kind == "disposed"
+        db.rollback()
+
+
+def test_deferred_v6_claim_restores_run_and_job_fences(monkeypatch):
+    from src.openship.messaging.models import MessageTransportState
+    from src.openship.messaging.outbox import enqueue_run
+    from src.openship.runs.models import Run, RunJob
+    from src.openship.runs.queue import claim_run
+    from src.openship.runs.sessions.admission import SessionAdmissionError
+
+    with TestSessionLocal() as db:
+        _, _, _, run, _, _ = _v6_identity(db)
+        job = db.query(RunJob).filter_by(run_id=run.id).one()
+        run.status, run.fence = "queued", 2
+        job.fence, job.owner_id, job.lease_until = 4, None, None
+        state = db.get(MessageTransportState, 1)
+        state.active = state.execution_open = True
+        db.flush()
+        enqueue_run(db, run.id, job.dispatch_generation, epoch=state.transport_epoch)
+        db.commit()
+
+        def refuse(*args, **kwargs):
+            raise SessionAdmissionError("session busy")
+
+        monkeypatch.setattr(
+            "src.openship.runs.sessions.admission.acquire_session_owner", refuse
+        )
+        decision = claim_run(
+            db,
+            run_id=run.id,
+            generation=job.dispatch_generation,
+            epoch=state.transport_epoch,
+            worker_id="deferred-worker",
+            lease_seconds=30,
+        )
+        assert (decision.kind, decision.code) == ("defer", "session_busy")
+        persisted_job = db.query(RunJob).filter_by(run_id=run.id).one()
+        assert (db.get(Run, run.id).fence, persisted_job.fence) == (2, 4)
         db.rollback()
 
 
