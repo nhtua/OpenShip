@@ -227,3 +227,62 @@ authorized v6 catalog/handler consumer to integrate without changing the
 feature gate or bypassing authorization. No whole-suite, integration, live or
 paid-call claims are made. This verified fix round is committed locally; no
 push or merge was performed.
+
+## Fix round 3 (requested on fbf0026)
+
+### RED reproductions and diagnosis
+
+Before production edits, ran:
+
+`uv run pytest -q tests/test_sandbox_diagnostics.py::test_json_quoted_credential_pairs_and_escaped_whitespace_are_redacted tests/test_sandbox_diagnostics.py::test_quoted_secret_escape_parity_has_bounded_state_and_accurate_discard_flag tests/test_python_execution_reports.py::test_zero_traceback_line_does_not_erase_observed_completion`
+
+Result: **9 failed**. JSON-quoted `token`/`password` keys leaked synthetic values;
+escaped whitespace ended the unquoted secret too early; repeated backslashes
+grew `_secret_quote` to 800,001 characters; and traceback line zero raised
+validation after completion.
+
+### Round 3 changes
+
+- Sanitizer recognizes quoted credential keys in JSON-style key/value pairs
+  as well as unquoted forms. Escaped whitespace inside unquoted values is
+  consumed as part of the secret, not treated as a value delimiter.
+- Replaced the growing `"escaped:"` quote marker with a constant-size escape
+  parity bit. Even slash counts close on the following quote and preserve
+  subsequent safe text; odd counts keep quoted-secret mode and mark discarded
+  unterminated diagnostic content as truncated.
+- The JSON-quoted credential tests feed one character per call, exercising
+  every possible chunk split. Escape tests cover odd/even counts and 100,000
+  consecutive backslashes, asserting the parser state remains bounded.
+- Traceback source lines are emitted only for `1..2_147_483_647`; zero and
+  out-of-range values become `None` without changing observed completion.
+- v6 remains gated off and has no production typed-report consumer. No schema
+  changes or authorization bypasses were made.
+
+### Round 3 GREEN evidence
+
+Focused regression command:
+
+`uv run pytest -q tests/test_sandbox_diagnostics.py::test_json_quoted_credential_pairs_and_escaped_whitespace_are_redacted tests/test_sandbox_diagnostics.py::test_quoted_secret_escape_parity_has_bounded_state_and_accurate_discard_flag tests/test_python_execution_reports.py::test_zero_traceback_line_does_not_erase_observed_completion`
+
+Result: **9 passed**, one existing SQLAlchemy deprecation warning.
+
+Focused sandbox/report lane:
+
+`uv run pytest -q tests/test_python_execution_reports.py tests/test_sandbox_diagnostics.py tests/sandboxes/test_client.py tests/sandboxes/test_tool.py tests/sandboxes/test_python_tool.py`
+
+Result: **198 passed**, one existing SQLAlchemy deprecation warning.
+
+Ruff:
+
+`uv run ruff check src/openship/sandboxes/diagnostics.py src/openship/sandboxes/reports.py tests/test_sandbox_diagnostics.py tests/test_python_execution_reports.py`
+
+Result: **All checks passed**. `git diff --check` passed.
+
+### Round 3 limitations
+
+The quoted-key, escape-state and zero-line regressions are covered and green.
+The known architectural limitation from round 2 remains: no authorized v6
+production consumer exists in the current catalog/handler wiring, so typed
+reports remain unused by production v1–v5 callers. No end-to-end v6 claim,
+whole-suite claim, schema change, migration, paid call or live provider call is
+made. Round 3 is committed locally only; it was not pushed or merged.

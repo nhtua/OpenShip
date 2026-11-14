@@ -14,9 +14,9 @@ _SECRET_LABELS = (
     "access_token", "refresh_token", "id_token", "private_key", "credential",
 )
 _SECRET_PREFIX = re.compile(
-    r"(?i)^(?:api[_-]?key|token|password|secret|client[_-]?secret|"
+    r"""(?i)^["']?(?:api[_-]?key|token|password|secret|client[_-]?secret|"""
     r"aws_secret_access_key|secret_access_key|aws_access_key_id|client[_-]?id|"
-    r"(?:access|refresh|id)_token|private_key|credential)"
+    r"""(?:access|refresh|id)_token|private_key|credential)["']?"""
     r"\s*[:=]\s*"
 )
 _BEARER_PREFIX = re.compile(r"(?i)^bearer\s+")
@@ -65,6 +65,8 @@ class DiagnosticCapture:
         self._pending = {"stdout": "", "stderr": ""}
         self._secret = {"stdout": False, "stderr": False}
         self._secret_quote = {"stdout": "", "stderr": ""}
+        self._secret_quote_escape = {"stdout": False, "stderr": False}
+        self._secret_escape = {"stdout": False, "stderr": False}
         self._secret_value_started = {"stdout": False, "stderr": False}
         self._path = {"stdout": False, "stderr": False}
         self._path_component_match = {"stdout": 0, "stderr": 0}
@@ -80,6 +82,17 @@ class DiagnosticCapture:
         labels = (*_SECRET_LABELS, "bearer ")
         if any(label.startswith(lower) for label in labels):
             return True
+        if lower.startswith(('"', "'")):
+            inner = lower[1:]
+            if any(label.startswith(inner) for label in _SECRET_LABELS):
+                return True
+            for label in _SECRET_LABELS:
+                if inner.startswith(label):
+                    suffix = inner[len(label):]
+                    if suffix in ("", '"', "'") or (
+                        suffix.startswith(("\"", "'")) and suffix[1:].isspace()
+                    ):
+                        return True
         for label in _SECRET_LABELS:
             if lower.startswith(label):
                 suffix = lower[len(label):]
@@ -164,10 +177,11 @@ class DiagnosticCapture:
         if self._secret[stream]:
             if self._secret_quote[stream]:
                 if char == "\\":
-                    self._secret_quote[stream] = "escaped:" + self._secret_quote[stream]
-                elif self._secret_quote[stream].startswith("escaped:"):
-                    self._secret_quote[stream] = self._secret_quote[stream][len("escaped:"):]
-                elif char == self._secret_quote[stream]:
+                    self._secret_quote_escape[stream] = not self._secret_quote_escape[stream]
+                    return
+                escaped = self._secret_quote_escape[stream]
+                self._secret_quote_escape[stream] = False
+                if char == self._secret_quote[stream] and not escaped:
                     self._secret_quote[stream] = ""
                     self._secret[stream] = False
                     self._secret_value_started[stream] = False
@@ -175,6 +189,12 @@ class DiagnosticCapture:
             if char in ("'", '"', "`"):
                 self._secret_quote[stream] = char
                 self._secret_value_started[stream] = True
+                return
+            if self._secret_escape[stream]:
+                self._secret_escape[stream] = False
+                return
+            if char == "\\":
+                self._secret_escape[stream] = True
                 return
             if not self._secret_value_started[stream] and char.isspace():
                 return
@@ -246,6 +266,16 @@ class DiagnosticCapture:
                     pending = pending[:len(label)]
                     lowered = pending.lower()
                 break
+            quoted_label = next(
+                (quote + label for quote in ('"', "'") if lowered.startswith(quote + label)),
+                None,
+            )
+            if quoted_label:
+                suffix = pending[len(quoted_label):]
+                if suffix and suffix.isspace():
+                    pending = pending[:len(quoted_label)]
+                    lowered = pending.lower()
+                break
         if lowered.startswith("bearer") and lowered[6:].isspace():
             pending = pending[:6] + " "
             lowered = pending.lower()
@@ -279,6 +309,12 @@ class DiagnosticCapture:
                 self._emit_path(stream, out, source_name)
             # Incomplete escape sequences and unterminated secret values are
             # discarded rather than copied into retained diagnostics.
+            if self._secret[stream]:
+                self._truncated[stream] = True
+                self._secret[stream] = False
+                self._secret_quote[stream] = ""
+                self._secret_quote_escape[stream] = False
+                self._secret_escape[stream] = False
             self._append(stream, "".join(out))
         bounded_source_name = source_name[:32]
         stdout = re.sub(

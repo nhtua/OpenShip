@@ -323,6 +323,20 @@ async def test_long_synthetic_exception_type_does_not_erase_completion():
 
 
 @pytest.mark.asyncio
+async def test_zero_traceback_line_does_not_erase_observed_completion():
+    event = {
+        "type": "stderr",
+        "text": 'Traceback (most recent call last):\n  File "main.py", line 0, in <module>\nValueError: synthetic\n',
+    }
+    _, report = await _execute_report(
+        (json.dumps(event) + '\n{"type":"execution_complete","exit_code":1}\n').encode()
+    )
+    assert report.completion_observed and report.exit_code == 1
+    assert report.outcome == "python_exception"
+    assert report.diagnostics.source_line is None
+
+
+@pytest.mark.asyncio
 async def test_many_unexpected_outputs_are_capped_with_overflow_finding():
     request, source = _request()
     handle = SandboxHandle(

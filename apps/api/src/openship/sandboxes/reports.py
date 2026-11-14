@@ -262,9 +262,9 @@ def bind_python_execution_report(
         for line in reversed(lines):
             match = _TRACE_FILE.search(line)
             if match and len(match.group(1)) <= 10:
-                source_line = int(match.group(1))
-                if source_line > 2_147_483_647:
-                    source_line = None
+                parsed_line = int(match.group(1))
+                if 1 <= parsed_line <= 2_147_483_647:
+                    source_line = parsed_line
                 break
     return PythonExecutionReportV1(
         operation_id=request.operation_id,
@@ -288,7 +288,7 @@ def bind_python_execution_report(
             exception_type=exception_type,
             exception_message=exception_message,
             source_line=source_line,
-                stderr_truncated=(
+            stderr_truncated=(
                 observation.stderr_truncated or exception_message_truncated
                 or exception_type_truncated
             ),

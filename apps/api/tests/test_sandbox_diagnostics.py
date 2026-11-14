@@ -169,3 +169,39 @@ def test_large_source_name_substitution_cannot_expand_final_capture():
     result = capture.finish(source_name="N" * 1_000_000)
     assert len(result.stderr.encode("utf-8")) <= 128 * 1024
     assert result.stderr_truncated
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"token": "synthetic_secret"',
+        '"password" : "synthetic_secret"',
+        '"ToKeN"\t:\t"synthetic_secret"',
+        'token=prefix\\ secret_continuation safe-tail',
+    ],
+)
+def test_json_quoted_credential_pairs_and_escaped_whitespace_are_redacted(text):
+    capture = DiagnosticCapture()
+    for char in text:
+        capture.feed("stderr", char)
+    result = capture.finish(source_name="main.py")
+    assert "synthetic_secret" not in result.stderr
+    assert "secret_continuation" not in result.stderr
+    if "safe-tail" in text:
+        assert "safe-tail" in result.stderr
+
+
+@pytest.mark.parametrize("slashes", [1, 2, 3, 100_000])
+def test_quoted_secret_escape_parity_has_bounded_state_and_accurate_discard_flag(slashes):
+    capture = DiagnosticCapture()
+    capture.feed("stderr", 'token="synthetic_secret' + "\\" * slashes)
+    assert len(capture._secret_quote["stderr"]) <= 8
+    capture.feed("stderr", '" safe-tail\n')
+    result = capture.finish(source_name="main.py")
+    assert "synthetic_secret" not in result.stderr
+    if slashes % 2:
+        assert "safe-tail" not in result.stderr
+        assert result.stderr_truncated
+    else:
+        assert "safe-tail" in result.stderr
+        assert not result.stderr_truncated
