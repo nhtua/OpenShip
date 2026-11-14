@@ -116,4 +116,7 @@ Commit SHA: `f745cc5`
 
 ### Fix commits
 
-Commit SHAs are recorded in the final fix-round commit.
+- `1236cc6` — `fix: harden v6 stage replay reconciliation`
+
+The repository commit hook also reported its API Unit Tests lane as passed;
+the hook did not print a test count.
