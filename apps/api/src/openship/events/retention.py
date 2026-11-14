@@ -191,6 +191,7 @@ def dry_run_retention(
         .filter(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < checkpoint_cutoff,
+            Run.session_id.is_(None),
         )
         .count()
     )
@@ -387,6 +388,7 @@ def run_retention(
         .filter(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < checkpoint_cutoff,
+            Run.session_id.is_(None),
         )
         .order_by(Run.ended_at.asc(), Run.id.asc())
     )
