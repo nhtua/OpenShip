@@ -11,6 +11,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from .v6_contracts import (
 )
 
 MAX_CSV_ROWS = 1_000_000
+MAX_IMAGE_PIXELS = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,12 @@ def _json(data: bytes):
     def reject_constant(value: str):
         raise ValueError(f"non-finite JSON number: {value}")
 
+    def reject_overflow_float(value: str):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite JSON number")
+        return number
+
     def reject_duplicates(pairs):
         result = {}
         for key, value in pairs:
@@ -79,7 +87,10 @@ def _json(data: bytes):
         return result
 
     return json.loads(
-        data, parse_constant=reject_constant, object_pairs_hook=reject_duplicates
+        data,
+        parse_constant=reject_constant,
+        parse_float=reject_overflow_float,
+        object_pairs_hook=reject_duplicates,
     )
 
 
@@ -170,7 +181,22 @@ def evaluate_criterion(
                 with Image.open(io.BytesIO(data)) as image:
                     image.verify()
                 with Image.open(io.BytesIO(data)) as image:
+                    if image.n_frames != 1:
+                        return _result(
+                            check,
+                            "needs_input",
+                            "multi-frame images are not supported",
+                            ref,
+                        )
                     width, height = image.size
+                    if width * height > MAX_IMAGE_PIXELS:
+                        return _result(
+                            check,
+                            "needs_input",
+                            "image exceeds the pixel limit",
+                            ref,
+                        )
+                    image.load()
             passed = width >= check.minimum_width and height >= check.minimum_height
             return _result(
                 check,
@@ -199,6 +225,7 @@ def evaluate_criterion(
         UnidentifiedImageError,
         Image.DecompressionBombError,
         Image.DecompressionBombWarning,
+        RecursionError,
     ) as exc:
         return _result(
             check,

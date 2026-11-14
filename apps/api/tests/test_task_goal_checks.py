@@ -1,5 +1,7 @@
 import hashlib
 import io
+import struct
+import zlib
 from uuid import uuid4
 
 from PIL import Image
@@ -75,15 +77,36 @@ def test_single_reported_number_is_unverified_without_reviewed_path_or_target():
     assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
 
 
-def test_numeric_json_rejects_non_finite_values():
+def test_json_rejects_non_finite_constant():
     data = b'{"x": NaN}'
     ref, evidence = binding(data)
-    check = criterion(NumericValueCriterion, ref, minimum=0, maximum=10)
+    check = criterion(RequiredKeysCriterion, ref, keys=("x",))
     assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
 
 
 def test_duplicate_json_keys_are_unverified():
     data = b'{"x": 1, "x": 2}'
+    ref, evidence = binding(data)
+    check = criterion(RequiredKeysCriterion, ref, keys=("x",))
+    assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
+
+
+def test_json_overflow_float_is_unverified():
+    data = b'{"nested":{"x": 1e999}}'
+    ref, evidence = binding(data)
+    check = criterion(RequiredKeysCriterion, ref, keys=("nested",))
+    assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
+
+
+def test_negative_json_overflow_float_is_unverified():
+    data = b'{"x": -1e999}'
+    ref, evidence = binding(data)
+    check = criterion(RequiredKeysCriterion, ref, keys=("x",))
+    assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
+
+
+def test_deeply_nested_json_is_unverified_not_an_exception():
+    data = b'{"x":' + b"[" * 10_000 + b"0" + b"]" * 10_000 + b"}"
     ref, evidence = binding(data)
     check = criterion(RequiredKeysCriterion, ref, keys=("x",))
     assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
@@ -131,10 +154,82 @@ def test_image_structure_decodes_image_and_checks_dimensions():
     assert evaluate_criterion(check, evidence=evidence).status == "failed"
 
 
+def test_valid_single_frame_image_meeting_dimensions_passes():
+    output = io.BytesIO()
+    Image.new("RGB", (2, 3), color="blue").save(output, format="PNG")
+    ref, evidence = binding(output.getvalue())
+    check = criterion(ImageStructureCriterion, ref, minimum_width=2, minimum_height=3)
+    assert evaluate_criterion(check, evidence=evidence).status == "passed"
+
+
 def test_malformed_image_is_unverified():
     ref, evidence = binding(b"\x89PNG\r\n\x1a\nnot-an-image")
     check = criterion(ImageStructureCriterion, ref, minimum_width=1, minimum_height=1)
     assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
+
+
+def test_multiframe_image_is_unverified():
+    output = io.BytesIO()
+    Image.new("RGB", (1, 1)).save(
+        output,
+        format="GIF",
+        save_all=True,
+        append_images=[Image.new("RGB", (1, 1), color="red")],
+    )
+    ref, evidence = binding(output.getvalue())
+    check = criterion(ImageStructureCriterion, ref, minimum_width=1, minimum_height=1)
+    assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
+
+
+def test_png_with_valid_chunk_crc_but_corrupt_idat_is_unverified():
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        body = kind + payload
+        return (
+            struct.pack(">I", len(payload))
+            + body
+            + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    data = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", b"not a zlib stream")
+        + chunk(b"IEND", b"")
+    )
+    ref, evidence = binding(data)
+    check = criterion(ImageStructureCriterion, ref, minimum_width=1, minimum_height=1)
+    assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
+
+
+def test_image_over_pixel_limit_is_unverified_before_decode(monkeypatch):
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        body = kind + payload
+        return (
+            struct.pack(">I", len(payload))
+            + body
+            + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", 5000, 5000, 8, 2, 0, 0, 0)
+    data = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", b"")
+        + chunk(b"IEND", b"")
+    )
+    ref, evidence = binding(data)
+    check = criterion(ImageStructureCriterion, ref, minimum_width=1, minimum_height=1)
+    loads = []
+    original_load = Image.Image.load
+
+    def track_load(image, *args, **kwargs):
+        loads.append(image.size)
+        return original_load(image, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "load", track_load)
+    assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
+    assert loads == []
 
 
 def test_missing_or_digest_mismatched_evidence_fails_closed():
