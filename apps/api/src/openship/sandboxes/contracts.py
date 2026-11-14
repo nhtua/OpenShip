@@ -112,6 +112,7 @@ class ExecutionResult(Contract):
     stderr_truncated: bool = False
     stdout_redacted: bool = False
     stderr_redacted: bool = False
+    diagnostics_available: bool = True
     infrastructure_error: str | None = None
     output_findings: tuple[str, ...] = ()
     execution_report: dict[str, Any] | None = None

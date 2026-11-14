@@ -25,6 +25,7 @@ class PythonProcessObservationV1(Contract):
     stderr_truncated: bool = False
     stdout_redacted: bool = False
     stderr_redacted: bool = False
+    diagnostics_available: bool = True
     infrastructure_error: str | None = Field(default=None, max_length=128)
     output_findings: tuple[str, ...] = Field(default=(), max_length=8)
 
@@ -55,6 +56,7 @@ class DiagnosticSummaryV1(Contract):
     stderr_truncated: bool = False
     stdout_redacted: bool = False
     stderr_redacted: bool = False
+    diagnostics_available: bool = True
     exception_type: str | None = Field(default=None, max_length=128)
     exception_message: str | None = Field(default=None, max_length=4096)
     source_line: int | None = Field(default=None, ge=1, le=2_147_483_647)
@@ -285,6 +287,7 @@ def bind_python_execution_report(
             stdout_truncated=observation.stdout_truncated,
             stdout_redacted=observation.stdout_redacted,
             stderr_redacted=observation.stderr_redacted,
+            diagnostics_available=observation.diagnostics_available,
             exception_type=exception_type,
             exception_message=exception_message,
             source_line=source_line,
@@ -309,6 +312,7 @@ def observe_python_process(result: ExecutionResult) -> PythonProcessObservationV
         stderr_truncated=result.stderr_truncated,
         stdout_redacted=result.stdout_redacted,
         stderr_redacted=result.stderr_redacted,
+        diagnostics_available=result.diagnostics_available,
         infrastructure_error=result.infrastructure_error,
         output_findings=result.output_findings,
     )

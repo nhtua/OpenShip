@@ -7,6 +7,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+import src.openship.sandboxes.diagnostics as sandbox_diagnostics
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.providers.control import InvocationControl
 from src.openship.providers.errors import ProviderError
@@ -136,8 +137,28 @@ async def test_truncated_diagnostics_do_not_erase_completion():
         (json.dumps(event) + '\n{"type":"execution_complete","exit_code":1}\n').encode()
     )
     assert result.completion_observed and value.exit_code == 1
-    assert value.completion_observed and value.diagnostics.stderr_truncated
+    assert value.completion_observed and not value.diagnostics.diagnostics_available
     assert len(model_failure_envelope(value)) <= 16 * 1024
+
+
+@pytest.mark.asyncio
+async def test_unavailable_rayloc_discards_diagnostics_but_keeps_completion(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(sandbox_diagnostics.shutil, "which", lambda _name: None)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    event = {
+        "type": "stderr",
+        "text": "Traceback (most recent call last):\nKeyError: hidden\n",
+    }
+    result, report = await _execute_report(
+        (json.dumps(event) + '\n{"type":"execution_complete","exit_code":1}\n').encode()
+    )
+
+    assert result.completion_observed and report.exit_code == 1
+    assert report.outcome == "process_failed"
+    assert not report.diagnostics.diagnostics_available
+    assert report.diagnostics.stderr == ""
 
 
 @pytest.mark.asyncio
@@ -374,7 +395,7 @@ async def test_aggregate_network_chunk_can_contain_multiple_bounded_frames():
         event_a + event_b + b'{"type":"execution_complete","exit_code":1}\n'
     )
     assert report.completion_observed and report.exit_code == 1
-    assert report.diagnostics.stdout_truncated or report.diagnostics.stderr_truncated
+    assert not report.diagnostics.diagnostics_available
 
 
 @pytest.mark.asyncio
@@ -443,7 +464,7 @@ async def test_pre_dispatch_failure_is_infrastructure_not_uncertainty():
 async def test_post_dispatch_transport_failure_keeps_partial_sanitized_diagnostics():
     class InterruptedStream(httpx.AsyncByteStream):
         async def __aiter__(self):
-            yield b'{"type":"stderr","text":"partial token=secret"}\n'
+            yield b'{"type":"stderr","text":"partial token=sk_test_abcdefghijklmnop"}\n'
             raise httpx.ReadError("synthetic transport failure")
 
         async def aclose(self):
@@ -453,7 +474,7 @@ async def test_post_dispatch_transport_failure_keeps_partial_sanitized_diagnosti
     assert report.outcome == "execution_uncertain"
     assert not report.completion_observed
     assert "partial" in report.diagnostics.stderr
-    assert "secret" not in report.diagnostics.stderr
+    assert "sk_test_abcdefghijklmnop" not in report.diagnostics.stderr
 
 
 @pytest.mark.asyncio

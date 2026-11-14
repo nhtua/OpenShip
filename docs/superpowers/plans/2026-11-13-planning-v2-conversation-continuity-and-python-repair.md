@@ -18,7 +18,7 @@
 - Cumulative renewable limits are `base × (1 + approved_continuations)`. Usage/reservations never reset. General Continue does not grant repair attempts.
 - Per-request output limit remains **4,000**; operator/provider absolute token, cost, time, context, policy and authority controls are not renewable.
 - Default repair cycle: **three total automatic execution attempts**, initial plus two corrected attempts. Decision expiry default: **24 hours**.
-- Diagnostics: **256 KiB combined stdout/stderr**, bounded head/tail; failed model envelope **at most 16 KiB**, including references. Sanitize before durable/public/model publication.
+- Diagnostics: **256 KiB maximum combined stdout/stderr**; use pinned Rayloc redaction as best effort before retention/publication. If redaction fails or bounded processing cannot complete, discard diagnostics and mark them unavailable while preserving process completion facts. This does not guarantee detection of every credential. Failed model envelope **at most 16 KiB**, including references.
 - One fixed v6 topology and root namespace `""`; opaque session UUID is the stable thread ID. Epoch, run and fence are not per-turn namespaces.
 - Preserve v1–v5 graphs, decoders, recorded configuration, budgets, decisions and checkpoint meaning. Never edit applied migrations.
 - Retain full admitted context without compaction, summaries, last-N windows or silent clipping. Context overflow persists input and blocks dispatch.
@@ -269,13 +269,13 @@ def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None: ...
 
 **Files:** Create `sandboxes/reports.py`, `diagnostics.py`; modify `sandboxes/client.py`, `contracts.py`, `outputs.py`; test `apps/api/tests/test_python_execution_reports.py`, `test_sandbox_diagnostics.py`.
 
-**Interfaces:** strict `PythonExecutionReportV1` implements spec §9's identity/outcome/completion/diagnostics/findings/evidence fields. Client-owned `PythonProcessObservationV1` has no model-supplied authority fields; backend binds report identity after dispatch. `DiagnosticCapture.feed(stream: Literal["stdout","stderr"], text: str) -> None`; `finish(*, source_name: str) -> SanitizedDiagnostics`; `model_failure_envelope(report: PythonExecutionReportV1) -> bytes`.
+**Interfaces:** strict `PythonExecutionReportV1` implements spec §9's identity/outcome/completion/diagnostics/findings/evidence fields. Client-owned `PythonProcessObservationV1` has no model-supplied authority fields; backend binds report identity after dispatch. `DiagnosticCapture.feed(stream: Literal["stdout","stderr"], text: str) -> None`; async `finish(*, source_name: str) -> SanitizedDiagnostics`; `model_failure_envelope(report: PythonExecutionReportV1) -> bytes`.
 
 - [ ] **1. RED tests:** `test_keyerror_retains_exit_and_traceback` asserts observed completion, exit `1`, `python_exception` and `"KeyError"`; `test_sys_exit_two_is_process_failed` asserts exit `2` without requiring an exception; `test_zero_exit_missing_chart_is_output_invalid` names `"chart.png"`; `test_truncated_diagnostics_do_not_erase_completion` preserves exit certainty.
 - [ ] **2. Verify RED:** `uv run pytest -q tests/test_python_execution_reports.py tests/test_sandbox_diagnostics.py`.
-- [ ] **3. Implement:** streaming bounded head/tail capture capped at `256 * 1024` combined UTF-8 bytes, sanitize known token/credential patterns, unsafe controls/host paths and normalize script line paths. Failed model envelope must serialize to `<= 16 * 1024` bytes with refs and flags. Keep stream carry bounded across frame boundaries; no retained raw copy. Keep the existing separate 2 MiB frame cap; malformed/duplicate/no completion remains uncertainty after possible dispatch. A provider error event alone is not termination.
+- [ ] **3. Implement (user-approved redesign):** pass stdout/stderr separately through pinned `rayloc redact` before retaining/exposing diagnostics. Redaction is best effort; it does not guarantee detection of every credential. Install the verified architecture-specific Rayloc asset into the shared API runtime image, covering production and development targets. Keep transient combined input at or below `256 * 1024` UTF-8 bytes and the separate 2 MiB frame cap. If redaction is unavailable, fails, times out, returns incomplete/oversize data, or a line exceeds its bound, discard all diagnostics and set `diagnostics_available=false` without changing known completion/exit status. Preserve v1-v5 behavior, authorization, and the disabled gate; no migration.
 - [ ] **4. Verify GREEN:** focused tests include chunk-split Unicode, ANSI/OSC sequences, secrets crossing frame/capture boundaries, huge logs with terminal completion, malformed exit types, transport failure before/after dispatch and valid completion followed by output-fetch failure. A file-fetch infrastructure error preserves known process completion while naming unavailable output evidence; it must not fabricate a program exception or rerun it.
-- [ ] **5. Commit:** `feat: retain typed Python failure diagnostics`.
+- [ ] **5. Commit:** `feat: use Rayloc for sandbox diagnostics`.
 
 ### Task 10: Capture immutable source series and monotonic versions
 

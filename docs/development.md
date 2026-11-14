@@ -42,6 +42,24 @@ export DOCKER_HOST=unix:///var/run/docker.sock
 export OPENSHIP_SANDBOX_ENGINE_SOCKET=/var/run/docker.sock
 ```
 
+## Worker diagnostic redactor
+
+The API and worker use `apps/api/Dockerfile`. Its shared runtime stage installs
+Rayloc `2026.11.7` from a Linux musl release asset selected for the target
+architecture (`amd64` or `arm64`) and verifies a pinned SHA-256 digest before
+installing `/usr/local/bin/rayloc`. The executable is root-owned and
+world-executable so the non-root application user can run it. Production and
+development targets inherit the same binary. Keep the version, architecture
+mapping, and digests explicit; do not replace this with an unpinned
+`curl | sh` installation.
+
+Sandbox stdout/stderr are passed separately through `rayloc redact` before
+diagnostics can be retained or exposed. Detection is best effort, not a
+guarantee that every credential is found. If redaction cannot complete safely,
+diagnostic text is discarded and reported unavailable while known process
+completion remains intact. Native workers need Rayloc on `PATH`; if it is
+missing, diagnostics fail closed.
+
 ## Sandbox images for dev
 
 `init-sandbox` generates provider configuration and gateway authentication files;

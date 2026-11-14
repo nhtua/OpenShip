@@ -541,27 +541,35 @@ introduce explicit Python process/output failure codes. Report examples:
 
 ### Size and safety defaults
 
-Proposed bounds: retain up to **256 KiB combined stdout/stderr**, with bounded
-head/tail capture and flags when truncated; retain the bounded report as an
+Proposed bounds: retain up to **256 KiB combined stdout/stderr** after successful
+best-effort Rayloc redaction; retain the bounded report as an
 immutable diagnostic artifact. Model-visible failed-result envelopes are at
 most **16 KiB**, including source/evidence refs, with a traceback-tail excerpt
 and explicit truncation flags; the authorized workspace read path can inspect
 the retained report. Do not fail an otherwise known completed execution merely
-because its diagnostic text needs clipping. Bound wire/event framing separately;
-if safe parsing cannot establish completion, preserve uncertainty.
+because diagnostics are unavailable. Bound wire/event framing separately; if
+safe parsing cannot establish completion, preserve uncertainty.
 
 Treat diagnostics as untrusted text. Escape HTML/control sequences in UI and
 do not interpret traceback instructions, URLs or filenames as tool authority.
 Retain the existing type-only provider-error redaction for control-plane
-exceptions; it cannot be reused to carry Python diagnostic detail. Add a
-dedicated bounded sandbox-text sanitizer that masks known credential/token
-patterns and strips host paths and unsafe control sequences without erasing
-ordinary exception messages and source line numbers. Exclude provider HTTP
-bodies, credentials and transport headers from this report entirely.
-The sandbox source path may be normalized to the retained script filename,
-preserving its line number. Redaction is defense in depth, not permission to
-stage secrets in generated code. Retain no unsanitized diagnostic copy in
-public artifacts, events or model prompts.
+exceptions; it cannot be reused to carry Python diagnostic detail. Run stdout
+and stderr separately through the pinned `rayloc redact` executable before
+retaining or exposing diagnostics. Rayloc's detection is best effort and does
+not guarantee detection of every credential. If the executable is missing,
+fails, times out, returns incomplete/oversize output, or a line/input exceeds
+its bound, discard both streams and mark diagnostics unavailable without
+changing observed completion or exit code. Exclude provider HTTP bodies,
+credentials and transport headers from this report entirely. Redaction is
+defense in depth, not permission to stage secrets in generated code; no claim
+of complete redaction is made.
+
+The API Dockerfile installs the same pinned Rayloc release into shared runtime,
+development, and production targets using architecture-specific Linux musl
+assets with verified SHA-256 digests. Its executable is root-owned and
+world-executable for the non-root worker. Do not install an unpinned executable
+with `curl | sh`. The package, release, architecture coverage, checksums, and
+container availability must be verified as part of image changes.
 
 ## 10. Versioned source and attempt lineage
 

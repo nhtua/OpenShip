@@ -286,3 +286,95 @@ production consumer exists in the current catalog/handler wiring, so typed
 reports remain unused by production v1–v5 callers. No end-to-end v6 claim,
 whole-suite claim, schema change, migration, paid call or live provider call is
 made. Round 3 is committed locally only; it was not pushed or merged.
+
+## User-approved Rayloc redesign
+
+The three custom-sanitizer rounds above are historical; their parser,
+credential/path/control detection, and claims of sanitizer completeness have
+been removed/superseded. This implementation follows the explicit redesign:
+Rayloc redaction is best effort and is not a guarantee that every credential is
+detected. No claim of complete redaction is made.
+
+### Implementation
+
+- Added bounded `DiagnosticCapture` input (256 KiB combined UTF-8) and a 64 KiB
+  per-line limit. Stdout/stderr are processed in separate `rayloc redact`
+  invocations, preserving stream identity. Input and Rayloc output are bounded;
+  oversize input/line/output discards both streams.
+- Rayloc exit 0 means no finding; 1 means findings/redactions; any other status,
+  missing executable, I/O error or two-second timeout returns
+  `diagnostics_available=false` with empty diagnostic strings. Rayloc stderr
+  and error details are discarded; unredacted bytes are never logged.
+- Redaction uses asynchronous pipe I/O. It kills/reaps Rayloc on timeout,
+  cancellation or oversized output. Capture buffers are cleared on completion,
+  failure and cancellation. A final unterminated line is submitted for
+  redaction. Completion/exit code are recorded before awaiting redaction, so
+  redaction failure does not erase known process completion.
+- Added `diagnostics_available` to execution results, process observations,
+  reports and model envelopes. Legacy caller selection and oversized-log
+  behavior remain unchanged. No authorization/credential-injection boundary,
+  feature gate, migration, or v1-v5 tool mapping was changed.
+- Added pinned Rayloc installation to the common `apps/api/Dockerfile` runtime
+  stage. Production and development targets inherit it. The build fetches
+  version `2026.11.7`, verifies the architecture-specific tarball SHA-256,
+  installs `/usr/local/bin/rayloc` mode `0755`, owned by root, and checks the
+  executable version. No unpinned `curl | sh` is used.
+- Updated Task 9's brief, implementation plan, design spec, and development
+  guide to describe fail-closed unavailability and best-effort limitations.
+  Added ClamAV output scanning as an explicitly unapproved **Proposal** in
+  `docs/ideas.md`; no ClamAV dependency or scanner was added.
+
+### RED and verification evidence
+
+- Initial replacement sanitizer-contract tests were run before implementation:
+  `uv run pytest -q tests/test_sandbox_diagnostics.py` — **8 failed** with the
+  expected missing `rayloc_executable` constructor argument.
+- Final focused regression command, from `apps/api`:
+  `uv run pytest -q tests/test_sandbox_diagnostics.py tests/test_python_execution_reports.py tests/sandboxes/test_client.py tests/sandboxes/test_tool.py tests/sandboxes/test_python_tool.py`
+  — **168 passed**, one pre-existing SQLAlchemy deprecation warning.
+- Final full sandbox directory lane, from `apps/api`:
+  `uv run pytest -q tests/test_sandbox_diagnostics.py tests/test_python_execution_reports.py tests/sandboxes`
+  — **223 passed**, one pre-existing SQLAlchemy deprecation warning.
+- Ruff:
+  `uv run ruff check src/openship/sandboxes/diagnostics.py src/openship/sandboxes/client.py src/openship/sandboxes/contracts.py src/openship/sandboxes/reports.py tests/test_sandbox_diagnostics.py tests/test_python_execution_reports.py tests/sandboxes/test_client.py`
+  — **All checks passed**. `git diff --check` passed.
+- Pinned binary verification used the `x86_64-unknown-linux-musl` release asset
+  for Rayloc `2026.11.7`. The published SHA-256 and downloaded tarball SHA-256
+  both match
+  `31f83e7ad5809f24c5876973101dbb4899284c51844353b5f8283bcb9aaa7a76`.
+  The pinned binary detected a synthetic Stripe-format token and redacted it;
+  the unterminated-final-line test also passed:
+  `PATH="/tmp/rayloc-2026.11.7/rayloc-2026.11.7-x86_64-unknown-linux-musl:$PATH" uv run pytest -q tests/test_sandbox_diagnostics.py::test_installed_rayloc_detects_synthetic_credential_when_available tests/test_sandbox_diagnostics.py::test_installed_rayloc_redacts_unterminated_final_line_when_available`
+  — **2 passed**.
+- Published Linux musl asset pins:
+  - `amd64` / `x86_64`: SHA-256
+    `31f83e7ad5809f24c5876973101dbb4899284c51844353b5f8283bcb9aaa7a76`.
+  - `arm64` / `aarch64`: SHA-256
+    `72859ce6dad85e2dc882e244e08ac3a3375284f3a8696896637ac20dbdccae8c`.
+- Isolated image builds (no containers started/replaced, no Dev Stack change):
+  `docker build --platform linux/amd64 --target production -t openship-task9-api:production .`,
+  `docker build --platform linux/amd64 --target development -t openship-task9-api:development .`,
+  and
+  `docker build --platform linux/arm64 --target production -t openship-task9-api:production-arm64 .`
+  all completed successfully. Non-root UID 1000 ran Rayloc in production/amd64,
+  development/amd64 and production/arm64. The production/amd64 and
+  production/arm64 images both detected/redacted the synthetic credential;
+  all three reported Rayloc `2026.11.7`, root owner, mode `0755`.
+
+### Remaining risks and open work
+
+- Rayloc's detection remains best effort; credentials it does not recognize
+  can remain in successful redactor output. This implementation makes no
+  universal secret-detection claim.
+- Lines above 64 KiB and combined input above 256 KiB discard all diagnostics,
+  not just the oversized portion. Known completion/exit remains available.
+- Host-path normalization and custom control/ANSI hardening are not retained;
+  this follows the user-approved redesign and remains future work. HTML/text
+  handling in consumers remains a separate boundary.
+- The locally installed `rayloc 2026.10.29` was not treated as equivalent to
+  the pinned release. The pinned binary and both image architecture assets
+  were separately verified.
+- Task 8 remains open. There is still no authorized v6 production typed-report
+  consumer; v6 remains gated off. Task 11 owns durable failed-report
+  publication. No schema migration, live container mutation, Dev Stack
+  recreation, live/paid provider call, or production deployment was performed.
