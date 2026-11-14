@@ -74,7 +74,7 @@ def encode_python_report(report: PythonExecutionReportV1) -> str:
     else:
         invalid = False
     if invalid:
-        raise ValueError("invalid Python execution report")
+        raise ValueError("invalid Python execution report") from None
     return encoded
 
 
@@ -97,5 +97,5 @@ def decode_python_report(encoded: str) -> PythonExecutionReportV1:
     else:
         invalid = False
     if invalid:
-        raise ValueError("invalid Python execution report")
+        raise ValueError("invalid Python execution report") from None
     return report

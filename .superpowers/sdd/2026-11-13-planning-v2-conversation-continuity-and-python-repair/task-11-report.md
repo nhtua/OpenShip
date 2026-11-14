@@ -156,3 +156,50 @@ Open risk: syntactically valid but externally supplied task/evidence identity
 strings remain untrusted by the codec alone. No durable publisher is wired,
 so this is an explicit production publication gate, not an assertion that the
 codec sanitized or authorized those values.
+
+## Fix round 3 — ambient exception context
+
+RED independently reproduced both codec functions called from inside a
+caller-owned `except` containing `RAW_SECRET=ambient-synthetic-value`. Python
+attached the ambient exception as the sanitized error's `__context__`; because
+the error was raised without suppression, its formatted traceback included
+that caller exception. The previous round's statement that the API error had
+no context was therefore too broad.
+
+The public sanitized `ValueError` is now raised with `from None` after the
+inner validation/serialization handler has exited. This hides ambient
+exception context from the formatted traceback and keeps codec-internal
+validation exceptions out of the exception chain. It does **not** erase
+Python's ambient `__context__` reference: callers can still inspect it
+programmatically. No caller exception state or global warning behavior is
+changed. Callers/loggers must not traverse ambient exception chains that may
+contain sensitive values; future production integration needs safe logging at
+its own exception boundary. A separate non-raising API was not necessary for
+this isolated codec.
+
+Tests distinguish these cases: without an ambient exception, invalid encode
+and decode exceptions have no sensitive internal cause/context; under an
+ambient `except`, `__context__` is the original caller exception, suppression
+is enabled, and the formatted codec traceback excludes its sentinel. The
+invalid copied-model encode emits no Pydantic warning; warning capture stays
+local to the test/serialization call.
+
+### Exact RED/GREEN and verification
+
+- RED, from `apps/api`:
+  `uv run pytest -q tests/test_python_failed_publication.py::test_codec_error_suppresses_but_does_not_erase_ambient_context`
+  — **2 failed**: both functions retained caller context without suppressing
+  formatted traceback output.
+- GREEN regression command, from `apps/api`:
+  `uv run pytest -q tests/test_python_failed_publication.py::test_codec_error_suppresses_but_does_not_erase_ambient_context tests/test_python_failed_publication.py::test_encode_invalid_copied_report_never_warns_or_retains_secret tests/test_python_failed_publication.py::test_invalid_input_errors_do_not_expose_payload_or_chain`
+  — **6 passed**, one pre-existing SQLAlchemy deprecation warning.
+- Final focused lane, from `apps/api`:
+  `uv run pytest -q tests/test_python_failed_publication.py tests/test_python_execution_reports.py tests/test_sandbox_diagnostics.py tests/sandboxes/test_client.py tests/sandboxes/test_tool.py tests/sandboxes/test_python_tool.py`
+  — **202 passed**, one pre-existing SQLAlchemy deprecation warning.
+- `uv run ruff check src/openship/execution/python_publication.py tests/test_python_failed_publication.py`
+  — **All checks passed**; `git diff --check` — **clean**.
+- Normal commit hooks — pending commit.
+
+The full suite remains unqualified: previously recorded 2399 passed, 143
+skipped, 3 failed, and 60 errors. Identity/reference provenance remains an
+open production publication gate as documented above.

@@ -1,4 +1,5 @@
 import json
+import sys
 import traceback
 from uuid import uuid4
 
@@ -78,6 +79,34 @@ def test_encode_invalid_copied_report_never_warns_or_retains_secret(recwarn):
 
     assert not recwarn
     _assert_secret_absent_from_exception_graph(failure.value, secret)
+
+
+@pytest.mark.parametrize("codec", ["encode", "decode"])
+def test_codec_error_suppresses_but_does_not_erase_ambient_context(codec, recwarn):
+    secret = "RAW_SECRET=ambient-synthetic-value"
+    ambient = RuntimeError(secret)
+    invalid_report = _failed_report().model_copy(update={"exit_code": secret})
+    invalid_payload = '{"schema_version":1,"sentinel":"' + secret + '"}'
+    if codec == "encode":
+        def operation():
+            return encode_python_report(invalid_report)
+    else:
+        def operation():
+            return decode_python_report(invalid_payload)
+
+    try:
+        raise ambient
+    except RuntimeError:
+        caller_exception = sys.exception()
+        with pytest.raises(ValueError, match="invalid Python execution report") as failure:
+            operation()
+        assert failure.value.__context__ is caller_exception
+        assert failure.value.__suppress_context__
+        assert secret not in repr(failure.value.args)
+        assert secret not in "".join(traceback.format_exception(failure.value))
+        assert sys.exception() is caller_exception
+
+    assert not recwarn
 
 
 def _assert_secret_absent_from_exception_graph(error, secret):
