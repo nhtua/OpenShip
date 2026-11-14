@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import runpy
 import subprocess
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -938,12 +943,72 @@ format = %(message)s
             ),
             {"series": standalone_series_id, "task": task_id},
         )
-    refused_mapping_downgrade = alembic("downgrade", "planning041")
-    assert refused_mapping_downgrade.returncode != 0
-    assert "mapping" in refused_mapping_downgrade.stderr.lower()
+    migration_downgrade = runpy.run_path(
+        str(api_root / "alembic/versions/042_harden_python_source_lineage.py")
+    )["downgrade"]
+    preflight_entered = Event()
+    release_preflight = Event()
+    insert_reached_sql = Event()
+    allow_insert_sql = Event()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def pause_preflight(_connection, _cursor, statement, _parameters, _context, _many):
+        if "SELECT COUNT(*) FROM python_source_series series" in statement:
+            preflight_entered.set()
+            assert release_preflight.wait(timeout=10)
+        if "INSERT INTO python_source_series" in statement:
+            insert_reached_sql.set()
+            assert allow_insert_sql.wait(timeout=10)
+
+    def downgrade():
+        try:
+            with (
+                engine.connect() as connection,
+                connection.begin(),
+                Operations.context(MigrationContext.configure(connection)),
+            ):
+                migration_downgrade()
+        except RuntimeError as exc:
+            return str(exc)
+        return None
+
+    concurrent_series_id = str(uuid.uuid4())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        downgrade_result = pool.submit(downgrade)
+        assert preflight_entered.wait(timeout=10)
+
+        def insert_mapping():
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "INSERT INTO python_source_series (series_id, task_id, step_id) "
+                        "VALUES (:series, :task, 'concurrent')"
+                    ),
+                    {"series": concurrent_series_id, "task": task_id},
+                )
+
+        insert_result = pool.submit(insert_mapping)
+        assert insert_reached_sql.wait(timeout=10)
+        allow_insert_sql.set()
+        with pytest.raises(TimeoutError):
+            insert_result.result(timeout=0.2)
+        release_preflight.set()
+        assert "source series mappings" in downgrade_result.result(timeout=10)
+        insert_result.result(timeout=10)
+
     with engine.connect() as connection:
         assert connection.execute(
-            text("SELECT COUNT(*) FROM python_source_series WHERE series_id=:series"),
-            {"series": standalone_series_id},
-        ).scalar_one() == 1
+            text("SELECT version_num FROM alembic_version")
+        ).scalar_one() == "planning042"
+        assert connection.execute(
+            text("SELECT COUNT(*) FROM python_source_series WHERE series_id IN (:one, :two)"),
+            {"one": standalone_series_id, "two": concurrent_series_id},
+        ).scalar_one() == 2
+        assert connection.execute(
+            text(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' "
+                "AND name IN ('ck_python_source_series_immutable_delete', "
+                "'ck_python_source_immutable_delete')"
+            )
+        ).scalar_one() == 2
     engine.dispose()

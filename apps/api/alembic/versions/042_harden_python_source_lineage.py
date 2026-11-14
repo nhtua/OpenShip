@@ -299,6 +299,16 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        bind.exec_driver_sql(
+            "LOCK TABLE python_source_series IN ACCESS EXCLUSIVE MODE"
+        )
+    elif bind.dialect.name == "sqlite":
+        bind.exec_driver_sql("BEGIN IMMEDIATE")
+    else:
+        raise RuntimeError(
+            f"python source lineage downgrade is unsupported on {bind.dialect.name}"
+        )
     unrecoverable_mappings = bind.execute(
         sa.text(
             "SELECT COUNT(*) FROM python_source_series series "

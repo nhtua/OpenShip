@@ -225,3 +225,39 @@ pointers, or complete input references.
   cancellation/attempts during locks remain open race-matrix cases as well.
   Storage retry/reconciliation, Tasks 8 and 9, production wiring, and v6 gate
   qualification remain open.
+
+## Round 5 — serialize downgrade preflight against mapping inserts
+
+- Root cause: the round-4 downgrade preflight was an unlocked read. A concurrent
+  insert could commit a new `python_source_series` row after the count query and
+  before `DROP TABLE`, losing a valid mapping.
+- RED on both dialects: deterministic two-connection tests pause the migration
+  immediately before the preflight query, signal a competing insert at the SQL
+  boundary, and require that insert to remain blocked until the downgrade
+  resolves. Before the lock change, both SQLite and PostgreSQL failed because
+  the insert completed during that pause.
+- The downgrade now obtains its serialization lock before preflight and holds it
+  in the existing migration transaction: PostgreSQL
+  `LOCK TABLE python_source_series IN ACCESS EXCLUSIVE MODE`; SQLite
+  `BEGIN IMMEDIATE`. PostgreSQL transactional DDL and SQLite's immediate
+  transaction are exercised through the actual migration function and
+  `MigrationContext`. On refusal, tests verify Alembic remains at
+  `planning042`, both lineage triggers remain installed, the pre-existing
+  standalone mapping remains, and the waiting insert then commits successfully.
+- GREEN SQLite:
+  `uv run pytest -q tests/test_task_run_bindings.py::test_migration_preserves_v5_rows`
+  — **1 passed**, 1 existing SQLAlchemy deprecation warning. Existing
+  source-backed mapping downgrade/re-upgrade assertions remain in this test.
+- GREEN authorized disposable PostgreSQL, using the requested unmarked
+  integration invocation:
+  `TEST_POSTGRES_URL=<authorized disposable PostgreSQL URL> uv run pytest -q
+  tests/integration/test_task10_migration_postgres.py` — **1 passed**, 1
+  existing SQLAlchemy deprecation warning. The test creates and drops only its
+  unique temporary schema; the supplied URL is not recorded in this report.
+- `uv run ruff check alembic/versions/042_harden_python_source_lineage.py
+  tests/test_task_run_bindings.py
+  tests/integration/test_task10_migration_postgres.py` — **clean**;
+  `git diff --check` — clean.
+- Still open: production capture-path first-mapping/version allocation
+  concurrency and same-operation replay; storage retry/reconciliation; Tasks 8
+  and 9; production wiring; and v6 gate qualification.
