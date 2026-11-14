@@ -164,6 +164,9 @@ pointers, or complete input references.
   **Passed**. The hook emitted no shard counts, so no total is claimed. The
   earlier failed hook run and its `planning041` assertion failure are recorded
   above; the assertion was corrected to `planning042`.
+- Round-3 commit `aaa7570` was created with the normal hook enabled. Observed
+  API Ruff **Passed**, full API Unit Tests **Passed**, and Rayloc staged scan
+  **Passed**; the hook emitted no test shard counts. No hook was skipped.
 - Real authorized disposable PostgreSQL migration upgrade to `planning041`,
   empty-schema downgrade to `planning040`, and re-upgrade to head all exited
   successfully. No production database, live call, deployment, or v6 dispatch
