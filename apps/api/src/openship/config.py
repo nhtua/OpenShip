@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     # gate is enabled, only an explicitly allowlisted provider profile may
     # execute tool-enabled v5 work; an empty list admits none.
     agentic_tasks_enabled: bool = False
+    planning_v2_enabled: bool = False
     agentic_task_profile_ids: str = ""
 
     # Deployment ceiling for agentic generation attempts. It is lowering-only:

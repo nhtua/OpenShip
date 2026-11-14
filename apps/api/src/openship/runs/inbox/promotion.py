@@ -8,6 +8,7 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from ...chat.models import Conversation
+from ...config import settings
 from ...events.service import append_event
 from ...workspace.models import Project
 from ..models import ACTIVE_RUN_STATUSES, Run
@@ -64,13 +65,24 @@ def promote_next_message(db: Session, *, conversation_id: uuid.UUID) -> Run | No
     request = MessageAdmissionRequest.model_validate_json(entry.request_json)
     try:
         with db.begin_nested():
-            run = submit_turn(
-                db,
-                user_id=conv.user_id,
-                conversation_id=str(conv.id),
-                **request.model_dump(),
-                _inbox_entry=entry,
-            )
+            if settings.planning_v2_enabled:
+                from ..sessions.admission import admit_session_input
+
+                run = admit_session_input(
+                    db,
+                    user_id=conv.user_id,
+                    conversation_id=conv.id,
+                    message_id=entry.message_id,
+                    through_sequence=entry.sequence,
+                )
+            else:
+                run = submit_turn(
+                    db,
+                    user_id=conv.user_id,
+                    conversation_id=str(conv.id),
+                    **request.model_dump(),
+                    _inbox_entry=entry,
+                )
             entry.run_id = run.id
             entry.status = "promoted"
             db.flush()

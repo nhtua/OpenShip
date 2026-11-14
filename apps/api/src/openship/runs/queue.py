@@ -16,7 +16,9 @@ from sqlalchemy.orm import Session
 
 from ..chat.models import Conversation
 from ..config import settings
+from ..workspace.models import Project
 from .models import Outbox, Run, RunJob
+from .sessions.models import ConversationSession
 
 
 class ReleaseReason(Enum):
@@ -132,15 +134,44 @@ def _claim_run_exact(
     ):
         return ClaimDecision("disposed", code="identity_mismatch")
 
-    identity = db.query(Run.conversation_id).filter(Run.id == run_id).first()
+    identity = (
+        db.query(Run.conversation_id, Run.project_id, Run.session_id, Run.graph_version)
+        .filter(Run.id == run_id)
+        .first()
+    )
     if identity is None:
         return ClaimDecision("disposed", code="run_missing")
     conversation = (
         db.query(Conversation)
-        .filter(Conversation.id == identity.conversation_id)
+        .filter(
+            Conversation.id == identity.conversation_id,
+            Conversation.project_id == identity.project_id,
+        )
         .with_for_update()
         .first()
     )
+    project = (
+        db.query(Project)
+        .filter(Project.id == identity.project_id)
+        .with_for_update()
+        .first()
+    )
+    session = None
+    if identity.graph_version == 6:
+        if identity.session_id is None:
+            return ClaimDecision("disposed", code="session_missing")
+        session = (
+            db.query(ConversationSession)
+            .filter(
+                ConversationSession.id == identity.session_id,
+                ConversationSession.conversation_id == identity.conversation_id,
+                ConversationSession.project_id == identity.project_id,
+                ConversationSession.status == "active",
+            )
+            .with_for_update()
+            .populate_existing()
+            .one_or_none()
+        )
     run = (
         db.query(Run)
         .filter(Run.id == run_id)
@@ -157,9 +188,11 @@ def _claim_run_exact(
     )
     if (
         conversation is None
+        or project is None
         or run is None
         or job is None
         or row.conversation_id != conversation.id
+        or (identity.graph_version == 6 and session is None)
     ):
         return ClaimDecision("disposed", code="reference_mismatch")
     if (conversation_id is not None and run.conversation_id != conversation_id) or (
@@ -241,9 +274,24 @@ def _claim_run_exact(
     run.fence = fence
     run.status = "running"
     db.flush()
+    claim = Claim(run_id, fence, job.lease_until, worker_id, conversation.user_id)
+    if session is not None:
+        from .sessions.admission import (
+            SessionAdmissionError,
+            acquire_session_owner,
+        )
+
+        try:
+            acquire_session_owner(db, claim=claim)
+        except SessionAdmissionError:
+            run.status = "queued"
+            job.owner_id = None
+            job.lease_until = None
+            db.flush()
+            return ClaimDecision("defer", code="session_busy")
     return ClaimDecision(
         "claimed",
-        claim=Claim(run_id, fence, job.lease_until, worker_id, conversation.user_id),
+        claim=claim,
     )
 
 
@@ -287,6 +335,7 @@ def claim_next(db: Session, worker_id: str, lease_seconds: int | None = None) ->
         .join(Run)
         .filter(and_(
             Run.status == "queued",
+            Run.graph_version != 6,
             or_(
                 RunJob.lease_until.is_(None),
                 RunJob.lease_until < _db_now(),
