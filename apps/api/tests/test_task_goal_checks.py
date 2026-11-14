@@ -172,12 +172,23 @@ def test_multiframe_image_is_unverified():
     output = io.BytesIO()
     Image.new("RGB", (1, 1)).save(
         output,
-        format="GIF",
+        format="PNG",
         save_all=True,
         append_images=[Image.new("RGB", (1, 1), color="red")],
     )
     ref, evidence = binding(output.getvalue())
     check = criterion(ImageStructureCriterion, ref, minimum_width=1, minimum_height=1)
+    result = evaluate_criterion(check, evidence=evidence)
+    assert result.status == "needs_input"
+    assert result.explanation == "multi-frame images are not supported"
+
+
+def test_pillow_decompression_bomb_warning_stays_unverified(monkeypatch):
+    output = io.BytesIO()
+    Image.new("RGB", (2, 3), color="blue").save(output, format="PNG")
+    ref, evidence = binding(output.getvalue())
+    check = criterion(ImageStructureCriterion, ref, minimum_width=1, minimum_height=1)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1)
     assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
 
 
@@ -195,6 +206,29 @@ def test_png_with_valid_chunk_crc_but_corrupt_idat_is_unverified():
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", ihdr)
         + chunk(b"IDAT", b"not a zlib stream")
+        + chunk(b"IEND", b"")
+    )
+    ref, evidence = binding(data)
+    check = criterion(ImageStructureCriterion, ref, minimum_width=1, minimum_height=1)
+    assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
+
+
+def test_png_truncated_adler32_with_valid_chunk_crc_is_unverified():
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        body = kind + payload
+        return (
+            struct.pack(">I", len(payload))
+            + body
+            + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    compressed_scanline = zlib.compress(b"\x00\x00\x00\x00")
+    truncated_stream = compressed_scanline[:-4]
+    data = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", truncated_stream)
         + chunk(b"IEND", b"")
     )
     ref, evidence = binding(data)

@@ -13,6 +13,7 @@ import io
 import json
 import math
 import warnings
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -33,6 +34,9 @@ from .v6_contracts import (
 
 MAX_CSV_ROWS = 1_000_000
 MAX_IMAGE_PIXELS = 16 * 1024 * 1024
+MAX_PNG_CHUNKS = 4096
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_CHANNELS = {0: 1, 2: 3, 4: 2, 6: 4}
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,117 @@ def _json(data: bytes):
         parse_float=reject_overflow_float,
         object_pairs_hook=reject_duplicates,
     )
+
+
+def _strict_png_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Validate a bounded non-interlaced 8-bit PNG stream.
+
+    Pillow's decoder is still used for pixel decoding, but it can tolerate some
+    truncated zlib trailers. This small, byte-bounded gate verifies chunk CRCs
+    and requires a complete zlib stream with exactly the scanline byte count.
+    Other formats and PNG variants outside this deliberately narrow subset are
+    unsupported and must not pass this structural criterion.
+    """
+    if not data.startswith(PNG_SIGNATURE):
+        return None
+
+    offset = len(PNG_SIGNATURE)
+    dimensions = None
+    channels = None
+    idat_started = False
+    idat_ended = False
+    idat_chunks: list[bytes] = []
+    ended = False
+    chunk_count = 0
+
+    while offset < len(data):
+        chunk_count += 1
+        if chunk_count > MAX_PNG_CHUNKS:
+            raise ValueError("PNG exceeds chunk limit")
+        if offset + 12 > len(data):
+            raise ValueError("truncated PNG chunk")
+        length = int.from_bytes(data[offset : offset + 4], "big")
+        kind = data[offset + 4 : offset + 8]
+        payload_start = offset + 8
+        payload_end = payload_start + length
+        chunk_end = payload_end + 4
+        if chunk_end > len(data) or not kind.isalpha():
+            raise ValueError("invalid PNG chunk boundary or type")
+        payload = data[payload_start:payload_end]
+        expected_crc = int.from_bytes(data[payload_end:chunk_end], "big")
+        actual_crc = zlib.crc32(kind)
+        actual_crc = zlib.crc32(payload, actual_crc) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            raise ValueError("PNG chunk checksum mismatch")
+
+        if dimensions is None:
+            if kind != b"IHDR" or length != 13:
+                raise ValueError("PNG must begin with one valid IHDR")
+            width, height, depth, color, compression, filtering, interlace = (
+                int.from_bytes(payload[0:4], "big"),
+                int.from_bytes(payload[4:8], "big"),
+                payload[8],
+                payload[9],
+                payload[10],
+                payload[11],
+                payload[12],
+            )
+            if (
+                not width
+                or not height
+                or depth != 8
+                or color not in PNG_CHANNELS
+                or compression != 0
+                or filtering != 0
+                or interlace != 0
+            ):
+                raise ValueError("unsupported PNG image parameters")
+            dimensions = width, height
+            channels = PNG_CHANNELS[color]
+        elif kind == b"IHDR":
+            raise ValueError("duplicate PNG IHDR")
+        elif kind == b"IDAT":
+            if idat_ended or ended:
+                raise ValueError("nonconsecutive PNG IDAT chunks")
+            idat_started = True
+            idat_chunks.append(payload)
+        elif kind == b"IEND":
+            if length != 0 or not idat_started:
+                raise ValueError("invalid PNG IEND")
+            ended = True
+            offset = chunk_end
+            if offset != len(data):
+                raise ValueError("trailing bytes after PNG IEND")
+            break
+        else:
+            if idat_started:
+                idat_ended = True
+            # Unknown critical chunks can affect image interpretation.
+            if not kind[0] & 0x20:
+                raise ValueError("unsupported critical PNG chunk")
+
+        offset = chunk_end
+
+    if dimensions is None or not ended:
+        raise ValueError("incomplete PNG")
+    width, height = dimensions
+    pixel_count = width * height
+    if pixel_count > MAX_IMAGE_PIXELS:
+        raise ValueError("PNG exceeds pixel limit")
+    stride = width * channels + 1
+    expected_size = stride * height
+    inflater = zlib.decompressobj()
+    scanlines = inflater.decompress(b"".join(idat_chunks), expected_size + 1)
+    if (
+        len(scanlines) != expected_size
+        or not inflater.eof
+        or inflater.unused_data
+        or inflater.unconsumed_tail
+    ):
+        raise ValueError("PNG compressed stream is incomplete or oversized")
+    if any(scanlines[row * stride] > 4 for row in range(height)):
+        raise ValueError("invalid PNG scanline filter")
+    return dimensions
 
 
 def evaluate_criterion(
@@ -176,9 +291,21 @@ def evaluate_criterion(
             )
 
         if isinstance(check, ImageStructureCriterion):
+            png_dimensions = _strict_png_dimensions(data)
+            if png_dimensions is None:
+                return _result(
+                    check,
+                    "needs_input",
+                    "only strictly validated non-interlaced 8-bit PNG is supported",
+                    ref,
+                )
             with warnings.catch_warnings():
                 warnings.simplefilter("error", Image.DecompressionBombWarning)
                 with Image.open(io.BytesIO(data)) as image:
+                    if image.format != "PNG":
+                        return _result(
+                            check, "needs_input", "unsupported image format", ref
+                        )
                     image.verify()
                 with Image.open(io.BytesIO(data)) as image:
                     if image.n_frames != 1:
@@ -189,6 +316,10 @@ def evaluate_criterion(
                             ref,
                         )
                     width, height = image.size
+                    if (width, height) != png_dimensions:
+                        return _result(
+                            check, "needs_input", "PNG dimensions disagree", ref
+                        )
                     if width * height > MAX_IMAGE_PIXELS:
                         return _result(
                             check,
@@ -226,6 +357,7 @@ def evaluate_criterion(
         Image.DecompressionBombError,
         Image.DecompressionBombWarning,
         RecursionError,
+        zlib.error,
     ) as exc:
         return _result(
             check,
