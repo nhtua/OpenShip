@@ -304,8 +304,8 @@ def test_v6_guarded_saver_merges_url_connection_options(monkeypatch):
     connection = SimpleNamespace(close=lambda: None)
     calls = []
 
-    def connect(conninfo):
-        calls.append(conninfo)
+    def connect(conninfo, *, autocommit):
+        calls.append((conninfo, autocommit))
         return connection
 
     class Saver:
@@ -321,7 +321,8 @@ def test_v6_guarded_saver_merges_url_connection_options(monkeypatch):
     with worker._v6_saver_context(session, claim) as saver:
         assert saver.conn is connection
 
-    options = conninfo_to_dict(calls[0])
+    options = conninfo_to_dict(calls[0][0])
+    assert calls[0][1] is True
     assert options["connect_timeout"] == "3"
     assert options["application_name"] == "fixture"
 
@@ -364,7 +365,10 @@ def test_v6_guarded_saver_operation_failure_is_safely_translated(monkeypatch):
     worker.checkpointer = object()
     worker._checkpointer_injected = False
     connection = SimpleNamespace(close=lambda: None)
-    monkeypatch.setattr("psycopg.connect", lambda _conninfo: connection)
+    monkeypatch.setattr(
+        "psycopg.connect",
+        lambda _conninfo, *, autocommit: connection if autocommit else None,
+    )
 
     class Saver:
         def __init__(self, *_args, **_kwargs):

@@ -235,6 +235,31 @@ def test_valid_owner_persists_and_reads_accepted_head(saver, owner_context):
     assert isinstance(saver, GuardedPostgresSaver)
 
 
+def test_worker_context_constructs_autocommit_guarded_saver_and_writes(owner_context):
+    from types import SimpleNamespace
+
+    from src.openship.runs.sessions.checkpointer import GuardedPostgresSaver
+    from src.openship.runs.worker import Worker
+
+    _lane_url, engine, owner, *_ = owner_context
+    worker = Worker.__new__(Worker)
+    worker.engine = engine
+    worker.checkpointer = object()
+    worker._checkpointer_injected = False
+    session = SimpleNamespace(id=owner.session_id, epoch=owner.epoch)
+    claim = SimpleNamespace(run_id=owner.run_id, fence=owner.fence)
+
+    with worker._v6_saver_context(session, claim) as actual:
+        assert isinstance(actual, GuardedPostgresSaver)
+        assert actual.conn.autocommit is True
+        actual.setup()
+        checkpoint = _checkpoint("worker-context")
+        actual.put(_config(owner), checkpoint, {}, {"state": "1"})
+        assert actual.get_tuple(_config(owner)).checkpoint["channel_values"]["state"] == {
+            "value": "worker-context"
+        }
+
+
 def test_put_and_pending_writes_rollback_with_expired_lease(saver, owner_context):
     from src.openship.runs.sessions.checkpointer import OwnershipError
 

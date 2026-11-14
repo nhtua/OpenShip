@@ -355,7 +355,10 @@ class Worker:
             fields.setdefault("application_name", "openship-conversation-v6")
             connection = None
             try:
-                connection = psycopg.connect(make_conninfo(**fields))
+                connection = psycopg.connect(
+                    make_conninfo(**fields),
+                    autocommit=True,
+                )
                 saver = GuardedPostgresSaver(
                     connection,
                     owner=SessionOwner(session.id, session.epoch, claim.run_id, claim.fence),
@@ -474,6 +477,8 @@ class Worker:
 
     def _park_v6_interrupt(self, db, *, claim, run, session) -> None:
         """Durably park the interrupted episode and release its session writer."""
+        from sqlalchemy import func
+
         from .models import RunJob
         from .sessions.admission import release_session_owner
         from .sessions.ownership import SessionOwner
@@ -481,6 +486,14 @@ class Worker:
         job = (
             db.query(RunJob)
             .filter(RunJob.run_id == run.id)
+            .filter(
+                RunJob.lease_until
+                > (
+                    func.clock_timestamp()
+                    if db.get_bind().dialect.name == "postgresql"
+                    else datetime.now(UTC)
+                )
+            )
             .with_for_update()
             .one_or_none()
         )

@@ -757,7 +757,7 @@ def begin_execution_window(
         or job is None
         or not (
             run.kind == "tool"
-            or (run.kind == "chat" and run.graph_version in (2, 3, 4, 5))
+            or (run.kind == "chat" and run.graph_version in (2, 3, 4, 5, 6))
         )
         or run.status != "running"
         or run.fence != claim.fence

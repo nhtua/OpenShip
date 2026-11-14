@@ -129,6 +129,63 @@ def test_worker_parks_v6_interrupt_and_releases_session_claim():
         ).count() == 0
 
 
+def test_worker_refuses_to_park_v6_interrupt_after_lease_expiry():
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.models import RunJob
+    from src.openship.runs.sessions.admission import acquire_session_owner
+    from src.openship.runs.worker import Worker
+
+    with TestSessionLocal() as db:
+        _, _, _, run, claim, session = _v6_identity(db)
+        acquire_session_owner(db, claim=claim)
+        job = db.query(RunJob).filter_by(run_id=run.id).one()
+        job.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
+
+        worker = Worker.__new__(Worker)
+        with pytest.raises(ProviderError) as refused:
+            worker._park_v6_interrupt(db, claim=claim, run=run, session=session)
+
+        assert refused.value.code == "lease_lost"
+        assert run.status == "running"
+        assert session.owner_run_id == run.id
+        assert job.owner_id == claim.worker_id
+
+
+def test_begin_execution_window_accepts_v6_and_rejects_stale_fence():
+    from src.openship.runs.queue import begin_execution_window
+
+    with TestSessionLocal() as db:
+        _, _, _, run, claim, _ = _v6_identity(db)
+
+        window = begin_execution_window(
+            db,
+            claim,
+            deadline_seconds=120,
+            graph_thread_id="stable-session-thread",
+        )
+
+        assert window is not None
+        assert run.execution_started_at is not None
+        assert run.execution_deadline_at is not None
+        assert run.graph_thread_id == "stable-session-thread"
+        db.refresh(run)
+        stale = Claim(
+            run_id=claim.run_id,
+            fence=claim.fence + 1,
+            lease_until=claim.lease_until,
+            worker_id=claim.worker_id,
+        )
+        assert begin_execution_window(
+            db,
+            stale,
+            deadline_seconds=120,
+            graph_thread_id="stale-thread",
+        ) is None
+        db.refresh(run)
+        assert run.graph_thread_id == "stable-session-thread"
+
+
 @pytest.mark.parametrize("terminal_status", ["completed", "failed"])
 @pytest.mark.parametrize("already_archived", [False, True])
 def test_release_owner_after_terminal_status_and_cleared_lease_rejects_stale_token(
