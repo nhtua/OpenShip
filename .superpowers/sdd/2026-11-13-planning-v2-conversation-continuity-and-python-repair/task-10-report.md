@@ -8,10 +8,11 @@ creation. The v6 gate remains unchanged/off.
 ## Changes
 
 - Added `apps/api/alembic/versions/041_python_source_lineage.py` (`planning040`
-  → `planning041`): source-series/version table with task-step/version and
-  originating-operation uniqueness, immutable parent/source identity, exact
-  artifact digest/size/media metadata, and nullable source/diagnostic pointers
-  on attempts.
+  → `planning041`) and `042_harden_python_source_lineage.py`
+  (`planning041` → `planning042`). Migration 042 adds a normalized immutable
+  series identity table, exact series/task/step mapping, complete ready-reference
+  checks, same-series parent guards, and DB-enforced source lineage
+  immutability.
 - Added `apps/api/src/openship/sandboxes/source_versions.py`: strict frozen
   `SourceVersionRef` (with an optional `source_id` extension that preserves
   existing fields), ORM registration, and `capture_source_version`. It verifies
@@ -39,17 +40,27 @@ creation. The v6 gate remains unchanged/off.
   durable-input-reload coverage using a fresh ORM session. Added capture
   mismatch, plan approval, parent chaining, failed-storage retry, and lock-free
   storage-call coverage.
+- Round 2 makes authority lock order explicit: run → job → task → operation.
+  The short reservation and finalization transactions hold the claim locks
+  through commit and perform a final persisted fence/owner/status/lease check
+  against the database clock after flush. PostgreSQL uses `clock_timestamp()`;
+  SQLite uses `julianday('now')`. No storage read or write occurs while these
+  authority locks are held.
 
 ## Compatibility and migration
 
-Migration 041 is additive. New Task 8 reference columns and Task 10 attempt
-pointers are nullable, preserving existing rows. Source-version records enforce
-stable series/version and operation uniqueness, capture-state/reference shape,
-and an exact artifact id/digest/size/media composite foreign key. Downgrade
-refuses to discard source versions, populated attempt pointers, or complete
-input references; populated rollback was verified to preserve the data after
-refusal. Downgrade of populated source lineage remains intentionally
-non-destructive and requires an explicit data migration/retention strategy.
+Migrations 041/042 are additive. New Task 8 reference columns and Task 10
+attempt pointers are nullable, preserving existing rows. `python_source_series`
+enforces a unique mapping in both directions between `series_id` and
+`(task_id, step_id)`; each version references that exact tuple. Version-level
+constraints enforce per-series version uniqueness and exact artifact
+id/digest/size/media integrity. PostgreSQL triggers and SQLite triggers allow
+only the initial `capturing` → `ready` transition, reject mutations/deletes of
+lineage/series identities, and reject cross-series/non-ready parents or
+source/artifact digest mismatch. The stricter ready CHECK explicitly requires
+non-null size and nonnegative size. Downgrade of populated lineage remains
+non-destructive: 041 refuses to discard source rows, populated attempt
+pointers, or complete input references.
 
 ## Test evidence
 
@@ -60,6 +71,14 @@ non-destructive and requires an explicit data migration/retention strategy.
   Storage-stage retry reproduced a tombstoned artifact reservation and failed
   closed on same-operation retry (this remains an explicit gap, not a green
   reconciliation claim).
+- RED (round 2): the migration test upgrades to 041 and directly inserts a
+  ready source with NULL size; 041 accepts it because CHECK UNKNOWN and the
+  composite FK's NULL component do not reject the row. Migration 042 then
+  refuses to harden this incompatible populated schema. Separately, the first
+  series constraint rejected a valid v2 chain because versions share a
+  `series_id`; the initial SQLite composite-FK-only test also accepted a
+  cross-mapping insert when SQLite FK enforcement was off. The final design
+  uses a normalized series table and SQLite triggers in addition to the PG FK.
 - GREEN: `uv run pytest -q tests/test_python_source_versions.py
   tests/test_task_input_bindings.py tests/sandboxes/test_python_tool.py
   tests/test_task_run_bindings.py::test_migration_preserves_v5_rows` — **25
@@ -71,22 +90,45 @@ non-destructive and requires an explicit data migration/retention strategy.
   covered existing input rows, concurrent unique version allocation, populated
   source/attempt/reference pointers, and refusal to downgrade while preserving
   data. The test drops only its uniquely named disposable schema.
-- Populated SQLite upgrade, existing input preservation, and populated
-  downgrade refusal: `uv run pytest -q
+- Populated SQLite upgrade, existing input preservation, populated 042→041
+  downgrade with source values preserved, and 041→040 refusal:
+  `uv run pytest -q
   tests/test_task_run_bindings.py::test_migration_preserves_v5_rows` — **1
   passed**, 1 existing SQLAlchemy deprecation warning.
-- `uv run ruff check` on scoped changed Python files — **clean** after import
-  ordering correction; `git diff --check` — clean.
+- Round-2 focused run:
+  `uv run pytest -q tests/test_python_source_versions.py
+  tests/test_task_input_bindings.py tests/sandboxes/test_python_tool.py
+  tests/test_task_run_bindings.py::test_migration_preserves_v5_rows` — **25
+  passed**, 1 existing SQLAlchemy deprecation warning. This includes populated
+  SQLite direct SQL attempts for nullable ready size, mismatched source digest,
+  alternate series mapping, cross-scope parent, and lineage/series mutation.
+- Round-2 PostgreSQL run:
+  `TEST_POSTGRES_URL=<authorized disposable PostgreSQL URL> uv run pytest -q
+  tests/integration/test_task10_migration_postgres.py` — **1 passed**, 1
+  existing SQLAlchemy deprecation warning. The isolated schema demonstrates
+  041's NULL-size acceptance, verifies 042 refuses that bad populated state,
+  removes only that disposable test row, then upgrades through head. It tests
+  the direct-SQL invariants plus two-connection stale-owner and cancellation
+  races at both reservation and finalization. Separate expiry cases let the
+  database lease lapse after reservation/finalization SQL, then verify the
+  final DB-clock check rejects and rolls back lineage changes. It also verifies a
+  populated 042→041 downgrade preserves source values and that 041→040 refuses
+  to discard lineage and pointers. These PostgreSQL cases—not SQLite—are the
+  fencing evidence.
+- `uv run ruff check` on scoped changed Python files — **clean**; `git diff
+  --check` — clean.
 - First commit-hook full API lane (8 shards): **2,342 passed, 1 skipped,
   1 failed**. The exact failure was
   `tests/test_task_state.py::test_upgrade_keeps_old_history_without_fabricating_tasks`,
   which expected the migration head to be `planning040`; updated the assertion
   to `planning041` and verified that test individually (**1 passed**). This is
   the pre-correction full-lane result.
-- Final normal commit-hook retry: API Ruff **Passed**, API Unit Tests
-  (full-lane hook) **Passed**, and Rayloc staged secret scan **Passed**. The
-  successful hook output did not include shard counts, so no pass total is
-  inferred here.
+- The normal commit-hook attempt failed the API unit-test lane after 2,342
+  passed, 1 skipped, and 1 failed because
+  `tests/test_task_state.py::test_upgrade_keeps_old_history_without_fabricating_tasks`
+  still expected `planning041` after migration 042 was added. Updated the
+  assertion to `planning042`; the test passes individually (**1 passed**).
+  A fresh full normal hook retry is pending; no full-lane success is claimed.
 - Real authorized disposable PostgreSQL migration upgrade to `planning041`,
   empty-schema downgrade to `planning040`, and re-upgrade to head all exited
   successfully. No production database, live call, deployment, or v6 dispatch
@@ -101,10 +143,10 @@ non-destructive and requires an explicit data migration/retention strategy.
 - **Task 9 remains OPEN.** The Rayloc portion was reviewed, but production v6
   typed-report consumption is still absent.
 - Task 10 acceptance still lacks integrated repair-v2 lineage, explicit
-  authorized source reuse, complete cross-scope adversarial parent coverage,
-  and production attempt source-pointer wiring. The concurrency check verifies
-  the database uniqueness backstop; it does not qualify the full application
-  allocation race. Storage-stage failure currently tombstones the artifact
+  authorized source reuse, full application allocation-path concurrency
+  qualification, and production attempt source-pointer wiring. The direct SQL
+  parent tests prove DB same-series/task/step/ready checks but do not establish
+  all higher-level repair authority. Storage-stage failure currently tombstones the artifact
   reservation, and retry of the same operation fails closed rather than
   reconciling it. Post-publication crash/reconciliation and operational cleanup
   qualification remain open.

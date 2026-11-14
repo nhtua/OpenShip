@@ -16,6 +16,7 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 
@@ -33,6 +34,30 @@ class SourceVersionRef(BaseModel):
     originating_operation_id: UUID
     reason_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     source_id: UUID | None = None
+
+
+class SourceSeries(Base):
+    """Immutable one-to-one identity between a task step and its source series."""
+
+    __tablename__ = "python_source_series"
+
+    series_id = Column(PGUUID(as_uuid=True), primary_key=True)
+    task_id = Column(
+        PGUUID(as_uuid=True),
+        ForeignKey("task_records.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    step_id = Column(String(64), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "task_id", "step_id", name="uq_python_source_series_task_step"
+        ),
+        UniqueConstraint(
+            "series_id", "task_id", "step_id",
+            name="uq_python_source_series_scoped_identity",
+        ),
+    )
 
 
 class SourceVersion(Base):
@@ -82,6 +107,16 @@ class SourceVersion(Base):
             ondelete="RESTRICT",
             name="fk_python_source_versions_exact_artifact",
         ),
+        ForeignKeyConstraint(
+            ["series_id", "task_id", "step_id"],
+            [
+                "python_source_series.series_id",
+                "python_source_series.task_id",
+                "python_source_series.step_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_python_source_versions_series_identity",
+        ),
         UniqueConstraint(
             "task_id",
             "step_id",
@@ -108,8 +143,9 @@ class SourceVersion(Base):
             "AND artifact_sha256 IS NULL AND artifact_size_bytes IS NULL "
             "AND artifact_media_type IS NULL) OR "
             "(capture_state = 'ready' AND artifact_id IS NOT NULL "
-            "AND artifact_sha256 IS NOT NULL AND artifact_size_bytes >= 0 "
-            "AND artifact_media_type IS NOT NULL)",
+            "AND artifact_sha256 IS NOT NULL AND artifact_size_bytes IS NOT NULL "
+            "AND artifact_size_bytes >= 0 AND artifact_media_type IS NOT NULL "
+            "AND source_sha256 = artifact_sha256)",
             name="ck_python_source_versions_artifact_shape",
         ),
         CheckConstraint(
@@ -125,6 +161,38 @@ class SourceVersion(Base):
 
 
 _SERIES_NAMESPACE = uuid.UUID("84803903-0644-4282-8b7f-4881fbc48c88")
+
+
+def _assert_capture_claim_live_at_db_clock(db, claim) -> None:
+    """Recheck the locked run/job fence against the database wall clock."""
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        lease_predicate = "job.lease_until > clock_timestamp()"
+    elif dialect == "sqlite":
+        lease_predicate = "julianday(job.lease_until) > julianday('now')"
+    else:
+        raise RuntimeError(
+            f"database-clock capture fencing is unsupported on {dialect}"
+        )
+    run_id = claim.run_id if dialect == "postgresql" else claim.run_id.hex
+    live = db.execute(
+        text(
+            "SELECT 1 FROM runs run JOIN run_jobs job ON job.run_id=run.id "
+            f"WHERE run.id=:run_id AND run.status='running' "
+            "AND run.fence=:fence AND job.fence=:fence "
+            f"AND job.owner_id=:worker_id AND {lease_predicate}"
+        ),
+        {"run_id": run_id, "fence": claim.fence, "worker_id": claim.worker_id},
+    ).first()
+    if live is None:
+        raise ValueError("live run claim expired or changed before source-lineage commit")
+
+
+def _lock_capture_claim(db, claim):
+    """Lock run then job in the shared execution authority order."""
+    from ..execution.admission import require_live_claim
+
+    return require_live_claim(db, claim, lock=True)
 
 
 def capture_source_version(
@@ -170,7 +238,13 @@ def capture_source_version(
     series_id = uuid.uuid5(_SERIES_NAMESPACE, f"{task_id}:{step_id}")
 
     def validate(db, *, lock_task: bool, lock_operation: bool):
-        run = require_live_claim(db, claim, lock=False)
+        # Global lock order is run -> job -> task -> operation. These authority
+        # locks remain held through the caller's short reservation/final commit.
+        run = (
+            _lock_capture_claim(db, claim)
+            if lock_task or lock_operation
+            else require_live_claim(db, claim, lock=False)
+        )
         task_query = db.query(TaskRecord).filter_by(id=task_id)
         if lock_task:
             task_query = task_query.with_for_update()
@@ -312,6 +386,23 @@ def capture_source_version(
                     latest is not None and latest.capture_state != "ready"
                 ):
                     raise ValueError("source series changed during version allocation")
+                series_row = db.query(SourceSeries).filter_by(
+                    series_id=series_id
+                ).first()
+                if series_row is None:
+                    db.add(
+                        SourceSeries(
+                            series_id=series_id,
+                            task_id=task_id,
+                            step_id=step_id,
+                        )
+                    )
+                    db.flush()
+                elif (
+                    series_row.task_id != task_id
+                    or series_row.step_id != step_id
+                ):
+                    raise ValueError("source series identity conflicts with its task step")
                 row = SourceVersion(
                     series_id=series_id,
                     task_id=task_id,
@@ -336,6 +427,8 @@ def capture_source_version(
                 ):
                     raise ValueError("operation replay conflicts with source reservation")
                 source_version_id = existing.id
+            db.flush()
+            _assert_capture_claim_live_at_db_clock(db, claim)
             db.commit()
 
     # Storage calls occur after allocation transactions have closed. If the
@@ -365,6 +458,8 @@ def capture_source_version(
                 or row.artifact_media_type != artifact.media_type
             ):
                 raise ValueError("operation replay conflicts with ready source reference")
+            db.flush()
+            _assert_capture_claim_live_at_db_clock(db, claim)
             db.commit()
             return _ready_reference(row)
         if row.capture_state != "capturing":
@@ -394,6 +489,8 @@ def capture_source_version(
         row.artifact_size_bytes = artifact.size_bytes
         row.artifact_media_type = artifact.media_type
         row.capture_state = "ready"
+        db.flush()
+        _assert_capture_claim_live_at_db_clock(db, claim)
         db.commit()
         return _ready_reference(row)
 

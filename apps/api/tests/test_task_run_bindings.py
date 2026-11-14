@@ -647,6 +647,13 @@ format = %(message)s
         ).one() == (None, None, None)
         connection.execute(
             text(
+                "INSERT INTO python_source_series (series_id, task_id, step_id) "
+                "VALUES (:series, :task, 'inspect')"
+            ),
+            {"series": series_id, "task": task_id},
+        )
+        connection.execute(
+            text(
                 "INSERT INTO python_source_versions "
                 "(id, series_id, task_id, step_id, version, source_sha256, capture_state, "
                 "artifact_id, artifact_sha256, artifact_size_bytes, artifact_media_type, "
@@ -684,6 +691,157 @@ format = %(message)s
             {"artifact": artifact_id},
         )
 
+    def insert_source_candidate(
+        *,
+        source_task=task_id,
+        step="inspect",
+        version=2,
+        series=series_id,
+        source_hash=source_digest,
+        artifact_hash=source_digest,
+        artifact_size=8,
+        parent=None,
+    ):
+        candidate_id = str(uuid.uuid4())
+        candidate_operation = str(uuid.uuid4())
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO tool_operations "
+                    "(id, run_id, project_id, conversation_id, principal_id, logical_call_id, "
+                    "capability_id, capability_version, manifest_digest, arguments_json, "
+                    "arguments_digest, request_digest, input_artifact_refs, configuration_revision, "
+                    "execution_bundle_digest, status, output_artifact_ids) "
+                    "VALUES (:id, :run, :project, :conversation, :user, :call, 'python_execute', "
+                    "'1.0.0', :digest, '{}', :digest, :digest, '[]', '1', :digest, "
+                    "'running', '[]')"
+                ),
+                {
+                    "id": candidate_operation,
+                    "run": run_id,
+                    "project": project_id,
+                    "conversation": conversation_id,
+                    "user": user_id,
+                    "call": f"sqlite-source-{candidate_id}",
+                    "digest": "c" * 64,
+                },
+            )
+            if connection.execute(
+                text("SELECT 1 FROM python_source_series WHERE series_id=:series"),
+                {"series": series},
+            ).first() is None:
+                connection.execute(
+                    text(
+                        "INSERT INTO python_source_series "
+                        "(series_id, task_id, step_id) VALUES (:series, :task, :step)"
+                    ),
+                    {"series": series, "task": source_task, "step": step},
+                )
+            connection.execute(
+                text(
+                    "INSERT INTO python_source_versions "
+                    "(id, series_id, task_id, step_id, version, source_sha256, capture_state, "
+                    "artifact_id, artifact_sha256, artifact_size_bytes, artifact_media_type, "
+                    "parent_source_id, originating_operation_id, reason_digest) "
+                    "VALUES (:id, :series, :task, :step, :version, :source_hash, 'ready', "
+                    ":artifact, :artifact_hash, :size, 'text/plain', :parent, :operation, :reason)"
+                ),
+                {
+                    "id": candidate_id,
+                    "series": series,
+                    "task": source_task,
+                    "step": step,
+                    "version": version,
+                    "source_hash": source_hash,
+                    "artifact": artifact_id,
+                    "artifact_hash": artifact_hash,
+                    "size": artifact_size,
+                    "parent": parent,
+                    "operation": candidate_operation,
+                    "reason": "c" * 64,
+                },
+            )
+
+    with pytest.raises(IntegrityError):
+        insert_source_candidate(artifact_size=None)
+    with pytest.raises(IntegrityError):
+        insert_source_candidate(source_hash="f" * 64)
+    with pytest.raises(IntegrityError):
+        insert_source_candidate(series=str(uuid.uuid4()))
+    with pytest.raises(IntegrityError):
+        insert_source_candidate(step="other-step", version=2)
+    other_run_id, other_task_id = str(uuid.uuid4()), str(uuid.uuid4())
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO runs (id, conversation_id, project_id, status) "
+                "VALUES (:id, :conversation, :project, 'completed')"
+            ),
+            {
+                "id": other_run_id,
+                "conversation": conversation_id,
+                "project": project_id,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO task_records "
+                "(id, run_id, project_id, conversation_id, initiator_id) "
+                "VALUES (:id, :run, :project, :conversation, :user)"
+            ),
+            {
+                "id": other_task_id,
+                "run": other_run_id,
+                "project": project_id,
+                "conversation": conversation_id,
+                "user": user_id,
+            },
+        )
+    with pytest.raises(IntegrityError):
+        insert_source_candidate(
+            source_task=other_task_id,
+            step="other-step",
+            version=1,
+            series=str(uuid.uuid4()),
+            parent=source_id,
+        )
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(
+            text("UPDATE python_source_versions SET reason_digest=:reason WHERE id=:id"),
+            {"reason": "d" * 64, "id": source_id},
+        )
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(
+            text("DELETE FROM python_source_versions WHERE id=:id"),
+            {"id": source_id},
+        )
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(
+            text("UPDATE python_source_series SET step_id='changed' WHERE series_id=:id"),
+            {"id": series_id},
+        )
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(
+            text("DELETE FROM python_source_series WHERE series_id=:id"),
+            {"id": series_id},
+        )
+
+    hardened_downgrade = alembic("downgrade", "planning041")
+    assert hardened_downgrade.returncode == 0, hardened_downgrade.stderr
+    with engine.connect() as connection:
+        assert connection.execute(
+            text(
+                "SELECT id, series_id, task_id, step_id, artifact_size_bytes "
+                "FROM python_source_versions WHERE id=:id"
+            ),
+            {"id": source_id},
+        ).one() == (
+            source_id,
+            series_id,
+            task_id,
+            "inspect",
+            8,
+        )
     refused = alembic("downgrade", "planning040")
     assert refused.returncode != 0
     assert "refusing to downgrade" in refused.stderr.lower()
