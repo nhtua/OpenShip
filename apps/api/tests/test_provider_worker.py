@@ -339,7 +339,8 @@ def test_v6_guarded_saver_connection_failure_is_safely_translated(monkeypatch):
     worker.checkpointer = object()
     worker._checkpointer_injected = False
 
-    def connect(_conninfo):
+    def connect(_conninfo, *, autocommit=True):
+        assert autocommit is True
         raise OSError("failed to connect using credential-marker")
 
     monkeypatch.setattr("psycopg.connect", connect)

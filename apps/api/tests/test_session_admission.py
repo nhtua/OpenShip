@@ -186,6 +186,35 @@ def test_begin_execution_window_accepts_v6_and_rejects_stale_fence():
         assert run.graph_thread_id == "stable-session-thread"
 
 
+@pytest.mark.parametrize(
+    ("configured_timeout", "expected_seconds"),
+    [(0.5, 1.0), (7200.0, 3600.0)],
+)
+def test_worker_v6_execution_window_clamps_profile_timeout(
+    configured_timeout, expected_seconds
+):
+    from src.openship.runs.queue import _as_utc
+    from src.openship.runs.worker import Worker
+
+    with TestSessionLocal() as db:
+        _, _, _, run, claim, _ = _v6_identity(db)
+        worker = Worker.__new__(Worker)
+
+        window = worker._begin_v6_execution_window(
+            db,
+            claim,
+            run_timeout_seconds=configured_timeout,
+            graph_thread_id="clamped-v6-thread",
+        )
+
+        assert window is not None
+        started_at, deadline_at = window
+        assert (deadline_at - started_at).total_seconds() == expected_seconds
+        assert _as_utc(run.execution_started_at) == started_at
+        assert _as_utc(run.execution_deadline_at) == deadline_at
+        assert run.graph_thread_id == "clamped-v6-thread"
+
+
 @pytest.mark.parametrize("terminal_status", ["completed", "failed"])
 @pytest.mark.parametrize("already_archived", [False, True])
 def test_release_owner_after_terminal_status_and_cleared_lease_rejects_stale_token(

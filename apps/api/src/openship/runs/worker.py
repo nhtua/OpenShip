@@ -445,6 +445,18 @@ class Worker:
         return "new_input"
 
     @staticmethod
+    def _begin_v6_execution_window(
+        db, claim, *, run_timeout_seconds: float, graph_thread_id: str
+    ):
+        deadline_seconds = max(1.0, min(3600.0, run_timeout_seconds))
+        return begin_execution_window(
+            db,
+            claim,
+            deadline_seconds=deadline_seconds,
+            graph_thread_id=graph_thread_id,
+        )
+
+    @staticmethod
     def _v6_published_entry_id(graph_state, response: str) -> uuid.UUID:
         """Resolve the explicit publication identity, with a narrow old-state fallback."""
         raw_id = graph_state.get("published_entry_id")
@@ -1196,17 +1208,20 @@ class Worker:
             # The control and recorder are injected per invocation: neither is
             # ever serialized into graph state or a checkpoint.
             if agent_execution is not None:
-                deadline_seconds = (
-                    snapshot.limits.run_timeout_seconds
-                    if run.graph_version == 6
-                    else agent_execution.loop_limits.deadline_seconds
-                )
-                window = begin_execution_window(
-                    job,
-                    claim,
-                    deadline_seconds=deadline_seconds,
-                    graph_thread_id=thread_id,
-                )
+                if run.graph_version == 6:
+                    window = self._begin_v6_execution_window(
+                        job,
+                        claim,
+                        run_timeout_seconds=snapshot.limits.run_timeout_seconds,
+                        graph_thread_id=thread_id,
+                    )
+                else:
+                    window = begin_execution_window(
+                        job,
+                        claim,
+                        deadline_seconds=agent_execution.loop_limits.deadline_seconds,
+                        graph_thread_id=thread_id,
+                    )
                 if window is None:
                     supervision.deny_lease()
                     return False
