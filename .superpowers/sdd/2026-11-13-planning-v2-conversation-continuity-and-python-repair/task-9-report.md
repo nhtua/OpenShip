@@ -124,3 +124,106 @@ commit hook passed API Ruff, the selected API unit-test lane, and the staged
 secret scan. Vue checks were skipped because no frontend files changed. The
 hook did not provide a test count in its summary; the exact focused count above
 is the reported count. No integration/live/paid calls were run.
+
+## Fix round 2 (requested on 34e2239)
+
+### Finding-by-finding RED evidence
+
+The controller's exact synthetic reproduction was independently repeated:
+`feed("stderr", "token= secretvalue")` yielded
+`token=[REDACTED] secretvalue`. Added adversarial tests then reproduced:
+
+1. Whitespace after `token=`, repeated whitespace before `=`, double-space
+   `Bearer`, escaped quotes inside quoted values, mixed-case `/Users/`, and
+   paths containing spaces all leaked or remained unnormalized. Parametrized
+   splits exercise every boundary in the whitespace-token frame. A 100,000
+   character key separator also showed raw carry growing to 100,005 characters.
+2. Inspection found no authorized v6 production consumer to route through:
+   `python_execute` remains catalog version `1.0.0`; its definition binds the
+   legacy `PythonObservation` result and `python_tool.py` only branches specially
+   for schema version 5. This is an architectural gate, not a client-only
+   wiring defect. v6 remains disabled; this criterion is **open** rather than
+   bypassed.
+3. A client transport test with a valid completion followed by an unterminated
+   trailing frame raised uncertainty but left `client.command_uncertain` false.
+4. A synthetic non-HTTP exception while streaming the output listing escaped
+   without a report; malformed listing types and supervisor stop after a
+   received completion also exercised completion disposition.
+5. The envelope clipped evidence references and lacked an explicit omission
+   flag. The RED assertion required complete validated references to survive
+   and a flag when whole invalid/oversized references are omitted.
+6. Supervisor stop after a valid completion initially marked the command
+   uncertain; caller cancellation during output fetch discarded access to the
+   already observed completion report. Tests require cancellation to propagate
+   while retaining an attached infrastructure report and not retaining a
+   command-uncertainty reservation.
+7. A synthetic 200-character exception type caused report validation to throw,
+   erasing the known exit code.
+8. A multibyte `é` precisely at the head byte boundary was reordered behind a
+   later `b` and caused a false truncation flag. A very large synthetic
+   `source_name` was also tested against repeated normalized source locations.
+9. One synthetic network chunk containing two individually sub-2-MiB frames
+   plus completion was rejected because the client capped aggregate bytes
+   before splitting frames.
+10. A listing with 100 unexpected files generated 100 findings and failed
+    report validation at the eight-finding contract bound.
+
+These were synthetic values only. No real credentials or provider payloads
+were used.
+
+### Round 2 changes
+
+- Credential prefix handling now consumes arbitrary key-separator whitespace
+  without retaining it, handles leading value whitespace, doubled Bearer
+  whitespace and escaped quotes. Host path matching is case-insensitive and
+  path state tracks source-name/line facts without retaining host-path text;
+  spaces stay within the path until a structural delimiter.
+- Diagnostic output is flushed into bounded head/tail storage in 4-KiB
+  increments. UTF-8 byte counting avoids an input-sized encoded copy.
+  Head/tail transition stays ordered at multibyte boundaries; final source-name
+  expansion is capped and final per-stream output is bounded, with truncation
+  flags updated for discarded content.
+- The command reader now scans each network chunk for newlines and applies the
+  existing 2-MiB limit per frame, not to the aggregate network chunk. It does
+  not create a list of split frames.
+- A malformed/trailing frame leaves the command reservation uncertain. A
+  valid terminal frame settles process certainty before output retrieval.
+  Cancellation remains cancellation; after completion it carries an attached
+  infrastructure report and does not mark the process uncertain.
+- Output collection maps malformed listings to findings and unavailable
+  evidence (including non-HTTP stream failures/control stop) to bounded
+  infrastructure disposition without losing completion.
+- Exception type/message are capped with diagnostic truncation flags.
+  Unexpected output findings are capped at eight with an explicit
+  `additional output findings omitted` marker.
+- Evidence references are validated identifiers and are never shortened. The
+  envelope preserves complete references; if a future schema expansion makes
+  the byte budget impossible, it omits whole references and sets
+  `evidence_refs_omitted`. The envelope remains fail-closed above 16 KiB.
+- No schema/migration changes. The authorized v6 production consumer remains
+  blocked by the current catalog/handler registration; no default caller was
+  switched to typed mode and no gate was enabled.
+
+### Round 2 GREEN evidence
+
+Focused command:
+
+`uv run pytest -q tests/test_python_execution_reports.py tests/test_sandbox_diagnostics.py tests/sandboxes/test_client.py tests/sandboxes/test_tool.py tests/sandboxes/test_python_tool.py`
+
+Result: **189 passed**, one existing SQLAlchemy deprecation warning.
+
+Focused Ruff:
+
+`uv run ruff check src/openship/sandboxes/diagnostics.py src/openship/sandboxes/reports.py src/openship/sandboxes/client.py tests/test_sandbox_diagnostics.py tests/test_python_execution_reports.py`
+
+Result: **All checks passed**. `git diff --check` passed.
+
+### Round 2 status and limitations
+
+Findings 1 and 3–10 have focused regression coverage and passed the focused
+lane above. Finding 2 remains **open**: a typed report is attached at the
+client boundary but production v1–v5 callers still ignore it, and there is no
+authorized v6 catalog/handler consumer to integrate without changing the
+feature gate or bypassing authorization. No whole-suite, integration, live or
+paid-call claims are made. This verified fix round is committed locally; no
+push or merge was performed.

@@ -91,12 +91,20 @@ class PythonExecutionReportV1(Contract):
     findings: tuple[str, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[str, ...] = Field(default=(), max_length=8)
     envelope_truncated: bool = False
+    evidence_refs_omitted: bool = False
 
-    @field_validator("findings", "evidence_refs")
+    @field_validator("findings")
     @classmethod
     def references_are_bounded(cls, values):
         if any(len(value.encode("utf-8")) > 512 for value in values):
             raise ValueError("report reference exceeds its byte bound")
+        return values
+
+    @field_validator("evidence_refs")
+    @classmethod
+    def evidence_references_are_validated(cls, values):
+        if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", value) for value in values):
+            raise ValueError("invalid evidence reference")
         return values
 
     @model_validator(mode="after")
@@ -179,9 +187,10 @@ def model_failure_envelope(report: PythonExecutionReportV1) -> bytes:
     data["findings"] = [
         *bounded_values(data["findings"])
     ]
-    data["evidence_refs"] = [
-        *bounded_values(data["evidence_refs"])
-    ]
+    # Evidence references are identifiers: never clip an identifier into a
+    # different, unusable value. The contract validates their syntax/length;
+    # omit whole references only if a future schema expansion exhausts budget.
+    data["evidence_refs"] = list(data["evidence_refs"])
     step_id = data.get("step_id")
     if step_id is not None:
         clipped = clip_json(step_id, 512)
@@ -190,8 +199,11 @@ def model_failure_envelope(report: PythonExecutionReportV1) -> bytes:
     data["envelope_truncated"] = data["envelope_truncated"] or changed
     encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     if len(encoded) > 16 * 1024:
-        # This is bounded by fixed per-field serialized budgets and UUID identity
-        # fields; fail closed if a future schema expansion violates that proof.
+        data["evidence_refs"] = []
+        data["evidence_refs_omitted"] = bool(report.evidence_refs)
+        data["envelope_truncated"] = True
+        encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(encoded) > 16 * 1024:
         raise ValueError("bounded report metadata exceeds model envelope limit")
     return encoded
 
@@ -234,6 +246,7 @@ def bind_python_execution_report(
         )
     exception_type = exception_message = None
     exception_message_truncated = False
+    exception_type_truncated = False
     source_line = None
     if outcome == "python_exception":
         lines = observation.stderr.splitlines()
@@ -241,6 +254,8 @@ def bind_python_execution_report(
             match = _EXCEPTION.match(line.strip())
             if match:
                 exception_type, exception_message = match.groups()
+                exception_type_truncated = len(exception_type) > 128
+                exception_type = exception_type[:128]
                 exception_message_truncated = len(exception_message) > 4096
                 exception_message = exception_message[:4096]
                 break
@@ -273,9 +288,9 @@ def bind_python_execution_report(
             exception_type=exception_type,
             exception_message=exception_message,
             source_line=source_line,
-            stderr_truncated=(
-                observation.stderr_truncated
-                or exception_message_truncated
+                stderr_truncated=(
+                observation.stderr_truncated or exception_message_truncated
+                or exception_type_truncated
             ),
         ),
         findings=tuple(findings),

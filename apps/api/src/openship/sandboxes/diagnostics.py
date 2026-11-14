@@ -21,7 +21,7 @@ _SECRET_PREFIX = re.compile(
 )
 _BEARER_PREFIX = re.compile(r"(?i)^bearer\s+")
 _PATHS = (
-    "/home/", "/root/", "/tmp/", "/outputs/", "/Users/", "/private/",
+    "/home/", "/root/", "/tmp/", "/outputs/", "/users/", "/private/",
     "/var/", "/etc/", "/workspace/", "/workspaces/", "/mnt/", "/opt/",
     "/srv/", "/proc/", "/usr/", "/app/", "/build/", "/code/",
 )
@@ -30,6 +30,18 @@ _SOURCE_NAME = "main.py"
 
 def _control(char: str) -> bool:
     return ord(char) < 32 or ord(char) == 127
+
+
+def _utf8_length(text: str) -> int:
+    total = 0
+    for char in text:
+        codepoint = ord(char)
+        total += (
+            1 if codepoint <= 0x7F else
+            2 if codepoint <= 0x7FF else
+            3 if codepoint <= 0xFFFF else 4
+        )
+    return total
 
 
 class SanitizedDiagnostics(Contract):
@@ -46,12 +58,14 @@ class DiagnosticCapture:
 
     def __init__(self) -> None:
         self._head = {"stdout": "", "stderr": ""}
+        self._head_closed = {"stdout": False, "stderr": False}
         self._tail = {"stdout": "", "stderr": ""}
         self._truncated = {"stdout": False, "stderr": False}
         self._redacted = {"stdout": False, "stderr": False}
         self._pending = {"stdout": "", "stderr": ""}
         self._secret = {"stdout": False, "stderr": False}
         self._secret_quote = {"stdout": "", "stderr": ""}
+        self._secret_value_started = {"stdout": False, "stderr": False}
         self._path = {"stdout": False, "stderr": False}
         self._path_component_match = {"stdout": 0, "stderr": 0}
         self._path_has_source = {"stdout": False, "stderr": False}
@@ -69,7 +83,7 @@ class DiagnosticCapture:
         for label in _SECRET_LABELS:
             if lower.startswith(label):
                 suffix = lower[len(label):]
-                if len(suffix) <= 8 and re.fullmatch(r"\s*[:=]?\s*", suffix):
+                if re.fullmatch(r"\s*[:=]?\s*", suffix):
                     return True
         if lower.startswith("bearer"):
             return len(lower) <= 8 and re.fullmatch(r"bearer\s*", lower) is not None
@@ -79,24 +93,31 @@ class DiagnosticCapture:
             return True
         if len(value) == 3 and re.fullmatch(r"[a-zA-Z]:[/\\]", value):
             return True
-        return any(path.startswith(value) for path in _PATHS)
+        return any(path.startswith(lower) for path in _PATHS)
 
     def _append(self, stream: str, text: str) -> None:
         if not text:
             return
         data = text.encode("utf-8")
         head = self._head[stream]
-        room = max(0, _HEAD_BYTES - len(head.encode("utf-8")))
+        room = (
+            0 if self._head_closed[stream]
+            else max(0, _HEAD_BYTES - len(head.encode("utf-8")))
+        )
         head_part = data[:room].decode("utf-8", errors="ignore")
         self._head[stream] = head + head_part
         rest = data[len(head_part.encode("utf-8")):]
         if rest:
+            self._head_closed[stream] = True
             prior_tail = self._tail[stream].encode("utf-8")
             combined_tail = prior_tail + rest
             if len(combined_tail) > _TAIL_BYTES:
                 self._truncated[stream] = True
             tail = combined_tail[-_TAIL_BYTES:]
-            self._tail[stream] = tail.decode("utf-8", errors="ignore")
+            decoded_tail = tail.decode("utf-8", errors="ignore")
+            if len(decoded_tail.encode("utf-8")) < min(len(combined_tail), _TAIL_BYTES):
+                self._truncated[stream] = True
+            self._tail[stream] = decoded_tail
 
     def _emit_path(self, stream: str, out: list[str], source_name: str) -> None:
         line = self._path_line[stream]
@@ -142,19 +163,29 @@ class DiagnosticCapture:
 
         if self._secret[stream]:
             if self._secret_quote[stream]:
-                if char == self._secret_quote[stream]:
+                if char == "\\":
+                    self._secret_quote[stream] = "escaped:" + self._secret_quote[stream]
+                elif self._secret_quote[stream].startswith("escaped:"):
+                    self._secret_quote[stream] = self._secret_quote[stream][len("escaped:"):]
+                elif char == self._secret_quote[stream]:
                     self._secret_quote[stream] = ""
                     self._secret[stream] = False
+                    self._secret_value_started[stream] = False
                 return
             if char in ("'", '"', "`"):
                 self._secret_quote[stream] = char
+                self._secret_value_started[stream] = True
                 return
+            if not self._secret_value_started[stream] and char.isspace():
+                return
+            self._secret_value_started[stream] = True
             if char.isspace() or char in ",;":
                 self._secret[stream] = False
+                self._secret_value_started[stream] = False
                 self._consume_char(stream, char, out, source_name)
             return
         if self._path[stream]:
-            if char.isspace() or _control(char) or char in "\"'),":
+            if _control(char) or char in "\"'),":
                 self._emit_path(stream, out, source_name)
                 self._consume_char(stream, char, out, source_name)
             else:
@@ -188,6 +219,7 @@ class DiagnosticCapture:
             out.extend((label, "[REDACTED]"))
             self._pending[stream] = ""
             self._secret[stream] = True
+            self._secret_value_started[stream] = False
             self._redacted[stream] = True
             return
         path_prefix = next((path for path in _PATHS if lowered.endswith(path)), None)
@@ -207,16 +239,29 @@ class DiagnosticCapture:
 
         # Keep only prefixes that can still become a secret label/path. Any
         # other characters are now known safe and can be emitted immediately.
+        for label in _SECRET_LABELS:
+            if lowered.startswith(label):
+                suffix = pending[len(label):]
+                if suffix and suffix.isspace():
+                    pending = pending[:len(label)]
+                    lowered = pending.lower()
+                break
+        if lowered.startswith("bearer") and lowered[6:].isspace():
+            pending = pending[:6] + " "
+            lowered = pending.lower()
         while pending and not self._candidate(pending):
             out.append(pending[0])
             pending = pending[1:]
         self._pending[stream] = pending
 
     def feed(self, stream: Literal["stdout", "stderr"], text: str) -> None:
-        self.input_bytes += len(text.encode("utf-8"))
+        self.input_bytes += _utf8_length(text)
         out: list[str] = []
         for char in text:
             self._consume_char(stream, char, out, "")
+            if len(out) >= 4096:
+                self._append(stream, "".join(out))
+                out.clear()
         self._append(stream, "".join(out))
 
     def finish(self, *, source_name: str) -> SanitizedDiagnostics:
@@ -235,19 +280,30 @@ class DiagnosticCapture:
             # Incomplete escape sequences and unterminated secret values are
             # discarded rather than copied into retained diagnostics.
             self._append(stream, "".join(out))
-        return SanitizedDiagnostics(
-            stdout=re.sub(
-                r"<SOURCE_LINE:(\d*)>", lambda m: source_name + (
+        bounded_source_name = source_name[:32]
+        stdout = re.sub(
+                r"<SOURCE_LINE:(\d*)>", lambda m: bounded_source_name + (
                     f":{m.group(1)}" if m.group(1) else ""
                 ),
                 self._head["stdout"] + self._tail["stdout"],
-            ),
-            stderr=re.sub(
-                r"<SOURCE_LINE:(\d*)>", lambda m: source_name + (
+            )
+        stderr = re.sub(
+                r"<SOURCE_LINE:(\d*)>", lambda m: bounded_source_name + (
                     f":{m.group(1)}" if m.group(1) else ""
                 ),
                 self._head["stderr"] + self._tail["stderr"],
-            ),
+            )
+        stdout_bytes = stdout.encode("utf-8")
+        stderr_bytes = stderr.encode("utf-8")
+        if len(stdout_bytes) > _HEAD_BYTES + _TAIL_BYTES:
+            stdout = stdout_bytes[:_HEAD_BYTES + _TAIL_BYTES].decode("utf-8", "ignore")
+            self._truncated["stdout"] = True
+        if len(stderr_bytes) > _HEAD_BYTES + _TAIL_BYTES:
+            stderr = stderr_bytes[:_HEAD_BYTES + _TAIL_BYTES].decode("utf-8", "ignore")
+            self._truncated["stderr"] = True
+        return SanitizedDiagnostics(
+            stdout=stdout,
+            stderr=stderr,
             stdout_truncated=self._truncated["stdout"],
             stderr_truncated=self._truncated["stderr"],
             stdout_redacted=self._redacted["stdout"],

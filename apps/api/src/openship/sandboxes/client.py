@@ -12,6 +12,7 @@ import httpx
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.capabilities.contracts import canonical_json
 from src.openship.providers.control import InvocationControl
+from src.openship.providers.errors import ProviderError
 
 from .contracts import (
     ExecutionRequest,
@@ -45,6 +46,21 @@ class SandboxCommandUncertain(SandboxUnavailable):
         super().__init__(message)
 
 
+def _bounded_findings(findings) -> tuple[str, ...]:
+    iterator = iter(findings)
+    retained = []
+    for _ in range(8):
+        try:
+            retained.append(next(iterator))
+        except StopIteration:
+            return tuple(retained)
+    try:
+        next(iterator)
+    except StopIteration:
+        return tuple(retained)
+    return (*retained[:7], "additional output findings omitted")
+
+
 class OpenSandboxClient:
     def __init__(
         self,
@@ -64,6 +80,7 @@ class OpenSandboxClient:
         self._http = http
         self._owns_http = owns_http
         self._command_uncertain = False
+        self._last_process_observation: PythonProcessObservationV1 | None = None
 
     @property
     def command_uncertain(self) -> bool:
@@ -131,6 +148,7 @@ class OpenSandboxClient:
         using the default until the separately gated v6 consumer is enabled.
         """
         control.raise_if_stopped()
+        self._last_process_observation = None
         task = asyncio.create_task(
             self._execute(handle, request, files, control, diagnostics_mode=diagnostics_mode)
         )
@@ -179,10 +197,24 @@ class OpenSandboxClient:
                         failure.execution_report = report
                         raise failure
                     return result
-        except BaseException:
+        except BaseException as failure:
             if not task.done():
                 task.cancel()
             result = await asyncio.gather(task, return_exceptions=True)
+            if result and isinstance(result[0], BaseException):
+                report = getattr(result[0], "execution_report", None)
+                if report is None and self._last_process_observation is not None:
+                    observation = self._last_process_observation.model_copy(update={
+                        "infrastructure_error": "output evidence unavailable",
+                    })
+                    report = bind_python_execution_report(request, observation).model_dump(
+                        mode="json"
+                    )
+                if report is not None:
+                    try:
+                        failure.execution_report = report
+                    except (AttributeError, TypeError):
+                        pass
             if result and isinstance(result[0], SandboxCommandUncertain):
                 self._command_uncertain = True
             raise
@@ -223,6 +255,7 @@ class OpenSandboxClient:
         source_path = f"{directory}/main.py"
         captured = None
         completion_settled = False
+        output_phase = "none"
         try:
             for attempt in range(30):
                 control.raise_if_stopped()
@@ -266,6 +299,37 @@ class OpenSandboxClient:
             command_dispatched = False
             output_fetch_started = False
             buffer = b""
+
+            def consume_frame(line: bytes) -> None:
+                nonlocal completed, exit_code
+                if not line.strip():
+                    return
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise SandboxUnavailable("invalid sandbox command event")
+                kind = event.get("type")
+                if completed:
+                    raise SandboxUnavailable("sandbox event followed completion")
+                if kind in ("stdout", "stderr"):
+                    text = event["text"]
+                    if not isinstance(text, str):
+                        raise SandboxUnavailable("invalid sandbox command event")
+                    diagnostics.feed(kind, text)
+                elif kind == "execution_complete":
+                    if type(event.get("exit_code")) is not int:
+                        raise SandboxUnavailable("invalid sandbox completion")
+                    completed = True
+                    exit_code = event["exit_code"]
+                elif kind == "error":
+                    # Error frames are advisory; a later terminal event wins.
+                    return
+                if (
+                    kind in ("stdout", "stderr")
+                    and diagnostics_mode == "legacy"
+                    and diagnostics.input_bytes > 256 * 1024
+                ):
+                    raise SandboxUnavailable("sandbox diagnostics exceeded limit")
+
             try:
                 command_dispatched = True
                 async with self._http.stream(
@@ -276,44 +340,21 @@ class OpenSandboxClient:
                     if response.headers.get("content-encoding", "identity").lower() != "identity":
                         raise SandboxUnavailable("unsupported sandbox response encoding")
                     async for chunk in response.aiter_bytes():
-                        control.raise_if_stopped()
-                        buffer += chunk
-                        # JSON may encode a single diagnostic byte as six ASCII
-                        # bytes (for example, a NUL as \\u0000).
-                        if len(buffer) > 2 * 1024 * 1024:
-                            raise SandboxUnavailable("sandbox diagnostics exceeded limit")
-                        while b"\n" in buffer:
-                            line, buffer = buffer.split(b"\n", 1)
-                            if not line.strip():
-                                continue
-                            event = json.loads(line)
-                            if not isinstance(event, dict):
-                                raise SandboxUnavailable("invalid sandbox command event")
-                            kind = event.get("type")
-                            if completed:
-                                raise SandboxUnavailable("sandbox event followed completion")
-                            if kind in ("stdout", "stderr"):
-                                text = event["text"]
-                                if not isinstance(text, str):
-                                    raise SandboxUnavailable("invalid sandbox command event")
-                                diagnostics.feed(kind, text)
-                            elif kind == "execution_complete":
-                                if completed:
-                                    raise SandboxUnavailable("duplicate completion event")
-                                if type(event.get("exit_code")) is not int:
-                                    raise SandboxUnavailable("invalid sandbox completion")
-                                completed = True
-                                exit_code = event["exit_code"]
-                            elif kind == "error":
-                                # An error frame is not terminal evidence. A
-                                # later completion event remains authoritative.
-                                continue
-                            if (
-                                kind in ("stdout", "stderr")
-                                and diagnostics_mode == "legacy"
-                                and diagnostics.input_bytes > 256 * 1024
-                            ):
+                        offset = 0
+                        while offset < len(chunk):
+                            newline = chunk.find(b"\n", offset)
+                            if newline < 0:
+                                if len(buffer) + len(chunk) - offset > 2 * 1024 * 1024:
+                                    raise SandboxUnavailable("sandbox diagnostics exceeded limit")
+                                segment = chunk[offset:]
+                                buffer += segment
+                                break
+                            if len(buffer) + newline - offset > 2 * 1024 * 1024:
                                 raise SandboxUnavailable("sandbox diagnostics exceeded limit")
+                            segment = chunk[offset:newline]
+                            consume_frame(buffer + segment)
+                            buffer = b""
+                            offset = newline + 1
             except asyncio.CancelledError:
                 if command_dispatched and not completion_settled:
                     self._command_uncertain = True
@@ -345,10 +386,8 @@ class OpenSandboxClient:
                     wrapped.process_observation = observation
                     raise wrapped from None
                 raise
-            control.raise_if_stopped()
             if buffer.strip() or not completed:
-                if not completed:
-                    self._command_uncertain = True
+                self._command_uncertain = True
                 captured_partial = diagnostics.finish(source_name="main.py")
                 observation = PythonProcessObservationV1(
                     completion_observed=False, dispatch_possible=True, exit_code=None,
@@ -363,6 +402,16 @@ class OpenSandboxClient:
                 raise failure
             captured = diagnostics.finish(source_name="main.py")
             completion_settled = True
+            self._command_uncertain = False
+            self._last_process_observation = PythonProcessObservationV1(
+                completion_observed=True, dispatch_possible=True, exit_code=exit_code,
+                stdout=captured.stdout, stderr=captured.stderr,
+                stdout_truncated=captured.stdout_truncated,
+                stderr_truncated=captured.stderr_truncated,
+                stdout_redacted=captured.stdout_redacted,
+                stderr_redacted=captured.stderr_redacted,
+            )
+            control.raise_if_stopped()
             if exit_code != 0:
                 return ExecutionResult(
                     exit_code=exit_code, stdout=captured.stdout, stderr=captured.stderr,
@@ -373,6 +422,7 @@ class OpenSandboxClient:
                     stderr_redacted=captured.stderr_redacted,
                 )
             output_fetch_started = True
+            output_phase = "listing"
             async with self._http.stream(
                 "GET", f"{base}/directories/list", headers=self._headers,
                 params={"path": outputs_dir, "depth": 1},
@@ -419,7 +469,8 @@ class OpenSandboxClient:
                 return ExecutionResult(
                     exit_code=0, stdout=captured.stdout, stderr=captured.stderr, outputs={},
                     completion_observed=True, stdout_truncated=captured.stdout_truncated,
-                    stderr_truncated=captured.stderr_truncated, output_findings=tuple(findings),
+                    stderr_truncated=captured.stderr_truncated,
+                    output_findings=_bounded_findings(findings),
                     stdout_redacted=captured.stdout_redacted,
                     stderr_redacted=captured.stderr_redacted,
                 )
@@ -463,6 +514,7 @@ class OpenSandboxClient:
                 sizes[path] = size
             outputs = {}
             total = 0
+            output_phase = "download"
             for path, alias in expected.items():
                 control.raise_if_stopped()
                 data = bytearray()
@@ -533,6 +585,7 @@ class OpenSandboxClient:
         except (ValueError, TypeError, KeyError):
             if completion_settled and output_fetch_started and exit_code == 0:
                 captured = captured or diagnostics.finish(source_name="main.py")
+                is_invalid_listing = output_phase == "listing"
                 return ExecutionResult(
                     exit_code=0, stdout=captured.stdout, stderr=captured.stderr,
                     outputs={}, completion_observed=True,
@@ -540,7 +593,10 @@ class OpenSandboxClient:
                     stderr_truncated=captured.stderr_truncated,
                     stdout_redacted=captured.stdout_redacted,
                     stderr_redacted=captured.stderr_redacted,
-                    output_findings=("invalid output listing",),
+                    output_findings=(("invalid output listing",) if is_invalid_listing else ()),
+                    infrastructure_error=(
+                        None if is_invalid_listing else "incomplete sandbox output"
+                    ),
                 )
             raise
         except httpx.HTTPError:
@@ -556,3 +612,48 @@ class OpenSandboxClient:
                     infrastructure_error="output evidence unavailable",
                 )
             raise SandboxUnavailable("sandbox execution interrupted") from None
+        except ProviderError as failure:
+            # Supervisor cancellation stays cancellation. A valid terminal
+            # command frame is not made uncertain just because collection stopped.
+            if completion_settled:
+                self._command_uncertain = False
+                captured = captured or diagnostics.finish(source_name="main.py")
+                observation = PythonProcessObservationV1(
+                    completion_observed=True, dispatch_possible=True, exit_code=exit_code,
+                    stdout=captured.stdout, stderr=captured.stderr,
+                    stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    infrastructure_error="output evidence unavailable",
+                )
+                failure.execution_report = bind_python_execution_report(request, observation)
+            raise
+        except asyncio.CancelledError as failure:
+            if completion_settled:
+                self._command_uncertain = False
+                captured = captured or diagnostics.finish(source_name="main.py")
+                observation = PythonProcessObservationV1(
+                    completion_observed=True, dispatch_possible=True, exit_code=exit_code,
+                    stdout=captured.stdout, stderr=captured.stderr,
+                    stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    infrastructure_error="output evidence unavailable",
+                )
+                failure.execution_report = bind_python_execution_report(request, observation)
+            raise
+        except Exception:
+            if completion_settled and output_fetch_started and exit_code is not None:
+                captured = captured or diagnostics.finish(source_name="main.py")
+                return ExecutionResult(
+                    exit_code=exit_code, stdout=captured.stdout, stderr=captured.stderr,
+                    outputs={}, completion_observed=True,
+                    stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    infrastructure_error="output evidence unavailable",
+                )
+            raise

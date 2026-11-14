@@ -1,3 +1,5 @@
+import pytest
+
 from src.openship.sandboxes.diagnostics import DiagnosticCapture
 
 
@@ -105,3 +107,65 @@ def test_windows_host_script_path_is_normalized_across_frames():
     assert "private" not in result.stderr
     assert "analysis.py" in result.stderr
     assert "19" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ("token= secretvalue",),
+        ("Bearer  secretvalue",),
+        ("token" + " " * 12 + "=secretvalue",),
+        ('token="first \\"quoted\\" secretvalue" safe',),
+        ("/Users/private name/project/main.py:8\n",),
+        ("/uSeRs/private name/project/main.py:8\n",),
+    ],
+)
+def test_adversarial_credentials_and_paths_never_escape(chunks):
+    capture = DiagnosticCapture()
+    for chunk in chunks:
+        capture.feed("stderr", chunk)
+    result = capture.finish(source_name="main.py")
+    for forbidden in ("secretvalue", "first", "quoted", "/Users/", "private name"):
+        assert forbidden not in result.stderr
+
+
+@pytest.mark.parametrize("split", range(1, len("token= secretvalue")))
+def test_whitespace_token_is_safe_at_every_chunk_boundary(split):
+    text = "token= secretvalue"
+    capture = DiagnosticCapture()
+    capture.feed("stderr", text[:split])
+    capture.feed("stderr", text[split:])
+    result = capture.finish(source_name="main.py")
+    assert "secretvalue" not in result.stderr
+
+
+def test_long_key_separator_whitespace_does_not_create_unbounded_raw_carry():
+    capture = DiagnosticCapture()
+    capture.feed("stderr", "token" + " " * 100_000)
+    assert len(capture._pending["stderr"]) <= 32
+    capture.feed("stderr", "=synthetic_secret\n")
+    result = capture.finish(source_name="main.py")
+    assert "synthetic_secret" not in result.stderr
+
+    capture = DiagnosticCapture()
+    capture.feed("stderr", "Bearer" + " " * 100_000)
+    assert len(capture._pending["stderr"]) <= 8
+    capture.feed("stderr", "synthetic_bearer_secret\n")
+    assert "synthetic_bearer_secret" not in capture.finish(source_name="main.py").stderr
+
+
+def test_multibyte_character_at_head_boundary_is_retained_without_false_truncation():
+    text = "a" * 65_535 + "é" + "b" * 100
+    capture = DiagnosticCapture()
+    capture.feed("stdout", text)
+    result = capture.finish(source_name="main.py")
+    assert result.stdout == text
+    assert not result.stdout_truncated
+
+
+def test_large_source_name_substitution_cannot_expand_final_capture():
+    capture = DiagnosticCapture()
+    capture.feed("stderr", 'File "/outputs/main.py", ' * 10_000)
+    result = capture.finish(source_name="N" * 1_000_000)
+    assert len(result.stderr.encode("utf-8")) <= 128 * 1024
+    assert result.stderr_truncated

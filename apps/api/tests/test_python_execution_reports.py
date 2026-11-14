@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
@@ -8,6 +9,7 @@ import pytest
 
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.providers.control import InvocationControl
+from src.openship.providers.errors import ProviderError
 from src.openship.sandboxes.client import OpenSandboxClient, SandboxUnavailable
 from src.openship.sandboxes.contracts import (
     ExecutionRequest,
@@ -44,7 +46,7 @@ def _request(outputs=()):
 async def _execute_report(
     events, outputs=(), *, listing=None, listing_content=None,
     download_status=200, download_content=b"", download_headers=None,
-    ping_status=None,
+    ping_status=None, listing_stream=None,
 ):
     request, source = _request(outputs)
     handle = SandboxHandle(
@@ -61,6 +63,8 @@ async def _execute_report(
                 return httpx.Response(200, stream=events)
             return httpx.Response(200, content=events)
         if req.url.path.endswith("/directories/list"):
+            if listing_stream is not None:
+                return httpx.Response(200, stream=listing_stream)
             if listing_content is not None:
                 return httpx.Response(200, content=listing_content)
             if listing == "valid-chart":
@@ -172,6 +176,34 @@ async def test_malformed_or_missing_completion_is_uncertain_with_partial_diagnos
 
 
 @pytest.mark.asyncio
+async def test_trailing_partial_frame_marks_client_command_uncertain():
+    request, source = _request()
+    handle = SandboxHandle(
+        provider_id="local", sandbox_id="sbx-1",
+        requirements_key=request.requirements.key,
+        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+    )
+    events = (
+        b'{"type":"execution_complete","exit_code":0}\n'
+        b'{"type":"stdout","text":"trailing'
+    )
+
+    def handler(req):
+        if req.url.path.endswith("/command"):
+            return httpx.Response(200, content=events)
+        return httpx.Response(200, json=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenSandboxClient("http://sandbox.test", "synthetic-key", http=http)
+        with pytest.raises(SandboxUnavailable):
+            await client.execute(
+                handle, request, PreparedFiles(source=source, inputs={}),
+                InvocationControl(), diagnostics_mode="typed",
+            )
+    assert client.command_uncertain
+
+
+@pytest.mark.asyncio
 async def test_malformed_output_listing_is_output_invalid_after_known_completion():
     _, report = await _execute_report(
         b'{"type":"execution_complete","exit_code":0}\n',
@@ -233,6 +265,160 @@ async def test_output_transfer_dispositions_keep_observed_process_completion(
 
 
 @pytest.mark.asyncio
+async def test_invalid_output_listing_type_preserves_completion_as_finding():
+    _, report = await _execute_report(
+        b'{"type":"execution_complete","exit_code":0}\n',
+        (OutputSpec(alias="chart.png", media_type="image/png", kind="data"),),
+        listing_content=b'{"not":"a list"}',
+    )
+    assert report.completion_observed and report.exit_code == 0
+    assert report.outcome == "output_invalid"
+
+
+@pytest.mark.asyncio
+async def test_control_stop_after_completion_does_not_fabricate_or_erase_completion():
+    request, source = _request()
+    handle = SandboxHandle(
+        provider_id="local", sandbox_id="sbx-1",
+        requirements_key=request.requirements.key,
+        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+    )
+    stopped = False
+
+    async def handler(req):
+        nonlocal stopped
+        if req.url.path.endswith("/command"):
+            stopped = True
+            return httpx.Response(200, content=b'{"type":"execution_complete","exit_code":0}\n')
+        await asyncio.sleep(0)
+        return httpx.Response(200, json=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenSandboxClient("http://sandbox.test", "synthetic-key", http=http)
+        with pytest.raises(ProviderError) as stopped_error:
+            await client.execute(
+                handle, request, PreparedFiles(source=source, inputs={}),
+                InvocationControl(stop=lambda: stopped), diagnostics_mode="typed",
+            )
+    assert client.command_uncertain is False
+    stopped_report = stopped_error.value.execution_report
+    assert stopped_report.completion_observed and stopped_report.exit_code == 0
+    assert stopped_report.outcome == "infrastructure_failed"
+
+
+@pytest.mark.asyncio
+async def test_long_synthetic_exception_type_does_not_erase_completion():
+    exception_name = "E" * 200
+    event = {
+        "type": "stderr",
+        "text": f"Traceback (most recent call last):\n{exception_name}: safe\n",
+    }
+    _, report = await _execute_report(
+        (json.dumps(event) + '\n{"type":"execution_complete","exit_code":1}\n').encode()
+    )
+    assert report.completion_observed and report.exit_code == 1
+    assert report.outcome == "python_exception"
+    assert len(report.diagnostics.exception_type) <= 128
+    assert report.diagnostics.stderr_truncated
+
+
+@pytest.mark.asyncio
+async def test_many_unexpected_outputs_are_capped_with_overflow_finding():
+    request, source = _request()
+    handle = SandboxHandle(
+        provider_id="local", sandbox_id="sbx-1",
+        requirements_key=request.requirements.key,
+        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+    )
+    def handler(req):
+        if req.url.path.endswith("/command"):
+            return httpx.Response(200, content=b'{"type":"execution_complete","exit_code":0}\n')
+        if req.url.path.endswith("/directories/list"):
+            paths = [{"path": f"/outputs/untrusted-{i}", "type": "file", "size": 1}
+                     for i in range(100)]
+            return httpx.Response(200, json=paths)
+        return httpx.Response(200, json=[])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        result = await OpenSandboxClient(
+            "http://sandbox.test", "synthetic-key", http=http,
+        ).execute(
+            handle, request, PreparedFiles(source=source, inputs={}),
+            InvocationControl(), diagnostics_mode="typed",
+        )
+    report = PythonExecutionReportV1.model_validate_json(json.dumps(result.execution_report))
+    assert report.completion_observed and report.exit_code == 0
+    assert report.outcome == "output_invalid"
+    assert len(report.findings) <= 8
+    assert any("omitted" in finding for finding in report.findings)
+
+
+@pytest.mark.asyncio
+async def test_aggregate_network_chunk_can_contain_multiple_bounded_frames():
+    event_a = json.dumps({"type": "stdout", "text": "a" * 1_100_000}).encode() + b"\n"
+    event_b = json.dumps({"type": "stderr", "text": "b" * 1_100_000}).encode() + b"\n"
+    _, report = await _execute_report(
+        event_a + event_b + b'{"type":"execution_complete","exit_code":1}\n'
+    )
+    assert report.completion_observed and report.exit_code == 1
+    assert report.diagnostics.stdout_truncated or report.diagnostics.stderr_truncated
+
+
+@pytest.mark.asyncio
+async def test_non_http_listing_stream_error_preserves_completion():
+    class BrokenListing(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"["
+            raise RuntimeError("synthetic stream interruption")
+
+        async def aclose(self):
+            return None
+
+    _, report = await _execute_report(
+        b'{"type":"execution_complete","exit_code":0}\n',
+        (OutputSpec(alias="chart.png", media_type="image/png", kind="data"),),
+        listing_stream=BrokenListing(),
+    )
+    assert report.completion_observed and report.exit_code == 0
+    assert report.outcome == "infrastructure_failed"
+
+
+@pytest.mark.asyncio
+async def test_task_cancellation_during_output_fetch_propagates_and_keeps_command_certain():
+    request, source = _request()
+    handle = SandboxHandle(
+        provider_id="local", sandbox_id="sbx-1",
+        requirements_key=request.requirements.key,
+        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+    )
+    listing_started = asyncio.Event()
+
+    async def handler(req):
+        if req.url.path.endswith("/command"):
+            return httpx.Response(200, content=b'{"type":"execution_complete","exit_code":0}\n')
+        if req.url.path.endswith("/directories/list"):
+            listing_started.set()
+            await asyncio.Event().wait()
+        return httpx.Response(200, json=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenSandboxClient("http://sandbox.test", "synthetic-key", http=http)
+        task = asyncio.create_task(client.execute(
+            handle, request, PreparedFiles(source=source, inputs={}),
+            InvocationControl(), diagnostics_mode="typed",
+        ))
+        await listing_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await task
+    assert client.command_uncertain is False
+    report = PythonExecutionReportV1.model_validate_json(
+        json.dumps(cancelled.value.execution_report)
+    )
+    assert report.completion_observed and report.exit_code == 0
+    assert report.outcome == "infrastructure_failed"
+
+
+@pytest.mark.asyncio
 async def test_pre_dispatch_failure_is_infrastructure_not_uncertainty():
     _, report = await _execute_report(b"", ping_status=500)
     assert report.outcome == "infrastructure_failed"
@@ -271,9 +457,39 @@ async def test_model_envelope_with_unicode_and_escaped_fields_stays_bounded_and_
     encoded = model_failure_envelope(value)
     assert len(encoded) <= 16 * 1024
     decoded = __import__("json").loads(encoded)
-    assert decoded["evidence_refs"]
+    assert decoded["evidence_refs"] == []
+    assert decoded["evidence_refs_omitted"] is True
     assert decoded["diagnostics"]["stderr_truncated"]
     assert decoded["findings"]
+    assert decoded["envelope_truncated"]
+
+
+def test_envelope_preserves_complete_bounded_evidence_references():
+    refs = tuple(f"artifact:{index}:" + "a" * 64 for index in range(8))
+    value = PythonExecutionReportV1(
+        operation_id=uuid4(), run_id=uuid4(), source_artifact_id=uuid4(),
+        source_digest="b" * 64, outcome="process_failed",
+        completion_observed=True, exit_code=2, diagnostics=DiagnosticSummaryV1(),
+        evidence_refs=refs,
+    )
+    decoded = json.loads(model_failure_envelope(value))
+    assert tuple(decoded["evidence_refs"]) == refs
+    assert decoded["evidence_refs_omitted"] is False
+
+
+def test_maximum_escaped_failure_fields_stay_within_envelope_budget():
+    refs = tuple(f"artifact:{index}:" + "a" * 110 for index in range(8))
+    value = PythonExecutionReportV1(
+        operation_id=uuid4(), run_id=uuid4(), source_artifact_id=uuid4(),
+        source_digest="c" * 64, outcome="process_failed",
+        completion_observed=True, exit_code=2,
+        diagnostics=DiagnosticSummaryV1(stderr="\x00" * (128 * 1024)),
+        findings=tuple("\x00" * 512 for _ in range(8)), evidence_refs=refs,
+    )
+    encoded = model_failure_envelope(value)
+    assert len(encoded) <= 16 * 1024
+    decoded = json.loads(encoded)
+    assert decoded["evidence_refs"] == list(refs)
     assert decoded["envelope_truncated"]
 
 
