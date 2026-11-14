@@ -1,4 +1,5 @@
 import json
+import traceback
 from uuid import uuid4
 
 import pytest
@@ -50,12 +51,83 @@ def test_incomplete_diagnostics_cannot_be_encoded_or_decoded():
         )
     })
 
-    with pytest.raises(ValueError, match="unavailable diagnostics"):
+    with pytest.raises(ValueError, match="invalid Python execution report"):
         encode_python_report(report)
 
     encoded = json.dumps(report.model_dump(mode="json"))
-    with pytest.raises(ValueError, match="unavailable diagnostics"):
+    with pytest.raises(ValueError, match="invalid Python execution report"):
         decode_python_report(encoded)
+
+
+def test_encode_revalidates_mutated_report_invariants():
+    invalid = _failed_report().model_copy(update={"exit_code": 0})
+
+    with pytest.raises(ValueError, match="invalid Python execution report"):
+        encode_python_report(invalid)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_arbitrary_findings_are_rejected_without_trusting_redaction_provenance(available):
+    report = _failed_report(available=available).model_copy(update={
+        "findings": ("RAW_SECRET=synthetic-secret",),
+    })
+
+    with pytest.raises(ValueError, match="invalid Python execution report"):
+        encode_python_report(report)
+
+
+@pytest.mark.parametrize("version", [None, True, 1.0, "1"])
+def test_decoder_requires_exact_integer_schema_version(version):
+    data = _failed_report().model_dump(mode="json")
+    if version is None:
+        del data["schema_version"]
+    else:
+        data["schema_version"] = version
+
+    with pytest.raises(ValueError, match="invalid Python execution report"):
+        decode_python_report(json.dumps(data))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        lambda data: data.replace('"schema_version":1', '"schema_version":1,"schema_version":1'),
+        lambda data: data.replace('"diagnostics":{', '"diagnostics":{"stderr":"duplicate",'),
+    ],
+)
+def test_decoder_rejects_duplicate_json_keys(payload):
+    data = encode_python_report(_failed_report())
+    with pytest.raises(ValueError, match="invalid Python execution report"):
+        decode_python_report(payload(data))
+
+
+def test_decoder_bounds_utf8_input_before_json_parsing():
+    from src.openship.execution.python_publication import MAX_ENCODED_REPORT_BYTES
+
+    data = encode_python_report(_failed_report())
+    at_limit = data + (" " * (MAX_ENCODED_REPORT_BYTES - len(data.encode("utf-8"))))
+    assert decode_python_report(at_limit).outcome == "python_exception"
+
+    oversized = at_limit + " "
+    with pytest.raises(ValueError, match="invalid Python execution report") as failure:
+        decode_python_report(oversized)
+    assert " " * 32 not in str(failure.value)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"schema_version":1,"sentinel":"RAW_SECRET=synthetic-secret"}',
+        '{"schema_version":1,"deep":' + "[" * 2000 + "0" + "]" * 2000 + "}",
+        '{"schema_version":1,"bad":"\\ud800"}',
+    ],
+)
+def test_invalid_input_errors_do_not_expose_payload_or_chain(payload):
+    with pytest.raises(ValueError, match="invalid Python execution report") as failure:
+        decode_python_report(payload)
+    assert failure.value.__cause__ is None
+    assert "RAW_SECRET" not in str(failure.value)
+    assert "RAW_SECRET" not in "".join(traceback.format_exception(failure.value))
 
 
 @pytest.mark.parametrize("payload", ["{}", "[]", "not-json"])
