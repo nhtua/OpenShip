@@ -148,7 +148,9 @@ new identifier grammar.
   — **200 passed**, one pre-existing SQLAlchemy deprecation warning.
 - `uv run ruff check src/openship/execution/python_publication.py tests/test_python_failed_publication.py`
   — **All checks passed**; `git diff --check` — **clean**.
-- Normal commit hooks — pending commit.
+- Normal hooks on implementation commit `b3802f7` — API Ruff, API unit tests,
+  and staged Rayloc secret scan **Passed**; Vue checks skipped because no
+  frontend files changed.
 
 Open risk: syntactically valid but externally supplied task/evidence identity
 strings remain untrusted by the codec alone. No durable publisher is wired,
