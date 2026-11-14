@@ -1,31 +1,50 @@
-# Task 12 report — safe allowance foundation
+# Task 12 report — fix round 1
 
 ## Delivered
 
-- Added migration `planning043` after `planning042`. It introduces task-scoped allowance and unique-key work-reservation ledgers without changing either prior revision.
-- Added `runs/tasks/allowances.py` with the pinned baseline allowances (32 steps, 64 tool calls, 128 model turns, 256 generation attempts, 48,000 output tokens, 24 hours active time), hard output-request ceiling of 4,000, distinct episode/task/hard admission results, fenced task-wide reservation, and replay detection.
-- Added `runs/tasks/v6_clock.py` for task-scoped active interval open/close accounting. A closed interval's active elapsed time is retained; an idle wait does not advance it.
-- Added pure allowance/clock tests and a disposable PostgreSQL migration, cross-run, idempotent replay, and concurrent-reservation test.
+- Kept migration `planning043` after `planning042`; expanded its allowance ledger with run-scoped reservation identity and fenced active-interval ownership.
+- Replaced the fixed-name database fixture with a UUID-named schema inside the supplied disposable database. It creates the schema only with plain `CREATE SCHEMA`, tracks successful creation, and drops only that owned schema. It never creates or drops a database.
+- The PostgreSQL test asserts migrations run in the owned schema, the pre-existing `public.alembic_version` and public allowance-table identities are unchanged, and the owned schema is absent after cleanup. A unit test checks unique names and refuses cleanup when ownership was not established.
+- Added database-wall-clock lease revalidation after run → job → allowance locking, refreshing locked ORM state, and tests for lease expiry while waiting, stale allowance identity maps, cancellation, and takeover.
+- Split task, episode, and hard ceilings. Episode use is scoped to the run; task limits use `base × count`, with integer/database bounds and hard blockers evaluated first. Durable reservation and active-clock paths fail closed unless `count == 1`; continuation grant approval is not integrated.
+- Made active intervals database-clock based where supported, monotonic against the higher persisted/consumed watermark, millisecond-ceiling rounded, and non-clearing on backwards time. A new fence conservatively charges an abandoned interval through its pinned deadline once before opening another.
 
-## Evidence
+## RED → GREEN evidence
 
-- RED: `uv run pytest -q tests/test_task_allowances_v6.py tests/test_task_active_time_v6.py` initially failed collection because the requested allowance API did not exist.
-- Focused verification with the disposable PostgreSQL URL:
-  `TEST_POSTGRES_URL=… uv run pytest -q tests/test_task_allowances_v6.py tests/test_task_active_time_v6.py tests/integration/test_task_allowances_postgres.py`
-  — **7 passed**, including migration from the current head, concurrent initialization of the task allowance row, competing reservations against the shared balance, replay, and successor-run checks.
-- Ruff on all changed Python implementation and test files — **passed**.
-- The normal API pre-commit lane passed after updating the existing migration-head assertion: **2,349 passed, 1 skipped**, across eight shards. This is the configured non-postgres/provider-live/full-stack/JetStream unit lane, not a full-stack test.
-- A separate `uv run pytest -q tests/` attempt with the disposable PostgreSQL URL did not finish within the 20-minute command timeout. It showed failures/errors before reaching 99% and produced no complete summary. The complete all-lanes suite is therefore **not verified**.
-- No provider, live, paid, or external service call was made.
+- Allowance RED:
+  `uv run pytest -q tests/test_task_allowances_v6.py`
+  — **6 failed, 10 passed**. Failures reproduced missing episode snapshot fields, ignored continuation multiplier/count bounds, and blocker behavior.
+- Active-time RED:
+  `uv run pytest -q tests/test_task_active_time_v6.py`
+  — collection failed because `elapsed_active_ms` was absent.
+- Lease-expiry RED, using the authorized disposable PostgreSQL URL and the schema-isolated fixture:
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q tests/integration/test_task_allowances_postgres.py::test_expired_lease_after_allowance_lock_wait_is_rejected`
+  — failed because the expired reservation was admitted.
+- Stale-row RED:
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q tests/integration/test_task_allowances_postgres.py::test_preloaded_allowance_row_is_refreshed_after_other_session_commits`
+  — failed because the expected exhaustion refusal did not occur.
+- Final focused GREEN:
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q tests/test_task_allowances_v6.py tests/test_task_active_time_v6.py tests/integration/test_task_allowances_postgres.py`
+  — **39 passed**, including isolated migration/cleanup, concurrent allowance-row initialization and reservation, cross-run charging, replay, two-connection lease expiry/cancel/takeover, stale ORM refresh, episode/task/hard boundaries, and persisted active-time recovery.
+- Focused regression GREEN:
+  `TEST_POSTGRES_URL=<authorized-disposable-postgres-url> uv run pytest -q tests/test_task_allowances_v6.py tests/test_task_active_time_v6.py tests/integration/test_task_allowances_postgres.py tests/test_task_state.py tests/test_task_v6_contracts.py tests/test_session_admission.py tests/test_tool_run_commands.py tests/test_run_transcript.py`
+  — **125 passed**, one existing SQLAlchemy deprecation warning.
+- Ruff on changed Python files and `git diff --check` — **passed**.
+- Normal pre-commit hooks passed for the code commit (API Ruff, API unit lane, and staged secret scan; unrelated frontend hooks reported no matching files).
+- No all-lanes/full-stack run was made in this round. The prior report records the earlier all-lanes attempt timing out with failures/errors before completion; this round does not claim it passed.
+- No provider, live, paid, or external service calls were made.
 
-## Limits and remaining gates
+## Remaining gates and limitations
 
-This is a foundation only, **not end-to-end admission enforcement**. The function is not wired into provider dispatch, `runs/budget.py`, tool execution/admission, or typed report/source handling. Tasks 8–10 remain open; production operation/report/source integration is absent. V6 remains disabled.
+This remains a safe foundation, not production end-to-end admission. Tasks 8–10, provider/tool dispatch wiring, budget/runner integration, and typed report/source integration remain open. V6 remains disabled.
 
-Logical plan-step uniqueness across revisions, cumulative model-turn/physical-generation settlement, per-episode ceilings, actual-usage settlement/projection, and grant-driven allowance revisions are not integrated. Reservation keys are unique per task and must be supplied by a future caller; this change cannot ensure they encode a stable stage/operation identity. Active interval helpers are not wired to run start/wait/recovery hooks, and crash-recovery charging was not exercised. Full parameterized limit-1/limit/limit+1 coverage, SQLite persistence/migration coverage, and the complete API suite remain open.
+Continuation approval/grant persistence is absent. Although the evaluator supports a validated multiplier for approved-count snapshots, persisted reservation and clock entry points reject any count other than one; no allowance is silently granted. Logical step uniqueness across plan revisions, charge-key derivation from stable stage/operation identity, physical generation/model-turn settlement, actual usage settlement/projection, and report/source integration remain open.
+
+Abandoned active intervals are conservatively recovered on the next fenced `open_active_interval`; recovery/reconciliation hooks and terminal-run charging are not wired. The active helpers are not connected to production start/wait/stop paths. The previous full suite is not claimed; no all-lanes run was performed here.
 
 ## Commits
 
-- `8930c5e339060f932c7b44e1928059cfb43f23bc` — `feat: enforce cumulative v6 task allowances`
-- `dac1127abc85b9ec305f3fb41fc84ad515f1d022` — `fix: serialize initial v6 allowance creation`
-- Report: recorded in the following documentation commit.
+- Prior foundation: `8930c5e339060f932c7b44e1928059cfb43f23bc`
+- Prior row-init race fix: `dac1127abc85b9ec305f3fb41fc84ad515f1d022`
+- Fix-round code: `3f7c0d4d2819aa032d5981784115d858655de350`
+- Fix-round report: recorded in the following documentation commit.
