@@ -82,7 +82,7 @@ class TaskPlanProposedEvent(BaseModel):
     revision: int = Field(ge=1)
     mode: Literal["auto", "copilot"]
     review_digest: str = Field(pattern=SHA256_PATTERN)
-    steps: list[TaskPlanStepSummary] = Field(min_length=1, max_length=8)
+    steps: list[TaskPlanStepSummary] = Field(min_length=1)
 
 
 class TaskProgressEvent(BaseModel):
@@ -105,8 +105,8 @@ class TaskProgressEvent(BaseModel):
         "failed",
         "cancelled",
     ]
-    steps: list[TaskStepSummary] = Field(default_factory=list, max_length=8)
-    skipped_steps: list[str] = Field(default_factory=list, max_length=8)
+    steps: list[TaskStepSummary] = Field(default_factory=list)
+    skipped_steps: list[str] = Field(default_factory=list)
     verified_outputs: list[TaskArtifactLink] = Field(
         default_factory=list, max_length=64
     )

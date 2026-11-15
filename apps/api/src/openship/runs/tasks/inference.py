@@ -401,6 +401,16 @@ def _plan_of(payload: dict, execution, progress: TaskProgress) -> TaskPlan:
         raise ProviderError(
             "invalid_response", safe_message="The plan carries no steps."
         )
+    max_steps = (
+        execution.episode_limits.max_plan_steps
+        if getattr(execution, "graph_version", None) == 6
+        else getattr(getattr(execution, "task_limits", None), "max_steps", 8)
+    )
+    if len(steps) > max_steps:
+        raise ProviderError(
+            "invalid_response",
+            safe_message="The plan exceeds this run's admitted task step allowance.",
+        )
 
     pinned = {ref.id: ref for ref in execution.allowed_capabilities}
     profiles = tuple(sorted(execution.profile_catalog.profiles))

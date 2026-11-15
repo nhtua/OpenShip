@@ -38,25 +38,31 @@ from ...execution.models import ToolOperation
 from .contracts import TaskAssessment, VerificationCheck, VerificationReport
 from .models import TaskStepAttempt
 from .state import _json, read_plan, read_progress
+from .task_context import TaskExecutionContext
 
 _OPERATION_EVIDENCE = "operation:"
 _ARTIFACT_EVIDENCE = "artifact:"
 
 
 def operation_result_reference(
-    step_id: str, db, run_id: UUID
+    step_id: str,
+    db,
+    run_id: UUID,
+    *,
+    context: TaskExecutionContext | None = None,
 ) -> str:
     """Evidence reference for a verified result-only step's committed result.
 
     A result-only step publishes no artifact, so its evidence is the durable
     committed operation identity that produced its result.
     """
-    attempt = (
-        db.query(TaskStepAttempt)
-        .filter(TaskStepAttempt.run_id == run_id, TaskStepAttempt.step_id == step_id)
-        .order_by(TaskStepAttempt.ordinal.desc())
-        .first()
+    attempts = db.query(TaskStepAttempt).filter(TaskStepAttempt.step_id == step_id)
+    attempts = (
+        attempts.filter(TaskStepAttempt.task_id == context.task_id)
+        if context is not None and context.task_id is not None
+        else attempts.filter(TaskStepAttempt.run_id == run_id)
     )
+    attempt = attempts.order_by(TaskStepAttempt.ordinal.desc()).first()
     operation = _operation_row(db, attempt.operation_id) if attempt else None
     if operation is not None and operation.request_digest:
         return _OPERATION_EVIDENCE + operation.request_digest
@@ -100,7 +106,10 @@ def _result_only_evidence(operation: ToolOperation, db) -> tuple[bool, str]:
         return False, "the result references a missing or unready artifact"
     data = _stored_bytes(artifact)
     if data is None:
-        return False, "the referenced artifact's stored bytes no longer prove its identity"
+        return (
+            False,
+            "the referenced artifact's stored bytes no longer prove its identity",
+        )
     content = result.get("content")
     if isinstance(content, str) and data.decode("utf-8") != content:
         return False, "the committed result content does not match the stored artifact"
@@ -116,14 +125,21 @@ class VerificationError(RuntimeError):
         self.message = message
 
 
-def _step_attempts(db, run_id: UUID, step_id: str) -> list[TaskStepAttempt]:
+def _step_attempts(
+    db,
+    run_id: UUID,
+    step_id: str,
+    *,
+    context: TaskExecutionContext | None = None,
+) -> list[TaskStepAttempt]:
     """This step's committed attempts, oldest first."""
-    return (
-        db.query(TaskStepAttempt)
-        .filter(TaskStepAttempt.run_id == run_id, TaskStepAttempt.step_id == step_id)
-        .order_by(TaskStepAttempt.ordinal)
-        .all()
+    attempts = db.query(TaskStepAttempt).filter(TaskStepAttempt.step_id == step_id)
+    attempts = (
+        attempts.filter(TaskStepAttempt.task_id == context.task_id)
+        if context is not None and context.task_id is not None
+        else attempts.filter(TaskStepAttempt.run_id == run_id)
     )
+    return attempts.order_by(TaskStepAttempt.ordinal).all()
 
 
 def _operation_row(db, operation_id: UUID) -> ToolOperation | None:
@@ -149,7 +165,10 @@ def _published_rows(db, operation: ToolOperation) -> tuple[Artifact, ...]:
     if not identities:
         return ()
     return tuple(
-        db.query(Artifact).filter(Artifact.id.in_(identities)).order_by(Artifact.id).all()
+        db.query(Artifact)
+        .filter(Artifact.id.in_(identities))
+        .order_by(Artifact.id)
+        .all()
     )
 
 
@@ -190,6 +209,7 @@ def verify_step(
     run_id: UUID,
     step_id: str,
     assessment: TaskAssessment,
+    context: TaskExecutionContext | None = None,
 ) -> VerificationReport:
     """One step's verdict from durable evidence, or the gap that keeps it failed.
 
@@ -199,14 +219,18 @@ def verify_step(
     citation that does not resolve is a failed check, never a permission to
     pass.
     """
-    plan = read_plan(db, run_id)
+    plan = read_plan(db, run_id, context=context)
     if plan is None:
-        raise VerificationError("plan_missing", "a run with no plan has no step to verify")
+        raise VerificationError(
+            "plan_missing", "a run with no plan has no step to verify"
+        )
     step = next((item for item in plan.steps if item.id == step_id), None)
     if step is None:
-        raise VerificationError("step_unknown", "the step does not belong to the current plan")
+        raise VerificationError(
+            "step_unknown", "the step does not belong to the current plan"
+        )
 
-    attempts = _step_attempts(db, run_id, step_id)
+    attempts = _step_attempts(db, run_id, step_id, context=context)
     latest = attempts[-1] if attempts else None
     operation = _operation_row(db, latest.operation_id) if latest is not None else None
     rows = _published_rows(db, operation) if operation is not None else ()
@@ -244,14 +268,15 @@ def verify_step(
             )
         )
     else:
-        checks.append(
-            VerificationCheck(name="committed attempt outcome", passed=False)
-        )
+        checks.append(VerificationCheck(name="committed attempt outcome", passed=False))
 
     for row in rows:
         if not _artifact_covers(row, operation):
             checks.append(
-                VerificationCheck(name=f"published artifact provenance {row.display_name}", passed=False)
+                VerificationCheck(
+                    name=f"published artifact provenance {row.display_name}",
+                    passed=False,
+                )
             )
         elif verified_bytes.get(row.display_name) is None:
             checks.append(
@@ -287,11 +312,7 @@ def verify_step(
     else:
         for name in step.expected_outputs:
             row = by_name.get(name)
-            if (
-                row is None
-                or row.status != "ready"
-                or verified_bytes.get(name) is None
-            ):
+            if row is None or row.status != "ready" or verified_bytes.get(name) is None:
                 missing.append(name)
                 checks.append(
                     VerificationCheck(name=f"declared output {name}", passed=False)
@@ -305,7 +326,9 @@ def verify_step(
                 )
             )
 
-    resolved = set(evidence) | {_ARTIFACT_EVIDENCE + row.sha256 for row in by_name.values()}
+    resolved = set(evidence) | {
+        _ARTIFACT_EVIDENCE + row.sha256 for row in by_name.values()
+    }
     unresolved = tuple(
         reference for reference in assessment.evidence_refs if reference not in resolved
     )
@@ -334,22 +357,28 @@ def verify_step(
     report_evidence = tuple(dict.fromkeys(evidence + list(covered)))[:16]
     unique_missing = tuple(dict.fromkeys(missing))[:16]
     explanation = (
-        (
-            f"Step {step_id} is covered by the committed attempt and the artifacts "
-            "that operation published."
-            if passed
-            else (
-                f"Step {step_id} is not verified: "
-                + (
-                    ", ".join(unique_missing) + " were not published as ready artifacts. "
-                    if unique_missing
-                    else ""
-                )
-                + ("cited evidence does not resolve to this run's records. " if unresolved else "")
-                + ("the committed outcome or its evidence is missing." if not unique_missing and not unresolved else "")
+        f"Step {step_id} is covered by the committed attempt and the artifacts "
+        "that operation published."
+        if passed
+        else (
+            f"Step {step_id} is not verified: "
+            + (
+                ", ".join(unique_missing) + " were not published as ready artifacts. "
+                if unique_missing
+                else ""
             )
-        ).strip()
-    )
+            + (
+                "cited evidence does not resolve to this run's records. "
+                if unresolved
+                else ""
+            )
+            + (
+                "the committed outcome or its evidence is missing."
+                if not unique_missing and not unresolved
+                else ""
+            )
+        )
+    ).strip()
     return VerificationReport(
         step_id=step_id,
         passed=passed,
@@ -360,17 +389,25 @@ def verify_step(
     )
 
 
-def verify_task(db, *, run_id: UUID, assessment: TaskAssessment) -> VerificationReport:
+def verify_task(
+    db,
+    *,
+    run_id: UUID,
+    assessment: TaskAssessment,
+    context: TaskExecutionContext | None = None,
+) -> VerificationReport:
     """Task-wide coverage: every required deliverable, or the gap that remains.
 
     A skipped step is never a verified one, so its deliverables stay in
     ``missing`` until something already covered in this scope supplies them;
     that is what keeps a partial task partial instead of completed.
     """
-    plan = read_plan(db, run_id)
+    plan = read_plan(db, run_id, context=context)
     if plan is None:
-        raise VerificationError("plan_missing", "a run with no plan has nothing to verify")
-    progress = read_progress(db, run_id)
+        raise VerificationError(
+            "plan_missing", "a run with no plan has nothing to verify"
+        )
+    progress = read_progress(db, run_id, context=context)
     verified = set(progress.verified_steps)
     covered: dict[str, ArtifactRef] = {}
     for reference in progress.verified_outputs:
@@ -381,16 +418,16 @@ def verify_task(db, *, run_id: UUID, assessment: TaskAssessment) -> Verification
     checks: list[VerificationCheck] = []
     missing: list[str] = []
     for step in plan.steps:
-        uncovered = tuple(
-            name for name in step.expected_outputs if name not in covered
-        )
+        uncovered = tuple(name for name in step.expected_outputs if name not in covered)
         if step.id in verified:
             if step.is_result_only:
                 checks.append(
                     VerificationCheck(
                         name=f"step {step.id} verified",
                         passed=True,
-                        evidence_ref=operation_result_reference(step.id, db, run_id),
+                        evidence_ref=operation_result_reference(
+                            step.id, db, run_id, context=context
+                        ),
                     )
                 )
                 continue
@@ -420,26 +457,29 @@ def verify_task(db, *, run_id: UUID, assessment: TaskAssessment) -> Verification
                 result_only_evidence.append(ref)
     evidence_refs = tuple(
         dict.fromkeys(
-            [
-                _ARTIFACT_EVIDENCE + covered[name].sha256
-                for name in sorted(covered)
-            ]
+            [_ARTIFACT_EVIDENCE + covered[name].sha256 for name in sorted(covered)]
             + result_only_evidence
         )
     )
     passed = not missing and all(check.passed for check in checks)
     unique_missing = tuple(dict.fromkeys(missing))[:16]
     explanation = (
-        (
-            "Every plan step is covered by verified evidence."
-            if passed
-            else (
-                "Task verification is not complete: "
-                + (", ".join(unique_missing) + " remain uncovered. " if unique_missing else "")
-                + ("the assessed evidence cites nothing durable." if not unique_missing else "")
+        "Every plan step is covered by verified evidence."
+        if passed
+        else (
+            "Task verification is not complete: "
+            + (
+                ", ".join(unique_missing) + " remain uncovered. "
+                if unique_missing
+                else ""
             )
-        ).strip()
-    )
+            + (
+                "the assessed evidence cites nothing durable."
+                if not unique_missing
+                else ""
+            )
+        )
+    ).strip()
     return VerificationReport(
         step_id=None,
         passed=passed,

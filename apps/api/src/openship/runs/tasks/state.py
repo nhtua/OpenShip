@@ -26,12 +26,14 @@ from ...execution.models import ToolOperation
 from ...workspace.models import Project
 from ..models import Run, RunJob
 from ..queue import Claim
+from ..sessions.models import ConversationSession
 from .contracts import (
     ExecutionConfigV5,
     TaskAttempt,
     TaskCallBinding,
     TaskCounters,
     TaskDecision,
+    TaskLimits,
     TaskPlan,
     TaskRecoveryReport,
     VerificationReport,
@@ -40,9 +42,13 @@ from .models import (
     TaskDecisionRecord,
     TaskPlanRecord,
     TaskRecord,
+    TaskRunBinding,
     TaskStepAttempt,
 )
 from .projections import TaskProgressProjection, TaskStepProgress, read_task_summary
+from .task_context import TaskExecutionContext
+from .v6_contracts import ExecutionConfigV6
+from .v6_state import task_for_run
 
 TERMINAL_RUN_STATUSES = frozenset(
     {"completed", "failed", "cancelled", "timed_out", "stale"}
@@ -71,6 +77,7 @@ class _ClaimState:
     run: Run
     job: RunJob
     task: TaskRecord | None
+    context: TaskExecutionContext | None = None
 
 
 def _now() -> datetime:
@@ -111,6 +118,21 @@ def _verified_outputs(task: TaskRecord) -> tuple[ArtifactRef, ...]:
 def _verified_steps(task: TaskRecord) -> tuple[str, ...]:
     raw = _json(task.verified_steps_json, [])
     return tuple(raw)
+
+
+def _call_bindings(task: TaskRecord) -> tuple[TaskCallBinding, ...]:
+    raw = _json(task.call_bindings_json, [])
+    try:
+        bindings = []
+        for item in raw:
+            if isinstance(item, dict) and isinstance(item.get("run_id"), str):
+                item = {**item, "run_id": uuid.UUID(item["run_id"])}
+            bindings.append(TaskCallBinding.model_validate(item))
+        return tuple(bindings)
+    except (TypeError, ValueError) as invalid:
+        raise TaskStateError(
+            "state_corrupt", "task call bindings are invalid"
+        ) from invalid
 
 
 def _load_plan(row: TaskPlanRecord) -> TaskPlan:
@@ -238,7 +260,7 @@ def _project(db, task: TaskRecord | None) -> TaskProgressProjection:
         verified_outputs=_verified_outputs(task),
         verified_steps=verified_steps,
         skipped_steps=tuple(_json(task.skipped_steps_json, [])),
-        call_bindings=tuple(_json(task.call_bindings_json, [])),
+        call_bindings=_call_bindings(task),
         pending_decision=_pending_decision(db, task),
         counters=_counters(task),
         last_disposition=task.last_disposition,
@@ -246,8 +268,87 @@ def _project(db, task: TaskRecord | None) -> TaskProgressProjection:
     )
 
 
-def read_progress(db, run_id: uuid.UUID) -> TaskProgressProjection:
+def _task_from_context(db, context: TaskExecutionContext) -> TaskRecord | None:
+    run = db.query(Run).filter(Run.id == context.run_id).one_or_none()
+    if run is None or (run.graph_version or 1) != context.graph_version:
+        raise TaskStateError(
+            "task_context", "the admitted context does not match the run"
+        )
+    if context.graph_version == 6:
+        session = db.get(ConversationSession, context.session_id)
+        try:
+            pinned = ExecutionConfigV6.model_validate_json(
+                run.execution_configuration or ""
+            )
+        except ValueError as invalid:
+            raise TaskStateError(
+                "task_context", "the pinned v6 configuration is unreadable"
+            ) from invalid
+        if (
+            session is None
+            or session.epoch != context.session_epoch
+            or session.conversation_id != run.conversation_id
+            or session.project_id != run.project_id
+            or session.owner_run_id != run.id
+            or pinned != context.pinned_configuration
+        ):
+            raise TaskStateError(
+                "task_context", "the admitted session snapshot is stale"
+            )
+    task = task_for_run(db, context.run_id)
+    if task is not None and context.task_id is not None and task.id != context.task_id:
+        raise TaskStateError(
+            "task_membership",
+            "the admitted context does not match current task membership",
+        )
+    if task is not None and context.task_id is None and task.run_id != context.run_id:
+        raise TaskStateError(
+            "task_membership", "a successor run requires explicit task membership"
+        )
+    if task is not None and (
+        task.graph_version != 6
+        or task.run_id != context.pinned_configuration.task_context.root_run_id
+        or task.conversation_id != run.conversation_id
+        or task.project_id != run.project_id
+        or task.initiator_id != context.pinned_configuration.task_context.initiator_id
+    ):
+        raise TaskStateError(
+            "task_membership", "the task does not belong to the admitted session"
+        )
+    if task is None and context.task_id is not None:
+        raise TaskStateError(
+            "task_membership", "the admitted task is not a member of the current run"
+        )
+    if (
+        task is not None
+        and context.plan_revision > 0
+        and task.current_revision != context.plan_revision
+    ):
+        raise TaskStateError(
+            "stale_revision", "the admitted plan revision has advanced"
+        )
+    if task is not None and context.plan_digest is not None:
+        current_plan = _current_plan(db, task)
+        if current_plan is None or current_plan.digest != context.plan_digest:
+            raise TaskStateError(
+                "stale_revision", "the admitted plan identity has changed"
+            )
+    return task
+
+
+def read_progress(
+    db, run_id: uuid.UUID | None = None, *, context: TaskExecutionContext | None = None
+) -> TaskProgressProjection:
     """Read the current durable projection without locking or mutating."""
+    if context is not None:
+        return _project(db, _task_from_context(db, context))
+    if run_id is None:
+        raise TypeError("run_id or task execution context is required")
+    run = db.get(Run, run_id)
+    if run is not None and (run.graph_version or 1) == 6:
+        raise TaskStateError(
+            "task_context", "v6 task progress requires current task membership"
+        )
     task = db.query(TaskRecord).filter(TaskRecord.run_id == run_id).one_or_none()
     return _project(db, task)
 
@@ -265,7 +366,9 @@ def _progress_payload(db, task: TaskRecord) -> dict:
     return payload
 
 
-def read_plan(db, run_id: uuid.UUID) -> TaskPlan | None:
+def read_plan(
+    db, run_id: uuid.UUID | None = None, *, context: TaskExecutionContext | None = None
+) -> TaskPlan | None:
     """The plan this run is on, as its durable record says, without locking.
 
     A resumed graph invocation has no checkpoint draft to read, so the step
@@ -273,7 +376,17 @@ def read_plan(db, run_id: uuid.UUID) -> TaskPlan | None:
     with its step intents, capabilities and expectations. Nothing is rebuilt
     from a model draft here.
     """
-    task = db.query(TaskRecord).filter(TaskRecord.run_id == run_id).one_or_none()
+    if context is not None:
+        task = _task_from_context(db, context)
+    else:
+        if run_id is None:
+            raise TypeError("run_id or task execution context is required")
+        run = db.get(Run, run_id)
+        if run is not None and (run.graph_version or 1) == 6:
+            raise TaskStateError(
+                "task_context", "v6 task plans require current task membership"
+            )
+        task = db.query(TaskRecord).filter(TaskRecord.run_id == run_id).one_or_none()
     if task is None:
         return None
     row = _current_plan(db, task)
@@ -282,7 +395,9 @@ def read_plan(db, run_id: uuid.UUID) -> TaskPlan | None:
     return _load_plan(row)
 
 
-def _claim_state(db, claim: Claim) -> _ClaimState:
+def _claim_state(
+    db, claim: Claim, context: TaskExecutionContext | None = None
+) -> _ClaimState:
     if not isinstance(claim, Claim):
         raise TaskStateError("invalid_claim", "a worker claim is required")
     if claim.user_id is None:
@@ -332,27 +447,128 @@ def _claim_state(db, claim: Claim) -> _ClaimState:
         .populate_existing()
         .one_or_none()
     )
-    task = (
-        db.query(TaskRecord)
-        .filter(TaskRecord.run_id == claim.run_id)
-        .with_for_update()
-        .populate_existing()
-        .one_or_none()
-    )
+    if context is not None and context.graph_version == 6:
+        binding = (
+            db.query(TaskRunBinding)
+            .filter(TaskRunBinding.run_id == claim.run_id)
+            .one_or_none()
+        )
+        if binding is not None:
+            task = (
+                db.query(TaskRecord)
+                .filter(TaskRecord.id == binding.task_id)
+                .with_for_update()
+                .populate_existing()
+                .one_or_none()
+            )
+        else:
+            task = (
+                db.query(TaskRecord)
+                .filter(TaskRecord.run_id == claim.run_id)
+                .with_for_update()
+                .populate_existing()
+                .one_or_none()
+            )
+    else:
+        task = (
+            db.query(TaskRecord)
+            .filter(TaskRecord.run_id == claim.run_id)
+            .with_for_update()
+            .populate_existing()
+            .one_or_none()
+        )
 
     if run is None:
         raise TaskStateError("run_not_found", "the claimed run does not exist")
-    if run.kind != "chat" or (run.graph_version or 1) != 5:
+    graph_version = run.graph_version or 1
+    if run.kind != "chat" or graph_version not in {5, 6}:
         raise TaskStateError(
-            "run_not_task", "task state is only valid for a v5 chat root run"
+            "run_not_task", "task state is only valid for an admitted chat task run"
         )
+    if graph_version == 6:
+        if context is None or context.graph_version != 6 or context.run_id != run.id:
+            raise TaskStateError(
+                "task_context", "a current admitted task context is required"
+            )
+        if not isinstance(context.pinned_configuration, ExecutionConfigV6):
+            raise TaskStateError(
+                "task_context", "the pinned v6 configuration is unreadable"
+            )
+        session = (
+            db.query(ConversationSession)
+            .filter(ConversationSession.id == context.session_id)
+            .one_or_none()
+        )
+        execution = context.pinned_configuration
+        try:
+            pinned = ExecutionConfigV6.model_validate_json(
+                run.execution_configuration or ""
+            )
+        except ValueError as invalid:
+            raise TaskStateError(
+                "task_context", "the pinned v6 configuration is unreadable"
+            ) from invalid
+        if (
+            session is None
+            or session.epoch != context.session_epoch
+            or session.conversation_id != run.conversation_id
+            or session.project_id != run.project_id
+            or session.owner_run_id != run.id
+            or session.owner_fence != claim.fence
+            or execution.session_id != session.id
+            or execution.session_epoch != session.epoch
+            or pinned != execution
+            or execution.task_context.root_run_id
+            != (task.run_id if task is not None else run.id)
+        ):
+            raise TaskStateError(
+                "task_context", "the task context does not match the current session"
+            )
+        if task is not None and (
+            task.graph_version != 6
+            or task.conversation_id != run.conversation_id
+            or task.project_id != run.project_id
+            or task.initiator_id != claim.user_id
+        ):
+            raise TaskStateError(
+                "task_membership", "the task does not belong to the current session"
+            )
+        if (
+            task is not None
+            and context.task_id is not None
+            and task.id != context.task_id
+        ):
+            raise TaskStateError(
+                "task_membership", "the task is not a member of the current run"
+            )
+        if task is not None and context.task_id is None and task.run_id != run.id:
+            raise TaskStateError(
+                "task_membership", "a successor run requires explicit task membership"
+            )
+        if task is not None and context.plan_revision > 0:
+            current_plan = _current_plan(db, task)
+            if task.current_revision != context.plan_revision or (
+                context.plan_digest is not None
+                and (current_plan is None or current_plan.digest != context.plan_digest)
+            ):
+                raise TaskStateError(
+                    "stale_revision", "the admitted plan identity has changed"
+                )
+        if task is None and context.task_id is not None:
+            raise TaskStateError(
+                "task_membership", "the task is not a member of the current run"
+            )
+    elif context is not None and (
+        context.graph_version != 5 or context.run_id != run.id
+    ):
+        raise TaskStateError("task_context", "the task context does not match the run")
     if run.status in TERMINAL_RUN_STATUSES:
         raise TaskStateError("run_terminal", "the run is already terminal")
     if run.fence != claim.fence:
         raise TaskStateError("stale_claim", "the run fence has moved")
     if job is None or job.fence != claim.fence or job.owner_id != claim.worker_id:
         raise TaskStateError("stale_claim", "the job is not owned by this claim")
-    return _ClaimState(run=run, job=job, task=task)
+    return _ClaimState(run=run, job=job, task=task, context=context)
 
 
 def _default_context(run: Run, claim: Claim) -> dict:
@@ -375,7 +591,10 @@ def _default_context(run: Run, claim: Claim) -> dict:
     if not run.execution_configuration:
         return legacy
     try:
-        config = ExecutionConfigV5.model_validate_json(run.execution_configuration)
+        if (run.graph_version or 1) == 6:
+            config = ExecutionConfigV6.model_validate_json(run.execution_configuration)
+        else:
+            config = ExecutionConfigV5.model_validate_json(run.execution_configuration)
     except ValueError as exc:
         raise TaskStateError(
             "state_corrupt", "the task run execution configuration is invalid"
@@ -399,6 +618,7 @@ def save_plan(
     plan: TaskPlan,
     *,
     expected_revision: int,
+    context: TaskExecutionContext | None = None,
 ) -> TaskProgressProjection:
     """Persist one validated plan revision, refusing stale or rewritten plans."""
     if not isinstance(plan, TaskPlan):
@@ -412,9 +632,23 @@ def save_plan(
             "stale_revision", "expected_revision must be the current revision"
         )
 
-    state = _claim_state(db, claim)
+    state = _claim_state(db, claim, context)
     task = state.task
     digest = plan.digest
+    if context is not None:
+        max_steps = context.max_plan_steps
+    elif (state.run.graph_version or 1) == 5 and state.run.execution_configuration:
+        max_steps = ExecutionConfigV5.model_validate_json(
+            state.run.execution_configuration
+        ).task_limits.max_steps
+    elif (state.run.graph_version or 1) == 5:
+        max_steps = TaskLimits().max_steps
+    else:
+        max_steps = 0
+    if max_steps and len(plan.steps) > max_steps:
+        raise TaskStateError(
+            "plan_limit", "the plan exceeds the admitted task step allowance"
+        )
 
     if task is None:
         if expected_revision != 0 or plan.revision != 1:
@@ -422,20 +656,22 @@ def save_plan(
                 "stale_revision",
                 "a new task starts at revision 1 with expected_revision 0",
             )
-        context = _default_context(state.run, claim)
+        task_defaults = _default_context(state.run, claim)
         task = TaskRecord(
             run_id=state.run.id,
             project_id=state.run.project_id,
             conversation_id=state.run.conversation_id,
             initiator_id=claim.user_id,
-            scope=context["scope"],
-            mode=context["mode"],
-            graph_version=int(context["graph_version"]),
+            scope=task_defaults["scope"],
+            mode=task_defaults["mode"],
+            graph_version=(
+                state.run.graph_version or int(task_defaults["graph_version"])
+            ),
             current_revision=1,
             status="planned",
             digest=digest,
             fence=claim.fence,
-            context_json=json.dumps(context),
+            context_json=json.dumps(task_defaults),
             counters_json=TaskCounters().model_dump_json(),
             accepted_evidence_json="[]",
             verified_outputs_json="[]",
@@ -478,7 +714,7 @@ def save_plan(
     db.add(
         TaskPlanRecord(
             task_id=task.id,
-            run_id=task.run_id,
+            run_id=claim.run_id,
             revision=plan.revision,
             digest=digest,
             status=plan.status,
@@ -495,11 +731,11 @@ def save_plan(
     append_event(
         db,
         conversation_id=task.conversation_id,
-        run_id=task.run_id,
+        run_id=claim.run_id,
         event_type="task.plan_proposed",
         payload={
             "schema_version": 1,
-            "run_id": str(task.run_id),
+            "run_id": str(claim.run_id),
             "revision": plan.revision,
             "mode": task.mode,
             "review_digest": digest,
@@ -515,17 +751,6 @@ def save_plan(
     )
     db.flush()
     return _project(db, task)
-
-
-def _attempt_for_operation(db, run_id: uuid.UUID, operation_id: uuid.UUID):
-    return (
-        db.query(TaskStepAttempt)
-        .filter(
-            TaskStepAttempt.run_id == run_id,
-            TaskStepAttempt.operation_id == operation_id,
-        )
-        .one_or_none()
-    )
 
 
 def _validate_operation(
@@ -614,6 +839,7 @@ def record_attempt_result(
     step_id: str,
     attempt: int,
     operation_id: uuid.UUID,
+    context: TaskExecutionContext | None = None,
 ) -> TaskProgressProjection:
     """Track one committed operation as a step attempt, idempotently."""
     if (
@@ -624,7 +850,7 @@ def record_attempt_result(
         raise TaskStateError(
             "invalid_attempt", "attempt ordinals are bounded from 1 to 3"
         )
-    state = _claim_state(db, claim)
+    state = _claim_state(db, claim, context)
     task = state.task
     if task is None:
         raise TaskStateError("task_missing", "no plan has been saved for this run")
@@ -640,7 +866,14 @@ def record_attempt_result(
 
     operation, outcome, evidence = _validate_operation(db, state, claim, operation_id)
 
-    existing_operation = _attempt_for_operation(db, task.run_id, operation.id)
+    existing_operation = (
+        db.query(TaskStepAttempt)
+        .filter(
+            TaskStepAttempt.task_id == task.id,
+            TaskStepAttempt.operation_id == operation.id,
+        )
+        .one_or_none()
+    )
     if existing_operation is not None:
         if (
             existing_operation.step_id != step_id
@@ -655,7 +888,7 @@ def record_attempt_result(
     existing_ordinal = (
         db.query(TaskStepAttempt)
         .filter(
-            TaskStepAttempt.run_id == task.run_id,
+            TaskStepAttempt.task_id == task.id,
             TaskStepAttempt.step_id == step_id,
             TaskStepAttempt.ordinal == attempt,
         )
@@ -671,7 +904,7 @@ def record_attempt_result(
             db.add(
                 TaskStepAttempt(
                     task_id=task.id,
-                    run_id=task.run_id,
+                    run_id=claim.run_id,
                     plan_revision=task.current_revision,
                     step_id=step_id,
                     ordinal=attempt,
@@ -687,7 +920,14 @@ def record_attempt_result(
             )
             db.flush()
     except IntegrityError as exc:
-        replay = _attempt_for_operation(db, task.run_id, operation.id)
+        replay = (
+            db.query(TaskStepAttempt)
+            .filter(
+                TaskStepAttempt.task_id == task.id,
+                TaskStepAttempt.operation_id == operation.id,
+            )
+            .one_or_none()
+        )
         if (
             replay is not None
             and replay.step_id == step_id
@@ -715,10 +955,10 @@ def record_attempt_result(
     append_event(
         db,
         conversation_id=task.conversation_id,
-        run_id=task.run_id,
+        run_id=claim.run_id,
         event_type="task.attempt_recorded",
         payload={
-            "run_id": str(task.run_id),
+            "run_id": str(claim.run_id),
             "revision": task.current_revision,
             "step_id": step_id,
             "attempt": attempt,
@@ -731,7 +971,7 @@ def record_attempt_result(
     append_event(
         db,
         conversation_id=task.conversation_id,
-        run_id=task.run_id,
+        run_id=claim.run_id,
         event_type="task.progress",
         payload=_progress_payload(db, task),
     )
@@ -744,6 +984,7 @@ def record_task_call(
     claim: Claim,
     *,
     binding: TaskCallBinding,
+    context: TaskExecutionContext | None = None,
 ) -> TaskProgressProjection:
     """Commit the logical call a step is about to make, before it dispatches.
 
@@ -756,7 +997,7 @@ def record_task_call(
     """
     if not isinstance(binding, TaskCallBinding):
         raise TaskStateError("invalid_binding", "a strict call binding is required")
-    state = _claim_state(db, claim)
+    state = _claim_state(db, claim, context)
     task = state.task
     if task is None:
         raise TaskStateError("task_missing", "no plan has been saved for this run")
@@ -769,17 +1010,16 @@ def record_task_call(
             "stale_revision", "the call binds a plan revision the run is not on"
         )
     if binding.step_id not in {step.id for step in plan.steps}:
-        raise TaskStateError("step_unknown", "the call binds a step outside the current plan")
+        raise TaskStateError(
+            "step_unknown", "the call binds a step outside the current plan"
+        )
 
-    recorded = _json(task.call_bindings_json, [])
-    if not isinstance(recorded, list):
-        raise TaskStateError("state_corrupt", "call bindings are not a list")
-    for item in recorded:
-        try:
-            existing = TaskCallBinding(**item)
-        except (TypeError, ValueError):
-            raise TaskStateError("state_corrupt", "a recorded call binding is unreadable") from None
-        if existing.logical_call_id == binding.logical_call_id:
+    recorded = _call_bindings(task)
+    for existing in recorded:
+        if (
+            existing.logical_call_id == binding.logical_call_id
+            and existing.run_id == binding.run_id
+        ):
             if (
                 existing.step_id == binding.step_id
                 and existing.attempt == binding.attempt
@@ -790,10 +1030,18 @@ def record_task_call(
                 "call_binding_conflict",
                 "that logical call is already bound to another step attempt",
             )
+    if (
+        context is not None
+        and context.graph_version == 6
+        and binding.run_id != claim.run_id
+    ):
+        raise TaskStateError(
+            "call_binding_scope", "the call binding does not name the current run"
+        )
 
     attempts = (
         db.query(TaskStepAttempt)
-        .filter_by(run_id=task.run_id, step_id=binding.step_id)
+        .filter_by(task_id=task.id, step_id=binding.step_id)
         .count()
     )
     if binding.attempt != attempts + 1:
@@ -803,7 +1051,10 @@ def record_task_call(
         )
 
     task.call_bindings_json = json.dumps(
-        [*recorded, binding.model_dump(mode="json")],
+        [
+            *(item.model_dump(mode="json") for item in recorded),
+            binding.model_dump(mode="json"),
+        ],
         sort_keys=True,
     )
     task.fence = claim.fence
@@ -818,6 +1069,7 @@ def record_verification(
     *,
     step_id: str,
     report: VerificationReport,
+    context: TaskExecutionContext | None = None,
 ) -> TaskProgressProjection:
     """Commit one step's verdict, recording only evidence the records hold.
 
@@ -828,8 +1080,10 @@ def record_verification(
     step is refused outright, because a user's skip is never a verified success.
     """
     if not isinstance(report, VerificationReport):
-        raise TaskStateError("invalid_report", "a strict verification report is required")
-    state = _claim_state(db, claim)
+        raise TaskStateError(
+            "invalid_report", "a strict verification report is required"
+        )
+    state = _claim_state(db, claim, context)
     task = state.task
     if task is None:
         raise TaskStateError("task_missing", "no plan has been saved for this run")
@@ -852,7 +1106,7 @@ def record_verification(
 
     attempts = (
         db.query(TaskStepAttempt)
-        .filter_by(run_id=task.run_id, step_id=step_id)
+        .filter_by(task_id=task.id, step_id=step_id)
         .order_by(TaskStepAttempt.ordinal)
         .all()
     )
@@ -878,10 +1132,10 @@ def record_verification(
         append_event(
             db,
             conversation_id=task.conversation_id,
-            run_id=task.run_id,
+            run_id=claim.run_id,
             event_type="task.verification_recorded",
             payload={
-                "run_id": str(task.run_id),
+                "run_id": str(claim.run_id),
                 "revision": task.current_revision,
                 "step_id": step_id,
                 "passed": False,
@@ -893,11 +1147,11 @@ def record_verification(
         append_event(
             db,
             conversation_id=task.conversation_id,
-            run_id=task.run_id,
+            run_id=claim.run_id,
             event_type="task.disposition",
             payload={
                 "schema_version": 1,
-                "run_id": str(task.run_id),
+                "run_id": str(claim.run_id),
                 "revision": task.current_revision,
                 "step_id": step_id,
                 "disposition": disposition,
@@ -907,7 +1161,7 @@ def record_verification(
         append_event(
             db,
             conversation_id=task.conversation_id,
-            run_id=task.run_id,
+            run_id=claim.run_id,
             event_type="task.progress",
             payload=_progress_payload(db, task),
         )
@@ -920,11 +1174,7 @@ def record_verification(
             "verification_conflict",
             "a passing verdict requires a committed successful attempt",
         )
-    operation = (
-        db.query(ToolOperation)
-        .filter_by(id=latest.operation_id)
-        .one_or_none()
-    )
+    operation = db.query(ToolOperation).filter_by(id=latest.operation_id).one_or_none()
     if operation is None or operation.status != "succeeded":
         raise TaskStateError(
             "verification_conflict",
@@ -938,7 +1188,9 @@ def record_verification(
         try:
             identity = uuid.UUID(str(item))
         except (TypeError, ValueError):
-            raise TaskStateError("state_corrupt", "operation artifact id is invalid") from None
+            raise TaskStateError(
+                "state_corrupt", "operation artifact id is invalid"
+            ) from None
         row = db.query(Artifact).filter_by(id=identity).one_or_none()
         if (
             row is None

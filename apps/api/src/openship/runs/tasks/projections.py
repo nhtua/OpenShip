@@ -127,7 +127,7 @@ class TaskPlanSummary(PublicView):
 
     revision: int = Field(ge=1)
     review_digest: str = Field(pattern=SHA256_PATTERN)
-    steps: tuple[TaskPlanStepSummary, ...] = Field(min_length=1, max_length=8)
+    steps: tuple[TaskPlanStepSummary, ...] = Field(min_length=1)
 
 
 class TaskArtifactLink(PublicView):
@@ -175,9 +175,7 @@ class TaskPendingDecisionSummary(PublicView):
     """The one open decision this run waits on."""
 
     request_id: UUID
-    kind: Literal[
-        "plan_confirmation", "clarification", "configuration", "recovery"
-    ]
+    kind: Literal["plan_confirmation", "clarification", "configuration", "recovery"]
     plan_revision: int = Field(ge=0)
     expected_digest: str | None = Field(default=None, pattern=SHA256_PATTERN)
     prompt: str | None = Field(default=None, max_length=10_000)
@@ -194,8 +192,8 @@ class TaskSummary(PublicView):
     revision: int = Field(default=0, ge=0)
     plan: TaskPlanSummary | None = None
     status: _TASK_STATUSES = "unknown"
-    steps: tuple[TaskStepSummary, ...] = Field(default=(), max_length=8)
-    skipped_steps: tuple[str, ...] = Field(default=(), max_length=8)
+    steps: tuple[TaskStepSummary, ...] = Field(default=())
+    skipped_steps: tuple[str, ...] = Field(default=())
     verified_outputs: tuple[TaskArtifactLink, ...] = Field(default=(), max_length=64)
     last_disposition: _DISPOSITIONS = "none"
     pending_decision: TaskPendingDecisionSummary | None = None
@@ -338,9 +336,9 @@ def read_task_summary(db, run_id: UUID) -> TaskSummary | None:
     if published:
         by_id = {
             row.id: row
-            for row in db.query(Artifact).filter(
-                Artifact.id.in_([artifact_id for artifact_id, _item in published])
-            ).all()
+            for row in db.query(Artifact)
+            .filter(Artifact.id.in_([artifact_id for artifact_id, _item in published]))
+            .all()
         }
         for artifact_id, item in published:
             row = by_id.get(artifact_id)
@@ -378,7 +376,9 @@ def read_task_summary(db, run_id: UUID) -> TaskSummary | None:
             kind=decision_row.kind,
             plan_revision=decision_row.plan_revision,
             expected_digest=decision_row.expected_digest,
-            prompt=request.get("prompt") if isinstance(request.get("prompt"), str) else None,
+            prompt=request.get("prompt")
+            if isinstance(request.get("prompt"), str)
+            else None,
             expires_at=(
                 (
                     expires_at.replace(tzinfo=UTC)

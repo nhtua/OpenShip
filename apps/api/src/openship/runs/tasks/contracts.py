@@ -190,7 +190,7 @@ class TaskPlan(FrozenModel):
     revision: int = Field(ge=1)
     intent: str
     constraints: tuple[str, ...] = Field(default=(), max_length=16)
-    steps: tuple[TaskStep, ...] = Field(min_length=1, max_length=8)
+    steps: tuple[TaskStep, ...] = Field(min_length=1)
     available_capabilities: tuple[CapabilityRef, ...] = Field(default=(), max_length=32)
     available_profiles: tuple[ProfileId, ...] = Field(default=(), max_length=4)
     status: Literal["proposed", "validated"] = "proposed"
@@ -443,6 +443,7 @@ class TaskRecoveryReport(FrozenModel):
 
 class TaskCallBinding(FrozenModel):
     schema_version: Literal[1] = 1
+    run_id: UUID | None = None
     plan_revision: int = Field(ge=1)
     step_id: str = Field(pattern=STEP_ID_PATTERN)
     attempt: int = Field(ge=1, le=3)
@@ -502,7 +503,7 @@ class TaskCounters(FrozenModel):
     model_turns: int = Field(default=0, ge=0)
     generation_attempts: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
-    repairs_by_step: dict[str, int] = Field(default_factory=dict, max_length=8)
+    repairs_by_step: dict[str, int] = Field(default_factory=dict)
 
     @field_validator("repairs_by_step")
     @classmethod
@@ -597,12 +598,12 @@ class TaskProgress(FrozenModel):
         "failed",
         "cancelled",
     ] = "unknown"
-    step_ids: tuple[str, ...] = Field(default=(), max_length=8)
-    attempts: tuple[TaskAttempt, ...] = Field(default=(), max_length=24)
+    step_ids: tuple[str, ...] = Field(default=())
+    attempts: tuple[TaskAttempt, ...] = Field(default=())
     verified_outputs: tuple[ArtifactRef, ...] = Field(default=(), max_length=64)
-    verified_steps: tuple[str, ...] = Field(default=(), max_length=8)
-    skipped_steps: tuple[str, ...] = Field(default=(), max_length=8)
-    call_bindings: tuple[TaskCallBinding, ...] = Field(default=(), max_length=16)
+    verified_steps: tuple[str, ...] = Field(default=())
+    skipped_steps: tuple[str, ...] = Field(default=())
+    call_bindings: tuple[TaskCallBinding, ...] = Field(default=())
     pending_decision: TaskDecision | None = None
     counters: TaskCounters = Field(default_factory=TaskCounters)
     last_disposition: Literal[

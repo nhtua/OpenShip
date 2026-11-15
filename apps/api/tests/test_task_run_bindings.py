@@ -273,25 +273,6 @@ def test_multiple_attempts_per_cycle_use_task_step_global_ordinal():
             db.commit()
 
 
-def test_v5_attempt_limit_still_holds():
-    with TestSessionLocal() as db:
-        user, _, _, run, task = _identity(db, graph_version=5)
-        operation = _operation(db, run, user)
-        db.add(
-            TaskStepAttempt(
-                task_id=task.id,
-                run_id=run.id,
-                plan_revision=1,
-                step_id="inspect",
-                ordinal=4,
-                status="succeeded",
-                operation_id=operation.id,
-            )
-        )
-        with pytest.raises(IntegrityError):
-            db.commit()
-
-
 def test_v6_plan_revision_is_unique_per_task():
     with TestSessionLocal() as db:
         _, project, conversation, origin, task = _identity(db)

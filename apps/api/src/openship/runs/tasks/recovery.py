@@ -62,11 +62,24 @@ def _call_bindings(task: TaskRecord) -> tuple[TaskCallBinding, ...]:
     if not isinstance(raw, list):
         raise TaskStateError("state_corrupt", "call bindings are not a list")
     try:
-        bindings = tuple(TaskCallBinding.model_validate(item) for item in raw)
+        bindings = tuple(
+            TaskCallBinding.model_validate(
+                {
+                    **item,
+                    "run_id": UUID(item["run_id"]),
+                }
+                if isinstance(item, dict) and isinstance(item.get("run_id"), str)
+                else item
+            )
+            for item in raw
+        )
     except ValueError as exc:
         raise TaskStateError("state_corrupt", "a call binding is unreadable") from exc
-    if len({binding.logical_call_id for binding in bindings}) != len(bindings):
-        raise TaskStateError("state_corrupt", "call bindings repeat a logical call")
+    identities = {(binding.run_id, binding.logical_call_id) for binding in bindings}
+    if len(identities) != len(bindings):
+        raise TaskStateError(
+            "state_corrupt", "call bindings repeat a run-local logical call"
+        )
     return bindings
 
 
