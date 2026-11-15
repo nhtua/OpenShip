@@ -337,7 +337,7 @@ def _bind_task_input(
         .filter_by(task_id=task.id, revision=plan_revision)
         .one()
     )
-    pre_io_plan_identity = (plan_row.id, plan_row.digest)
+    pre_io_plan_identity = (plan_row.revision, plan_row.digest)
     # The task may be rooted in an earlier run and continued by this run.
     run_binding = (
         db.query(TaskRunBinding).filter_by(run_id=run.id, task_id=task.id).first()
@@ -442,7 +442,7 @@ def _bind_task_input(
         )
     if (
         current_plan is None
-        or (current_plan.id, current_plan.digest) != pre_io_plan_identity
+        or (current_plan.revision, current_plan.digest) != pre_io_plan_identity
     ):
         raise _refused(
             "task_input_authority_changed",
@@ -546,9 +546,10 @@ def bind_workspace_read_input(
     operation_id: uuid.UUID,
 ) -> TaskInputBinding:
     """Resolve committed evidence, then commit one binding in an owned session."""
+    engine = db.get_bind()
     with _independent_session(db):
         pass
-    with Session(bind=db.get_bind(), expire_on_commit=False) as owned_db:
+    with Session(bind=engine, expire_on_commit=False) as owned_db:
         try:
             binding = _bind_workspace_read_input(
                 owned_db,
@@ -732,7 +733,10 @@ def bind_workspace_reads_for_step(
                     "task_input_scope_mismatch", "Selected artifact is unavailable"
                 )
             _verify_artifact_bytes(artifact_row, reference)
-    with Session(bind=db.get_bind(), expire_on_commit=False) as owned_db:
+    engine = db.get_bind()
+    with _independent_session(db):
+        pass
+    with Session(bind=engine, expire_on_commit=False) as owned_db:
         bindings = tuple(
             _bind_task_input(
                 owned_db,

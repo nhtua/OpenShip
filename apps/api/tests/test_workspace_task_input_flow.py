@@ -355,6 +355,37 @@ def test_connection_bound_session_refuses_without_independent_commit_boundary(
         lane.db.close()
 
 
+def test_shared_connection_engine_refuses_before_owned_binding_session(
+    tmp_path, monkeypatch
+):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"shared connection must not authorize")
+        with pytest.raises(HTTPException) as caught:
+            bind_workspace_reads_for_step(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                selected_artifact_ids=(artifact.id,),
+            )
+        assert caught.value.detail["error"]["code"] == (
+            "task_input_committed_read_unavailable"
+        )
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+    finally:
+        lane.db.close()
+
+
 def test_uncommitted_workspace_read_operation_is_not_publication_evidence(
     tmp_path, monkeypatch
 ):
