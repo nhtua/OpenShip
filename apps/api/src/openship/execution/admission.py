@@ -128,6 +128,9 @@ def resolve_chat_inputs(
                     "planning_v2_disabled",
                     "Planning v2 task inputs are disabled",
                 )
+            if step_id is None:
+                raise _refused(409, "task_input_authority_unavailable",
+                               "Task input admission requires a current task step")
             raise _refused(
                 409,
                 "task_input_authority_unavailable",

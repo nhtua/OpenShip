@@ -265,6 +265,20 @@ class ExecutionConfig(FrozenModel):
     settings: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
 
 
+class OperationInputPin(FrozenModel):
+    """Persisted binding identity admitted for one task-owned operation."""
+
+    binding_id: UUID
+    task_id: UUID
+    plan_id: UUID
+    plan_digest: str = Field(pattern=SHA256_PATTERN)
+    plan_revision: int = Field(ge=1)
+    step_id: str = Field(min_length=1, max_length=64)
+    session_id: UUID
+    session_epoch: int = Field(ge=1)
+    artifact: ArtifactRef
+
+
 class ConnectorRef(FrozenModel):
     """A pinned connector configuration and its write-only credential version."""
 

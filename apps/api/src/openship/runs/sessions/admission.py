@@ -27,6 +27,20 @@ class SessionAdmissionError(RuntimeError):
     """Admission or ownership changed before its transaction could commit."""
 
 
+def _admitted_v6_loop_limits(resolved):
+    """Preserve the execution snapshot's limits without task-default replacement."""
+    from ...capabilities.contracts import LoopLimits
+
+    return LoopLimits(
+        deadline_seconds=resolved.deadline_seconds,
+        max_tool_calls=resolved.max_tool_calls,
+        max_model_turns=resolved.max_model_turns,
+        max_generation_attempts=resolved.max_generation_attempts,
+        max_output_tokens_per_request=resolved.max_output_tokens_per_request,
+        max_total_output_tokens=resolved.max_total_output_tokens,
+    )
+
+
 def _locked_scope(
     db: Session, *, user_id: UUID, conversation_id: UUID
 ) -> tuple[Conversation, Project]:
@@ -396,17 +410,7 @@ def admit_session_input(
     base_loop_limits = (
         execution_v5.loop_limits if execution_v5 is not None else LoopLimits()
     )
-    v6_loop_limits = base_loop_limits.model_copy(
-        update={
-            "max_tool_calls": task_limits.max_tool_calls,
-            "max_model_turns": task_limits.max_model_turns,
-            "max_generation_attempts": task_limits.max_generation_attempts,
-            "max_output_tokens_per_request": (
-                task_limits.max_output_tokens_per_request
-            ),
-            "max_total_output_tokens": task_limits.max_total_output_tokens,
-        }
-    )
+    v6_loop_limits = _admitted_v6_loop_limits(base_loop_limits)
     execution = ExecutionConfigV6(
         session_id=session.id,
         session_epoch=session.epoch,
