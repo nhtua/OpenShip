@@ -326,8 +326,8 @@ Commands below ran from `apps/api`.
   exceed two repairs, the contract regression now verifies 23 is accepted and
   24 is rejected:
   `uv run pytest -q tests/test_task_contracts.py::test_progress_binds_pending_decision_to_revision_and_counters`
-  — **1 passed** after that adjustment. The full hook lane has not yet been
-  rerun after this test correction.
+  — **1 passed** after that adjustment. The subsequent normal commit-hook
+  rerun completed with `API Unit Tests` passing.
 - Ruff check on all touched API source/test files — **all checks passed**.
 - PostgreSQL contention was not exercised. Static review of touched verification
   paths confirms artifact bytes are snapshotted before authority locks and
