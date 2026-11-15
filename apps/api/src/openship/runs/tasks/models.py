@@ -115,7 +115,9 @@ class TaskRecord(Base):
 
     __table_args__ = (
         UniqueConstraint("run_id", name="uq_task_records_run_id"),
-        CheckConstraint("graph_version IN (5, 6)", name="ck_task_records_graph_version"),
+        CheckConstraint(
+            "graph_version IN (5, 6)", name="ck_task_records_graph_version"
+        ),
         CheckConstraint("current_revision >= 0", name="ck_task_records_revision"),
         CheckConstraint("fence >= 0", name="ck_task_records_fence"),
         CheckConstraint("active_ms >= 0", name="ck_task_records_active_ms"),
@@ -215,7 +217,9 @@ class TaskStepAttempt(Base):
         nullable=True,
     )
     diagnostic_artifact_id = Column(
-        UUID(as_uuid=True), ForeignKey("artifacts.id", ondelete="RESTRICT"), nullable=True
+        UUID(as_uuid=True),
+        ForeignKey("artifacts.id", ondelete="RESTRICT"),
+        nullable=True,
     )
     diagnostic_digest = Column(String(64), nullable=True)
     evidence_json = Column(Text, nullable=False, server_default="[]")
@@ -411,6 +415,18 @@ class TaskInputBinding(Base):
         nullable=False,
     )
     plan_revision = Column(Integer, nullable=False)
+    plan_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("task_plans.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    plan_digest = Column(String(64), nullable=True)
+    session_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("conversation_sessions.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    session_epoch = Column(Integer, nullable=True)
     step_id = Column(String(64), nullable=False)
     artifact_id = Column(UUID(as_uuid=True), nullable=False)
     producer_run_id = Column(
@@ -428,7 +444,12 @@ class TaskInputBinding(Base):
     def artifact(self):
         """Complete persisted artifact identity; old rows remain explicitly incomplete."""
         cached = self.__dict__.get("_artifact_ref")
-        if cached is not None:
+        if cached is not None and (
+            cached.id == self.artifact_id
+            and cached.sha256 == self.artifact_sha256
+            and cached.size_bytes == self.artifact_size_bytes
+            and cached.media_type == self.artifact_media_type
+        ):
             return cached
         if self.artifact_size_bytes is None or self.artifact_media_type is None:
             return None
@@ -461,6 +482,19 @@ class TaskInputBinding(Base):
             name="uq_task_input_bindings_identity",
         ),
         CheckConstraint("plan_revision >= 1", name="ck_task_input_bindings_revision"),
+        CheckConstraint(
+            "(plan_id IS NULL AND plan_digest IS NULL AND session_id IS NULL "
+            "AND session_epoch IS NULL) OR "
+            "(plan_id IS NOT NULL AND plan_digest IS NOT NULL AND session_id IS NOT NULL "
+            "AND session_epoch IS NOT NULL AND session_epoch >= 1)",
+            name="ck_task_input_bindings_authority_shape",
+        ),
+        CheckConstraint(
+            "(artifact_size_bytes IS NULL AND artifact_media_type IS NULL) OR "
+            "(artifact_size_bytes IS NOT NULL AND artifact_size_bytes >= 0 "
+            "AND artifact_media_type IS NOT NULL)",
+            name="ck_task_input_bindings_artifact_shape",
+        ),
         Index("ix_task_input_bindings_task_id", "task_id"),
     )
 
@@ -485,7 +519,9 @@ class TaskRepairCycle(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint("task_id", "ordinal", name="uq_task_repair_cycles_task_ordinal"),
+        UniqueConstraint(
+            "task_id", "ordinal", name="uq_task_repair_cycles_task_ordinal"
+        ),
         CheckConstraint("ordinal >= 1", name="ck_task_repair_cycles_ordinal"),
         CheckConstraint(
             "total_attempts >= 1", name="ck_task_repair_cycles_total_attempts"

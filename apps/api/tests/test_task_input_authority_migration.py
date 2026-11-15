@@ -1,0 +1,194 @@
+"""PostgreSQL migration safety tests using uniquely owned schemas."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
+
+from tests.integration.postgres import bounded_postgres_url
+
+pytestmark = pytest.mark.postgres
+
+
+def _run_alembic(api_root: Path, tmp_path: Path, url: str, *args: str):
+    config_path = tmp_path / f"alembic-{uuid.uuid4().hex}.ini"
+    config_path.write_text(
+        f"[alembic]\nscript_location = {api_root / 'alembic'}\n"
+        f"sqlalchemy.url = {url.replace('%', '%%')}\n"
+        "[loggers]\nkeys = root,sqlalchemy,alembic\n"
+        "[handlers]\nkeys = console\n"
+        "[formatters]\nkeys = generic\n"
+        "[logger_root]\nlevel = WARN\nhandlers =\n"
+        "[logger_sqlalchemy]\nlevel = WARN\nhandlers =\nqualname = sqlalchemy.engine\n"
+        "[logger_alembic]\nlevel = WARN\nhandlers =\nqualname = alembic\n"
+        "[handler_console]\nclass = StreamHandler\nargs = (sys.stderr,)\n"
+        "[formatter_generic]\nformat = %(levelname)-5.5s [%(name)s] %(message)s\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", str(config_path), *args],
+        cwd=api_root,
+        env={**os.environ, "PYTHONPATH": f"{api_root / 'src'}:{api_root}"},
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+
+@pytest.fixture
+def owned_schema(tmp_path):
+    endpoint = os.environ.get("TEST_POSTGRES_URL")
+    if not endpoint:
+        pytest.skip(
+            "TEST_POSTGRES_URL is required for PostgreSQL migration qualification"
+        )
+    base_url = bounded_postgres_url(endpoint)
+    parsed = make_url(base_url)
+    schema = f"openship_task_input_{uuid.uuid4().hex}"
+    admin = create_engine(base_url)
+    created = False
+    engine = None
+    try:
+        with admin.begin() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+        created = True
+        options = parsed.query.get("options", "")
+        url = parsed.update_query_dict(
+            {"options": f"{options} -c search_path={schema}".strip()}, append=False
+        ).render_as_string(hide_password=False)
+        engine = create_engine(url)
+        yield schema, url, engine
+    finally:
+        if engine is not None:
+            engine.dispose()
+        if created and re.fullmatch(r"openship_task_input_[0-9a-f]{32}", schema):
+            with admin.begin() as connection:
+                connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        admin.dispose()
+
+
+def test_fresh_schema_upgrades_to_planning045(owned_schema, tmp_path):
+    _, url, _ = owned_schema
+    api_root = Path(__file__).parents[1]
+    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
+    assert upgraded.returncode == 0, upgraded.stderr
+    with create_engine(url).connect() as connection:
+        assert connection.execute(
+            text("SELECT version_num FROM alembic_version")
+        ).scalar_one() == ("planning045")
+        columns = {
+            item["name"]
+            for item in connection.dialect.get_columns(
+                connection, "task_input_bindings"
+            )
+        }
+        assert {"plan_id", "plan_digest", "session_id", "session_epoch"} <= columns
+        foreign_keys = {
+            item["name"]
+            for item in connection.dialect.get_foreign_keys(
+                connection, "task_input_bindings"
+            )
+        }
+        assert {
+            "fk_task_input_bindings_plan_id",
+            "fk_task_input_bindings_session_id",
+        } <= foreign_keys
+
+
+def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
+    owned_schema, tmp_path
+):
+    _, url, engine = owned_schema
+    api_root = Path(__file__).parents[1]
+    with engine.begin() as connection:
+        connection.execute(
+            text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+        )
+        connection.execute(text("INSERT INTO alembic_version VALUES ('planning044')"))
+        connection.execute(text("CREATE TABLE task_plans (id UUID PRIMARY KEY)"))
+        connection.execute(
+            text("CREATE TABLE conversation_sessions (id UUID PRIMARY KEY)")
+        )
+        connection.execute(
+            text(
+                "CREATE TABLE task_input_bindings ("
+                "id UUID PRIMARY KEY, task_id UUID NOT NULL, plan_revision INTEGER NOT NULL, "
+                "step_id VARCHAR(64) NOT NULL, artifact_id UUID NOT NULL, "
+                "producer_run_id UUID, purpose VARCHAR(64) NOT NULL, "
+                "artifact_sha256 VARCHAR(64) NOT NULL, artifact_size_bytes INTEGER, "
+                "artifact_media_type VARCHAR(127))"
+            )
+        )
+        legacy_id = uuid.uuid4()
+        connection.execute(
+            text(
+                "INSERT INTO task_input_bindings "
+                "(id, task_id, plan_revision, step_id, artifact_id, purpose, "
+                "artifact_sha256) VALUES (:id, :task, 1, 'legacy', :artifact, 'data', :hash)"
+            ),
+            {
+                "id": legacy_id,
+                "task": uuid.uuid4(),
+                "artifact": uuid.uuid4(),
+                "hash": "a" * 64,
+            },
+        )
+    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
+    assert upgraded.returncode == 0, upgraded.stderr
+    with engine.begin() as connection:
+        assert connection.execute(
+            text(
+                "SELECT plan_id, plan_digest, session_id, session_epoch, "
+                "artifact_size_bytes, artifact_media_type FROM task_input_bindings WHERE id=:id"
+            ),
+            {"id": legacy_id},
+        ).one() == (None, None, None, None, None, None)
+        plan_id, session_id = uuid.uuid4(), uuid.uuid4()
+        connection.execute(text("INSERT INTO task_plans VALUES (:id)"), {"id": plan_id})
+        connection.execute(
+            text("INSERT INTO conversation_sessions VALUES (:id)"), {"id": session_id}
+        )
+        pinned_id = uuid.uuid4()
+        connection.execute(
+            text(
+                "INSERT INTO task_input_bindings "
+                "(id, task_id, plan_revision, plan_id, plan_digest, session_id, "
+                "session_epoch, step_id, artifact_id, purpose, artifact_sha256, "
+                "artifact_size_bytes, artifact_media_type) VALUES "
+                "(:id, :task, 1, :plan, :digest, :session, 1, 'pinned', :artifact, "
+                "'data', :hash, 0, 'text/plain')"
+            ),
+            {
+                "id": pinned_id,
+                "task": uuid.uuid4(),
+                "plan": plan_id,
+                "digest": "b" * 64,
+                "session": session_id,
+                "artifact": uuid.uuid4(),
+                "hash": "c" * 64,
+            },
+        )
+        with (
+            pytest.raises(
+                SQLAlchemyError, match="task input authority pins are immutable"
+            ),
+            connection.begin_nested(),
+        ):
+            connection.execute(
+                text(
+                    "UPDATE task_input_bindings SET plan_digest=:digest WHERE id=:id"
+                ),
+                {"digest": "d" * 64, "id": pinned_id},
+            )
+    downgraded = _run_alembic(api_root, tmp_path, url, "downgrade", "planning044")
+    assert downgraded.returncode != 0
+    assert "cannot downgrade while task input authority pins exist" in downgraded.stderr

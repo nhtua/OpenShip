@@ -753,7 +753,9 @@ def _run_alembic(ini: Path, *args: str) -> subprocess.CompletedProcess:
 
 def _seed_legacy_allowance_043(engine, *, active=False, reservation=False):
     with engine.begin() as connection:
-        connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)"))
+        connection.execute(
+            text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+        )
         connection.execute(text("INSERT INTO alembic_version VALUES ('planning043')"))
         connection.execute(text("CREATE TABLE runs (id TEXT PRIMARY KEY)"))
         connection.execute(
@@ -800,7 +802,7 @@ def test_planning044_upgrades_populated_legacy_allowance_without_data_loss(tmp_p
     engine = create_engine(f"sqlite:///{db_path}")
     _seed_legacy_allowance_043(engine)
 
-    result = _run_alembic(ini, "upgrade", "head")
+    result = _run_alembic(ini, "upgrade", "planning044")
     assert result.returncode == 0, result.stderr
     with engine.connect() as connection:
         row = connection.execute(
@@ -812,10 +814,16 @@ def test_planning044_upgrades_populated_legacy_allowance_without_data_loss(tmp_p
         assert row.active_ms == 37
         assert row.consumed_json == '{"tool_calls":2}'
         assert row.active_run_id is None and row.active_fence is None
-        assert "run_id" in {item["name"] for item in inspect(engine).get_columns("task_work_reservations")}
-        assert connection.execute(
-            text("SELECT version_num FROM alembic_version")
-        ).scalar_one() == "planning044"
+        assert "run_id" in {
+            item["name"]
+            for item in inspect(engine).get_columns("task_work_reservations")
+        }
+        assert (
+            connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            == "planning044"
+        )
     engine.dispose()
 
 
@@ -824,7 +832,7 @@ def test_planning044_downgrade_restores_legacy_shape_without_losing_counters(tmp
     ini = _alembic_ini(tmp_path, db_path)
     engine = create_engine(f"sqlite:///{db_path}")
     _seed_legacy_allowance_043(engine)
-    assert _run_alembic(ini, "upgrade", "head").returncode == 0
+    assert _run_alembic(ini, "upgrade", "planning044").returncode == 0
 
     downgraded = _run_alembic(ini, "downgrade", "planning043")
     assert downgraded.returncode == 0, downgraded.stderr
@@ -844,9 +852,12 @@ def test_planning044_downgrade_restores_legacy_shape_without_losing_counters(tmp
             item["name"]
             for item in inspect(engine).get_columns("task_work_reservations")
         }
-        assert connection.execute(
-            text("SELECT version_num FROM alembic_version")
-        ).scalar_one() == "planning043"
+        assert (
+            connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            == "planning043"
+        )
     engine.dispose()
 
 
@@ -865,7 +876,7 @@ def test_planning044_refuses_unknown_legacy_provenance_without_mutation(
     engine = create_engine(f"sqlite:///{db_path}")
     _seed_legacy_allowance_043(engine, active=active, reservation=reservation)
 
-    result = _run_alembic(ini, "upgrade", "head")
+    result = _run_alembic(ini, "upgrade", "planning044")
     assert result.returncode != 0
     assert message in result.stderr
     with engine.connect() as connection:
@@ -880,9 +891,12 @@ def test_planning044_refuses_unknown_legacy_provenance_without_mutation(
         assert connection.execute(
             text("SELECT COUNT(*) FROM task_work_reservations")
         ).scalar_one() == int(reservation)
-        assert connection.execute(
-            text("SELECT version_num FROM alembic_version")
-        ).scalar_one() == "planning043"
+        assert (
+            connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            == "planning043"
+        )
     engine.dispose()
 
 
@@ -1166,7 +1180,7 @@ def test_upgrade_keeps_old_history_without_fabricating_tasks(tmp_path):
         revision = connection.execute(
             text("SELECT version_num FROM alembic_version")
         ).scalar_one()
-        assert revision == "planning044"
+        assert revision == "planning045"
 
         # The nonterminal waiting statuses fit the existing 20-character column.
         for status in ("waiting_plan", "waiting_input", "waiting_config"):

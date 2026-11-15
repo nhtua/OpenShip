@@ -133,7 +133,14 @@ def test_upgrade_preserves_legacy_rows():
         "PYTHONPATH": str(Path(__file__).parents[1] / "src"),
         "ALEMBIC_CONFIG": str(ini_path),
     }
-    for revision in ("inbox038", "head"):
+    with TestSessionLocal() as db:
+        from src.openship.runs.tasks.models import TaskInputBinding
+
+        pinned_inputs = db.query(TaskInputBinding).filter(
+            TaskInputBinding.plan_id.is_not(None)
+        ).count()
+    revisions = ("inbox038", "head") if pinned_inputs == 0 else ("inbox038",)
+    for revision in revisions:
         result = subprocess.run(
             [sys.executable, "-m", "alembic", "-c", str(ini_path),
              "downgrade" if revision == "inbox038" else "upgrade", revision],
@@ -144,7 +151,13 @@ def test_upgrade_preserves_legacy_rows():
             timeout=30,
             check=False,
         )
-        assert result.returncode == 0, result.stderr
+        if pinned_inputs:
+            assert result.returncode != 0
+            assert "cannot downgrade while task input authority pins exist" in (
+                result.stderr.lower()
+            )
+        else:
+            assert result.returncode == 0, result.stderr
 
     with TestSessionLocal() as db:
         run = db.get(Run, run_id)

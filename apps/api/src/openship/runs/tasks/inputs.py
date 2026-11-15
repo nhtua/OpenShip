@@ -37,7 +37,11 @@ def _verify_artifact_bytes(row: Artifact, reference: ArtifactRef) -> None:
                 size += len(chunk)
     except ArtifactStorageError as exc:
         message = str(exc)
-        if "changed" in message or "digest" in message or "size does not match" in message:
+        if (
+            "changed" in message
+            or "digest" in message
+            or "size does not match" in message
+        ):
             raise _refused(
                 "task_input_digest_changed",
                 "The stored task input no longer matches its approved digest",
@@ -68,19 +72,19 @@ def require_current_plan_step(
 ) -> TaskRecord:
     """Require an exact step from the task's current, persisted validated plan."""
     task_query = (
-        db.query(TaskRecord)
-        .filter(TaskRecord.id == task.id)
-        .populate_existing()
+        db.query(TaskRecord).filter(TaskRecord.id == task.id).populate_existing()
     )
     if lock:
         task_query = task_query.with_for_update()
     task = task_query.one_or_none()
     if task is None:
         raise _refused("task_input_step_unapproved", "The task is unavailable")
-    if (
-        task.graph_version != 6
-        or task.status not in {"planned", "running", "waiting", "verification_pending"}
-    ):
+    if task.graph_version != 6 or task.status not in {
+        "planned",
+        "running",
+        "waiting",
+        "verification_pending",
+    }:
         raise _refused(
             "task_input_authority_changed",
             "The task is no longer eligible to receive inputs",
@@ -155,7 +159,9 @@ def bind_task_input(
             "Source use requires a separate current approval",
         )
     if plan_revision < 1 or not step_id or len(step_id) > 64:
-        raise _refused("task_input_binding_invalid", "Task input binding identity is invalid")
+        raise _refused(
+            "task_input_binding_invalid", "Task input binding identity is invalid"
+        )
     if not settings.planning_v2_enabled:
         raise _refused("planning_v2_disabled", "Planning v2 task inputs are disabled")
     current_transaction = db.get_transaction()
@@ -180,12 +186,21 @@ def bind_task_input(
         or task.conversation_id != run.conversation_id
         or plan_revision > task.current_revision
     ):
-        raise _refused("task_input_scope_mismatch", "Task input is outside the current task scope")
+        raise _refused(
+            "task_input_scope_mismatch", "Task input is outside the current task scope"
+        )
     require_current_plan_step(
         db, task=task, plan_revision=plan_revision, step_id=step_id
     )
+    plan_row = (
+        db.query(TaskPlanRecord)
+        .filter_by(task_id=task.id, revision=plan_revision)
+        .one()
+    )
     # The task may be rooted in an earlier run and continued by this run.
-    run_binding = db.query(TaskRunBinding).filter_by(run_id=run.id, task_id=task.id).first()
+    run_binding = (
+        db.query(TaskRunBinding).filter_by(run_id=run.id, task_id=task.id).first()
+    )
     if task.run_id != run.id and run_binding is None:
         raise _refused("task_input_scope_mismatch", "Run is not bound to this task")
 
@@ -195,7 +210,9 @@ def bind_task_input(
         or row.project_id != run.project_id
         or row.conversation_id != run.conversation_id
     ):
-        raise _refused("task_input_scope_mismatch", "Artifact is outside the current conversation")
+        raise _refused(
+            "task_input_scope_mismatch", "Artifact is outside the current conversation"
+        )
     actual = ArtifactRef(
         id=row.id,
         sha256=row.sha256,
@@ -205,7 +222,9 @@ def bind_task_input(
     if row.status != "ready":
         raise _refused("task_input_unavailable", "The exact task input is not ready")
     if actual != artifact:
-        raise _refused("task_input_digest_changed", "Artifact metadata changed since it was read")
+        raise _refused(
+            "task_input_digest_changed", "Artifact metadata changed since it was read"
+        )
     producer_run_id = row.originating_run_id
     if producer_run_id is not None:
         producer = db.get(Run, producer_run_id)
@@ -229,7 +248,7 @@ def bind_task_input(
     if lock_transaction is not None:
         db.info["_task_input_locked_transaction"] = lock_transaction
     try:
-        _, current_run, _ = lock_session_claim(db, claim=claim)
+        current_session, current_run, _ = lock_session_claim(db, claim=claim)
     except SessionAdmissionError:
         raise _refused(
             "task_input_authority_changed",
@@ -241,6 +260,13 @@ def bind_task_input(
         plan_revision=plan_revision,
         step_id=step_id,
         lock=True,
+    )
+    current_plan = (
+        db.query(TaskPlanRecord)
+        .filter_by(task_id=current_task.id, revision=plan_revision)
+        .populate_existing()
+        .with_for_update()
+        .one_or_none()
     )
     current_binding = (
         db.query(TaskRunBinding)
@@ -255,20 +281,27 @@ def bind_task_input(
             "The active run is no longer bound to this task",
         )
     origin = (
-        db.query(Run)
-        .filter(Run.id == current_task.run_id)
-        .populate_existing()
-        .first()
+        db.query(Run).filter(Run.id == current_task.run_id).populate_existing().first()
     )
     if (
         origin is None
         or origin.session_id != current_run.session_id
+        or current_session.id != current_run.session_id
         or current_task.project_id != current_run.project_id
         or current_task.conversation_id != current_run.conversation_id
     ):
         raise _refused(
             "task_input_authority_changed",
             "The task no longer belongs to the active conversation session",
+        )
+    if (
+        current_plan is None
+        or current_plan.id != plan_row.id
+        or current_plan.digest != plan_row.digest
+    ):
+        raise _refused(
+            "task_input_authority_changed",
+            "The validated task plan changed while the input was being bound",
         )
     current = (
         db.query(Artifact)
@@ -292,7 +325,9 @@ def bind_task_input(
         or current.media_type != artifact.media_type
         or current.originating_run_id != producer_run_id
     ):
-        raise _refused("task_input_changed", "Task input changed while it was being bound")
+        raise _refused(
+            "task_input_changed", "Task input changed while it was being bound"
+        )
 
     existing = (
         db.query(TaskInputBinding)
@@ -306,20 +341,34 @@ def bind_task_input(
         .first()
     )
     if existing is not None:
-        if existing.artifact_sha256 != artifact.sha256:
-            raise _refused("task_input_digest_changed", "Bound artifact digest changed")
         if (
-            existing.artifact_size_bytes not in (None, artifact.size_bytes)
-            or existing.artifact_media_type not in (None, artifact.media_type)
+            existing.artifact_sha256 != artifact.sha256
+            or existing.plan_id != current_plan.id
+            or existing.plan_digest != current_plan.digest
+            or existing.session_id != current_session.id
+            or existing.session_epoch != current_session.epoch
         ):
-            raise _refused("task_input_reference_changed", "Bound artifact reference changed")
-        existing.artifact_size_bytes = artifact.size_bytes
-        existing.artifact_media_type = artifact.media_type
+            raise _refused(
+                "task_input_authority_changed",
+                "The task input binding pins different current authority",
+            )
+        if (
+            existing.artifact_size_bytes != artifact.size_bytes
+            or existing.artifact_media_type != artifact.media_type
+            or existing.artifact is None
+        ):
+            raise _refused(
+                "task_input_reference_changed", "Bound artifact reference changed"
+            )
         existing.artifact = artifact
         return existing
     binding = TaskInputBinding(
         task_id=task.id,
         plan_revision=plan_revision,
+        plan_id=current_plan.id,
+        plan_digest=current_plan.digest,
+        session_id=current_session.id,
+        session_epoch=current_session.epoch,
         step_id=step_id,
         artifact_id=artifact.id,
         producer_run_id=producer_run_id,
