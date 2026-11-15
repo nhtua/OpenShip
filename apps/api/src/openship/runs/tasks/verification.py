@@ -452,7 +452,7 @@ def verify_task(
     result_only_evidence: list[str] = []
     for step in plan.steps:
         if step.id in verified and step.is_result_only:
-            ref = operation_result_reference(step.id, db, run_id)
+            ref = operation_result_reference(step.id, db, run_id, context=context)
             if ref not in result_only_evidence:
                 result_only_evidence.append(ref)
     evidence_refs = tuple(

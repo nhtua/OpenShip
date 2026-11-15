@@ -377,7 +377,7 @@ class TaskAssessment(FrozenModel):
 class TaskAttempt(FrozenModel):
     schema_version: Literal[1] = 1
     step_id: str = Field(pattern=STEP_ID_PATTERN)
-    attempt: int = Field(ge=1, le=3)
+    attempt: int = Field(ge=1)
     status: Literal["running", "succeeded", "failed", "interrupted", "uncertain"]
     operation_id: UUID | None = None
     input_digest: str | None = Field(default=None, pattern=SHA256_PATTERN)
@@ -405,7 +405,7 @@ class TaskRecoveryReport(FrozenModel):
     plan_revision: int = Field(ge=1)
     plan_digest: str = Field(pattern=SHA256_PATTERN)
     step_id: str = Field(pattern=STEP_ID_PATTERN)
-    attempt: int = Field(ge=1, le=3)
+    attempt: int = Field(ge=1)
     operation_id: UUID | None = None
     explanation: str
     evidence_refs: tuple[str, ...] = Field(default=(), max_length=16)
@@ -446,7 +446,7 @@ class TaskCallBinding(FrozenModel):
     run_id: UUID | None = None
     plan_revision: int = Field(ge=1)
     step_id: str = Field(pattern=STEP_ID_PATTERN)
-    attempt: int = Field(ge=1, le=3)
+    attempt: int = Field(ge=1)
     logical_call_id: str = Field(pattern=r"^model:[0-9]+:call:[0-9]+$")
 
 
@@ -644,10 +644,13 @@ class TaskProgress(FrozenModel):
             raise ValueError(
                 "skipped steps must belong to the plan and not be verified"
             )
-        if len({binding.logical_call_id for binding in self.call_bindings}) != len(
-            self.call_bindings
-        ):
-            raise ValueError("logical call IDs must be unique")
+        if len(
+            {
+                (binding.run_id, binding.logical_call_id)
+                for binding in self.call_bindings
+            }
+        ) != len(self.call_bindings):
+            raise ValueError("run-local logical call IDs must be unique")
         if any(attempt.step_id not in plan_steps for attempt in self.attempts):
             raise ValueError("attempts must belong to the current plan")
         if (

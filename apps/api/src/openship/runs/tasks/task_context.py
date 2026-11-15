@@ -20,6 +20,10 @@ class TaskExecutionContext:
     pinned_configuration: ExecutionConfigV6
     plan_revision: int
     plan_digest: str | None = None
+    cycle_id: UUID | None = None
+    cycle_ordinal: int | None = None
+    cycle_total_attempts: int | None = None
+    cycle_grant_id: UUID | None = None
 
     @classmethod
     def from_admitted(
@@ -30,6 +34,10 @@ class TaskExecutionContext:
         task_id: UUID | None,
         plan_revision: int = 0,
         plan_digest: str | None = None,
+        cycle_id: UUID | None = None,
+        cycle_ordinal: int | None = None,
+        cycle_total_attempts: int | None = None,
+        cycle_grant_id: UUID | None = None,
     ) -> TaskExecutionContext:
         if not isinstance(execution, ExecutionConfigV6):
             raise TypeError("current task execution requires the admitted v6 snapshot")
@@ -42,6 +50,10 @@ class TaskExecutionContext:
             pinned_configuration=execution,
             plan_revision=plan_revision,
             plan_digest=plan_digest,
+            cycle_id=cycle_id,
+            cycle_ordinal=cycle_ordinal,
+            cycle_total_attempts=cycle_total_attempts,
+            cycle_grant_id=cycle_grant_id,
         )
 
     @property

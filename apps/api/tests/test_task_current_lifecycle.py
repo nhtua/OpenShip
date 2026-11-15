@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import update
 
 from src.openship.auth.models import User
+from src.openship.capabilities.contracts import canonical_digest
 from src.openship.chat.models import Conversation
 from src.openship.execution.models import ToolOperation
-from src.openship.runs.models import Run, RunJob
+from src.openship.runs.models import Event, Run, RunJob
 from src.openship.runs.queue import Claim
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.task_graph import _committed_steps, _pending_step
@@ -21,7 +24,16 @@ from src.openship.runs.tasks.contracts import (
     TaskStep,
 )
 from src.openship.runs.tasks.inference import _plan_of
-from src.openship.runs.tasks.models import TaskRecord
+from src.openship.runs.tasks.models import (
+    TaskRecord,
+    TaskRepairCycle,
+)
+from src.openship.runs.tasks.projections import read_task_summary
+from src.openship.runs.tasks.recovery import (
+    capture_recovery_evidence,
+    prepare_task_recovery,
+    reconcile_task_projection,
+)
 from src.openship.runs.tasks.state import (
     TaskStateError,
     read_plan,
@@ -179,14 +191,32 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
                     "intent": "Inspect the supplied data.",
                     "steps": [
                         {
+                            "id": "source_result",
+                            "intent": "Read the committed source result.",
+                            "depends_on": [],
+                            "capability": "python_execute",
+                            "profile_id": None,
+                            "expected_outputs": [],
+                            "completion_checks": ["source result is readable"],
+                        },
+                        {
                             "id": "inspect",
                             "intent": "Inspect the source.",
-                            "depends_on": [],
+                            "depends_on": ["source_result"],
+                            "capability": "python_execute",
+                            "profile_id": None,
+                            "expected_outputs": [],
+                            "completion_checks": ["the result is valid"],
+                        },
+                        {
+                            "id": "summary",
+                            "intent": "Publish a summary.",
+                            "depends_on": ["inspect"],
                             "capability": "python_execute",
                             "profile_id": None,
                             "expected_outputs": ["summary.json"],
                             "completion_checks": ["summary exists"],
-                        }
+                        },
                     ],
                 }
             },
@@ -196,6 +226,85 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
         assert plan.steps[0].capability == capability
         save_plan(db, claim, plan, expected_revision=0, context=context)
         task = db.query(TaskRecord).filter_by(run_id=run.id).one()
+        origin_cycle = TaskRepairCycle(
+            task_id=task.id,
+            ordinal=1,
+            total_attempts=3,
+            grant_id=None,
+            status="active",
+        )
+        db.add(origin_cycle)
+        db.flush()
+        origin_context = TaskExecutionContext.from_admitted(
+            run_id=run.id,
+            execution=execution,
+            task_id=task.id,
+            plan_revision=plan.revision,
+            plan_digest=plan.digest,
+            cycle_id=origin_cycle.id,
+            cycle_ordinal=origin_cycle.ordinal,
+            cycle_total_attempts=origin_cycle.total_attempts,
+        )
+        record_task_call(
+            db,
+            claim,
+            binding=TaskCallBinding(
+                run_id=run.id,
+                plan_revision=plan.revision,
+                step_id="source_result",
+                attempt=1,
+                logical_call_id="model:1:call:0",
+            ),
+            context=origin_context,
+        )
+        origin_result = {"ok": True}
+        origin_operation = ToolOperation(
+            run_id=run.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            principal_id=claim.user_id,
+            logical_call_id="model:1:call:0",
+            capability_id="python_execute",
+            capability_version="1.0.0",
+            manifest_digest=capability.manifest_digest,
+            arguments_json="{}",
+            arguments_digest="1" * 64,
+            request_digest="2" * 64,
+            input_artifact_refs="[]",
+            configuration_revision="1",
+            execution_bundle_digest="3" * 64,
+            status="succeeded",
+            result_json=json.dumps(origin_result),
+            result_digest=canonical_digest(origin_result),
+            output_artifact_ids="[]",
+        )
+        db.add(origin_operation)
+        db.flush()
+        record_attempt_result(
+            db,
+            claim,
+            step_id="source_result",
+            attempt=1,
+            operation_id=origin_operation.id,
+            context=origin_context,
+        )
+        source_report = verify_step(
+            db,
+            run_id=run.id,
+            step_id="source_result",
+            assessment=TaskAssessment(
+                classification="task", explanation="Validate committed source result."
+            ),
+            context=origin_context,
+        )
+        assert source_report.passed is True
+        record_verification(
+            db,
+            claim,
+            step_id="source_result",
+            report=source_report,
+            context=origin_context,
+        )
 
         run.status = "completed"
         successor = Run(
@@ -244,6 +353,9 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
             task_id=task.id,
             plan_revision=plan.revision,
             plan_digest=plan.digest,
+            cycle_id=origin_cycle.id,
+            cycle_ordinal=origin_cycle.ordinal,
+            cycle_total_attempts=origin_cycle.total_attempts,
         )
         db.flush()
         assert read_plan(db, context=successor_context) == plan
@@ -253,9 +365,9 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
         with pytest.raises(TaskStateError, match="membership"):
             read_progress(db, successor.id)
         assert projected.current_revision == plan.revision
-        assert projected.steps[0].id == "inspect"
+        assert projected.steps[1].id == "inspect"
         assert _pending_step(plan, {}, projected, _committed_steps(projected)) == (
-            0,
+            1,
             "inspect",
         )
         record_task_call(
@@ -270,11 +382,11 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
             ),
             context=successor_context,
         )
-        assert (
-            read_progress(db, context=successor_context).call_bindings[0].run_id
-            == successor.id
+        assert any(
+            item.run_id == successor.id
+            for item in read_progress(db, context=successor_context).call_bindings
         )
-        operation = ToolOperation(
+        successor_operation = ToolOperation(
             run_id=successor.id,
             project_id=project.id,
             conversation_id=conversation.id,
@@ -284,24 +396,53 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
             capability_version="1.0.0",
             manifest_digest=capability.manifest_digest,
             arguments_json="{}",
-            arguments_digest="d" * 64,
-            request_digest="e" * 64,
+            arguments_digest="4" * 64,
+            request_digest="5" * 64,
             input_artifact_refs="[]",
             configuration_revision="1",
-            execution_bundle_digest="f" * 64,
-            status="succeeded",
-            result_json='{"ok":true}',
-            result_digest="c" * 64,
+            execution_bundle_digest="6" * 64,
+            status="admitted",
+            result_json=None,
+            result_digest=None,
             output_artifact_ids="[]",
         )
-        db.add(operation)
+        db.add(successor_operation)
+        db.flush()
+        recovered = reconcile_task_projection(
+            db, run_id=successor.id, context=successor_context
+        )
+        inspect_attempt = next(
+            item for item in recovered.attempts if item.step_id == "inspect"
+        )
+        assert inspect_attempt.status == "uncertain"
+        assert inspect_attempt.operation_id == successor_operation.id
+        recovery_snapshot = capture_recovery_evidence(
+            db, run_id=successor.id, context=successor_context
+        )
+        assert recovery_snapshot.operation_id == successor_operation.id
+        recovery_report = prepare_task_recovery(
+            db,
+            run_id=successor.id,
+            assessment=None,
+            now=datetime.now(UTC),
+            snapshot=recovery_snapshot,
+            context=successor_context,
+        )
+        assert recovery_report.operation_id == successor_operation.id
+        successor_operation.arguments_digest = "d" * 64
+        successor_operation.request_digest = "e" * 64
+        successor_operation.execution_bundle_digest = "f" * 64
+        successor_operation.status = "succeeded"
+        inspect_result = {"ok": True}
+        successor_operation.result_json = json.dumps(inspect_result)
+        successor_operation.result_digest = canonical_digest(inspect_result)
         db.flush()
         record_attempt_result(
             db,
             successor_claim,
             step_id="inspect",
             attempt=1,
-            operation_id=operation.id,
+            operation_id=successor_operation.id,
             context=successor_context,
         )
         report = verify_step(
@@ -313,8 +454,8 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
             ),
             context=successor_context,
         )
-        assert report.passed is False
-        assert report.missing == ("summary.json",)
+        assert report.passed is True
+        assert report.missing == ()
         record_verification(
             db,
             successor_claim,
@@ -322,12 +463,121 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
             report=report,
             context=successor_context,
         )
+        record_task_call(
+            db,
+            successor_claim,
+            binding=TaskCallBinding(
+                run_id=successor.id,
+                plan_revision=plan.revision,
+                step_id="summary",
+                attempt=1,
+                logical_call_id="model:2:call:0",
+            ),
+            context=successor_context,
+        )
+        summary_operation = ToolOperation(
+            run_id=successor.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            principal_id=claim.user_id,
+            logical_call_id="model:2:call:0",
+            capability_id="python_execute",
+            capability_version="1.0.0",
+            manifest_digest=capability.manifest_digest,
+            arguments_json="{}",
+            arguments_digest="7" * 64,
+            request_digest="8" * 64,
+            input_artifact_refs="[]",
+            configuration_revision="1",
+            execution_bundle_digest="9" * 64,
+            status="succeeded",
+            result_json='{"ok":true}',
+            result_digest=canonical_digest({"ok": True}),
+            output_artifact_ids="[]",
+        )
+        db.add(summary_operation)
+        db.flush()
+        record_attempt_result(
+            db,
+            successor_claim,
+            step_id="summary",
+            attempt=1,
+            operation_id=summary_operation.id,
+            context=successor_context,
+        )
+        missing_report = verify_step(
+            db,
+            run_id=successor.id,
+            step_id="summary",
+            assessment=TaskAssessment(
+                classification="task", explanation="Check declared output."
+            ),
+            context=successor_context,
+        )
+        assert missing_report.passed is False
+        assert missing_report.missing == ("summary.json",)
+        record_verification(
+            db,
+            successor_claim,
+            step_id="summary",
+            report=missing_report,
+            context=successor_context,
+        )
+        from src.openship.runs.tasks.verification import verify_task
 
-        foreign_claim = successor_claim
+        task_verification = verify_task(
+            db,
+            run_id=successor.id,
+            assessment=TaskAssessment(
+                classification="task", explanation="Verify all task evidence."
+            ),
+            context=successor_context,
+        )
+        assert (
+            f"operation:{origin_operation.request_digest}"
+            in task_verification.evidence_refs
+        )
+        summary = read_task_summary(db, successor.id)
+        assert summary is not None
+        assert summary.run_id == successor.id
+        current_events = (
+            db.query(Event)
+            .filter_by(run_id=successor.id, type="task.verification_recorded")
+            .all()
+        )
+        assert current_events
+        assert all(
+            json.loads(event.payload)["run_id"] == str(successor.id)
+            for event in current_events
+        )
+
+        foreign_origin = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            status="completed",
+            kind="chat",
+            graph_version=6,
+        )
+        db.add(foreign_origin)
+        db.flush()
+        foreign_task = TaskRecord(
+            run_id=foreign_origin.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            initiator_id=claim.user_id,
+            graph_version=6,
+            current_revision=1,
+            status="planned",
+            digest=plan.digest,
+            fence=1,
+            context_json="{}",
+        )
+        db.add(foreign_task)
+        db.flush()
         with pytest.raises(TaskStateError, match="member"):
             save_plan(
                 db,
-                foreign_claim,
+                successor_claim,
                 plan.model_copy(
                     update={
                         "revision": 2,
@@ -343,7 +593,7 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
                     }
                 ),
                 expected_revision=1,
-                context=replace(successor_context, task_id=uuid.uuid4()),
+                context=replace(successor_context, task_id=foreign_task.id),
             )
 
 
@@ -454,6 +704,143 @@ def test_current_plan_limit_comes_from_admitted_episode_allowance():
             limited,
             progress,
         )
+
+
+def test_v6_attempt_above_three_requires_and_records_a_validated_cycle():
+    from src.openship.capabilities.contracts import CapabilityRef
+    from src.openship.runs.tasks.models import TaskRepairCycle, TaskStepAttempt
+
+    with TestSessionLocal() as db:
+        user, project, conversation, run, claim, execution, context = _identity(db)
+        capability = CapabilityRef(
+            id="python_execute", version="1.0.0", manifest_digest="b" * 64
+        )
+        execution = execution.model_copy(update={"allowed_capabilities": (capability,)})
+        run.execution_configuration = execution.model_dump_json()
+        db.flush()
+        context = TaskExecutionContext.from_admitted(
+            run_id=run.id, execution=execution, task_id=None
+        )
+        plan = _plan_of(
+            {
+                "plan": {
+                    "intent": "Inspect.",
+                    "steps": [
+                        {
+                            "id": "inspect",
+                            "intent": "Inspect.",
+                            "depends_on": [],
+                            "capability": "python_execute",
+                            "profile_id": None,
+                            "expected_outputs": [],
+                            "completion_checks": ["result is correct"],
+                        }
+                    ],
+                }
+            },
+            execution,
+            TaskProgress(current_revision=0),
+        )
+        save_plan(db, claim, plan, expected_revision=0, context=context)
+        task = db.query(TaskRecord).filter_by(run_id=run.id).one()
+        operation = ToolOperation(
+            run_id=run.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            principal_id=user.id,
+            logical_call_id="cycle:1",
+            capability_id="python_execute",
+            capability_version="1.0.0",
+            manifest_digest=capability.manifest_digest,
+            arguments_json="{}",
+            arguments_digest="a" * 64,
+            request_digest="b" * 64,
+            input_artifact_refs="[]",
+            configuration_revision="1",
+            execution_bundle_digest="c" * 64,
+            status="succeeded",
+            result_json='{"ok":true}',
+            result_digest="d" * 64,
+            output_artifact_ids="[]",
+        )
+        db.add(operation)
+        db.flush()
+        with pytest.raises(TaskStateError, match="cycle authority"):
+            record_attempt_result(
+                db,
+                claim,
+                step_id="inspect",
+                attempt=4,
+                operation_id=operation.id,
+                context=replace(context, task_id=task.id),
+            )
+        cycle = TaskRepairCycle(
+            task_id=task.id,
+            ordinal=1,
+            total_attempts=4,
+            status="active",
+        )
+        db.add(cycle)
+        db.flush()
+        cycle_context = TaskExecutionContext.from_admitted(
+            run_id=run.id,
+            execution=execution,
+            task_id=task.id,
+            plan_revision=plan.revision,
+            plan_digest=plan.digest,
+            cycle_id=cycle.id,
+            cycle_ordinal=cycle.ordinal,
+            cycle_total_attempts=cycle.total_attempts,
+        )
+        record_attempt_result(
+            db,
+            claim,
+            step_id="inspect",
+            attempt=4,
+            operation_id=operation.id,
+            context=cycle_context,
+        )
+        recorded = db.query(TaskStepAttempt).filter_by(operation_id=operation.id).one()
+        assert recorded.graph_version == 6
+        assert recorded.cycle_id == cycle.id
+        assert recorded.cycle_ordinal == cycle.ordinal
+
+
+def test_v6_mutation_refreshes_session_owner_before_accepting_authority():
+    with TestSessionLocal() as db:
+        _, _, _, _run, claim, execution, context = _identity(db)
+        session = db.get(ConversationSession, execution.session_id)
+        assert session is not None
+        replacement_owner = uuid.uuid4()
+        db.execute(
+            update(ConversationSession)
+            .where(ConversationSession.id == execution.session_id)
+            .values(owner_run_id=replacement_owner)
+            .execution_options(synchronize_session=False)
+        )
+        db.flush()
+        plan = _plan_of(
+            {
+                "plan": {
+                    "intent": "Inspect.",
+                    "steps": [
+                        {
+                            "id": "inspect",
+                            "intent": "Inspect.",
+                            "depends_on": [],
+                            "capability": None,
+                            "profile_id": None,
+                            "expected_outputs": [],
+                            "completion_checks": ["result is correct"],
+                        }
+                    ],
+                }
+            },
+            execution,
+            TaskProgress(current_revision=0),
+        )
+        with pytest.raises(TaskStateError, match="session"):
+            save_plan(db, claim, plan, expected_revision=0, context=context)
 
 
 def test_invalid_capability_and_profile_drafts_are_still_refused():

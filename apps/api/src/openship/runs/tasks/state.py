@@ -42,13 +42,14 @@ from .models import (
     TaskDecisionRecord,
     TaskPlanRecord,
     TaskRecord,
+    TaskRepairCycle,
     TaskRunBinding,
     TaskStepAttempt,
 )
 from .projections import TaskProgressProjection, TaskStepProgress, read_task_summary
 from .task_context import TaskExecutionContext
 from .v6_contracts import ExecutionConfigV6
-from .v6_state import task_for_run
+from .v6_state import TaskCycleError, task_for_run, validate_attempt_cycle
 
 TERMINAL_RUN_STATUSES = frozenset(
     {"completed", "failed", "cancelled", "timed_out", "stale"}
@@ -156,6 +157,54 @@ def _current_plan(db, task: TaskRecord) -> TaskPlanRecord | None:
         )
         .one_or_none()
     )
+
+
+def _validated_attempt_cycle(
+    db, task: TaskRecord, context: TaskExecutionContext | None, attempt: int
+) -> TaskRepairCycle:
+    if context is None or context.graph_version != 6 or context.task_id != task.id:
+        raise TaskStateError(
+            "cycle_authority", "current validated task cycle authority is required"
+        )
+    if (
+        context.cycle_id is None
+        or context.cycle_ordinal is None
+        or context.cycle_total_attempts is None
+    ):
+        raise TaskStateError(
+            "cycle_authority",
+            "a validated task repair-cycle authority is unavailable",
+        )
+    cycle = (
+        db.query(TaskRepairCycle)
+        .filter(
+            TaskRepairCycle.id == context.cycle_id,
+            TaskRepairCycle.task_id == task.id,
+        )
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if (
+        cycle is None
+        or cycle.ordinal != context.cycle_ordinal
+        or cycle.total_attempts != context.cycle_total_attempts
+        or cycle.grant_id != context.cycle_grant_id
+        or cycle.status != "active"
+    ):
+        raise TaskStateError(
+            "cycle_authority", "the admitted task repair cycle is stale or invalid"
+        )
+    try:
+        validate_attempt_cycle(
+            attempt_ordinal=attempt,
+            cycle_ordinal=cycle.ordinal,
+            total_attempts=cycle.total_attempts,
+            grant_id=cycle.grant_id,
+        )
+    except TaskCycleError as invalid:
+        raise TaskStateError("cycle_authority", str(invalid)) from invalid
+    return cycle
 
 
 def _pending_decision(db, task: TaskRecord) -> TaskDecision | None:
@@ -353,14 +402,17 @@ def read_progress(
     return _project(db, task)
 
 
-def _progress_payload(db, task: TaskRecord) -> dict:
+def _progress_payload(db, task: TaskRecord, run_id: uuid.UUID) -> dict:
     """The public progress view for the event stream.
 
     It is the same ``TaskSummary`` the run reads and the snapshot return,
     minus the plan (its own ``task.plan_proposed`` event) and the open
     decision (its own request and resolution events).
     """
-    payload = read_task_summary(db, task.run_id).model_dump(mode="json")
+    summary = read_task_summary(db, run_id)
+    if summary is None:
+        raise TaskStateError("task_missing", "the current run has no task membership")
+    payload = summary.model_dump(mode="json")
     payload.pop("plan", None)
     payload.pop("pending_decision", None)
     return payload
@@ -433,6 +485,20 @@ def _claim_state(
             "claim_scope", "the claim is not owned by this run's initiator"
         )
 
+    session = None
+    if context is not None and context.graph_version == 6:
+        session = (
+            db.query(ConversationSession)
+            .filter(
+                ConversationSession.id == context.session_id,
+                ConversationSession.conversation_id == conversation.id,
+                ConversationSession.project_id == project.id,
+            )
+            .with_for_update()
+            .populate_existing()
+            .one_or_none()
+        )
+
     run = (
         db.query(Run)
         .filter(Run.id == claim.run_id)
@@ -494,11 +560,6 @@ def _claim_state(
             raise TaskStateError(
                 "task_context", "the pinned v6 configuration is unreadable"
             )
-        session = (
-            db.query(ConversationSession)
-            .filter(ConversationSession.id == context.session_id)
-            .one_or_none()
-        )
         execution = context.pinned_configuration
         try:
             pinned = ExecutionConfigV6.model_validate_json(
@@ -842,18 +903,19 @@ def record_attempt_result(
     context: TaskExecutionContext | None = None,
 ) -> TaskProgressProjection:
     """Track one committed operation as a step attempt, idempotently."""
-    if (
-        not isinstance(attempt, int)
-        or isinstance(attempt, bool)
-        or not 1 <= attempt <= 3
-    ):
-        raise TaskStateError(
-            "invalid_attempt", "attempt ordinals are bounded from 1 to 3"
-        )
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+        raise TaskStateError("invalid_attempt", "attempt ordinals must be positive")
     state = _claim_state(db, claim, context)
     task = state.task
     if task is None:
         raise TaskStateError("task_missing", "no plan has been saved for this run")
+    cycle = None
+    if state.run.graph_version == 6:
+        cycle = _validated_attempt_cycle(db, task, context, attempt)
+    elif attempt > 3:
+        raise TaskStateError(
+            "invalid_attempt", "v5 attempt ordinals are bounded from 1 to 3"
+        )
 
     plan_row = _current_plan(db, task)
     if plan_row is None:
@@ -908,6 +970,9 @@ def record_attempt_result(
                     plan_revision=task.current_revision,
                     step_id=step_id,
                     ordinal=attempt,
+                    graph_version=state.run.graph_version or 5,
+                    cycle_id=None if cycle is None else cycle.id,
+                    cycle_ordinal=None if cycle is None else cycle.ordinal,
                     status=outcome,
                     operation_id=operation.id,
                     input_digest=operation.arguments_digest,
@@ -973,7 +1038,7 @@ def record_attempt_result(
         conversation_id=task.conversation_id,
         run_id=claim.run_id,
         event_type="task.progress",
-        payload=_progress_payload(db, task),
+        payload=_progress_payload(db, task, claim.run_id),
     )
     db.flush()
     return _project(db, task)
@@ -1013,6 +1078,8 @@ def record_task_call(
         raise TaskStateError(
             "step_unknown", "the call binds a step outside the current plan"
         )
+    if state.run.graph_version == 6:
+        _validated_attempt_cycle(db, task, context, binding.attempt)
 
     recorded = _call_bindings(task)
     for existing in recorded:
@@ -1063,6 +1130,108 @@ def record_task_call(
     return _project(db, task)
 
 
+def _verification_byte_snapshot(
+    db, *, claim: Claim, step_id: str, context: TaskExecutionContext | None
+) -> dict:
+    """Read stored bytes before authority row locks; return identities to recheck."""
+    from .verification import _result_only_evidence, _stored_bytes
+
+    task = (
+        _task_from_context(db, context)
+        if context is not None and context.graph_version == 6
+        else db.query(TaskRecord).filter_by(run_id=claim.run_id).one_or_none()
+    )
+    if task is None:
+        raise TaskStateError("task_missing", "no plan has been saved for this run")
+    if step_id in _json(task.skipped_steps_json, []):
+        raise TaskStateError(
+            "skip_not_verifiable",
+            "a skipped step is recorded as skipped and never as verified",
+        )
+    plan_row = _current_plan(db, task)
+    if plan_row is None:
+        raise TaskStateError("plan_missing", "the current plan is missing")
+    plan = _load_plan(plan_row)
+    step = next((item for item in plan.steps if item.id == step_id), None)
+    if step is None:
+        raise TaskStateError("step_unknown", "the step is not in the current plan")
+    latest = (
+        db.query(TaskStepAttempt)
+        .filter_by(task_id=task.id, step_id=step_id)
+        .order_by(TaskStepAttempt.ordinal.desc())
+        .first()
+    )
+    if latest is None:
+        raise TaskStateError(
+            "verification_conflict", "a passing verdict requires a committed attempt"
+        )
+    operation = db.query(ToolOperation).filter_by(id=latest.operation_id).one_or_none()
+    if operation is None or operation.status != "succeeded":
+        raise TaskStateError(
+            "verification_conflict", "a passing verdict requires a committed operation"
+        )
+    raw = _json(operation.output_artifact_ids, [])
+    if not isinstance(raw, list):
+        raise TaskStateError("state_corrupt", "operation artifact ids are not a list")
+    artifact_ids: list[uuid.UUID] = []
+    for value in raw:
+        try:
+            artifact_ids.append(uuid.UUID(str(value)))
+        except (TypeError, ValueError) as invalid:
+            raise TaskStateError(
+                "state_corrupt", "operation artifact id is invalid"
+            ) from invalid
+    rows = (
+        db.query(Artifact).filter(Artifact.id.in_(artifact_ids)).all()
+        if artifact_ids
+        else []
+    )
+    if len(rows) != len(set(artifact_ids)):
+        raise TaskStateError("artifact_scope", "a published artifact is missing")
+    identities = {}
+    for row in rows:
+        if (
+            row.status != "ready"
+            or row.project_id != operation.project_id
+            or row.conversation_id != operation.conversation_id
+            or row.originating_run_id != operation.run_id
+            or row.originating_operation_id != operation.id
+        ):
+            raise TaskStateError(
+                "artifact_scope", "a published artifact is out of scope"
+            )
+        if not step.is_result_only and _stored_bytes(row) is None:
+            raise TaskStateError(
+                "verification_conflict",
+                "a passing verdict requires stored bytes that prove the artifact identity",
+            )
+        identities[row.id] = (
+            row.sha256,
+            row.size_bytes,
+            row.media_type,
+            row.status,
+            row.originating_run_id,
+            row.originating_operation_id,
+        )
+    result_only_ok = True
+    if step.is_result_only:
+        result_only_ok, _reason = _result_only_evidence(operation, db)
+        if not result_only_ok:
+            raise TaskStateError(
+                "verification_conflict",
+                "a passing result-only verdict requires committed evidence that "
+                "still matches the stored artifact",
+            )
+    return {
+        "operation_id": operation.id,
+        "request_digest": operation.request_digest,
+        "result_digest": operation.result_digest,
+        "result_json": operation.result_json,
+        "artifacts": identities,
+        "result_only_ok": result_only_ok,
+    }
+
+
 def record_verification(
     db,
     claim: Claim,
@@ -1083,6 +1252,11 @@ def record_verification(
         raise TaskStateError(
             "invalid_report", "a strict verification report is required"
         )
+    byte_snapshot = (
+        _verification_byte_snapshot(db, claim=claim, step_id=step_id, context=context)
+        if report.passed
+        else None
+    )
     state = _claim_state(db, claim, context)
     task = state.task
     if task is None:
@@ -1163,7 +1337,7 @@ def record_verification(
             conversation_id=task.conversation_id,
             run_id=claim.run_id,
             event_type="task.progress",
-            payload=_progress_payload(db, task),
+            payload=_progress_payload(db, task, claim.run_id),
         )
         db.flush()
         return _project(db, task)
@@ -1174,11 +1348,23 @@ def record_verification(
             "verification_conflict",
             "a passing verdict requires a committed successful attempt",
         )
-    operation = db.query(ToolOperation).filter_by(id=latest.operation_id).one_or_none()
-    if operation is None or operation.status != "succeeded":
+    operation = (
+        db.query(ToolOperation)
+        .filter_by(id=latest.operation_id)
+        .populate_existing()
+        .one_or_none()
+    )
+    if (
+        operation is None
+        or operation.status != "succeeded"
+        or byte_snapshot is None
+        or operation.id != byte_snapshot["operation_id"]
+        or operation.request_digest != byte_snapshot["request_digest"]
+        or operation.result_digest != byte_snapshot["result_digest"]
+        or operation.result_json != byte_snapshot["result_json"]
+    ):
         raise TaskStateError(
-            "verification_conflict",
-            "a passing verdict requires a committed successful operation",
+            "verification_conflict", "verification evidence changed before commit"
         )
     published = _json(operation.output_artifact_ids, [])
     if not isinstance(published, list):
@@ -1191,7 +1377,9 @@ def record_verification(
             raise TaskStateError(
                 "state_corrupt", "operation artifact id is invalid"
             ) from None
-        row = db.query(Artifact).filter_by(id=identity).one_or_none()
+        row = (
+            db.query(Artifact).filter_by(id=identity).populate_existing().one_or_none()
+        )
         if (
             row is None
             or row.status != "ready"
@@ -1204,16 +1392,20 @@ def record_verification(
                 "artifact_scope",
                 "a published artifact is missing, unready or belongs to another scope",
             )
+        if byte_snapshot["artifacts"].get(row.id) != (
+            row.sha256,
+            row.size_bytes,
+            row.media_type,
+            row.status,
+            row.originating_run_id,
+            row.originating_operation_id,
+        ):
+            raise TaskStateError(
+                "verification_conflict", "artifact identity changed before commit"
+            )
         rows.append(row)
     if step.is_result_only:
-        # A result-only local step commits its own result as durable evidence
-        # instead of publishing a new artifact. The recorder independently
-        # re-validates the committed result against the stored artifact it
-        # references, so a forged or stale verdict cannot be recorded.
-        from .verification import _result_only_evidence
-
-        result_ok, _reason = _result_only_evidence(operation, db)
-        if not result_ok:
+        if not byte_snapshot["result_only_ok"]:
             raise TaskStateError(
                 "verification_conflict",
                 "a passing result-only verdict requires committed evidence that "
@@ -1224,19 +1416,6 @@ def record_verification(
             raise TaskStateError(
                 "verification_conflict",
                 "a passing verdict requires published evidence to record",
-            )
-
-    # Recording a passing verdict is not authority for the bytes behind it:
-    # the verification module is what proves the stored bytes still match the
-    # identity the record claims, so a record whose volume no longer proves it
-    # cannot be written as verified.
-    from .verification import _stored_bytes
-
-    for row in rows:
-        if _stored_bytes(row) is None:
-            raise TaskStateError(
-                "verification_conflict",
-                "a passing verdict requires stored bytes that prove the recorded identity",
             )
 
     recorded = {ref.id for ref in _verified_outputs(task)}
@@ -1268,10 +1447,10 @@ def record_verification(
     append_event(
         db,
         conversation_id=task.conversation_id,
-        run_id=task.run_id,
+        run_id=claim.run_id,
         event_type="task.verification_recorded",
         payload={
-            "run_id": str(task.run_id),
+            "run_id": str(claim.run_id),
             "revision": task.current_revision,
             "step_id": step_id,
             "passed": True,
@@ -1283,11 +1462,11 @@ def record_verification(
     append_event(
         db,
         conversation_id=task.conversation_id,
-        run_id=task.run_id,
+        run_id=claim.run_id,
         event_type="task.disposition",
         payload={
             "schema_version": 1,
-            "run_id": str(task.run_id),
+            "run_id": str(claim.run_id),
             "revision": task.current_revision,
             "step_id": step_id,
             "disposition": task.last_disposition,
@@ -1297,9 +1476,9 @@ def record_verification(
     append_event(
         db,
         conversation_id=task.conversation_id,
-        run_id=task.run_id,
+        run_id=claim.run_id,
         event_type="task.progress",
-        payload=_progress_payload(db, task),
+        payload=_progress_payload(db, task, claim.run_id),
     )
     db.flush()
     return _project(db, task)

@@ -28,9 +28,9 @@ from .contracts import RecoveryAction, TaskAttempt, TaskProgress, TaskRecoveryRe
 from .models import (
     TaskDecisionRecord,
     TaskPlanRecord,
-    TaskRecord,
     TaskStepAttempt,
 )
+from .v6_state import task_for_run
 
 
 class TaskStepProgress(FrozenModel):
@@ -144,7 +144,7 @@ class TaskStepSummary(PublicView):
 
     id: str
     status: _STEP_STATUSES = "pending"
-    attempt_count: int = Field(default=0, ge=0, le=3)
+    attempt_count: int = Field(default=0, ge=0)
     evidence_refs: tuple[str, ...] = Field(default=(), max_length=16)
     outputs: tuple[TaskArtifactLink, ...] = Field(default=(), max_length=16)
 
@@ -160,7 +160,7 @@ class TaskRecoverySummary(PublicView):
     plan_revision: int = Field(ge=1)
     plan_digest: str = Field(pattern=SHA256_PATTERN)
     step_id: str
-    attempt: int = Field(ge=1, le=3)
+    attempt: int = Field(ge=1)
     explanation: str
     evidence_refs: tuple[str, ...] = Field(default=(), max_length=16)
     unknowns: tuple[str, ...] = Field(default=(), max_length=16)
@@ -264,7 +264,7 @@ def read_task_summary(db, run_id: UUID) -> TaskSummary | None:
     shows. A pending recovery contributes its diagnosis, never a
     continuation.
     """
-    task = db.query(TaskRecord).filter_by(run_id=run_id).one_or_none()
+    task = task_for_run(db, run_id)
     if task is None:
         return None
 
@@ -392,7 +392,7 @@ def read_task_summary(db, run_id: UUID) -> TaskSummary | None:
         )
 
     return TaskSummary(
-        run_id=task.run_id,
+        run_id=run_id,
         mode=task.mode if task.mode in ("auto", "copilot") else "copilot",
         revision=task.current_revision,
         plan=plan_summary,
