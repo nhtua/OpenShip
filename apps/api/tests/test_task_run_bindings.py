@@ -753,13 +753,14 @@ format = %(message)s
                 "task": task_id,
             },
         )
-        connection.execute(
-            text(
-                "UPDATE task_input_bindings SET artifact_size_bytes=8, "
-                "artifact_media_type='text/plain' WHERE artifact_id=:artifact"
-            ),
-            {"artifact": artifact_id},
-        )
+        with pytest.raises(IntegrityError), connection.begin_nested():
+            connection.execute(
+                text(
+                    "UPDATE task_input_bindings SET artifact_size_bytes=8, "
+                    "artifact_media_type='text/plain' WHERE artifact_id=:artifact"
+                ),
+                {"artifact": artifact_id},
+            )
 
     def insert_source_candidate(
         *,
@@ -925,7 +926,7 @@ format = %(message)s
                 "SELECT artifact_size_bytes, artifact_media_type "
                 "FROM task_input_bindings LIMIT 1"
             )
-        ).one() == (8, "text/plain")
+        ).one() == (None, None)
     reupgraded = alembic("upgrade", "planning042")
     assert reupgraded.returncode == 0
     with engine.connect() as connection:

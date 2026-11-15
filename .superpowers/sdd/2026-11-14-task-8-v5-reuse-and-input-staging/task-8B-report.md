@@ -138,6 +138,15 @@ Commands ran from `apps/api`.
 - **Lint:**
   `uv run ruff check src/openship/runs/tasks/models.py src/openship/runs/tasks/inputs.py alembic/versions/045_task_input_authority.py tests/test_task_input_bindings.py tests/test_task_input_authority_migration.py`
   — passed.
+- **Full credential-free API lane follow-up:**
+  `uv run python scripts/run_selected_tests.py --full-lane` — 2,493 passed,
+  1 skipped, 1 failed across eight shards. The one failure was
+  `tests/test_task_run_bindings.py::test_migration_preserves_v5_rows`, which
+  attempted to fill artifact metadata into a now-immutable legacy binding.
+  Updated that legacy-preservation assertion to require refusal and keep the row
+  incomplete; focused rerun
+  `uv run pytest -q tests/test_task_run_bindings.py::test_migration_preserves_v5_rows`
+  — 1 passed. The full eight-shard lane was not rerun after this test correction.
 
 ### Remaining gaps
 
