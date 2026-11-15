@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 
 from fastapi import HTTPException
@@ -12,8 +13,11 @@ from ...artifacts.contracts import ArtifactRef
 from ...artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
 from ...artifacts.models import Artifact
 from ...config import settings
+from ...execution.admission import require_live_claim
+from ...execution.models import ToolOperation
 from ...runs.models import Run
 from ...runs.queue import Claim
+from ...workspace.schemas import WorkspaceReadResult
 from .contracts import TaskPlan
 from .models import TaskInputBinding, TaskPlanRecord, TaskRecord, TaskRunBinding
 
@@ -393,3 +397,71 @@ def bind_task_input(
     db.add(binding)
     db.flush()
     return binding
+
+
+def bind_workspace_read_input(
+    db: Session,
+    *,
+    claim: Claim,
+    task_id: uuid.UUID,
+    plan_revision: int,
+    step_id: str,
+    operation_id: uuid.UUID,
+) -> TaskInputBinding:
+    """Bind only the exact artifact returned by a committed workspace read.
+
+    The operation proves that the consumer read the artifact; it does not
+    transfer any of the producer's connector or executable-source authority.
+    """
+    run = require_live_claim(db, claim, lock=False)
+    operation = (
+        db.query(ToolOperation)
+        .filter(ToolOperation.id == operation_id)
+        .populate_existing()
+        .one_or_none()
+    )
+    if (
+        operation is None
+        or operation.capability_id != "workspace_read_file"
+        or operation.status != "succeeded"
+        or operation.project_id != run.project_id
+        or operation.conversation_id != run.conversation_id
+        or operation.run_id != run.id
+        or not operation.result_json
+    ):
+        raise _refused(
+            "task_input_workspace_read_required",
+            "A committed workspace read in the current conversation is required",
+        )
+    try:
+        encoded = operation.result_json.encode("utf-8")
+        if hashlib.sha256(encoded).hexdigest() != operation.result_digest:
+            raise ValueError("operation result digest mismatch")
+        result = WorkspaceReadResult.model_validate_json(operation.result_json)
+        arguments = json.loads(operation.arguments_json)
+        if (
+            result.artifact_id != result.version_id
+            or arguments.get("artifact_id") != str(result.artifact_id)
+            or result.offset != arguments.get("offset", 0)
+        ):
+            raise ValueError("workspace result does not match the operation")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        raise _refused(
+            "task_input_workspace_read_invalid",
+            "The committed workspace read result is invalid",
+        ) from None
+    reference = ArtifactRef(
+        id=result.artifact_id,
+        sha256=result.sha256,
+        size_bytes=result.size_bytes,
+        media_type=result.media_type,
+    )
+    return bind_task_input(
+        db,
+        claim=claim,
+        task_id=task_id,
+        plan_revision=plan_revision,
+        step_id=step_id,
+        artifact=reference,
+        purpose="data",
+    )

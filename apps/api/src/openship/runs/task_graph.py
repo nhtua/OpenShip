@@ -1069,6 +1069,33 @@ def build_task_graph(
                 cause=invalid,
             ) from invalid
 
+        task_context = _task_context(invocation)
+        if (
+            capability_id == "workspace_read_file"
+            and published.status == "succeeded"
+            and task_context is not None
+            and task_context.task_id is not None
+        ):
+            from .tasks.inputs import bind_workspace_read_input
+
+            try:
+                with invocation.session_factory() as input_db:
+                    bind_workspace_read_input(
+                        input_db,
+                        claim=invocation.claim,
+                        task_id=task_context.task_id,
+                        plan_revision=task_context.plan_revision,
+                        step_id=step_id,
+                        operation_id=published.operation_id,
+                    )
+                    input_db.commit()
+            except HTTPException as refused:
+                raise ProviderError(
+                    "unsupported_capability",
+                    safe_message="the workspace read could not be authorized as a task input.",
+                    cause=refused,
+                ) from None
+
         ordinal = int(cursor["logical_call_id"].split(":")[1])
         tool_message = ChatMessage(
             role="tool",
