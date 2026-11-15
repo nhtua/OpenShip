@@ -545,8 +545,9 @@ def test_progress_binds_pending_decision_to_revision_and_counters():
             step_ids=("inspect",),
             attempts=(TaskAttempt(step_id="render", attempt=1, status="failed"),),
         )
+    assert TaskCounters(repairs_by_step={"render": 23}).repairs_by_step["render"] == 23
     with pytest.raises(ValidationError):
-        TaskCounters(repairs_by_step={"render": 3})
+        TaskCounters(repairs_by_step={"render": 24})
     with pytest.raises(ValidationError):
         TaskCounters(repairs_by_step={"UPPER": 1})
 

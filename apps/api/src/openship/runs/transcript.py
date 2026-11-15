@@ -109,14 +109,19 @@ def append_transcript(
     the worker fence and serializes transcript ordinal allocation.
     """
     if model_turn_ordinal < 0:
-        raise ProviderError("invalid_request", safe_message="The model turn number is invalid.")
+        raise ProviderError(
+            "invalid_request", safe_message="The model turn number is invalid."
+        )
     if not isinstance(message, ChatMessage):
-        raise ProviderError("invalid_request", safe_message="Only complete normalized messages can be saved.")
+        raise ProviderError(
+            "invalid_request",
+            safe_message="Only complete normalized messages can be saved.",
+        )
 
     from ..execution.admission import require_live_claim
 
     run = require_live_claim(db, claim, lock=True)
-    if run.kind != "chat" or run.graph_version not in (2, 3, 4, 5):
+    if run.kind != "chat" or run.graph_version not in (2, 3, 4, 5, 6):
         raise ProviderError(
             "unsupported_capability",
             safe_message="This run does not support a tool conversation transcript.",
@@ -137,7 +142,10 @@ def append_transcript(
         # the committed payloads; only those internal identities may differ.
         # An identical repeat (same provider call ids) is a duplicate, not a
         # replay, and stays rejected.
-        if entry.message.role != message.role or entry.model_turn_ordinal != model_turn_ordinal:
+        if (
+            entry.message.role != message.role
+            or entry.model_turn_ordinal != model_turn_ordinal
+        ):
             return False
         if entry.message.role == "assistant" and message.role == "assistant":
             recorded_calls = entry.message.tool_calls or ()
@@ -153,7 +161,9 @@ def append_transcript(
                     and recorded.provider_call_id != call.provider_call_id
                     for recorded, call in zip(recorded_calls, fresh_calls)
                 )
-            return entry.message.model_dump(mode="json") == message.model_dump(mode="json")
+            return entry.message.model_dump(mode="json") == message.model_dump(
+                mode="json"
+            )
         if entry.message.role == "tool" and message.role == "tool":
             if entry.message.name != message.name:
                 return False
@@ -174,7 +184,8 @@ def append_transcript(
     logical_ids: tuple[str, ...] = ()
     logical_call_id = None
     if message.role == "assistant" and any(
-        entry.model_turn_ordinal == model_turn_ordinal and entry.message.role == "assistant"
+        entry.model_turn_ordinal == model_turn_ordinal
+        and entry.message.role == "assistant"
         for entry in entries
     ):
         for entry in entries:
@@ -186,7 +197,10 @@ def append_transcript(
         )
     if message.role == "assistant" and message.tool_calls:
         if any(not resolved for _, _, resolved in calls.values()):
-            raise ProviderError("invalid_request", safe_message="The previous tool call has no saved result.")
+            raise ProviderError(
+                "invalid_request",
+                safe_message="The previous tool call has no saved result.",
+            )
         try:
             execution = json.loads(run.execution_configuration or "{}")
             allowed = {item["id"] for item in execution.get("allowed_capabilities", [])}
@@ -212,12 +226,17 @@ def append_transcript(
             for entry in entries:
                 if entry.message.role == "tool" and _same_record(entry):
                     return entry
-            raise ProviderError("invalid_request", safe_message="The tool result has no matching saved tool call.")
+            raise ProviderError(
+                "invalid_request",
+                safe_message="The tool result has no matching saved tool call.",
+            )
         if previous[2]:
             for entry in entries:
                 if entry.message.role == "tool" and _same_record(entry):
                     return entry
-            raise ProviderError("invalid_request", safe_message="This tool call already has a result.")
+            raise ProviderError(
+                "invalid_request", safe_message="This tool call already has a result."
+            )
         logical_call_id = previous[0]
 
     ordinal = rows[-1].ordinal + 1 if rows else 0

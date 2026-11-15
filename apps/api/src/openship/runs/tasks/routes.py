@@ -10,9 +10,11 @@ from sqlalchemy.orm import Session
 from ...auth.models import User
 from ...auth.routes import require_jwt
 from ...database.session import get_db
+from ..models import Run
 from .contracts import TaskDecisionCommand
 from .decisions import apply_decision
 from .projections import TaskProgressProjection
+from .task_context import current_task_context
 
 router = APIRouter(prefix="/api/runs", tags=["runs"])
 
@@ -25,12 +27,17 @@ def decide_task(
     user: User = Depends(require_jwt),
 ):
     try:
+        context = None
+        run = db.get(Run, run_id)
+        if run is not None and (run.graph_version or 1) == 6:
+            context = current_task_context(db, run_id=run_id)
         result = apply_decision(
             db,
             principal_id=user.id,
             run_id=run_id,
             command=command,
             now=datetime.now(UTC),
+            context=context,
         )
         db.commit()
         return result

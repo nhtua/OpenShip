@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from ...artifacts.contracts import ArtifactRef
 from ...artifacts.models import Artifact
@@ -334,11 +336,25 @@ def _project(db, task: TaskRecord | None) -> TaskProgressProjection:
 
 
 def _commit_projection(db, task: TaskRecord) -> TaskProgressProjection:
-    """Commit v6 authority changes; v5 retains its caller-owned transaction."""
+    """Commit the complete mutation in its owned v6 session; v5 stays caller-owned."""
     projection = _project(db, task)
     if task.graph_version == 6:
         db.commit()
     return projection
+
+
+def _run_mutation(db, context, mutation: Callable[[Session], TaskProgressProjection]):
+    """Run v6 state mutation in a session isolated from caller-owned work."""
+    if context is None or context.graph_version != 6:
+        return mutation(db)
+    owned = Session(bind=db.get_bind())
+    try:
+        return mutation(owned)
+    except BaseException:
+        owned.rollback()
+        raise
+    finally:
+        owned.close()
 
 
 def _task_from_context(db, context: TaskExecutionContext) -> TaskRecord | None:
@@ -697,7 +713,7 @@ def _default_context(run: Run, claim: Claim) -> dict:
     return context.model_dump(mode="json")
 
 
-def save_plan(
+def _save_plan(
     db,
     claim: Claim,
     plan: TaskPlan,
@@ -842,6 +858,28 @@ def save_plan(
     return _commit_projection(db, task)
 
 
+def save_plan(
+    db,
+    claim: Claim,
+    plan: TaskPlan,
+    *,
+    expected_revision: int,
+    context: TaskExecutionContext | None = None,
+) -> TaskProgressProjection:
+    """Persist a plan, owning an isolated transaction for v6 authority."""
+    return _run_mutation(
+        db,
+        context,
+        lambda tx: _save_plan(
+            tx,
+            claim,
+            plan,
+            expected_revision=expected_revision,
+            context=context,
+        ),
+    )
+
+
 def _validate_operation(
     db, state: _ClaimState, claim: Claim, operation_id: uuid.UUID
 ) -> tuple[ToolOperation, str, tuple[str, ...]]:
@@ -921,7 +959,7 @@ def _validate_operation(
     return operation, outcome, tuple(evidence)
 
 
-def record_attempt_result(
+def _record_attempt_result(
     db,
     claim: Claim,
     *,
@@ -929,6 +967,7 @@ def record_attempt_result(
     attempt: int,
     operation_id: uuid.UUID,
     context: TaskExecutionContext | None = None,
+    transaction_effect: Callable[[Session], None] | None = None,
 ) -> TaskProgressProjection:
     """Track one committed operation as a step attempt, idempotently."""
     if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
@@ -955,6 +994,8 @@ def record_attempt_result(
         )
 
     operation, outcome, evidence = _validate_operation(db, state, claim, operation_id)
+    if transaction_effect is not None:
+        transaction_effect(db)
 
     existing_operation = (
         db.query(TaskStepAttempt)
@@ -1072,7 +1113,33 @@ def record_attempt_result(
     return _commit_projection(db, task)
 
 
-def record_task_call(
+def record_attempt_result(
+    db,
+    claim: Claim,
+    *,
+    step_id: str,
+    attempt: int,
+    operation_id: uuid.UUID,
+    context: TaskExecutionContext | None = None,
+    transaction_effect: Callable[[Session], None] | None = None,
+) -> TaskProgressProjection:
+    """Record attempt authority and an optional same-transaction side effect."""
+    return _run_mutation(
+        db,
+        context,
+        lambda tx: _record_attempt_result(
+            tx,
+            claim,
+            step_id=step_id,
+            attempt=attempt,
+            operation_id=operation_id,
+            context=context,
+            transaction_effect=transaction_effect,
+        ),
+    )
+
+
+def _record_task_call(
     db,
     claim: Claim,
     *,
@@ -1156,6 +1223,26 @@ def record_task_call(
     task.updated_at = _now()
     db.flush()
     return _commit_projection(db, task)
+
+
+def record_task_call(
+    db,
+    claim: Claim,
+    *,
+    binding: TaskCallBinding,
+    context: TaskExecutionContext | None = None,
+) -> TaskProgressProjection:
+    """Record a call binding in an isolated v6 authority transaction."""
+    return _run_mutation(
+        db,
+        context,
+        lambda tx: _record_task_call(
+            tx,
+            claim,
+            binding=binding,
+            context=context,
+        ),
+    )
 
 
 def _verification_byte_snapshot(
@@ -1300,7 +1387,7 @@ def _verification_byte_snapshot(
     }
 
 
-def record_verification(
+def _record_verification(
     db,
     claim: Claim,
     *,
@@ -1579,3 +1666,25 @@ def record_verification(
     )
     db.flush()
     return _commit_projection(db, task)
+
+
+def record_verification(
+    db,
+    claim: Claim,
+    *,
+    step_id: str,
+    report: VerificationReport,
+    context: TaskExecutionContext | None = None,
+) -> TaskProgressProjection:
+    """Record a verdict in an isolated v6 authority transaction."""
+    return _run_mutation(
+        db,
+        context,
+        lambda tx: _record_verification(
+            tx,
+            claim,
+            step_id=step_id,
+            report=report,
+            context=context,
+        ),
+    )

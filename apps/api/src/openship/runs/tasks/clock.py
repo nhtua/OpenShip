@@ -55,6 +55,7 @@ def effective_loop_limits(
     *,
     profile_limits: RunLimits | None = None,
     max_generation_attempts: int | None = None,
+    cycle_total_attempts: int | None = None,
 ) -> TaskLimits:
     """The task ceilings a v5 budget charges against, lowering only.
 
@@ -66,7 +67,14 @@ def effective_loop_limits(
     if execution.graph_version == 6:
         episode = execution.episode_limits
         loop = execution.loop_limits
+        if cycle_total_attempts is None:
+            from ...config import settings
+
+            cycle_total_attempts = settings.planning_v2_total_attempts_per_cycle
+        if type(cycle_total_attempts) is not int or cycle_total_attempts < 1:
+            raise ValueError("the admitted repair-cycle allowance must be positive")
         attempts = min(episode.max_generation_attempts, loop.max_generation_attempts)
+        attempts = min(attempts, cycle_total_attempts)
         per_request = min(
             episode.max_output_tokens,
             loop.max_output_tokens_per_request,
@@ -85,7 +93,7 @@ def effective_loop_limits(
             max_total_output_tokens=min(
                 episode.max_output_tokens, loop.max_total_output_tokens
             ),
-            max_repairs_per_step=2,
+            max_repairs_per_step=max(0, attempts - 1),
             decision_expiry_hours=24,
         )
     ceilings = execution.task_limits
@@ -212,7 +220,11 @@ def charge_interrupted_window(db: Session, claim: Claim, *, now: datetime) -> No
     with the remaining active time rather than a reset clock.
     """
     task = _task_row(db, claim.run_id)
-    if task is None or task.active_started_at is None or task.active_deadline_at is None:
+    if (
+        task is None
+        or task.active_started_at is None
+        or task.active_deadline_at is None
+    ):
         return
     _close_active_window(task, now)
     db.flush()

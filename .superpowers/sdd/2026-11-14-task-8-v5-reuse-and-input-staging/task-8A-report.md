@@ -262,3 +262,90 @@ those, each focused regression passed:
 - PostgreSQL lock-contention qualification remains Task 8E scope and was not
   run. No PostgreSQL, live/paid call, production database, prohibited fixed-name
   integration test, push, merge, or deployment was used.
+
+## Fix round 3/5 — scoped re-review findings
+
+### Changes in this round
+
+- V6 task-state writes now execute in a separate SQLAlchemy session bound to
+  the same engine/connection pool, so helper commits cannot commit unrelated
+  pending work in the caller's session. Exceptions roll back the owned
+  transaction. V5 retains caller-owned transaction behavior.
+- The production result path now supplies its tool transcript append as an
+  explicit transaction effect to `record_attempt_result`, making transcript
+  plus attempt persistence one owned atomic mutation. V6 transcripts are
+  accepted by the existing transcript persistence service.
+- V6 plan waits carry current task context. Decision routes resolve context
+  through task membership; decision application accepts that context, decodes
+  v6 execution pins, resolves successor task membership, and validates recovery
+  operation/attempt records across member runs.
+- Step selection adapts the admitted v6 execution limits and the active
+  initial-cycle allowance, rather than applying the old default TaskLimits or
+  a fixed two-repair ceiling. Repair-cycle totals remain bounded by the pinned
+  execution generation-attempt ceiling. The experimental `v6_clock.py` remains
+  untouched and unwired.
+- Recovery eligibility now decodes v6 pins and validates the active initial
+  cycle allowance; unavailable or noninitial grant authority remains
+  fail-closed.
+- The successor lifecycle test now checks pending-step selection after opening
+  a fresh session. Added focused tests for an operator-configured five-attempt
+  initial cycle, v6 plan wait/decision resolution, and rollback of transcript
+  plus attempt after an injected exception.
+
+### RED/GREEN evidence
+
+Commands below ran from `apps/api`.
+
+- Owned mutation isolation RED:
+  `uv run pytest -q tests/test_task_current_lifecycle.py::test_plan_mutation_commits_before_return_and_survives_caller_rollback`
+  failed because the caller's unrelated uncommitted project edit was committed
+  by the task helper. GREEN after isolated mutation ownership: **1 passed**;
+  the plan survives caller rollback while the unrelated edit does not.
+- Configured selection RED:
+  `uv run pytest -q tests/test_task_current_lifecycle.py::test_v6_selector_uses_configured_initial_cycle_repair_allowance`
+  failed with the fixed two-repair cap. GREEN after deriving selection limits
+  from the initial-cycle authority: **1 passed**; configured total attempts 5
+  permits the additional repair.
+- V6 wait/decision RED:
+  `uv run pytest -q tests/test_task_current_lifecycle.py::test_v6_plan_wait_resolves_from_current_task_membership`
+  failed because the v6 task had no run-local task row for the wait path.
+  GREEN after supplying and resolving task context: **1 passed**.
+- Atomic transcript/attempt RED:
+  `uv run pytest -q tests/test_task_current_lifecycle.py::test_v6_transcript_and_attempt_rollback_as_one_owned_mutation`
+  first exposed that v6 was rejected by transcript persistence; after enabling
+  v6 it failed on the injected post-transcript exception as expected. GREEN
+  with explicit transaction effect and rollback: **1 passed**.
+- Fresh-session selection assertion is included in
+  `test_admitted_plan_persists_and_reloads_for_successor_membership`.
+- Final focused suite:
+  `uv run pytest -q tests/test_task_current_lifecycle.py tests/test_task_decisions.py tests/test_task_recovery.py tests/test_task_graph.py tests/test_conversation_graph.py -x`
+  — **111 passed**, one existing SQLAlchemy deprecation warning.
+- The normal commit-hook API lane completed all four shards: **2019 passed,
+  1 skipped, 1 failed**. The sole failure was the legacy counter contract
+  expecting three repairs to be rejected. Since v6's admitted allowance can
+  exceed two repairs, the contract regression now verifies 23 is accepted and
+  24 is rejected:
+  `uv run pytest -q tests/test_task_contracts.py::test_progress_binds_pending_decision_to_revision_and_counters`
+  — **1 passed** after that adjustment. The full hook lane has not yet been
+  rerun after this test correction.
+- Ruff check on all touched API source/test files — **all checks passed**.
+- PostgreSQL contention was not exercised. Static review of touched verification
+  paths confirms artifact bytes are snapshotted before authority locks and
+  artifact identity is revalidated under the mutation lock; no artifact byte
+  read was added while authority locks are held.
+
+### Residual gaps
+
+- REQUIRED composed v6 worker/session/database integration coverage is still
+  missing. The tests cover the graph handoff and durable lifecycle helpers,
+  but do not yet enable the planning-v2 gate inside an isolated test and drive
+  the real production dispatcher through planning, persistence, selection,
+  wait/resume, operation recording, and successful committed-evidence
+  verification followed by fresh-session reload. Task 8A remains **PARTIAL**.
+- Wait/decision coverage in this round exercises a v6 initial task context;
+  successor-run recovery lookups are adapted to task membership, but a
+  successor-run wait/resume integration test remains part of the composed
+  worker-path gap.
+- PostgreSQL contention qualification remains open in Task 8E. The prohibited
+  `tests/integration/test_tool_admission_postgres.py` was not run or cleaned.
+- No live/paid calls, production database, push, merge, or deployment.

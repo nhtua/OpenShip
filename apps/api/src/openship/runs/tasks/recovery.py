@@ -51,6 +51,7 @@ from .state import (
     _verified_steps,
 )
 from .task_context import TaskExecutionContext
+from .v6_contracts import ExecutionConfigV6
 
 _UNSETTLED_STATUSES = ("admitted", "dispatching", "running", "interrupted")
 _EVIDENCE_ONLY_EXPLANATION = (
@@ -328,8 +329,7 @@ def _unsettled_operations(
     bindings: tuple[TaskCallBinding, ...],
 ) -> list[ToolOperation]:
     identities = {
-        (binding.run_id or task.run_id, binding.logical_call_id)
-        for binding in bindings
+        (binding.run_id or task.run_id, binding.logical_call_id) for binding in bindings
     }
     if not identities:
         return []
@@ -338,9 +338,7 @@ def _unsettled_operations(
     return (
         db.query(ToolOperation)
         .filter(
-            tuple_(ToolOperation.run_id, ToolOperation.logical_call_id).in_(
-                identities
-            ),
+            tuple_(ToolOperation.run_id, ToolOperation.logical_call_id).in_(identities),
             ToolOperation.status.in_(_UNSETTLED_STATUSES),
         )
         .order_by(ToolOperation.id.asc())
@@ -476,11 +474,7 @@ def _resolve_target(
     plan_steps = {step.id for step in plan.steps}
     if operations:
         operation = operations[0]
-        operation_run = (
-            db.query(Run)
-            .filter(Run.id == operation.run_id)
-            .one_or_none()
-        )
+        operation_run = db.query(Run).filter(Run.id == operation.run_id).one_or_none()
         member_run_ids = {task.run_id}
         member_run_ids.update(
             row.run_id
@@ -695,20 +689,23 @@ def confirmed_recovery_choice(
     ]
     still_open = len(named) == 1
     if report.operation_id is not None:
-            still_open = still_open and any(
-                operation.id == report.operation_id
-                for operation in _unsettled_operations(db, task, bindings)
-            )
+        still_open = still_open and any(
+            operation.id == report.operation_id
+            for operation in _unsettled_operations(db, task, bindings)
+        )
     if not still_open:
         return None
     return command.action, report.step_id, report.attempt
 
 
-def _execution_config(run: Run) -> ExecutionConfigV5 | None:
+def _execution_config(run: Run) -> ExecutionConfigV5 | ExecutionConfigV6 | None:
     if not run.execution_configuration:
         return None
     try:
-        return ExecutionConfigV5.model_validate_json(run.execution_configuration)
+        execution_type = (
+            ExecutionConfigV6 if (run.graph_version or 1) == 6 else ExecutionConfigV5
+        )
+        return execution_type.model_validate_json(run.execution_configuration)
     except ValueError:
         return None
 
@@ -733,8 +730,9 @@ def _repeat_blockers(
     operation: ToolOperation,
     step,
     progress: TaskProgress,
-    execution: ExecutionConfigV5 | None,
+    execution: ExecutionConfigV5 | ExecutionConfigV6 | None,
     now: datetime,
+    cycle_total_attempts: int | None = None,
 ) -> list[str]:
     blockers: list[str] = []
     if operation.status != "admitted":
@@ -781,7 +779,19 @@ def _repeat_blockers(
         blockers.append("the pinned execution limits are unavailable")
         return blockers
 
-    limits = effective_loop_limits(execution)
+    if isinstance(execution, ExecutionConfigV6):
+        if cycle_total_attempts is None:
+            blockers.append("the admitted repair-cycle allowance is unavailable")
+            return blockers
+        try:
+            limits = effective_loop_limits(
+                execution, cycle_total_attempts=cycle_total_attempts
+            )
+        except ValueError:
+            blockers.append("the pinned execution limits are unavailable")
+            return blockers
+    else:
+        limits = effective_loop_limits(execution)
     if step is not None:
         if not attempt_ceiling_allows(progress, step.id, limits=limits):
             blockers.append("the step attempt ceiling is exhausted")
@@ -928,8 +938,27 @@ def prepare_task_recovery(
     else:
         progress = reconcile_task_projection(db, run_id=run_id, context=context)
         execution = _execution_config(run)
+        cycle_total_attempts = None
+        if isinstance(execution, ExecutionConfigV6):
+            from .models import TaskRepairCycle
+
+            cycle = (
+                db.query(TaskRepairCycle)
+                .filter_by(task_id=task.id, status="active")
+                .order_by(TaskRepairCycle.ordinal.desc())
+                .first()
+            )
+            if cycle is not None and cycle.ordinal == 1 and cycle.grant_id is None:
+                cycle_total_attempts = cycle.total_attempts
         repeat_blockers = _repeat_blockers(
-            db, run, operation, step, progress, execution, now
+            db,
+            run,
+            operation,
+            step,
+            progress,
+            execution,
+            now,
+            cycle_total_attempts=cycle_total_attempts,
         )
         if repeat_blockers:
             blockers.extend(repeat_blockers)

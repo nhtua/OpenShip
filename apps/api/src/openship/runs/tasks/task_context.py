@@ -5,6 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import UUID
 
+from sqlalchemy.orm import Session
+
+from ..models import Run
+from ..sessions.models import ConversationSession
+from .models import TaskPlanRecord, TaskRecord, TaskRepairCycle, TaskRunBinding
 from .v6_contracts import ExecutionConfigV6
 
 
@@ -59,3 +64,52 @@ class TaskExecutionContext:
     @property
     def max_plan_steps(self) -> int:
         return self.pinned_configuration.episode_limits.max_plan_steps
+
+
+def current_task_context(db: Session, *, run_id: UUID) -> TaskExecutionContext:
+    """Resolve the current v6 task/session authority for a member run."""
+    run = db.get(Run, run_id)
+    if run is None or (run.graph_version or 1) != 6:
+        raise ValueError("current task context requires a v6 chat run")
+    execution = ExecutionConfigV6.model_validate_json(run.execution_configuration or "")
+    binding = db.query(TaskRunBinding).filter_by(run_id=run.id).one_or_none()
+    task = (
+        db.get(TaskRecord, binding.task_id)
+        if binding is not None
+        else db.query(TaskRecord).filter_by(run_id=run.id).one_or_none()
+    )
+    if task is None or task.graph_version != 6:
+        raise ValueError("the current run is not a member of a v6 task")
+    session = db.get(ConversationSession, execution.session_id)
+    if (
+        session is None
+        or session.conversation_id != run.conversation_id
+        or session.project_id != run.project_id
+        or session.epoch != execution.session_epoch
+        or execution.task_context.root_run_id != task.run_id
+    ):
+        raise ValueError("the v6 session/task binding is stale")
+    plan = (
+        db.query(TaskPlanRecord)
+        .filter_by(task_id=task.id, revision=task.current_revision)
+        .one_or_none()
+        if task.current_revision > 0
+        else None
+    )
+    cycle = (
+        db.query(TaskRepairCycle)
+        .filter_by(task_id=task.id, status="active")
+        .order_by(TaskRepairCycle.ordinal.desc())
+        .first()
+    )
+    return TaskExecutionContext.from_admitted(
+        run_id=run.id,
+        execution=execution,
+        task_id=task.id,
+        plan_revision=0 if plan is None else plan.revision,
+        plan_digest=None if plan is None else plan.digest,
+        cycle_id=None if cycle is None else cycle.id,
+        cycle_ordinal=None if cycle is None else cycle.ordinal,
+        cycle_total_attempts=None if cycle is None else cycle.total_attempts,
+        cycle_grant_id=None if cycle is None else cycle.grant_id,
+    )

@@ -510,7 +510,7 @@ class TaskCounters(FrozenModel):
     def _repairs_by_step(cls, value: dict[str, int]) -> dict[str, int]:
         for step_id, attempts in value.items():
             _step_id(step_id)
-            if not 0 <= attempts <= 2:
+            if not 0 <= attempts <= 23:
                 raise ValueError("repairs per step exceed the task ceiling")
         return value
 
