@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime
 from uuid import UUID
@@ -220,7 +221,11 @@ def admit_session_input(
         if session is not None
         else None
     )
-    if session is not None and existing_entry is not None and message.run_id is not None:
+    if (
+        session is not None
+        and existing_entry is not None
+        and message.run_id is not None
+    ):
         existing_run = db.get(Run, message.run_id)
         if existing_run is not None and existing_run.session_id == session.id:
             return existing_run
@@ -251,7 +256,9 @@ def admit_session_input(
             .first()
         )
         if non_archived_session is not None:
-            raise SessionAdmissionError("a non-archived session appeared during bootstrap")
+            raise SessionAdmissionError(
+                "a non-archived session appeared during bootstrap"
+            )
         active_v6 = (
             db.query(Run.id)
             .filter(
@@ -340,6 +347,107 @@ def admit_session_input(
         model_configuration="{}",
         execution_configuration="{}",
     )
+    # V6 must pin the same server-resolved model and capability authority that
+    # the worker will consume. The inbox request contains only the user's
+    # profile selection; capability references are rebuilt from current policy.
+    request_data = json.loads(inbox_entry.request_json) if inbox_entry else {}
+    from ...capabilities.catalog import load_aws_read_catalog
+    from ...capabilities.contracts import ExecutionLimits, LoopLimits
+    from ...sandboxes.profile_schema import catalog_digest
+    from ...sandboxes.profiles import runtime_catalog
+    from ..service import (
+        _owned_artifact_refs,
+        _resolve_task_selection,
+        _tool_chat_execution,
+    )
+    from ..tasks.contracts import TaskContext, TaskLimits
+    from ..tasks.v6_contracts import ConversationEpisodeLimits, ExecutionConfigV6
+
+    model_config = _resolve_task_selection(
+        request_data.get("provider_profile_id"),
+        request_data.get("fallback_profile_ids"),
+    )
+    v5_context = TaskContext(
+        root_run_id=run.id,
+        project_id=project.id,
+        conversation_id=conversation.id,
+        initiator_id=user_id,
+        scope="conversation",
+        mode=request_data.get("agent_mode") or "auto",
+        graph_version=5,
+        original_intent=message.content,
+    )
+    execution_v5 = None
+    policy_revision = None
+    if request_data.get("enable_tools"):
+        artifact_refs = _owned_artifact_refs(
+            db, conversation, request_data.get("artifact_ids") or ()
+        )
+        execution_v5, policy_revision = _tool_chat_execution(
+            db,
+            project.id,
+            model_config,
+            artifact_refs,
+            request_data.get("connector_selections") or {},
+            task_context=v5_context,
+        )
+    catalog = runtime_catalog()
+    task_limits = TaskLimits()
+    base_loop_limits = (
+        execution_v5.loop_limits if execution_v5 is not None else LoopLimits()
+    )
+    v6_loop_limits = base_loop_limits.model_copy(
+        update={
+            "max_tool_calls": task_limits.max_tool_calls,
+            "max_model_turns": task_limits.max_model_turns,
+            "max_generation_attempts": task_limits.max_generation_attempts,
+            "max_output_tokens_per_request": (
+                task_limits.max_output_tokens_per_request
+            ),
+            "max_total_output_tokens": task_limits.max_total_output_tokens,
+        }
+    )
+    execution = ExecutionConfigV6(
+        session_id=session.id,
+        session_epoch=session.epoch,
+        input_frontier=through_sequence,
+        allowed_capabilities=execution_v5.allowed_capabilities if execution_v5 else (),
+        selected_artifacts=execution_v5.selected_artifacts if execution_v5 else (),
+        connector_refs=execution_v5.connector_refs if execution_v5 else (),
+        credential_binding_refs=execution_v5.credential_binding_refs
+        if execution_v5
+        else (),
+        admitted_context_message_ids=(),
+        conversation_artifacts=execution_v5.conversation_artifacts
+        if execution_v5
+        else (),
+        preferred_search_kind=execution_v5.preferred_search_kind
+        if execution_v5
+        else None,
+        aws_read_catalog_digest=load_aws_read_catalog().digest,
+        limits=execution_v5.limits if execution_v5 else ExecutionLimits(),
+        loop_limits=v6_loop_limits,
+        task_context=v5_context.model_copy(update={"graph_version": 6}),
+        profile_catalog=catalog,
+        profile_catalog_digest=catalog_digest(catalog),
+        episode_limits=ConversationEpisodeLimits(
+            max_plan_steps=task_limits.max_steps,
+            max_tool_calls=task_limits.max_tool_calls,
+            max_model_turns=task_limits.max_model_turns,
+            max_generation_attempts=task_limits.max_generation_attempts,
+            max_output_tokens=task_limits.max_total_output_tokens,
+        ),
+    )
+    run.model_selection = json.dumps(
+        {
+            "profile_id": model_config.primary.id,
+            "fallback_profile_ids": [item.id for item in model_config.fallbacks],
+        },
+        sort_keys=True,
+    )
+    run.model_configuration = model_config.model_dump_json()
+    run.execution_configuration = execution.model_dump_json()
+    run.tool_policy_revision = policy_revision
     db.add(run)
     db.flush()
     message.run_id = run.id

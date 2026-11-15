@@ -582,6 +582,61 @@ class Worker:
             safe_message="The worker could not identify exactly one published assistant entry.",
         )
 
+    def _v6_wait_commit_matches(self, run_id, claimed_fence: int) -> bool:
+        """Recognize a task wait committed just before its final checkpoint write.
+
+        The task wait and its decision are durable before LangGraph flushes the
+        enclosing conversation node's checkpoint. That final saver write is
+        correctly rejected by the fenced saver because parking has advanced
+        the run fence. In that narrow case the task ledger is sufficient to
+        resume from durable state; it is not permission to keep writing with
+        the released claim.
+        """
+        from .sessions.models import ConversationSession
+        from .tasks.models import TaskDecisionRecord, TaskRecord
+
+        with self.Session() as db:
+            run = db.get(Run, run_id)
+            if (
+                run is None
+                or run.graph_version != 6
+                or run.status not in {"waiting_plan", "waiting_input", "waiting_config"}
+                or run.fence != claimed_fence + 1
+                or run.ended_at is not None
+            ):
+                return False
+            job = db.query(RunJob).filter_by(run_id=run_id).one_or_none()
+            session = db.get(ConversationSession, run.session_id)
+            if (
+                job is None
+                or job.fence != run.fence
+                or job.owner_id is not None
+                or job.lease_until is not None
+                or session is None
+                or session.owner_run_id != run.id
+                or session.owner_fence != claimed_fence
+            ):
+                return False
+            task = (
+                db.query(TaskRecord)
+                .filter_by(run_id=run.id, graph_version=6)
+                .one_or_none()
+            )
+            if task is None or task.status != "waiting":
+                return False
+            return (
+                db.query(TaskDecisionRecord.id)
+                .filter(
+                    TaskDecisionRecord.task_id == task.id,
+                    TaskDecisionRecord.run_id == run.id,
+                    TaskDecisionRecord.state == "open",
+                    TaskDecisionRecord.plan_revision == task.current_revision,
+                    TaskDecisionRecord.expected_digest == task.digest,
+                )
+                .one_or_none()
+                is not None
+            )
+
     def _park_v6_interrupt(self, db, *, claim, run, session) -> None:
         """Durably park the interrupted episode and release its session writer."""
         from sqlalchemy import func
@@ -1792,6 +1847,17 @@ class Worker:
             return True
 
         except Exception as e:
+            from .sessions.checkpointer import OwnershipError
+
+            if isinstance(e, OwnershipError) and self._v6_wait_commit_matches(
+                run_id, fence
+            ):
+                logger.info(
+                    "[%s] Run %s durably parked before its final v6 checkpoint",
+                    self.worker_id,
+                    run_id,
+                )
+                return True
             logger.exception(f"[{self.worker_id}] Error processing run {run_id}")
             # A failed publication may have staged a success status, answer,
             # attempts, or event in this session. Discard all of it before a

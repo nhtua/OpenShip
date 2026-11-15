@@ -644,7 +644,7 @@ class ToolGateway:
             except (ValidationError, TypeError, ValueError) as exc:
                 raise ToolPublicationError("changed") from exc
             is_manual_tool = run.kind == "tool" and run.graph_version in (1, 2, 3)
-            is_chat_tool = run.kind == "chat" and run.graph_version in (2, 3, 4, 5)
+            is_chat_tool = run.kind == "chat" and run.graph_version in (2, 3, 4, 5, 6)
             if (
                 context.execution != pinned
                 or not (is_manual_tool or is_chat_tool)
