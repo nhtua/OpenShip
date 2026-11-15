@@ -47,6 +47,8 @@ def upgrade() -> None:
     constraints = inspect(op.get_bind()).get_check_constraints("task_input_bindings")
     names = {constraint["name"] for constraint in constraints}
     with op.batch_alter_table("task_input_bindings") as batch:
+        if "ck_task_input_bindings_artifact_shape" in names:
+            batch.drop_constraint("ck_task_input_bindings_artifact_shape", type_="check")
         if "ck_task_input_bindings_authority_shape" not in names:
             batch.create_check_constraint(
                 "ck_task_input_bindings_authority_shape",
@@ -54,13 +56,6 @@ def upgrade() -> None:
                 "AND session_epoch IS NULL) OR "
                 "(plan_id IS NOT NULL AND plan_digest IS NOT NULL AND session_id IS NOT NULL "
                 "AND session_epoch IS NOT NULL AND session_epoch >= 1)",
-            )
-        if "ck_task_input_bindings_artifact_shape" not in names:
-            batch.create_check_constraint(
-                "ck_task_input_bindings_artifact_shape",
-                "(artifact_size_bytes IS NULL AND artifact_media_type IS NULL) OR "
-                "(artifact_size_bytes IS NOT NULL AND artifact_size_bytes >= 0 "
-                "AND artifact_media_type IS NOT NULL)",
             )
     foreign_keys = inspect(op.get_bind()).get_foreign_keys("task_input_bindings")
     referred = {
@@ -89,10 +84,18 @@ def upgrade() -> None:
             """
             CREATE TRIGGER ck_task_input_bindings_identity_immutable
             BEFORE UPDATE ON task_input_bindings
-            WHEN OLD.plan_id IS NOT NEW.plan_id
+            WHEN OLD.task_id IS NOT NEW.task_id
+              OR OLD.plan_revision IS NOT NEW.plan_revision
+              OR OLD.plan_id IS NOT NEW.plan_id
               OR OLD.plan_digest IS NOT NEW.plan_digest
               OR OLD.session_id IS NOT NEW.session_id
               OR OLD.session_epoch IS NOT NEW.session_epoch
+              OR OLD.step_id IS NOT NEW.step_id
+              OR OLD.artifact_id IS NOT NEW.artifact_id
+              OR OLD.artifact_sha256 IS NOT NEW.artifact_sha256
+              OR OLD.artifact_size_bytes IS NOT NEW.artifact_size_bytes
+              OR OLD.artifact_media_type IS NOT NEW.artifact_media_type
+              OR OLD.purpose IS NOT NEW.purpose
             BEGIN SELECT RAISE(ABORT, 'task input authority pins are immutable'); END
             """
         )
@@ -102,10 +105,18 @@ def upgrade() -> None:
             CREATE FUNCTION reject_task_input_authority_pin_update()
             RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-              IF OLD.plan_id IS DISTINCT FROM NEW.plan_id
+              IF OLD.task_id IS DISTINCT FROM NEW.task_id
+                 OR OLD.plan_revision IS DISTINCT FROM NEW.plan_revision
+                 OR OLD.plan_id IS DISTINCT FROM NEW.plan_id
                  OR OLD.plan_digest IS DISTINCT FROM NEW.plan_digest
                  OR OLD.session_id IS DISTINCT FROM NEW.session_id
-                 OR OLD.session_epoch IS DISTINCT FROM NEW.session_epoch THEN
+                 OR OLD.session_epoch IS DISTINCT FROM NEW.session_epoch
+                 OR OLD.step_id IS DISTINCT FROM NEW.step_id
+                 OR OLD.artifact_id IS DISTINCT FROM NEW.artifact_id
+                 OR OLD.artifact_sha256 IS DISTINCT FROM NEW.artifact_sha256
+                 OR OLD.artifact_size_bytes IS DISTINCT FROM NEW.artifact_size_bytes
+                 OR OLD.artifact_media_type IS DISTINCT FROM NEW.artifact_media_type
+                 OR OLD.purpose IS DISTINCT FROM NEW.purpose THEN
                 RAISE EXCEPTION 'task input authority pins are immutable';
               END IF;
               RETURN NEW;
@@ -124,6 +135,11 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        bind.execute(sa.text("LOCK TABLE task_input_bindings IN ACCESS EXCLUSIVE MODE"))
+    elif bind.dialect.name == "sqlite":
+        # A no-op write obtains SQLite's reserved write lock before the preflight.
+        bind.execute(sa.text("UPDATE task_input_bindings SET id = id WHERE 0"))
     pins = " OR ".join(f"{column} IS NOT NULL" for column in _PIN_COLUMNS)
     pinned_rows = bind.execute(
         sa.text(f"SELECT COUNT(*) FROM task_input_bindings WHERE {pins}")
@@ -142,7 +158,6 @@ def downgrade() -> None:
     with op.batch_alter_table("task_input_bindings") as batch:
         batch.drop_constraint("fk_task_input_bindings_session_id", type_="foreignkey")
         batch.drop_constraint("fk_task_input_bindings_plan_id", type_="foreignkey")
-        batch.drop_constraint("ck_task_input_bindings_artifact_shape", type_="check")
         batch.drop_constraint("ck_task_input_bindings_authority_shape", type_="check")
         for column in reversed(_PIN_COLUMNS):
             batch.drop_column(column)

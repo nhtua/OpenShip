@@ -489,12 +489,6 @@ class TaskInputBinding(Base):
             "AND session_epoch IS NOT NULL AND session_epoch >= 1)",
             name="ck_task_input_bindings_authority_shape",
         ),
-        CheckConstraint(
-            "(artifact_size_bytes IS NULL AND artifact_media_type IS NULL) OR "
-            "(artifact_size_bytes IS NOT NULL AND artifact_size_bytes >= 0 "
-            "AND artifact_media_type IS NOT NULL)",
-            name="ck_task_input_bindings_artifact_shape",
-        ),
         Index("ix_task_input_bindings_task_id", "task_id"),
     )
 

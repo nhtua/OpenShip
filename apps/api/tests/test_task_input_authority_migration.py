@@ -104,6 +104,103 @@ def test_fresh_schema_upgrades_to_planning045(owned_schema, tmp_path):
         } <= foreign_keys
 
 
+@pytest.mark.parametrize(
+    ("size_sql", "media_sql"),
+    [("0", "NULL"), ("NULL", "'text/plain'")],
+)
+def test_planning044_transition_preserves_one_sided_artifact_metadata(
+    owned_schema, tmp_path, size_sql, media_sql
+):
+    _, url, engine = owned_schema
+    api_root = Path(__file__).parents[1]
+    with engine.begin() as connection:
+        connection.execute(
+            text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+        )
+        connection.execute(text("INSERT INTO alembic_version VALUES ('planning044')"))
+        connection.execute(text("CREATE TABLE task_plans (id UUID PRIMARY KEY)"))
+        connection.execute(text("CREATE TABLE conversation_sessions (id UUID PRIMARY KEY)"))
+        connection.execute(
+            text(
+                "CREATE TABLE task_input_bindings (id UUID PRIMARY KEY, task_id UUID NOT NULL, "
+                "plan_revision INTEGER NOT NULL, step_id VARCHAR(64) NOT NULL, artifact_id UUID NOT NULL, "
+                "producer_run_id UUID, purpose VARCHAR(64) NOT NULL, artifact_sha256 VARCHAR(64) NOT NULL, "
+                "artifact_size_bytes INTEGER, artifact_media_type VARCHAR(127))"
+            )
+        )
+        row_id = uuid.uuid4()
+        connection.execute(
+            text(
+                "INSERT INTO task_input_bindings VALUES "
+                "(:id, :task, 1, 'legacy', :artifact, NULL, 'data', :hash, "
+                f"{size_sql}, {media_sql})"
+            ),
+            {"id": row_id, "task": uuid.uuid4(), "artifact": uuid.uuid4(), "hash": "a" * 64},
+        )
+    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
+    assert upgraded.returncode == 0, upgraded.stderr
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT artifact_size_bytes, artifact_media_type FROM task_input_bindings WHERE id=:id"),
+            {"id": row_id},
+        ).one() == (None if size_sql == "NULL" else 0, None if media_sql == "NULL" else "text/plain")
+
+
+@pytest.mark.parametrize(
+    ("size_sql", "media_sql"),
+    [("0", "NULL"), ("NULL", "'text/plain'")],
+)
+def test_sqlite_planning044_transition_preserves_one_sided_artifact_metadata(
+    tmp_path, size_sql, media_sql
+):
+    database = tmp_path / f"legacy-{uuid.uuid4().hex}.sqlite"
+    url = f"sqlite:///{database}"
+    engine = create_engine(url)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)"))
+        connection.execute(text("INSERT INTO alembic_version VALUES ('planning044')"))
+        connection.execute(text("CREATE TABLE task_plans (id CHAR(32) PRIMARY KEY)"))
+        connection.execute(text("CREATE TABLE conversation_sessions (id CHAR(32) PRIMARY KEY)"))
+        connection.execute(
+            text(
+                "CREATE TABLE task_input_bindings (id CHAR(32) PRIMARY KEY, task_id CHAR(32) NOT NULL, "
+                "plan_revision INTEGER NOT NULL, step_id VARCHAR(64) NOT NULL, artifact_id CHAR(32) NOT NULL, "
+                "producer_run_id CHAR(32), purpose VARCHAR(64) NOT NULL, artifact_sha256 VARCHAR(64) NOT NULL, "
+                "artifact_size_bytes INTEGER, artifact_media_type VARCHAR(127))"
+            )
+        )
+        row_id = uuid.uuid4().hex
+        connection.execute(
+            text(
+                "INSERT INTO task_input_bindings VALUES "
+                "(:id, :task, 1, 'legacy', :artifact, NULL, 'data', :hash, "
+                f"{size_sql}, {media_sql})"
+            ),
+            {"id": row_id, "task": uuid.uuid4().hex, "artifact": uuid.uuid4().hex, "hash": "a" * 64},
+        )
+    api_root = Path(__file__).parents[1]
+    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
+    assert upgraded.returncode == 0, upgraded.stderr
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT artifact_size_bytes, artifact_media_type FROM task_input_bindings WHERE id=:id"),
+            {"id": row_id},
+        ).one() == (None if size_sql == "NULL" else 0, None if media_sql == "NULL" else "text/plain")
+    engine.dispose()
+
+
+def test_downgrade_acquires_exclusion_before_authority_preflight():
+    migration = Path(__file__).parents[1] / "alembic/versions/045_task_input_authority.py"
+    source = migration.read_text()
+    downgrade = source.split("def downgrade() -> None:", maxsplit=1)[1]
+    assert downgrade.index("LOCK TABLE task_input_bindings IN ACCESS EXCLUSIVE MODE") < downgrade.index(
+        "SELECT COUNT(*) FROM task_input_bindings"
+    )
+    assert downgrade.index("UPDATE task_input_bindings SET id = id WHERE 0") < downgrade.index(
+        "SELECT COUNT(*) FROM task_input_bindings"
+    )
+
+
 def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
     owned_schema, tmp_path
 ):

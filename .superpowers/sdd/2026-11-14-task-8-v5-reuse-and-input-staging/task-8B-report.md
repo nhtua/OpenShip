@@ -1,0 +1,149 @@
+# Task 8B report — durable task-input authority
+
+## Status
+
+**Implemented and verified.** Binding records persist exact plan-record ID and
+digest, session ID and epoch, and complete artifact identity. `bind_task_input`
+derives these values from persisted validated-plan/session records, rejects
+stale session or plan authority, refuses incomplete replays, and does not accept
+caller-supplied pins. A database trigger prevents pin mutation after insertion.
+The feature gate remains unchanged and disabled by default.
+
+Migration `planning045` follows `planning044`. It adds nullable pins without
+backfilling authority; old rows remain incomplete. Downgrade refuses while any
+pin exists. The parent plan now allocates continuation decisions to
+`planning046` / `planning045`.
+
+Implementation commit: `fe9c7d8` (`feat(api): pin task input authority`).
+
+## RED / GREEN evidence
+
+Commands ran from `apps/api`.
+
+- **RED — missing durable plan identity:**
+  `uv run pytest -q tests/test_task_input_bindings.py::test_prior_run_workspace_read_can_bind_exact_file tests/test_task_input_bindings.py::test_changed_session_epoch_refuses_input_binding_replay tests/test_task_input_bindings.py::test_binding_pins_are_derived_not_caller_supplied -x`
+  failed at the new assertion with `AttributeError: 'TaskInputBinding' object
+  has no attribute 'plan_id'`.
+- **RED — epoch conflict classification:** after adding persisted fields, the
+  same command failed because the epoch-change replay returned
+  `task_input_digest_changed` instead of `task_input_authority_changed`.
+- **GREEN:** the same three-test command — **3 passed** after deriving and
+  comparing the locked current identity.
+- **RED — cache returned incomplete artifact:** the final combined suite first
+  caught that an in-memory cached `ArtifactRef` survived clearing persisted
+  size/media fields. The property now returns `None` unless the cache exactly
+  matches persisted columns; the legacy/incomplete binding test passes.
+- **Focused final binding suite:**
+  `uv run pytest -q tests/test_task_input_bindings.py` — **39 passed**.
+- **Final unit/state suite:**
+  `uv run pytest -q tests/test_task_input_bindings.py tests/test_task_state.py`
+  — **71 passed**, one pre-existing SQLAlchemy deprecation warning.
+- **Post-fix adjacent migration regression:**
+  `uv run pytest -q tests/test_task_input_bindings.py tests/test_task_state.py tests/test_conversation_session_models.py::test_upgrade_preserves_legacy_rows tests/integration/test_phase2_migration.py::test_downgrade_restores_phase1_schema`
+  — **73 passed**, one pre-existing SQLAlchemy deprecation warning.
+- **PostgreSQL migration lane:**
+  `TEST_POSTGRES_URL='postgresql://postgres:sdd_test_pw@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py`
+  — **2 passed**, one pre-existing SQLAlchemy deprecation warning.
+- **Initial commit-hook investigation:** the broad API hook caught that the
+  SQLite batch migration had placed the session foreign key only inside the
+  PostgreSQL trigger branch. A new migration assertion reproduced the missing
+  FK; the constraint is now installed on both dialects. A legacy downgrade
+  regression now asserts safe refusal when the shared test database contains
+  pinned authority rather than assuming those pins can be discarded.
+- The successful retry of commit hooks passed API Ruff Lint, the API Unit
+  Tests lane, and the staged Rayloc secret scan.
+- **Static/revision checks:**
+  `uv run ruff check src/openship/runs/tasks/models.py src/openship/runs/tasks/inputs.py alembic/versions/045_task_input_authority.py tests/test_task_input_bindings.py tests/test_task_input_authority_migration.py tests/test_task_state.py`
+  — **passed**.
+  `uv run alembic heads` — `planning045 (head)`.
+
+## Migration results
+
+- Fresh-schema PostgreSQL upgrade completed through `planning045` in a
+  uniquely owned UUID schema; the fixture removed only that owned schema.
+- Transition from `planning044` preserved the pre-existing binding with all
+  four authority pins and artifact size/media still `NULL`; no authority was
+  synthesized.
+- A subsequently inserted pinned binding could not have its `plan_digest`
+  updated (`task input authority pins are immutable`).
+- Downgrade from `planning045` refused with
+  `planning045 cannot downgrade while task input authority pins exist`.
+- No database was created or dropped. No fixed-name hazardous integration
+  test, production database, live/paid call, push, merge, or deployment was
+  used.
+
+## Residual gaps and scope
+
+- PostgreSQL contention, lock-wait, lease-expiry, and transaction-ownership
+  qualification remain **open under Task 8E**; this report does not claim them
+  passed.
+- The populated PostgreSQL transition test starts with the `planning044`
+  version marker and a minimal legacy table set sufficient to exercise this
+  additive migration. It does not migrate a separately preserved full
+  development database.
+- The first broad pre-commit API test run failed on the missing SQLite session
+  FK and on a legacy downgrade test that attempted to remove already-pinned
+  rows. The root cause was fixed and a regression assertion added; the commit
+  hook retry subsequently passed the broad API Unit Tests lane.
+- The brief references
+  `docs/superpowers/specs/2026-11-14-agent-v6-reuse-and-input-staging.md`,
+  which is absent from this checkout. I read the available Task 8 plan,
+  approved reuse-v5 scope addendum, parent plan, progress ledger, and 8A2
+  report; the missing named spec was not available for direct review.
+- No separate Task 15 brief file exists in the available tree; its migration
+  dependency in the parent plan was updated to `planning046`.
+- Existing `planning044`-specific tests now target `planning044` explicitly,
+  while the generic current-head assertion expects `planning045`.
+
+## Review fix round 1 (base `fe9c7d8`)
+
+Addressed findings 1, 2 and 3; retained the previously addressed requirements
+1, 2 and 4. The identity trigger now rejects updates to task, plan/session pins,
+revision, step, artifact id/hash/size/media type, and purpose on SQLite and
+PostgreSQL. The artifact shape constraint is removed so one-sided legacy size
+and media values survive upgrade without being synthesized; incomplete
+references remain unusable. The plan id/digest are captured as scalar values
+before artifact I/O and checked against the locked revalidation row afterward.
+Downgrade now acquires a PostgreSQL `ACCESS EXCLUSIVE` table lock or a SQLite
+write lock before the pinned-row preflight.
+
+### Exact RED / GREEN commands
+
+Commands ran from `apps/api`.
+
+- **RED — complete identity mutation regression:**
+  `uv run pytest -q tests/test_task_input_bindings.py -k complete_binding_identity`
+  — 8 failed as expected (task, revision, step, artifact id/hash/size/media and
+  purpose updates were accepted); four existing plan/session pin cases rejected
+  mutation.
+- **RED — one-sided legacy metadata PostgreSQL regression:**
+  `TEST_POSTGRES_URL='postgresql://postgres:sdd_test_pw@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py -k one_sided`
+  — 2 failed as expected with the artifact-shape check violation.
+- **GREEN — behavior regressions:**
+  `uv run pytest -q tests/test_task_input_bindings.py -k 'complete_binding_identity or rechecks_plan_after_artifact_io or persisted_authority_pins or incomplete_legacy'`
+  — 15 passed.
+- **GREEN — PostgreSQL one-sided and fresh transitions:**
+  `TEST_POSTGRES_URL='postgresql://postgres:sdd_test_pw@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py -k 'one_sided or fresh_schema'`
+  — 5 passed.
+- **GREEN — SQLite one-sided transitions:**
+  `uv run pytest -q tests/test_task_input_authority_migration.py -k sqlite_planning044`
+  — 2 passed.
+- **Combined binding/state/migration suite:**
+  `uv run pytest -q tests/test_task_input_bindings.py tests/test_task_state.py tests/test_task_input_authority_migration.py`
+  — 86 passed, 4 skipped (PostgreSQL-only tests without the endpoint in that
+  invocation); one pre-existing SQLAlchemy deprecation warning.
+- **Full authorized PostgreSQL migration file:**
+  `TEST_POSTGRES_URL='postgresql://postgres:sdd_test_pw@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py`
+  — 7 passed; one pre-existing SQLAlchemy deprecation warning.
+- **Lint:**
+  `uv run ruff check src/openship/runs/tasks/models.py src/openship/runs/tasks/inputs.py alembic/versions/045_task_input_authority.py tests/test_task_input_bindings.py tests/test_task_input_authority_migration.py`
+  — passed.
+
+### Remaining gaps
+
+- PostgreSQL contention qualification remains **open under Task 8E**; the
+  migration tests do not claim live concurrent insert/downgrade contention
+  passed. Downgrade ordering is asserted in a regression test, and PostgreSQL
+  migration behavior was exercised only in a uniquely owned disposable schema.
+- The dedicated SQLite one-sided transition tests use temporary SQLite files;
+  no development database was modified.

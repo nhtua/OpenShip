@@ -305,7 +305,21 @@ def test_binding_rechecks_plan_after_artifact_io(tmp_path, monkeypatch):
         def revoke_plan(row, reference):
             verify(row, reference)
             plan = lane.db.query(TaskPlanRecord).filter_by(task_id=task.id).one()
-            plan.status = "proposed"
+            revised = TaskPlan(
+                revision=1,
+                intent="A changed but still validated plan.",
+                steps=(
+                    TaskStep(
+                        id="analyze",
+                        intent="Analyze the selected data differently.",
+                        completion_checks=("Produce a verified analysis.",),
+                    ),
+                ),
+                status="validated",
+            )
+            plan.digest = revised.digest
+            plan.plan_json = revised.model_dump_json()
+            task.digest = revised.digest
             lane.db.commit()
 
         monkeypatch.setattr(inputs, "_verify_artifact_bytes", revoke_plan)
@@ -320,7 +334,7 @@ def test_binding_rechecks_plan_after_artifact_io(tmp_path, monkeypatch):
                 purpose="data",
             )
 
-        assert refused.value.detail["error"]["code"] == "task_input_step_unapproved"
+        assert refused.value.detail["error"]["code"] == "task_input_authority_changed"
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
     finally:
         lane.db.close()
@@ -1214,11 +1228,30 @@ def test_persisted_authority_pins_cannot_be_mutated(tmp_path, monkeypatch):
         lane.db.close()
 
 
-def test_incomplete_legacy_binding_is_not_execution_authority(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("field", "changed"),
+    [
+        ("task_id", uuid.uuid4()),
+        ("plan_revision", 2),
+        ("plan_id", uuid.uuid4()),
+        ("plan_digest", "f" * 64),
+        ("session_id", uuid.uuid4()),
+        ("session_epoch", 2),
+        ("step_id", "other"),
+        ("artifact_id", uuid.uuid4()),
+        ("artifact_sha256", "e" * 64),
+        ("artifact_size_bytes", 999),
+        ("artifact_media_type", "application/json"),
+        ("purpose", "other"),
+    ],
+)
+def test_complete_binding_identity_cannot_be_mutated(
+    tmp_path, monkeypatch, field, changed
+):
     lane = Lane(tmp_path)
     try:
         task = _v6_task(lane, monkeypatch)
-        artifact = lane.store_artifact(b"incomplete legacy")
+        artifact = lane.store_artifact(b"immutable identity")
         ref = ArtifactRef(
             id=artifact.id,
             sha256=artifact.sha256,
@@ -1235,20 +1268,37 @@ def test_incomplete_legacy_binding_is_not_execution_authority(tmp_path, monkeypa
             purpose="data",
         )
         lane.db.commit()
-        binding.artifact_size_bytes = None
-        binding.artifact_media_type = None
-        lane.db.commit()
-        assert binding.artifact is None
-        with pytest.raises(HTTPException):
-            bind_task_input(
-                lane.db,
-                claim=lane.claim,
-                task_id=task.id,
-                plan_revision=1,
-                step_id="analyze",
-                artifact=ref,
-                purpose="data",
-            )
+        with pytest.raises(IntegrityError, match="task input authority pins are immutable"):
+            setattr(binding, field, changed)
+            lane.db.flush()
+        lane.db.rollback()
+    finally:
+        lane.db.close()
+
+
+def test_incomplete_legacy_binding_is_not_execution_authority(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"incomplete legacy")
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        incomplete = TaskInputBinding(
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact_id=artifact.id,
+            purpose="data",
+            artifact_sha256=ref.sha256,
+            artifact_size_bytes=None,
+            artifact_media_type=ref.media_type,
+        )
+        incomplete.artifact = ref
+        assert incomplete.artifact is None
     finally:
         lane.db.close()
 

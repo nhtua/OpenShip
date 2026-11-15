@@ -197,6 +197,7 @@ def bind_task_input(
         .filter_by(task_id=task.id, revision=plan_revision)
         .one()
     )
+    pre_io_plan_identity = (plan_row.id, plan_row.digest)
     # The task may be rooted in an earlier run and continued by this run.
     run_binding = (
         db.query(TaskRunBinding).filter_by(run_id=run.id, task_id=task.id).first()
@@ -296,8 +297,7 @@ def bind_task_input(
         )
     if (
         current_plan is None
-        or current_plan.id != plan_row.id
-        or current_plan.digest != plan_row.digest
+        or (current_plan.id, current_plan.digest) != pre_io_plan_identity
     ):
         raise _refused(
             "task_input_authority_changed",
