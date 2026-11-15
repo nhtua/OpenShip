@@ -580,6 +580,110 @@ No live/paid calls were made. The full API suite was not run.
   continuation/session-epoch qualification remain open; use uniquely owned
   schemas only if/when authorized qualification is added.
 
+## Task 8 prerequisite: v6 server validation and durable plan persistence
+
+### Assessment
+
+No production v6 plan-validation lifecycle exists to connect safely. No runtime
+writer or validator was added in this follow-up; graph 6 remains gated off.
+This is a deliberate blocker, not evidence that the broader Task 8 input
+binding or dispatch acceptance criteria are complete.
+
+### Inspected production boundaries
+
+- `apps/api/src/openship/runs/tasks/v6_contracts.py::TaskPlanV2` validates the
+  schema version, revision, required strings, unique ordered step IDs and
+  dependency references. It has no status field and does not validate a plan
+  against the admitted run's capabilities, profiles, task identity, session
+  epoch, plan revision, validation methods, or persisted evidence.
+- `apps/api/src/openship/runs/tasks/inference.py::_plan_of` and `plan_task`
+  form the existing server-side planning lifecycle only for the v5
+  `TaskPlan`. `_plan_of` rebuilds references against the run's pinned
+  `ExecutionConfigV5` and constructs a `TaskPlan(status="validated")`.
+  `plan_task` obtains/replays a generation through the v5 transcript path.
+  Neither accepts a v6 `SessionOwner`, session epoch, v6 task/run membership,
+  or an immutable validation result.
+- `apps/api/src/openship/runs/tasks/state.py::save_plan` is the sole production
+  `TaskPlanRecord` writer. `_claim_state` requires graph version 5 and the
+  writer trusts the caller-provided `TaskPlan.status == "validated"` after
+  this v5 validation boundary. It writes legacy `TaskPlan` JSON and updates
+  the v5 task projection. Calling it for v6 would violate its claim/context
+  assumptions; widening its version check would not create a v6 validator.
+- `apps/api/src/openship/runs/sessions/stages.py` provides generic
+  `StageKey`/`StageResult` replay storage. It can persist arbitrary result
+  payloads but does not establish that a plan passed server validation or
+  bind that result to the current task/run membership and plan CAS.
+- The current v6 `TaskPlanRecord` schema has only generic status/JSON/digest
+  fields; there is no separately persisted validation authority identity.
+  Task 8 binding checks can validate the row's current revision/digest and
+  step, but synthetic inserted rows cannot establish a production writer.
+
+### Approved-spec requirements relevant to this boundary
+
+The approved design requires immutable plan revisions and immutable stage
+identities bound to session epoch, run, purpose, task/plan revision and
+evidence digest (§§4, 7–8). A continuation must revalidate current
+configuration and record changes; an old approval does not approve a
+materially changed plan or authority (§8). Verification criteria must name a
+maintained deterministic validator or bounded semantic assessment; model
+judgment cannot override backend checks, and required criteria without an
+available method must remain clarification/unverified (§11, lines 601–627).
+Checkpoint/stage replay is not authority by itself, and replay must not
+re-generate or consume a stale result (§7, lines 344–368).
+
+### Minimum contract required before a real writer
+
+1. A v6 planning stage must accept a strict *draft* `TaskPlanV2` without an
+   authority-bearing status field. A server validator must rebuild/verify
+   every reference against the immutable v6 execution snapshot and current
+   policy, check supported validation methods for required criteria, and
+   return a server-only validated value/result that cannot be constructed by
+   decoding model JSON.
+2. The validation request/result identity must include the current
+   `SessionOwner(session_id, epoch, run_id, fence)`, exact v6 `TaskRecord`
+   and `TaskRunBinding` membership, expected current task revision/digest,
+   draft digest, and the committed validation-stage identity. Validate the
+   live claim and session epoch under canonical session/scope/run/job/task
+   locks, then recheck them transactionally at persistence.
+3. A single transactional writer must compare-and-set the expected current
+   revision/digest, reject stale/replayed authority, and atomically persist
+   the immutable plan plus its validator provenance and stage reference,
+   update the task revision/digest, and append any required event. An exact
+   replay returns the already committed same row; a conflicting replay or
+   obsolete session epoch/revision is refused. Persisted model-provided
+   `"validated"` text is never accepted as validation authority.
+4. Plan-validation generation/replay must use the existing bounded provider
+   attempt and session-stage lifecycle, with the plan's input/evidence/model
+   binding in the stage key. No transaction or row lock may span model I/O.
+   After generation, reacquire canonical locks and revalidate claim, epoch,
+   membership and expected plan identity before committing.
+5. Keep the writer unreachable from graph dispatch while downstream report,
+   source lineage, publication/replay and allowance gates remain open.
+   Durable plan/session pins for input bindings and dispatch-time binding
+   checks remain separate prerequisites; this writer alone does not authorize
+   execution.
+
+### Exact gap and proposed next design
+
+The missing contract is the server-owned transition
+`untrusted v6 plan draft -> validated v6 plan authority -> immutable
+TaskPlanRecord/current-task revision`, scoped to a live `SessionOwner` and
+current task/run/revision with replay-safe stage identity. The next
+implementation should introduce a v6-specific validator and writer at the
+session/task boundary, not adapt `save_plan` or add a graph-version exception.
+It should persist validator provenance using the existing stage/plan data
+model if those fields can express the identity; only propose a migration after
+demonstrating that the current schema cannot atomically and durably represent
+the authority and replay contract. Then add production-lifecycle tests for
+malformed draft, forged status/authority, foreign task/run membership, stale
+epoch/claim/revision/digest, exact replay, conflicting replay, and concurrent
+revision. Any PostgreSQL qualification must use an independently created,
+uniquely owned schema on an authorized disposable endpoint.
+
+No tests or database actions were performed for this documentation-only
+assessment. The fixed-name `test_tool_admission_postgres` fixture was not run
+or cleaned. No live/paid calls, deployment, push, or merge occurred.
+
 ## Task 8 guard fix round 3 (based on `1381b85`)
 
 ### Independently verified findings and changes
