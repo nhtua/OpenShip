@@ -79,6 +79,38 @@ def test_shared_cache_read_uncommitted_is_refused_without_rolling_back_pending_w
         )
         assert "read_uncommitted" in refused.value.detail["error"]["message"]
         assert db.is_active
+        assert db.execute(text("SELECT 1")).scalar_one() == 1
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_custom_shared_cache_sqlite_creator_is_refused(tmp_path):
+    import sqlite3
+
+    from sqlalchemy.pool import QueuePool
+
+    path = f"file:task8c-{uuid.uuid4()}?mode=memory&cache=shared"
+    engine = create_engine(
+        "sqlite://",
+        poolclass=QueuePool,
+        creator=lambda: sqlite3.connect(path, uri=True, check_same_thread=False),
+    )
+    db = Session(engine)
+    try:
+        db.execute(text("CREATE TABLE pending_work (value TEXT)"))
+        db.execute(text("INSERT INTO pending_work VALUES ('preserved')"))
+        with pytest.raises(HTTPException) as refused:
+            from src.openship.runs.tasks.inputs import _independent_session
+
+            with _independent_session(db):
+                pass
+        assert refused.value.detail["error"]["code"] == (
+            "task_input_committed_read_unavailable"
+        )
+        assert "private-cache" in refused.value.detail["error"]["message"]
+        assert db.is_active
+        assert db.execute(text("SELECT value FROM pending_work")).scalar_one() == "preserved"
     finally:
         db.close()
         engine.dispose()
@@ -679,6 +711,14 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             version=list_manifest.version,
             manifest_digest=list_manifest.manifest_digest,
         )
+        python_manifest = next(
+            item for item in list_capability_manifests() if item.id == "python_execute"
+        )
+        python_ref = CapabilityRef(
+            id=python_manifest.id,
+            version=python_manifest.version,
+            manifest_digest=python_manifest.manifest_digest,
+        )
         plan_row = lane.db.query(TaskPlanRecord).filter_by(task_id=task.id).one()
         plan = TaskPlan.model_validate_json(plan_row.plan_json).model_copy(
             update={
@@ -714,7 +754,9 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         monkeypatch.setattr(settings, "artifact_root", lane.store.root)
         monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
         monkeypatch.setattr(
-            settings, "tool_enabled_ids", "workspace_read_file,workspace_list_files"
+            settings,
+            "tool_enabled_ids",
+            "workspace_read_file,workspace_list_files,python_execute",
         )
         artifact = lane.store_artifact(b"real workspace capability bytes")
         same_name_artifact = lane.store_artifact(b"different bytes, same filename")
@@ -733,7 +775,15 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         execution = ExecutionConfig(
             graph_kind="chat",
             graph_version=6,
-            allowed_capabilities=(ref,),
+            allowed_capabilities=(ref, list_ref, python_ref),
+            selected_artifacts=(
+                ArtifactRef(
+                    id=artifact.id,
+                    sha256=artifact.sha256,
+                    size_bytes=artifact.size_bytes,
+                    media_type=artifact.media_type,
+                ),
+            ),
             credential_binding_refs=("consumer-only-profile-pin",),
         )
         assert "producer-only-profile-pin" in producer.execution_configuration
@@ -1139,6 +1189,31 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             "consumer-only-profile-pin",
         )
         assert "producer-only-profile-pin" not in consumer_dispatch_config.model_dump_json()
+        operation_id, admitted_status = gateway._admit(
+            lane.claim,
+            context,
+            "consumer:dispatch-bound-input",
+            python_ref,
+            {
+                "source": "pass",
+                "input_ids": {"consumer_data": str(selected_id)},
+            },
+            (),
+        )
+        assert admitted_status == "admitted"
+        admitted = lane.db.get(ToolOperation, operation_id)
+        admitted_payload = admitted.input_artifact_refs or "[]"
+        assert str(artifact.id) in admitted_payload
+        assert "producer-only-profile-pin" not in admitted_payload
+        assert "consumer-only-profile-pin" not in admitted_payload
+        resolved_config, resolved_manifest, _ = gateway._resolve_dispatch(
+            lane.claim, context, operation_id, python_ref
+        )
+        assert resolved_manifest.id == "python_execute"
+        assert resolved_config == consumer_dispatch_config
+        resolved_payload = resolved_config.model_dump_json()
+        assert "consumer-only-profile-pin" in resolved_payload
+        assert "producer-only-profile-pin" not in resolved_payload
         lane.db.commit()
         lane.db.expunge_all()
         reloaded = (

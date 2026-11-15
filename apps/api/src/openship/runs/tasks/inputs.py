@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool, QueuePool
 
@@ -57,10 +58,15 @@ def _independent_session(db: Session):
     try:
         caller_connection = db.connection()
         evidence_connection = engine.connect()
+    except SQLAlchemyTimeoutError:
+        raise _refused(
+            "task_input_committed_read_unavailable",
+            "Timed out acquiring an independent committed-evidence connection; check pool capacity and retry",
+        ) from None
     except SQLAlchemyError:
         raise _refused(
             "task_input_committed_read_unavailable",
-            "Could not acquire an independent committed-evidence connection; check pool capacity and retry",
+            "Database connection acquisition failed before committed evidence could be checked; verify database availability and retry",
         ) from None
     try:
         caller_driver = caller_connection.connection.driver_connection
@@ -75,17 +81,30 @@ def _independent_session(db: Session):
                 mode = evidence_connection.exec_driver_sql(
                     "PRAGMA read_uncommitted"
                 ).scalar_one()
-                compile_options = evidence_connection.exec_driver_sql(
-                    "PRAGMA compile_options"
-                ).scalars().all()
-                shared_cache = (
-                    "cache" in engine.url.query
-                    and engine.url.query["cache"] == "shared"
-                ) or any(option == "ENABLE_SHARED_CACHE" for option in compile_options)
-                if mode or shared_cache:
+                database_list = evidence_connection.exec_driver_sql(
+                    "PRAGMA database_list"
+                ).mappings().all()
+                main_database = next(
+                    (entry["file"] for entry in database_list if entry["name"] == "main"),
+                    None,
+                )
+                creator = getattr(engine.pool, "_creator", None)
+                creator_known = (
+                    creator is not None
+                    and getattr(creator, "__name__", None) == "connect"
+                    and "sqlalchemy" in getattr(creator, "__module__", "")
+                )
+                if (
+                    mode
+                    or not creator_known
+                    or not main_database
+                    or (
+                        engine.url.query.get("cache") == "shared"
+                    )
+                ):
                     raise _refused(
                         "task_input_committed_read_unavailable",
-                        "SQLite committed-evidence reads require private cache and PRAGMA read_uncommitted=0",
+                        "SQLite committed-evidence reads require a verified private-cache file connection and PRAGMA read_uncommitted=0",
                     )
             except HTTPException:
                 raise
