@@ -13,7 +13,7 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from src.openship.artifacts.models import Artifact
@@ -753,7 +753,13 @@ format = %(message)s
                 "task": task_id,
             },
         )
-        with pytest.raises(IntegrityError), connection.begin_nested():
+        with (
+            pytest.raises(
+                SQLAlchemyError,
+                match="task input authority pins are immutable",
+            ),
+            connection.begin_nested(),
+        ):
             connection.execute(
                 text(
                     "UPDATE task_input_bindings SET artifact_size_bytes=8, "

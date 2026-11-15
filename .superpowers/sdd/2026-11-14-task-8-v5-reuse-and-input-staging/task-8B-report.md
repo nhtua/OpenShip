@@ -156,3 +156,46 @@ Commands ran from `apps/api`.
   migration behavior was exercised only in a uniquely owned disposable schema.
 - The dedicated SQLite one-sided transition tests use temporary SQLite files;
   no development database was modified.
+
+## Review fix round 2 (base `f1867db`)
+
+Findings 5–8 are addressed; findings 1–4 remain intact. The incomplete-binding
+regression now inserts a persisted one-sided legacy binding using the table's
+typed SQLAlchemy insert, verifies the reloaded `artifact` is `None`, then invokes
+`bind_task_input` and asserts `task_input_reference_changed` / “Bound artifact
+reference changed”. `producer_run_id` is now included in both dialects'
+immutability predicates and in the field-by-field mutation regression. Tests
+also prove that a no-op identity update and a `created_at` update are permitted.
+The legacy migration test now matches the trigger's immutability message rather
+than accepting any integrity failure.
+
+### Exact RED / GREEN commands and results
+
+Commands ran from `apps/api`.
+
+- **RED — producer run was mutable:**
+  `uv run pytest -q tests/test_task_input_bindings.py -k 'complete_binding_identity and producer_run_id'`
+  — 1 failed as expected: mutation did not raise `IntegrityError`.
+- **GREEN — identity, incomplete replay, and allowed updates:**
+  `uv run pytest -q tests/test_task_input_bindings.py -k 'complete_binding_identity or incomplete_legacy or identity_noop'`
+  — 15 passed.
+- **GREEN — legacy migration immutability reason:**
+  `uv run pytest -q tests/test_task_run_bindings.py::test_migration_preserves_v5_rows`
+  — 1 passed; the test matches `task input authority pins are immutable`.
+- **GREEN — PostgreSQL immutable producer identity and no-op replay:**
+  `TEST_POSTGRES_URL="$AUTHORIZED_DISPOSABLE_POSTGRES_URL" uv run pytest -q tests/test_task_input_authority_migration.py`
+  — 7 passed in uniquely owned temporary schemas; the environment variable was
+  set to the explicitly authorized disposable endpoint.
+- **Full credential-free API unit lane (the hook's full-lane command):**
+  `uv run python scripts/run_selected_tests.py --full-lane`
+  — 2,496 passed, 1 skipped, 0 failed across eight shards (189.6 seconds).
+- **Lint:**
+  `uv run ruff check src/openship/runs/tasks/models.py src/openship/runs/tasks/inputs.py alembic/versions/045_task_input_authority.py tests/test_task_input_bindings.py tests/test_task_run_bindings.py tests/test_task_input_authority_migration.py`
+  — passed.
+
+### Remaining gaps
+
+- PostgreSQL contention qualification remains **open under Task 8E**; no
+  concurrent insert/downgrade contention result is claimed.
+- The full credential-free lane excludes PostgreSQL tests; the separate
+  disposable-schema migration run above covers PostgreSQL trigger behavior.

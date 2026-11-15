@@ -286,6 +286,25 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
                 ),
                 {"digest": "d" * 64, "id": pinned_id},
             )
+        connection.execute(
+            text(
+                "UPDATE task_input_bindings SET producer_run_id=producer_run_id WHERE id=:id"
+            ),
+            {"id": pinned_id},
+        )
+        with (
+            pytest.raises(
+                SQLAlchemyError,
+                match="task input authority pins are immutable",
+            ),
+            connection.begin_nested(),
+        ):
+            connection.execute(
+                text(
+                    "UPDATE task_input_bindings SET producer_run_id=:producer WHERE id=:id"
+                ),
+                {"producer": uuid.uuid4(), "id": pinned_id},
+            )
     downgraded = _run_alembic(api_root, tmp_path, url, "downgrade", "planning044")
     assert downgraded.returncode != 0
     assert "cannot downgrade while task input authority pins exist" in downgraded.stderr

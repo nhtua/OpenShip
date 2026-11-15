@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import delete, func, insert, update
 from sqlalchemy.exc import IntegrityError
 
 from src.openship.artifacts.contracts import ArtifactRef
@@ -1242,6 +1243,7 @@ def test_persisted_authority_pins_cannot_be_mutated(tmp_path, monkeypatch):
         ("artifact_sha256", "e" * 64),
         ("artifact_size_bytes", 999),
         ("artifact_media_type", "application/json"),
+        ("producer_run_id", uuid.uuid4()),
         ("purpose", "other"),
     ],
 )
@@ -1287,18 +1289,96 @@ def test_incomplete_legacy_binding_is_not_execution_authority(tmp_path, monkeypa
             size_bytes=artifact.size_bytes,
             media_type=artifact.media_type,
         )
-        incomplete = TaskInputBinding(
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
             task_id=task.id,
             plan_revision=1,
             step_id="analyze",
-            artifact_id=artifact.id,
+            artifact=ref,
             purpose="data",
-            artifact_sha256=ref.sha256,
-            artifact_size_bytes=None,
-            artifact_media_type=ref.media_type,
         )
-        incomplete.artifact = ref
+        lane.db.commit()
+        task_id = task.id
+        binding_id = binding.id
+        identity = {
+            "id": binding.id,
+            "task_id": binding.task_id,
+            "plan_revision": binding.plan_revision,
+            "plan_id": binding.plan_id,
+            "plan_digest": binding.plan_digest,
+            "session_id": binding.session_id,
+            "session_epoch": binding.session_epoch,
+            "step_id": binding.step_id,
+            "artifact_id": binding.artifact_id,
+            "producer_run_id": binding.producer_run_id,
+            "purpose": binding.purpose,
+            "artifact_sha256": binding.artifact_sha256,
+        }
+        lane.db.execute(
+            delete(TaskInputBinding).where(TaskInputBinding.id == binding_id)
+        )
+        lane.db.execute(
+            insert(TaskInputBinding).values(
+                **identity,
+                artifact_size_bytes=None,
+                artifact_media_type=ref.media_type,
+            ),
+        )
+        lane.db.commit()
+        lane.db.expunge_all()
+        incomplete = lane.db.get(TaskInputBinding, binding_id)
         assert incomplete.artifact is None
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+        assert refused.value.detail["error"]["code"] == "task_input_reference_changed"
+        assert (
+            refused.value.detail["error"]["message"]
+            == "Bound artifact reference changed"
+        )
+    finally:
+        lane.db.close()
+
+
+def test_binding_allows_identity_noop_and_created_at_update(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"no-op identity")
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ref,
+            purpose="data",
+        )
+        lane.db.commit()
+        result = lane.db.execute(
+            update(TaskInputBinding)
+            .where(TaskInputBinding.id == binding.id)
+            .values(
+                producer_run_id=TaskInputBinding.producer_run_id,
+                created_at=func.current_timestamp(),
+            )
+        )
+        assert result.rowcount == 1
+        lane.db.commit()
     finally:
         lane.db.close()
 

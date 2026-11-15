@@ -95,6 +95,7 @@ def upgrade() -> None:
               OR OLD.artifact_sha256 IS NOT NEW.artifact_sha256
               OR OLD.artifact_size_bytes IS NOT NEW.artifact_size_bytes
               OR OLD.artifact_media_type IS NOT NEW.artifact_media_type
+              OR OLD.producer_run_id IS NOT NEW.producer_run_id
               OR OLD.purpose IS NOT NEW.purpose
             BEGIN SELECT RAISE(ABORT, 'task input authority pins are immutable'); END
             """
@@ -116,6 +117,7 @@ def upgrade() -> None:
                  OR OLD.artifact_sha256 IS DISTINCT FROM NEW.artifact_sha256
                  OR OLD.artifact_size_bytes IS DISTINCT FROM NEW.artifact_size_bytes
                  OR OLD.artifact_media_type IS DISTINCT FROM NEW.artifact_media_type
+                 OR OLD.producer_run_id IS DISTINCT FROM NEW.producer_run_id
                  OR OLD.purpose IS DISTINCT FROM NEW.purpose THEN
                 RAISE EXCEPTION 'task input authority pins are immutable';
               END IF;
