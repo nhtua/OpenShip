@@ -49,15 +49,8 @@ def upgrade() -> None:
             sa.Column(
                 "producer_run_required",
                 sa.Boolean(),
-                nullable=False,
-                server_default=sa.false(),
+                nullable=True,
             ),
-        )
-        op.execute(
-            sa.text(
-                "UPDATE task_input_bindings SET producer_run_required = "
-                "CASE WHEN producer_run_id IS NULL THEN false ELSE true END"
-            )
         )
 
     constraints = inspect(op.get_bind()).get_check_constraints("task_input_bindings")
@@ -111,7 +104,6 @@ def upgrade() -> None:
               OR OLD.artifact_sha256 IS NOT NEW.artifact_sha256
               OR OLD.artifact_size_bytes IS NOT NEW.artifact_size_bytes
               OR OLD.artifact_media_type IS NOT NEW.artifact_media_type
-              OR OLD.producer_run_required IS NOT NEW.producer_run_required
               OR (OLD.producer_run_id IS NOT NEW.producer_run_id
                   AND NEW.producer_run_id IS NOT NULL)
               OR OLD.purpose IS NOT NEW.purpose
@@ -135,7 +127,6 @@ def upgrade() -> None:
                  OR OLD.artifact_sha256 IS DISTINCT FROM NEW.artifact_sha256
                  OR OLD.artifact_size_bytes IS DISTINCT FROM NEW.artifact_size_bytes
                  OR OLD.artifact_media_type IS DISTINCT FROM NEW.artifact_media_type
-                 OR OLD.producer_run_required IS DISTINCT FROM NEW.producer_run_required
                  OR (OLD.producer_run_id IS DISTINCT FROM NEW.producer_run_id
                      AND NEW.producer_run_id IS NOT NULL)
                  OR OLD.purpose IS DISTINCT FROM NEW.purpose THEN
@@ -163,16 +154,12 @@ def downgrade() -> None:
         # A no-op write obtains SQLite's reserved write lock before the preflight.
         bind.execute(sa.text("UPDATE task_input_bindings SET id = id WHERE 0"))
     pins = " OR ".join(f"{column} IS NOT NULL" for column in _PIN_COLUMNS)
-    pins = (
-        f"({pins}) OR "
-        "(producer_run_required IS TRUE AND producer_run_id IS NULL)"
-    )
     pinned_rows = bind.execute(
         sa.text(f"SELECT COUNT(*) FROM task_input_bindings WHERE {pins}")
     ).scalar_one()
     if pinned_rows:
         raise RuntimeError(
-            "planning045 cannot downgrade while task input authority pins exist"
+            "planning045 cannot downgrade while plan/session identity pins exist"
         )
     if bind.dialect.name == "sqlite":
         op.execute("DROP TRIGGER ck_task_input_bindings_identity_immutable")

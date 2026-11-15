@@ -335,3 +335,89 @@ Commands ran from `apps/api`.
 PostgreSQL contention qualification remains **open under Task 8E**; it is not
 claimed as passed. No database was created or dropped, and the forbidden
 `tests/integration/test_tool_admission_postgres.py` was not run.
+
+## Review fix round 5 (base `801182f`, final for Task 8B)
+
+Finding 11 is fixed: existing-binding replay now uses `populate_existing()` and
+`with_for_update()` before checking the persisted producer, plan/session pins,
+and artifact identity. The forced-refresh query prevents identity-map values
+from participating in the decision; on PostgreSQL the row lock prevents a
+concurrent invalidation from passing between the read and replay decision. The
+regression keeps a same-session binding cached with a non-NULL producer,
+invalidates the database value without synchronizing that cache, and verifies
+replay returns `task_input_producer_missing` without inserting another binding.
+Refusal classifications are unchanged.
+
+Finding 12 is fixed: `producer_run_required` remains as a nullable compatibility
+column in the model and current `planning045` migration, but application runtime
+does not read or write it. It is not included in SQLite/PostgreSQL immutability
+triggers, migration backfill, or downgrade preflight. Downgrade refuses only if
+the plan/session identity pins (`plan_id`, `plan_digest`, `session_id`,
+`session_epoch`) would be discarded, with the precise error
+`planning045 cannot downgrade while plan/session identity pins exist`. A
+PostgreSQL regression inserts otherwise identical NULL-producer rows with both
+marker values and verifies downgrade succeeds for both. The marker is inert and
+may be removed by a later migration.
+
+The migration tests use uniquely owned disposable schemas. No existing
+development database was changed. A development database already stamped at
+`planning045` before this source correction can retain its previous physical
+marker default/nullability and trigger definition; no migration was run against
+such a database under this task. The application has no runtime marker access,
+and the current migration source creates the nullable, unused form.
+
+### Final authority-consumer audit
+
+Final search:
+`rg -n "TaskInputBinding|task_input_bindings|task_inputs" apps/api/src/openship`
+
+- `runs/tasks/inputs.py::bind_task_input` refuses a new artifact with a NULL
+  derived producer; replay refreshes and locks the persisted binding, then
+  refuses any NULL producer, mismatched plan/session/provenance pins, or
+  incomplete artifact identity. No cached ORM state is used for those replay
+  checks.
+- `runs/tasks/models.py::TaskInputBinding.artifact` returns no reference if
+  producer, artifact size, or media type is missing.
+- `runs/models.py` only registers the relationship and makes no authority
+  decision.
+
+No other binding consumers were found. `producer_run_required` search under
+`apps/api/src/openship` now finds only the nullable model declaration.
+
+### Exact RED / GREEN commands and results
+
+Commands ran from `apps/api`.
+
+- **RED — stale identity-map replay after persisted invalidation:**
+  `uv run pytest -q tests/test_task_input_bindings.py::test_replay_refreshes_cached_binding_after_persisted_invalidation -x`
+  — failed as expected because replay did not raise `HTTPException`.
+- **GREEN — stale-instance replay regression:**
+  `uv run pytest -q tests/test_task_input_bindings.py::test_replay_refreshes_cached_binding_after_persisted_invalidation -x`
+  — **1 passed** after refresh/row locking.
+- **RED — marker-dependent downgrade:**
+  `TEST_POSTGRES_URL='<authorized disposable endpoint>' uv run pytest -q tests/test_task_input_authority_migration.py::test_downgrade_outcome_does_not_depend_on_legacy_producer_marker -x`
+  — failed as expected; downgrade refused because the marker-true NULL row
+  counted as authority.
+- **RED — incomplete model artifact projection:**
+  `uv run pytest -q tests/test_task_input_bindings.py::test_replay_refuses_persisted_null_producer -x`
+  — failed as expected because a NULL-producer binding still projected an
+  `ArtifactRef`.
+- **GREEN — binding/migration/session focused suites:**
+  `uv run pytest -q tests/test_conversation_session_models.py tests/test_task_input_bindings.py tests/test_task_input_authority_migration.py`
+  — **65 passed, 5 skipped**, one pre-existing SQLAlchemy deprecation warning.
+- **GREEN — full authorized PostgreSQL migration suite:**
+  `TEST_POSTGRES_URL="$AUTHORIZED_DISPOSABLE_POSTGRES_URL" uv run pytest -q tests/test_task_input_authority_migration.py`
+  — **8 passed**, one pre-existing SQLAlchemy deprecation warning. This includes
+  marker-independent downgrade, migration nullability, producer deletion, and
+  substitution-trigger coverage.
+- **Required full credential-free API lane:**
+  `uv run python scripts/run_selected_tests.py --full-lane` — **2,502 passed,
+  1 skipped, 0 failed** across eight shards.
+- **Lint and whitespace:**
+  `uv run ruff check src/openship/runs/tasks/inputs.py src/openship/runs/tasks/models.py alembic/versions/045_task_input_authority.py tests/test_task_input_bindings.py tests/test_task_input_authority_migration.py tests/test_conversation_session_models.py`
+  and `git diff --check` — passed.
+
+The production feature-gate default remains false; `runs/tasks/v6_clock.py`
+remains untouched and unwired. PostgreSQL contention qualification remains
+**open under Task 8E**, not passed. The forbidden
+`tests/integration/test_tool_admission_postgres.py` was not run.

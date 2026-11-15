@@ -153,7 +153,7 @@ def test_upgrade_preserves_legacy_rows():
         )
         if pinned_inputs:
             assert result.returncode != 0
-            assert "cannot downgrade while task input authority pins exist" in (
+            assert "cannot downgrade while plan/session identity pins exist" in (
                 result.stderr.lower()
             )
         else:

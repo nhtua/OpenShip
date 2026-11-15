@@ -255,6 +255,11 @@ def test_binding_without_producer_is_refused_without_mutation(tmp_path, monkeypa
         lane.db.close()
 
 
+def test_legacy_producer_marker_is_nullable_and_unused_by_runtime():
+    assert TaskInputBinding.__table__.c.producer_run_required.nullable
+    assert "producer_run_required" not in bind_task_input.__code__.co_names
+
+
 def test_replay_refuses_persisted_null_producer(tmp_path, monkeypatch):
     lane = Lane(tmp_path)
     try:
@@ -293,6 +298,7 @@ def test_replay_refuses_persisted_null_producer(tmp_path, monkeypatch):
         lane.db.commit()
         lane.db.expire_all()
         binding = lane.db.get(TaskInputBinding, binding.id)
+        assert binding.artifact is None
 
         with pytest.raises(HTTPException) as refused:
             bind_task_input(
@@ -306,6 +312,60 @@ def test_replay_refuses_persisted_null_producer(tmp_path, monkeypatch):
             )
 
         assert refused.value.detail["error"]["code"] == "task_input_producer_missing"
+    finally:
+        lane.db.close()
+
+
+def test_replay_refreshes_cached_binding_after_persisted_invalidation(
+    tmp_path, monkeypatch
+):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"external invalidation")
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ref,
+            purpose="data",
+        )
+        lane.db.commit()
+        lane.db.expire_on_commit = False
+        cached = lane.db.get(TaskInputBinding, binding.id)
+        assert cached.producer_run_id == lane.run.id
+
+        lane.db.execute(
+            update(TaskInputBinding)
+            .where(TaskInputBinding.id == binding.id)
+            .values(producer_run_id=None),
+            execution_options={"synchronize_session": False},
+        )
+        lane.db.commit()
+        assert cached.producer_run_id == lane.run.id
+        binding_count = lane.db.query(TaskInputBinding).count()
+
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+
+        assert refused.value.detail["error"]["code"] == "task_input_producer_missing"
+        assert lane.db.query(TaskInputBinding).count() == binding_count
     finally:
         lane.db.close()
 
@@ -353,7 +413,6 @@ def test_deleting_input_producer_invalidates_binding_authority(tmp_path, monkeyp
         )
         lane.db.commit()
         assert binding.producer_run_id == producer.id
-        assert binding.producer_run_required is True
         with (
             pytest.raises(
                 IntegrityError, match="task input authority pins are immutable"
@@ -383,7 +442,6 @@ def test_deleting_input_producer_invalidates_binding_authority(tmp_path, monkeyp
         lane.db.expire_all()
         persisted = lane.db.get(TaskInputBinding, binding.id)
         assert persisted.producer_run_id is None
-        assert persisted.producer_run_required is True
         with (
             pytest.raises(
                 IntegrityError, match="task input authority pins are immutable"

@@ -434,7 +434,7 @@ class TaskInputBinding(Base):
         UUID(as_uuid=True), ForeignKey("runs.id", ondelete="SET NULL"), nullable=True
     )
     producer_run_required = Column(
-        Boolean, nullable=False, default=False, server_default=text("false")
+        Boolean, nullable=True
     )
     purpose = Column(String(64), nullable=False)
     artifact_sha256 = Column(String(64), nullable=False)
@@ -447,6 +447,8 @@ class TaskInputBinding(Base):
     @property
     def artifact(self):
         """Complete persisted artifact identity; old rows remain explicitly incomplete."""
+        if self.producer_run_id is None:
+            return None
         cached = self.__dict__.get("_artifact_ref")
         if cached is not None and (
             cached.id == self.artifact_id

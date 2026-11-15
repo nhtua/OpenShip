@@ -92,6 +92,13 @@ def test_fresh_schema_upgrades_to_planning045(owned_schema, tmp_path):
             )
         }
         assert {"plan_id", "plan_digest", "session_id", "session_epoch"} <= columns
+        task_input_columns = {
+            item["name"]: item
+            for item in connection.dialect.get_columns(
+                connection, "task_input_bindings"
+            )
+        }
+        assert task_input_columns["producer_run_required"]["nullable"] is True
         foreign_keys = {
             item["name"]
             for item in connection.dialect.get_foreign_keys(
@@ -201,6 +208,56 @@ def test_downgrade_acquires_exclusion_before_authority_preflight():
     )
 
 
+def test_downgrade_outcome_does_not_depend_on_legacy_producer_marker(
+    owned_schema, tmp_path
+):
+    _, url, engine = owned_schema
+    api_root = Path(__file__).parents[1]
+    with engine.begin() as connection:
+        connection.execute(
+            text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+        )
+        connection.execute(text("INSERT INTO alembic_version VALUES ('planning044')"))
+        connection.execute(text("CREATE TABLE task_plans (id UUID PRIMARY KEY)"))
+        connection.execute(text("CREATE TABLE runs (id UUID PRIMARY KEY)"))
+        connection.execute(
+            text("CREATE TABLE conversation_sessions (id UUID PRIMARY KEY)")
+        )
+        connection.execute(
+            text(
+                "CREATE TABLE task_input_bindings ("
+                "id UUID PRIMARY KEY, task_id UUID NOT NULL, plan_revision INTEGER NOT NULL, "
+                "step_id VARCHAR(64) NOT NULL, artifact_id UUID NOT NULL, "
+                "producer_run_id UUID REFERENCES runs(id) ON DELETE SET NULL, "
+                "purpose VARCHAR(64) NOT NULL, artifact_sha256 VARCHAR(64) NOT NULL, "
+                "artifact_size_bytes INTEGER, artifact_media_type VARCHAR(127))"
+            )
+        )
+    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
+    assert upgraded.returncode == 0, upgraded.stderr
+    with engine.begin() as connection:
+        for marker in (False, True):
+            connection.execute(
+                text(
+                    "INSERT INTO task_input_bindings "
+                    "(id, task_id, plan_revision, step_id, artifact_id, producer_run_id, "
+                    "purpose, artifact_sha256, producer_run_required) "
+                    "VALUES (:id, :task, 1, :step, :artifact, NULL, 'data', :hash, :marker)"
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "task": uuid.uuid4(),
+                    "step": f"marker-{marker}",
+                    "artifact": uuid.uuid4(),
+                    "hash": "a" * 64,
+                    "marker": marker,
+                },
+            )
+
+    downgraded = _run_alembic(api_root, tmp_path, url, "downgrade", "planning044")
+    assert downgraded.returncode == 0, downgraded.stderr
+
+
 def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
     owned_schema, tmp_path
 ):
@@ -251,7 +308,7 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
                 "producer_run_required FROM task_input_bindings WHERE id=:id"
             ),
             {"id": legacy_id},
-        ).one() == (None, None, None, None, None, None, None, False)
+        ).one() == (None, None, None, None, None, None, None, None)
         plan_id, session_id = uuid.uuid4(), uuid.uuid4()
         producer_id, alternate_producer_id = uuid.uuid4(), uuid.uuid4()
         connection.execute(text("INSERT INTO task_plans VALUES (:id)"), {"id": plan_id})
@@ -268,9 +325,9 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
                 "INSERT INTO task_input_bindings "
                 "(id, task_id, plan_revision, plan_id, plan_digest, session_id, "
                 "session_epoch, step_id, artifact_id, producer_run_id, purpose, artifact_sha256, "
-                "artifact_size_bytes, artifact_media_type, producer_run_required) VALUES "
+                "artifact_size_bytes, artifact_media_type) VALUES "
                 "(:id, :task, 1, :plan, :digest, :session, 1, 'pinned', :artifact, :producer, "
-                "'data', :hash, 0, 'text/plain', true)"
+                "'data', :hash, 0, 'text/plain')"
             ),
             {
                 "id": pinned_id,
@@ -310,9 +367,9 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
             )
         connection.execute(text("DELETE FROM runs WHERE id=:id"), {"id": producer_id})
         assert connection.execute(
-            text("SELECT producer_run_id, producer_run_required FROM task_input_bindings WHERE id=:id"),
+            text("SELECT producer_run_id FROM task_input_bindings WHERE id=:id"),
             {"id": pinned_id},
-        ).one() == (None, True)
+        ).one() == (None,)
         with (
             pytest.raises(
                 SQLAlchemyError,
@@ -334,4 +391,4 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
         )
     downgraded = _run_alembic(api_root, tmp_path, url, "downgrade", "planning044")
     assert downgraded.returncode != 0
-    assert "cannot downgrade while task input authority pins exist" in downgraded.stderr
+    assert "cannot downgrade while plan/session identity pins exist" in downgraded.stderr

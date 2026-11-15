@@ -342,6 +342,8 @@ def bind_task_input(
             artifact_id=artifact.id,
             purpose=purpose,
         )
+        .populate_existing()
+        .with_for_update()
         .first()
     )
     if existing is not None:
@@ -382,7 +384,6 @@ def bind_task_input(
         step_id=step_id,
         artifact_id=artifact.id,
         producer_run_id=producer_run_id,
-        producer_run_required=producer_run_id is not None,
         purpose=purpose,
         artifact_sha256=artifact.sha256,
         artifact_size_bytes=artifact.size_bytes,
