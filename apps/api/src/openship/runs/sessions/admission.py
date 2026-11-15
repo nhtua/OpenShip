@@ -27,17 +27,17 @@ class SessionAdmissionError(RuntimeError):
     """Admission or ownership changed before its transaction could commit."""
 
 
-def _admitted_v6_loop_limits(resolved):
-    """Preserve the execution snapshot's limits without task-default replacement."""
+def _admitted_v6_loop_limits(effective, *, deadline_seconds):
+    """Carry effective task limits, narrowed by the selected model resolution."""
     from ...capabilities.contracts import LoopLimits
 
     return LoopLimits(
-        deadline_seconds=resolved.deadline_seconds,
-        max_tool_calls=resolved.max_tool_calls,
-        max_model_turns=resolved.max_model_turns,
-        max_generation_attempts=resolved.max_generation_attempts,
-        max_output_tokens_per_request=resolved.max_output_tokens_per_request,
-        max_total_output_tokens=resolved.max_total_output_tokens,
+        deadline_seconds=deadline_seconds,
+        max_tool_calls=effective.max_tool_calls,
+        max_model_turns=effective.max_model_turns,
+        max_generation_attempts=effective.max_generation_attempts,
+        max_output_tokens_per_request=effective.max_output_tokens_per_request,
+        max_total_output_tokens=effective.max_total_output_tokens,
     )
 
 
@@ -366,7 +366,8 @@ def admit_session_input(
     # profile selection; capability references are rebuilt from current policy.
     request_data = json.loads(inbox_entry.request_json) if inbox_entry else {}
     from ...capabilities.catalog import load_aws_read_catalog
-    from ...capabilities.contracts import ExecutionLimits, LoopLimits
+    from ...capabilities.contracts import ExecutionLimits
+    from ...config import settings
     from ...sandboxes.profile_schema import catalog_digest
     from ...sandboxes.profiles import runtime_catalog
     from ..service import (
@@ -406,11 +407,27 @@ def admit_session_input(
             task_context=v5_context,
         )
     catalog = runtime_catalog()
-    task_limits = TaskLimits()
-    base_loop_limits = (
-        execution_v5.loop_limits if execution_v5 is not None else LoopLimits()
+    from ..tasks.clock import effective_loop_limits
+
+    task_limits = (
+        effective_loop_limits(
+            execution_v5,
+            profile_limits=model_config.limits,
+        )
+        if execution_v5 is not None
+        else TaskLimits()
     )
-    v6_loop_limits = _admitted_v6_loop_limits(base_loop_limits)
+    resolved_deadline = min(
+        settings.workflow_run_timeout_seconds,
+        int(model_config.limits.run_timeout_seconds),
+    )
+    if execution_v5 is not None:
+        resolved_deadline = min(
+            resolved_deadline, execution_v5.loop_limits.deadline_seconds
+        )
+    v6_loop_limits = _admitted_v6_loop_limits(
+        task_limits, deadline_seconds=resolved_deadline
+    )
     execution = ExecutionConfigV6(
         session_id=session.id,
         session_epoch=session.epoch,

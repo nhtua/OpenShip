@@ -28,6 +28,7 @@ def build_session_context(
         max_output_tokens=min(
             model_config.limits.max_output_tokens,
             execution.episode_limits.max_output_tokens,
+            execution.loop_limits.max_output_tokens_per_request,
         ),
         tools=(),
         tool_choice="none",

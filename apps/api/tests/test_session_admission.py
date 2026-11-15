@@ -281,6 +281,36 @@ def test_session_entry_sequence_is_independent_of_inbox_frontier():
         )
         db.commit()
         assert first_run.session_id == session.id
+        from src.openship.capabilities.contracts import decode_execution_config
+        from src.openship.config import settings
+        from src.openship.providers.contracts import RunModelConfig
+
+        admitted = decode_execution_config(first_run.execution_configuration)
+        assert admitted.loop_limits.deadline_seconds == min(
+            settings.workflow_run_timeout_seconds,
+            int(
+            RunModelConfig.model_validate_json(
+                first_run.model_configuration
+            ).limits.run_timeout_seconds
+            ),
+        )
+        from src.openship.runs.tasks.clock import effective_loop_limits
+
+        effective = effective_loop_limits(admitted)
+        assert effective.max_tool_calls == admitted.episode_limits.max_tool_calls
+        assert effective.max_model_turns == admitted.episode_limits.max_model_turns
+        assert (
+            effective.max_generation_attempts
+            == min(
+                admitted.episode_limits.max_generation_attempts,
+                admitted.loop_limits.max_generation_attempts,
+                settings.planning_v2_total_attempts_per_cycle,
+            )
+        )
+        assert (
+            effective.max_output_tokens_per_request
+            == admitted.loop_limits.max_output_tokens_per_request
+        )
 
         first_run.status = "running"
         first_run.fence = 1

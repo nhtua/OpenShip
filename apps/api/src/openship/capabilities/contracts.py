@@ -266,17 +266,28 @@ class ExecutionConfig(FrozenModel):
 
 
 class OperationInputPin(FrozenModel):
-    """Persisted binding identity admitted for one task-owned operation."""
+    """In-memory binding identity resolved for one task-owned operation."""
 
     binding_id: UUID
     task_id: UUID
     plan_id: UUID
     plan_digest: str = Field(pattern=SHA256_PATTERN)
-    plan_revision: int = Field(ge=1)
-    step_id: str = Field(min_length=1, max_length=64)
+    plan_revision: int = Field(ge=1, le=1_000_000)
+    step_id: str
     session_id: UUID
-    session_epoch: int = Field(ge=1)
+    session_epoch: int = Field(ge=1, le=1_000_000)
     artifact: ArtifactRef
+
+    @field_validator("step_id")
+    @classmethod
+    def _valid_task_step_id(cls, value: str) -> str:
+        import re
+
+        from ..runs.tasks.contracts import STEP_ID_PATTERN
+
+        if not re.fullmatch(STEP_ID_PATTERN, value):
+            raise ValueError("invalid task step identifier")
+        return value
 
 
 class ConnectorRef(FrozenModel):

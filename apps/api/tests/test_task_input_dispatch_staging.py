@@ -8,29 +8,42 @@ from pydantic import ValidationError
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.capabilities.contracts import LoopLimits, OperationInputPin
 from src.openship.runs.sessions.admission import _admitted_v6_loop_limits
+from src.openship.runs.sessions.context import build_session_context
+from src.openship.runs.tasks.contracts import TaskLimits
 
 
-def test_admission_preserves_resolved_limits_above_defaults():
-    high = LoopLimits(
-        max_tool_calls=25,
-        max_model_turns=31,
-        max_generation_attempts=37,
-        max_output_tokens_per_request=9000,
-        max_total_output_tokens=50000,
+def test_admission_preserves_effective_task_limits_above_loop_defaults():
+    high = TaskLimits(
+        max_tool_calls=16,
+        max_model_turns=20,
+        max_generation_attempts=24,
+        max_output_tokens_per_request=4000,
+        max_total_output_tokens=48000,
     )
-    assert _admitted_v6_loop_limits(high) == high
+    admitted = _admitted_v6_loop_limits(high, deadline_seconds=900)
+    assert admitted.max_tool_calls == high.max_tool_calls
+    assert admitted.max_model_turns == high.max_model_turns
+    assert admitted.max_generation_attempts == high.max_generation_attempts
+    assert admitted.max_output_tokens_per_request == high.max_output_tokens_per_request
+    assert admitted.max_total_output_tokens == high.max_total_output_tokens
+    assert admitted.deadline_seconds == 900
 
 
-def test_admission_does_not_widen_resolved_limits_below_defaults():
-    low = LoopLimits(
+def test_admission_does_not_widen_effective_limits_below_task_defaults():
+    low = TaskLimits(
         max_tool_calls=1,
         max_model_turns=2,
         max_generation_attempts=2,
         max_output_tokens_per_request=1000,
         max_total_output_tokens=2000,
     )
-
-    assert _admitted_v6_loop_limits(low) == low
+    admitted = _admitted_v6_loop_limits(low, deadline_seconds=90)
+    assert admitted.max_tool_calls == low.max_tool_calls
+    assert admitted.max_model_turns == low.max_model_turns
+    assert admitted.max_generation_attempts == low.max_generation_attempts
+    assert admitted.max_output_tokens_per_request == low.max_output_tokens_per_request
+    assert admitted.max_total_output_tokens == low.max_total_output_tokens
+    assert admitted.deadline_seconds == 90
 
 
 def test_operation_input_pin_is_immutable_and_carries_exact_authority():
@@ -49,3 +62,83 @@ def test_operation_input_pin_is_immutable_and_carries_exact_authority():
     )
     with pytest.raises(ValidationError):
         pin.step_id = "other"
+
+
+def test_operation_input_pin_rejects_invalid_step_identity():
+    values = {
+        "binding_id": uuid.uuid4(),
+        "task_id": uuid.uuid4(),
+        "plan_id": uuid.uuid4(),
+        "plan_digest": "a" * 64,
+        "plan_revision": 2,
+        "step_id": "bad step",
+        "session_id": uuid.uuid4(),
+        "session_epoch": 3,
+        "artifact": ArtifactRef(
+            id=uuid.uuid4(), sha256="b" * 64, size_bytes=4, media_type="text/plain"
+        ),
+    }
+    with pytest.raises(ValidationError):
+        OperationInputPin.model_validate(values)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"plan_digest": "bad"},
+        {"binding_id": "not-a-uuid"},
+        {"artifact": {"id": "bad"}},
+        {"session_epoch": "3"},
+        {"unexpected": "field"},
+    ],
+)
+def test_operation_input_pin_rejects_malformed_payload(changes):
+    values = {
+        "binding_id": uuid.uuid4(),
+        "task_id": uuid.uuid4(),
+        "plan_id": uuid.uuid4(),
+        "plan_digest": "a" * 64,
+        "plan_revision": 2,
+        "step_id": "consume",
+        "session_id": uuid.uuid4(),
+        "session_epoch": 3,
+        "artifact": ArtifactRef(
+            id=uuid.uuid4(), sha256="b" * 64, size_bytes=4, media_type="text/plain"
+        ),
+    }
+    values.update(changes)
+    with pytest.raises(ValidationError):
+        OperationInputPin.model_validate(values)
+
+
+def test_operation_input_pin_requires_all_identity_fields():
+    with pytest.raises(ValidationError):
+        OperationInputPin.model_validate({})
+
+
+def test_session_context_honors_admitted_per_request_output_ceiling():
+    from types import SimpleNamespace
+
+    from src.openship.runs.tasks.v6_contracts import ConversationEpisodeLimits
+
+    execution = SimpleNamespace(
+        episode_limits=ConversationEpisodeLimits(
+            max_plan_steps=8,
+            max_tool_calls=16,
+            max_model_turns=20,
+            max_generation_attempts=24,
+            max_output_tokens=48000,
+        ),
+        loop_limits=LoopLimits(max_output_tokens_per_request=777),
+    )
+    model_config = SimpleNamespace(
+        limits=SimpleNamespace(max_output_tokens=4000, max_context_bytes=100000)
+    )
+    state = SimpleNamespace(entries=(SimpleNamespace(
+        sequence=1, id=uuid.uuid4(), message=SimpleNamespace(
+            model_dump=lambda **_: {"role": "user", "content": "hello"}
+        )
+    ),))
+    assert build_session_context(
+        state, execution=execution, model_config=model_config
+    ).max_output_tokens == 777

@@ -169,6 +169,16 @@ def test_prior_run_workspace_read_can_bind_exact_file(tmp_path, monkeypatch):
         assert staging_refused.value.detail["error"]["code"] == (
             "task_input_authority_unavailable"
         )
+        with pytest.raises(HTTPException) as missing_step:
+            resolve_chat_inputs(
+                lane.db,
+                claim=lane.claim,
+                requested_ids=(artifact.id,),
+                selected=(),
+            )
+        assert missing_step.value.detail["error"]["code"] == (
+            "task_input_authority_unavailable"
+        )
         with lane.store.open_verified(artifact) as stream:
             assert stream.read() == content
     finally:
