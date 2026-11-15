@@ -7,6 +7,14 @@ date: 2026-11-13
 
 # Planning V2 — Conversation Continuity and Python Self-Repair
 
+> **2026-11-14 user scope correction:** The
+> [scope addendum](2026-11-14-agent-v6-reuse-v5-scope-addendum.md) supersedes
+> conflicting compatibility requirements below. Reuse working planning/execution
+> behavior, but target one current implementation; preserving historical v1–v5
+> APIs, snapshots, limits and execution branches is not required. Rewrites are
+> permitted to meet the new plan. Current authorization, durable evidence,
+> bounded repair and conversation continuity remain required.
+
 ## 1. Intent, decisions, and scope
 
 OpenShip should behave as one continuing agent conversation, not a succession

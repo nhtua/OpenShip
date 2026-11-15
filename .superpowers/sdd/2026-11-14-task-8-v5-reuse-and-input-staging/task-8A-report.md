@@ -349,3 +349,108 @@ Commands below ran from `apps/api`.
 - PostgreSQL contention qualification remains open in Task 8E. The prohibited
   `tests/integration/test_tool_admission_postgres.py` was not run or cleaned.
 - No live/paid calls, production database, push, merge, or deployment.
+
+## Fix round 4 — F5 composed integration test (BLOCKED AT THAT ROUND)
+
+### Status and obstacle
+
+**BLOCKED at round four; superseded by round five below.** At that point I did
+not add a test or change runtime code. The maintained worker path's v6 checkpointer is not available against
+the repository's normal SQLite test database: `Worker._v6_saver_context`
+requires the production `GuardedPostgresSaver` unless a checkpointer is
+explicitly injected, and the injected saver is documented in that method as
+a fixture. The existing unit fixture supplies SQLite, while `TEST_POSTGRES_URL`
+is unset in this environment. The PostgreSQL v6 saver uses a separate psycopg
+connection and `GuardedPostgresSaver` checks/updates session ownership through
+PostgreSQL SQL, so simply injecting `InMemorySaver` would bypass the guarded
+publication/checkpoint boundary the requested worker integration is meant to
+exercise. I stopped rather than produce a test that claims the guarded
+production path while substituting that boundary.
+
+### TDD and verification
+
+- Environment probe (from `apps/api`):
+  `if [ -n "$TEST_POSTGRES_URL" ]; then echo TEST_POSTGRES_URL=set; else echo TEST_POSTGRES_URL=unset; fi`
+  — `TEST_POSTGRES_URL=unset`.
+- No RED test was written or run, no GREEN test was run, no Ruff command or
+  normal commit hooks were run, and no commit was created. Thus the required
+  TDD evidence and F5 acceptance are outstanding.
+- The existing dispatcher enforcement was not altered; its production gate
+  remains `planning_v2_enabled == False` by default. `runs/tasks/v6_clock.py`
+  remains untouched and unwired.
+- PostgreSQL contention qualification remains open in Task 8E. The prohibited
+  `tests/integration/test_tool_admission_postgres.py` was not run.
+
+### Needed at that point
+
+Provide an authorized disposable PostgreSQL test endpoint (and permission to
+run a new uniquely-schema-scoped integration test against it), or coordinate a
+test harness that exercises `GuardedPostgresSaver` without replacing its
+authorization/publication behavior. The composed gated worker/session/database
+journey, including decision resume, committed-evidence success, and fresh
+session reload, remains required.
+
+## Fix round 5 — F5 composed integration test (IMPLEMENTED)
+
+### Deliverable
+
+Added `apps/api/tests/integration/test_v6_composed_worker_postgres.py`. The test
+creates and cleans up only a UUID-suffixed owned schema on the authorized
+`TEST_POSTGRES_URL`, runs migrations in that schema, and executes the maintained
+production dispatcher/worker with `planning_v2_enabled` overridden only for
+the test. It uses the real `GuardedPostgresSaver`, session ownership, operation
+admission/publication, and database task ledger. Only model and HTTP provider
+transports are synthetic; the search operation uses an initialized temporary
+local artifact store and the operation's committed JSON result as evidence.
+
+The assertion path includes initial validated plan persistence and step
+selection, a durable plan-confirmation wait and decision resume, a successful
+search operation, step verification, and a fresh SQLAlchemy session asserting
+the same plan plus the completed projection, selected/succeeded step, and
+recorded successful verification verdict. The test also checks the committed
+operation result and independently verifies the verdict against persisted
+operation evidence.
+
+### TDD evidence
+
+- RED command (from `apps/api`):
+  `TEST_POSTGRES_URL='<authorized-disposable-postgres-url>' uv run pytest -q tests/integration/test_v6_composed_worker_postgres.py::test_v6_inbox_admission_pins_worker_execution -x`
+  — **1 failed**; the resumed worker ended with `tool_limit_exceeded` before
+  dispatching the planned step. Subsequent runs exposed the corresponding
+  v6-specific authorization omissions (`unsupported_capability`) and the
+  missing temporary artifact-store identity in the integration setup.
+- GREEN command (same working directory and authorized endpoint):
+  `TEST_POSTGRES_URL='<authorized-disposable-postgres-url>' uv run pytest -q tests/integration/test_v6_composed_worker_postgres.py::test_v6_inbox_admission_pins_worker_execution -x`
+  — **1 passed, 1 existing SQLAlchemy deprecation warning** (6.67s).
+- Related regression command:
+  `uv run pytest -q tests/test_task_budgets.py tests/execution/test_gateway.py`
+  — **28 passed, 1 existing SQLAlchemy deprecation warning** (16.24s).
+- Ruff:
+  `uv run ruff check src/openship/runs/sessions/admission.py src/openship/runs/worker.py src/openship/runs/budget.py src/openship/execution/admission.py src/openship/execution/gateway.py tests/integration/test_v6_composed_worker_postgres.py`
+  — passed. `git diff --check` — passed.
+
+### Runtime defects fixed and remaining scope
+
+- V6 task admission now pins the current server-resolved model/capability
+  snapshot, task limits, and a loop budget consistent with those bounded task
+  ceilings, retaining the existing resolved deadline.
+- Durable model/tool budget admission and operation admission/publication now
+  accept graph version 6; existing live-claim, pinned-capability, and evidence
+  checks remain in force.
+- The worker recognizes only the narrow case where the matching task wait and
+  open decision are already durable after the fenced checkpoint write is
+  rejected. It does not continue writing under a released fence.
+- Production `planning_v2_enabled` default remains `False`; the dispatcher
+  gate is unchanged. `runs/tasks/v6_clock.py` remains untouched and unwired.
+  No Task 12 allowance/grant integration was added.
+- PostgreSQL contention qualification beyond this composed lifecycle test
+  remains open under Task 8E. The prohibited
+  `tests/integration/test_tool_admission_postgres.py` was not run.
+- Commit `6301fe8` (`test: cover composed v6 worker lifecycle`) contains only
+  the five implementation files and the new integration test. The report and
+  all coordinator-owned/pre-existing changes remain unstaged.
+- Normal commit-hook retry completed: API Ruff Lint **Passed**, API Unit Tests
+  **Passed**, and staged Rayloc secret scan **Passed**. Web hooks were skipped
+  because no web files were staged. The initial hook attempt reached the
+  command timeout during API Unit Tests; the retry used a longer timeout and
+  completed successfully.

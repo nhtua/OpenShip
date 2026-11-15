@@ -20,7 +20,7 @@
 - Default repair cycle: **three total automatic execution attempts**, initial plus two corrected attempts. Decision expiry default: **24 hours**.
 - Diagnostics: **256 KiB maximum combined stdout/stderr**; use pinned Rayloc redaction as best effort before retention/publication. If redaction fails or bounded processing cannot complete, discard diagnostics and mark them unavailable while preserving process completion facts. This does not guarantee detection of every credential. Failed model envelope **at most 16 KiB**, including references.
 - One fixed v6 topology and root namespace `""`; opaque session UUID is the stable thread ID. Epoch, run and fence are not per-turn namespaces.
-- Preserve v1–v5 graphs, decoders, recorded configuration, budgets, decisions and checkpoint meaning. Never edit applied migrations.
+- Target one current implementation. Per the user's 2026-11-14 correction, there is no backward-compatibility requirement for v1–v5 graphs, APIs, decoders, snapshots or limits. Reuse working code; refactor or replace incompatible code rather than maintaining parallel legacy paths. Current authorization, evidence integrity, replay and execution bounds remain required. Do not delete databases or unrelated work without authorization.
 - Retain full admitted context without compaction, summaries, last-N windows or silent clipping. Context overflow persists input and blocks dispatch.
 - Reuse the existing inbox, queue, gateway and artifact storage. No second scheduler, tool-outcome ledger or checkpoint engine.
 - No generated validator code, shell authority, dependency installation, new sandbox network/credential authority, active-task steering, dynamic nodes, saved-workflow redesign or product-level parallel agents.
@@ -41,6 +41,22 @@
 ## Status and execution order
 
 **Implementation in progress:** the allowance foundation and planning044 compatibility migration exist, but Task 12 remains open pending safe production active-time accounting and dispatch/usage integration. The v6 feature gate remains disabled; no production/service qualification or live acceptance is claimed.
+
+**2026-11-14 scope clarification:** reuse v5 planning/execution/backend verification,
+not a replacement v6 planner/validator. Add continuity, Python diagnostics/repair
+and an output-reading satisfaction check. See the
+[scope addendum](../specs/2026-11-14-agent-v6-reuse-v5-scope-addendum.md)
+and [Task 8 completion sub-plan](2026-11-14-task-8-v5-reuse-and-input-staging.md)
+(draft for review). “One run per conversation” versus one persistent thread over
+bounded run records remains an explicit lifecycle clarification; no silent
+terminal-run reopening is assumed.
+
+**No legacy-compatibility obligation:** The user subsequently authorized
+replacement/rewrite of existing behavior to meet the current plan because
+there are no prior deployed users. This supersedes legacy-preservation wording
+in the older task text below. Historical-version compatibility tests are not
+release gates; current behavior and security tests are. No parallel adapter
+layer is required solely to preserve old versions.
 
 The subsystems form one acceptance journey rather than independent deliverables: continuity must survive the same repair/continuation/reload path. Keep one plan, with independently reviewable tasks and staged gates:
 
@@ -73,11 +89,14 @@ Paths below are under `apps/api/src/openship/` unless prefixed otherwise. New di
 | Lifecycle/cutover | `runs/sessions/bootstrap.py`, `restore.py` | retention, chat/project archive/delete, run admission | 18 |
 | Qualification | exact test files in tasks below; `docs/operations/planning-v2.md` | `docs/validations.md`, roadmap | 19–20 |
 
-Do not rewrite `runs/task_graph.py` into v6 or change its historical transitions. Extract a shared helper only where behavior and regression tests are identical; otherwise keep version-specific behavior explicit.
+Refactor or rewrite `runs/task_graph.py` and its dependencies as needed for the
+current conversation/task flow. Reuse working planning/execution/verification
+algorithms; historical transitions need not remain supported. Avoid a second
+planner or parallel compatibility framework when a direct replacement suffices.
 
 ### Additive migration sequence
 
-The sequence was planned from `inbox038`; the current implementation head is `planning044`. Revisions 039–044 are present in this branch; future migration work begins at planning045. If the base moves, re-number only new files and update this table.
+The sequence was planned from `inbox038`; the current implementation head is `planning045`. Revisions 039–045 are present in this branch; future migration work begins at planning046. If the base moves, re-number only new files and update this table.
 
 | File under `apps/api/alembic/versions/` | Revision / parent | Contents |
 | --- | --- | --- |
@@ -87,7 +106,8 @@ The sequence was planned from `inbox038`; the current implementation head is `pl
 | `042_harden_python_source_lineage.py` | `planning042` / `planning041` | Normalized immutable series mapping, ready-reference and parent-scope enforcement. |
 | `043_task_allowances.py` | `planning043` / `planning042` | Pinned task base, allowance revisions, grants, idempotent reservation indexes and active intervals. |
 | `044_task_allowance_clock_ownership.py` | `planning044` / `planning043` | Forward compatibility for committed planning043 variants; fenced clock ownership and run-scoped reservation identity. Refuses legacy rows whose owner provenance cannot be established. |
-| `045_task_continuation_decisions.py` | `planning045` / `planning044` | Versioned task-owned decisions/commands, origin/resuming run association and successor intent uniqueness. |
+| `045_task_input_authority.py` | `planning045` / `planning044` | Exact current plan and session identity pins for task input bindings; preserves incomplete legacy rows without granting authority. |
+| `046_task_continuation_decisions.py` | `planning046` / `planning045` | Versioned task-owned decisions/commands, origin/resuming run association and successor intent uniqueness. |
 
 Migrations add nullable/versioned fields without manufacturing v6 sessions or rewriting old snapshots. Widen CHECKs only conditionally for v6, preserving legacy attempt 1–3 semantics. Downgrade refuses when it would discard v6 data. Test fresh installation and populated upgrade from `inbox038` on SQLite and real PostgreSQL.
 
@@ -253,6 +273,12 @@ def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None: ...
 
 ### Task 8: Admit exact earlier-conversation files as task inputs
 
+**Completion sub-plan:** [Task 8 — V5 reuse and input staging](2026-11-14-task-8-v5-reuse-and-input-staging.md).
+Guard hardening through `d9e1d7e` is scoped-review accepted; actual reused-task
+integration, durable pins, workspace-to-staging and PostgreSQL acceptance remain
+open. The sub-plan tracks these separately and does not require a replacement
+planner or validator.
+
 **Dependencies:** 2, 5–7. **Deliverable:** earlier files are genuinely stageable without inheriting producer authority.
 
 **Files:** Create `runs/tasks/inputs.py`; modify `execution/admission.py`, task binding models, workspace-read integration; test `apps/api/tests/test_task_input_bindings.py`.
@@ -357,7 +383,7 @@ def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None: ...
 
 **Dependencies:** 2, 12–14. **Deliverable:** explicit independent grants, idempotency and guidance without dispatch.
 
-**Migration dependency:** continuation decisions use `planning045` after the Task 12 ownership compatibility migration `planning044`.
+**Migration dependency:** continuation decisions use `planning046` after task-input authority `planning045` and the Task 12 ownership compatibility migration `planning044`.
 
 **Files:** Create migration 045, `runs/tasks/v6_decisions.py`; modify v6 contracts, task routes; test `apps/api/tests/test_task_decisions_v6.py`.
 
