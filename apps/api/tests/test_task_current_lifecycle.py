@@ -1102,127 +1102,216 @@ def test_v6_plan_wait_resolves_from_current_task_membership():
         assert result.status == "planned"
 
 
-def test_worker_recognizes_recovery_wait_for_successor_member():
+@pytest.mark.parametrize("mismatch", [None, "revision", "digest"])
+def test_worker_binds_real_successor_recovery_wait_to_current_plan(mismatch):
     from src.openship.runs.tasks.contracts import TaskRecoveryReport
-    from src.openship.runs.tasks.models import TaskDecisionRecord, TaskRunBinding
+    from src.openship.runs.tasks.decisions import park_task_wait
+    from src.openship.runs.tasks.models import TaskDecisionRecord
+    from src.openship.runs.tasks.state import record_task_call
+    from src.openship.runs.tasks.v6_state import bind_task_run
     from src.openship.runs.worker import Worker
 
     with TestSessionLocal() as db:
-        user, project, conversation, origin, _claim, _execution, context = _identity(db)
-        task = TaskRecord(
-            run_id=origin.id,
-            project_id=project.id,
-            conversation_id=conversation.id,
-            initiator_id=user.id,
-            scope="conversation",
-            mode="auto",
-            graph_version=6,
-            current_revision=1,
-            status="waiting",
-            digest="a" * 64,
-            fence=2,
-            context_json="{}",
-            counters_json=TaskCounters().model_dump_json(),
+        user, project, conversation, origin, _claim, execution, context = _identity(db)
+        origin.session_id = context.session_id
+        plan = _plan_of(
+            {
+                "plan": {
+                    "intent": "Inspect the source.",
+                    "steps": [
+                        {
+                            "id": "inspect",
+                            "intent": "Inspect the source.",
+                            "depends_on": [],
+                            "capability": None,
+                            "profile_id": None,
+                            "expected_outputs": [],
+                            "completion_checks": ["the source was inspected"],
+                        }
+                    ],
+                }
+            },
+            execution,
+            TaskProgress(current_revision=0),
         )
-        db.add(task)
-        db.flush()
+        save_plan(db, _claim, plan, expected_revision=0, context=context)
+        task = db.query(TaskRecord).filter_by(run_id=origin.id).one()
+        cycle = db.query(TaskRepairCycle).filter_by(task_id=task.id, ordinal=1).one()
+        origin.status = "completed"
+        db.commit()
+        successor_execution = execution.model_copy(
+            update={
+                "task_context": execution.task_context.model_copy(
+                    update={"root_run_id": origin.id}
+                )
+            }
+        )
         successor = Run(
             conversation_id=conversation.id,
             project_id=project.id,
             session_id=context.session_id,
-            status="waiting_input",
+            status="running",
             kind="chat",
             graph_version=6,
-            fence=2,
+            fence=1,
+            execution_configuration=successor_execution.model_dump_json(),
         )
         db.add(successor)
         db.flush()
-        db.add(TaskRunBinding(task_id=task.id, run_id=successor.id))
+        bind_task_run(db, task_id=task.id, run_id=successor.id)
+        lease = datetime.now(UTC) + timedelta(minutes=5)
         db.add(
             RunJob(
                 run_id=successor.id,
-                fence=2,
-                owner_id=None,
-                lease_until=None,
+                fence=1,
+                owner_id="recovery-worker",
+                lease_until=lease,
             )
         )
         session = db.get(ConversationSession, context.session_id)
         session.owner_run_id = successor.id
         session.owner_fence = 1
-        report = TaskRecoveryReport(
-            plan_revision=1,
-            plan_digest="a" * 64,
-            step_id="inspect",
-            attempt=1,
-            explanation="The operation outcome is uncertain.",
+        successor_claim = Claim(
+            run_id=successor.id,
+            fence=1,
+            lease_until=lease,
+            worker_id="recovery-worker",
+            user_id=user.id,
         )
-        report_digest = report.digest
-        db.add(
-            TaskDecisionRecord(
-                task_id=task.id,
-                run_id=successor.id,
-                request_id=uuid.uuid4(),
-                kind="recovery",
-                plan_revision=1,
-                expected_digest=report_digest,
-                state="open",
-                request_json=json.dumps(
-                    {
-                        "prompt": "Choose recovery",
-                        "recovery_report": report.model_dump(mode="json"),
-                    }
-                ),
-                actor_id=user.id,
-                expires_at=datetime.now(UTC) + timedelta(hours=1),
-            )
+        successor_context = TaskExecutionContext.from_admitted(
+            run_id=successor.id,
+            execution=successor_execution,
+            task_id=task.id,
+            plan_revision=plan.revision,
+            plan_digest=plan.digest,
+            cycle_id=cycle.id,
+            cycle_ordinal=cycle.ordinal,
+            cycle_total_attempts=cycle.total_attempts,
         )
         db.commit()
-        persisted_run = db.get(Run, successor.id)
-        persisted_job = db.query(RunJob).filter_by(run_id=successor.id).one()
-        persisted_session = db.get(ConversationSession, context.session_id)
-        assert (
-            persisted_run.status,
-            persisted_run.graph_version,
-            persisted_run.fence,
-            persisted_run.ended_at,
-            persisted_job.fence,
-            persisted_job.owner_id,
-            persisted_job.lease_until,
-            persisted_session.owner_run_id,
-            persisted_session.owner_fence,
-        ) == (
-            "waiting_input",
-            6,
-            2,
-            None,
-            2,
-            None,
-            None,
-            successor.id,
-            1,
+        record_task_call(
+            db,
+            successor_claim,
+            binding=TaskCallBinding(
+                run_id=successor.id,
+                plan_revision=plan.revision,
+                step_id="inspect",
+                attempt=1,
+                logical_call_id="model:1:call:0",
+            ),
+            context=successor_context,
         )
-        assert (
-            db.query(TaskRunBinding).filter_by(run_id=successor.id).one().task_id
-            == task.id
+        report = TaskRecoveryReport(
+            plan_revision=plan.revision,
+            plan_digest=plan.digest,
+            step_id="inspect",
+            attempt=1,
+            explanation="The call was recorded but no operation was admitted.",
+            eligible_actions=("abort",),
         )
-        assert task.status == "waiting"
-        stored = db.query(TaskDecisionRecord).filter_by(run_id=successor.id).one()
-        assert (
-            stored.expected_digest
-            == TaskRecoveryReport.model_validate_json(
-                json.dumps(json.loads(stored.request_json)["recovery_report"])
-            ).digest
+        park_task_wait(
+            db,
+            successor_claim,
+            kind="recovery",
+            prompt="Choose a recovery action.",
+            recovery_report=report,
+            now=datetime.now(UTC),
+            context=successor_context,
         )
+        decision = (
+            db.query(TaskDecisionRecord)
+            .filter_by(run_id=successor.id, state="open")
+            .one()
+        )
+        assert decision.expected_digest == report.digest
+        db.commit()
         worker = Worker.__new__(Worker)
         worker.Session = TestSessionLocal
-        assert worker._v6_wait_commit_matches(successor.id, claimed_fence=1)
-        from src.openship.runs.tasks.decisions import expire_task_decisions
-
-        assert (
-            expire_task_decisions(db, now=datetime.now(UTC) + timedelta(hours=2)) == 1
+        assert worker._v6_wait_commit_matches(
+            successor.id, claimed_fence=successor_claim.fence
         )
-        assert db.get(Run, successor.id).status == "timed_out"
-        assert db.get(Run, origin.id).status == "running"
+        if mismatch is None:
+            from src.openship.runs.tasks.decisions import expire_task_decisions
+
+            assert (
+                expire_task_decisions(db, now=datetime.now(UTC) + timedelta(hours=25))
+                >= 1
+            )
+            assert db.get(Run, successor.id).status == "timed_out"
+            assert db.get(Run, origin.id).status == "completed"
+            return
+        stale_report = report.model_copy(
+            update={
+                "plan_revision": report.plan_revision + 1
+                if mismatch == "revision"
+                else report.plan_revision,
+                "plan_digest": "b" * 64 if mismatch == "digest" else report.plan_digest,
+            }
+        )
+        request = json.loads(decision.request_json)
+        request["recovery_report"] = stale_report.model_dump(mode="json")
+        decision.request_json = json.dumps(request)
+        decision.expected_digest = stale_report.digest
+        db.commit()
+        assert not worker._v6_wait_commit_matches(successor.id, claimed_fence=1)
+
+
+def test_preplan_v6_wait_creates_origin_membership_for_worker_lookup():
+    from src.openship.runs.tasks.decisions import park_task_wait
+    from src.openship.runs.tasks.models import TaskDecisionRecord, TaskRunBinding
+    from src.openship.runs.worker import Worker
+
+    with TestSessionLocal() as db:
+        _, _, _, run, claim, _, context = _identity(db)
+        run.session_id = context.session_id
+        db.commit()
+        park_task_wait(
+            db,
+            claim,
+            kind="clarification",
+            prompt="Which file should be inspected?",
+            now=datetime.now(UTC),
+            context=context,
+        )
+        task = db.query(TaskRecord).filter_by(run_id=run.id).one()
+        membership = (
+            db.query(TaskRunBinding).filter_by(run_id=run.id, task_id=task.id).one()
+        )
+        assert membership.task_id == task.id
+        job = db.query(RunJob).filter_by(run_id=run.id).one()
+        session = db.get(ConversationSession, context.session_id)
+        assert (
+            run.status,
+            run.fence,
+            run.ended_at,
+            job.fence,
+            job.owner_id,
+            job.lease_until,
+            session.owner_run_id,
+            session.owner_fence,
+            task.status,
+        ) == (
+            "waiting_input",
+            claim.fence + 1,
+            None,
+            claim.fence + 1,
+            None,
+            None,
+            run.id,
+            claim.fence,
+            "waiting",
+        )
+        decision = db.query(TaskDecisionRecord).filter_by(run_id=run.id).one()
+        assert (decision.state, decision.plan_revision, decision.expected_digest) == (
+            "open",
+            task.current_revision,
+            task.digest,
+        )
+        assert run.session_id == context.session_id
+        db.commit()
+        worker = Worker.__new__(Worker)
+        worker.Session = TestSessionLocal
+        assert worker._v6_wait_commit_matches(run.id, claimed_fence=claim.fence)
 
 
 def test_successor_member_wait_can_be_resumed():
@@ -1313,6 +1402,12 @@ def test_successor_member_wait_can_be_resumed():
         )
         pending = wait.pending_decision
         assert pending is not None
+        db.commit()
+        from src.openship.runs.worker import Worker
+
+        worker = Worker.__new__(Worker)
+        worker.Session = TestSessionLocal
+        assert worker._v6_wait_commit_matches(successor.id, claimed_fence=1)
         result = apply_decision(
             db,
             principal_id=user.id,

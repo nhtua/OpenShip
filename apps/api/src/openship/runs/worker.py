@@ -644,13 +644,15 @@ class Worker:
 
                 try:
                     recovery_report = TaskRecoveryReport.model_validate_json(
-                        json.dumps(
-                            json.loads(decision.request_json)["recovery_report"]
-                        )
+                        json.dumps(json.loads(decision.request_json)["recovery_report"])
                     )
                 except (KeyError, TypeError, ValueError):
                     return False
-                return decision.expected_digest == recovery_report.digest
+                return (
+                    recovery_report.plan_revision == task.current_revision
+                    and recovery_report.plan_digest == task.digest
+                    and decision.expected_digest == recovery_report.digest
+                )
             return decision.expected_digest == task.digest
 
     def _park_v6_interrupt(self, db, *, claim, run, session) -> None:

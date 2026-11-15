@@ -836,6 +836,10 @@ def park_task_wait(
         )
         db.add(task)
         db.flush()
+        if task.graph_version == 6:
+            from .v6_state import bind_task_run
+
+            bind_task_run(db, task_id=task.id, run_id=run.id)
     if kind == "plan_confirmation" and task.current_revision == 0:
         raise TaskStateError("plan_missing", "plan confirmation requires a plan")
     if recovery_report is not None:
