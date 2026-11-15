@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from datetime import UTC
 from typing import Any
 
@@ -276,8 +277,28 @@ def _task_context(invocation):
     return getattr(invocation, "task_context", None)
 
 
+def _selected_task_input_ids(arguments: dict) -> tuple[uuid.UUID, ...]:
+    """Read only exact artifact identities named by the consumer tool call."""
+    selected: list[uuid.UUID] = []
+    for key in ("artifact_id", "artifact_ids", "input_artifact_ids"):
+        raw = arguments.get(key)
+        values = raw if isinstance(raw, list) else [raw]
+        for value in values:
+            try:
+                selected.append(uuid.UUID(str(value)))
+            except (TypeError, ValueError, AttributeError):
+                continue
+    return tuple(dict.fromkeys(selected))
+
+
 def _bind_workspace_inputs_for_step(
-    invocation, task_context, *, plan_revision: int, step_id: str, capability_id: str
+    invocation,
+    task_context,
+    *,
+    plan_revision: int,
+    step_id: str,
+    capability_id: str,
+    selected_artifact_ids: tuple[uuid.UUID, ...],
 ) -> None:
     """Bind committed reads for a consuming step in its own persistence session."""
     if (
@@ -296,6 +317,7 @@ def _bind_workspace_inputs_for_step(
                 task_id=task_context.task_id,
                 plan_revision=plan_revision,
                 step_id=step_id,
+                selected_artifact_ids=selected_artifact_ids,
             )
             input_db.commit()
     except HTTPException as refused:
@@ -907,14 +929,6 @@ def build_task_graph(
                 "configuration_error",
                 safe_message="the step this plan proposed has no authorized capability.",
             )
-        _bind_workspace_inputs_for_step(
-            invocation,
-            task_context,
-            plan_revision=plan.revision,
-            step_id=step_id,
-            capability_id=draft.capability.id,
-        )
-
         attempt_ordinal = (
             sum(1 for attempt in progress.attempts if attempt.step_id == step_id) + 1
         )
@@ -1012,6 +1026,14 @@ def build_task_graph(
                 "unsupported_capability",
                 safe_message="the model asked for a tool this plan step does not own.",
             )
+        _bind_workspace_inputs_for_step(
+            invocation,
+            task_context,
+            plan_revision=plan.revision,
+            step_id=step_id,
+            capability_id=draft.capability.id,
+            selected_artifact_ids=_selected_task_input_ids(call.arguments),
+        )
         logical_call_id = f"model:{ordinal}:call:0"
         invocation.budget.admit_tool(logical_call_id)
         # The binding is committed before dispatch, so a worker that dies

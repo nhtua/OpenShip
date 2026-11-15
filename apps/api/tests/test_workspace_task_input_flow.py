@@ -2,11 +2,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import subprocess
+import sys
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session, sessionmaker
 
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.capabilities.catalog import list_capability_manifests
@@ -14,9 +22,13 @@ from src.openship.capabilities.contracts import CapabilityRef, ExecutionConfig
 from src.openship.config import settings
 from src.openship.execution.gateway import ToolGateway
 from src.openship.execution.models import ToolOperation
+from src.openship.execution.publication import ToolPublicationError
 from src.openship.providers.control import InvocationControl
 from src.openship.runs.sessions.models import ConversationSession
-from src.openship.runs.task_graph import _bind_workspace_inputs_for_step
+from src.openship.runs.task_graph import (
+    _bind_workspace_inputs_for_step,
+    _selected_task_input_ids,
+)
 from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
 from src.openship.runs.tasks.inputs import (
     bind_task_input,
@@ -29,8 +41,68 @@ from src.openship.runs.tasks.models import (
     TaskStepAttempt,
 )
 from tests.conftest import TestSessionLocal
+from tests.integration.postgres import bounded_postgres_url
 from tests.sandboxes.test_tool import Lane
 from tests.test_task_input_bindings import _prior_run, _v6_task
+
+
+@pytest.fixture
+def flow_session_factory(request, tmp_path):
+    backend = request.param
+    if backend == "sqlite":
+        yield TestSessionLocal
+        return
+    endpoint = os.environ.get("TEST_POSTGRES_URL")
+    if not endpoint:
+        pytest.skip("TEST_POSTGRES_URL is required for PostgreSQL behavior coverage")
+    bounded = bounded_postgres_url(endpoint)
+    parsed = make_url(bounded)
+    schema = f"openship_task_input_flow_{uuid.uuid4().hex}"
+    admin = create_engine(bounded)
+    engine = None
+    created = False
+    try:
+        with admin.begin() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+        created = True
+        options = parsed.query.get("options", "")
+        schema_url = parsed.update_query_dict(
+            {"options": f"{options} -c search_path={schema}".strip()},
+            append=False,
+        ).render_as_string(hide_password=False)
+        ini_path = tmp_path / "workspace-input-alembic.ini"
+        api_root = Path(__file__).parents[1]
+        ini_path.write_text(
+            f"[alembic]\nscript_location = {api_root / 'alembic'}\n"
+            f"sqlalchemy.url = {schema_url.replace('%', '%%')}\n"
+            "[loggers]\nkeys = root,sqlalchemy,alembic\n"
+            "[handlers]\nkeys = console\n"
+            "[formatters]\nkeys = generic\n"
+            "[logger_root]\nlevel = WARN\nhandlers = console\n"
+            "[logger_sqlalchemy]\nlevel = WARN\nhandlers =\nqualname = sqlalchemy.engine\n"
+            "[logger_alembic]\nlevel = WARN\nhandlers =\nqualname = alembic\n"
+            "[handler_console]\nclass = StreamHandler\nargs = (sys.stderr,)\n"
+            "[formatter_generic]\nformat = %(levelname)-5.5s [%(name)s] %(message)s\n"
+        )
+        migrated = subprocess.run(
+            [sys.executable, "-m", "alembic", "-c", str(ini_path), "upgrade", "head"],
+            cwd=api_root,
+            env={**os.environ, "PYTHONPATH": f"{api_root / 'src'}:{api_root}"},
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        assert migrated.returncode == 0, migrated.stderr
+        engine = create_engine(schema_url, pool_size=4)
+        yield sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    finally:
+        if engine is not None:
+            engine.dispose()
+        if created and re.fullmatch(r"openship_task_input_flow_[0-9a-f]{32}", schema):
+            with admin.begin() as connection:
+                connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        admin.dispose()
 
 
 def test_committed_workspace_read_binds_exact_artifact_and_reloads(
@@ -140,6 +212,54 @@ def test_workspace_input_refuses_non_read_operation(tmp_path, monkeypatch):
         assert caught.value.detail["error"]["code"] == (
             "task_input_workspace_read_required"
         )
+    finally:
+        lane.db.close()
+
+
+def test_missing_workspace_read_operation_has_distinct_refusal(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        with pytest.raises(HTTPException) as caught:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                operation_id=uuid.uuid4(),
+            )
+        assert caught.value.detail["error"]["code"] == (
+            "task_input_workspace_read_not_found"
+        )
+    finally:
+        lane.db.close()
+
+
+def test_connection_bound_session_refuses_without_independent_commit_boundary(
+    tmp_path, monkeypatch
+):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        engine = lane.db.get_bind()
+        with (
+            engine.connect() as connection,
+            Session(bind=connection) as bound_db,
+            pytest.raises(HTTPException) as caught,
+        ):
+            bind_workspace_read_input(
+                bound_db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                operation_id=uuid.uuid4(),
+            )
+        assert caught.value.detail["error"]["code"] == (
+            "task_input_committed_read_unavailable"
+        )
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
     finally:
         lane.db.close()
 
@@ -379,10 +499,18 @@ def test_absent_committed_workspace_result_is_a_controlled_refusal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flow_session_factory",
+    [
+        pytest.param("sqlite", id="sqlite"),
+        pytest.param("postgres", id="postgres", marks=pytest.mark.postgres),
+    ],
+    indirect=True,
+)
 async def test_real_workspace_read_publication_binds_for_consuming_step(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, flow_session_factory
 ):
-    lane = Lane(tmp_path)
+    lane = Lane(tmp_path, session_factory=flow_session_factory)
     try:
         task = _v6_task(lane, monkeypatch)
         task_id = task.id
@@ -466,7 +594,7 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         context = lane.context()
         context.execution = execution
 
-        gateway = ToolGateway(TestSessionLocal)
+        gateway = ToolGateway(lane.session_factory)
         for ordinal, read_artifact in enumerate((artifact, same_name_artifact), start=1):
             result = await gateway.execute_tool(
                 claim=lane.claim,
@@ -496,6 +624,23 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                 )
             )
             lane.db.commit()
+        producer_only_manifest = next(
+            item
+            for item in list_capability_manifests()
+            if item.id == "python_execute"
+        )
+        producer_only_ref = CapabilityRef(
+            id=producer_only_manifest.id,
+            version=producer_only_manifest.version,
+            manifest_digest=producer_only_manifest.manifest_digest,
+        )
+        with pytest.raises(ToolPublicationError, match="changed"):
+            gateway._resolve_dispatch(
+                lane.claim,
+                context,
+                result.operation_id,
+                producer_only_ref,
+            )
         unrelated_result = await gateway.execute_tool(
             claim=lane.claim,
             context=context,
@@ -510,9 +655,143 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         )
         assert unrelated_result.status == "succeeded"
         assert lane.db.query(ToolOperation).filter_by(run_id=lane.run.id).count() == 3
+        committed_read = lane.db.get(ToolOperation, unrelated_result.operation_id)
+        pending_values = {
+            column.name: getattr(committed_read, column.name)
+            for column in ToolOperation.__table__.columns
+        }
+        pending_values["id"] = uuid.uuid4()
+        pending_values["logical_call_id"] = "model:4:uncommitted-valid-result"
+        pending = ToolOperation(**pending_values)
+        lane.db.add(pending)
+        lane.db.flush()
+        with pytest.raises(HTTPException) as uncommitted_valid:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="consume",
+                operation_id=pending.id,
+            )
+        assert uncommitted_valid.value.detail["error"]["code"] == (
+            "task_input_workspace_read_uncommitted"
+        )
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task_id).count() == 0
+        lane.db.rollback()
+        def clone_operation(logical_call_id, **changes):
+            values = {
+                column.name: getattr(committed_read, column.name)
+                for column in ToolOperation.__table__.columns
+            }
+            values.update(id=uuid.uuid4(), logical_call_id=logical_call_id, **changes)
+            operation = ToolOperation(**values)
+            lane.db.add(operation)
+            lane.db.commit()
+            return operation
+
+        refusal_cases = [
+            (
+                clone_operation("committed-not-workspace-read", capability_id="python_execute"),
+                "task_input_workspace_read_required",
+            ),
+            (
+                clone_operation(
+                    "committed-malformed-result",
+                    result_json="[]",
+                    result_digest=hashlib.sha256(b"[]").hexdigest(),
+                ),
+                "task_input_workspace_read_invalid",
+            ),
+            (
+                clone_operation(
+                    "committed-malformed-arguments",
+                    arguments_json="[]",
+                ),
+                "task_input_workspace_read_invalid",
+            ),
+            (
+                clone_operation(
+                    "committed-absent-result",
+                    result_json=None,
+                    result_digest=None,
+                ),
+                "task_input_workspace_read_invalid",
+            ),
+        ]
+        for refused_operation, reason in refusal_cases:
+            with pytest.raises(HTTPException) as refused:
+                bind_workspace_read_input(
+                    lane.db,
+                    claim=lane.claim,
+                    task_id=task_id,
+                    plan_revision=1,
+                    step_id="consume",
+                    operation_id=refused_operation.id,
+                )
+            assert refused.value.detail["error"]["code"] == reason
+        with pytest.raises(HTTPException) as absent_operation:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="consume",
+                operation_id=uuid.uuid4(),
+            )
+        assert absent_operation.value.detail["error"]["code"] == (
+            "task_input_workspace_read_not_found"
+        )
+        with pytest.raises(HTTPException) as filename:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="consume",
+                operation_id="lane-input.txt",
+            )
+        assert filename.value.detail["error"]["code"] == "task_input_reference_required"
+
+        foreign_lane = Lane(tmp_path / "foreign", session_factory=lane.session_factory)
+        foreign_operation = clone_operation(
+            "foreign-workspace-read",
+            run_id=foreign_lane.run.id,
+            project_id=foreign_lane.project.id,
+            conversation_id=foreign_lane.conversation.id,
+            principal_id=foreign_lane.user.id,
+        )
+        with pytest.raises(HTTPException) as foreign_scope:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="consume",
+                operation_id=foreign_operation.id,
+            )
+        assert foreign_scope.value.detail["error"]["code"] == "task_input_scope_mismatch"
+
+        with (
+            lane.db.get_bind().connect() as connection,
+            Session(bind=connection) as bound_db,
+            pytest.raises(HTTPException) as shared_transaction,
+        ):
+            bind_workspace_read_input(
+                bound_db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="consume",
+                operation_id=committed_read.id,
+            )
+        assert shared_transaction.value.detail["error"]["code"] == (
+            "task_input_committed_read_unavailable"
+        )
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task_id).count() == 0
         invocation = SimpleNamespace(
             claim=lane.claim,
-            session_factory=TestSessionLocal,
+            session_factory=lane.session_factory,
         )
         current_task = SimpleNamespace(task_id=task_id)
         _bind_workspace_inputs_for_step(
@@ -521,6 +800,7 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             plan_revision=1,
             step_id="read",
             capability_id="workspace_read_file",
+            selected_artifact_ids=(),
         )
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task_id).count() == 0
         for revision, selected_step in ((1, "absent-step"), (2, "consume")):
@@ -531,10 +811,24 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                     task_id=task_id,
                     plan_revision=revision,
                     step_id=selected_step,
+                    selected_artifact_ids=(artifact.id,),
                 )
             assert caught.value.detail["error"]["code"] == (
                 "task_input_step_unapproved"
             ), caught.value.detail
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task_id).count() == 0
+        with pytest.raises(HTTPException) as unresolved:
+            bind_workspace_reads_for_step(
+                lane.db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="consume",
+                selected_artifact_ids=(artifact.id, unrelated_artifact.id),
+            )
+        assert unresolved.value.detail["error"]["code"] == (
+            "task_input_workspace_read_required"
+        )
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task_id).count() == 0
         _bind_workspace_inputs_for_step(
             invocation,
@@ -542,11 +836,14 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             plan_revision=1,
             step_id="consume",
             capability_id="workspace_list_files",
+            selected_artifact_ids=_selected_task_input_ids(
+                {"artifact_id": str(artifact.id)}
+            ),
         )
         bindings = (
             lane.db.query(TaskInputBinding).filter_by(task_id=task_id).all()
         )
-        assert len(bindings) == 2
+        assert len(bindings) == 1
         expected = {
             artifact.id: ArtifactRef(
                 id=artifact.id,
@@ -561,6 +858,7 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                 media_type=same_name_artifact.media_type,
             ),
         }
+        selected_id = artifact.id
         with pytest.raises(HTTPException) as source_approval:
             bind_task_input(
                 lane.db,
@@ -574,8 +872,10 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         assert source_approval.value.detail["error"]["code"] == (
             "task_source_approval_required"
         )
-        assert {binding.artifact_id for binding in bindings} == set(expected)
-        assert {binding.artifact_id: binding.artifact for binding in bindings} == expected
+        assert {binding.artifact_id for binding in bindings} == {artifact.id}
+        assert {binding.artifact_id: binding.artifact for binding in bindings} == {
+            artifact.id: expected[artifact.id]
+        }
         assert {binding.step_id for binding in bindings} == {"consume"}
         assert {binding.purpose for binding in bindings} == {"data"}
         assert {binding.producer_run_id for binding in bindings} == {producer.id}
@@ -588,7 +888,7 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         reloaded = lane.db.query(TaskInputBinding).filter_by(task_id=task_id).all()
         assert {
             binding.artifact_id: binding.artifact for binding in reloaded
-        } == expected
+        } == {selected_id: expected[selected_id]}
         session = (
             lane.db.query(ConversationSession)
             .filter_by(conversation_id=conversation_id)
@@ -603,6 +903,7 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                 task_id=task_id,
                 plan_revision=1,
                 step_id="consume",
+                selected_artifact_ids=(selected_id,),
             )
         assert stale_epoch.value.detail["error"]["code"] == (
             "task_input_authority_changed"
