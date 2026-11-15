@@ -43,6 +43,45 @@ from src.openship.runs.tasks.models import (
     TaskPlanRecord,
     TaskStepAttempt,
 )
+
+
+def test_shared_cache_read_uncommitted_is_refused_without_rolling_back_pending_work(
+    tmp_path, monkeypatch
+):
+    from sqlalchemy.pool import QueuePool
+
+    engine = create_engine(
+        f"sqlite:///file:{tmp_path}/shared.db?cache=shared&uri=true",
+        poolclass=QueuePool,
+        connect_args={"check_same_thread": False},
+    )
+    assert engine.url.query.get("cache") == "shared"
+    event.listen(
+        engine,
+        "connect",
+        lambda connection, record: connection.execute("PRAGMA read_uncommitted=1"),
+    )
+    with engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA read_uncommitted=1")
+        assert conn.exec_driver_sql("PRAGMA read_uncommitted").scalar_one() == 1
+    engine.dispose()
+    # The production helper must reject this visibility configuration before
+    # starting an owned writer transaction; pending caller state stays intact.
+    db = Session(engine)
+    try:
+        with pytest.raises(HTTPException) as refused:
+            from src.openship.runs.tasks.inputs import _independent_session
+
+            with _independent_session(db):
+                pass
+        assert refused.value.detail["error"]["code"] == (
+            "task_input_committed_read_unavailable"
+        )
+        assert "read_uncommitted" in refused.value.detail["error"]["message"]
+        assert db.is_active
+    finally:
+        db.close()
+        engine.dispose()
 from src.openship.sandboxes.python_tool import PythonArguments
 from tests.conftest import TestSessionLocal
 from tests.integration.postgres import bounded_postgres_url
@@ -1081,6 +1120,25 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         # authority from the producer.
         assert all(not hasattr(binding, "connector_id") for binding in bindings)
         assert all(not hasattr(binding, "profile_id") for binding in bindings)
+        durable_binding = {
+            column.name: getattr(bindings[0], column.name)
+            for column in TaskInputBinding.__table__.columns
+        }
+        durable_payload = json.dumps(durable_binding, default=str).lower()
+        assert "producer-only-profile-pin" not in durable_payload
+        assert "consumer-only-profile-pin" not in durable_payload
+        assert not any(
+            token in column.name.lower()
+            for column in TaskInputBinding.__table__.columns
+            for token in ("connector", "credential", "profile")
+        )
+        consumer_dispatch_config = ExecutionConfig.model_validate_json(
+            lane.run.execution_configuration
+        )
+        assert consumer_dispatch_config.credential_binding_refs == (
+            "consumer-only-profile-pin",
+        )
+        assert "producer-only-profile-pin" not in consumer_dispatch_config.model_dump_json()
         lane.db.commit()
         lane.db.expunge_all()
         reloaded = (

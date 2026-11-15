@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool, QueuePool
 
@@ -53,8 +54,14 @@ def _independent_session(db: Session):
             "task_input_committed_read_unavailable",
             "The configured database pool cannot guarantee distinct connections",
         )
-    caller_connection = db.connection()
-    evidence_connection = engine.connect()
+    try:
+        caller_connection = db.connection()
+        evidence_connection = engine.connect()
+    except SQLAlchemyError:
+        raise _refused(
+            "task_input_committed_read_unavailable",
+            "Could not acquire an independent committed-evidence connection; check pool capacity and retry",
+        ) from None
     try:
         caller_driver = caller_connection.connection.driver_connection
         evidence_driver = evidence_connection.connection.driver_connection
@@ -62,6 +69,52 @@ def _independent_session(db: Session):
             raise _refused(
                 "task_input_committed_read_unavailable",
                 "The database pool reused the caller's uncommitted connection",
+            )
+        if engine.dialect.name == "sqlite":
+            try:
+                mode = evidence_connection.exec_driver_sql(
+                    "PRAGMA read_uncommitted"
+                ).scalar_one()
+                compile_options = evidence_connection.exec_driver_sql(
+                    "PRAGMA compile_options"
+                ).scalars().all()
+                shared_cache = (
+                    "cache" in engine.url.query
+                    and engine.url.query["cache"] == "shared"
+                ) or any(option == "ENABLE_SHARED_CACHE" for option in compile_options)
+                if mode or shared_cache:
+                    raise _refused(
+                        "task_input_committed_read_unavailable",
+                        "SQLite committed-evidence reads require private cache and PRAGMA read_uncommitted=0",
+                    )
+            except HTTPException:
+                raise
+            except SQLAlchemyError:
+                raise _refused(
+                    "task_input_committed_read_unavailable",
+                    "Could not establish SQLite committed-read visibility guarantees",
+                ) from None
+        elif engine.dialect.name == "postgresql":
+            try:
+                isolation = evidence_connection.exec_driver_sql(
+                    "SHOW transaction_isolation"
+                ).scalar_one()
+                if isolation not in {"read committed", "repeatable read", "serializable"}:
+                    raise _refused(
+                        "task_input_committed_read_unavailable",
+                        "PostgreSQL evidence reads require READ COMMITTED or stronger isolation",
+                    )
+            except HTTPException:
+                raise
+            except SQLAlchemyError:
+                raise _refused(
+                    "task_input_committed_read_unavailable",
+                    "Could not establish PostgreSQL committed-read isolation",
+                ) from None
+        else:
+            raise _refused(
+                "task_input_committed_read_unavailable",
+                "Committed-evidence visibility is not verified for this database dialect",
             )
         with Session(bind=evidence_connection, autoflush=False) as evidence_db:
             yield evidence_db
