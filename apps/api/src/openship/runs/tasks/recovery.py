@@ -37,6 +37,7 @@ from .models import (
     TaskDecisionRecord,
     TaskPlanRecord,
     TaskRecord,
+    TaskRunBinding,
     TaskStepAttempt,
 )
 from .state import (
@@ -321,11 +322,25 @@ class RecoveryEvidence:
         )
 
 
-def _unsettled_operations(db: Session, run: Run) -> list[ToolOperation]:
+def _unsettled_operations(
+    db: Session,
+    task: TaskRecord,
+    bindings: tuple[TaskCallBinding, ...],
+) -> list[ToolOperation]:
+    identities = {
+        (binding.run_id or task.run_id, binding.logical_call_id)
+        for binding in bindings
+    }
+    if not identities:
+        return []
+    from sqlalchemy import tuple_
+
     return (
         db.query(ToolOperation)
         .filter(
-            ToolOperation.run_id == run.id,
+            tuple_(ToolOperation.run_id, ToolOperation.logical_call_id).in_(
+                identities
+            ),
             ToolOperation.status.in_(_UNSETTLED_STATUSES),
         )
         .order_by(ToolOperation.id.asc())
@@ -366,8 +381,7 @@ def _artifact_rows(
 ) -> tuple[Artifact, ...]:
     """Scope-validate the operation and its ready output artifacts."""
     if (
-        operation.run_id != run.id
-        or operation.project_id != run.project_id
+        operation.project_id != run.project_id
         or operation.conversation_id != run.conversation_id
         or operation.principal_id != task.initiator_id
         or operation.status not in _UNSETTLED_STATUSES
@@ -452,7 +466,7 @@ def _resolve_target(
     tuple[Artifact, ...],
 ]:
     """The one unsettled operation or bound call, never a guess."""
-    operations = _unsettled_operations(db, run)
+    operations = _unsettled_operations(db, task, bindings)
     if len(operations) > 1:
         raise TaskStateError(
             "recovery_conflict",
@@ -462,10 +476,32 @@ def _resolve_target(
     plan_steps = {step.id for step in plan.steps}
     if operations:
         operation = operations[0]
+        operation_run = (
+            db.query(Run)
+            .filter(Run.id == operation.run_id)
+            .one_or_none()
+        )
+        member_run_ids = {task.run_id}
+        member_run_ids.update(
+            row.run_id
+            for row in db.query(TaskRunBinding.run_id)
+            .filter(TaskRunBinding.task_id == task.id)
+            .all()
+        )
+        if (
+            operation_run is None
+            or operation.run_id not in member_run_ids
+            or operation_run.project_id != run.project_id
+            or operation_run.conversation_id != run.conversation_id
+        ):
+            raise TaskStateError(
+                "recovery_conflict",
+                "the unsettled operation is not owned by a current task member",
+            )
         attempt = (
             db.query(TaskStepAttempt)
             .filter(
-                TaskStepAttempt.run_id == run.id,
+                TaskStepAttempt.run_id == operation.run_id,
                 TaskStepAttempt.operation_id == operation.id,
             )
             .one_or_none()
@@ -527,7 +563,7 @@ def _resolve_target(
                 "recovery_conflict",
                 "the affected step is not in the current plan",
             )
-        artifacts = _artifact_rows(db, run, task, operation)
+        artifacts = _artifact_rows(db, operation_run, task, operation)
         return (
             operation,
             step_id,
@@ -598,7 +634,7 @@ def confirmed_recovery_choice(
     cancelled. The read answers only while the durable rows still name the call
     that diagnosis bound, so a choice cannot drive a later, different one.
     """
-    run, task, plan_row, plan, bindings = _subject(db, run_id, context)
+    _run, task, plan_row, plan, bindings = _subject(db, run_id, context)
     decisions = (
         db.query(TaskDecisionRecord)
         .filter_by(run_id=run_id, kind="recovery", state="confirmed")
@@ -659,10 +695,10 @@ def confirmed_recovery_choice(
     ]
     still_open = len(named) == 1
     if report.operation_id is not None:
-        still_open = still_open and any(
-            operation.id == report.operation_id
-            for operation in _unsettled_operations(db, run)
-        )
+            still_open = still_open and any(
+                operation.id == report.operation_id
+                for operation in _unsettled_operations(db, task, bindings)
+            )
     if not still_open:
         return None
     return command.action, report.step_id, report.attempt

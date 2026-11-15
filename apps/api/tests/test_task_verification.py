@@ -382,6 +382,33 @@ def test_read_only_step_verifies_without_publishing_a_new_artifact(monkeypatch, 
         assert verify_task(db, run_id=claim.run_id, assessment=_assessment()).passed
 
 
+def test_result_only_referenced_artifact_is_revalidated_after_byte_snapshot(
+    monkeypatch, tmp_path
+):
+    import src.openship.runs.tasks.state as task_state
+
+    claim, operation_id, artifact_id = _saved_read(monkeypatch, tmp_path)
+    with TestSessionLocal() as db:
+        report = verify_step(
+            db, run_id=claim.run_id, step_id="read", assessment=_assessment()
+        )
+        assert report.passed
+
+    original_claim_state = task_state._claim_state
+
+    def mutate_referenced_artifact_before_lock(db, claim, context=None):
+        artifact = db.get(Artifact, artifact_id)
+        artifact.status = "unavailable"
+        db.flush()
+        return original_claim_state(db, claim, context)
+
+    monkeypatch.setattr(task_state, "_claim_state", mutate_referenced_artifact_before_lock)
+    with TestSessionLocal() as db:
+        with pytest.raises(TaskStateError, match="referenced artifact"):
+            record_verification(db, claim, step_id="read", report=report)
+        assert db.get(ToolOperation, operation_id) is not None
+
+
 @pytest.mark.parametrize("damage", ["digest", "content", "scope", "missing", "stored_bytes"])
 def test_read_only_verification_rejects_invalid_evidence(monkeypatch, tmp_path, damage):
     from src.openship.capabilities.contracts import canonical_digest

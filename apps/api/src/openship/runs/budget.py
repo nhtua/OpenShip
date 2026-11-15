@@ -54,6 +54,11 @@ class RunBudget:
                 profile_limits=self._limits,
                 max_generation_attempts=settings.agentic_max_generation_attempts,
             )
+        if self._execution.graph_version == 6:
+            return effective_loop_limits(
+                self._execution,
+                profile_limits=self._limits,
+            )
         return self._execution.loop_limits
 
     def reserve_generation(
@@ -107,7 +112,7 @@ class RunBudget:
             run = require_live_claim(db, self._claim, lock=True)
             if (
                 run.kind != "chat"
-                or run.graph_version not in (2, 3, 4, 5)
+                or run.graph_version not in (2, 3, 4, 5, 6)
                 or self._execution.graph_kind != "chat"
                 or self._execution.graph_version != run.graph_version
             ):

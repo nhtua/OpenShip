@@ -60,13 +60,26 @@ def _entry(value: dict[str, Any]) -> ConversationEntry:
 def _text_result(result) -> tuple[str, str | None, dict | None]:
     if isinstance(result, str):
         return result, "stop", None
-    text = getattr(result, "text", None)
+    text = (
+        result.get("text", result.get("assistant_response"))
+        if isinstance(result, dict)
+        else getattr(result, "text", None)
+    )
     if text is None:
         text = getattr(result, "assistant_response", None)
     if not isinstance(text, str) or not text.strip():
         raise ProviderError("invalid_response")
-    usage = getattr(result, "usage", None)
-    return text, getattr(result, "finish_reason", "stop"), (
+    usage = (
+        result.get("usage")
+        if isinstance(result, dict)
+        else getattr(result, "usage", None)
+    )
+    finish_reason = (
+        result.get("finish_reason", "stop")
+        if isinstance(result, dict)
+        else getattr(result, "finish_reason", "stop")
+    )
+    return text, finish_reason, (
         usage.model_dump(mode="json") if hasattr(usage, "model_dump") else usage
     )
 
@@ -154,6 +167,7 @@ def build_conversation_graph(
             updates.update(
                 finish_reason=None,
                 error=None,
+                parked=None,
                 draft=None,
                 cursor=None,
                 assistant_response="",
@@ -187,6 +201,9 @@ def build_conversation_graph(
 
     def route(state: ConversationGraphState) -> str:
         return "wait" if (state.get("cursor") or {}).get("stage") == "wait" else "answer"
+
+    def after_answer(state: ConversationGraphState) -> str:
+        return "end" if state.get("parked") else "publish"
 
     def wait(state: ConversationGraphState) -> dict:
         cursor = state.get("cursor") or {}
@@ -231,6 +248,20 @@ def build_conversation_graph(
             )
         except (TypeError, ValueError, ValidationError) as invalid:
             raise ProviderError("invalid_request", cause=invalid) from invalid
+        task_turn = getattr(runtime.clients, "task_turn", None)
+        if task_turn is not None:
+            task_result = runtime.invoke_task_lifecycle(conversation_state)
+            text, finish_reason, usage = _text_result(task_result)
+            return {
+                "assistant_response": text,
+                "finish_reason": finish_reason,
+                "usage": usage,
+                "parked": (
+                    task_result.get("parked")
+                    if isinstance(task_result, dict)
+                    else getattr(task_result, "parked", None)
+                ),
+            }
         try:
             request = build_session_context(
                 conversation_state,
@@ -358,7 +389,9 @@ def build_conversation_graph(
     builder.set_entry_point("entry_reconcile")
     builder.add_edge("entry_reconcile", "interpret")
     builder.add_conditional_edges("interpret", route, {"answer": "answer", "wait": "wait"})
-    builder.add_edge("answer", "publish")
+    builder.add_conditional_edges(
+        "answer", after_answer, {"publish": "publish", "end": END}
+    )
     builder.add_edge("wait", "answer")
     builder.add_edge("publish", END)
     return builder.compile(checkpointer=checkpointer)

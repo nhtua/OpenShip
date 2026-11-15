@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from ...artifacts.contracts import ArtifactRef
 from ...artifacts.models import Artifact
 from ...chat.models import Conversation
+from ...config import settings
 from ...events.service import append_event
 from ...execution.models import ToolOperation
 from ...workspace.models import Project
@@ -195,6 +196,21 @@ def _validated_attempt_cycle(
         raise TaskStateError(
             "cycle_authority", "the admitted task repair cycle is stale or invalid"
         )
+    if cycle.ordinal > 1:
+        raise TaskStateError(
+            "cycle_grant_unavailable",
+            "repair-cycle grant authority is not implemented; non-initial cycles are refused",
+        )
+    if cycle.grant_id is not None:
+        raise TaskStateError(
+            "cycle_grant_invalid",
+            "the initial repair cycle cannot use a fabricated grant reference",
+        )
+    if cycle.total_attempts > settings.planning_v2_total_attempts_per_cycle:
+        raise TaskStateError(
+            "cycle_budget_exceeded",
+            "the repair-cycle allowance exceeds the operator-configured bound",
+        )
     try:
         validate_attempt_cycle(
             attempt_ordinal=attempt,
@@ -203,7 +219,7 @@ def _validated_attempt_cycle(
             grant_id=cycle.grant_id,
         )
     except TaskCycleError as invalid:
-        raise TaskStateError("cycle_authority", str(invalid)) from invalid
+        raise TaskStateError(invalid.code, str(invalid)) from invalid
     return cycle
 
 
@@ -315,6 +331,14 @@ def _project(db, task: TaskRecord | None) -> TaskProgressProjection:
         last_disposition=task.last_disposition,
         steps=tuple(steps),
     )
+
+
+def _commit_projection(db, task: TaskRecord) -> TaskProgressProjection:
+    """Commit v6 authority changes; v5 retains its caller-owned transaction."""
+    projection = _project(db, task)
+    if task.graph_version == 6:
+        db.commit()
+    return projection
 
 
 def _task_from_context(db, context: TaskExecutionContext) -> TaskRecord | None:
@@ -788,6 +812,10 @@ def save_plan(
     task.fence = claim.fence
     task.updated_at = _now()
     db.flush()
+    if state.run.graph_version == 6:
+        from .v6_state import create_initial_repair_cycle
+
+        create_initial_repair_cycle(db, task=task)
 
     append_event(
         db,
@@ -811,7 +839,7 @@ def save_plan(
         },
     )
     db.flush()
-    return _project(db, task)
+    return _commit_projection(db, task)
 
 
 def _validate_operation(
@@ -1041,7 +1069,7 @@ def record_attempt_result(
         payload=_progress_payload(db, task, claim.run_id),
     )
     db.flush()
-    return _project(db, task)
+    return _commit_projection(db, task)
 
 
 def record_task_call(
@@ -1127,7 +1155,7 @@ def record_task_call(
     task.fence = claim.fence
     task.updated_at = _now()
     db.flush()
-    return _project(db, task)
+    return _commit_projection(db, task)
 
 
 def _verification_byte_snapshot(
@@ -1214,6 +1242,7 @@ def _verification_byte_snapshot(
             row.originating_operation_id,
         )
     result_only_ok = True
+    result_artifact_identity = None
     if step.is_result_only:
         result_only_ok, _reason = _result_only_evidence(operation, db)
         if not result_only_ok:
@@ -1222,12 +1251,51 @@ def _verification_byte_snapshot(
                 "a passing result-only verdict requires committed evidence that "
                 "still matches the stored artifact",
             )
+        try:
+            committed_result = json.loads(operation.result_json or "{}")
+            raw_result_artifact_id = committed_result.get("artifact_id")
+        except (TypeError, ValueError):
+            raw_result_artifact_id = None
+        if raw_result_artifact_id is not None:
+            try:
+                result_artifact_id = uuid.UUID(str(raw_result_artifact_id))
+            except (TypeError, ValueError) as invalid:
+                raise TaskStateError(
+                    "verification_conflict",
+                    "the result references an invalid artifact",
+                ) from invalid
+            result_artifact = (
+                db.query(Artifact)
+                .filter(
+                    Artifact.id == result_artifact_id,
+                    Artifact.project_id == operation.project_id,
+                    Artifact.conversation_id == operation.conversation_id,
+                )
+                .one_or_none()
+            )
+            if result_artifact is None or result_artifact.status != "ready":
+                raise TaskStateError(
+                    "verification_conflict",
+                    "the result references a missing or unready artifact",
+                )
+            result_artifact_identity = (
+                result_artifact.id,
+                result_artifact.project_id,
+                result_artifact.conversation_id,
+                result_artifact.sha256,
+                result_artifact.size_bytes,
+                result_artifact.media_type,
+                result_artifact.status,
+                result_artifact.originating_run_id,
+                result_artifact.originating_operation_id,
+            )
     return {
         "operation_id": operation.id,
         "request_digest": operation.request_digest,
         "result_digest": operation.result_digest,
         "result_json": operation.result_json,
         "artifacts": identities,
+        "result_artifact": result_artifact_identity,
         "result_only_ok": result_only_ok,
     }
 
@@ -1340,7 +1408,7 @@ def record_verification(
             payload=_progress_payload(db, task, claim.run_id),
         )
         db.flush()
-        return _project(db, task)
+        return _commit_projection(db, task)
 
     latest = attempts[-1] if attempts else None
     if latest is None or latest.status != "succeeded":
@@ -1411,6 +1479,35 @@ def record_verification(
                 "a passing result-only verdict requires committed evidence that "
                 "still matches the stored artifact",
             )
+        result_artifact_identity = byte_snapshot["result_artifact"]
+        if result_artifact_identity is not None:
+            referenced = (
+                db.query(Artifact)
+                .filter(Artifact.id == result_artifact_identity[0])
+                .with_for_update()
+                .populate_existing()
+                .one_or_none()
+            )
+            current_identity = (
+                None
+                if referenced is None
+                else (
+                    referenced.id,
+                    referenced.project_id,
+                    referenced.conversation_id,
+                    referenced.sha256,
+                    referenced.size_bytes,
+                    referenced.media_type,
+                    referenced.status,
+                    referenced.originating_run_id,
+                    referenced.originating_operation_id,
+                )
+            )
+            if current_identity != result_artifact_identity:
+                raise TaskStateError(
+                    "verification_conflict",
+                    "the referenced artifact changed after its bytes were verified",
+                )
     else:
         if not rows:
             raise TaskStateError(
@@ -1481,4 +1578,4 @@ def record_verification(
         payload=_progress_payload(db, task, claim.run_id),
     )
     db.flush()
-    return _project(db, task)
+    return _commit_projection(db, task)

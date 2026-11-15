@@ -226,15 +226,9 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
         assert plan.steps[0].capability == capability
         save_plan(db, claim, plan, expected_revision=0, context=context)
         task = db.query(TaskRecord).filter_by(run_id=run.id).one()
-        origin_cycle = TaskRepairCycle(
-            task_id=task.id,
-            ordinal=1,
-            total_attempts=3,
-            grant_id=None,
-            status="active",
+        origin_cycle = (
+            db.query(TaskRepairCycle).filter_by(task_id=task.id, ordinal=1).one()
         )
-        db.add(origin_cycle)
-        db.flush()
         origin_context = TaskExecutionContext.from_admitted(
             run_id=run.id,
             execution=execution,
@@ -305,6 +299,40 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
             report=source_report,
             context=origin_context,
         )
+        record_task_call(
+            db,
+            claim,
+            binding=TaskCallBinding(
+                run_id=run.id,
+                plan_revision=plan.revision,
+                step_id="inspect",
+                attempt=1,
+                logical_call_id="model:1:call:1",
+            ),
+            context=origin_context,
+        )
+        origin_unsettled_operation = ToolOperation(
+            run_id=run.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            principal_id=claim.user_id,
+            logical_call_id="model:1:call:1",
+            capability_id="python_execute",
+            capability_version="1.0.0",
+            manifest_digest=capability.manifest_digest,
+            arguments_json="{}",
+            arguments_digest="a" * 64,
+            request_digest="b" * 64,
+            input_artifact_refs="[]",
+            configuration_revision="1",
+            execution_bundle_digest="c" * 64,
+            status="admitted",
+            result_json=None,
+            result_digest=None,
+            output_artifact_ids="[]",
+        )
+        db.add(origin_unsettled_operation)
+        db.flush()
 
         run.status = "completed"
         successor = Run(
@@ -357,8 +385,14 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
             cycle_ordinal=origin_cycle.ordinal,
             cycle_total_attempts=origin_cycle.total_attempts,
         )
-        db.flush()
-        assert read_plan(db, context=successor_context) == plan
+        db.commit()
+        with TestSessionLocal() as fresh:
+            assert read_plan(fresh, context=successor_context) == plan
+            fresh_projection = read_progress(fresh, context=successor_context)
+            assert fresh_projection.current_revision == plan.revision
+            assert any(
+                item.run_id == run.id for item in fresh_projection.call_bindings
+            )
         projected = read_progress(db, context=successor_context)
         with pytest.raises(TaskStateError, match="membership"):
             read_plan(db, successor.id)
@@ -370,6 +404,32 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
             1,
             "inspect",
         )
+        assert any(
+            item.run_id == run.id
+            for item in read_progress(db, context=successor_context).call_bindings
+        )
+        recovered = reconcile_task_projection(
+            db, run_id=successor.id, context=successor_context
+        )
+        inspect_attempt = next(
+            item for item in recovered.attempts if item.step_id == "inspect"
+        )
+        assert inspect_attempt.status == "uncertain"
+        assert inspect_attempt.operation_id == origin_unsettled_operation.id
+        recovery_snapshot = capture_recovery_evidence(
+            db, run_id=successor.id, context=successor_context
+        )
+        assert recovery_snapshot.operation_id == origin_unsettled_operation.id
+        recovery_report = prepare_task_recovery(
+            db,
+            run_id=successor.id,
+            assessment=None,
+            now=datetime.now(UTC),
+            snapshot=recovery_snapshot,
+            context=successor_context,
+        )
+        assert recovery_report.operation_id == origin_unsettled_operation.id
+        origin_unsettled_operation.status = "failed"
         record_task_call(
             db,
             successor_claim,
@@ -378,20 +438,16 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
                 plan_revision=plan.revision,
                 step_id="inspect",
                 attempt=1,
-                logical_call_id="model:1:call:0",
+                logical_call_id="model:2:call:1",
             ),
             context=successor_context,
-        )
-        assert any(
-            item.run_id == successor.id
-            for item in read_progress(db, context=successor_context).call_bindings
         )
         successor_operation = ToolOperation(
             run_id=successor.id,
             project_id=project.id,
             conversation_id=conversation.id,
             principal_id=claim.user_id,
-            logical_call_id="model:1:call:0",
+            logical_call_id="model:2:call:1",
             capability_id="python_execute",
             capability_version="1.0.0",
             manifest_digest=capability.manifest_digest,
@@ -408,27 +464,6 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
         )
         db.add(successor_operation)
         db.flush()
-        recovered = reconcile_task_projection(
-            db, run_id=successor.id, context=successor_context
-        )
-        inspect_attempt = next(
-            item for item in recovered.attempts if item.step_id == "inspect"
-        )
-        assert inspect_attempt.status == "uncertain"
-        assert inspect_attempt.operation_id == successor_operation.id
-        recovery_snapshot = capture_recovery_evidence(
-            db, run_id=successor.id, context=successor_context
-        )
-        assert recovery_snapshot.operation_id == successor_operation.id
-        recovery_report = prepare_task_recovery(
-            db,
-            run_id=successor.id,
-            assessment=None,
-            now=datetime.now(UTC),
-            snapshot=recovery_snapshot,
-            context=successor_context,
-        )
-        assert recovery_report.operation_id == successor_operation.id
         successor_operation.arguments_digest = "d" * 64
         successor_operation.request_digest = "e" * 64
         successor_operation.execution_bundle_digest = "f" * 64
@@ -708,7 +743,7 @@ def test_current_plan_limit_comes_from_admitted_episode_allowance():
 
 def test_v6_attempt_above_three_requires_and_records_a_validated_cycle():
     from src.openship.capabilities.contracts import CapabilityRef
-    from src.openship.runs.tasks.models import TaskRepairCycle, TaskStepAttempt
+    from src.openship.runs.tasks.models import TaskStepAttempt
 
     with TestSessionLocal() as db:
         user, project, conversation, run, claim, execution, context = _identity(db)
@@ -765,7 +800,7 @@ def test_v6_attempt_above_three_requires_and_records_a_validated_cycle():
         )
         db.add(operation)
         db.flush()
-        with pytest.raises(TaskStateError, match="cycle authority"):
+        with pytest.raises(TaskStateError) as refused:
             record_attempt_result(
                 db,
                 claim,
@@ -774,14 +809,10 @@ def test_v6_attempt_above_three_requires_and_records_a_validated_cycle():
                 operation_id=operation.id,
                 context=replace(context, task_id=task.id),
             )
-        cycle = TaskRepairCycle(
-            task_id=task.id,
-            ordinal=1,
-            total_attempts=4,
-            status="active",
-        )
-        db.add(cycle)
-        db.flush()
+        from src.openship.runs.tasks.v6_state import create_initial_repair_cycle
+
+        cycle = create_initial_repair_cycle(db, task=task)
+        assert cycle.total_attempts == 3
         cycle_context = TaskExecutionContext.from_admitted(
             run_id=run.id,
             execution=execution,
@@ -792,11 +823,21 @@ def test_v6_attempt_above_three_requires_and_records_a_validated_cycle():
             cycle_ordinal=cycle.ordinal,
             cycle_total_attempts=cycle.total_attempts,
         )
+        with pytest.raises(TaskStateError) as refused:
+            record_attempt_result(
+                db,
+                claim,
+                step_id="inspect",
+                attempt=4,
+                operation_id=operation.id,
+                context=cycle_context,
+            )
+        assert refused.value.code == "cycle_attempt_limit"
         record_attempt_result(
             db,
             claim,
             step_id="inspect",
-            attempt=4,
+            attempt=1,
             operation_id=operation.id,
             context=cycle_context,
         )
@@ -804,6 +845,42 @@ def test_v6_attempt_above_three_requires_and_records_a_validated_cycle():
         assert recorded.graph_version == 6
         assert recorded.cycle_id == cycle.id
         assert recorded.cycle_ordinal == cycle.ordinal
+        cycle.total_attempts = 4
+        db.flush()
+        over_budget_context = replace(
+            cycle_context, cycle_total_attempts=4
+        )
+        with pytest.raises(TaskStateError) as over_budget:
+            record_attempt_result(
+                db,
+                claim,
+                step_id="inspect",
+                attempt=4,
+                operation_id=operation.id,
+                context=over_budget_context,
+            )
+        assert over_budget.value.code == "cycle_budget_exceeded"
+
+        fake_grant = uuid.uuid4()
+        cycle.ordinal = 2
+        cycle.grant_id = fake_grant
+        db.flush()
+        forged_grant_context = replace(
+            cycle_context,
+            cycle_ordinal=2,
+            cycle_total_attempts=4,
+            cycle_grant_id=fake_grant,
+        )
+        with pytest.raises(TaskStateError) as no_grant_authority:
+            record_attempt_result(
+                db,
+                claim,
+                step_id="inspect",
+                attempt=4,
+                operation_id=operation.id,
+                context=forged_grant_context,
+            )
+        assert no_grant_authority.value.code == "cycle_grant_unavailable"
 
 
 def test_v6_mutation_refreshes_session_owner_before_accepting_authority():
@@ -841,6 +918,38 @@ def test_v6_mutation_refreshes_session_owner_before_accepting_authority():
         )
         with pytest.raises(TaskStateError, match="session"):
             save_plan(db, claim, plan, expected_revision=0, context=context)
+
+
+def test_plan_mutation_commits_before_return_and_survives_caller_rollback():
+    with TestSessionLocal() as db:
+        _, _, _, _run, claim, execution, context = _identity(db)
+        plan = _plan_of(
+            {
+                "plan": {
+                    "intent": "Inspect.",
+                    "steps": [
+                        {
+                            "id": "inspect",
+                            "intent": "Inspect.",
+                            "depends_on": [],
+                            "capability": None,
+                            "profile_id": None,
+                            "expected_outputs": [],
+                            "completion_checks": ["result is correct"],
+                        }
+                    ],
+                }
+            },
+            execution,
+            TaskProgress(current_revision=0),
+        )
+        db.commit()
+        save_plan(db, claim, plan, expected_revision=0, context=context)
+        persisted_context = context
+        db.rollback()
+
+    with TestSessionLocal() as fresh:
+        assert read_plan(fresh, context=persisted_context) == plan
 
 
 def test_invalid_capability_and_profile_drafts_are_still_refused():

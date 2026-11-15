@@ -17,6 +17,7 @@ unfinished interval up to its deadline instead of crediting or resetting it.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.orm import Session
@@ -31,6 +32,18 @@ from .models import TaskRecord
 from .state import TaskStateError
 
 _DEFAULT_DEADLINE_SECONDS = LoopLimits().deadline_seconds
+
+
+@dataclass(frozen=True, slots=True)
+class _CurrentLoopLimits:
+    max_steps: int
+    max_tool_calls: int
+    max_model_turns: int
+    max_generation_attempts: int
+    max_output_tokens_per_request: int
+    max_total_output_tokens: int
+    max_repairs_per_step: int
+    decision_expiry_hours: int
 
 
 def _utc(value: datetime) -> datetime:
@@ -50,6 +63,31 @@ def effective_loop_limits(
     profile cap or a deployment ceiling narrows a limit; it never widens one,
     and a limit nobody declared keeps the task ceiling.
     """
+    if execution.graph_version == 6:
+        episode = execution.episode_limits
+        loop = execution.loop_limits
+        attempts = min(episode.max_generation_attempts, loop.max_generation_attempts)
+        per_request = min(
+            episode.max_output_tokens,
+            loop.max_output_tokens_per_request,
+        )
+        if max_generation_attempts is not None:
+            attempts = min(attempts, max_generation_attempts)
+        if profile_limits is not None:
+            attempts = min(attempts, profile_limits.max_attempts)
+            per_request = min(per_request, profile_limits.max_output_tokens)
+        return _CurrentLoopLimits(
+            max_steps=episode.max_plan_steps,
+            max_tool_calls=min(episode.max_tool_calls, loop.max_tool_calls),
+            max_model_turns=min(episode.max_model_turns, loop.max_model_turns),
+            max_generation_attempts=attempts,
+            max_output_tokens_per_request=per_request,
+            max_total_output_tokens=min(
+                episode.max_output_tokens, loop.max_total_output_tokens
+            ),
+            max_repairs_per_step=2,
+            decision_expiry_hours=24,
+        )
     ceilings = execution.task_limits
     attempts = ceilings.max_generation_attempts
     per_request = ceilings.max_output_tokens_per_request

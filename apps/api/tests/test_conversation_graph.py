@@ -138,6 +138,32 @@ def test_end_then_new_input_keeps_messages():
     assert second["entries"][1]["id"] == second["entries"][1]["provenance"]["record_id"]
 
 
+def test_v6_task_turn_uses_runtime_task_lifecycle():
+    clients = FakeClients(["ordinary answer must not be used"])
+    task_calls = []
+
+    def task_turn(conversation_state):
+        task_calls.append(conversation_state)
+        return {
+            "assistant_response": "task lifecycle completed",
+            "finish_reason": "stop",
+            "usage": None,
+        }
+
+    clients.task_turn = task_turn
+    graph = build_conversation_graph(
+        InMemorySaver(), runtime_factory=_runtime_factory(clients)
+    )
+    result = graph.invoke(
+        {"new_input": _input("prepare a report", 0)},
+        config={"configurable": {"thread_id": str(uuid4())}},
+        durability="sync",
+    )
+    assert result["assistant_response"] == "task lifecycle completed"
+    assert len(task_calls) == 1
+    assert clients.requests == []
+
+
 def test_interrupt_is_not_final_answer():
     from src.openship.runs.worker import Worker
 

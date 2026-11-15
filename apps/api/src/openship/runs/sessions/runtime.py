@@ -29,3 +29,10 @@ class SessionRuntime:
     def model_binding(self) -> tuple[str, str, str]:
         profile = self.model_config.primary
         return profile.id, profile.profile_revision, profile.model
+
+    def invoke_task_lifecycle(self, conversation_state):
+        """Invoke the reused task graph for this admitted v6 task conversation."""
+        task_turn = getattr(self.clients, "task_turn", None)
+        if task_turn is None:
+            raise RuntimeError("the v6 runtime has no task lifecycle executor")
+        return task_turn(conversation_state)

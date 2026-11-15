@@ -182,12 +182,13 @@ def test_v6_attempt_four_requires_new_cycle():
         validate_attempt_cycle(
             attempt_ordinal=4, cycle_ordinal=2, total_attempts=3, grant_id=None
         )
-    validate_attempt_cycle(
-        attempt_ordinal=4,
-        cycle_ordinal=2,
-        total_attempts=3,
-        grant_id=uuid.uuid4(),
-    )
+    with pytest.raises(TaskCycleError, match="grant authority is not implemented"):
+        validate_attempt_cycle(
+            attempt_ordinal=4,
+            cycle_ordinal=2,
+            total_attempts=3,
+            grant_id=uuid.uuid4(),
+        )
     with TestSessionLocal() as db:
         user, _, _, run, task = _identity(db)
         operation = _operation(db, run, user)

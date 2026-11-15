@@ -383,9 +383,19 @@ class Worker:
         return guarded()
 
     def _v6_runtime_factory(
-        self, *, claim, run, execution, model_config, deadline, supervision, recorder
+        self,
+        *,
+        claim,
+        run,
+        conversation,
+        execution,
+        model_config,
+        deadline,
+        supervision,
+        recorder,
     ):
 
+        from ..execution.gateway import ToolGateway
         from ..providers.runner import run_model_turn
         from .sessions.ownership import SessionOwner
         from .sessions.runtime import SessionRuntime
@@ -411,6 +421,73 @@ class Worker:
 
             class Clients:
                 last_attempt_id = None
+
+                @staticmethod
+                def task_turn(conversation_state):
+                    from langgraph.checkpoint.memory import InMemorySaver
+
+                    from ..runs.budget import RunBudget
+                    from .task_graph import build_task_graph
+
+                    context = self._tool_context(claim, run, conversation, execution)
+
+                    def task_invocation(state):
+                        if state.get("run_id") != str(run.id):
+                            raise ProviderError("lease_lost")
+                        return SimpleNamespace(
+                            claim=claim,
+                            context=context,
+                            control=control,
+                            recorder=recorder,
+                            budget=RunBudget(
+                                self.Session, claim, model_config.limits, execution
+                            ),
+                            session_factory=self.Session,
+                            authorize_profile=authorize_current_profile,
+                        )
+
+                    task_graph = build_task_graph(
+                        InMemorySaver(),
+                        gateway_factory=lambda: ToolGateway(self.Session),
+                        invocation_factory=task_invocation,
+                    )
+                    messages = [
+                        {
+                            "role": entry.message.role,
+                            "content": entry.message.content,
+                        }
+                        for entry in conversation_state.entries
+                        if entry.message.role in {"user", "assistant"}
+                    ]
+                    with self.Session() as db:
+                        task_policy_revision = db.get(Run, run.id).tool_policy_revision
+                    result = task_graph.invoke(
+                        {
+                            "run_id": str(run.id),
+                            "conversation_id": str(run.conversation_id),
+                            "messages": messages,
+                            "model_configuration": run.model_configuration or "",
+                            "execution_configuration": execution.model_dump_json(),
+                            "tool_policy_revision": task_policy_revision,
+                        },
+                        config={
+                            "configurable": {
+                                "thread_id": f"{execution.session_id}:{run.id}:task"
+                            }
+                        },
+                        durability="sync",
+                    )
+                    Clients.last_attempt_id = recorder.last_attempt_id
+                    parked = result.get("parked")
+                    response = result.get("assistant_response")
+                    if parked and not response:
+                        response = "This task is waiting for your input."
+                    return {
+                        "assistant_response": response or "",
+                        "finish_reason": result.get("finish_reason", "stop"),
+                        "usage": result.get("usage"),
+                        "parked": parked,
+                    }
 
                 @staticmethod
                 def answer(request):
@@ -1317,6 +1394,7 @@ class Worker:
                     runtime_factory = self._v6_runtime_factory(
                         claim=claim,
                         run=run,
+                        conversation=conv,
                         execution=agent_execution,
                         model_config=snapshot,
                         deadline=deadline,
