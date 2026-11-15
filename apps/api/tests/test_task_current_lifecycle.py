@@ -228,6 +228,12 @@ def test_admitted_plan_persists_and_reloads_for_successor_membership():
         assert plan.steps[0].capability == capability
         save_plan(db, claim, plan, expected_revision=0, context=context)
         task = db.query(TaskRecord).filter_by(run_id=run.id).one()
+        from src.openship.runs.tasks.models import TaskRunBinding
+
+        assert (
+            db.query(TaskRunBinding).filter_by(run_id=run.id, task_id=task.id).one()
+            is not None
+        )
         origin_cycle = (
             db.query(TaskRepairCycle).filter_by(task_id=task.id, ordinal=1).one()
         )
@@ -1094,6 +1100,289 @@ def test_v6_plan_wait_resolves_from_current_task_membership():
             context=context,
         )
         assert result.status == "planned"
+
+
+def test_worker_recognizes_recovery_wait_for_successor_member():
+    from src.openship.runs.tasks.contracts import TaskRecoveryReport
+    from src.openship.runs.tasks.models import TaskDecisionRecord, TaskRunBinding
+    from src.openship.runs.worker import Worker
+
+    with TestSessionLocal() as db:
+        user, project, conversation, origin, _claim, _execution, context = _identity(db)
+        task = TaskRecord(
+            run_id=origin.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            initiator_id=user.id,
+            scope="conversation",
+            mode="auto",
+            graph_version=6,
+            current_revision=1,
+            status="waiting",
+            digest="a" * 64,
+            fence=2,
+            context_json="{}",
+            counters_json=TaskCounters().model_dump_json(),
+        )
+        db.add(task)
+        db.flush()
+        successor = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            session_id=context.session_id,
+            status="waiting_input",
+            kind="chat",
+            graph_version=6,
+            fence=2,
+        )
+        db.add(successor)
+        db.flush()
+        db.add(TaskRunBinding(task_id=task.id, run_id=successor.id))
+        db.add(
+            RunJob(
+                run_id=successor.id,
+                fence=2,
+                owner_id=None,
+                lease_until=None,
+            )
+        )
+        session = db.get(ConversationSession, context.session_id)
+        session.owner_run_id = successor.id
+        session.owner_fence = 1
+        report = TaskRecoveryReport(
+            plan_revision=1,
+            plan_digest="a" * 64,
+            step_id="inspect",
+            attempt=1,
+            explanation="The operation outcome is uncertain.",
+        )
+        report_digest = report.digest
+        db.add(
+            TaskDecisionRecord(
+                task_id=task.id,
+                run_id=successor.id,
+                request_id=uuid.uuid4(),
+                kind="recovery",
+                plan_revision=1,
+                expected_digest=report_digest,
+                state="open",
+                request_json=json.dumps(
+                    {
+                        "prompt": "Choose recovery",
+                        "recovery_report": report.model_dump(mode="json"),
+                    }
+                ),
+                actor_id=user.id,
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+        )
+        db.commit()
+        persisted_run = db.get(Run, successor.id)
+        persisted_job = db.query(RunJob).filter_by(run_id=successor.id).one()
+        persisted_session = db.get(ConversationSession, context.session_id)
+        assert (
+            persisted_run.status,
+            persisted_run.graph_version,
+            persisted_run.fence,
+            persisted_run.ended_at,
+            persisted_job.fence,
+            persisted_job.owner_id,
+            persisted_job.lease_until,
+            persisted_session.owner_run_id,
+            persisted_session.owner_fence,
+        ) == (
+            "waiting_input",
+            6,
+            2,
+            None,
+            2,
+            None,
+            None,
+            successor.id,
+            1,
+        )
+        assert (
+            db.query(TaskRunBinding).filter_by(run_id=successor.id).one().task_id
+            == task.id
+        )
+        assert task.status == "waiting"
+        stored = db.query(TaskDecisionRecord).filter_by(run_id=successor.id).one()
+        assert (
+            stored.expected_digest
+            == TaskRecoveryReport.model_validate_json(
+                json.dumps(json.loads(stored.request_json)["recovery_report"])
+            ).digest
+        )
+        worker = Worker.__new__(Worker)
+        worker.Session = TestSessionLocal
+        assert worker._v6_wait_commit_matches(successor.id, claimed_fence=1)
+        from src.openship.runs.tasks.decisions import expire_task_decisions
+
+        assert (
+            expire_task_decisions(db, now=datetime.now(UTC) + timedelta(hours=2)) == 1
+        )
+        assert db.get(Run, successor.id).status == "timed_out"
+        assert db.get(Run, origin.id).status == "running"
+
+
+def test_successor_member_wait_can_be_resumed():
+    from src.openship.runs.tasks.contracts import TaskDecisionCommand
+    from src.openship.runs.tasks.decisions import apply_decision, park_task_wait
+    from src.openship.runs.tasks.v6_state import bind_task_run
+
+    with TestSessionLocal() as db:
+        user, project, conversation, origin, _claim, execution, context = _identity(db)
+        plan = _plan_of(
+            {
+                "plan": {
+                    "intent": "Inspect.",
+                    "steps": [
+                        {
+                            "id": "inspect",
+                            "intent": "Inspect.",
+                            "depends_on": [],
+                            "capability": None,
+                            "profile_id": None,
+                            "expected_outputs": [],
+                            "completion_checks": ["result is correct"],
+                        }
+                    ],
+                }
+            },
+            execution,
+            TaskProgress(current_revision=0),
+        )
+        save_plan(db, _claim, plan, expected_revision=0, context=context)
+        task = db.query(TaskRecord).filter_by(run_id=origin.id).one()
+        cycle = db.query(TaskRepairCycle).filter_by(task_id=task.id, ordinal=1).one()
+        origin.status = "completed"
+        successor = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            session_id=context.session_id,
+            status="running",
+            kind="chat",
+            graph_version=6,
+            fence=1,
+        )
+        successor_execution = execution.model_copy(
+            update={
+                "task_context": execution.task_context.model_copy(
+                    update={"root_run_id": origin.id}
+                )
+            }
+        )
+        successor.execution_configuration = successor_execution.model_dump_json()
+        db.add(successor)
+        db.flush()
+        bind_task_run(db, task_id=task.id, run_id=successor.id)
+        lease = datetime.now(UTC) + timedelta(minutes=5)
+        db.add(
+            RunJob(
+                run_id=successor.id, fence=1, owner_id="successor", lease_until=lease
+            )
+        )
+        session = db.get(ConversationSession, context.session_id)
+        session.owner_run_id = successor.id
+        session.owner_fence = 1
+        claim = Claim(
+            run_id=successor.id,
+            fence=1,
+            lease_until=lease,
+            worker_id="successor",
+            user_id=user.id,
+        )
+        successor_context = TaskExecutionContext.from_admitted(
+            run_id=successor.id,
+            execution=successor_execution,
+            task_id=task.id,
+            plan_revision=plan.revision,
+            plan_digest=plan.digest,
+            cycle_id=cycle.id,
+            cycle_ordinal=cycle.ordinal,
+            cycle_total_attempts=cycle.total_attempts,
+        )
+        db.commit()
+        wait = park_task_wait(
+            db,
+            claim,
+            kind="plan_confirmation",
+            prompt="Approve this plan?",
+            now=datetime.now(UTC),
+            context=successor_context,
+        )
+        pending = wait.pending_decision
+        assert pending is not None
+        result = apply_decision(
+            db,
+            principal_id=user.id,
+            run_id=successor.id,
+            command=TaskDecisionCommand(
+                client_request_id=uuid.uuid4(),
+                request_id=pending.request_id,
+                plan_revision=plan.revision,
+                expected_digest=plan.digest,
+                action="confirm",
+            ),
+            now=datetime.now(UTC),
+            context=successor_context,
+        )
+        assert result.status == "planned"
+
+
+def test_owned_task_mutation_failure_preserves_pending_caller_work():
+    import src.openship.runs.tasks.state as task_state
+
+    with TestSessionLocal() as db:
+        _, project, _, run, claim, execution, context = _identity(db)
+        plan = _plan_of(
+            {
+                "plan": {
+                    "intent": "Inspect.",
+                    "steps": [
+                        {
+                            "id": "inspect",
+                            "intent": "Inspect.",
+                            "depends_on": [],
+                            "capability": None,
+                            "profile_id": None,
+                            "expected_outputs": [],
+                            "completion_checks": ["result is correct"],
+                        }
+                    ],
+                }
+            },
+            execution,
+            TaskProgress(current_revision=0),
+        )
+        save_plan(db, claim, plan, expected_revision=0, context=context)
+        task = db.query(TaskRecord).filter_by(run_id=run.id).one()
+        task_id = task.id
+        project_id = project.id
+        project_name = project.name
+        project.name = "pending caller edit"
+        revised = plan.model_copy(update={"revision": 2, "intent": "Inspect again."})
+
+        def fail_after_authority_write(*_args, **_kwargs):
+            raise RuntimeError("injected failure after authority write")
+
+        original_append_event = task_state.append_event
+        task_state.append_event = fail_after_authority_write
+        with pytest.raises(RuntimeError, match="injected failure"):
+            save_plan(
+                db,
+                claim,
+                revised,
+                expected_revision=1,
+                context=context,
+            )
+        task_state.append_event = original_append_event
+        assert project.name == "pending caller edit"
+        assert db.query(TaskRecord).filter_by(id=task.id).one().current_revision == 1
+        db.rollback()
+    with TestSessionLocal() as fresh:
+        assert fresh.get(Project, project_id).name == project_name
+        assert fresh.query(TaskRecord).filter_by(id=task_id).one().current_revision == 1
 
 
 def test_v6_transcript_and_attempt_rollback_as_one_owned_mutation():

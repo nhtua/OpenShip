@@ -21,6 +21,7 @@ from ...sandboxes.models import WorkflowSandbox
 from ...workspace.models import Project
 from ..models import ACTIVE_RUN_STATUSES, Run, RunJob
 from ..queue import Claim
+from ..sessions.models import ConversationSession
 from .clock import close_active_window
 from .contracts import (
     ExecutionConfigV5,
@@ -663,7 +664,7 @@ def park_task_wait(
     if not isinstance(claim, Claim) or claim.user_id is None:
         raise TaskStateError("invalid_claim", "a worker claim is required")
     identity = (
-        db.query(Run.conversation_id, Run.project_id)
+        db.query(Run.conversation_id, Run.project_id, Run.session_id)
         .filter_by(id=claim.run_id)
         .one_or_none()
     )
@@ -683,20 +684,21 @@ def park_task_wait(
         .populate_existing()
         .one_or_none()
     )
-    run = (
-        db.query(Run)
-        .filter_by(id=claim.run_id)
-        .with_for_update()
-        .populate_existing()
-        .one_or_none()
-    )
-    job = (
-        db.query(RunJob)
-        .filter_by(run_id=claim.run_id)
-        .with_for_update()
-        .populate_existing()
-        .one_or_none()
-    )
+    session = None
+    if context is not None and context.graph_version == 6:
+        session = (
+            db.query(ConversationSession)
+            .filter_by(
+                id=context.session_id,
+                conversation_id=identity.conversation_id,
+                project_id=identity.project_id,
+            )
+            .with_for_update()
+            .populate_existing()
+            .one_or_none()
+        )
+    run = db.query(Run).filter_by(id=claim.run_id).one_or_none()
+    job = db.query(RunJob).filter_by(run_id=claim.run_id).one_or_none()
     if context is not None and context.graph_version == 6:
         binding = db.query(TaskRunBinding).filter_by(run_id=claim.run_id).one_or_none()
         task_query = db.query(TaskRecord).filter(
@@ -705,12 +707,10 @@ def park_task_wait(
         )
     else:
         task_query = db.query(TaskRecord).filter_by(run_id=claim.run_id)
-    task = task_query.with_for_update().populate_existing().one_or_none()
+    task = task_query.one_or_none()
     decision = (
         db.query(TaskDecisionRecord)
         .filter_by(run_id=claim.run_id, state="open")
-        .with_for_update()
-        .populate_existing()
         .one_or_none()
     )
     if (
@@ -721,6 +721,8 @@ def park_task_wait(
         or run.conversation_id != conversation.id
     ):
         raise TaskStateError("claim_scope", "the claim scope is invalid")
+    if context is not None and context.graph_version == 6 and session is None:
+        raise TaskStateError("session_scope", "the conversation session is missing")
     request = {"prompt": prompt}
     if run is not None and run.execution_configuration:
         request["execution_digest"] = _execution_digest(run)
@@ -755,6 +757,15 @@ def park_task_wait(
 
     state = _claim_state(db, claim, context)
     run, job, task = state.run, state.job, state.task
+    decision = (
+        db.query(TaskDecisionRecord)
+        .filter_by(run_id=claim.run_id, state="open")
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if decision is not None:
+        raise TaskStateError("decision_conflict", "another decision is already open")
     lease = job.lease_until
     if lease is not None and lease.tzinfo is None:
         lease = lease.replace(tzinfo=UTC)
@@ -991,7 +1002,12 @@ def expire_task_decisions(db: Session, *, now: datetime, batch_size: int = 100) 
         raise ValueError("an aware timestamp and positive batch size are required")
     now = now.astimezone(UTC)
     candidates = (
-        db.query(TaskDecisionRecord.id, Run.conversation_id, Run.project_id)
+        db.query(
+            TaskDecisionRecord.id,
+            Run.conversation_id,
+            Run.project_id,
+            Run.session_id,
+        )
         .join(Run, Run.id == TaskDecisionRecord.run_id)
         .filter(
             TaskDecisionRecord.state == "open", TaskDecisionRecord.expires_at <= now
@@ -1001,7 +1017,7 @@ def expire_task_decisions(db: Session, *, now: datetime, batch_size: int = 100) 
         .all()
     )
     expired = 0
-    for decision_id, conversation_id, project_id in candidates:
+    for decision_id, conversation_id, project_id, session_id in candidates:
         conversation = (
             db.query(Conversation)
             .filter_by(id=conversation_id)
@@ -1016,6 +1032,10 @@ def expire_task_decisions(db: Session, *, now: datetime, batch_size: int = 100) 
             .populate_existing()
             .one_or_none()
         )
+        if session_id is not None:
+            db.query(ConversationSession).filter_by(
+                id=session_id
+            ).with_for_update().populate_existing().one_or_none()
         identity = (
             db.query(TaskDecisionRecord.run_id).filter_by(id=decision_id).one_or_none()
         )
@@ -1035,13 +1055,15 @@ def expire_task_decisions(db: Session, *, now: datetime, batch_size: int = 100) 
             .populate_existing()
             .one_or_none()
         )
-        task = (
-            db.query(TaskRecord)
-            .filter_by(run_id=identity.run_id)
-            .with_for_update()
-            .populate_existing()
-            .one_or_none()
+        binding = (
+            db.query(TaskRunBinding).filter_by(run_id=identity.run_id).one_or_none()
         )
+        task_query = (
+            db.query(TaskRecord).filter_by(id=binding.task_id)
+            if binding is not None
+            else db.query(TaskRecord).filter_by(run_id=identity.run_id)
+        )
+        task = task_query.with_for_update().populate_existing().one_or_none()
         decision = (
             db.query(TaskDecisionRecord)
             .filter_by(id=decision_id)

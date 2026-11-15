@@ -593,7 +593,7 @@ class Worker:
         the released claim.
         """
         from .sessions.models import ConversationSession
-        from .tasks.models import TaskDecisionRecord, TaskRecord
+        from .tasks.models import TaskDecisionRecord, TaskRecord, TaskRunBinding
 
         with self.Session() as db:
             run = db.get(Run, run_id)
@@ -617,25 +617,41 @@ class Worker:
                 or session.owner_fence != claimed_fence
             ):
                 return False
+            binding = db.query(TaskRunBinding).filter_by(run_id=run.id).one_or_none()
             task = (
                 db.query(TaskRecord)
-                .filter_by(run_id=run.id, graph_version=6)
+                .filter_by(id=binding.task_id, graph_version=6)
                 .one_or_none()
+                if binding is not None
+                else None
             )
             if task is None or task.status != "waiting":
                 return False
-            return (
-                db.query(TaskDecisionRecord.id)
+            decision = (
+                db.query(TaskDecisionRecord)
                 .filter(
                     TaskDecisionRecord.task_id == task.id,
                     TaskDecisionRecord.run_id == run.id,
                     TaskDecisionRecord.state == "open",
                     TaskDecisionRecord.plan_revision == task.current_revision,
-                    TaskDecisionRecord.expected_digest == task.digest,
                 )
                 .one_or_none()
-                is not None
             )
+            if decision is None:
+                return False
+            if decision.kind == "recovery":
+                from .tasks.contracts import TaskRecoveryReport
+
+                try:
+                    recovery_report = TaskRecoveryReport.model_validate_json(
+                        json.dumps(
+                            json.loads(decision.request_json)["recovery_report"]
+                        )
+                    )
+                except (KeyError, TypeError, ValueError):
+                    return False
+                return decision.expected_digest == recovery_report.digest
+            return decision.expected_digest == task.digest
 
     def _park_v6_interrupt(self, db, *, claim, run, session) -> None:
         """Durably park the interrupted episode and release its session writer."""

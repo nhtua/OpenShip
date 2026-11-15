@@ -781,6 +781,10 @@ def _save_plan(
         )
         db.add(task)
         db.flush()
+        if task.graph_version == 6:
+            from .v6_state import bind_task_run
+
+            bind_task_run(db, task_id=task.id, run_id=state.run.id)
     else:
         existing = (
             db.query(TaskPlanRecord)
