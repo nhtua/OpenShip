@@ -250,6 +250,9 @@ those, each focused regression passed:
   — **1 passed**; fabricated noninitial grants are now refused.
 - `uv run pytest -q tests/test_task_state.py::test_plan_state_rolls_back_with_its_public_event`
   — **1 passed**; v5 remains caller-committed.
+- The normal commit-hook API test lane then passed in all four shards, along
+  with API Ruff and the staged-secret scan. Its configured pytest marker
+  excludes PostgreSQL, live-provider, full-stack, and JetStream tests.
 
 ### Residual gaps
 
