@@ -199,3 +199,70 @@ Commands ran from `apps/api`.
   concurrent insert/downgrade contention result is claimed.
 - The full credential-free lane excludes PostgreSQL tests; the separate
   disposable-schema migration run above covers PostgreSQL trigger behavior.
+
+## Review fix round 3 (base `2808bac`)
+
+Findings 9 and 10 are addressed; findings 5–8 remain intact. To distinguish a
+valid artifact that never had a producer run from a producer pin cleared by
+`ON DELETE SET NULL`, `TaskInputBinding` now persists immutable
+`producer_run_required`. Migration 045 derives it from existing producer pins
+and does not infer a producer for legacy NULLs. Both dialects permit the
+producer-id-to-NULL transition while rejecting replacement/restoration; the
+required marker remains true through the cascade. Replay refuses that
+incomplete binding with `task_input_producer_missing`. Replay also compares the
+stored producer id and required marker with the currently derived artifact
+provenance before returning a binding.
+
+### Authority consumer audit
+
+`rg -n "TaskInputBinding|task_input_bindings|task_inputs" apps/api/src/openship`
+found one authority consumer: `apps/api/src/openship/runs/tasks/inputs.py`,
+`bind_task_input` (existing-binding replay and creation). Replay explicitly
+rejects `producer_run_required=True` with a NULL producer; new bindings derive
+the marker from the current artifact producer. There are no other model/table
+consumers in `apps/api/src/openship`. `TaskInputBinding.artifact` only materializes
+the artifact reference and is not an authorization decision. A provenance-free
+artifact has `producer_run_required=False` and remains distinguishable from a
+deleted producer pin; it does not claim an absent producer as authority.
+
+### Exact RED / GREEN commands and results
+
+Commands ran from `apps/api`.
+
+- **RED — producer replay identity:**
+  `uv run pytest -q tests/test_task_input_bindings.py::test_changed_artifact_producer_refuses_binding_replay`
+  — failed because replay returned despite changed provenance.
+- **RED — deletion's SET NULL transition with SQLite FK enforcement enabled:**
+  `uv run pytest -q tests/test_task_input_bindings.py::test_deleting_input_producer_invalidates_binding_authority`
+  — failed with `task input authority pins are immutable` during producer
+  deletion.
+- **GREEN — producer replay and deletion behavior:**
+  `uv run pytest -q tests/test_task_input_bindings.py -k 'changed_artifact_producer or deleting_input_producer or complete_binding_identity or incomplete_legacy or identity_noop'`
+  — 18 passed.
+- **GREEN — PostgreSQL migration and cascade trigger coverage:**
+  `TEST_POSTGRES_URL="$AUTHORIZED_DISPOSABLE_POSTGRES_URL" uv run pytest -q tests/test_task_input_authority_migration.py`
+  — 7 passed in uniquely owned schemas. The test covers producer deletion,
+  NULL-pin incompleteness, refused different/restore values, and allowed no-op.
+- **GREEN — SQLite one-sided transition regressions:**
+  `uv run pytest -q tests/test_task_input_authority_migration.py -k sqlite_planning044`
+  — 2 passed.
+- **Focused binding suite:**
+  `uv run pytest -q tests/test_task_input_bindings.py`
+  — 56 passed.
+- **Full credential-free API lane, final run:**
+  `uv run python scripts/run_selected_tests.py --full-lane`
+  — 2,499 passed, 1 skipped, 0 failed across eight shards (203.1 seconds).
+- **Lint:**
+  `uv run ruff check src/openship/runs/tasks/models.py src/openship/runs/tasks/inputs.py alembic/versions/045_task_input_authority.py tests/test_task_input_bindings.py tests/test_task_run_bindings.py tests/test_task_input_authority_migration.py`
+  — passed.
+
+The first two full-lane runs exposed SQLite fixture issues: connection-local
+foreign-key enforcement was not retained across pool checkouts, and the initial
+listener leaked FK enforcement into a neighboring test. The deletion regression
+now scopes checkout/checkin PRAGMA listeners and removes them in cleanup. The
+final full-lane result above is after that correction.
+
+### Remaining gaps
+
+- PostgreSQL contention qualification remains **open under Task 8E**; deletion
+  and trigger behavior do not qualify concurrent insert/downgrade contention.

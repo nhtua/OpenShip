@@ -341,12 +341,19 @@ def bind_task_input(
         .first()
     )
     if existing is not None:
+        if existing.producer_run_required and existing.producer_run_id is None:
+            raise _refused(
+                "task_input_producer_missing",
+                "The task input's required producer run no longer exists",
+            )
         if (
             existing.artifact_sha256 != artifact.sha256
             or existing.plan_id != current_plan.id
             or existing.plan_digest != current_plan.digest
             or existing.session_id != current_session.id
             or existing.session_epoch != current_session.epoch
+            or existing.producer_run_id != producer_run_id
+            or existing.producer_run_required != (producer_run_id is not None)
         ):
             raise _refused(
                 "task_input_authority_changed",
@@ -372,6 +379,7 @@ def bind_task_input(
         step_id=step_id,
         artifact_id=artifact.id,
         producer_run_id=producer_run_id,
+        producer_run_required=producer_run_id is not None,
         purpose=purpose,
         artifact_sha256=artifact.sha256,
         artifact_size_bytes=artifact.size_bytes,

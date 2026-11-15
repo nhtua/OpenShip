@@ -212,6 +212,7 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
         )
         connection.execute(text("INSERT INTO alembic_version VALUES ('planning044')"))
         connection.execute(text("CREATE TABLE task_plans (id UUID PRIMARY KEY)"))
+        connection.execute(text("CREATE TABLE runs (id UUID PRIMARY KEY)"))
         connection.execute(
             text("CREATE TABLE conversation_sessions (id UUID PRIMARY KEY)")
         )
@@ -220,7 +221,8 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
                 "CREATE TABLE task_input_bindings ("
                 "id UUID PRIMARY KEY, task_id UUID NOT NULL, plan_revision INTEGER NOT NULL, "
                 "step_id VARCHAR(64) NOT NULL, artifact_id UUID NOT NULL, "
-                "producer_run_id UUID, purpose VARCHAR(64) NOT NULL, "
+                "producer_run_id UUID REFERENCES runs(id) ON DELETE SET NULL, "
+                "purpose VARCHAR(64) NOT NULL, "
                 "artifact_sha256 VARCHAR(64) NOT NULL, artifact_size_bytes INTEGER, "
                 "artifact_media_type VARCHAR(127))"
             )
@@ -250,7 +252,12 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
             {"id": legacy_id},
         ).one() == (None, None, None, None, None, None)
         plan_id, session_id = uuid.uuid4(), uuid.uuid4()
+        producer_id, alternate_producer_id = uuid.uuid4(), uuid.uuid4()
         connection.execute(text("INSERT INTO task_plans VALUES (:id)"), {"id": plan_id})
+        connection.execute(text("INSERT INTO runs VALUES (:id)"), {"id": producer_id})
+        connection.execute(
+            text("INSERT INTO runs VALUES (:id)"), {"id": alternate_producer_id}
+        )
         connection.execute(
             text("INSERT INTO conversation_sessions VALUES (:id)"), {"id": session_id}
         )
@@ -259,10 +266,10 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
             text(
                 "INSERT INTO task_input_bindings "
                 "(id, task_id, plan_revision, plan_id, plan_digest, session_id, "
-                "session_epoch, step_id, artifact_id, purpose, artifact_sha256, "
-                "artifact_size_bytes, artifact_media_type) VALUES "
-                "(:id, :task, 1, :plan, :digest, :session, 1, 'pinned', :artifact, "
-                "'data', :hash, 0, 'text/plain')"
+                "session_epoch, step_id, artifact_id, producer_run_id, purpose, artifact_sha256, "
+                "artifact_size_bytes, artifact_media_type, producer_run_required) VALUES "
+                "(:id, :task, 1, :plan, :digest, :session, 1, 'pinned', :artifact, :producer, "
+                "'data', :hash, 0, 'text/plain', true)"
             ),
             {
                 "id": pinned_id,
@@ -271,6 +278,7 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
                 "digest": "b" * 64,
                 "session": session_id,
                 "artifact": uuid.uuid4(),
+                "producer": producer_id,
                 "hash": "c" * 64,
             },
         )
@@ -286,12 +294,6 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
                 ),
                 {"digest": "d" * 64, "id": pinned_id},
             )
-        connection.execute(
-            text(
-                "UPDATE task_input_bindings SET producer_run_id=producer_run_id WHERE id=:id"
-            ),
-            {"id": pinned_id},
-        )
         with (
             pytest.raises(
                 SQLAlchemyError,
@@ -303,8 +305,32 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
                 text(
                     "UPDATE task_input_bindings SET producer_run_id=:producer WHERE id=:id"
                 ),
-                {"producer": uuid.uuid4(), "id": pinned_id},
+                {"producer": alternate_producer_id, "id": pinned_id},
             )
+        connection.execute(text("DELETE FROM runs WHERE id=:id"), {"id": producer_id})
+        assert connection.execute(
+            text("SELECT producer_run_id, producer_run_required FROM task_input_bindings WHERE id=:id"),
+            {"id": pinned_id},
+        ).one() == (None, True)
+        with (
+            pytest.raises(
+                SQLAlchemyError,
+                match="task input authority pins are immutable",
+            ),
+            connection.begin_nested(),
+        ):
+            connection.execute(
+                text(
+                    "UPDATE task_input_bindings SET producer_run_id=:producer WHERE id=:id"
+                ),
+                {"producer": alternate_producer_id, "id": pinned_id},
+            )
+        connection.execute(
+            text(
+                "UPDATE task_input_bindings SET producer_run_id=producer_run_id WHERE id=:id"
+            ),
+            {"id": pinned_id},
+        )
     downgraded = _run_alembic(api_root, tmp_path, url, "downgrade", "planning044")
     assert downgraded.returncode != 0
     assert "cannot downgrade while task input authority pins exist" in downgraded.stderr

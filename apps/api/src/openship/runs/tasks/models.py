@@ -15,6 +15,7 @@ import uuid
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
     DateTime,
@@ -431,6 +432,9 @@ class TaskInputBinding(Base):
     artifact_id = Column(UUID(as_uuid=True), nullable=False)
     producer_run_id = Column(
         UUID(as_uuid=True), ForeignKey("runs.id", ondelete="SET NULL"), nullable=True
+    )
+    producer_run_required = Column(
+        Boolean, nullable=False, default=False, server_default=text("false")
     )
     purpose = Column(String(64), nullable=False)
     artifact_sha256 = Column(String(64), nullable=False)

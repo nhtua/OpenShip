@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import delete, func, insert, update
+from sqlalchemy import delete, event, func, insert, update
 from sqlalchemy.exc import IntegrityError
 
 from src.openship.artifacts.contracts import ArtifactRef
@@ -164,6 +164,159 @@ def test_prior_run_workspace_read_can_bind_exact_file(tmp_path, monkeypatch):
             assert stream.read() == content
     finally:
         lane.db.close()
+
+
+def test_changed_artifact_producer_refuses_binding_replay(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        original_producer = _prior_run(lane)
+        replacement_producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"producer replay")
+        artifact.originating_run_id = original_producer.id
+        lane.db.commit()
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ref,
+            purpose="data",
+        )
+        lane.db.commit()
+        artifact.originating_run_id = replacement_producer.id
+        lane.db.commit()
+
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+
+        assert refused.value.detail["error"]["code"] == "task_input_authority_changed"
+        lane.db.expire_all()
+        persisted = lane.db.get(TaskInputBinding, binding.id)
+        assert persisted.producer_run_id == original_producer.id
+    finally:
+        lane.db.close()
+
+
+def test_deleting_input_producer_invalidates_binding_authority(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    engine = lane.db.get_bind()
+
+    def set_sqlite_foreign_keys(connection, _record, _proxy=None):
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    def clear_sqlite_foreign_keys(connection, _record):
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=OFF")
+        cursor.close()
+
+    try:
+        task = _v6_task(lane, monkeypatch)
+        event.listen(engine, "checkout", set_sqlite_foreign_keys)
+        event.listen(engine, "checkin", clear_sqlite_foreign_keys)
+        lane.db.connection().exec_driver_sql("PRAGMA foreign_keys=ON")
+        assert lane.db.connection().exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        producer = _prior_run(lane)
+        producer_id = producer.id
+        replacement = _prior_run(lane)
+        artifact = lane.store_artifact(b"deleted producer")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ref,
+            purpose="data",
+        )
+        lane.db.commit()
+        assert binding.producer_run_id == producer.id
+        assert binding.producer_run_required is True
+        with (
+            pytest.raises(
+                IntegrityError, match="task input authority pins are immutable"
+            ),
+            lane.db.begin_nested(),
+        ):
+            lane.db.execute(
+                update(TaskInputBinding)
+                .where(TaskInputBinding.id == binding.id)
+                .values(producer_run_id=replacement.id)
+            )
+
+        fk_rows = lane.db.connection().exec_driver_sql(
+            "PRAGMA foreign_key_list(task_input_bindings)"
+        ).all()
+        assert any(
+            row[2] == "runs"
+            and row[3] == "producer_run_id"
+            and row[6].upper() == "SET NULL"
+            for row in fk_rows
+        )
+        assert lane.db.connection().exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        lane.db.delete(producer)
+        lane.db.commit()
+        assert lane.db.get(Run, producer_id) is None
+
+        lane.db.expire_all()
+        persisted = lane.db.get(TaskInputBinding, binding.id)
+        assert persisted.producer_run_id is None
+        assert persisted.producer_run_required is True
+        with (
+            pytest.raises(
+                IntegrityError, match="task input authority pins are immutable"
+            ),
+            lane.db.begin_nested(),
+        ):
+            lane.db.execute(
+                update(TaskInputBinding)
+                .where(TaskInputBinding.id == binding.id)
+                .values(producer_run_id=producer_id)
+            )
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+        assert refused.value.detail["error"]["code"] == "task_input_producer_missing"
+        assert (
+            refused.value.detail["error"]["message"]
+            == "The task input's required producer run no longer exists"
+        )
+    finally:
+        lane.db.close()
+        event.remove(engine, "checkout", set_sqlite_foreign_keys)
+        event.remove(engine, "checkin", clear_sqlite_foreign_keys)
 
 
 def test_listing_name_grants_no_input_or_source_authority(tmp_path, monkeypatch):
@@ -1244,6 +1397,7 @@ def test_persisted_authority_pins_cannot_be_mutated(tmp_path, monkeypatch):
         ("artifact_size_bytes", 999),
         ("artifact_media_type", "application/json"),
         ("producer_run_id", uuid.uuid4()),
+        ("producer_run_required", True),
         ("purpose", "other"),
     ],
 )
