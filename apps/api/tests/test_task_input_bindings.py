@@ -179,8 +179,33 @@ def test_prior_run_workspace_read_can_bind_exact_file(tmp_path, monkeypatch):
         assert missing_step.value.detail["error"]["code"] == (
             "task_input_authority_unavailable"
         )
+        assert "current task step" in missing_step.value.detail["error"]["message"]
         with lane.store.open_verified(artifact) as stream:
             assert stream.read() == content
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.parametrize("graph_version", [1, 2, 3, 4, 5, 6])
+def test_resolve_chat_inputs_keeps_submission_pins_across_graph_versions(
+    tmp_path, graph_version
+):
+    lane = Lane(tmp_path)
+    try:
+        lane.run.graph_version = graph_version
+        artifact = lane.store_artifact(b"submission-pinned input")
+        reference = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        assert resolve_chat_inputs(
+            lane.db,
+            claim=lane.claim,
+            requested_ids=(artifact.id,),
+            selected=(reference,),
+        ) == (reference,)
     finally:
         lane.db.close()
 

@@ -753,30 +753,46 @@ def _tool_chat_execution(
         ref.id in {"aws_read_catalog", "aws_read"} for ref in refs
     )
     if task_context is not None:
-        # v5 pins the same authority set plus the task context and the exact
-        # sandbox profile snapshot. Task-specific model/loop budgets arrive
-        # with Task 9; this admission does not invent them.
+        # Pin the effective task ceilings into the snapshot rather than leaving
+        # generic LoopLimits defaults that look stricter than task authority.
         catalog = runtime_catalog()
-        return (
-            ExecutionConfigV5(
-                allowed_capabilities=tuple(refs),
-                selected_artifacts=artifact_refs,
-                connector_refs=tuple(connector_refs),
-                credential_binding_refs=tuple(binding_refs),
-                preferred_search_kind=preferred_search_kind,
-                aws_read_catalog_digest=load_aws_read_catalog().digest,
-                loop_limits=LoopLimits(
-                    deadline_seconds=min(
-                        settings.workflow_run_timeout_seconds,
-                        int(model_config.limits.run_timeout_seconds),
-                    )
-                ),
-                task_context=task_context,
-                profile_catalog=catalog,
-                profile_catalog_digest=catalog_digest(catalog),
-            ),
-            policy.revision,
+        from .tasks.clock import effective_loop_limits
+        from .tasks.contracts import TaskLimits
+
+        base_deadline = min(
+            settings.workflow_run_timeout_seconds,
+            int(model_config.limits.run_timeout_seconds),
         )
+        execution = ExecutionConfigV5(
+            allowed_capabilities=tuple(refs),
+            selected_artifacts=artifact_refs,
+            connector_refs=tuple(connector_refs),
+            credential_binding_refs=tuple(binding_refs),
+            preferred_search_kind=preferred_search_kind,
+            aws_read_catalog_digest=load_aws_read_catalog().digest,
+            loop_limits=LoopLimits(deadline_seconds=base_deadline),
+            task_context=task_context,
+            profile_catalog=catalog,
+            profile_catalog_digest=catalog_digest(catalog),
+            task_limits=TaskLimits(),
+        )
+        effective = effective_loop_limits(
+            execution, profile_limits=model_config.limits
+        )
+        return execution.model_copy(
+            update={
+                "loop_limits": LoopLimits(
+                    deadline_seconds=base_deadline,
+                    max_tool_calls=effective.max_tool_calls,
+                    max_model_turns=effective.max_model_turns,
+                    max_generation_attempts=effective.max_generation_attempts,
+                    max_output_tokens_per_request=(
+                        effective.max_output_tokens_per_request
+                    ),
+                    max_total_output_tokens=effective.max_total_output_tokens,
+                )
+            }
+        ), policy.revision
     if has_aws_discovery:
         loop_limits = LoopLimits(
             deadline_seconds=min(

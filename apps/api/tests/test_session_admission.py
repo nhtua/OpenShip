@@ -378,6 +378,199 @@ def test_session_entry_sequence_is_independent_of_inbox_frontier():
         assert next_run.session_id == session.id
 
 
+@pytest.mark.parametrize(
+    ("strict_field", "strict_value"),
+    [
+        (None, None),
+        ("max_tool_calls", 1),
+        ("max_model_turns", 2),
+        ("max_generation_attempts", 1),
+        ("max_output_tokens_per_request", 512),
+        ("max_total_output_tokens", 1024),
+        ("deadline_seconds", 60),
+        ("profile_limits", {"max_attempts": 1, "max_output_tokens": 512}),
+    ],
+)
+def test_tool_enabled_inbox_admits_effective_task_limits(
+    monkeypatch, strict_field, strict_value
+):
+    import json
+
+    from src.openship.capabilities.contracts import decode_execution_config
+    from src.openship.config import Settings, settings
+    from src.openship.providers.registry import load_profiles
+    from src.openship.runs import service
+    from src.openship.runs.inbox.models import ConversationInboxEntry
+    from src.openship.runs.models import Run
+    from src.openship.runs.sessions.admission import admit_session_input
+    from src.openship.runs.tasks.clock import effective_loop_limits
+    from tests.conftest import profile_spec
+
+    profile = profile_spec("admission_tool")
+    profile["capabilities"]["tool_calls"] = True
+    if strict_field == "profile_limits":
+        profile["limits"] = strict_value
+    selected_model = load_profiles(
+        Settings(
+            _env_file=None,
+            model_profiles_json=json.dumps([profile]),
+            model_default_profile_id="admission_tool",
+        )
+    ).pin_selection(None)
+    monkeypatch.setattr(
+        service, "_resolve_task_selection", lambda *_args: selected_model
+    )
+    if strict_field not in (None, "profile_limits"):
+        original_resolve = service._tool_chat_execution
+
+        def resolve_with_stricter_snapshot(*args, **kwargs):
+            resolved, revision = original_resolve(*args, **kwargs)
+            limits = resolved.loop_limits.model_copy(
+                update={strict_field: strict_value}
+            )
+            return resolved.model_copy(update={"loop_limits": limits}), revision
+
+        monkeypatch.setattr(
+            service, "_tool_chat_execution", resolve_with_stricter_snapshot
+        )
+
+    with TestSessionLocal() as db:
+        user, _, conversation, prior_run, _, session = _v6_identity(db)
+        prior_run.status = "completed"
+        message = Message(
+            conversation_id=conversation.id, role="user", content="Use a task."
+        )
+        db.add(message)
+        db.flush()
+        db.add(ConversationInboxEntry(
+            conversation_id=conversation.id,
+            message_id=message.id,
+            client_request_id=f"task-{uuid.uuid4()}",
+            request_digest="a" * 64,
+            sequence=1,
+            disposition="queued",
+            status="queued",
+            request_json=json.dumps({
+                "enable_tools": True,
+                "agent_mode": "auto",
+                "artifact_ids": [],
+                "connector_selections": {},
+            }),
+        ))
+        db.commit()
+
+        run = admit_session_input(
+            db, user_id=user.id, conversation_id=conversation.id,
+            message_id=message.id, through_sequence=1,
+        )
+        db.commit()
+
+        reloaded = db.get(Run, run.id)
+        execution = decode_execution_config(reloaded.execution_configuration)
+        effective = effective_loop_limits(execution)
+        assert execution.session_id == session.id
+        expected = {
+            "max_tool_calls": 16,
+            "max_model_turns": 20,
+            "max_generation_attempts": 3,
+            "max_output_tokens_per_request": 4000,
+            "max_total_output_tokens": 48000,
+            "deadline_seconds": min(
+                settings.workflow_run_timeout_seconds,
+                int(selected_model.limits.run_timeout_seconds),
+            ),
+        }
+        if strict_field == "profile_limits":
+            expected["max_generation_attempts"] = 1
+            expected["max_output_tokens_per_request"] = 512
+        assert execution.episode_limits.max_tool_calls == 16
+        assert execution.episode_limits.max_model_turns == 20
+        assert execution.episode_limits.max_generation_attempts == expected[
+            "max_generation_attempts"
+        ]
+        assert execution.episode_limits.max_output_tokens == 48_000
+        if strict_field not in (None, "profile_limits"):
+            expected[strict_field] = min(expected[strict_field], strict_value)
+        for field, value in expected.items():
+            assert getattr(execution.loop_limits, field) == value
+            if field != "deadline_seconds":
+                assert getattr(effective, field) == value
+
+
+def test_tool_enabled_admission_refuses_valid_zero_task_tool_call_ceiling(
+    monkeypatch,
+):
+    import json
+
+    from src.openship.config import Settings
+    from src.openship.providers.registry import load_profiles
+    from src.openship.runs import service
+    from src.openship.runs.inbox.models import ConversationInboxEntry
+    from src.openship.runs.sessions.admission import (
+        SessionAdmissionError,
+        admit_session_input,
+    )
+    from tests.conftest import profile_spec
+
+    profile = profile_spec("zero_tool_admission")
+    profile["capabilities"]["tool_calls"] = True
+    selected = load_profiles(
+        Settings(
+            _env_file=None,
+            model_profiles_json=json.dumps([profile]),
+            model_default_profile_id="zero_tool_admission",
+        )
+    ).pin_selection(None)
+    monkeypatch.setattr(service, "_resolve_task_selection", lambda *_args: selected)
+    original = service._tool_chat_execution
+
+    def resolve_zero_tool_ceiling(*args, **kwargs):
+        resolved, revision = original(*args, **kwargs)
+        task_limits = resolved.task_limits.model_copy(
+            update={"max_tool_calls": 0}
+        )
+        return resolved.model_copy(update={"task_limits": task_limits}), revision
+
+    monkeypatch.setattr(service, "_tool_chat_execution", resolve_zero_tool_ceiling)
+
+    with TestSessionLocal() as db:
+        user, _, conversation, prior_run, _, _ = _v6_identity(db)
+        prior_run.status = "completed"
+        message = Message(
+            conversation_id=conversation.id, role="user", content="Use a task."
+        )
+        db.add(message)
+        db.flush()
+        db.add(
+            ConversationInboxEntry(
+                conversation_id=conversation.id,
+                message_id=message.id,
+                client_request_id=f"zero-{uuid.uuid4()}",
+                request_digest="c" * 64,
+                sequence=1,
+                disposition="queued",
+                status="queued",
+                request_json=json.dumps(
+                    {
+                        "enable_tools": True,
+                        "agent_mode": "auto",
+                        "artifact_ids": [],
+                        "connector_selections": {},
+                    }
+                ),
+            )
+        )
+        db.commit()
+        with pytest.raises(SessionAdmissionError, match="zero tool calls"):
+            admit_session_input(
+                db,
+                user_id=user.id,
+                conversation_id=conversation.id,
+                message_id=message.id,
+                through_sequence=1,
+            )
+
+
 def test_promotion_records_session_admission_refusal(monkeypatch):
     import json
 

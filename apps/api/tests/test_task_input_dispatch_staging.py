@@ -20,7 +20,14 @@ def test_admission_preserves_effective_task_limits_above_loop_defaults():
         max_output_tokens_per_request=4000,
         max_total_output_tokens=48000,
     )
-    admitted = _admitted_v6_loop_limits(high, deadline_seconds=900)
+    resolved = LoopLimits(
+        deadline_seconds=900, max_tool_calls=16, max_model_turns=20,
+        max_generation_attempts=24, max_output_tokens_per_request=4000,
+        max_total_output_tokens=48000,
+    )
+    admitted = _admitted_v6_loop_limits(
+        high, resolved, deadline_seconds=900
+    )
     assert admitted.max_tool_calls == high.max_tool_calls
     assert admitted.max_model_turns == high.max_model_turns
     assert admitted.max_generation_attempts == high.max_generation_attempts
@@ -37,7 +44,14 @@ def test_admission_does_not_widen_effective_limits_below_task_defaults():
         max_output_tokens_per_request=1000,
         max_total_output_tokens=2000,
     )
-    admitted = _admitted_v6_loop_limits(low, deadline_seconds=90)
+    resolved = LoopLimits(
+        deadline_seconds=90, max_tool_calls=1, max_model_turns=2,
+        max_generation_attempts=2, max_output_tokens_per_request=1000,
+        max_total_output_tokens=2000,
+    )
+    admitted = _admitted_v6_loop_limits(
+        low, resolved, deadline_seconds=90
+    )
     assert admitted.max_tool_calls == low.max_tool_calls
     assert admitted.max_model_turns == low.max_model_turns
     assert admitted.max_generation_attempts == low.max_generation_attempts
@@ -46,16 +60,36 @@ def test_admission_does_not_widen_effective_limits_below_task_defaults():
     assert admitted.deadline_seconds == 90
 
 
+@pytest.mark.parametrize(
+    ("field", "strict"),
+    [
+        ("max_tool_calls", 1),
+        ("max_model_turns", 2),
+        ("max_generation_attempts", 1),
+        ("max_output_tokens_per_request", 512),
+        ("max_total_output_tokens", 1024),
+        ("deadline_seconds", 60),
+    ],
+)
+def test_admission_preserves_each_stricter_resolved_ceiling(field, strict):
+    effective = TaskLimits()
+    resolved = LoopLimits().model_copy(update={field: strict})
+    admitted = _admitted_v6_loop_limits(
+        effective, resolved, deadline_seconds=LoopLimits().deadline_seconds
+    )
+    assert getattr(admitted, field) == strict
+
+
 def test_operation_input_pin_is_immutable_and_carries_exact_authority():
     pin = OperationInputPin(
         binding_id=uuid.uuid4(),
         task_id=uuid.uuid4(),
         plan_id=uuid.uuid4(),
         plan_digest="a" * 64,
-        plan_revision=2,
+        plan_revision=1_000_001,
         step_id="consume",
         session_id=uuid.uuid4(),
-        session_epoch=3,
+        session_epoch=1_000_001,
         artifact=ArtifactRef(
             id=uuid.uuid4(), sha256="b" * 64, size_bytes=4, media_type="text/plain"
         ),

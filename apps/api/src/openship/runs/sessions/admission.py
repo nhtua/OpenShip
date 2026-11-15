@@ -27,17 +27,24 @@ class SessionAdmissionError(RuntimeError):
     """Admission or ownership changed before its transaction could commit."""
 
 
-def _admitted_v6_loop_limits(effective, *, deadline_seconds):
-    """Carry effective task limits, narrowed by the selected model resolution."""
+def _admitted_v6_loop_limits(effective, resolved, *, deadline_seconds):
+    """Intersect effective task ceilings with truthful resolved snapshot caps."""
     from ...capabilities.contracts import LoopLimits
 
     return LoopLimits(
-        deadline_seconds=deadline_seconds,
-        max_tool_calls=effective.max_tool_calls,
-        max_model_turns=effective.max_model_turns,
-        max_generation_attempts=effective.max_generation_attempts,
-        max_output_tokens_per_request=effective.max_output_tokens_per_request,
-        max_total_output_tokens=effective.max_total_output_tokens,
+        deadline_seconds=min(deadline_seconds, resolved.deadline_seconds),
+        max_tool_calls=min(effective.max_tool_calls, resolved.max_tool_calls),
+        max_model_turns=min(effective.max_model_turns, resolved.max_model_turns),
+        max_generation_attempts=min(
+            effective.max_generation_attempts, resolved.max_generation_attempts
+        ),
+        max_output_tokens_per_request=min(
+            effective.max_output_tokens_per_request,
+            resolved.max_output_tokens_per_request,
+        ),
+        max_total_output_tokens=min(
+            effective.max_total_output_tokens, resolved.max_total_output_tokens
+        ),
     )
 
 
@@ -366,7 +373,7 @@ def admit_session_input(
     # profile selection; capability references are rebuilt from current policy.
     request_data = json.loads(inbox_entry.request_json) if inbox_entry else {}
     from ...capabilities.catalog import load_aws_read_catalog
-    from ...capabilities.contracts import ExecutionLimits
+    from ...capabilities.contracts import ExecutionLimits, LoopLimits
     from ...config import settings
     from ...sandboxes.profile_schema import catalog_digest
     from ...sandboxes.profiles import runtime_catalog
@@ -421,13 +428,24 @@ def admit_session_input(
         settings.workflow_run_timeout_seconds,
         int(model_config.limits.run_timeout_seconds),
     )
-    if execution_v5 is not None:
-        resolved_deadline = min(
-            resolved_deadline, execution_v5.loop_limits.deadline_seconds
-        )
-    v6_loop_limits = _admitted_v6_loop_limits(
-        task_limits, deadline_seconds=resolved_deadline
+    effective_loop = LoopLimits(
+        deadline_seconds=resolved_deadline,
+        max_tool_calls=task_limits.max_tool_calls,
+        max_model_turns=task_limits.max_model_turns,
+        max_generation_attempts=task_limits.max_generation_attempts,
+        max_output_tokens_per_request=task_limits.max_output_tokens_per_request,
+        max_total_output_tokens=task_limits.max_total_output_tokens,
     )
+    resolved_loop_limits = (
+        execution_v5.loop_limits if execution_v5 is not None else effective_loop
+    )
+    v6_loop_limits = _admitted_v6_loop_limits(
+        task_limits, resolved_loop_limits, deadline_seconds=resolved_deadline
+    )
+    if v6_loop_limits.max_tool_calls == 0:
+        raise SessionAdmissionError(
+            "v6 admission cannot represent a task with zero tool calls"
+        )
     execution = ExecutionConfigV6(
         session_id=session.id,
         session_epoch=session.epoch,

@@ -272,10 +272,10 @@ class OperationInputPin(FrozenModel):
     task_id: UUID
     plan_id: UUID
     plan_digest: str = Field(pattern=SHA256_PATTERN)
-    plan_revision: int = Field(ge=1, le=1_000_000)
+    plan_revision: int = Field(ge=1)
     step_id: str
     session_id: UUID
-    session_epoch: int = Field(ge=1, le=1_000_000)
+    session_epoch: int = Field(ge=1)
     artifact: ArtifactRef
 
     @field_validator("step_id")
