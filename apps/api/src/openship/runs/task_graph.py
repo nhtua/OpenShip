@@ -1132,6 +1132,16 @@ def build_task_graph(
                     ref=ref,
                     arguments=json.loads(cursor.get("arguments_json") or "{}"),
                     inputs=tuple(execution.selected_artifacts),
+                    task_step_context=(
+                        {
+                            "task_id": str(invocation.task_context.task_id),
+                            "plan_revision": invocation.task_context.plan_revision,
+                            "step_id": step_id,
+                        }
+                        if getattr(invocation, "task_context", None) is not None
+                        and invocation.task_context.task_id is not None
+                        else None
+                    ),
                     control=invocation.control,
                 )
             )

@@ -1199,11 +1199,30 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                 "input_ids": {"consumer_data": str(selected_id)},
             },
             (),
+            {"task_id": str(task_id), "plan_revision": 1, "step_id": "consume"},
         )
         assert admitted_status == "admitted"
         admitted = lane.db.get(ToolOperation, operation_id)
         admitted_payload = admitted.input_artifact_refs or "[]"
         assert str(artifact.id) in admitted_payload
+        persisted_inputs = json.loads(admitted_payload)
+        assert len(persisted_inputs) == 1
+        persisted_artifact = persisted_inputs[0]["artifact"]
+        assert persisted_artifact == {
+            "id": str(artifact.id),
+            "sha256": artifact.sha256,
+            "size_bytes": artifact.size_bytes,
+            "media_type": artifact.media_type,
+        }
+        persisted_pin = persisted_inputs[0]["pin"]
+        assert persisted_pin["binding_id"] == str(bindings[0].id)
+        assert persisted_pin["task_id"] == str(task_id)
+        assert persisted_pin["plan_id"] == str(bindings[0].plan_id)
+        assert persisted_pin["plan_digest"] == bindings[0].plan_digest
+        assert persisted_pin["plan_revision"] == 1
+        assert persisted_pin["step_id"] == "consume"
+        assert persisted_pin["session_id"] == str(bindings[0].session_id)
+        assert persisted_pin["session_epoch"] == bindings[0].session_epoch
         assert "producer-only-profile-pin" not in admitted_payload
         assert "consumer-only-profile-pin" not in admitted_payload
         resolved_config, resolved_manifest, _ = gateway._resolve_dispatch(

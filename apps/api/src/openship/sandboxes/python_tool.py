@@ -18,7 +18,7 @@ from src.openship.artifacts.service import (
     release_artifact_reservation,
     reserve_artifact,
 )
-from src.openship.capabilities.contracts import canonical_json
+from src.openship.capabilities.contracts import OperationInputPin, canonical_json
 from src.openship.execution.admission import require_live_claim
 from src.openship.execution.models import ToolOperation
 from src.openship.providers.errors import ProviderError
@@ -292,8 +292,18 @@ async def python_execute(arguments: PythonArguments, invocation, control) -> Pyt
         if operation is None:
             raise ProviderError("lease_lost")
         try:
-            refs = tuple(ArtifactRef.model_validate_json(json.dumps(item))
-                         for item in json.loads(operation.input_artifact_refs))
+            input_rows = json.loads(operation.input_artifact_refs)
+            refs = tuple(
+                ArtifactRef.model_validate_json(json.dumps(item.get("artifact")))
+                if isinstance(item, dict) and "artifact" in item
+                else ArtifactRef.model_validate_json(json.dumps(item))
+                for item in input_rows
+            )
+            pins = tuple(
+                OperationInputPin.model_validate(item["pin"])
+                for item in input_rows
+                if isinstance(item, dict) and "pin" in item
+            )
         except (TypeError, ValueError):
             raise ProviderError("invalid_response") from None
     by_id = {ref.id: ref for ref in refs}
@@ -341,6 +351,7 @@ async def python_execute(arguments: PythonArguments, invocation, control) -> Pyt
     request = ExecutionRequest(
         root_run_id=claim.run_id, operation_id=invocation.operation_id,
         requirements=requirements, source=source, inputs=inputs,
+        task_input_pins=pins,
         parameters=dict(arguments.parameters),
         outputs=tuple(OutputSpec(alias=alias, media_type=media, kind="data")
                       for alias, media in sorted(arguments.output_media.items())),

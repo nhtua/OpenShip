@@ -986,6 +986,101 @@ def test_sandbox_staging_fails_closed_without_pinned_task_authority(
         lane.db.close()
 
 
+def test_sandbox_stages_only_the_bytes_from_the_current_task_binding(
+    tmp_path, monkeypatch
+):
+    from src.openship.execution.admission import resolve_operation_input_pins
+
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        source = lane.store_artifact(b"approved source")
+        candidate = lane.store_artifact(b"exact approved input")
+        ref = ArtifactRef(
+            id=candidate.id, sha256=candidate.sha256, size_bytes=candidate.size_bytes,
+            media_type=candidate.media_type,
+        )
+        bind_task_input(
+            lane.db, claim=lane.claim, task_id=task.id, plan_revision=1,
+            step_id="analyze", artifact=ref, purpose="data",
+        )
+        pin = resolve_operation_input_pins(
+            lane.db, claim=lane.claim, task_id=task.id, step_id="analyze",
+            artifacts=(ref,),
+        )[0]
+        request = SimpleNamespace(
+            root_run_id=lane.run.id,
+            source=ArtifactRef(
+                id=source.id, sha256=source.sha256, size_bytes=source.size_bytes,
+                media_type=source.media_type,
+            ),
+            inputs=(SimpleNamespace(alias="data", artifact=ref),),
+            task_input_pins=(pin,),
+        )
+
+        prepared = prepare_execution(
+            lane.db, claim=lane.claim, request=request, store=lane.store
+        )
+
+        assert prepared.inputs == {"data": b"exact approved input"}
+        assert pin.artifact == ref
+        assert pin.binding_id == lane.db.query(TaskInputBinding).filter_by(
+            task_id=task.id, artifact_id=candidate.id
+        ).one().id
+    finally:
+        lane.db.close()
+
+
+def test_sandbox_refuses_a_revoked_binding_before_reading_input_bytes(
+    tmp_path, monkeypatch
+):
+    from src.openship.execution.admission import resolve_operation_input_pins
+
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        source = lane.store_artifact(b"approved source")
+        candidate = lane.store_artifact(b"exact approved input")
+        ref = ArtifactRef(
+            id=candidate.id, sha256=candidate.sha256, size_bytes=candidate.size_bytes,
+            media_type="text/plain",
+        )
+        binding = bind_task_input(
+            lane.db, claim=lane.claim, task_id=task.id, plan_revision=1,
+            step_id="analyze", artifact=ref, purpose="data",
+        )
+        pin = resolve_operation_input_pins(
+            lane.db, claim=lane.claim, task_id=task.id, step_id="analyze",
+            artifacts=(ref,),
+        )[0]
+        lane.db.delete(binding)
+        lane.db.commit()
+        request = SimpleNamespace(
+            root_run_id=lane.run.id,
+            source=ArtifactRef(
+                id=source.id, sha256=source.sha256, size_bytes=source.size_bytes,
+                media_type="text/plain",
+            ),
+            inputs=(SimpleNamespace(alias="data", artifact=ref),),
+            task_input_pins=(pin,),
+        )
+        reads = []
+        open_verified = lane.store.open_verified
+
+        def record_read(row):
+            reads.append(row.id)
+            return open_verified(row)
+
+        monkeypatch.setattr(lane.store, "open_verified", record_read)
+        with pytest.raises(ToolPublicationError) as refused:
+            prepare_execution(lane.db, claim=lane.claim, request=request, store=lane.store)
+
+        assert refused.value.code == "task_input_binding_revoked"
+        assert candidate.id not in reads
+    finally:
+        lane.db.close()
+
+
 def test_sandbox_staging_reports_disabled_v6_gate(tmp_path, monkeypatch):
     lane = Lane(tmp_path)
     try:
@@ -1132,7 +1227,7 @@ def test_prepare_execution_rechecks_identity_after_locked_claim_refresh(
                 lane.db, claim=lane.claim, request=request, store=lane.store
             )
 
-        assert refused.value.code == "task_input_authority_unavailable"
+        assert refused.value.code == "execution_interrupted"
         assert changed_at_lock
     finally:
         lane.db.close()

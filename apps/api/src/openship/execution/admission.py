@@ -104,9 +104,22 @@ def require_live_claim_at_db_clock(db: Session, claim: Claim) -> None:
         raise _refused(409, "lease_lost", "This worker no longer owns the active run")
 
 
-def _input_refs(inputs: tuple[ArtifactRef, ...]) -> tuple[dict, ...]:
+def _input_refs(inputs: tuple[ArtifactRef, ...], *, pins=()) -> tuple[dict, ...]:
     try:
-        return tuple(item.model_dump(mode="json") for item in inputs)
+        by_artifact = {pin.artifact.id: pin for pin in pins}
+        if len(by_artifact) != len(tuple(pins)):
+            raise ValueError("duplicate task input pin")
+        return tuple(
+            (
+                {
+                    "artifact": item.model_dump(mode="json"),
+                    "pin": by_artifact[item.id].model_dump(mode="json"),
+                }
+                if item.id in by_artifact
+                else item.model_dump(mode="json")
+            )
+            for item in inputs
+        )
     except AttributeError as exc:
         raise _refused(422, "invalid_tool_inputs", "Tool inputs are invalid") from exc
 
@@ -114,6 +127,7 @@ def _input_refs(inputs: tuple[ArtifactRef, ...]) -> tuple[dict, ...]:
 def resolve_chat_inputs(
     db: Session, *, claim: Claim, requested_ids: tuple[uuid.UUID, ...],
     selected: tuple[ArtifactRef, ...], step_id: str | None = None,
+    task_id: uuid.UUID | None = None,
 ) -> tuple[ArtifactRef, ...]:
     """Authorize submission-pinned inputs or committed outputs of this exact run."""
     run = require_live_claim(db, claim, lock=True)
@@ -131,11 +145,9 @@ def resolve_chat_inputs(
             if step_id is None:
                 raise _refused(409, "task_input_authority_unavailable",
                                "Task input admission requires a current task step")
-            raise _refused(
-                409,
-                "task_input_authority_unavailable",
-                "Task input admission is unavailable until durable task/session pins are supported",
-            )
+            if task_id is None:
+                raise _refused(409, "task_input_authority_unavailable",
+                               "Task input admission requires a current task")
         query = db.query(Artifact).filter(
             Artifact.id == artifact_id,
             Artifact.project_id == run.project_id,
@@ -181,6 +193,65 @@ def resolve_chat_inputs(
     return tuple(result)
 
 
+def resolve_operation_input_pins(
+    db: Session, *, claim: Claim, task_id: uuid.UUID, step_id: str,
+    artifacts: tuple[ArtifactRef, ...],
+):
+    """Resolve each admitted artifact to its unique durable task binding."""
+    from ..capabilities.contracts import OperationInputPin
+    from ..runs.sessions.models import ConversationSession
+    from ..runs.tasks.inputs import require_current_plan_step
+    from ..runs.tasks.models import TaskInputBinding, TaskPlanRecord, TaskRecord
+
+    run = require_live_claim(db, claim, lock=False)
+    task = db.query(TaskRecord).filter_by(id=task_id).populate_existing().one_or_none()
+    if task is None or task.graph_version != 6 or task.project_id != run.project_id:
+        raise _refused(409, "task_input_scope_mismatch", "Task input is outside current scope")
+    session_id = run.session_id
+    if session_id is None:
+        raise _refused(409, "task_input_authority_changed", "Task session authority is unavailable") from None
+    plan = db.query(TaskPlanRecord).filter_by(
+        task_id=task.id, revision=task.current_revision
+    ).populate_existing().one_or_none()
+    session = db.query(ConversationSession).filter_by(id=session_id).populate_existing().one_or_none()
+    try:
+        require_current_plan_step(
+            db, task=task, plan_revision=task.current_revision, step_id=step_id
+        )
+    except HTTPException:
+        raise _refused(409, "task_input_plan_changed",
+                       "The consuming step is not in the current validated plan") from None
+    if (plan is None or plan.status != "validated" or plan.digest != task.digest
+            or task.current_revision < 1 or session is None
+            or session.status != "active" or session.owner_run_id != run.id
+            or session.owner_fence != claim.fence
+            or task.conversation_id != run.conversation_id):
+        raise _refused(409, "task_input_authority_changed", "Current task plan or session changed")
+    pins = []
+    for artifact in artifacts:
+        rows = (db.query(TaskInputBinding).filter_by(
+            task_id=task.id, plan_revision=task.current_revision, step_id=step_id,
+            artifact_id=artifact.id, purpose="data",
+        ).populate_existing().all())
+        if not rows:
+            raise _refused(409, "task_input_binding_missing", "No binding authorizes this task input")
+        if len(rows) != 1:
+            raise _refused(409, "task_input_binding_ambiguous", "More than one binding authorizes this task input")
+        binding = rows[0]
+        if binding.artifact is None:
+            raise _refused(409, "task_input_binding_incomplete", "The task input binding is incomplete")
+        if (binding.plan_id != plan.id or binding.plan_digest != plan.digest
+                or binding.session_id != session.id or binding.session_epoch != session.epoch
+                or binding.artifact != artifact):
+            raise _refused(409, "task_input_authority_changed", "Task input binding authority changed")
+        pins.append(OperationInputPin(
+            binding_id=binding.id, task_id=task.id, plan_id=plan.id,
+            plan_digest=plan.digest, plan_revision=plan.revision, step_id=step_id,
+            session_id=session.id, session_epoch=session.epoch, artifact=artifact,
+        ))
+    return tuple(pins)
+
+
 def _require_task_profile_selection(execution, capability_id: str, arguments: dict) -> None:
     """Fail closed before admitting a task-v5 Python profile selection."""
     if getattr(execution, "schema_version", None) != 5 or capability_id != "python_execute":
@@ -216,6 +287,7 @@ def admit_operation(
     ref: CapabilityRef,
     arguments: dict,
     inputs: tuple[ArtifactRef, ...],
+    task_step_context: dict | None = None,
 ) -> ToolOperation:
     """Admit or replay one logical operation without committing the caller's transaction."""
     if not logical_call_id or len(logical_call_id) > 128:
@@ -273,9 +345,15 @@ def admit_operation(
     except (LookupError, TypeError, ValueError):
         referenced_artifacts = ()
     if is_chat_tool and ref.id == "python_execute":
+        if run.graph_version == 6 and not settings.planning_v2_enabled:
+            raise _refused(409, "planning_v2_disabled",
+                           "Planning v2 task execution is disabled")
         # Only the pinned submission refs and committed earlier same-run
         # outputs carry authority; never trust caller-supplied ``inputs``.
         source_id = getattr(candidate_arguments, "source_id", None)
+        data_input_ids = tuple(
+            getattr(candidate_arguments, "input_ids", {}).values()
+        )
         if source_id is not None and source_id not in {item.id for item in pinned.selected_artifacts}:
             # Unreviewed tool output is data, not executable authority. The
             # user must explicitly select a source in a new run.
@@ -296,10 +374,28 @@ def admit_operation(
                     current_step_id = matches[0].get("step_id")
             except (TypeError, ValueError):
                 current_step_id = None
+        task_id = None
+        if task_step_context is not None:
+            try:
+                task_id = uuid.UUID(str(task_step_context["task_id"]))
+                supplied_step_id = str(task_step_context["step_id"])
+                supplied_revision = int(task_step_context["plan_revision"])
+            except (KeyError, TypeError, ValueError):
+                raise _refused(409, "task_input_authority_changed",
+                               "Task step context is invalid") from None
+            if (task is None or task_id != task.id
+                    or supplied_revision != task.current_revision):
+                raise _refused(409, "task_input_plan_changed",
+                               "The consuming task plan changed before admission")
+            if current_step_id is not None and current_step_id != supplied_step_id:
+                raise _refused(409, "task_input_authority_changed",
+                               "Task step context does not match admitted call")
+            current_step_id = supplied_step_id
         effective_inputs = list(resolve_chat_inputs(
-            db, claim=claim, requested_ids=tuple(referenced_artifacts),
+            db, claim=claim, requested_ids=data_input_ids,
             selected=tuple(pinned.selected_artifacts),
             step_id=current_step_id,
+            task_id=task_id,
         ))
     for referenced_artifact_id in referenced_artifacts:
         try:
@@ -327,7 +423,23 @@ def admit_operation(
                         media_type=target.media_type,
                     )
                 )
-    input_refs = _input_refs(tuple(effective_inputs))
+    input_pins = ()
+    if run.graph_version == 6 and ref.id == "python_execute" and effective_inputs:
+        if task_step_context is None or task_step_context.get("step_id") != current_step_id:
+            raise _refused(409, "task_input_authority_changed",
+                           "Task step context does not match admitted task step")
+        if task_step_context.get("plan_revision") != task.current_revision:
+            raise _refused(409, "task_input_plan_changed",
+                           "The consuming task plan changed before admission")
+        task_input_artifacts = tuple(
+            item for item in effective_inputs
+            if item.id in set(data_input_ids)
+        )
+        input_pins = resolve_operation_input_pins(
+            db, claim=claim, task_id=task_id, step_id=current_step_id,
+            artifacts=task_input_artifacts,
+        )
+    input_refs = _input_refs(tuple(effective_inputs), pins=input_pins)
     try:
         raw_digest = canonical_digest(
             {

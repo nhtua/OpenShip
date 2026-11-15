@@ -390,7 +390,11 @@ def require_artifact_not_pinned(db: Session, artifact: Artifact) -> None:
             refs = json.loads(operation.input_artifact_refs or "[]")
         except (json.JSONDecodeError, TypeError):
             continue
-        if any(item.get("id") == artifact_text_id for item in refs if isinstance(item, dict)):
+        if any(
+            (item.get("artifact", item)).get("id") == artifact_text_id
+            for item in refs
+            if isinstance(item, dict)
+        ):
             raise _error(409, "artifact_is_pinned", "Artifact is selected by an active run")
 
 

@@ -105,6 +105,13 @@ _ERROR_MESSAGES = {
     "task_input_bytes_unavailable": "The stored bytes for a bound task input are unavailable.",
     "task_input_digest_changed": "A bound task input no longer matches its approved digest.",
     "task_input_authority_unavailable": "Task inputs are not authorized for sandbox staging.",
+    "task_input_binding_missing": "No current task binding authorizes this input.",
+    "task_input_binding_ambiguous": "More than one task binding authorizes this input.",
+    "task_input_binding_incomplete": "The task input binding is incomplete.",
+    "task_input_binding_revoked": "The task input binding was revoked or deleted.",
+    "task_input_authority_changed": "Task input authority changed before staging.",
+    "task_input_plan_changed": "The validated task plan changed before staging.",
+    "task_input_session_changed": "The task session changed before staging.",
     "planning_v2_disabled": "Planning v2 task inputs are disabled.",
     "lease_lost": "The active run was interrupted before the result could be published.",
     "execution_interrupted": "The tool execution was interrupted and will not be repeated automatically.",
@@ -899,7 +906,10 @@ def publish_python_result(db, claim, conversation, operation, attempt, observati
     else:
         refs = json.loads(operation.input_artifact_refs or "[]")
         if (arguments.source_id != source.id
-                or normalized.source.model_dump(mode="json") not in refs):
+                or normalized.source.model_dump(mode="json") not in [
+                    item.get("artifact") if isinstance(item, dict) and "artifact" in item else item
+                    for item in refs
+                ]):
             raise ToolPublicationError("invalid_tool_output")
     if len(staged_outputs) != len(normalized.outputs):
         raise ToolPublicationError("invalid_tool_output")

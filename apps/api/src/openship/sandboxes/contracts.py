@@ -7,7 +7,11 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.openship.artifacts.contracts import ArtifactRef
-from src.openship.capabilities.contracts import canonical_digest, canonical_json
+from src.openship.capabilities.contracts import (
+    OperationInputPin,
+    canonical_digest,
+    canonical_json,
+)
 
 
 class Contract(BaseModel):
@@ -68,6 +72,7 @@ class ExecutionRequest(Contract):
     requirements: RuntimeRequirements
     source: ArtifactRef
     inputs: tuple[InputFile, ...] = Field(max_length=8)
+    task_input_pins: tuple[OperationInputPin, ...] = Field(default=(), max_length=8)
     parameters: dict[str, Any]
     outputs: tuple[OutputSpec, ...] = Field(max_length=8)
 

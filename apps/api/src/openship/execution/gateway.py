@@ -187,10 +187,12 @@ class ToolGateway:
         ref: CapabilityRef,
         arguments: dict,
         inputs: tuple[ArtifactRef, ...] = (),
+        task_step_context: dict | None = None,
         control: InvocationControl,
     ) -> PublishedToolResult:
         operation_id, status = self._admit(
-            claim, context, logical_call_id, ref, arguments, inputs
+            claim, context, logical_call_id, ref, arguments, inputs,
+            task_step_context,
         )
         if status != "admitted":
             with self._session_factory() as db:
@@ -609,7 +611,8 @@ class ToolGateway:
             definition=definition,
         )
 
-    def _admit(self, claim, context, logical_call_id, ref, arguments, inputs):
+    def _admit(self, claim, context, logical_call_id, ref, arguments, inputs,
+               task_step_context=None):
         db = self._session_factory()
         try:
             operation = admit_operation(
@@ -620,6 +623,7 @@ class ToolGateway:
                 ref,
                 arguments,
                 inputs,
+                task_step_context,
             )
             operation_id = operation.id
             status = operation.status

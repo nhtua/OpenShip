@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.capabilities.contracts import LoopLimits, OperationInputPin
+from src.openship.execution.admission import _input_refs
 from src.openship.runs.sessions.admission import _admitted_v6_loop_limits
 from src.openship.runs.sessions.context import build_session_context
 from src.openship.runs.tasks.contracts import TaskLimits
@@ -148,6 +149,32 @@ def test_operation_input_pin_rejects_malformed_payload(changes):
 def test_operation_input_pin_requires_all_identity_fields():
     with pytest.raises(ValidationError):
         OperationInputPin.model_validate({})
+
+
+def test_admitted_input_ref_retains_its_resolved_binding_pin():
+    artifact = ArtifactRef(
+        id=uuid.uuid4(), sha256="c" * 64, size_bytes=7, media_type="text/plain"
+    )
+    pin = OperationInputPin(
+        binding_id=uuid.uuid4(),
+        task_id=uuid.uuid4(),
+        plan_id=uuid.uuid4(),
+        plan_digest="a" * 64,
+        plan_revision=4,
+        step_id="consume",
+        session_id=uuid.uuid4(),
+        session_epoch=9,
+        artifact=artifact,
+    )
+
+    persisted = _input_refs((artifact,), pins=(pin,))
+
+    assert persisted == (
+        {
+            "artifact": artifact.model_dump(mode="json"),
+            "pin": pin.model_dump(mode="json"),
+        },
+    )
 
 
 def test_session_context_honors_admitted_per_request_output_ceiling():
