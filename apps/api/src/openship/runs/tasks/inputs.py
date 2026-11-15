@@ -7,6 +7,7 @@ import json
 import uuid
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from ...artifacts.contracts import ArtifactRef
@@ -19,7 +20,13 @@ from ...runs.models import Run
 from ...runs.queue import Claim
 from ...workspace.schemas import WorkspaceReadResult
 from .contracts import TaskPlan
-from .models import TaskInputBinding, TaskPlanRecord, TaskRecord, TaskRunBinding
+from .models import (
+    TaskInputBinding,
+    TaskPlanRecord,
+    TaskRecord,
+    TaskRunBinding,
+    TaskStepAttempt,
+)
 
 
 def _refused(code: str, message: str) -> HTTPException:
@@ -188,7 +195,6 @@ def bind_task_input(
         or task.graph_version != 6
         or task.project_id != run.project_id
         or task.conversation_id != run.conversation_id
-        or plan_revision > task.current_revision
     ):
         raise _refused(
             "task_input_scope_mismatch", "Task input is outside the current task scope"
@@ -408,44 +414,97 @@ def bind_workspace_read_input(
     step_id: str,
     operation_id: uuid.UUID,
 ) -> TaskInputBinding:
+    """Resolve committed evidence, then commit one binding in an owned session."""
+    with Session(bind=db.get_bind(), expire_on_commit=False) as owned_db:
+        binding = _bind_workspace_read_input(
+            owned_db,
+            claim=claim,
+            task_id=task_id,
+            plan_revision=plan_revision,
+            step_id=step_id,
+            operation_id=operation_id,
+        )
+        owned_db.commit()
+        return binding
+
+
+def _bind_workspace_read_input(
+    db: Session,
+    *,
+    claim: Claim,
+    task_id: uuid.UUID,
+    plan_revision: int,
+    step_id: str,
+    operation_id: uuid.UUID,
+) -> TaskInputBinding:
     """Bind only the exact artifact returned by a committed workspace read.
 
     The operation proves that the consumer read the artifact; it does not
     transfer any of the producer's connector or executable-source authority.
     """
+    if not isinstance(operation_id, uuid.UUID):
+        raise _refused(
+            "task_input_reference_required",
+            "Select a committed workspace-read operation, not a filename",
+        )
     run = require_live_claim(db, claim, lock=False)
-    operation = (
-        db.query(ToolOperation)
-        .filter(ToolOperation.id == operation_id)
-        .populate_existing()
-        .one_or_none()
-    )
-    if (
-        operation is None
-        or operation.capability_id != "workspace_read_file"
-        or operation.status != "succeeded"
-        or operation.project_id != run.project_id
-        or operation.conversation_id != run.conversation_id
-        or operation.run_id != run.id
-        or not operation.result_json
-    ):
+    # A separate connection is essential: the caller may contain an
+    # uncommitted publication row that is not evidence available to another
+    # transaction. Copy scalar values before closing this read-only session.
+    with Session(bind=db.get_bind()) as committed_db:
+        persisted = (
+            committed_db.query(ToolOperation)
+            .filter(ToolOperation.id == operation_id)
+            .populate_existing()
+            .one_or_none()
+        )
+        if persisted is None:
+            raise _refused(
+                "task_input_workspace_read_uncommitted",
+                "A committed workspace-read publication is required",
+            )
+        operation = {
+            column.name: getattr(persisted, column.name)
+            for column in ToolOperation.__table__.columns
+        }
+    if operation["capability_id"] != "workspace_read_file":
         raise _refused(
             "task_input_workspace_read_required",
-            "A committed workspace read in the current conversation is required",
+            "The selected operation is not a workspace read",
+        )
+    if operation["status"] != "succeeded":
+        raise _refused(
+            "task_input_workspace_read_incomplete",
+            "The workspace read did not commit a successful result",
+        )
+    if (
+        operation["project_id"] != run.project_id
+        or operation["conversation_id"] != run.conversation_id
+        or operation["run_id"] != run.id
+    ):
+        raise _refused(
+            "task_input_scope_mismatch",
+            "The workspace read is outside the current consumer scope",
+        )
+    if not operation["result_json"]:
+        raise _refused(
+            "task_input_workspace_read_invalid",
+            "The committed workspace read has no result",
         )
     try:
-        encoded = operation.result_json.encode("utf-8")
-        if hashlib.sha256(encoded).hexdigest() != operation.result_digest:
+        encoded = operation["result_json"].encode("utf-8")
+        if hashlib.sha256(encoded).hexdigest() != operation["result_digest"]:
             raise ValueError("operation result digest mismatch")
-        result = WorkspaceReadResult.model_validate_json(operation.result_json)
-        arguments = json.loads(operation.arguments_json)
+        result = WorkspaceReadResult.model_validate_json(operation["result_json"])
+        arguments = json.loads(operation["arguments_json"])
         if (
-            result.artifact_id != result.version_id
+            not isinstance(arguments, dict)
+            or result.artifact_id != result.version_id
             or arguments.get("artifact_id") != str(result.artifact_id)
             or result.offset != arguments.get("offset", 0)
         ):
             raise ValueError("workspace result does not match the operation")
-    except (TypeError, ValueError, json.JSONDecodeError):
+    except (TypeError, ValueError, ValidationError, json.JSONDecodeError):
         raise _refused(
             "task_input_workspace_read_invalid",
             "The committed workspace read result is invalid",
@@ -464,4 +523,47 @@ def bind_workspace_read_input(
         step_id=step_id,
         artifact=reference,
         purpose="data",
+    )
+
+
+def bind_workspace_reads_for_step(
+    db: Session,
+    *,
+    claim: Claim,
+    task_id: uuid.UUID,
+    plan_revision: int,
+    step_id: str,
+) -> tuple[TaskInputBinding, ...]:
+    """Select committed workspace-read artifacts for the current consuming step."""
+    run = require_live_claim(db, claim, lock=False)
+    with Session(bind=db.get_bind()) as committed_db:
+        operation_ids = tuple(
+            row[0]
+            for row in committed_db.query(ToolOperation.id)
+            .join(
+                TaskStepAttempt,
+                TaskStepAttempt.operation_id == ToolOperation.id,
+            )
+            .filter(
+                TaskStepAttempt.task_id == task_id,
+                TaskStepAttempt.status == "succeeded",
+                ToolOperation.run_id == run.id,
+                ToolOperation.project_id == run.project_id,
+                ToolOperation.conversation_id == run.conversation_id,
+                ToolOperation.capability_id == "workspace_read_file",
+                ToolOperation.status == "succeeded",
+            )
+            .order_by(ToolOperation.created_at, ToolOperation.id)
+            .all()
+        )
+    return tuple(
+        bind_workspace_read_input(
+            db,
+            claim=claim,
+            task_id=task_id,
+            plan_revision=plan_revision,
+            step_id=step_id,
+            operation_id=operation_id,
+        )
+        for operation_id in operation_ids
     )

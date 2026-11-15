@@ -276,6 +276,36 @@ def _task_context(invocation):
     return getattr(invocation, "task_context", None)
 
 
+def _bind_workspace_inputs_for_step(
+    invocation, task_context, *, plan_revision: int, step_id: str, capability_id: str
+) -> None:
+    """Bind committed reads for a consuming step in its own persistence session."""
+    if (
+        capability_id == "workspace_read_file"
+        or task_context is None
+        or task_context.task_id is None
+    ):
+        return
+    from .tasks.inputs import bind_workspace_reads_for_step
+
+    try:
+        with invocation.session_factory() as input_db:
+            bind_workspace_reads_for_step(
+                input_db,
+                claim=invocation.claim,
+                task_id=task_context.task_id,
+                plan_revision=plan_revision,
+                step_id=step_id,
+            )
+            input_db.commit()
+    except HTTPException as refused:
+        raise ProviderError(
+            "unsupported_capability",
+            safe_message="the selected task inputs are not currently authorized.",
+            cause=refused,
+        ) from None
+
+
 def _assessment_of(cursor: dict) -> TaskAssessment | None:
     raw = cursor.get("assessment_json")
     if not raw:
@@ -846,6 +876,7 @@ def build_task_graph(
             # here: the record decides, so a stale draft cannot drive another
             # plan's steps.
             return {"cursor": {**cursor, "stopped": "plan_revision_stale"}}
+        task_context = _task_context(invocation)
         committed = _committed_steps(progress)
         target = _pending_step(plan, cursor, progress, committed)
         if target is None:
@@ -876,6 +907,13 @@ def build_task_graph(
                 "configuration_error",
                 safe_message="the step this plan proposed has no authorized capability.",
             )
+        _bind_workspace_inputs_for_step(
+            invocation,
+            task_context,
+            plan_revision=plan.revision,
+            step_id=step_id,
+            capability_id=draft.capability.id,
+        )
 
         attempt_ordinal = (
             sum(1 for attempt in progress.attempts if attempt.step_id == step_id) + 1
@@ -893,7 +931,6 @@ def build_task_graph(
             cursor["stopped"] = "dispatch_uncertain"
             cursor["logical_call_id"] = already_bound.logical_call_id
             return {"cursor": cursor}
-        task_context = _task_context(invocation)
         attempt_ceiling = (
             task_context.cycle_ordinal * task_context.cycle_total_attempts
             if task_context is not None
@@ -1068,33 +1105,6 @@ def build_task_graph(
                 safe_message="the step returned a result this run cannot use.",
                 cause=invalid,
             ) from invalid
-
-        task_context = _task_context(invocation)
-        if (
-            capability_id == "workspace_read_file"
-            and published.status == "succeeded"
-            and task_context is not None
-            and task_context.task_id is not None
-        ):
-            from .tasks.inputs import bind_workspace_read_input
-
-            try:
-                with invocation.session_factory() as input_db:
-                    bind_workspace_read_input(
-                        input_db,
-                        claim=invocation.claim,
-                        task_id=task_context.task_id,
-                        plan_revision=task_context.plan_revision,
-                        step_id=step_id,
-                        operation_id=published.operation_id,
-                    )
-                    input_db.commit()
-            except HTTPException as refused:
-                raise ProviderError(
-                    "unsupported_capability",
-                    safe_message="the workspace read could not be authorized as a task input.",
-                    cause=refused,
-                ) from None
 
         ordinal = int(cursor["logical_call_id"].split(":")[1])
         tool_message = ChatMessage(
