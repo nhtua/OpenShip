@@ -281,13 +281,41 @@ def _selected_task_input_ids(arguments: dict) -> tuple[uuid.UUID, ...]:
     """Read only exact artifact identities named by the consumer tool call."""
     selected: list[uuid.UUID] = []
     for key in ("artifact_id", "artifact_ids", "input_artifact_ids"):
-        raw = arguments.get(key)
-        values = raw if isinstance(raw, list) else [raw]
+        if key not in arguments:
+            continue
+        raw = arguments[key]
+        if key == "artifact_id":
+            values = (raw,)
+        elif isinstance(raw, list):
+            values = tuple(raw)
+        else:
+            raise ProviderError(
+                "unsupported_capability",
+                safe_message=f"Task input selection refused: task_input_selection_invalid ({key})",
+            )
         for value in values:
             try:
                 selected.append(uuid.UUID(str(value)))
             except (TypeError, ValueError, AttributeError):
-                continue
+                raise ProviderError(
+                    "unsupported_capability",
+                    safe_message=f"Task input selection refused: task_input_selection_invalid ({key})",
+                ) from None
+    if "input_ids" in arguments:
+        aliases = arguments["input_ids"]
+        if not isinstance(aliases, dict):
+            raise ProviderError(
+                "unsupported_capability",
+                safe_message="Task input selection refused: task_input_selection_invalid (input_ids)",
+            )
+        for value in aliases.values():
+            try:
+                selected.append(uuid.UUID(str(value)))
+            except (TypeError, ValueError, AttributeError):
+                raise ProviderError(
+                    "unsupported_capability",
+                    safe_message="Task input selection refused: task_input_selection_invalid (input_ids)",
+                ) from None
     return tuple(dict.fromkeys(selected))
 
 
@@ -321,9 +349,10 @@ def _bind_workspace_inputs_for_step(
             )
             input_db.commit()
     except HTTPException as refused:
+        reason = refused.detail.get("error", {}).get("code", "task_input_selection_invalid")
         raise ProviderError(
             "unsupported_capability",
-            safe_message="the selected task inputs are not currently authorized.",
+            safe_message=f"Task input binding refused: {reason}",
             cause=refused,
         ) from None
 

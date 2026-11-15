@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from contextlib import contextmanager
 
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import NullPool, QueuePool
 
 from ...artifacts.contracts import ArtifactRef
 from ...artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
@@ -35,6 +37,36 @@ def _refused(code: str, message: str) -> HTTPException:
         status_code=409,
         detail={"error": {"code": code, "message": message}},
     )
+
+
+@contextmanager
+def _independent_session(db: Session):
+    """Open a read session on a physically distinct DBAPI connection."""
+    engine = db.get_bind()
+    if not isinstance(engine, Engine):
+        raise _refused(
+            "task_input_committed_read_unavailable",
+            "Independent committed-evidence reads require an engine-bound session",
+        )
+    if type(engine.pool) not in {QueuePool, NullPool}:
+        raise _refused(
+            "task_input_committed_read_unavailable",
+            "The configured database pool cannot guarantee distinct connections",
+        )
+    caller_connection = db.connection()
+    evidence_connection = engine.connect()
+    try:
+        caller_driver = caller_connection.connection.driver_connection
+        evidence_driver = evidence_connection.connection.driver_connection
+        if caller_driver is evidence_driver:
+            raise _refused(
+                "task_input_committed_read_unavailable",
+                "The database pool reused the caller's uncommitted connection",
+            )
+        with Session(bind=evidence_connection, autoflush=False) as evidence_db:
+            yield evidence_db
+    finally:
+        evidence_connection.close()
 
 
 def _verify_artifact_bytes(row: Artifact, reference: ArtifactRef) -> None:
@@ -442,11 +474,8 @@ def bind_workspace_read_input(
     operation_id: uuid.UUID,
 ) -> TaskInputBinding:
     """Resolve committed evidence, then commit one binding in an owned session."""
-    if not isinstance(db.get_bind(), Engine):
-        raise _refused(
-            "task_input_committed_read_unavailable",
-            "Independent committed-evidence reads require an engine-bound session",
-        )
+    with _independent_session(db):
+        pass
     with Session(bind=db.get_bind(), expire_on_commit=False) as owned_db:
         try:
             binding = _bind_workspace_read_input(
@@ -495,7 +524,7 @@ def _bind_workspace_read_input(
     # A separate connection is essential: the caller may contain an
     # uncommitted publication row that is not evidence available to another
     # transaction. Copy scalar values before closing this read-only session.
-    with Session(bind=db.get_bind()) as committed_db:
+    with _independent_session(db) as committed_db:
         persisted = (
             committed_db.query(ToolOperation)
             .filter(ToolOperation.id == operation_id)
@@ -586,13 +615,8 @@ def bind_workspace_reads_for_step(
         raise _refused(
             "task_input_selection_invalid", "Selected task input IDs must be unique"
         )
-    if not isinstance(db.get_bind(), Engine):
-        raise _refused(
-            "task_input_committed_read_unavailable",
-            "Independent committed-evidence reads require an engine-bound session",
-        )
     run = require_live_claim(db, claim, lock=False)
-    with Session(bind=db.get_bind()) as committed_db:
+    with _independent_session(db) as committed_db:
         operations = (
             committed_db.query(ToolOperation)
             .join(
@@ -624,7 +648,7 @@ def bind_workspace_reads_for_step(
             "task_input_workspace_read_required",
             "Every selected task input must have a committed workspace-read origin",
         )
-    with Session(bind=db.get_bind()) as read_db:
+    with _independent_session(db) as read_db:
         for reference in references:
             artifact_row = read_db.query(Artifact).filter_by(id=reference.id).one_or_none()
             if (

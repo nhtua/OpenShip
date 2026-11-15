@@ -12,11 +12,13 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from src.openship.artifacts.contracts import ArtifactRef
+from src.openship.auth.models import Base
 from src.openship.capabilities.catalog import list_capability_manifests
 from src.openship.capabilities.contracts import CapabilityRef, ExecutionConfig
 from src.openship.config import settings
@@ -24,6 +26,7 @@ from src.openship.execution.gateway import ToolGateway
 from src.openship.execution.models import ToolOperation
 from src.openship.execution.publication import ToolPublicationError
 from src.openship.providers.control import InvocationControl
+from src.openship.providers.errors import ProviderError
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.task_graph import (
     _bind_workspace_inputs_for_step,
@@ -40,6 +43,7 @@ from src.openship.runs.tasks.models import (
     TaskPlanRecord,
     TaskStepAttempt,
 )
+from src.openship.sandboxes.python_tool import PythonArguments
 from tests.conftest import TestSessionLocal
 from tests.integration.postgres import bounded_postgres_url
 from tests.sandboxes.test_tool import Lane
@@ -236,6 +240,22 @@ def test_missing_workspace_read_operation_has_distinct_refusal(tmp_path, monkeyp
         lane.db.close()
 
 
+def test_python_execute_input_ids_mapping_selects_exact_artifact():
+    artifact_id = uuid.uuid4()
+    arguments = PythonArguments(
+        source="print('consumer')",
+        input_ids={"source_alias": artifact_id},
+    )
+    assert _selected_task_input_ids(arguments.model_dump(mode="json")) == (artifact_id,)
+
+
+def test_invalid_selected_input_id_is_a_controlled_refusal():
+    with pytest.raises(ProviderError) as caught:
+        _selected_task_input_ids({"input_ids": {"source_alias": "not-a-uuid"}})
+    assert caught.value.code == "unsupported_capability"
+    assert "task_input_selection_invalid" in caught.value.safe_message
+
+
 def test_connection_bound_session_refuses_without_independent_commit_boundary(
     tmp_path, monkeypatch
 ):
@@ -270,6 +290,21 @@ def test_uncommitted_workspace_read_operation_is_not_publication_evidence(
     lane = Lane(tmp_path)
     try:
         task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"valid unpublished result bytes")
+        result = json.dumps(
+            {
+                "workspace_id": str(uuid.uuid4()),
+                "artifact_id": str(artifact.id),
+                "version_id": str(artifact.id),
+                "sha256": artifact.sha256,
+                "media_type": artifact.media_type,
+                "size_bytes": artifact.size_bytes,
+                "offset": 0,
+                "content": "valid unpublished result bytes",
+                "next_offset": None,
+            }
+        )
+        arguments = json.dumps({"artifact_id": str(artifact.id), "offset": 0})
         pending = ToolOperation(
             run_id=lane.run.id,
             project_id=lane.project.id,
@@ -279,14 +314,14 @@ def test_uncommitted_workspace_read_operation_is_not_publication_evidence(
             capability_id="workspace_read_file",
             capability_version="1",
             manifest_digest="a" * 64,
-            arguments_json="{}",
+            arguments_json=arguments,
             arguments_digest="b" * 64,
             request_digest="c" * 64,
             configuration_revision="test",
             execution_bundle_digest="d" * 64,
             status="succeeded",
-            result_json="{}",
-            result_digest=hashlib.sha256(b"{}").hexdigest(),
+            result_json=result,
+            result_digest=hashlib.sha256(result.encode()).hexdigest(),
             output_artifact_ids="[]",
         )
         lane.db.add(pending)
@@ -309,6 +344,76 @@ def test_uncommitted_workspace_read_operation_is_not_publication_evidence(
     finally:
         lane.db.rollback()
         lane.db.close()
+
+
+def test_shared_connection_pool_refuses_uncommitted_valid_workspace_read(
+    tmp_path, monkeypatch
+):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"valid shared-pool publication bytes")
+        result = json.dumps(
+            {
+                "workspace_id": str(uuid.uuid4()),
+                "artifact_id": str(artifact.id),
+                "version_id": str(artifact.id),
+                "sha256": artifact.sha256,
+                "media_type": artifact.media_type,
+                "size_bytes": artifact.size_bytes,
+                "offset": 0,
+                "content": "valid shared-pool publication bytes",
+                "next_offset": None,
+            }
+        )
+        pending = ToolOperation(
+            run_id=lane.run.id,
+            project_id=lane.project.id,
+            conversation_id=lane.conversation.id,
+            principal_id=lane.user.id,
+            logical_call_id="shared-pool-uncommitted-valid-read",
+            capability_id="workspace_read_file",
+            capability_version="1",
+            manifest_digest="a" * 64,
+            arguments_json=json.dumps(
+                {"artifact_id": str(artifact.id), "offset": 0}
+            ),
+            arguments_digest="b" * 64,
+            request_digest="c" * 64,
+            configuration_revision="test",
+            execution_bundle_digest="d" * 64,
+            status="succeeded",
+            result_json=result,
+            result_digest=hashlib.sha256(result.encode()).hexdigest(),
+            output_artifact_ids="[]",
+        )
+        lane.db.add(pending)
+        lane.db.flush()
+        with pytest.raises(HTTPException) as caught:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                operation_id=pending.id,
+            )
+        assert caught.value.detail["error"]["code"] == (
+            "task_input_committed_read_unavailable"
+        )
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+        assert lane.db.query(ToolOperation).filter_by(id=pending.id).one() is not None
+    finally:
+        lane.db.rollback()
+        lane.db.close()
+        engine.dispose()
 
 
 def test_non_object_workspace_read_arguments_are_a_controlled_refusal(
@@ -551,6 +656,13 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                         depends_on=("read",),
                         capability=list_ref,
                         completion_checks=("the artifact is consumed",),
+                    ),
+                    TaskStep(
+                        id="consume-atomic",
+                        intent="Exercise atomic input binding",
+                        depends_on=("read",),
+                        capability=list_ref,
+                        completion_checks=("the binding set is atomic",),
                     ),
                 ),
                 "available_capabilities": (ref, list_ref),
@@ -830,6 +942,90 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             "task_input_workspace_read_required"
         )
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task_id).count() == 0
+        with pytest.raises(ProviderError) as precise_refusal:
+            _bind_workspace_inputs_for_step(
+                invocation,
+                current_task,
+                plan_revision=1,
+                step_id="consume",
+                capability_id="workspace_list_files",
+                selected_artifact_ids=_selected_task_input_ids(
+                    {"input_ids": {"unread_file": str(unrelated_artifact.id)}}
+                ),
+            )
+        assert "task_input_workspace_read_required" in (
+            precise_refusal.value.safe_message
+        )
+        atomic_plan = lane.db.query(TaskPlanRecord).filter_by(task_id=task_id).one()
+        session = (
+            lane.db.query(ConversationSession)
+            .filter_by(conversation_id=conversation_id)
+            .one()
+        )
+        conflict = TaskInputBinding(
+            task_id=task_id,
+            plan_revision=1,
+            plan_id=atomic_plan.id,
+            plan_digest=atomic_plan.digest,
+            session_id=session.id,
+            session_epoch=session.epoch + 1,
+            step_id="consume-atomic",
+            artifact_id=same_name_artifact.id,
+            producer_run_id=producer.id,
+            purpose="data",
+            artifact_sha256=same_name_artifact.sha256,
+            artifact_size_bytes=same_name_artifact.size_bytes,
+            artifact_media_type=same_name_artifact.media_type,
+        )
+        conflict.artifact = ArtifactRef(
+            id=same_name_artifact.id,
+            sha256=same_name_artifact.sha256,
+            size_bytes=same_name_artifact.size_bytes,
+            media_type=same_name_artifact.media_type,
+        )
+        lane.db.add(conflict)
+        lane.db.commit()
+        binding_inserts = []
+
+        def record_binding_insert(_connection, _cursor, statement, *_args):
+            if statement.lstrip().lower().startswith("insert into task_input_bindings"):
+                binding_inserts.append(statement)
+
+        event.listen(lane.db.get_bind(), "before_cursor_execute", record_binding_insert)
+        try:
+            with pytest.raises(HTTPException) as late_refusal:
+                bind_workspace_reads_for_step(
+                    lane.db,
+                    claim=lane.claim,
+                    task_id=task_id,
+                    plan_revision=1,
+                    step_id="consume-atomic",
+                    selected_artifact_ids=(artifact.id, same_name_artifact.id),
+                )
+        finally:
+            event.remove(
+                lane.db.get_bind(), "before_cursor_execute", record_binding_insert
+            )
+        assert len(binding_inserts) == 1
+        assert late_refusal.value.detail["error"]["code"] == (
+            "task_input_authority_changed"
+        )
+        assert (
+            lane.db.query(TaskInputBinding)
+            .filter_by(task_id=task_id, step_id="consume-atomic")
+            .count()
+            == 1
+        )
+        assert (
+            lane.db.query(TaskInputBinding)
+            .filter_by(
+                task_id=task_id,
+                step_id="consume-atomic",
+                artifact_id=artifact.id,
+            )
+            .count()
+            == 0
+        )
         _bind_workspace_inputs_for_step(
             invocation,
             current_task,
@@ -837,11 +1033,13 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             step_id="consume",
             capability_id="workspace_list_files",
             selected_artifact_ids=_selected_task_input_ids(
-                {"artifact_id": str(artifact.id)}
+                {"input_ids": {"selected_data": str(artifact.id)}}
             ),
         )
         bindings = (
-            lane.db.query(TaskInputBinding).filter_by(task_id=task_id).all()
+            lane.db.query(TaskInputBinding)
+            .filter_by(task_id=task_id, step_id="consume")
+            .all()
         )
         assert len(bindings) == 1
         expected = {
@@ -885,7 +1083,11 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         assert all(not hasattr(binding, "profile_id") for binding in bindings)
         lane.db.commit()
         lane.db.expunge_all()
-        reloaded = lane.db.query(TaskInputBinding).filter_by(task_id=task_id).all()
+        reloaded = (
+            lane.db.query(TaskInputBinding)
+            .filter_by(task_id=task_id, step_id="consume")
+            .all()
+        )
         assert {
             binding.artifact_id: binding.artifact for binding in reloaded
         } == {selected_id: expected[selected_id]}
