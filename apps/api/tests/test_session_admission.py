@@ -389,6 +389,7 @@ def test_session_entry_sequence_is_independent_of_inbox_frontier():
         ("max_total_output_tokens", 1024),
         ("deadline_seconds", 60),
         ("profile_limits", {"max_attempts": 1, "max_output_tokens": 512}),
+        ("task_limits", {"max_tool_calls": 2, "max_model_turns": 4}),
     ],
 )
 def test_tool_enabled_inbox_admits_effective_task_limits(
@@ -425,9 +426,10 @@ def test_tool_enabled_inbox_admits_effective_task_limits(
 
         def resolve_with_stricter_snapshot(*args, **kwargs):
             resolved, revision = original_resolve(*args, **kwargs)
-            limits = resolved.loop_limits.model_copy(
-                update={strict_field: strict_value}
-            )
+            if strict_field == "task_limits":
+                limits = resolved.task_limits.model_copy(update=strict_value)
+                return resolved.model_copy(update={"task_limits": limits}), revision
+            limits = resolved.loop_limits.model_copy(update={strict_field: strict_value})
             return resolved.model_copy(update={"loop_limits": limits}), revision
 
         monkeypatch.setattr(
@@ -483,13 +485,16 @@ def test_tool_enabled_inbox_admits_effective_task_limits(
         if strict_field == "profile_limits":
             expected["max_generation_attempts"] = 1
             expected["max_output_tokens_per_request"] = 512
-        assert execution.episode_limits.max_tool_calls == 16
-        assert execution.episode_limits.max_model_turns == 20
+        if strict_field == "task_limits":
+            expected["max_tool_calls"] = 2
+            expected["max_model_turns"] = 4
+        assert execution.episode_limits.max_tool_calls == expected["max_tool_calls"]
+        assert execution.episode_limits.max_model_turns == expected["max_model_turns"]
         assert execution.episode_limits.max_generation_attempts == expected[
             "max_generation_attempts"
         ]
         assert execution.episode_limits.max_output_tokens == 48_000
-        if strict_field not in (None, "profile_limits"):
+        if strict_field not in (None, "profile_limits", "task_limits"):
             expected[strict_field] = min(expected[strict_field], strict_value)
         for field, value in expected.items():
             assert getattr(execution.loop_limits, field) == value
