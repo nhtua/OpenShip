@@ -247,10 +247,11 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
         assert connection.execute(
             text(
                 "SELECT plan_id, plan_digest, session_id, session_epoch, "
-                "artifact_size_bytes, artifact_media_type FROM task_input_bindings WHERE id=:id"
+                "artifact_size_bytes, artifact_media_type, producer_run_id, "
+                "producer_run_required FROM task_input_bindings WHERE id=:id"
             ),
             {"id": legacy_id},
-        ).one() == (None, None, None, None, None, None)
+        ).one() == (None, None, None, None, None, None, None, False)
         plan_id, session_id = uuid.uuid4(), uuid.uuid4()
         producer_id, alternate_producer_id = uuid.uuid4(), uuid.uuid4()
         connection.execute(text("INSERT INTO task_plans VALUES (:id)"), {"id": plan_id})

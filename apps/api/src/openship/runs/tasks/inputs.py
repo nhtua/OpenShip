@@ -227,17 +227,21 @@ def bind_task_input(
             "task_input_digest_changed", "Artifact metadata changed since it was read"
         )
     producer_run_id = row.originating_run_id
-    if producer_run_id is not None:
-        producer = db.get(Run, producer_run_id)
-        if (
-            producer is None
-            or producer.project_id != run.project_id
-            or producer.conversation_id != run.conversation_id
-        ):
-            raise _refused(
-                "task_input_scope_mismatch",
-                "Artifact producer is outside the current conversation",
-            )
+    if producer_run_id is None:
+        raise _refused(
+            "task_input_producer_missing",
+            "The task input has no producer run and is incomplete",
+        )
+    producer = db.get(Run, producer_run_id)
+    if (
+        producer is None
+        or producer.project_id != run.project_id
+        or producer.conversation_id != run.conversation_id
+    ):
+        raise _refused(
+            "task_input_scope_mismatch",
+            "Artifact producer is outside the current conversation",
+        )
     _verify_artifact_bytes(row, artifact)
 
     # Recheck mutable authority after byte I/O; no database lock spans storage I/O.
@@ -341,10 +345,10 @@ def bind_task_input(
         .first()
     )
     if existing is not None:
-        if existing.producer_run_required and existing.producer_run_id is None:
+        if existing.producer_run_id is None:
             raise _refused(
                 "task_input_producer_missing",
-                "The task input's required producer run no longer exists",
+                "The task input binding has no producer run and is incomplete",
             )
         if (
             existing.artifact_sha256 != artifact.sha256
@@ -353,7 +357,6 @@ def bind_task_input(
             or existing.session_id != current_session.id
             or existing.session_epoch != current_session.epoch
             or existing.producer_run_id != producer_run_id
-            or existing.producer_run_required != (producer_run_id is not None)
         ):
             raise _refused(
                 "task_input_authority_changed",

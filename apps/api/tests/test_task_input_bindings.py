@@ -32,6 +32,15 @@ def _v6_task(lane: Lane, monkeypatch) -> TaskRecord:
     monkeypatch.setattr(settings, "planning_v2_enabled", True)
     monkeypatch.setattr(settings, "artifact_root", lane.store.root)
     monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
+    store_artifact = lane.store_artifact
+
+    def store_artifact_with_producer(*args, **kwargs):
+        artifact = store_artifact(*args, **kwargs)
+        artifact.originating_run_id = lane.run.id
+        lane.db.commit()
+        return artifact
+
+    monkeypatch.setattr(lane, "store_artifact", store_artifact_with_producer)
     lane.run.graph_version = 6
     lane.run.kind = "chat"
     session = ConversationSession(
@@ -213,6 +222,94 @@ def test_changed_artifact_producer_refuses_binding_replay(tmp_path, monkeypatch)
         lane.db.close()
 
 
+def test_binding_without_producer_is_refused_without_mutation(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        artifact = lane.store_artifact(b"producer is required")
+        artifact.originating_run_id = None
+        lane.db.flush()
+        lane.db.commit()
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        binding_count = lane.db.query(TaskInputBinding).count()
+
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+
+        assert refused.value.detail["error"]["code"] == "task_input_producer_missing"
+        assert lane.db.query(TaskInputBinding).count() == binding_count
+    finally:
+        lane.db.close()
+
+
+def test_replay_refuses_persisted_null_producer(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"producer cleared")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ref,
+            purpose="data",
+        )
+        lane.db.commit()
+        legacy_values = {
+            column.key: getattr(binding, column.key)
+            for column in TaskInputBinding.__table__.columns
+            if column.key != "created_at"
+        }
+        legacy_values["producer_run_id"] = None
+        legacy_values["producer_run_required"] = False
+        lane.db.execute(
+            delete(TaskInputBinding).where(TaskInputBinding.id == binding.id)
+        )
+        lane.db.execute(insert(TaskInputBinding).values(**legacy_values))
+        lane.db.commit()
+        lane.db.expire_all()
+        binding = lane.db.get(TaskInputBinding, binding.id)
+
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+
+        assert refused.value.detail["error"]["code"] == "task_input_producer_missing"
+    finally:
+        lane.db.close()
+
+
 def test_deleting_input_producer_invalidates_binding_authority(tmp_path, monkeypatch):
     lane = Lane(tmp_path)
     engine = lane.db.get_bind()
@@ -311,7 +408,7 @@ def test_deleting_input_producer_invalidates_binding_authority(tmp_path, monkeyp
         assert refused.value.detail["error"]["code"] == "task_input_producer_missing"
         assert (
             refused.value.detail["error"]["message"]
-            == "The task input's required producer run no longer exists"
+            == "The task input has no producer run and is incomplete"
         )
     finally:
         lane.db.close()
@@ -1397,7 +1494,6 @@ def test_persisted_authority_pins_cannot_be_mutated(tmp_path, monkeypatch):
         ("artifact_size_bytes", 999),
         ("artifact_media_type", "application/json"),
         ("producer_run_id", uuid.uuid4()),
-        ("producer_run_required", True),
         ("purpose", "other"),
     ],
 )

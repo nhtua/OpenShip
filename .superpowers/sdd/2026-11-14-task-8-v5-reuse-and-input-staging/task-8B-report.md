@@ -266,3 +266,72 @@ final full-lane result above is after that correction.
 
 - PostgreSQL contention qualification remains **open under Task 8E**; deletion
   and trigger behavior do not qualify concurrent insert/downgrade contention.
+
+## Review fix round 4 (base `20d584e`)
+
+Requirement 11 supersedes the round-3 marker-based distinction. A NULL producer
+is uniformly incomplete regardless of `producer_run_required`: binding a new
+artifact with no producer and replaying any persisted binding with no producer
+both refuse with `task_input_producer_missing`. The marker column remains in
+the already-applied migration schema for compatibility, but it is not consulted
+as authority by application code. Invalidation (`producer_run_id` becoming
+NULL), including `ON DELETE SET NULL`, can only deny authority; it cannot grant
+or restore authority. Existing substitution protections remain in place on
+SQLite and PostgreSQL: NULL-to-run-id and run-id-to-different-run-id updates
+are refused by the database triggers. Legacy rows whose producer was already
+NULL at migration time remain incomplete; the additive migration does not
+backfill them. The migration regression asserts the legacy row remains
+`producer_run_id=NULL` with the legacy false marker after upgrade; the separate
+replay regression verifies that a false-marker NULL row is refused.
+
+### Corrected authority-consumer audit
+
+`rg -n "TaskInputBinding|task_input_bindings|task_inputs" apps/api/src/openship`
+found:
+
+- `apps/api/src/openship/runs/tasks/inputs.py::bind_task_input`: new artifact
+  binding refuses a NULL derived producer (`task_input_producer_missing`);
+  existing-binding replay refuses any NULL persisted producer with the same
+  code, regardless of the marker. Replays also refuse incomplete artifact
+  metadata with `task_input_reference_changed`.
+- `apps/api/src/openship/runs/tasks/models.py::TaskInputBinding.artifact`:
+  returns no `ArtifactRef` if persisted size or media type is missing. This
+  incomplete-metadata behavior is unchanged and remains unusable for authority.
+- `apps/api/src/openship/runs/models.py`: relationship registration only; it
+  does not consume a binding as execution authority.
+
+No other `TaskInputBinding` authority consumers were found in
+`apps/api/src/openship`. `apps/api/tests/conftest.py` creates the general SQLite
+engine without enabling foreign keys, so FK-enabling assertions are scoped to
+`test_deleting_input_producer_invalidates_binding_authority`, which explicitly
+enables enforcement and removes its checkout/checkin listeners in `finally` to
+restore the baseline.
+
+### Exact RED / GREEN commands and results
+
+Commands ran from `apps/api`.
+
+- **RED — NULL-producer binding was accepted:**
+  `uv run pytest -q tests/test_task_input_bindings.py::test_binding_without_producer_is_refused_without_mutation tests/test_task_input_bindings.py::test_replay_refuses_persisted_null_producer_without_marker_exception -x`
+  — first test failed as expected because no `HTTPException` was raised.
+- **GREEN — focused binding suite:**
+  `uv run pytest -q tests/test_task_input_bindings.py` — **57 passed**, one
+  pre-existing SQLAlchemy deprecation warning.
+  The replay regression seeds a legacy-style NULL-producer row with
+  `producer_run_required=false` and verifies it receives the same refusal.
+- **GREEN — full authorized PostgreSQL migration suite:**
+  `TEST_POSTGRES_URL="$AUTHORIZED_DISPOSABLE_POSTGRES_URL" uv run pytest -q tests/test_task_input_authority_migration.py`
+  — **7 passed**, one pre-existing SQLAlchemy deprecation warning, using the
+  authorized disposable endpoint and test's uniquely owned temporary schemas;
+  includes preservation of the
+  pre-migration NULL producer and false marker.
+- **Required full credential-free API lane:**
+  `uv run python scripts/run_selected_tests.py --full-lane` — **2,500 passed,
+  1 skipped, 0 failed** across eight shards.
+- **Lint and whitespace checks:**
+  `uv run ruff check src/openship/runs/tasks/inputs.py tests/test_task_input_bindings.py tests/test_task_input_authority_migration.py`
+  and `git diff --check` — passed.
+
+PostgreSQL contention qualification remains **open under Task 8E**; it is not
+claimed as passed. No database was created or dropped, and the forbidden
+`tests/integration/test_tool_admission_postgres.py` was not run.
