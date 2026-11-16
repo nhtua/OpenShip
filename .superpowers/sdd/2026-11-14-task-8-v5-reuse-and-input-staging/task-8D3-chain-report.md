@@ -90,15 +90,15 @@ Result: **185 passed, 1 skipped** (one existing SQLAlchemy deprecation warning).
 Ruff check passed for the production and test files. Ruff format check passed
 for the new test; checking the whole touched gateway file reports existing
 formatting differences in unrelated sections, which were not reformatted to
-avoid broad unrelated churn. `git diff --check` passed.
+avoid broad unrelated churn. `git diff --check` passed. The successful commit
+hooks also passed API Ruff Lint, API Unit Tests, and staged Rayloc scan.
 
 Final safe credential-free lane:
 
 `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
 
 Result: **2,576 passed, 2 skipped**, across 8 shards. The prohibited test module
-was explicitly ignored; it was not run or collected. Commit hooks have not
-been run.
+was explicitly ignored; it was not run or collected.
 
 ## Residual gates / blockers
 
