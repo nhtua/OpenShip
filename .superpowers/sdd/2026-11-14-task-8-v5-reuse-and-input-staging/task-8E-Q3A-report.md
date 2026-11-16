@@ -8,7 +8,8 @@ review; **Q3A acceptance is pending**. This does not complete Q3: in-flight
 binding takeover (Q3B) and task/plan lock-wait lease expiry (Q3C) remain open.
 No production source or coordinator document was changed. The previous Q3
 report-only commit is `a882135`; the initial Q3A test/report commit is
-`2c17276`.
+`2c17276`; cleanup fix-round 1 is `31a0d6b`, and this cleanup fix-round 2 is
+`dacdd21`.
 
 ## Test lifecycle and assertions
 
@@ -86,9 +87,13 @@ run. The authorized PostgreSQL endpoint was supplied only through
   — file-based message had a fresh `rayloc scan` with **0 findings** immediately
   before use; **API Ruff Lint passed, API Unit Tests passed, staged Rayloc secret
   scan passed**; hooks for unrelated paths reported no files to check.
-- Current fix-round commit hook command/result will be recorded in a report
-  update after that commit completes; the historical result above is not
-  represented as current.
+- Cleanup fix-round 2 commit hook command:
+  `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' git commit --file '/tmp/openship-task-8e-q3a-round2-commit-message.txt'`
+  — the file-based message had a fresh `rayloc scan` with **0 findings**
+  immediately before use; **API Ruff Lint passed, API Unit Tests passed, staged
+  Rayloc secret scan passed**; hooks for unrelated paths reported no files to
+  check. This is the current fix-round result; the historical hook result above
+  is retained only as historical evidence.
 
 The successful pytest commands emitted the existing SQLAlchemy
 `declarative_base()` deprecation warning. No production behavior failure was
