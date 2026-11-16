@@ -22,7 +22,9 @@ precise `lease_lost` code.
 
 ### Exact RED / GREEN commands and results
 
-Commands ran from `apps/api`.
+Commands ran from `apps/api`. The disposable endpoint's password is redacted
+from this committed report; the command shape, database, module, and results are
+preserved.
 
 - **RED — revocation/readiness regression:**
   `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
