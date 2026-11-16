@@ -2359,8 +2359,111 @@ def test_lease_expiry_for_owned_writer_at_task_and_plan_lock_boundaries(
     event.listen(engine, "commit", record_owned_commit)
     holder = None
     try:
-        task = _v6_task(lane, monkeypatch)
+        monkeypatch.setattr(settings, "planning_v2_enabled", True)
+        monkeypatch.setattr(settings, "artifact_root", lane.store.root)
+        monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
+
+        # Leave Lane's original tool-run scaffolding behind. This Q3C binder
+        # uses a distinct v6 chat run whose claim and session owner are acquired
+        # by the maintained command/queue path, not Lane's direct test claim.
+        lane.run.status = "completed"
         producer = _prior_run(lane)
+        transport = lane.db.get(MessageTransportState, 1)
+        assert transport is not None
+        transport.active = True
+        transport.execution_open = True
+        session = ConversationSession(
+            conversation_id=lane.conversation.id,
+            project_id=lane.project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="active",
+        )
+        lane.db.add(session)
+        lane.db.flush()
+        run = Run(
+            conversation_id=lane.conversation.id,
+            project_id=lane.project.id,
+            session_id=session.id,
+            client_request_id=str(uuid.uuid4()),
+            status="queued",
+            kind="chat",
+            graph_version=6,
+            fence=0,
+        )
+        lane.db.add(run)
+        lane.db.flush()
+        job = RunJob(run_id=run.id, available_at=datetime.now(UTC))
+        lane.db.add(job)
+        lane.db.flush()
+        generation = job.dispatch_generation
+        epoch = transport.transport_epoch
+        enqueue_run(lane.db, run.id, generation, epoch=epoch)
+        lane.db.commit()
+
+        lease_seconds = 5 if expire_during_wait else 60
+        decision = claim_run(
+            lane.db,
+            run_id=run.id,
+            generation=generation,
+            epoch=epoch,
+            worker_id=f"q3c-{uuid.uuid4().hex[:16]}",
+            lease_seconds=lease_seconds,
+        )
+        assert decision.kind == "claimed", f"{decision.kind}: {decision.code}"
+        assert decision.claim is not None
+        lane.run = run
+        lane.job = job
+        lane.claim = decision.claim
+        with factory() as claimed:
+            persisted_job = claimed.query(RunJob).filter_by(run_id=run.id).one()
+            persisted_session = claimed.get(ConversationSession, session.id)
+            assert persisted_job.fence == decision.claim.fence
+            assert persisted_job.owner_id == decision.claim.worker_id
+            persisted_lease = persisted_job.lease_until
+            if persisted_lease.tzinfo is None:
+                persisted_lease = persisted_lease.replace(tzinfo=UTC)
+            assert persisted_lease == decision.claim.lease_until
+            assert run.fence == decision.claim.fence
+            assert persisted_session.owner_run_id == run.id
+            assert persisted_session.owner_fence == decision.claim.fence
+
+        task = TaskRecord(
+            run_id=run.id,
+            project_id=lane.project.id,
+            conversation_id=lane.conversation.id,
+            initiator_id=lane.user.id,
+            graph_version=6,
+            current_revision=1,
+            status="planned",
+        )
+        plan = TaskPlan(
+            revision=1,
+            intent="Analyze the approved workspace artifact.",
+            steps=(
+                TaskStep(
+                    id="analyze",
+                    intent="Analyze the selected data.",
+                    completion_checks=("Produce a verified analysis.",),
+                ),
+            ),
+            status="validated",
+        )
+        lane.db.add(task)
+        lane.db.flush()
+        plan_row = TaskPlanRecord(
+            task_id=task.id,
+            run_id=run.id,
+            revision=1,
+            digest=plan.digest,
+            status="validated",
+            plan_json=plan.model_dump_json(),
+        )
+        lane.db.add(plan_row)
+        task.digest = plan.digest
+        lane.db.commit()
+
         artifact = lane.store_artifact(b"new binding bytes")
         committed_artifact = lane.store_artifact(b"pre-existing evidence bytes")
         artifact.originating_run_id = producer.id
@@ -2408,15 +2511,6 @@ def test_lease_expiry_for_owned_writer_at_task_and_plan_lock_boundaries(
                 before, Artifact, Artifact.id == committed_artifact.id
             )
         assert bindings_before and bindings_before[0][0] == existing.id
-        with factory.begin() as shorten_lease:
-            shorten_lease.execute(
-                text(
-                    "UPDATE run_jobs SET lease_until=clock_timestamp() + "
-                    "(:seconds * interval '1 second') "
-                    "WHERE run_id=:id"
-                ),
-                {"id": lane.claim.run_id, "seconds": 1 if expire_during_wait else 60},
-            )
         holder = engine.connect()
         transaction = holder.begin()
         holder.execute(
@@ -2489,11 +2583,12 @@ def test_lease_expiry_for_owned_writer_at_task_and_plan_lock_boundaries(
                     text(
                         "SELECT activity.pid, activity.wait_event_type, activity.wait_event, "
                         "pg_blocking_pids(activity.pid), activity.query, "
-                        "clock_timestamp() "
-                        "FROM pg_stat_activity AS activity "
+                        "clock_timestamp(), job.lease_until "
+                        "FROM pg_stat_activity AS activity JOIN run_jobs AS job "
+                        "ON job.run_id=:run "
                         "WHERE activity.pid=:pid AND activity.datname=current_database()"
                     ),
-                    {"pid": writer_pid},
+                    {"pid": writer_pid, "run": lane.claim.run_id},
                 ).first()
             if wait_evidence and wait_evidence.wait_event_type == "Lock":
                 break
@@ -2502,7 +2597,7 @@ def test_lease_expiry_for_owned_writer_at_task_and_plan_lock_boundaries(
             pytest.fail(f"owned writer PID {writer_pid} never waited at {boundary}")
         blocker_pid = holder.execute(text("SELECT pg_backend_pid()")).scalar_one()
         assert blocker_pid in wait_evidence[3], (writer_pid, wait_evidence)
-        expired_at = None
+        clock_sample = None
         if expire_during_wait:
             expiry_deadline = time.monotonic() + 10
             while time.monotonic() < expiry_deadline:
@@ -2519,12 +2614,27 @@ def test_lease_expiry_for_owned_writer_at_task_and_plan_lock_boundaries(
                     ).first()
                     if evidence and evidence[2]:
                         assert evidence[3] == "Lock" and blocker_pid in evidence[4]
-                        expired_at = (evidence[0], evidence[1])
+                        clock_sample = (evidence[0], evidence[1])
                         break
                 time.sleep(0.05)
-            assert expired_at is not None, (
+            assert clock_sample is not None, (
                 "database clock never proved expiry during lock wait"
             )
+        else:
+            with engine.connect() as clock:
+                evidence = clock.execute(
+                    text(
+                        "SELECT clock_timestamp(), job.lease_until, "
+                        "clock_timestamp() < job.lease_until, activity.wait_event_type, "
+                        "pg_blocking_pids(activity.pid) "
+                        "FROM run_jobs AS job CROSS JOIN pg_stat_activity AS activity "
+                        "WHERE job.run_id=:run AND activity.pid=:pid"
+                    ),
+                    {"run": lane.claim.run_id, "pid": writer_pid},
+                ).first()
+            assert evidence and evidence[2]
+            assert evidence[3] == "Lock" and blocker_pid in evidence[4]
+            clock_sample = (evidence[0], evidence[1])
         transaction.commit()
         holder.close()
         holder = None
@@ -2563,7 +2673,7 @@ def test_lease_expiry_for_owned_writer_at_task_and_plan_lock_boundaries(
         print(
             f"Q3C boundary={boundary} expiry={expire_during_wait} writer_pid={writer_pid} "
             f"blocker_pid={blocker_pid} blocker_table={boundary} wait_event={wait_evidence.wait_event} "
-            f"database_clock_expiry={expired_at}"
+            f"database_clock={clock_sample[0]} persisted_lease_until={clock_sample[1]}"
         )
     finally:
         event.remove(engine, "commit", record_owned_commit)
@@ -2571,8 +2681,16 @@ def test_lease_expiry_for_owned_writer_at_task_and_plan_lock_boundaries(
             holder.close()
         if "worker" in locals() and worker.is_alive():
             worker.join(timeout=15)
-        if "worker" in locals() and (worker.is_alive() or not finished.is_set()):
-            engine._q3_worker_schema_cleanup_safe = False
-        else:
-            engine._q3_worker_schema_cleanup_safe = True
+        if "worker" in locals():
+            worker_acknowledged = finished.is_set() and not worker.is_alive()
+            with backend_lock:
+                tracker_empty = not active_backends
+            if worker_acknowledged and tracker_empty:
+                engine._q3_worker_schema_cleanup_safe = True
+            else:
+                engine._q3_worker_schema_cleanup_safe = False
+            if worker_acknowledged:
+                assert tracker_empty, (
+                    "worker acknowledged exit with owned PID still tracked"
+                )
         lane.db.close()
