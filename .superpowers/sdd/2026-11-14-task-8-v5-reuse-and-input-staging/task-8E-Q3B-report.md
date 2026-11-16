@@ -7,6 +7,7 @@ post-worker successor-state comparison, populates the pre-existing run-binding
 and step-attempt rows before snapshotting, and adds current-round commit-hook
 evidence below. This remains a tests-only qualification attempt and does not
 claim Q3B, Q3, overall 8E, or 8F acceptance. No production source was changed.
+Q3B acceptance remains pending independent re-review.
 
 ## Case and lifecycle
 
@@ -23,7 +24,8 @@ the real `ToolGateway.execute_tool` workspace publication path, then records
 the resulting successful operation using the same FK-backed ORM path used by
 existing workspace-flow tests in this module. These rows are committed before
 the race and are asserted nonempty. It then starts a real binder thread with
-its own PostgreSQL session. It wraps `LocalArtifactStore.open_verified`'s returned stream only to
+its own PostgreSQL session. It wraps the returned stream from
+`LocalArtifactStore.open_verified` only to
 gate the first `read`: the wrapper first calls the real stream's `read`, then
 signals the test and waits. Thus the binder has read actual artifact bytes and
 is still inside `_verify_artifact_bytes` while takeover occurs. The bounded
@@ -104,7 +106,9 @@ redacted in this report.
 - `uv run ruff check tests/integration/test_task_input_authority_postgres.py`,
   `uv run ruff format --check tests/integration/test_task_input_authority_postgres.py`,
   and `git diff --check` — passed.
-- Safe full lane — final-tree result will be recorded after this fix-round run.
+- Safe full lane:
+  `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
+  — **2,571 passed, 2 skipped**, all eight shards exited 0 (206.0 seconds).
 
 An initial test attempt correctly exposed fixture configuration that left the
 transport inactive, so `claim_run` deferred with `transport_inactive`. The
@@ -116,10 +120,19 @@ operation and existing FK-backed row path in this module.
 
 ### Fix-round commit hook evidence
 
-Record the exact file-based commit command, fresh Rayloc message-file scan
-finding count, and each hook's output for the current fix-round commit here
-after that commit runs. The earlier commit's hook evidence is historical and
-does not qualify this round.
+Fix-round implementation commit `61fb297`:
+
+`PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' git commit --file '/tmp/openship-task-8e-q3b-fixround1-commit-message.txt'`
+
+The fresh Rayloc scan of that exact message file immediately before the commit
+reported **0 findings**. Hook output: Ruff Lint skipped (no matching files);
+Run Tests skipped (no matching files); API Ruff Lint passed; API Unit Tests
+passed; Vue Typecheck skipped (no matching files); Frontend Unit Tests skipped
+(no matching files); staged Rayloc secret scan passed. The forbidden
+fixed-database module was explicitly ignored via `PYTEST_ADDOPTS`.
+
+Commit-hook evidence in the earlier Q3B submission is historical and is not
+used as evidence for this fix round.
 
 ## Remaining limits
 
