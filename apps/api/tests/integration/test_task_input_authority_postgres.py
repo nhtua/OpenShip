@@ -68,15 +68,23 @@ def _run_bounded_workers(
     authorize_cleanup=None,
     on_unterminated=None,
 ):
-    """Bound worker cleanup; authorize schema teardown only after an exit proof."""
+    """Bound worker cleanup; require each attempted worker's explicit exit ack."""
+    completions = {worker_id: threading.Event() for worker_id in worker_ids}
+
+    def acknowledged_worker(worker_id):
+        try:
+            worker(worker_id)
+        finally:
+            completions[worker_id].set()
+
     threads = [
-        threading.Thread(target=worker, args=(worker_id,), daemon=True)
+        threading.Thread(target=acknowledged_worker, args=(worker_id,), daemon=True)
         for worker_id in worker_ids
     ]
     start = start_thread or (lambda thread: thread.start())
     join = join_thread or (lambda thread, wait: thread.join(timeout=wait))
     is_sessions_closed = sessions_closed or (lambda: True)
-    started = []
+    attempted = []
     primary_error = None
     primary_traceback = None
     cleanup_errors = []
@@ -95,37 +103,50 @@ def _run_bounded_workers(
                 cleanup_errors.append(error)
 
     def exit_proof():
-        alive = [thread for thread in started if thread.is_alive()]
+        unacknowledged = [
+            worker_id for worker_id in attempted if not completions[worker_id].is_set()
+        ]
         try:
             closed = is_sessions_closed()
         except BaseException as error:  # noqa: BLE001
             cleanup_errors.append(error)
             closed = False
-        return alive, closed
+        return unacknowledged, closed
 
     try:
-        for thread in threads:
+        for worker_id, thread in zip(worker_ids, threads, strict=True):
+            # Include the worker before invoking start: a start callback can
+            # raise after the OS thread has begun running.
+            attempted.append(worker_id)
             start(thread)
-            if thread.ident is not None:
-                started.append(thread)
         if not finished.wait(timeout=timeout):
             raise TimeoutError(f"workers did not finish within {timeout} seconds")
     except BaseException as error:  # noqa: BLE001
         primary_error = error
         primary_traceback = error.__traceback__
-        started = [thread for thread in threads if thread.ident is not None]
         cancel_workers()
 
-    join_workers(started)
-    survivors, closed = exit_proof()
-    if survivors or not closed or cleanup_errors:
+    candidates = [threads[worker_ids.index(worker_id)] for worker_id in attempted]
+    join_workers(candidates)
+    unacknowledged, closed = exit_proof()
+    if unacknowledged or not closed or cleanup_errors:
         cancel_workers()
-        join_workers(started)
-        survivors, closed = exit_proof()
+        join_workers(candidates)
+        unacknowledged, closed = exit_proof()
 
-    if survivors or not closed:
-        blocker = on_unterminated(survivors) if on_unterminated is not None else None
-        names = ", ".join(thread.name for thread in survivors) or "session context"
+    if unacknowledged or not closed:
+        blocker = None
+        if on_unterminated is not None:
+            try:
+                blocker = on_unterminated(
+                    [
+                        threads[worker_ids.index(worker_id)]
+                        for worker_id in unacknowledged
+                    ]
+                )
+            except BaseException as error:  # noqa: BLE001
+                cleanup_errors.append(error)
+        names = ", ".join(unacknowledged) or "session context"
         detail = f"{names}; {blocker}" if blocker else names
         failure = RuntimeError(
             "could not prove owned worker/session exit; preserving schema and engine: "
@@ -250,11 +271,11 @@ def test_worker_start_failure_waits_for_owned_session_exit():
         nonlocal start_count
         threads.append(thread)
         start_count += 1
-        if start_count == 2:
-            raise RuntimeError("injected second worker start failure")
         thread.start()
+        if start_count == 1:
+            raise RuntimeError("injected partial-start failure after first start")
 
-    with pytest.raises(RuntimeError, match="injected second worker start failure"):
+    with pytest.raises(RuntimeError, match="injected partial-start failure"):
         _run_bounded_workers(
             ("worker-a", "worker-b"),
             worker,
@@ -266,7 +287,7 @@ def test_worker_start_failure_waits_for_owned_session_exit():
     assert len(session_exits) == 1
     assert len(worker_errors) == 1
     assert isinstance(worker_errors[0], threading.BrokenBarrierError)
-    assert len(threads) == 2
+    assert len(threads) == 1
     assert all(thread.daemon for thread in threads)
     assert all(not thread.is_alive() for thread in threads)
 
@@ -430,6 +451,76 @@ def test_join_error_after_completion_event_still_proves_exit():
     assert cleanup_allowed["value"]
 
 
+def test_false_stopped_flag_with_empty_backend_map_does_not_authorize_cleanup():
+    entered_session = threading.Event()
+    release_session = threading.Event()
+    session_exited = threading.Event()
+    finished = threading.Event()
+    active_backends = {}
+    cleanup_allowed = {"value": False}
+    threads = []
+
+    @contextmanager
+    def owned_session():
+        try:
+            entered_session.set()
+            yield
+        finally:
+            session_exited.set()
+
+    def worker(_worker_id):
+        try:
+            with owned_session():
+                # Reproduce the vulnerable interval: Session exists, but the
+                # backend-registration map is still empty.
+                release_session.wait(timeout=5)
+        finally:
+            finished.set()
+
+    def start_thread(thread):
+        threads.append(thread)
+        thread.start()
+
+    def emulate_py311_interrupted_join(thread, _timeout):
+        # CPython 3.11's interrupted join can set Thread._is_stopped while the
+        # target still runs. Keep the real worker/context alive and emulate
+        # only the resulting false is_alive() report.
+        thread.is_alive = lambda: False
+
+    def quarantine(unacknowledged):
+        assert len(unacknowledged) == 1
+        assert session_exited.is_set() is False
+        assert not active_backends
+        assert not cleanup_allowed["value"]
+
+    try:
+        with pytest.raises(RuntimeError, match="preserving schema and engine"):
+            _run_bounded_workers(
+                ("worker-a",),
+                worker,
+                finished,
+                cancel=lambda: None,
+                timeout=0.01,
+                start_thread=start_thread,
+                join_thread=emulate_py311_interrupted_join,
+                sessions_closed=lambda: not active_backends,
+                authorize_cleanup=lambda: cleanup_allowed.update(value=True),
+                on_unterminated=quarantine,
+            )
+        assert entered_session.is_set()
+        assert not session_exited.is_set()
+        assert not active_backends
+        assert not cleanup_allowed["value"]
+        assert threads[0].is_alive() is False  # deliberately unreliable signal
+    finally:
+        release_session.set()
+        assert finished.wait(timeout=2)
+        del threads[0].is_alive
+        threads[0].join(timeout=2)
+    assert session_exited.is_set()
+    assert not cleanup_allowed["value"]
+
+
 def test_unterminated_worker_keeps_schema_cleanup_quarantined():
     entered = threading.Event()
     release = threading.Event()
@@ -463,7 +554,7 @@ def test_unterminated_worker_keeps_schema_cleanup_quarantined():
         raise RuntimeError("injected owned-worker join failure")
 
     def quarantine(survivors):
-        assert len(survivors) == 1 and survivors[0].is_alive()
+        assert len(survivors) == 1
         assert not session_exited.is_set()
         assert not cleanup_allowed["value"]
         assert not schema_engine._q3_worker_schema_cleanup_safe
@@ -488,13 +579,12 @@ def test_unterminated_worker_keeps_schema_cleanup_quarantined():
         assert entered.is_set()
         assert quarantine_observations == [True]
         assert not cleanup_allowed["value"]
-        assert threads[0].is_alive()
         assert not session_exited.is_set()
         assert not schema_engine._q3_worker_schema_cleanup_safe
     finally:
         release.set()
+        assert finished.wait(timeout=2)
         threads[0].join(timeout=2)
-    assert not threads[0].is_alive()
     assert session_exited.is_set()
     assert not cleanup_allowed["value"]
     assert not schema_engine._q3_worker_schema_cleanup_safe
@@ -637,7 +727,6 @@ def test_competing_queue_workers_have_one_persisted_session_owner(
             ),
             on_unterminated=quarantine_schema_if_workers_survive,
         )
-        assert not any(thread.is_alive() for thread in workers)
         assert all(thread.daemon for thread in workers)
         assert not failures, [repr(error) for error in failures]
         assert len(outcomes) == 2
