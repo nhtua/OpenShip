@@ -51,42 +51,75 @@ from src.openship.runs.tasks.models import (
 )
 
 
-def test_shared_cache_read_uncommitted_is_refused_without_rolling_back_pending_work(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    ("cache_mode", "read_uncommitted"),
+    [("shared", 0), ("private", 1)],
+)
+def test_unsafe_sqlite_visibility_refused_with_actual_pending_rows(
+    tmp_path, cache_mode, read_uncommitted
 ):
     from sqlalchemy.pool import QueuePool
 
+    from tests.test_task_input_committed_read_pool import Pending
+
+    url = (
+        f"sqlite:///file:{tmp_path}/shared.db?cache=shared&uri=true"
+        if cache_mode == "shared"
+        else f"sqlite:///{tmp_path}/private-read-uncommitted.db"
+    )
     engine = create_engine(
-        f"sqlite:///file:{tmp_path}/shared.db?cache=shared&uri=true",
+        url,
         poolclass=QueuePool,
         connect_args={"check_same_thread": False},
     )
-    assert engine.url.query.get("cache") == "shared"
-    event.listen(
-        engine,
-        "connect",
-        lambda connection, record: connection.execute("PRAGMA read_uncommitted=1"),
-    )
-    with engine.connect() as conn:
-        conn.exec_driver_sql("PRAGMA read_uncommitted=1")
-        assert conn.exec_driver_sql("PRAGMA read_uncommitted").scalar_one() == 1
-    engine.dispose()
-    # The production helper must reject this visibility configuration before
-    # starting an owned writer transaction; pending caller state stays intact.
-    db = Session(engine)
+    if read_uncommitted:
+        event.listen(
+            engine,
+            "connect",
+            lambda connection, record: connection.execute("PRAGMA read_uncommitted=1"),
+        )
+    Pending.metadata.create_all(engine)
+    db = Session(engine, autoflush=False)
     try:
-        with pytest.raises(HTTPException) as refused:
-            from src.openship.runs.tasks.inputs import _independent_session
-
-            with _independent_session(db):
-                pass
+        committed = Pending(value="committed")
+        db.add(committed)
+        db.commit()
+        db.add(Pending(value="uncommitted"))
+        db.flush()
+        committed.value = "pending edit"
+        connection = db.connection()
+        assert (
+            connection.exec_driver_sql("PRAGMA read_uncommitted").scalar_one()
+            == read_uncommitted
+        )
+        with (
+            pytest.raises(HTTPException) as refused,
+            task_inputs._independent_session(db),
+        ):
+            pytest.fail("unsafe visibility was accepted")
         assert refused.value.detail["error"]["code"] == (
             "task_input_committed_read_unavailable"
         )
-        assert "read_uncommitted" in refused.value.detail["error"]["message"]
+        if cache_mode == "shared":
+            assert "private-cache" in refused.value.detail["error"]["message"]
+        else:
+            assert "read_uncommitted" in refused.value.detail["error"]["message"]
         assert db.is_active
+        assert committed.value == "pending edit"
+        assert db.query(Pending.value).order_by(Pending.id).all() == [
+            ("committed",),
+            ("uncommitted",),
+        ]
+        assert (
+            db.execute(
+                text("SELECT value FROM pending WHERE id = :id"),
+                {"id": committed.id},
+            ).scalar_one()
+            == "committed"
+        )
         assert db.execute(text("SELECT 1")).scalar_one() == 1
     finally:
+        db.rollback()
         db.close()
         engine.dispose()
 
@@ -96,16 +129,23 @@ def test_custom_shared_cache_sqlite_creator_is_refused(tmp_path):
 
     from sqlalchemy.pool import QueuePool
 
+    from tests.test_task_input_committed_read_pool import Pending
+
     path = f"file:task8c-{uuid.uuid4()}?mode=memory&cache=shared"
     engine = create_engine(
         "sqlite://",
         poolclass=QueuePool,
         creator=lambda: sqlite3.connect(path, uri=True, check_same_thread=False),
     )
-    db = Session(engine)
+    Pending.metadata.create_all(engine)
+    db = Session(engine, autoflush=False)
     try:
-        db.execute(text("CREATE TABLE pending_work (value TEXT)"))
-        db.execute(text("INSERT INTO pending_work VALUES ('preserved')"))
+        committed = Pending(value="committed")
+        db.add(committed)
+        db.commit()
+        db.add(Pending(value="uncommitted"))
+        db.flush()
+        committed.value = "pending edit"
         with pytest.raises(HTTPException) as refused:
             from src.openship.runs.tasks.inputs import _independent_session
 
@@ -116,10 +156,19 @@ def test_custom_shared_cache_sqlite_creator_is_refused(tmp_path):
         )
         assert "private-cache" in refused.value.detail["error"]["message"]
         assert db.is_active
+        assert committed.value == "pending edit"
+        assert db.query(Pending.value).order_by(Pending.id).all() == [
+            ("committed",),
+            ("uncommitted",),
+        ]
         assert (
-            db.execute(text("SELECT value FROM pending_work")).scalar_one()
-            == "preserved"
+            db.execute(
+                text("SELECT value FROM pending WHERE id = :id"),
+                {"id": committed.id},
+            ).scalar_one()
+            == "committed"
         )
+        assert db.execute(text("SELECT 1")).scalar_one() == 1
     finally:
         db.close()
         engine.dispose()
@@ -406,19 +455,43 @@ def test_connection_bound_session_refuses_without_independent_commit_boundary(
     try:
         task = _v6_task(lane, monkeypatch)
         engine = lane.db.get_bind()
+        from tests.test_task_input_committed_read_pool import Pending
+
+        Pending.__table__.create(engine, checkfirst=True)
+        committed = Pending(value="committed")
+        lane.db.add(committed)
+        lane.db.commit()
         with (
             engine.connect() as connection,
-            Session(bind=connection) as bound_db,
-            pytest.raises(HTTPException) as caught,
+            Session(bind=connection, autoflush=False) as bound_db,
         ):
-            bind_workspace_read_input(
-                bound_db,
-                claim=lane.claim,
-                task_id=task.id,
-                plan_revision=1,
-                step_id="analyze",
-                operation_id=uuid.uuid4(),
+            bound_db.add(Pending(value="uncommitted"))
+            bound_db.flush()
+            committed_in_session = bound_db.get(Pending, committed.id)
+            committed_in_session.value = "pending edit"
+            with pytest.raises(HTTPException) as caught:
+                bind_workspace_read_input(
+                    bound_db,
+                    claim=lane.claim,
+                    task_id=task.id,
+                    plan_revision=1,
+                    step_id="analyze",
+                    operation_id=uuid.uuid4(),
+                )
+            assert bound_db.is_active
+            assert committed_in_session.value == "pending edit"
+            assert bound_db.query(Pending.value).order_by(Pending.id).all() == [
+                ("committed",),
+                ("uncommitted",),
+            ]
+            assert (
+                bound_db.execute(
+                    text("SELECT value FROM pending WHERE id = :id"),
+                    {"id": committed.id},
+                ).scalar_one()
+                == "committed"
             )
+            assert bound_db.execute(text("SELECT 1")).scalar_one() == 1
         assert caught.value.detail["error"]["code"] == (
             "task_input_committed_read_unavailable"
         )
@@ -436,11 +509,20 @@ def test_shared_connection_engine_refuses_before_owned_binding_session(
         poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
+    from tests.test_task_input_committed_read_pool import Pending
+
+    Pending.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     lane = Lane(tmp_path, session_factory=factory)
     try:
         task = _v6_task(lane, monkeypatch)
         artifact = lane.store_artifact(b"shared connection must not authorize")
+        committed = Pending(value="committed")
+        lane.db.add(committed)
+        lane.db.commit()
+        lane.db.add(Pending(value="uncommitted"))
+        lane.db.flush()
+        committed.value = "pending edit"
         with pytest.raises(HTTPException) as caught:
             bind_workspace_reads_for_step(
                 lane.db,
@@ -453,6 +535,20 @@ def test_shared_connection_engine_refuses_before_owned_binding_session(
         assert caught.value.detail["error"]["code"] == (
             "task_input_committed_read_unavailable"
         )
+        assert lane.db.is_active
+        assert committed.value == "pending edit"
+        assert lane.db.query(Pending.value).order_by(Pending.id).all() == [
+            ("committed",),
+            ("uncommitted",),
+        ]
+        assert (
+            lane.db.execute(
+                text("SELECT value FROM pending WHERE id = :id"),
+                {"id": committed.id},
+            ).scalar_one()
+            == "committed"
+        )
+        assert lane.db.execute(text("SELECT 1")).scalar_one() == 1
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
     finally:
         lane.db.close()

@@ -1,97 +1,149 @@
 # Task 8E Q2 qualification report
 
-## Result and scope
+## Current status
 
-Q2 adds tests for real bounded-pool exhaustion and installed-runtime local SQLite
-committed-read behavior. No production source or coordinator-owned report/plan
-was changed. This does not claim overall 8E acceptance, independent Terra
-acceptance, deployment verification, or completion of the other 8E/8D3/8F
-gates.
+Q2's tests-only fix round 1 strengthens the evidence gaps identified in the
+independent review. No production code or coordinator-owned document was
+changed. Q2 is not represented as overall 8E acceptance; Terra review and the
+remaining 8E, 8D3, and 8F gates remain open.
 
-## Pool exhaustion
+## Corrected assertions and limits
 
-`tests/test_task_input_committed_read_pool.py` uses a real SQLAlchemy QueuePool
-with `pool_size=1`, `max_overflow=0`, and `pool_timeout=0.25`; the caller holds
-the one checked-out connection. `_independent_session` then attempts the actual
-second checkout and refuses with exact code
-`task_input_committed_read_unavailable` and the safe actionable pool-capacity
-message. There is no mocked `connect`, synthetic timeout, or elapsed-time
-threshold assertion.
+### Saturated pool and public binding
 
-The caller has an actually flushed, uncommitted sentinel row and a pending ORM
-edit. The test checks caller activity and connection usability after refusal,
-then rolls back as the caller's owner, verifies an independent session cannot
-see the sentinel/edit, and checks `QueuePool.checkedout()` plus pool checkout/
-checkin events for clean returns. It repeats this sequence three times per test.
-The same test runs with file SQLite and against the authorized PostgreSQL
-endpoint, each PostgreSQL invocation creating and ownership-pattern-checking a
-fresh UUID schema only. No database create/drop is performed.
+`tests/test_task_input_committed_read_pool.py` exercises a real bounded
+`QueuePool` (`pool_size=1`, `max_overflow=0`, `pool_timeout=0.25`) with the
+caller holding the sole connection. It covers file SQLite and PostgreSQL via
+fresh UUID-owned schemas. No `connect` mock or synthetic timeout is used.
+Three cycles per saturation test check the exact
+`task_input_committed_read_unavailable` code, actionable pool-capacity message,
+generous 10-second completion ceiling, checkout/checkin balance, returned pool
+capacity, and successful independent reads after caller-owned rollback.
 
-This exercises the maintained committed-evidence acquisition helper. The
-public binding API is not separately driven through a saturated pool in this
-test; assertions about storage reads/new bindings/owned commits at that public
-boundary therefore remain outside the direct test evidence. The helper refuses
-before yielding an evidence session; the public caller's later owned-write
-block is downstream of this preflight in the current implementation. This
-limited helper-level result is not represented as full binding-path proof.
+Before helper refusal, the caller flushes an actual sentinel row and changes a
+separate committed ORM row without flushing that edit. Before the caller
+voluntarily rolls back, assertions now verify in that same transaction:
 
-## SQLite runtime classification
+- Session is active and still uses the original caller connection.
+- ORM state holds the exact pending edit.
+- ORM queries see both the flushed sentinel and pending edit.
+- Raw SQL in that transaction sees the prior persisted value for the unflushed
+  edit.
+- The caller connection remains usable.
 
-Installed runtime observed in `apps/api`:
+After caller-owned rollback, a new session sees only the original committed
+value, and the pool has no leaked checkout.
 
-- Python `3.13.7`; SQLAlchemy `2.1.3`.
-- Python `sqlite3` module `2.6.0`, SQLite runtime `3.50.4`, DBAPI
-  `sqlite3.Connection`.
-- PostgreSQL driver evidence for the pool run: psycopg `3.3.6`, DBAPI module
-  `psycopg`, libpq driver version integer `180006`.
+A separate public `bind_workspace_read_input` saturation test uses a real
+persisted task, claim, artifact, and successful workspace-read operation. It
+asserts exact refusal before any `LocalArtifactStore.open_verified` call, before
+any non-caller Session commit/rollback, and before any binding row appears. It
+also checks the caller sentinel/edit and raw persisted value before caller
+cleanup, then confirms no binding after cleanup. This public-entry test is local
+file SQLite; PostgreSQL qualification directly exercises the maintained
+`_independent_session` acquisition helper, not a PostgreSQL public binding path.
 
-The tests create temporary private-cache file SQLite databases. The repository-
-equivalent default file-engine construction produces a real `QueuePool`
-(`size=5`, `max_overflow=10`); the alternate explicit pool is `NullPool`.
-Connections use `check_same_thread=False`, and the repository's SQLite
-foreign-key connect behavior is applied and checked as `PRAGMA foreign_keys=1`.
-On actual distinct caller/evidence DBAPI connections, both pools observed
-`PRAGMA read_uncommitted=0`; a committed row was visible to the evidence
-session, while the caller's flushed uncommitted row and pending edit were not.
-Caller transaction state remained active and the caller connection remained
-usable; the helper did not commit or roll back caller work.
+### SQLite classification and refusal evidence
 
-Existing refusal tests were rerun for explicit shared-cache plus
-`read_uncommitted=1`, custom creator hiding shared cache, and connection-bound
-Session. These reject with the committed-read-unavailable path and retain
-caller state. They supplement, rather than replace, the real-connection
-private-cache and pool tests. A heuristic check of URL/creator/PRAGMA cannot
-prove all possible SQLite cache arrangements; custom wrappers and environmental
-runtime differences beyond these cases remain uncertainty.
+The file-SQLite success matrix constructs a repository-equivalent private-cache
+file engine without a forced pool class, and separately constructs one with
+`NullPool`. Each test holds actual, distinct caller/evidence DBAPI connections.
+Both connections are checked in place for `PRAGMA foreign_keys=1` and
+`PRAGMA read_uncommitted=0`. A committed row is visible to evidence; a flushed
+uncommitted sentinel and a distinct unflushed ORM edit are not. Caller state is
+checked before owner rollback. Default file SQLite pool behavior is asserted
+as `QueuePool`, size 5, overflow 10; NullPool is explicit. Both use
+`check_same_thread=False`.
 
-This is local installed-runtime evidence only. The repository's configured
-default database is PostgreSQL; no deployed SQLite environment was accessed or
-qualified.
+The following refusal cases now check actual caller pending rows and the
+in-memory edit before caller cleanup, with raw SQL confirming the persisted
+pre-edit value where meaningful:
+
+- Explicit shared-cache file URL with `read_uncommitted=0`.
+- Private-cache file URL with `read_uncommitted=1` (separate test; not combined
+  with the shared-cache condition).
+- Custom creator hiding a shared-cache in-memory URI.
+- Connection-bound caller Session.
+- In-memory shared-connection `StaticPool` through the maintained public step
+  binding entry.
+
+The PostgreSQL fixture's `try/finally` now begins before schema creation and
+covers subsequent engine construction and metadata setup. Cleanup requires a
+successful-create flag plus a strict UUID-owned schema-name match, disposes a
+scoped engine only if created, and never drops a database. A PostgreSQL
+setup-failure regression injects a metadata setup exception and verifies
+`to_regnamespace` finds no remaining owned schema.
+
+The earlier tests did not assert the flushed sentinel or exact pending edit
+before owner rollback; their passing results therefore did not establish those
+properties. The strengthened assertions pass against the current guards. The
+initial failures during this round were test-fixture defects, not production
+behavior failures:
+
+1. Public fixture PRAGMA check observed `foreign_keys=0`; its custom SQLite
+   engine had omitted the repository-equivalent connect hook. The test now
+   installs and checks the hook before schema creation.
+2. Public fixture setup hit a real FK integrity error because it assigned an
+   originating operation ID before inserting that operation. The valid
+   operation is now committed first.
+3. A later post-cleanup assertion tried to reload an expired task ID through
+   the still-open one-connection caller Session and correctly timed out. The
+   test now captures the scalar task ID before saturation.
+
+None of these is counted as a production defect. No classifier was weakened.
+SQLite URL/creator/PRAGMA classification is still heuristic, not universal
+proof of every possible cache wrapper or runtime configuration.
+
+## Installed-runtime and deployment scope
+
+Runtime observed in `apps/api`: Python `3.13.7`; SQLAlchemy `2.1.3`; Python
+`sqlite3` module `2.6.0`; SQLite runtime `3.50.4`; DBAPI `sqlite3.Connection`.
+PostgreSQL driver evidence: psycopg `3.3.6`, DBAPI module `psycopg`, libpq
+version integer `180006`.
+
+Current Context7 SQLAlchemy pooling docs describe QueuePool's bounded
+`pool_size`/`max_overflow` and timeout behavior, public checkout/checkin pool
+events, SQLite file-engine QueuePool defaults, and StaticPool's single shared
+connection. Those references guided the tests; the results above come from
+actual local runtime connections.
+
+The repository default database is PostgreSQL. The SQLite results are local
+installed-runtime evidence only; no deployed SQLite or other external
+environment was accessed.
 
 ## Verification
 
-Commands were run from `apps/api`. Every pytest command explicitly ignored
-`tests/integration/test_tool_admission_postgres.py`; it was never run, collected,
-or cleaned.
+Commands below ran from `apps/api`. Every pytest invocation explicitly ignores
+`tests/integration/test_tool_admission_postgres.py`; that forbidden module was
+never run, collected, or cleaned. PostgreSQL endpoint credentials were supplied
+only through the process environment and are omitted here.
 
-- `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_task_input_committed_read_pool.py -k 'not postgres'`
-  — **3 passed, 1 deselected**.
-- `TEST_POSTGRES_URL=<authorized endpoint, supplied only in process environment> uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_task_input_committed_read_pool.py`
-  — **4 passed** (SQLite and PostgreSQL matrix).
-- Three separate bounded PostgreSQL saturation invocations of
-  `test_saturated_queuepool_refuses_without_disturbing_caller[postgres]`
-  — **1 passed each**. Each used a fresh UUID-owned schema.
-- `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_workspace_task_input_flow.py::test_shared_cache_read_uncommitted_is_refused_without_rolling_back_pending_work tests/test_workspace_task_input_flow.py::test_custom_shared_cache_sqlite_creator_is_refused tests/test_workspace_task_input_flow.py::test_connection_bound_session_refuses_without_independent_commit_boundary`
-  — **3 passed**.
-- Focused combined rerun of the new pool module and the three existing SQLite
-  refusal tests — **6 passed, 1 skipped** (PostgreSQL parameter skipped without
-  the endpoint in that credential-free command).
-- `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
-  — **2,561 passed, 2 skipped**, 8 shards; all exited successfully.
-- `uv run ruff check tests/test_task_input_committed_read_pool.py`,
-  `uv run ruff format --check tests/test_task_input_committed_read_pool.py`,
-  and `git diff --check` — passed after formatting.
+- `TEST_POSTGRES_URL=<authorized endpoint, process environment only> uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_task_input_committed_read_pool.py`
+  — **6 passed**. Includes SQLite/PostgreSQL pool matrix and the owned-schema
+  setup-failure cleanup regression.
+- Two additional separate invocations of
+  `TEST_POSTGRES_URL=<authorized endpoint, process environment only> uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py 'tests/test_task_input_committed_read_pool.py::test_saturated_queuepool_refuses_without_disturbing_caller[postgres]'`
+  — **1 passed each**. Together with the module run, three independent
+  PostgreSQL runs used fresh UUID-owned schemas; each test itself repeats three
+  saturation/refusal/cleanup cycles.
+- `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_workspace_task_input_flow.py::test_unsafe_sqlite_visibility_refused_with_actual_pending_rows tests/test_workspace_task_input_flow.py::test_custom_shared_cache_sqlite_creator_is_refused tests/test_workspace_task_input_flow.py::test_connection_bound_session_refuses_without_independent_commit_boundary tests/test_workspace_task_input_flow.py::test_shared_connection_engine_refuses_before_owned_binding_session`
+  — **5 passed**. This explicitly includes the StaticPool regression.
+- `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_task_input_committed_read_pool.py -k 'not postgres' tests/test_workspace_task_input_flow.py::test_unsafe_sqlite_visibility_refused_with_actual_pending_rows tests/test_workspace_task_input_flow.py::test_custom_shared_cache_sqlite_creator_is_refused tests/test_workspace_task_input_flow.py::test_connection_bound_session_refuses_without_independent_commit_boundary tests/test_workspace_task_input_flow.py::test_shared_connection_engine_refuses_before_owned_binding_session`
+  — **9 passed, 2 deselected** (PostgreSQL-only cleanup case and PostgreSQL
+  fixture parameter excluded by `-k`).
+- `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py -rs' uv run python scripts/run_selected_tests.py --full-lane`
+  — **2,563 passed, 2 skipped**, all 8 shards exited successfully. Skip
+  identities/reasons were confirmed by repeating those same eight shard commands
+  with `-rs`:
+  - `tests/integration/test_task10_migration_postgres.py:27` — `TEST_POSTGRES_URL
+    is required for PostgreSQL migration evidence`.
+  - `tests/test_task_input_committed_read_pool.py` PostgreSQL fixture parameter
+    — `TEST_POSTGRES_URL is
+    required for PostgreSQL coverage`.
+- `uv run ruff check tests/test_task_input_committed_read_pool.py tests/test_workspace_task_input_flow.py`,
+  `uv run ruff format --check tests/test_task_input_committed_read_pool.py tests/test_workspace_task_input_flow.py`,
+  and `git diff --check` — passed.
 
-Pytest emitted the existing SQLAlchemy declarative-base deprecation warning.
-The full lane also reported its existing shard warnings. No test failure exposed
-a production defect; no production edit was made.
+The pytest runs emitted the existing declarative-base deprecation warning and
+other dependency/test-suite warnings. These results qualify only the listed
+local tests and safe lane; they do not establish overall 8E acceptance.
