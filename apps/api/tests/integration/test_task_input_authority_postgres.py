@@ -17,11 +17,12 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from src.openship.artifacts.contracts import ArtifactRef
+from src.openship.artifacts.models import Artifact
 from src.openship.capabilities.catalog import list_capability_manifests
 from src.openship.capabilities.contracts import CapabilityRef, ExecutionConfig
 from src.openship.config import settings
@@ -2330,9 +2331,13 @@ def test_stale_task_identity_map_does_not_mask_concurrent_status_change(
 
 
 @pytest.mark.postgres
-def test_lease_expiry_while_waiting_for_task_lock_refuses_without_binding(
-    authority_pg, tmp_path, monkeypatch
+@pytest.mark.parametrize("repeat", range(3))
+@pytest.mark.parametrize("boundary", ("task_records", "task_plans"))
+@pytest.mark.parametrize("expire_during_wait", (True, False))
+def test_lease_expiry_for_owned_writer_at_task_and_plan_lock_boundaries(
+    authority_pg, tmp_path, monkeypatch, repeat, boundary, expire_during_wait
 ):
+    del repeat
     factory, engine = authority_pg
     monkeypatch.setattr(settings, "planning_v2_enabled", True)
     monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
@@ -2341,12 +2346,25 @@ def test_lease_expiry_while_waiting_for_task_lock_refuses_without_binding(
     attempting_bind = threading.Event()
     result = []
     worker_error = []
+    active_backends = {}
+    owned_commits = []
+    backend_lock = threading.Lock()
+    application_name = f"q3c-{uuid.uuid4().hex}"
+    engine._q3_worker_schema_cleanup_safe = False
+
+    def record_owned_commit(connection):
+        if connection.info.get("q3c_writer_pid") is not None:
+            owned_commits.append(connection.info["q3c_writer_pid"])
+
+    event.listen(engine, "commit", record_owned_commit)
     holder = None
     try:
         task = _v6_task(lane, monkeypatch)
         producer = _prior_run(lane)
-        artifact = lane.store_artifact(b"expired lease bytes")
+        artifact = lane.store_artifact(b"new binding bytes")
+        committed_artifact = lane.store_artifact(b"pre-existing evidence bytes")
         artifact.originating_run_id = producer.id
+        committed_artifact.originating_run_id = producer.id
         lane.db.commit()
         reference = ArtifactRef(
             id=artifact.id,
@@ -2354,29 +2372,90 @@ def test_lease_expiry_while_waiting_for_task_lock_refuses_without_binding(
             size_bytes=artifact.size_bytes,
             media_type=artifact.media_type,
         )
-        holder = engine.connect()
-        transaction = holder.begin()
-        holder.execute(
-            text("SELECT id FROM task_records WHERE id=:id FOR UPDATE"),
-            {"id": task.id},
+        # Seed nonempty, already-committed evidence before recording the race snapshot.
+        committed_reference = ArtifactRef(
+            id=committed_artifact.id,
+            sha256=committed_artifact.sha256,
+            size_bytes=committed_artifact.size_bytes,
+            media_type=committed_artifact.media_type,
         )
+        existing = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=committed_reference,
+            purpose="data",
+        )
+        lane.db.commit()
+
+        def full_rows(session, model, identity):
+            return tuple(
+                tuple(getattr(row, column.name) for column in model.__table__.columns)
+                for row in session.query(model).filter(identity).order_by(model.id)
+            )
+
+        with factory() as before:
+            bindings_before = full_rows(
+                before, TaskInputBinding, TaskInputBinding.task_id == task.id
+            )
+            task_before = full_rows(before, TaskRecord, TaskRecord.id == task.id)
+            plan_before = full_rows(
+                before, TaskPlanRecord, TaskPlanRecord.task_id == task.id
+            )
+            evidence_artifact_before = full_rows(
+                before, Artifact, Artifact.id == committed_artifact.id
+            )
+        assert bindings_before and bindings_before[0][0] == existing.id
         with factory.begin() as shorten_lease:
             shorten_lease.execute(
                 text(
-                    "UPDATE run_jobs SET lease_until=clock_timestamp() + interval '1 second' "
+                    "UPDATE run_jobs SET lease_until=clock_timestamp() + "
+                    "(:seconds * interval '1 second') "
                     "WHERE run_id=:id"
                 ),
-                {"id": lane.claim.run_id},
+                {"id": lane.claim.run_id, "seconds": 1 if expire_during_wait else 60},
             )
+        holder = engine.connect()
+        transaction = holder.begin()
+        holder.execute(
+            text(
+                f"SELECT id FROM {boundary} WHERE "
+                + ("id=:id" if boundary == "task_records" else "task_id=:id")
+                + " FOR UPDATE"
+            ),
+            {"id": task.id},
+        )
         original_verify = __import__(
             "src.openship.runs.tasks.inputs", fromlist=["_verify_artifact_bytes"]
         )._verify_artifact_bytes
+
+        inputs_module = __import__(
+            "src.openship.runs.tasks.inputs", fromlist=["_bind_task_input"]
+        )
+        original_bind = inputs_module._bind_task_input
+
+        def identify_owned_writer(db, **kwargs):
+            db.execute(text("SET statement_timeout = '15000ms'"))
+            db.execute(text("SET lock_timeout = '15000ms'"))
+            db.execute(
+                text("SELECT set_config('application_name', :name, false)"),
+                {"name": application_name},
+            )
+            pid = db.execute(text("SELECT pg_backend_pid()")).scalar_one()
+            db.connection().info["q3c_writer_pid"] = pid
+            with backend_lock:
+                active_backends[pid] = application_name
+            attempting_bind.set()
+            return original_bind(db, **kwargs)
+
+        monkeypatch.setattr(inputs_module, "_bind_task_input", identify_owned_writer)
 
         def run_waiting_bind():
             try:
                 with factory() as contender:
                     original_verify(artifact, reference)
-                    attempting_bind.set()
                     result.append(
                         bind_task_input(
                             contender,
@@ -2388,44 +2467,112 @@ def test_lease_expiry_while_waiting_for_task_lock_refuses_without_binding(
                             purpose="data",
                         )
                     )
+                    contender.commit()
             except Exception as error:  # noqa: BLE001
                 worker_error.append(error)
             finally:
+                with backend_lock:
+                    active_backends.clear()
                 finished.set()
 
-        worker = threading.Thread(target=run_waiting_bind)
+        worker = threading.Thread(target=run_waiting_bind, daemon=True)
         worker.start()
         assert attempting_bind.wait(timeout=10)
+        with backend_lock:
+            assert len(active_backends) == 1
+            writer_pid = next(iter(active_backends))
         deadline = time.monotonic() + 10
+        wait_evidence = None
         while time.monotonic() < deadline:
             with engine.connect() as observer:
-                waiting = observer.execute(
+                wait_evidence = observer.execute(
                     text(
-                        "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE datname=current_database() AND wait_event_type='Lock' "
-                        "AND query LIKE '%task_records%'"
-                    )
-                ).scalar_one()
-            if waiting:
+                        "SELECT activity.pid, activity.wait_event_type, activity.wait_event, "
+                        "pg_blocking_pids(activity.pid), activity.query, "
+                        "clock_timestamp() "
+                        "FROM pg_stat_activity AS activity "
+                        "WHERE activity.pid=:pid AND activity.datname=current_database()"
+                    ),
+                    {"pid": writer_pid},
+                ).first()
+            if wait_evidence and wait_evidence.wait_event_type == "Lock":
                 break
             time.sleep(0.05)
         else:
-            pytest.fail("contender never waited on the task row lock")
-        time.sleep(1.2)
+            pytest.fail(f"owned writer PID {writer_pid} never waited at {boundary}")
+        blocker_pid = holder.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        assert blocker_pid in wait_evidence[3], (writer_pid, wait_evidence)
+        expired_at = None
+        if expire_during_wait:
+            expiry_deadline = time.monotonic() + 10
+            while time.monotonic() < expiry_deadline:
+                with engine.connect() as clock:
+                    evidence = clock.execute(
+                        text(
+                            "SELECT clock_timestamp(), job.lease_until, "
+                            "clock_timestamp() >= job.lease_until, "
+                            "activity.wait_event_type, pg_blocking_pids(activity.pid) "
+                            "FROM run_jobs AS job CROSS JOIN pg_stat_activity AS activity "
+                            "WHERE job.run_id=:run AND activity.pid=:pid"
+                        ),
+                        {"run": lane.claim.run_id, "pid": writer_pid},
+                    ).first()
+                    if evidence and evidence[2]:
+                        assert evidence[3] == "Lock" and blocker_pid in evidence[4]
+                        expired_at = (evidence[0], evidence[1])
+                        break
+                time.sleep(0.05)
+            assert expired_at is not None, (
+                "database clock never proved expiry during lock wait"
+            )
         transaction.commit()
         holder.close()
         holder = None
         assert finished.wait(timeout=15)
         worker.join(timeout=15)
-        assert not result
-        assert len(worker_error) == 1
-        assert isinstance(worker_error[0], HTTPException)
-        assert worker_error[0].detail["error"]["code"] == "lease_lost"
+        assert not worker.is_alive() and finished.is_set()
+        if expire_during_wait:
+            assert not result
+            assert writer_pid not in owned_commits
+            assert len(worker_error) == 1
+            assert isinstance(worker_error[0], HTTPException)
+            assert worker_error[0].detail["error"]["code"] == "lease_lost"
+        else:
+            assert len(result) == 1 and not worker_error
+            assert owned_commits == [writer_pid]
         with factory() as verify:
-            assert (
-                verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+            bindings_after = full_rows(
+                verify, TaskInputBinding, TaskInputBinding.task_id == task.id
             )
+            assert (
+                bindings_after == bindings_before
+                if expire_during_wait
+                else len(bindings_after) == len(bindings_before) + 1
+            )
+            assert (
+                full_rows(verify, TaskRecord, TaskRecord.id == task.id) == task_before
+            )
+            assert (
+                full_rows(verify, TaskPlanRecord, TaskPlanRecord.task_id == task.id)
+                == plan_before
+            )
+            assert (
+                full_rows(verify, Artifact, Artifact.id == committed_artifact.id)
+                == evidence_artifact_before
+            )
+        print(
+            f"Q3C boundary={boundary} expiry={expire_during_wait} writer_pid={writer_pid} "
+            f"blocker_pid={blocker_pid} blocker_table={boundary} wait_event={wait_evidence.wait_event} "
+            f"database_clock_expiry={expired_at}"
+        )
     finally:
+        event.remove(engine, "commit", record_owned_commit)
         if holder is not None:
             holder.close()
+        if "worker" in locals() and worker.is_alive():
+            worker.join(timeout=15)
+        if "worker" in locals() and (worker.is_alive() or not finished.is_set()):
+            engine._q3_worker_schema_cleanup_safe = False
+        else:
+            engine._q3_worker_schema_cleanup_safe = True
         lane.db.close()
