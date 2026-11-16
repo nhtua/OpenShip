@@ -446,3 +446,96 @@ def test_file_sqlite_real_connections_provide_committed_only_view(tmp_path, pool
             assert engine.pool.checkedout() == 0
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("poolclass", [QueuePool, NullPool])
+def test_memory_sqlite_supported_pool_refuses_after_real_private_cache_classification(
+    poolclass, monkeypatch
+):
+    engine = create_engine("sqlite:///:memory:", poolclass=poolclass)
+    caller = Session(engine, autoflush=False)
+    evidence_connections = []
+    caller_connection = None
+    try:
+        assert type(engine.pool) is poolclass
+        creator = engine.pool._creator
+        assert getattr(creator, "__name__", None) == "connect"
+        assert "sqlalchemy" in getattr(creator, "__module__", "")
+
+        caller_connection = caller.connection()
+        Pending.__table__.create(caller_connection)
+        sentinel = Pending(value="flushed sentinel")
+        caller.add(sentinel)
+        caller.flush()
+        edited = Pending(value="uncommitted base")
+        caller.add(edited)
+        caller.flush()
+        edited.value = "pending ORM edit"
+        caller_driver = caller_connection.connection.driver_connection
+
+        def inspect_real_evidence_connection(dbapi_connection, *_args):
+            evidence_connections.append(
+                {
+                    "driver": dbapi_connection,
+                    "read_uncommitted": dbapi_connection.execute(
+                        "PRAGMA read_uncommitted"
+                    ).fetchone()[0],
+                    "database_list": dbapi_connection.execute(
+                        "PRAGMA database_list"
+                    ).fetchall(),
+                }
+            )
+
+        event.listen(engine, "checkout", inspect_real_evidence_connection)
+        owned_transaction_calls = []
+        original_commit = Session.commit
+        original_rollback = Session.rollback
+
+        def observe_commit(session):
+            if session is not caller:
+                owned_transaction_calls.append("commit")
+            return original_commit(session)
+
+        def observe_rollback(session):
+            if session is not caller:
+                owned_transaction_calls.append("rollback")
+            return original_rollback(session)
+
+        monkeypatch.setattr(Session, "commit", observe_commit)
+        monkeypatch.setattr(Session, "rollback", observe_rollback)
+        started = time.monotonic()
+        with pytest.raises(HTTPException) as refused, _independent_session(caller):
+            pytest.fail("in-memory SQLite was accepted")
+        assert time.monotonic() - started < 10
+
+        assert refused.value.detail["error"]["code"] == (
+            "task_input_committed_read_unavailable"
+        )
+        assert "private-cache file" in refused.value.detail["error"]["message"]
+        assert len(evidence_connections) == 1
+        evidence = evidence_connections[0]
+        assert evidence["driver"] is not caller_driver
+        assert evidence["read_uncommitted"] == 0
+        assert (
+            next(row[2] for row in evidence["database_list"] if row[1] == "main") == ""
+        )
+        assert not owned_transaction_calls
+        assert caller.is_active
+        assert caller.connection() is caller_connection
+        assert edited.value == "pending ORM edit"
+        assert caller.query(Pending.value).order_by(Pending.id).all() == [
+            ("flushed sentinel",),
+            ("uncommitted base",),
+        ]
+        assert (
+            caller.execute(
+                text("SELECT value FROM pending WHERE id = :id"),
+                {"id": edited.id},
+            ).scalar_one()
+            == "uncommitted base"
+        )
+        assert caller.execute(text("SELECT 1")).scalar_one() == 1
+    finally:
+        caller.rollback()
+        caller.close()
+        engine.dispose()

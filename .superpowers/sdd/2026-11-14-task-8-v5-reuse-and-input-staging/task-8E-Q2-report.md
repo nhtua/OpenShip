@@ -26,13 +26,27 @@ voluntarily rolls back, assertions now verify in that same transaction:
 
 - Session is active and still uses the original caller connection.
 - ORM state holds the exact pending edit.
-- ORM queries see both the flushed sentinel and pending edit.
+- ORM scalar queries see the persisted base value and flushed sentinel; the
+  pending edit is checked separately on the ORM object for its exact value.
 - Raw SQL in that transaction sees the prior persisted value for the unflushed
   edit.
 - The caller connection remains usable.
 
 After caller-owned rollback, a new session sees only the original committed
 value, and the pool has no leaked checkout.
+
+The supported-pool `:memory:` branch is also tested with standard SQLAlchemy
+creators and each of `QueuePool` and `NullPool`, `read_uncommitted=0`. It proves
+the pool type and standard SQLAlchemy creator, captures the actual evidence
+DBAPI connection at checkout, checks it is distinct from the held caller
+connection, and inspects `PRAGMA database_list` on that evidence connection to
+confirm the main filename is empty. The helper refuses with the exact
+committed-read-unavailable code and private-cache-file message. The caller-local
+table is created on its held connection: the setup deliberately has no
+committed seed because a NullPool `:memory:` checkout has a separate database.
+It checks a flushed sentinel, a separate flushed row with an unflushed ORM edit,
+the persisted base values via scalar/raw SQL, active/usable caller state, and no
+owned Session commit/rollback before caller cleanup.
 
 A separate public `bind_workspace_read_input` saturation test uses a real
 persisted task, claim, artifact, and successful workspace-read operation. It
@@ -77,8 +91,8 @@ setup-failure regression injects a metadata setup exception and verifies
 The earlier tests did not assert the flushed sentinel or exact pending edit
 before owner rollback; their passing results therefore did not establish those
 properties. The strengthened assertions pass against the current guards. The
-initial failures during this round were test-fixture defects, not production
-behavior failures:
+initial test-fixture failures during Q2 fix round 1 were setup defects, not
+production behavior failures:
 
 1. Public fixture PRAGMA check observed `foreign_keys=0`; its custom SQLite
    engine had omitted the repository-equivalent connect hook. The test now
@@ -119,8 +133,10 @@ never run, collected, or cleaned. PostgreSQL endpoint credentials were supplied
 only through the process environment and are omitted here.
 
 - `TEST_POSTGRES_URL=<authorized endpoint, process environment only> uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_task_input_committed_read_pool.py`
-  — **6 passed**. Includes SQLite/PostgreSQL pool matrix and the owned-schema
+  — **8 passed**. Includes SQLite/PostgreSQL pool matrix and the owned-schema
   setup-failure cleanup regression.
+- `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_task_input_committed_read_pool.py::test_memory_sqlite_supported_pool_refuses_after_real_private_cache_classification`
+  — **2 passed** (standard creator, QueuePool and NullPool).
 - Two additional separate invocations of
   `TEST_POSTGRES_URL=<authorized endpoint, process environment only> uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py 'tests/test_task_input_committed_read_pool.py::test_saturated_queuepool_refuses_without_disturbing_caller[postgres]'`
   — **1 passed each**. Together with the module run, three independent
@@ -129,10 +145,10 @@ only through the process environment and are omitted here.
 - `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_workspace_task_input_flow.py::test_unsafe_sqlite_visibility_refused_with_actual_pending_rows tests/test_workspace_task_input_flow.py::test_custom_shared_cache_sqlite_creator_is_refused tests/test_workspace_task_input_flow.py::test_connection_bound_session_refuses_without_independent_commit_boundary tests/test_workspace_task_input_flow.py::test_shared_connection_engine_refuses_before_owned_binding_session`
   — **5 passed**. This explicitly includes the StaticPool regression.
 - `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_task_input_committed_read_pool.py -k 'not postgres' tests/test_workspace_task_input_flow.py::test_unsafe_sqlite_visibility_refused_with_actual_pending_rows tests/test_workspace_task_input_flow.py::test_custom_shared_cache_sqlite_creator_is_refused tests/test_workspace_task_input_flow.py::test_connection_bound_session_refuses_without_independent_commit_boundary tests/test_workspace_task_input_flow.py::test_shared_connection_engine_refuses_before_owned_binding_session`
-  — **9 passed, 2 deselected** (PostgreSQL-only cleanup case and PostgreSQL
+  — **11 passed, 2 deselected** (PostgreSQL-only cleanup case and PostgreSQL
   fixture parameter excluded by `-k`).
 - `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py -rs' uv run python scripts/run_selected_tests.py --full-lane`
-  — **2,563 passed, 2 skipped**, all 8 shards exited successfully. Skip
+  — **2,565 passed, 2 skipped**, all 8 shards exited successfully. Skip
   identities/reasons were confirmed by repeating those same eight shard commands
   with `-rs`:
   - `tests/integration/test_task10_migration_postgres.py:27` — `TEST_POSTGRES_URL
