@@ -26,10 +26,16 @@ from src.openship.execution.publication import ToolPublicationError
 from src.openship.messaging.models import MessageTransportState
 from src.openship.messaging.outbox import enqueue_run
 from src.openship.runs.models import Run, RunJob
-from src.openship.runs.queue import claim_run
+from src.openship.runs.queue import claim_run, reconcile_expired
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.inputs import bind_task_input
-from src.openship.runs.tasks.models import TaskInputBinding, TaskPlanRecord, TaskRecord
+from src.openship.runs.tasks.models import (
+    TaskInputBinding,
+    TaskPlanRecord,
+    TaskRecord,
+    TaskRunBinding,
+    TaskStepAttempt,
+)
 from src.openship.sandboxes.tool import prepare_execution
 from tests.integration.postgres import bounded_postgres_url
 from tests.sandboxes.test_tool import Lane
@@ -1381,6 +1387,271 @@ def test_claim_ownership_change_during_artifact_io_is_not_reported_as_expiry(
                 verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
             )
     finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("repeat", range(3))
+def test_maintained_takeover_during_artifact_read_fences_stale_binder(
+    authority_pg, tmp_path, monkeypatch, repeat
+):
+    del repeat
+    factory, engine = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    entered_read = threading.Event()
+    resume_read = threading.Event()
+    finished = threading.Event()
+    outcomes = []
+    active_backends = {}
+    backend_lock = threading.Lock()
+    application_name = f"q3b-{uuid.uuid4().hex}"
+    read_started = []
+    engine._q3_worker_schema_cleanup_safe = False
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        committed_artifact = lane.store_artifact(b"pre-existing committed evidence")
+        stale_artifact = lane.store_artifact(b"stale binder target" * 4096)
+        committed_artifact.originating_run_id = producer.id
+        stale_artifact.originating_run_id = producer.id
+        lane.db.commit()
+
+        def ref(artifact):
+            return ArtifactRef(
+                id=artifact.id,
+                sha256=artifact.sha256,
+                size_bytes=artifact.size_bytes,
+                media_type=artifact.media_type,
+            )
+
+        existing_binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ref(committed_artifact),
+            purpose="data",
+        )
+        lane.db.commit()
+        task_id = task.id
+        run_id = lane.claim.run_id
+        old_claim = lane.claim
+        session_id = (
+            lane.db.query(ConversationSession.id)
+            .filter_by(conversation_id=lane.conversation.id)
+            .scalar()
+        )
+        transport = lane.db.get(MessageTransportState, 1)
+        transport.active = True
+        transport.execution_open = True
+        epoch = transport.transport_epoch
+        job = lane.db.query(RunJob).filter_by(run_id=run_id).one()
+        lane.db.commit()
+
+        # Capture complete persisted rows for the evidence and task history
+        # that the stale bind must not mutate.
+        def rows(session, model):
+            return tuple(
+                tuple(getattr(row, column.name) for column in model.__table__.columns)
+                for row in session.query(model)
+                .filter(
+                    *(
+                        [model.id == task_id]
+                        if model is TaskRecord
+                        else [model.task_id == task_id]
+                    )
+                )
+                .order_by(model.id)
+            )
+
+        with factory() as before:
+            evidence_before = rows(before, TaskInputBinding)
+            tasks_before = rows(before, TaskRecord)
+            plans_before = rows(before, TaskPlanRecord)
+            run_bindings_before = rows(before, TaskRunBinding)
+            attempts_before = rows(before, TaskStepAttempt)
+            committed_artifact_before = tuple(
+                getattr(
+                    before.get(type(committed_artifact), committed_artifact.id), c.name
+                )
+                for c in type(committed_artifact).__table__.columns
+            )
+            assert len(evidence_before) == 1
+            assert evidence_before[0][0] == existing_binding.id
+
+        from src.openship.artifacts.filesystem import LocalArtifactStore
+
+        original_open = LocalArtifactStore.open_verified
+
+        class ReadGate:
+            def __init__(self, stream):
+                self.stream = stream
+                self.first = True
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.stream.__exit__(*args)
+
+            def read(self, size=-1):
+                data = self.stream.read(size)
+                if self.first:
+                    self.first = False
+                    read_started.append(time.monotonic())
+                    entered_read.set()
+                    if not resume_read.wait(timeout=15):
+                        raise TimeoutError("read takeover gate timed out")
+                return data
+
+        def gate_open(store, artifact_row):
+            return ReadGate(original_open(store, artifact_row))
+
+        monkeypatch.setattr(LocalArtifactStore, "open_verified", gate_open)
+
+        def bind_worker():
+            try:
+                with factory() as binder:
+                    binder.execute(text("SET statement_timeout = '10000ms'"))
+                    binder.execute(
+                        text("SELECT set_config('application_name', :name, false)"),
+                        {"name": application_name},
+                    )
+                    pid = binder.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                    with backend_lock:
+                        active_backends[pid] = application_name
+                    bind_task_input(
+                        binder,
+                        claim=old_claim,
+                        task_id=task_id,
+                        plan_revision=1,
+                        step_id="analyze",
+                        artifact=ref(stale_artifact),
+                        purpose="data",
+                    )
+                    binder.commit()
+                    outcomes.append(("bound", pid, None))
+            except BaseException as error:  # noqa: BLE001
+                outcomes.append(("refused", None, error))
+            finally:
+                with backend_lock:
+                    active_backends.clear()
+                finished.set()
+
+        worker = threading.Thread(target=bind_worker, daemon=True)
+        worker.start()
+        assert entered_read.wait(timeout=10), "binder never reached real artifact read"
+        with backend_lock:
+            assert len(active_backends) == 1
+            binder_pid = next(iter(active_backends))
+
+        # Fixture-only lease aging makes the maintained expiry path reachable.
+        with factory.begin() as setup:
+            setup.execute(
+                text(
+                    "UPDATE run_jobs SET lease_until=clock_timestamp() "
+                    "- INTERVAL '1 second' WHERE run_id=:run_id"
+                ),
+                {"run_id": run_id},
+            )
+        with factory.begin() as lifecycle:
+            assert reconcile_expired(lifecycle) == 1
+        with factory() as queue:
+            refreshed_job = queue.query(RunJob).filter_by(run_id=run_id).one()
+            successor_generation = refreshed_job.dispatch_generation
+            decision = claim_run(
+                queue,
+                run_id=run_id,
+                generation=successor_generation,
+                epoch=epoch,
+                worker_id="q3b-successor",
+                lease_seconds=300,
+            )
+        assert decision.kind == "claimed", f"{decision.kind}: {decision.code}"
+        assert decision.claim is not None
+        assert decision.claim.fence > old_claim.fence
+        with factory() as owner_check:
+            persisted_run = owner_check.get(Run, run_id)
+            persisted_job = owner_check.query(RunJob).filter_by(run_id=run_id).one()
+            persisted_session = owner_check.get(ConversationSession, session_id)
+            assert persisted_run.fence == decision.claim.fence
+            assert persisted_job.fence == decision.claim.fence
+            assert persisted_job.owner_id == "q3b-successor"
+            persisted_lease = persisted_job.lease_until
+            expected_lease = decision.claim.lease_until
+            persisted_lease_utc = (
+                persisted_lease.replace(tzinfo=UTC)
+                if persisted_lease.tzinfo is None
+                else persisted_lease.astimezone(UTC)
+            )
+            expected_lease_utc = (
+                expected_lease.replace(tzinfo=UTC)
+                if expected_lease.tzinfo is None
+                else expected_lease.astimezone(UTC)
+            )
+            assert persisted_lease_utc == expected_lease_utc
+            assert persisted_session.owner_run_id == run_id
+            assert persisted_session.owner_fence == decision.claim.fence
+            assert persisted_session.status == "active"
+
+        takeover_finished = time.monotonic()
+        resume_read.set()
+        assert finished.wait(timeout=15), "stale binder did not finish"
+        worker.join(timeout=12)
+        assert not worker.is_alive()
+        assert outcomes and outcomes[0][0] == "refused"
+        refusal = outcomes[0][2]
+        assert isinstance(refusal, HTTPException)
+        assert refusal.detail["error"]["code"] == "task_input_authority_changed"
+        with factory() as after:
+            assert rows(after, TaskInputBinding) == evidence_before
+            assert rows(after, TaskRecord) == tasks_before
+            assert rows(after, TaskPlanRecord) == plans_before
+            assert rows(after, TaskRunBinding) == run_bindings_before
+            assert rows(after, TaskStepAttempt) == attempts_before
+            committed_artifact_after_row = after.get(
+                type(committed_artifact), committed_artifact.id
+            )
+            committed_artifact_after = tuple(
+                getattr(committed_artifact_after_row, c.name)
+                for c in type(committed_artifact).__table__.columns
+            )
+            assert committed_artifact_after == committed_artifact_before
+            assert (
+                after.query(TaskInputBinding)
+                .filter_by(task_id=task_id, artifact_id=stale_artifact.id)
+                .count()
+                == 0
+            )
+        with engine.connect() as observer:
+            assert (
+                observer.execute(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE pid=:pid AND application_name=:name"
+                    ),
+                    {"pid": binder_pid, "name": application_name},
+                ).scalar_one()
+                == 0
+            )
+        print(
+            "Q3B evidence "
+            f"binder_pid={binder_pid} read_gate_to_successor_ms="
+            f"{(takeover_finished - read_started[0]) * 1000:.3f} "
+            f"fence={old_claim.fence}->{decision.claim.fence}"
+        )
+    finally:
+        resume_read.set()
+        if "worker" in locals():
+            worker.join(timeout=12)
+            if worker.is_alive() or not finished.is_set():
+                engine._q3_worker_schema_cleanup_safe = False
+            else:
+                engine._q3_worker_schema_cleanup_safe = True
         lane.db.close()
 
 
