@@ -2,11 +2,12 @@
 
 ## Status
 
-Round 3 has scoped evidence for Gates A–D, including SQLite and UUID-schema
-PostgreSQL chain runs, and the required safe full lane passed. Overall Task
-8D3-G remains **not accepted**; no 8D3, 8E, 8F, or parent Task 8 acceptance is
-claimed. Round-1 and round-2 status below is historical and is superseded by the
-round-3 continuation.
+Round 4 addresses two independent-review evidence gaps only. The scoped
+round-3 Gates A–D evidence remains unchanged. Round-4 targeted verification and
+the required final safe full lane passed; 8D3-G acceptance is pending
+independent review. No
+8D3, 8E, 8F, or parent Task 8 acceptance is claimed. Round-1 and round-2 status
+below is historical and superseded by later evidence.
 
 ## Round 1 baseline call-path map and projection test (historical)
 
@@ -196,6 +197,16 @@ TDD and regression evidence:
   the gateway refuses with `provider_unavailable`, and neither preparation nor
   provider upload occurs. This verifies strict malformed-input refusal without
   weakening validation.
+- Round-4 strengthens “neither preparation nor provider upload occurs” with
+  an explicit `preparation_calls` counter. Its wrapper increments before
+  delegating to the real `sandbox_tool.prepare_execution`; the malformed-pin
+  assertion requires `preparation_calls == 0`, while retaining the negative
+  JSON `ValidationError`, handler `invalid_response`, gateway
+  `provider_unavailable`, and empty actual-upload capture. Thus zero calls to
+  preparation (not merely zero preparation exceptions) is demonstrated. Other
+  no-upload cases in this report do not claim that preparation was skipped;
+  staging-refusal cases do call preparation and assert their exact staging
+  result.
 
 The actual chain hops exercised are `ToolGateway.execute_tool`
 (`execution/gateway.py:193-223`) → `_admit` / `admit_operation`
@@ -223,6 +234,22 @@ Gateway projection RED/GREEN evidence:
   revision change, and session epoch change each returned the exact
   `task_input_*` code and actionable safe message, with no upload reaching the
   mock provider. They passed in the 13-test module run above.
+- Round-4 adds the required second real-gateway RED demonstration using the
+  committed `task_input_session_changed` map entry. On the test process only,
+  the test temporarily removes that entry immediately before invoking the
+  epoch-change consumer `execute_tool` call and restores it in `finally`
+  immediately after the call. Exact command:
+  `TASK8D3_GATEWAY_MAP_RED=task_input_session_changed uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py 'tests/test_task8_gateway_input_chain.py::test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_bytes[epoch-change]' -x`
+  — **1 passed** with assertions observing underlying preparation staging code
+  `task_input_session_changed` and gateway projection `provider_unavailable`,
+  zero upload, and one preparation call. The map entry is restored even if
+  `execute_tool` raises; the passing test confirms the expected generic
+  projection during this temporary RED demonstration. GREEN restoration
+  command:
+  `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py 'tests/test_task8_gateway_input_chain.py::test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_bytes[epoch-change]' -x`
+  — **1 passed**, observing the mapped `task_input_session_changed` projection.
+  This is temporary pre-fix-behavior evidence against the committed map, not a
+  changed or weakened production state.
 - PostgreSQL plan-change interleaving mutates through a second session after
   handler pin rehydration and before preparation. The observer sees revision
   2; staging returns `task_input_plan_changed`, and no upload is recorded.
@@ -270,14 +297,20 @@ Focused verification on the completed implementation:
   `gateway.py` exception is unchanged and verified on base `d59fb22` as
   described above; it was not reformatted.
 - `git diff --check` passed.
-- Final safe credential-free full lane:
+- Round 4 reran the chain module (**13 passed**), seven focused suites
+  (**180 passed, 1 skipped**), and PostgreSQL authority module (**39 passed**),
+  each with the explicit prohibited-test ignore. Ruff check passed for the
+  changed test module; Ruff format check passed for it. The pre-existing
+  `gateway.py` whole-file format exception remains unchanged.
+- Final safe credential-free full lane on the round-4 test tree:
   `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
-  — **2,582 passed, 2 skipped**, across 8 shards in 210.1 seconds. The
+  — **2,582 passed, 2 skipped**, across 8 shards in 210.8 seconds. The
   prohibited fixed-database module was explicitly excluded and never run or
   collected.
 
 Round 2's stop condition is superseded by the authorized single-site fix and
-the round-3 evidence above. Still residual: entry-point consolidation;
+later evidence above. Still residual: entry-point consolidation;
 `runs/task_graph.py:1148-1151` 409 swallowing (8F scope); deployed SQLite
-qualification; public-binding saturation; and the broader 8F composed worker
-journey. No 8D3, 8E, 8F, or parent Task 8 acceptance is claimed.
+qualification; public-binding saturation; actual connector-credential lookup;
+and the broader 8F composed worker journey. No 8D3, 8E, 8F, or parent Task 8
+acceptance is claimed.

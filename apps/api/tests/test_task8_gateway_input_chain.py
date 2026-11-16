@@ -4,6 +4,7 @@ pytest_plugins = ("tests.integration.test_task_input_authority_postgres",)
 
 import hashlib
 import json
+import os
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -137,11 +138,15 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
     lane = PythonLane(tmp_path, session_factory=session_factory)
     captured_uploads = []
     preparation_errors = []
+    preparation_calls = 0
+    staging_codes = []
     handler_errors = []
     mutation_observed = []
     original_prepare = sandbox_tool.prepare_execution
 
     def observe_prepare(*args, **kwargs):
+        nonlocal preparation_calls
+        preparation_calls += 1
         if scenario in {"revoke", "plan-change", "epoch-change"}:
             with lane.session_factory.begin() as mutation:
                 if scenario == "revoke":
@@ -161,6 +166,7 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
             return original_prepare(*args, **kwargs)
         except Exception as exc:
             preparation_errors.append(repr(exc))
+            staging_codes.append(getattr(exc, "code", None))
             raise
 
     monkeypatch.setattr(sandbox_tool, "prepare_execution", observe_prepare)
@@ -347,25 +353,35 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
         )
         lane.db.commit()
 
-        consumer_result = await gateway.execute_tool(
-            claim=consumer_claim,
-            context=consumer_context,
-            logical_call_id="consumer:python",
-            ref=python_ref,
-            arguments={
-                "source": "print('consumed')\n",
-                "input_ids": {"source.txt": str(source.id)},
-                "parameters": {},
-                "output_media": {},
-            },
-            inputs=(),
-            task_step_context={
-                "task_id": str(consumer_task.id),
-                "step_id": "analyze",
-                "plan_revision": 1,
-            },
-            control=InvocationControl(),
-        )
+        red_code = os.environ.get("TASK8D3_GATEWAY_MAP_RED")
+        removed_message = None
+        if scenario == "epoch-change" and red_code == "task_input_session_changed":
+            from src.openship.execution.gateway import _PRE_DISPATCH_MESSAGES
+
+            removed_message = _PRE_DISPATCH_MESSAGES.pop(red_code)
+        try:
+            consumer_result = await gateway.execute_tool(
+                claim=consumer_claim,
+                context=consumer_context,
+                logical_call_id="consumer:python",
+                ref=python_ref,
+                arguments={
+                    "source": "print('consumed')\n",
+                    "input_ids": {"source.txt": str(source.id)},
+                    "parameters": {},
+                    "output_media": {},
+                },
+                inputs=(),
+                task_step_context={
+                    "task_id": str(consumer_task.id),
+                    "step_id": "analyze",
+                    "plan_revision": 1,
+                },
+                control=InvocationControl(),
+            )
+        finally:
+            if removed_message is not None:
+                _PRE_DISPATCH_MESSAGES[red_code] = removed_message
         with lane.session_factory() as diagnostic:
             diagnostic_operation = diagnostic.get(
                 ToolOperation, consumer_result.operation_id
@@ -386,10 +402,22 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
             assert consumer_result.error.code == "provider_unavailable"
             assert "invalid_response" in handler_errors[0]
             assert captured_uploads == []
+            assert preparation_calls == 0
             assert preparation_errors == []
             return
 
         if scenario in {"revoke", "plan-change", "epoch-change"}:
+            red_epoch_projection = (
+                scenario == "epoch-change"
+                and os.environ.get("TASK8D3_GATEWAY_MAP_RED")
+                == "task_input_session_changed"
+            )
+            if red_epoch_projection:
+                assert consumer_result.error.code == "provider_unavailable"
+                assert staging_codes == ["task_input_session_changed"]
+                assert preparation_calls == 1
+                assert captured_uploads == []
+                return
             expected_code, expected_message = {
                 "revoke": (
                     "task_input_binding_revoked",
