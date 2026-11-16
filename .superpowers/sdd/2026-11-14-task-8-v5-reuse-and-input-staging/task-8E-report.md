@@ -332,7 +332,7 @@ From `apps/api`:
   — **12 passed**, one existing SQLAlchemy deprecation warning.
 - **Required full credential-free API lane:**
   `uv run python scripts/run_selected_tests.py --full-lane`
-  — **2,558 passed, 1 skipped, 0 failed** across 8 shards in 228.3 seconds.
+  — **2,558 passed, 1 skipped, 0 failed** across 8 shards in 196.1 seconds.
 
 ### Current residual gaps; qualification remains open
 
