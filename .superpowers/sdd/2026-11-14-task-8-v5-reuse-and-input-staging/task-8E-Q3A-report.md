@@ -163,8 +163,11 @@ run. The authorized PostgreSQL endpoint was supplied only through
   — the file-based message had a fresh `rayloc scan` with **0 findings**
   immediately before use; **API Ruff Lint passed, API Unit Tests passed, staged
   Rayloc secret scan passed**; hooks for unrelated paths reported no files to
-  check. This is the current fix-round result; the historical hook result above
-  is retained only as historical evidence.
+  check. This is historical hook evidence for cleanup fix-round 2, retained for
+  the record. The fix-round 3 hook entry above is the current final-tree hook
+  evidence. Report correction: clarified the cleanup fix-round 2 hook result as
+  historical and identified the fix-round 3 hook result as current final-tree
+  evidence.
 
 The successful pytest commands emitted the existing SQLAlchemy
 `declarative_base()` deprecation warning. No production behavior failure was
