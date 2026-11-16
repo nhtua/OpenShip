@@ -1,4 +1,11 @@
-"""Exact, task-scoped bindings for artifacts used by v6 plan steps."""
+"""Exact, task-scoped bindings for artifacts used by v6 plan steps.
+
+The owned workspace-read path performs its final database-clock lease check
+after binding flush and immediately before its controlled commit. This
+establishes validity at that check, not mathematically at the commit instant.
+The caller-owned direct binding path establishes validity only at its decision
+point; it does not guarantee validity at an arbitrary later commit or dispatch.
+"""
 
 from __future__ import annotations
 
@@ -39,6 +46,22 @@ def _refused(code: str, message: str) -> HTTPException:
     return HTTPException(
         status_code=409,
         detail={"error": {"code": code, "message": message}},
+    )
+
+
+def _task_input_binding_id(
+    db: Session, *, task_id, plan_revision, step_id, artifact_id, purpose
+):
+    return (
+        db.query(TaskInputBinding.id)
+        .filter_by(
+            task_id=task_id,
+            plan_revision=plan_revision,
+            step_id=step_id,
+            artifact_id=artifact_id,
+            purpose=purpose,
+        )
+        .scalar()
     )
 
 
@@ -403,18 +426,34 @@ def _bind_task_input(
             "task_input_scope_mismatch",
             "Artifact producer is outside the current conversation",
         )
-    pre_io_binding_id = (
-        db.query(TaskInputBinding.id)
-        .filter_by(
+    pre_io_binding_id = _task_input_binding_id(
+        db,
+        task_id=task.id,
+        plan_revision=plan_revision,
+        step_id=step_id,
+        artifact_id=artifact.id,
+        purpose=purpose,
+    )
+    if not bytes_verified:
+        # Catch a revocation in the admission-to-read window before touching
+        # artifact storage. A missing binding at both checks remains a valid
+        # first bind; a previously observed binding may not disappear.
+        before_read_binding_id = _task_input_binding_id(
+            db,
             task_id=task.id,
             plan_revision=plan_revision,
             step_id=step_id,
             artifact_id=artifact.id,
             purpose=purpose,
         )
-        .scalar()
-    )
-    if not bytes_verified:
+        if (
+            pre_io_binding_id is not None
+            and before_read_binding_id != pre_io_binding_id
+        ):
+            raise _refused(
+                "task_input_authority_changed",
+                "The task input binding was revoked before its bytes were verified",
+            )
         _verify_artifact_bytes(row, artifact)
 
     # Recheck mutable authority after byte I/O; no database lock spans storage I/O.
@@ -600,7 +639,11 @@ def bind_workspace_read_input(
     step_id: str,
     operation_id: uuid.UUID,
 ) -> TaskInputBinding:
-    """Resolve and validate one committed workspace-read operation, then bind it."""
+    """Resolve and validate one committed workspace-read operation, then bind it.
+
+    Lease and ownership are checked with database time after binding flush as
+    the last database validation before this function's controlled commit.
+    """
     engine = db.get_bind()
     with _independent_session(db):
         pass
@@ -625,6 +668,9 @@ def bind_workspace_read_input(
                     "The workspace-read operation is not committed",
                 ) from None
             raise
+        from ...execution.admission import require_live_claim_at_db_clock
+
+        require_live_claim_at_db_clock(owned_db, claim)
         owned_db.commit()
         return binding
 

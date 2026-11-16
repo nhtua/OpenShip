@@ -9,7 +9,9 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -19,9 +21,11 @@ from sqlalchemy.orm import sessionmaker
 
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.config import settings
+from src.openship.execution.publication import ToolPublicationError
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.inputs import bind_task_input
 from src.openship.runs.tasks.models import TaskInputBinding, TaskPlanRecord, TaskRecord
+from src.openship.sandboxes.tool import prepare_execution
 from tests.integration.postgres import bounded_postgres_url
 from tests.sandboxes.test_tool import Lane
 from tests.test_task_input_bindings import _prior_run, _v6_task
@@ -674,6 +678,404 @@ def test_binding_revocation_during_byte_read_refuses_without_recreating_binding(
             assert (
                 verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
             )
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+def test_binding_revoked_before_byte_read_refuses_without_recreating_binding(
+    authority_pg, tmp_path, monkeypatch
+):
+    factory, _ = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"revoked before read")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        reference = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=reference,
+            purpose="data",
+        )
+        lane.db.commit()
+        inputs_module = __import__(
+            "src.openship.runs.tasks.inputs", fromlist=["_task_input_binding_id"]
+        )
+        original_lookup = inputs_module._task_input_binding_id
+        lookups = 0
+
+        def revoke_between_admission_and_read(db, **identity):
+            nonlocal lookups
+            result = original_lookup(db, **identity)
+            lookups += 1
+            if lookups == 1:
+                with factory.begin() as concurrent:
+                    concurrent.execute(
+                        text("DELETE FROM task_input_bindings WHERE id=:id"),
+                        {"id": binding.id},
+                    )
+            return result
+
+        monkeypatch.setattr(
+            inputs_module, "_task_input_binding_id", revoke_between_admission_and_read
+        )
+        reads = []
+        monkeypatch.setattr(
+            "src.openship.runs.tasks.inputs._verify_artifact_bytes",
+            lambda row, ref: reads.append(ref.id),
+        )
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=reference,
+                purpose="data",
+            )
+        assert refused.value.detail["error"]["code"] == "task_input_authority_changed"
+        assert reads == []
+        with factory() as verify:
+            assert (
+                verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+            )
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+def test_staging_rechecks_revocation_and_scope_around_byte_read(
+    authority_pg, tmp_path, monkeypatch
+):
+    from src.openship.execution.admission import resolve_operation_input_pins
+
+    factory, engine = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        source = lane.store_artifact(b"source bytes")
+        candidate = lane.store_artifact(b"staging bytes")
+        candidate.originating_run_id = producer.id
+        lane.db.commit()
+        ref = ArtifactRef(
+            id=candidate.id,
+            sha256=candidate.sha256,
+            size_bytes=candidate.size_bytes,
+            media_type=candidate.media_type,
+        )
+        bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ref,
+            purpose="data",
+        )
+        pin = resolve_operation_input_pins(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            step_id="analyze",
+            artifacts=(ref,),
+        )[0]
+        session_id = pin.session_id
+        original_epoch = pin.session_epoch
+        request = SimpleNamespace(
+            root_run_id=lane.run.id,
+            source=ArtifactRef(
+                id=source.id,
+                sha256=source.sha256,
+                size_bytes=source.size_bytes,
+                media_type=source.media_type,
+            ),
+            inputs=(SimpleNamespace(alias="data", artifact=ref),),
+            task_input_pins=(pin,),
+        )
+        lane.db.commit()
+
+        # A previously dispatched pin revoked before staging's pre-read
+        # validation must fail before the store is entered.
+        with factory.begin() as revoke:
+            revoke.execute(
+                text("DELETE FROM task_input_bindings WHERE id=:id"),
+                {"id": pin.binding_id},
+            )
+        read_attempts = []
+        original_open = lane.store.open_verified
+
+        def count_read(row):
+            read_attempts.append(row.id)
+            return original_open(row)
+
+        monkeypatch.setattr(lane.store, "open_verified", count_read)
+        with pytest.raises(ToolPublicationError) as pre_read:
+            prepare_execution(
+                lane.db, claim=lane.claim, request=request, store=lane.store
+            )
+        assert pre_read.value.code == "task_input_binding_revoked"
+        assert candidate.id not in read_attempts
+
+        # Recreate the binding and dispatched pin. Revoke authority while the
+        # staging read is blocked; staging must refuse after I/O and publish no
+        # PreparedFiles. Updates succeeding here also prove this staging
+        # connection does not hold row locks on the authority rows.
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ref,
+            purpose="data",
+        )
+        lane.db.commit()
+        pin = resolve_operation_input_pins(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            step_id="analyze",
+            artifacts=(ref,),
+        )[0]
+        request = (
+            request.model_copy(update={"task_input_pins": (pin,)})
+            if hasattr(request, "model_copy")
+            else SimpleNamespace(
+                root_run_id=request.root_run_id,
+                source=request.source,
+                inputs=request.inputs,
+                task_input_pins=(pin,),
+            )
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        stage_error = []
+        stage_result = []
+        connection_pid = []
+
+        @contextmanager
+        def blocked_open(row):
+            with original_open(row) as handle:
+                if row.id != candidate.id:
+                    yield handle
+                    return
+                read_attempts.append(row.id)
+                connection_pid.append(
+                    lane.db.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                )
+
+                def read_then_wait():
+                    data = handle.read()
+                    entered.set()
+                    assert release.wait(timeout=10)
+                    return data
+
+                yield SimpleNamespace(read=read_then_wait)
+
+        monkeypatch.setattr(lane.store, "open_verified", blocked_open)
+
+        def stage():
+            try:
+                stage_result.append(
+                    prepare_execution(
+                        lane.db, claim=lane.claim, request=request, store=lane.store
+                    )
+                )
+            except Exception as error:  # noqa: BLE001
+                stage_error.append(error)
+
+        worker = threading.Thread(target=stage)
+        worker.start()
+        assert entered.wait(timeout=10)
+        with engine.connect() as observer:
+            locked_authority_rows = (
+                observer.execute(
+                    text(
+                        "SELECT relation.relname FROM pg_locks locks "
+                        "JOIN pg_class relation ON relation.oid=locks.relation "
+                        "WHERE locks.pid=:pid AND locks.locktype='relation' "
+                        "AND relation.relname IN ('task_records','run_jobs',"
+                        "'conversation_sessions','tool_operations','task_input_bindings') "
+                        "AND locks.mode IN ('RowShareLock','RowExclusiveLock',"
+                        "'ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock')"
+                    ),
+                    {"pid": connection_pid[0]},
+                )
+                .scalars()
+                .all()
+            )
+        assert locked_authority_rows == []
+        with factory.begin() as concurrent:
+            concurrent.execute(
+                text("UPDATE conversation_sessions SET epoch=epoch+1 WHERE id=:id"),
+                {
+                    "id": lane.db.query(ConversationSession.id)
+                    .filter_by(conversation_id=lane.run.conversation_id)
+                    .scalar()
+                },
+            )
+        release.set()
+        worker.join(timeout=15)
+        assert not worker.is_alive()
+        assert not stage_result
+        assert len(stage_error) == 1
+        assert isinstance(stage_error[0], ToolPublicationError)
+        assert stage_error[0].code == "task_input_session_changed"
+        assert read_attempts.count(candidate.id) == 1
+        assert connection_pid
+        with factory() as verify:
+            assert verify.query(TaskInputBinding).filter_by(id=binding.id).count() == 1
+        lane.db.rollback()
+
+        # A separate read-window revocation cannot prevent the already-started
+        # read, but the locked post-read validation must refuse to return files.
+        with factory.begin() as restore:
+            restore.execute(
+                text("UPDATE conversation_sessions SET epoch=:epoch WHERE id=:id"),
+                {"epoch": original_epoch, "id": session_id},
+            )
+        lane.db.expire_all()
+        pin = resolve_operation_input_pins(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            step_id="analyze",
+            artifacts=(ref,),
+        )[0]
+        request = SimpleNamespace(
+            root_run_id=lane.run.id,
+            source=request.source,
+            inputs=request.inputs,
+            task_input_pins=(pin,),
+        )
+        entered.clear()
+        release.clear()
+        stage_error.clear()
+        stage_result.clear()
+        connection_pid.clear()
+
+        @contextmanager
+        def revoke_during_read(row):
+            with original_open(row) as handle:
+                if row.id != candidate.id:
+                    yield handle
+                    return
+                read_attempts.append(row.id)
+                connection_pid.append(
+                    lane.db.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                )
+
+                def read_then_wait():
+                    data = handle.read()
+                    entered.set()
+                    assert release.wait(timeout=10)
+                    return data
+
+                yield SimpleNamespace(read=read_then_wait)
+
+        monkeypatch.setattr(lane.store, "open_verified", revoke_during_read)
+        worker = threading.Thread(target=stage)
+        worker.start()
+        assert entered.wait(timeout=10)
+        with factory.begin() as revoke:
+            revoke.execute(
+                text("DELETE FROM task_input_bindings WHERE id=:id"),
+                {"id": pin.binding_id},
+            )
+        release.set()
+        worker.join(timeout=15)
+        assert not worker.is_alive()
+        assert not stage_result
+        assert len(stage_error) == 1
+        assert isinstance(stage_error[0], ToolPublicationError)
+        assert stage_error[0].code == "task_input_binding_revoked"
+        assert read_attempts.count(candidate.id) == 2
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+def test_owned_workspace_binding_rechecks_expired_lease_before_commit(
+    authority_pg, tmp_path, monkeypatch
+):
+    from src.openship.runs.tasks import inputs as inputs_module
+
+    factory, _ = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"owned commit lease bytes")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        with factory.begin() as shorten:
+            shorten.execute(
+                text(
+                    "UPDATE run_jobs SET lease_until=clock_timestamp() + interval '1 second' "
+                    "WHERE run_id=:run_id"
+                ),
+                {"run_id": lane.claim.run_id},
+            )
+
+        original_bind = inputs_module._bind_workspace_read_input
+
+        def insert_then_wait(db, **_kwargs):
+            binding = bind_task_input(
+                db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ref,
+                purpose="data",
+            )
+            time.sleep(1.2)
+            return binding
+
+        monkeypatch.setattr(
+            inputs_module, "_bind_workspace_read_input", insert_then_wait
+        )
+        with pytest.raises(HTTPException) as refused:
+            inputs_module.bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                operation_id=uuid.uuid4(),
+            )
+        assert refused.value.detail["error"]["code"] == "lease_lost"
+        with factory() as verify:
+            assert (
+                verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+            )
+        monkeypatch.setattr(inputs_module, "_bind_workspace_read_input", original_bind)
     finally:
         lane.db.close()
 

@@ -353,3 +353,83 @@ From `apps/api`:
 Other prior tests cover plan mutation, session/claim changes, stale task ORM
 state, rollback after binding flush, and populated migration backfill/downgrade
 guards. They do not close the gaps above or imply full 8E qualification.
+
+## Fix round 3 (base `67ad5e8`)
+
+### Changes and verification
+
+- Added a second, pre-storage-read binding identity lookup. If a binding existed
+  at the first admission lookup and is revoked before byte verification starts,
+  direct binding now refuses with `task_input_authority_changed` without reading
+  artifact bytes or recreating the row.
+- Added a PostgreSQL staging race against the operation-pin resolver used by
+  dispatch. The test calls the production `resolve_operation_input_pins`
+  resolver; it does not drive a complete external gateway invocation. A binding
+  already deleted before staging's pre-read pin validation
+  causes zero reads. In a separate read-window case, deletion during the read
+  cannot undo that read but staging refuses at locked post-read validation and
+  returns no `PreparedFiles`. A session epoch change in that same staging
+  read-window is refused as `task_input_session_changed`. The staging
+  connection's own `pg_backend_pid()` has no write/row-lock relation mode on
+  task, run-job, session, operation, or binding tables during the blocked read;
+  a concurrent session update also succeeds.
+- Added the direct-path temporal caveat to the module docstring and added a
+  database-clock ownership/lease check as the last query before the owned
+  workspace-read path commits. An owned-path PostgreSQL regression expires the
+  lease after the flushed binding insert and proves the wrapper refuses and
+  rolls back without a binding row.
+
+### Exact RED / GREEN commands
+
+From `apps/api`:
+
+- **RED — pre-read revocation (initial regression setup):**
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py::test_binding_revoked_before_byte_read_refuses_without_recreating_binding -x`
+  — **1 failed**, because no refusal occurred and the test observed byte
+  verification. The final regression injects revocation between the first and
+  second binding lookup.
+- **GREEN — pre-read revocation regression:**
+  same command — **1 passed**, one existing SQLAlchemy deprecation warning.
+- **RED — owned commit-boundary lease regression:**
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py::test_owned_workspace_binding_rechecks_expired_lease_before_commit -x`
+  — **1 failed**, as expected: no refusal occurred after the lease expired
+  between binding flush and the wrapper's commit.
+- **GREEN — owned commit-boundary lease regression:**
+  same command — **1 passed**, one existing SQLAlchemy deprecation warning.
+- **GREEN — PostgreSQL staging revocation/scope/lock regression:**
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py::test_staging_rechecks_revocation_and_scope_around_byte_read -x`
+  — **1 passed**, one existing SQLAlchemy deprecation warning.
+- **GREEN — complete owned-schema module:**
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
+  — **15 passed**, one existing SQLAlchemy deprecation warning.
+- **Lint/format/whitespace:**
+  `uv run ruff format src/openship/runs/tasks/inputs.py tests/integration/test_task_input_authority_postgres.py`
+  — 2 files reformatted.
+  `uv run ruff check src/openship/runs/tasks/inputs.py tests/integration/test_task_input_authority_postgres.py`
+  — passed. `git diff --check` — passed.
+- **Required full credential-free API lane, with the forbidden integration
+  module explicitly excluded for every shard via inherited pytest options:**
+  `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
+  — **2,558 passed, 1 skipped, 0 failed** across 8 shards in 193.3 seconds.
+  Each child pytest command inherited the explicit `--ignore` option, so the
+  prohibited fixed-database module was neither selected nor collected. The
+  earlier unsafe invocation was interrupted with exit 143 before completion
+  and is not counted as evidence.
+
+### Residual gaps; PostgreSQL contention qualification remains open
+
+- The direct public `bind_task_input` API remains caller-transaction-owned: its
+  lease guarantee is at its decision point only, not a later caller commit or
+  dispatch. It does not satisfy the plan's owned-transaction/controlled-commit
+  requirement for direct binding; caller sessions are intentionally not
+  committed implicitly because doing so could commit unrelated caller work.
+- The owned workspace-read path performs the final DB-clock lease/ownership
+  validation after binding flush and immediately before its own commit. This
+  establishes validity at that final validation point; it is not a mathematical
+  guarantee at the commit instant or after commit.
+- The staging regression uses the real operation-pin resolver and maintained
+  staging function, but not a complete gateway dispatch transaction that
+  creates/persists the operation row. That end-to-end dispatch production of
+  pins remains unqualified.
+- PostgreSQL contention qualification remains **open**, pending the required
+  independent review. No contention claim is considered passed.
