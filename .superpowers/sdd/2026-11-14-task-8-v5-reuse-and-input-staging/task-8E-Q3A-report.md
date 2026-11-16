@@ -22,20 +22,29 @@ epoch. Normal schema constraints remain enabled.
 Two workers use distinct IDs and their own SQLAlchemy sessions. Each obtains and
 records its actual `pg_backend_pid()`, then meets a bounded two-party barrier
 immediately before production `claim_run`. A 10-second database statement
-timeout, barrier timeout, completion event, and thread joins bound contention.
-Workers are non-daemon and own their sessions. On timeout or partial thread
-start failure, cleanup aborts the barrier, requests cancellation only for
-recorded still-open worker backend PIDs with the test's unique application
-names, then joins every started worker. The orchestration rethrows the original
-failure only after worker thread exit/session closure is established. If an
-owned worker still cannot be joined, the fixture is marked to preserve its
-engine and UUID schema rather than dispose/drop them under a live worker; the
-test raises a cleanup-blocker error.
+timeout, barrier timeout, completion event, and bounded joins limit contention.
+Before constructing or starting either worker, this test marks its fixture
+engine/schema cleanup permission false. Workers are daemon threads to prevent
+an unbounded test-process hang if the bounded cancellation path itself cannot
+recover; they are still never detached as a successful test outcome.
 
-Two deterministic orchestration tests inject a second-thread start failure and
-a completion timeout. They assert the session context exits and every started
-thread is dead before the helper propagates the original error. These tests do
-not mock `claim_run` in the PostgreSQL race.
+On timeout, partial start, or join failure, cleanup aborts the barrier and
+requests cancellation only for recorded, still-open worker backend PIDs whose
+unique application names still match `pg_stat_activity`. Every join and cancel
+exception is captured so final cleanup can continue. Permission to dispose the
+engine/drop the UUID schema is granted only after all started threads are dead
+and the worker-owned session tracker is empty. If that proof is unavailable,
+permission stays false, the fixture preserves its engine/schema, and the test
+raises a cleanup-blocker containing surviving worker names and owned backend
+PIDs. The original triggering exception is retained as the cause or re-raised
+after safe cleanup.
+
+Five deterministic orchestration tests cover partial thread start, completion
+timeout, join interruption on both the original-error and completion-event
+paths, and an unjoinable owned-worker quarantine. They use real started threads
+and session-exit events; the survivor test explicitly releases and joins its
+own thread after proving cleanup permission remained false while it was alive.
+They do not mock `claim_run` in the PostgreSQL race.
 
 Assertions require distinct backend PIDs, exactly one
 `claimed` result, exactly one `defer` result with no code and no claim, and
@@ -55,10 +64,13 @@ run. The authorized PostgreSQL endpoint was supplied only through
   — **3 passed**. The three parameter executions each used a newly created
   UUID-owned schema.
 - `TEST_POSTGRES_URL=<authorized disposable endpoint> uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/integration/test_task_input_authority_postgres.py`
-  — **21 passed**.
+  — **24 passed**.
 - `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/integration/test_task_input_authority_postgres.py::test_worker_start_failure_waits_for_owned_session_exit tests/integration/test_task_input_authority_postgres.py::test_worker_timeout_cancels_and_joins_before_returning`
-  — **2 passed**. The injected partial-start and timeout paths each verified
-  session exit and thread death before propagating their original error.
+  — earlier fix-round check: **2 passed**.
+- `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/integration/test_task_input_authority_postgres.py::test_worker_start_failure_waits_for_owned_session_exit tests/integration/test_task_input_authority_postgres.py::test_worker_timeout_cancels_and_joins_before_returning tests/integration/test_task_input_authority_postgres.py::test_join_error_on_original_failure_proves_exit_before_authorizing_cleanup tests/integration/test_task_input_authority_postgres.py::test_join_error_after_completion_event_still_proves_exit tests/integration/test_task_input_authority_postgres.py::test_unterminated_worker_keeps_schema_cleanup_quarantined`
+  — **5 passed**. The injected start, timeout, and join-error cases verified
+  session exit/thread termination or remained quarantined while the injected
+  survivor was alive, then safely released/joined that owned worker.
 - `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_session_admission.py`
   — **32 passed**.
 - `uv run ruff check tests/integration/test_task_input_authority_postgres.py`,
@@ -66,13 +78,17 @@ run. The authorized PostgreSQL endpoint was supplied only through
   and `git diff --check` — passed.
 - Safe full-lane command:
   `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
-  — initial Q3A run: **2,565 passed, 2 skipped**; this cleanup fix-round run:
-  **2,567 passed, 2 skipped**. All eight shards exited successfully in both.
-- Previous Q3A commit hook command:
+  — initial Q3A run: **2,565 passed, 2 skipped**; prior cleanup fix-round:
+  **2,567 passed, 2 skipped**; this fix-round: **2,570 passed, 2 skipped**.
+  All eight shards exited successfully in each run.
+- Historical initial-Q3A commit hook command (not the current fix-round result):
   `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' git commit --file '/tmp/openship-task-8e-q3a-commit-message.txt'`
   — file-based message had a fresh `rayloc scan` with **0 findings** immediately
   before use; **API Ruff Lint passed, API Unit Tests passed, staged Rayloc secret
   scan passed**; hooks for unrelated paths reported no files to check.
+- Current fix-round commit hook command/result will be recorded in a report
+  update after that commit completes; the historical result above is not
+  represented as current.
 
 The successful pytest commands emitted the existing SQLAlchemy
 `declarative_base()` deprecation warning. No production behavior failure was
