@@ -184,14 +184,18 @@ def _claim_rows(
             RunJob.run_id == run.id,
             RunJob.fence == claim.fence,
             RunJob.owner_id == claim.worker_id,
-            RunJob.lease_until > lease_clock,
         )
         .with_for_update()
         .populate_existing()
         .one_or_none()
     )
     if job is None:
-        raise SessionAdmissionError("claim lease is expired or ownership changed")
+        raise SessionAdmissionError("claim ownership changed")
+    lease_is_live = (
+        db.query(RunJob.lease_until > lease_clock).filter(RunJob.id == job.id).scalar()
+    )
+    if not lease_is_live:
+        raise SessionAdmissionError("claim lease is expired")
     if require_owner and (
         session.owner_run_id != run.id or session.owner_fence != claim.fence
     ):

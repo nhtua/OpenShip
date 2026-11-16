@@ -266,9 +266,9 @@ def test_authority_rows_are_unlocked_during_artifact_byte_read(
         observed = []
 
         def inspect_locks_during_read(row, ref):
+            binder_pid = lane.db.execute(text("SELECT pg_backend_pid()")).scalar_one()
             original_verify(row, ref)
             with factory() as observer:
-                pid = observer.execute(text("SELECT pg_backend_pid()")).scalar_one()
                 locks = observer.execute(
                     text(
                         "SELECT c.relname, l.mode FROM pg_locks l "
@@ -279,7 +279,7 @@ def test_authority_rows_are_unlocked_during_artifact_byte_read(
                         "AND l.mode IN ('RowShareLock', 'RowExclusiveLock', "
                         "'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')"
                     ),
-                    {"pid": pid},
+                    {"pid": binder_pid},
                 ).all()
                 observed.extend(locks)
 
@@ -369,6 +369,11 @@ def test_populated_planning044_upgrade_preserves_bindings_and_downgrade_refuses_
         )
         lane.db.commit()
         with engine.begin() as connection:
+            # Model a planning044 legacy row: those columns did not exist yet,
+            # so the immutable-identity trigger must be bypassed only to create
+            # the pre-upgrade state. The populated-row migration guard below is
+            # evaluated with the trigger enabled; the post-upgrade backfill and
+            # downgrade refusal assertions are likewise performed with it on.
             connection.execute(
                 text(
                     "ALTER TABLE task_input_bindings "
@@ -498,7 +503,7 @@ def test_failure_after_flushed_binding_rolls_back_without_row(
 
 
 @pytest.mark.postgres
-def test_session_takeover_during_artifact_io_refuses_without_binding(
+def test_claim_ownership_change_during_artifact_io_is_not_reported_as_expiry(
     authority_pg, tmp_path, monkeypatch
 ):
     factory, _ = authority_pg
@@ -517,11 +522,6 @@ def test_session_takeover_during_artifact_io_refuses_without_binding(
             size_bytes=artifact.size_bytes,
             media_type=artifact.media_type,
         )
-        session_id = (
-            lane.db.query(ConversationSession.id)
-            .filter_by(conversation_id=lane.conversation.id)
-            .scalar()
-        )
         original_verify = __import__(
             "src.openship.runs.tasks.inputs", fromlist=["_verify_artifact_bytes"]
         )._verify_artifact_bytes
@@ -531,9 +531,10 @@ def test_session_takeover_during_artifact_io_refuses_without_binding(
             with factory.begin() as concurrent:
                 concurrent.execute(
                     text(
-                        "UPDATE conversation_sessions SET status='closed' WHERE id=:id"
+                        "UPDATE run_jobs SET owner_id='replacement-worker' "
+                        "WHERE run_id=:id"
                     ),
-                    {"id": session_id},
+                    {"id": lane.claim.run_id},
                 )
 
         monkeypatch.setattr(
@@ -552,6 +553,73 @@ def test_session_takeover_during_artifact_io_refuses_without_binding(
             )
         assert refused.value.detail["error"]["code"] == "task_input_authority_changed"
         lane.db.rollback()
+        with factory() as verify:
+            assert (
+                verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+            )
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+def test_binding_revocation_during_byte_read_refuses_without_recreating_binding(
+    authority_pg, tmp_path, monkeypatch
+):
+    factory, _ = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"binding revoked during byte read")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        reference = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=reference,
+            purpose="data",
+        )
+        lane.db.commit()
+        original_verify = __import__(
+            "src.openship.runs.tasks.inputs", fromlist=["_verify_artifact_bytes"]
+        )._verify_artifact_bytes
+        reads = []
+
+        def revoke_after_read(row, ref):
+            original_verify(row, ref)
+            reads.append(ref.id)
+            with factory.begin() as concurrent:
+                concurrent.execute(
+                    text("DELETE FROM task_input_bindings WHERE id=:id"),
+                    {"id": binding.id},
+                )
+
+        monkeypatch.setattr(
+            "src.openship.runs.tasks.inputs._verify_artifact_bytes", revoke_after_read
+        )
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=reference,
+                purpose="data",
+            )
+        assert reads == [artifact.id]
+        assert refused.value.detail["error"]["code"] == "task_input_authority_changed"
         with factory() as verify:
             assert (
                 verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0

@@ -82,11 +82,17 @@ def _independent_session(db: Session):
                 mode = evidence_connection.exec_driver_sql(
                     "PRAGMA read_uncommitted"
                 ).scalar_one()
-                database_list = evidence_connection.exec_driver_sql(
-                    "PRAGMA database_list"
-                ).mappings().all()
+                database_list = (
+                    evidence_connection.exec_driver_sql("PRAGMA database_list")
+                    .mappings()
+                    .all()
+                )
                 main_database = next(
-                    (entry["file"] for entry in database_list if entry["name"] == "main"),
+                    (
+                        entry["file"]
+                        for entry in database_list
+                        if entry["name"] == "main"
+                    ),
                     None,
                 )
                 creator = getattr(engine.pool, "_creator", None)
@@ -99,9 +105,7 @@ def _independent_session(db: Session):
                     mode
                     or not creator_known
                     or not main_database
-                    or (
-                        engine.url.query.get("cache") == "shared"
-                    )
+                    or (engine.url.query.get("cache") == "shared")
                 ):
                     raise _refused(
                         "task_input_committed_read_unavailable",
@@ -119,7 +123,11 @@ def _independent_session(db: Session):
                 isolation = evidence_connection.exec_driver_sql(
                     "SHOW transaction_isolation"
                 ).scalar_one()
-                if isolation not in {"read committed", "repeatable read", "serializable"}:
+                if isolation not in {
+                    "read committed",
+                    "repeatable read",
+                    "serializable",
+                }:
                     raise _refused(
                         "task_input_committed_read_unavailable",
                         "PostgreSQL evidence reads require READ COMMITTED or stronger isolation",
@@ -395,6 +403,17 @@ def _bind_task_input(
             "task_input_scope_mismatch",
             "Artifact producer is outside the current conversation",
         )
+    pre_io_binding_id = (
+        db.query(TaskInputBinding.id)
+        .filter_by(
+            task_id=task.id,
+            plan_revision=plan_revision,
+            step_id=step_id,
+            artifact_id=artifact.id,
+            purpose=purpose,
+        )
+        .scalar()
+    )
     if not bytes_verified:
         _verify_artifact_bytes(row, artifact)
 
@@ -409,7 +428,7 @@ def _bind_task_input(
     try:
         current_session, current_run, _ = lock_session_claim(db, claim=claim)
     except SessionAdmissionError as exc:
-        if "lease" in str(exc).lower():
+        if str(exc) == "claim lease is expired":
             raise _refused(
                 "lease_lost", "The worker lease expired before task input binding"
             ) from None
@@ -470,6 +489,28 @@ def _bind_task_input(
             "task_input_authority_changed",
             "The validated task plan changed while the input was being bound",
         )
+    # Lock the binding before the artifact consistently with staging, which
+    # revalidates binding pins before locking their artifact rows.
+    existing = (
+        db.query(TaskInputBinding)
+        .filter_by(
+            task_id=task.id,
+            plan_revision=plan_revision,
+            step_id=step_id,
+            artifact_id=artifact.id,
+            purpose=purpose,
+        )
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if pre_io_binding_id is not None and (
+        existing is None or existing.id != pre_io_binding_id
+    ):
+        raise _refused(
+            "task_input_authority_changed",
+            "The task input binding was revoked while its bytes were being verified",
+        )
     current = (
         db.query(Artifact)
         .filter(Artifact.id == artifact.id)
@@ -477,9 +518,6 @@ def _bind_task_input(
         .with_for_update()
         .first()
     )
-    from ...execution.admission import require_live_claim_at_db_clock
-
-    require_live_claim_at_db_clock(db, claim)
     if (
         current_run.project_id != run.project_id
         or current_run.conversation_id != run.conversation_id
@@ -496,19 +534,8 @@ def _bind_task_input(
             "task_input_changed", "Task input changed while it was being bound"
         )
 
-    existing = (
-        db.query(TaskInputBinding)
-        .filter_by(
-            task_id=task.id,
-            plan_revision=plan_revision,
-            step_id=step_id,
-            artifact_id=artifact.id,
-            purpose=purpose,
-        )
-        .populate_existing()
-        .with_for_update()
-        .first()
-    )
+    from ...execution.admission import require_live_claim_at_db_clock
+
     if existing is not None:
         if existing.producer_run_id is None:
             raise _refused(
@@ -535,6 +562,9 @@ def _bind_task_input(
             raise _refused(
                 "task_input_reference_changed", "Bound artifact reference changed"
             )
+        # This establishes validity at the replay decision, not at an
+        # arbitrary later caller commit or dispatch.
+        require_live_claim_at_db_clock(db, claim)
         existing.artifact = artifact
         return existing
     binding = TaskInputBinding(
@@ -554,6 +584,9 @@ def _bind_task_input(
     )
     binding.artifact = artifact
     db.add(binding)
+    # The caller owns the transaction boundary. Check database time directly
+    # before the insert; validity at a later commit/dispatch is not promised.
+    require_live_claim_at_db_clock(db, claim)
     db.flush()
     return binding
 

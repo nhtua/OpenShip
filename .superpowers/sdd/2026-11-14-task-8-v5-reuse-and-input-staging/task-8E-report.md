@@ -174,6 +174,87 @@ live/paid calls, production database, push, merge, and deployment were not used.
 The coordinator-owned plan remains untouched by this task; the pre-existing
 plan modification was present before work began and was not staged.
 
+## Fix round 1 (base `e6576b5`)
+
+### Addressed in this round
+
+- **Lock order:** `bind_task_input` now locks a matching `TaskInputBinding`
+  before its `Artifact`, matching the staging path's binding-then-artifact
+  resource order. Scope/session/run/task/plan locks remain earlier in the
+  canonical order.
+- **No-row-lock probe:** the byte-read regression now captures
+  `pg_backend_pid()` from the binder's own session before verification and
+  inspects that PID from a separate observer connection. It no longer checks
+  the observer's PID.
+- **Lease reason:** admission distinguishes a missing/replaced owner from an
+  expired lease, and binding maps only the explicit expired-lease error to
+  `lease_lost`.
+- **Temporal wording:** the binding code comments now state that the lease is
+  checked at the binding decision/controlled write boundary, while the caller
+  owns commit; no arbitrary later commit or dispatch validity is promised.
+- **Migration evidence:** the populated migration regression documents that
+  trigger suppression is only to construct a pre-planning045 legacy row whose
+  identity columns did not exist. The populated guard checks and downgrade
+  refusal are performed with enforcement enabled.
+
+### Exact RED / GREEN commands and results
+
+- **RED attempt — corrected binder-PID probe:**
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py::test_authority_rows_are_unlocked_during_artifact_byte_read -x`
+  — failed before reaching the lock assertion due to an existing naive/aware
+  datetime comparison in lease admission. This established a real failure but
+  did not yet test the lock assertion.
+- **GREEN — binder-PID probe after database-side lease comparison:** same
+  command — **1 passed**, one pre-existing SQLAlchemy deprecation warning.
+- **GREEN — owned-schema PostgreSQL module:**
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
+  — **11 passed**, one pre-existing SQLAlchemy deprecation warning. Includes
+  binding deletion during byte verification; the binder refuses and does not
+  recreate the revoked row.
+- **Required full credential-free API lane:** `uv run python
+  scripts/run_selected_tests.py --full-lane` — **2,558 passed, 1 skipped,
+  0 failed** across 8 shards in 290.7 seconds.
+
+### Residual gaps — PostgreSQL qualification remains open
+
+This round does **not** close all eight review findings or qualify 8E:
+
+- The scope-change regression changes session epoch in the binding path; there
+  is no real staging comparison-to-lock race test.
+- The binder lock probe is corrected and passes, but staging's byte-read lock
+  state has not been independently tested.
+- Lease validity is not guaranteed at the caller-owned transaction's eventual
+  commit or at later dispatch; the controlled binding decision is the stated
+  boundary. A commit immediately following the helper return is not enforced by
+  this API.
+- The migration fixture's legacy-row setup bypass remains necessary because the
+  old schema did not have the new identity columns; it is not evidence that the
+  trigger itself was bypassed during the guard assertions.
+- No independent transaction review has occurred. PostgreSQL contention
+  qualification remains **open**, not passed.
+
+### Follow-up evidence and remaining work
+
+- Binding revocation is now exercised directly: a persisted binding is deleted
+  on a second connection during byte verification; the binder refuses and does
+  not recreate it. RED:
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py::test_binding_revocation_during_byte_read_refuses_without_recreating_binding -x`
+  — failed because no refusal occurred. GREEN: same command — **1 passed**.
+- Ownership replacement has its own reason-code regression. RED:
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py::test_claim_ownership_change_during_artifact_io_is_not_reported_as_expiry -x`
+  — observed `lease_lost` instead of `task_input_authority_changed`. GREEN:
+  same command — **1 passed**.
+- Final focused owned-schema module:
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
+  — **11 passed**, one existing SQLAlchemy deprecation warning.
+- The earlier residual-gap statements above are historical at the time of the
+  first report edit. The direct binding-revocation case is now covered and the
+  lease-reason case is fixed. Still open: a real staging comparison-to-lock
+  scope-change regression, staging-path lock-state evidence, and enforcement of
+  the lease check at an owned commit boundary (the current public binder still
+  returns within a caller-owned transaction). PostgreSQL qualification remains
+  open pending these gaps and independent review.
+
 ## Continuation (base `7361369`)
 
 Added a UUID-owned-schema PostgreSQL case,
