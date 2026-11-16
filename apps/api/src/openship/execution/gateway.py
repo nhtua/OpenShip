@@ -137,6 +137,18 @@ _PRE_DISPATCH_MESSAGES = {
     "invalid_page_size": "The bucket inventory page size is invalid.",
     "inventory_unavailable": "The saved bucket inventory is unavailable.",
     "execution_interrupted": "The tool execution was interrupted and will not be repeated automatically.",
+    "task_input_binding_revoked": "The approved task input binding was revoked; reselect an authorized input.",
+    "task_input_scope_mismatch": "The task input is outside the consumer task's authorized scope.",
+    "task_input_plan_changed": "The validated task plan changed; refresh the task before continuing.",
+    "task_input_session_changed": "The task session changed; refresh the task before continuing.",
+    "task_input_digest_changed": "The approved task input bytes changed; select a verified artifact again.",
+    "task_input_authority_changed": "Task input authority changed; refresh the task before continuing.",
+    "task_input_authority_unavailable": "Task input authority is unavailable for this execution.",
+    "task_input_unavailable": "The approved task input is no longer available.",
+    "task_input_bytes_unavailable": "The approved task input bytes could not be read safely.",
+    "task_input_binding_missing": "No current task binding authorizes this input.",
+    "task_input_binding_ambiguous": "More than one task binding matches this input; resolve the ambiguity.",
+    "task_input_binding_incomplete": "The task input binding is incomplete and cannot be staged.",
 }
 
 
