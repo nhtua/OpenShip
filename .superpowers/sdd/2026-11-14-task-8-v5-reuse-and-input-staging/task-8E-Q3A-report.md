@@ -9,7 +9,7 @@ binding takeover (Q3B) and task/plan lock-wait lease expiry (Q3C) remain open.
 No production source or coordinator document was changed. The previous Q3
 report-only commit is `a882135`; the initial Q3A test/report commit is
 `2c17276`; cleanup fix-round 1 is `31a0d6b`, cleanup fix-round 2 is
-`dacdd21`, and cleanup fix-round 3 is pending verification/commit.
+`dacdd21`, and cleanup fix-round 3 is `b10886e`.
 
 ## Test lifecycle and assertions
 
@@ -139,12 +139,18 @@ run. The authorized PostgreSQL endpoint was supplied only through
   were allowed to complete via harness notifications. They overlapped in time.
   `sh_1e545f563001WqMtZW0PKqJcZb` completed with **2,571 passed, 2 skipped**
   (all eight shards exit 0). It began before final test-file edits, so it is
-  not final-tree evidence. The second run's result is pending its automatic
-  completion notification. Both commands explicitly ignored
-  `tests/integration/test_tool_admission_postgres.py`. There is no observed
-  fixture interference; these are credential-free/non-PostgreSQL lanes, though
-  temporal/resource overlap is disclosed. Do not count the first run as the
-  final-tree lane.
+  not final-tree evidence. `sh_1e546d72e001f4K3y5KqmDl1fV` completed with the
+  same **2,571 passed, 2 skipped** (all eight shards exit 0). It began after
+  final test-file edits and is the final-tree lane evidence. Both commands
+  explicitly ignored `tests/integration/test_tool_admission_postgres.py`.
+  There is no observed fixture interference; these are credential-free /
+  non-PostgreSQL lanes, though temporal/resource overlap is disclosed. Neither
+  run reported shard failures.
+- Fix-round 3 commit hook command:
+  `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' git commit --file '/tmp/openship-task-8e-q3a-fixround3-commit-message.txt'`
+  — a fresh Rayloc scan of the message file had **0 findings** immediately
+  before commit; **API Ruff Lint passed, API Unit Tests passed, staged Rayloc
+  secret scan passed**; hooks for unrelated paths reported no files to check.
 - Historical initial-Q3A commit hook command (not the current fix-round result):
   `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' git commit --file '/tmp/openship-task-8e-q3a-commit-message.txt'`
   — file-based message had a fresh `rayloc scan` with **0 findings** immediately
