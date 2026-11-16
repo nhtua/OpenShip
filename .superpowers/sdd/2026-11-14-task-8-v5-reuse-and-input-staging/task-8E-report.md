@@ -56,7 +56,8 @@ session. It is incomplete and **not committed**:
   after production changes and SQLite regressions were final; the only later
   edit was additional assertions in a `postgres`-marked test, excluded from
   this credential-free lane.
-- No commit has been made yet. The changes are verified for this round, but 8E
+- Implementation and tests committed in `b9500ac`; this report reconciles
+  status after that commit. The changes are verified for this round, but 8E
   remains unaccepted pending Terra review. Repeated-contention qualification
   beyond the bounded rerun, saturated-pool behavior, deployed SQLite
   classification, and end-to-end gateway chain remain open.
