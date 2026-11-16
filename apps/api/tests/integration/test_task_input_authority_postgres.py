@@ -934,7 +934,7 @@ def test_staging_rechecks_revocation_and_scope_around_byte_read(
                 lane.db, claim=lane.claim, request=request, store=lane.store
             )
         assert pre_read.value.code == "task_input_binding_revoked"
-        assert candidate.id not in read_attempts
+        assert read_attempts == []
 
         # Recreate the binding and dispatched pin. Revoke authority while the
         # staging read is blocked; staging must refuse after I/O and publish no

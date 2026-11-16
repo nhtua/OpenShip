@@ -1108,7 +1108,7 @@ def test_sandbox_refuses_a_revoked_binding_before_reading_input_bytes(
             )
 
         assert refused.value.code == "task_input_binding_revoked"
-        assert candidate.id not in reads
+        assert reads == []
     finally:
         lane.db.close()
 

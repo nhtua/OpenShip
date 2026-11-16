@@ -395,6 +395,13 @@ def _bind_task_input(
             .one()
         )
         pre_io_plan_identity = (plan_row.revision, plan_row.digest)
+        run_project_id = run.project_id
+        run_conversation_id = run.conversation_id
+        run_session_id = run.session_id
+        expected_run_id = run.id
+        expected_task_run_id = task.run_id
+        task_project_id = task.project_id
+        task_conversation_id = task.conversation_id
         run_binding = (
             db.query(TaskRunBinding).filter_by(run_id=run.id, task_id=task.id).first()
         )
@@ -475,29 +482,28 @@ def _bind_task_input(
             _verify_artifact_bytes(row, artifact)
         if prepare_only:
             return _BindingSnapshot(
-                run_id=run.id,
-                run_project_id=run.project_id,
-                run_conversation_id=run.conversation_id,
-                run_session_id=run.session_id,
-                task_run_id=task.run_id,
-                task_id=task.id,
-                task_project_id=task.project_id,
-                task_conversation_id=task.conversation_id,
+                run_id=expected_run_id,
+                run_project_id=run_project_id,
+                run_conversation_id=run_conversation_id,
+                run_session_id=run_session_id,
+                task_run_id=expected_task_run_id,
+                task_id=task_id,
+                task_project_id=task_project_id,
+                task_conversation_id=task_conversation_id,
                 session_identity=pre_io_session_identity,
                 plan_identity=pre_io_plan_identity,
                 producer_run_id=producer_run_id,
                 binding_id=pre_io_binding_id,
                 artifact=artifact,
             )
-        run_project_id = run.project_id
-        run_conversation_id = run.conversation_id
-        expected_run_id = run.id
-        expected_task_run_id = task.run_id
     else:
         run_project_id = snapshot.run_project_id
         run_conversation_id = snapshot.run_conversation_id
         expected_run_id = snapshot.run_id
         expected_task_run_id = snapshot.task_run_id
+        run_session_id = snapshot.run_session_id
+        task_project_id = snapshot.task_project_id
+        task_conversation_id = snapshot.task_conversation_id
         pre_io_session_identity = snapshot.session_identity
         pre_io_plan_identity = snapshot.plan_identity
         producer_run_id = snapshot.producer_run_id
@@ -525,9 +531,15 @@ def _bind_task_input(
             "task_input_authority_changed",
             "The active conversation session changed while the input was being verified",
         )
+    current_task_record = db.get(TaskRecord, task_id)
+    if current_task_record is None:
+        raise _refused(
+            "task_input_authority_changed",
+            "The task is unavailable while task input authority is being revalidated",
+        )
     current_task = require_current_plan_step(
         db,
-        task=db.get(TaskRecord, task_id),
+        task=current_task_record,
         plan_revision=plan_revision,
         step_id=step_id,
         lock=True,
@@ -536,6 +548,7 @@ def _bind_task_input(
         current_run.id != expected_run_id
         or current_run.project_id != run_project_id
         or current_run.conversation_id != run_conversation_id
+        or current_run.session_id != run_session_id
     ):
         raise _refused(
             "task_input_authority_changed",
@@ -570,6 +583,8 @@ def _bind_task_input(
         or current_session.id != current_run.session_id
         or current_task.project_id != current_run.project_id
         or current_task.conversation_id != current_run.conversation_id
+        or current_task.project_id != task_project_id
+        or current_task.conversation_id != task_conversation_id
     ):
         raise _refused(
             "task_input_authority_changed",
@@ -740,6 +755,7 @@ def _bind_workspace_read_input(
     step_id: str,
     operation_id: uuid.UUID,
     prepare_only: bool = False,
+    expected_reference: ArtifactRef | None = None,
 ) -> TaskInputBinding | _BindingSnapshot:
     """Bind only the exact artifact returned by a committed workspace read.
 
@@ -819,6 +835,11 @@ def _bind_workspace_read_input(
         size_bytes=result.size_bytes,
         media_type=result.media_type,
     )
+    if expected_reference is not None and reference != expected_reference:
+        raise _refused(
+            "task_input_workspace_read_changed",
+            "The committed workspace-read artifact changed after selection",
+        )
     return _bind_task_input(
         db,
         claim=claim,
@@ -909,6 +930,7 @@ def bind_workspace_reads_for_step(
                 step_id=step_id,
                 operation_id=operation_id,
                 prepare_only=True,
+                expected_reference=reference,
             )
             prepared.append((reference, snapshot))
     prepared_by_id = {reference.id: snapshot for reference, snapshot in prepared}

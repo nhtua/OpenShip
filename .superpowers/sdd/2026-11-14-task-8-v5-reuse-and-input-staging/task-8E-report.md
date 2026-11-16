@@ -1,6 +1,85 @@
 # Task 8E report — PostgreSQL task-input authority qualification
 
-## Fix round 4 status: blocked; not accepted
+## Current status — fix round 5: verified; pending review, not accepted
+
+Round 4 was committed and its recorded verification remains evidence for that
+round; it is not the current status. Round 5 modifies the shared input binder
+to compare the selected artifact reference with the preparation-time committed
+operation result before artifact byte verification, refuses a task deleted
+before locked revalidation with a controlled authority error, captures run/task
+scalar identities before byte I/O in direct and preparation paths, and
+strengthens the PostgreSQL pre-revoked staging assertion to require zero read
+attempts.
+
+Initial focused verification, before the final defect-specific regressions:
+
+- `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_workspace_task_input_flow.py tests/test_task_input_bindings.py`
+  — **84 passed, 1 skipped**.
+- With the authorized disposable PostgreSQL endpoint:
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/integration/test_task_input_authority_postgres.py`
+  — **16 passed**.
+- Ruff check, Ruff format check, and `git diff --check` on the four affected
+  production/test files — passed.
+
+Round-5 regressions and retrospective RED/GREEN evidence (the implementation
+preceded these tests; only the corresponding round-5 hunk was temporarily
+restored for RED):
+
+- **Selected operation substitution.** The production step selector resolves
+  artifact A, then a hook at its actual preparation boundary changes the
+  committed operation's valid result to artifact B. It asserts the precise
+  `task_input_workspace_read_changed` refusal, no B byte verification, and no
+  binding. RED:
+  `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py 'tests/test_workspace_task_input_flow.py::test_real_workspace_read_publication_binds_for_consuming_step[sqlite]'`
+  — **failed as expected** when only the reference-comparison hunk was
+  temporarily restored: the test failed because no `HTTPException` was raised.
+  GREEN: same command — **passed** after restoring the hunk. The comprehensive
+  focused rerun below also passed it on SQLite and PostgreSQL.
+- **Task deletion between preparation and writer.** The real step preparation
+  completes for two inputs; a separate PostgreSQL session deletes the task
+  with foreign-key cascades active before the writer phase. RED:
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py 'tests/test_workspace_task_input_flow.py::test_real_workspace_read_publication_binds_for_consuming_step[postgres]'`
+  — **failed as expected** when only the missing-task guard hunk was restored;
+  the actual failure was `AttributeError` from dereferencing `None`. GREEN:
+  same command — **passed** after restoring the guard. SQLite and PostgreSQL
+  both confirm controlled `task_input_authority_changed` and no binding rows.
+- **Frozen pre-I/O task identity through production step selection.** During
+  actual byte verification, a separate transaction reparents the task and its
+  validated plan to a same-scope run, adds the consumer continuation binding,
+  and expires the preparation session's identity map. The test asserts the
+  frozen original run identity wins and no binding is created. RED:
+  `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py 'tests/test_workspace_task_input_flow.py::test_real_workspace_read_publication_binds_for_consuming_step[sqlite]'`
+  — **failed as expected** when only the pre-I/O run/task scalar capture hunk
+  was temporarily restored; the changed post-I/O ORM state was accepted.
+  GREEN: the same test after restoring the hunk passed on SQLite and on the
+  UUID-owned PostgreSQL schema.
+- **Replay/batch behavior.** The production flow test now checks an all-existing
+  replay returns exact persisted IDs without duplication, mixed-existing/new
+  success performs exactly one real binding INSERT and reloads the exact IDs,
+  and a later real INSERT failure preserves the existing row, rolls back the
+  new row, and leaves unrelated caller work pending and unchanged in storage.
+  This includes both successful mixed batch and late refusal coverage.
+- **Pre-revoked staging.** Both SQLite and the UUID-owned PostgreSQL staging
+  tests now require `read_attempts == []`. The focused combined command:
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py 'tests/test_workspace_task_input_flow.py::test_real_workspace_read_publication_binds_for_consuming_step[sqlite]' 'tests/test_workspace_task_input_flow.py::test_real_workspace_read_publication_binds_for_consuming_step[postgres]' tests/test_task_input_bindings.py::test_sandbox_refuses_a_revoked_binding_before_reading_input_bytes tests/integration/test_task_input_authority_postgres.py`
+  — **19 passed**. Separate broad focused suites passed **84 passed, 1
+  skipped**; the safe owned-schema PostgreSQL module passed **16 passed**.
+
+Final lint, format and whitespace checks passed after the regression edits.
+The final safe full lane passed as recorded below. Round-5 scoped fixes are
+verified; 8E remains unaccepted pending coordinator review/adjudication.
+
+Final safe full lane on the final test tree, with the forbidden module
+explicitly ignored:
+`PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
+— **2,558 passed, 1 skipped** across 8 shards. Final Ruff check,
+Ruff format check, and `git diff --check` passed. Round-5 scoped work and its
+verification are complete and ready for coordinator review, but 8E remains
+**not accepted** pending that review/adjudication.
+Repeated contention, saturated-pool behavior, deployed SQLite classification,
+composed gateway qualification, and coordinator adjudication remain open.
+
+## Historical evidence — fix round 4 (committed; not current status)
 
 Base `409a61c`. This attempt changed public direct binding to use an independent
 owned session and changed the step selector to stage operation bindings in one
@@ -74,10 +153,11 @@ trigger enabled.
 ## Historical report status; fix round 3
 
 The sections below are retained as historical evidence; their former
-round-2-current status statements are superseded by this round-4 status.
+round-2-current status statements are superseded by the committed round-4
+evidence above.
 
-The current status and residual gaps are summarized in the final section,
-**Fix round 2 (base `2e4405f`)**. Earlier continuation sections are historical
+The status and residual gaps recorded at that historical point were summarized
+in **Fix round 2 (base `2e4405f`)**. Earlier continuation sections are historical
 records, not the current gap list; statements there that describe the revocation
 case, lock probe, migration guard, or temporal check as absent have been
 superseded. In particular, the existing revocation test deletes the binding

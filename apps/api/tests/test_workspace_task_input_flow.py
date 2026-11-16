@@ -44,6 +44,8 @@ from src.openship.runs.tasks.inputs import (
 from src.openship.runs.tasks.models import (
     TaskInputBinding,
     TaskPlanRecord,
+    TaskRecord,
+    TaskRunBinding,
     TaskStepAttempt,
 )
 
@@ -856,6 +858,34 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                         capability=list_ref,
                         completion_checks=("expired authority is refused",),
                     ),
+                    TaskStep(
+                        id="consume-substitution",
+                        intent="Reject changed committed read evidence",
+                        depends_on=("read",),
+                        capability=list_ref,
+                        completion_checks=("the selected reference is preserved",),
+                    ),
+                    TaskStep(
+                        id="consume-mixed",
+                        intent="Replay and extend an existing input batch",
+                        depends_on=("read",),
+                        capability=list_ref,
+                        completion_checks=("the exact batch is persisted",),
+                    ),
+                    TaskStep(
+                        id="consume-deleted-task",
+                        intent="Refuse a task deleted after preparation",
+                        depends_on=("read",),
+                        capability=list_ref,
+                        completion_checks=("task deletion is a controlled refusal",),
+                    ),
+                    TaskStep(
+                        id="consume-snapshot",
+                        intent="Preserve pre-I/O task ownership",
+                        depends_on=("read",),
+                        capability=list_ref,
+                        completion_checks=("changed task ownership is refused",),
+                    ),
                 ),
                 "available_capabilities": (ref, list_ref),
             }
@@ -874,6 +904,7 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         artifact = lane.store_artifact(b"real workspace capability bytes")
         same_name_artifact = lane.store_artifact(b"different bytes, same filename")
         unrelated_artifact = lane.store_artifact(b"not selected by any task attempt")
+        selected_batch_ids = (artifact.id, same_name_artifact.id)
         assert same_name_artifact.display_name == artifact.display_name
         producer = _prior_run(lane)
         artifact.originating_run_id = producer.id
@@ -1209,6 +1240,8 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
 
         event.listen(lane.db.get_bind(), "before_cursor_execute", record_binding_insert)
         event.listen(lane.db.get_bind(), "commit", record_transaction_commit)
+        original_context = task.context_json
+        task.context_json = '{"caller_pending":"late-refusal"}'
         try:
             with pytest.raises(HTTPException) as late_refusal:
                 bind_workspace_reads_for_step(
@@ -1249,6 +1282,11 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             .count()
             == 0
         )
+        assert task.context_json == '{"caller_pending":"late-refusal"}'
+        with lane.session_factory() as fresh:
+            assert fresh.get(type(task), task_id).context_json == original_context
+        lane.db.rollback()
+        task = lane.db.get(type(task), task_id)
         lane.db.delete(conflict)
         lane.db.commit()
         batch_inserts = []
@@ -1313,6 +1351,77 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             artifact.id,
             same_name_artifact.id,
         }
+
+        # Replay returns the exact committed rows without inserting duplicates.
+        replayed = bind_workspace_reads_for_step(
+            lane.db,
+            claim=lane.claim,
+            task_id=task_id,
+            plan_revision=1,
+            step_id="consume-atomic",
+            selected_artifact_ids=(same_name_artifact.id, artifact.id),
+        )
+        assert {binding.id for binding in replayed} == {
+            binding.id for binding in reloaded_batch
+        }
+        with lane.session_factory() as fresh:
+            assert (
+                fresh.query(TaskInputBinding)
+                .filter_by(task_id=task_id, step_id="consume-atomic")
+                .count()
+                == 2
+            )
+
+        # A mixed replay/new batch preserves the old row and commits only the
+        # missing row; unrelated pending caller state remains uncommitted.
+        mixed_existing = bind_workspace_reads_for_step(
+            lane.db,
+            claim=lane.claim,
+            task_id=task_id,
+            plan_revision=1,
+            step_id="consume-mixed",
+            selected_artifact_ids=(artifact.id,),
+        )[0]
+        task.context_json = '{"caller_pending":"preserve"}'
+        mixed_inserts = []
+
+        def record_mixed_insert(_connection, _cursor, statement, *_args):
+            if statement.lstrip().lower().startswith("insert into task_input_bindings"):
+                mixed_inserts.append(statement)
+
+        event.listen(lane.db.get_bind(), "before_cursor_execute", record_mixed_insert)
+        try:
+            mixed = bind_workspace_reads_for_step(
+                lane.db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="consume-mixed",
+                selected_artifact_ids=(artifact.id, same_name_artifact.id),
+            )
+        finally:
+            event.remove(
+                lane.db.get_bind(), "before_cursor_execute", record_mixed_insert
+            )
+        assert len(mixed_inserts) == 1
+        assert mixed[0].id == mixed_existing.id
+        assert {binding.artifact_id for binding in mixed} == {
+            artifact.id,
+            same_name_artifact.id,
+        }
+        assert task.context_json == '{"caller_pending":"preserve"}'
+        with lane.session_factory() as fresh:
+            assert fresh.get(type(task), task_id).context_json != (
+                '{"caller_pending":"preserve"}'
+            )
+            persisted_mixed = (
+                fresh.query(TaskInputBinding)
+                .filter_by(task_id=task_id, step_id="consume-mixed")
+                .all()
+            )
+        assert {binding.artifact_id: binding.id for binding in persisted_mixed} == {
+            binding.artifact_id: binding.id for binding in mixed
+        }
         expiry_inserts = []
         expired_once = []
 
@@ -1362,6 +1471,165 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                 .count()
                 == 0
             )
+
+        # Selection records A, then the committed operation is validly changed
+        # to B before preparation reloads it. B must never be byte-verified or
+        # bound as though it had been selected.
+        selected_operation_id = read_operation_ids[0]
+        replacement_operation_id = read_operation_ids[1]
+        with lane.session_factory() as evidence:
+            selected_operation = evidence.get(ToolOperation, selected_operation_id)
+            previous_result = (
+                selected_operation.result_json,
+                selected_operation.result_digest,
+                selected_operation.arguments_json,
+            )
+            replacement_operation = evidence.get(
+                ToolOperation, replacement_operation_id
+            )
+            replacement_values = (
+                replacement_operation.result_json,
+                replacement_operation.result_digest,
+                replacement_operation.arguments_json,
+            )
+        original_prepare = task_inputs._bind_workspace_read_input
+        original_verify = task_inputs._verify_artifact_bytes
+        substitution_done = []
+        substitution_reads = []
+
+        def replace_committed_result(db, **kwargs):
+            if kwargs.get("prepare_only") and not substitution_done:
+                with lane.session_factory.begin() as evidence:
+                    operation = evidence.get(ToolOperation, selected_operation_id)
+                    (
+                        operation.result_json,
+                        operation.result_digest,
+                        operation.arguments_json,
+                    ) = replacement_values
+                substitution_done.append(True)
+            return original_prepare(db, **kwargs)
+
+        def record_substitution_read(row, reference):
+            substitution_reads.append(row.id)
+            return original_verify(row, reference)
+
+        monkeypatch.setattr(
+            task_inputs, "_bind_workspace_read_input", replace_committed_result
+        )
+        monkeypatch.setattr(
+            task_inputs, "_verify_artifact_bytes", record_substitution_read
+        )
+        try:
+            with pytest.raises(HTTPException) as substitution:
+                bind_workspace_reads_for_step(
+                    lane.db,
+                    claim=lane.claim,
+                    task_id=task_id,
+                    plan_revision=1,
+                    step_id="consume-substitution",
+                    selected_artifact_ids=(artifact.id,),
+                )
+        finally:
+            with lane.session_factory.begin() as evidence:
+                operation = evidence.get(ToolOperation, selected_operation_id)
+                (
+                    operation.result_json,
+                    operation.result_digest,
+                    operation.arguments_json,
+                ) = previous_result
+        assert substitution_done == [True]
+        assert substitution.value.detail["error"]["code"] == (
+            "task_input_workspace_read_changed"
+        )
+        assert same_name_artifact.id not in substitution_reads
+        with lane.session_factory() as fresh:
+            assert (
+                fresh.query(TaskInputBinding)
+                .filter_by(task_id=task_id, step_id="consume-substitution")
+                .count()
+                == 0
+            )
+        monkeypatch.setattr(task_inputs, "_bind_workspace_read_input", original_prepare)
+        monkeypatch.setattr(task_inputs, "_verify_artifact_bytes", original_verify)
+
+        # Exercise the production selector while its actual byte read is in
+        # progress. Reparent the task and validated plan to a same-scope run,
+        # bind the consumer run as a continuation, and expire the read-session
+        # identity map. The frozen pre-I/O task.run_id must still win.
+        original_verify = task_inputs._verify_artifact_bytes
+        ownership_mutated = []
+
+        def change_task_owner_during_read(row, reference):
+            original_verify(row, reference)
+            if ownership_mutated:
+                return
+            read_session = row._sa_instance_state.session
+            with lane.session_factory.begin() as concurrent:
+                concurrent.execute(
+                    update(TaskRecord)
+                    .where(TaskRecord.id == task_id)
+                    .values(run_id=producer.id)
+                )
+                concurrent.execute(
+                    update(TaskPlanRecord)
+                    .where(TaskPlanRecord.task_id == task_id)
+                    .values(run_id=producer.id)
+                )
+                concurrent.execute(
+                    update(type(lane.run))
+                    .where(type(lane.run).id == producer.id)
+                    .values(session_id=lane.run.session_id)
+                )
+                concurrent.add(TaskRunBinding(task_id=task_id, run_id=lane.run.id))
+            read_session.expire_all()
+            ownership_mutated.append(True)
+
+        monkeypatch.setattr(
+            task_inputs, "_verify_artifact_bytes", change_task_owner_during_read
+        )
+        try:
+            with pytest.raises(HTTPException) as ownership_change:
+                bind_workspace_reads_for_step(
+                    lane.db,
+                    claim=lane.claim,
+                    task_id=task_id,
+                    plan_revision=1,
+                    step_id="consume-snapshot",
+                    selected_artifact_ids=(artifact.id,),
+                )
+        finally:
+            monkeypatch.setattr(task_inputs, "_verify_artifact_bytes", original_verify)
+            with lane.session_factory.begin() as concurrent:
+                concurrent.query(TaskRunBinding).filter_by(
+                    task_id=task_id, run_id=lane.run.id
+                ).delete(synchronize_session=False)
+                concurrent.execute(
+                    update(TaskRecord)
+                    .where(TaskRecord.id == task_id)
+                    .values(run_id=lane.run.id)
+                )
+                concurrent.execute(
+                    update(TaskPlanRecord)
+                    .where(TaskPlanRecord.task_id == task_id)
+                    .values(run_id=lane.run.id)
+                )
+                concurrent.execute(
+                    update(type(lane.run))
+                    .where(type(lane.run).id == producer.id)
+                    .values(session_id=None)
+                )
+        assert ownership_mutated == [True]
+        assert ownership_change.value.detail["error"]["code"] == (
+            "task_input_authority_changed"
+        )
+        with lane.session_factory() as fresh:
+            assert (
+                fresh.query(TaskInputBinding)
+                .filter_by(task_id=task_id, step_id="consume-snapshot")
+                .count()
+                == 0
+            )
+
         _bind_workspace_inputs_for_step(
             invocation,
             current_task,
@@ -1566,5 +1834,44 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         assert stale_epoch.value.detail["error"]["code"] == (
             "task_input_authority_changed"
         )
+
+        original_prepare_binding = task_inputs._bind_task_input
+        prepared_count = []
+
+        def delete_task_after_preparation(db, **kwargs):
+            snapshot = original_prepare_binding(db, **kwargs)
+            if kwargs.get("prepare_only"):
+                prepared_count.append(True)
+                if len(prepared_count) == 2:
+                    with lane.session_factory.begin() as concurrent:
+                        concurrent.query(type(task)).filter_by(id=task_id).delete(
+                            synchronize_session=False
+                        )
+            return snapshot
+
+        monkeypatch.setattr(
+            task_inputs, "_bind_task_input", delete_task_after_preparation
+        )
+        with pytest.raises(HTTPException) as missing_task:
+            bind_workspace_reads_for_step(
+                lane.db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="consume-deleted-task",
+                selected_artifact_ids=selected_batch_ids,
+            )
+        assert len(prepared_count) == 2
+        assert missing_task.value.detail["error"]["code"] == (
+            "task_input_authority_changed"
+        )
+        with lane.session_factory() as fresh:
+            assert fresh.get(type(task), task_id) is None
+            assert (
+                fresh.query(TaskInputBinding)
+                .filter_by(task_id=task_id, step_id="consume-deleted-task")
+                .count()
+                == 0
+            )
     finally:
         lane.db.close()
