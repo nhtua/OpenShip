@@ -886,6 +886,27 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                         capability=list_ref,
                         completion_checks=("changed task ownership is refused",),
                     ),
+                    TaskStep(
+                        id="consume-plan-identity",
+                        intent="Reject plan identity mutation during byte I/O",
+                        depends_on=("read",),
+                        capability=list_ref,
+                        completion_checks=("changed plan identity is refused",),
+                    ),
+                    TaskStep(
+                        id="consume-session-epoch",
+                        intent="Reject session authority mutation during byte I/O",
+                        depends_on=("read",),
+                        capability=list_ref,
+                        completion_checks=("changed session authority is refused",),
+                    ),
+                    TaskStep(
+                        id="consume-valid-existing-rollback",
+                        intent="Rollback a mixed batch with a valid replay row",
+                        depends_on=("read",),
+                        capability=list_ref,
+                        completion_checks=("the existing row survives atomically",),
+                    ),
                 ),
                 "available_capabilities": (ref, list_ref),
             }
@@ -1422,6 +1443,78 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         assert {binding.artifact_id: binding.id for binding in persisted_mixed} == {
             binding.artifact_id: binding.id for binding in mixed
         }
+
+        # A valid existing binding replays successfully before a later real
+        # INSERT fails. The owned transaction must roll back its new row,
+        # preserve the old binding, and leave caller-owned work pending.
+        rollback_existing = bind_workspace_reads_for_step(
+            lane.db,
+            claim=lane.claim,
+            task_id=task_id,
+            plan_revision=1,
+            step_id="consume-valid-existing-rollback",
+            selected_artifact_ids=(artifact.id,),
+        )[0]
+        replay_control = bind_workspace_reads_for_step(
+            lane.db,
+            claim=lane.claim,
+            task_id=task_id,
+            plan_revision=1,
+            step_id="consume-valid-existing-rollback",
+            selected_artifact_ids=(artifact.id,),
+        )
+        assert len(replay_control) == 1
+        assert replay_control[0].id == rollback_existing.id
+        task.context_json = '{"caller_pending":"valid-replay-rollback"}'
+        rollback_inserts = []
+
+        def fail_after_new_binding_insert(_connection, _cursor, statement, *_args):
+            if statement.lstrip().lower().startswith("insert into task_input_bindings"):
+                rollback_inserts.append(statement)
+                raise RuntimeError("injected after real binding INSERT")
+
+        event.listen(
+            lane.db.get_bind(),
+            "after_cursor_execute",
+            fail_after_new_binding_insert,
+        )
+        try:
+            with pytest.raises(RuntimeError, match="after real binding INSERT"):
+                bind_workspace_reads_for_step(
+                    lane.db,
+                    claim=lane.claim,
+                    task_id=task_id,
+                    plan_revision=1,
+                    step_id="consume-valid-existing-rollback",
+                    selected_artifact_ids=(artifact.id, same_name_artifact.id),
+                )
+        finally:
+            event.remove(
+                lane.db.get_bind(),
+                "after_cursor_execute",
+                fail_after_new_binding_insert,
+            )
+        assert len(rollback_inserts) == 1
+        assert task.context_json == '{"caller_pending":"valid-replay-rollback"}'
+        assert lane.db.is_active
+        with lane.session_factory() as fresh:
+            persisted_existing = fresh.get(TaskInputBinding, rollback_existing.id)
+            assert persisted_existing is not None
+            assert persisted_existing.artifact_id == artifact.id
+            assert (
+                fresh.query(TaskInputBinding)
+                .filter_by(
+                    task_id=task_id,
+                    step_id="consume-valid-existing-rollback",
+                    artifact_id=same_name_artifact.id,
+                )
+                .count()
+                == 0
+            )
+            assert fresh.get(type(task), task_id).context_json != (
+                '{"caller_pending":"valid-replay-rollback"}'
+            )
+
         expiry_inserts = []
         expired_once = []
 
@@ -1626,6 +1719,102 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             assert (
                 fresh.query(TaskInputBinding)
                 .filter_by(task_id=task_id, step_id="consume-snapshot")
+                .count()
+                == 0
+            )
+
+        # A validated plan's persisted identity changes while the production
+        # selector is verifying bytes. This is distinct from task reparenting.
+        plan_identity_changed = []
+
+        def change_plan_identity_during_read(row, reference):
+            original_verify(row, reference)
+            if plan_identity_changed:
+                return
+            with lane.session_factory.begin() as concurrent:
+                concurrent.execute(
+                    update(TaskPlanRecord)
+                    .where(TaskPlanRecord.task_id == task_id)
+                    .values(digest="e" * 64)
+                )
+            plan_identity_changed.append(True)
+
+        monkeypatch.setattr(
+            task_inputs, "_verify_artifact_bytes", change_plan_identity_during_read
+        )
+        try:
+            with pytest.raises(HTTPException) as plan_change:
+                bind_workspace_reads_for_step(
+                    lane.db,
+                    claim=lane.claim,
+                    task_id=task_id,
+                    plan_revision=1,
+                    step_id="consume-plan-identity",
+                    selected_artifact_ids=(artifact.id,),
+                )
+        finally:
+            monkeypatch.setattr(task_inputs, "_verify_artifact_bytes", original_verify)
+            with lane.session_factory.begin() as concurrent:
+                concurrent.execute(
+                    update(TaskPlanRecord)
+                    .where(TaskPlanRecord.task_id == task_id)
+                    .values(digest=plan.digest)
+                )
+        assert plan_identity_changed == [True]
+        assert plan_change.value.detail["error"]["code"] == "task_input_step_unapproved"
+        with lane.session_factory() as fresh:
+            assert (
+                fresh.query(TaskInputBinding)
+                .filter_by(task_id=task_id, step_id="consume-plan-identity")
+                .count()
+                == 0
+            )
+
+        # Replace the active session epoch during actual byte verification,
+        # after production selection and before post-I/O authority revalidation.
+        session_authority_changed = []
+
+        def change_session_epoch_during_read(row, reference):
+            original_verify(row, reference)
+            if session_authority_changed:
+                return
+            with lane.session_factory.begin() as concurrent:
+                concurrent.execute(
+                    update(ConversationSession)
+                    .where(ConversationSession.id == session.id)
+                    .values(epoch=ConversationSession.epoch + 1)
+                )
+            session_authority_changed.append(True)
+
+        monkeypatch.setattr(
+            task_inputs, "_verify_artifact_bytes", change_session_epoch_during_read
+        )
+        try:
+            with pytest.raises(HTTPException) as session_change:
+                bind_workspace_reads_for_step(
+                    lane.db,
+                    claim=lane.claim,
+                    task_id=task_id,
+                    plan_revision=1,
+                    step_id="consume-session-epoch",
+                    selected_artifact_ids=(artifact.id,),
+                )
+        finally:
+            monkeypatch.setattr(task_inputs, "_verify_artifact_bytes", original_verify)
+            with lane.session_factory.begin() as concurrent:
+                concurrent.execute(
+                    update(ConversationSession)
+                    .where(ConversationSession.id == session.id)
+                    .values(epoch=session.epoch)
+                )
+        assert session_authority_changed == [True], session_change.value.detail
+        assert session_change.value.detail["error"]["code"] == (
+            "task_input_authority_changed"
+        )
+        with lane.session_factory() as fresh:
+            assert (
+                fresh.query(TaskInputBinding)
+                .filter_by(task_id=task_id, step_id="consume-session-epoch")
                 .count()
                 == 0
             )
