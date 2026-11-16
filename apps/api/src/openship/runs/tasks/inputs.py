@@ -545,7 +545,7 @@ def bind_workspace_read_input(
     step_id: str,
     operation_id: uuid.UUID,
 ) -> TaskInputBinding:
-    """Resolve committed evidence, then commit one binding in an owned session."""
+    """Resolve and validate one committed workspace-read operation, then bind it."""
     engine = db.get_bind()
     with _independent_session(db):
         pass
@@ -681,7 +681,12 @@ def bind_workspace_reads_for_step(
     step_id: str,
     selected_artifact_ids: tuple[uuid.UUID, ...],
 ) -> tuple[TaskInputBinding, ...]:
-    """Atomically bind only exact artifacts selected by the consuming step."""
+    """Select step inputs and delegate each operation to the operation-level binder.
+
+    This is the production step-level selector. It narrows committed read
+    operations to artifacts selected by the step, then delegates authoritative
+    operation resolution and binding to :func:`bind_workspace_read_input`.
+    """
     if not selected_artifact_ids:
         return ()
     if len(set(selected_artifact_ids)) != len(selected_artifact_ids):
@@ -708,10 +713,12 @@ def bind_workspace_reads_for_step(
             .order_by(ToolOperation.created_at, ToolOperation.id)
             .all()
         )
-        references_by_id: dict[uuid.UUID, list[ArtifactRef]] = {}
+        references_by_id: dict[uuid.UUID, list[tuple[uuid.UUID, ArtifactRef]]] = {}
         for operation in operations:
             reference = _workspace_read_reference(operation)
-            references_by_id.setdefault(reference.id, []).append(reference)
+            references_by_id.setdefault(reference.id, []).append(
+                (operation.id, reference)
+            )
         references = tuple(
             references_by_id.get(artifact_id, [])
             for artifact_id in selected_artifact_ids
@@ -727,38 +734,39 @@ def bind_workspace_reads_for_step(
                 "task_input_workspace_read_ambiguous",
                 "A selected task input has multiple committed workspace-read origins",
             )
-    references = tuple(candidates[0] for candidates in references)
-    with _independent_session(db) as read_db:
-        for reference in references:
-            artifact_row = read_db.query(Artifact).filter_by(id=reference.id).one_or_none()
-            if (
-                artifact_row is None
-                or artifact_row.project_id != run.project_id
-                or artifact_row.conversation_id != run.conversation_id
-            ):
-                raise _refused(
-                    "task_input_scope_mismatch", "Selected artifact is unavailable"
-                )
-            _verify_artifact_bytes(artifact_row, reference)
+    selected = tuple(candidates[0] for candidates in references)
+    # Preserve the selector's all-or-nothing refusal behavior before the
+    # operation-level public binder starts committing individual bindings.
     engine = db.get_bind()
     with _independent_session(db):
         pass
-    with Session(bind=engine, expire_on_commit=False) as owned_db:
-        bindings = tuple(
-            _bind_task_input(
-                owned_db,
-                claim=claim,
-                task_id=task_id,
-                plan_revision=plan_revision,
-                step_id=step_id,
-                artifact=reference,
-                purpose="data",
-                bytes_verified=True,
-            )
-            for reference in references
+    for _, reference in selected:
+        with Session(bind=engine, expire_on_commit=False) as preflight_db:
+            try:
+                _bind_task_input(
+                    preflight_db,
+                    claim=claim,
+                    task_id=task_id,
+                    plan_revision=plan_revision,
+                    step_id=step_id,
+                    artifact=reference,
+                    purpose="data",
+                    bytes_verified=False,
+                )
+            finally:
+                preflight_db.rollback()
+    operation_ids = tuple(operation_id for operation_id, _ in selected)
+    return tuple(
+        bind_workspace_read_input(
+            db,
+            claim=claim,
+            task_id=task_id,
+            plan_revision=plan_revision,
+            step_id=step_id,
+            operation_id=operation_id,
         )
-        owned_db.commit()
-        return bindings
+        for operation_id in operation_ids
+    )
 
 
 def _workspace_read_reference(operation: ToolOperation) -> ArtifactRef:

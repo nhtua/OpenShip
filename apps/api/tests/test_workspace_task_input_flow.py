@@ -32,6 +32,7 @@ from src.openship.runs.task_graph import (
     _bind_workspace_inputs_for_step,
     _selected_task_input_ids,
 )
+from src.openship.runs.tasks import inputs as task_inputs
 from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
 from src.openship.runs.tasks.inputs import (
     bind_task_input,
@@ -779,6 +780,16 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
     tmp_path, monkeypatch, flow_session_factory
 ):
     lane = Lane(tmp_path, session_factory=flow_session_factory)
+    operation_level_calls = []
+    original_operation_binder = task_inputs.bind_workspace_read_input
+
+    def record_operation_binding(*args, **kwargs):
+        operation_level_calls.append(kwargs["operation_id"])
+        return original_operation_binder(*args, **kwargs)
+
+    monkeypatch.setattr(
+        task_inputs, "bind_workspace_read_input", record_operation_binding
+    )
     try:
         task = _v6_task(lane, monkeypatch)
         task_id = task.id
@@ -888,6 +899,7 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         context.execution = execution
 
         gateway = ToolGateway(lane.session_factory)
+        read_operation_ids = []
         for ordinal, read_artifact in enumerate((artifact, same_name_artifact), start=1):
             result = await gateway.execute_tool(
                 claim=lane.claim,
@@ -902,6 +914,7 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                 control=InvocationControl(),
             )
             assert result.status == "succeeded"
+            read_operation_ids.append(result.operation_id)
             published_operation = lane.db.get(ToolOperation, result.operation_id)
             assert published_operation.credential_binding_ref is None
             lane.db.add(
@@ -1223,6 +1236,7 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             .all()
         )
         assert len(bindings) == 1
+        assert operation_level_calls == [read_operation_ids[0]]
         # Two committed operations claiming the same exact artifact are
         # ambiguous provenance, even though the bytes themselves are identical.
         duplicate_result = await gateway.execute_tool(
