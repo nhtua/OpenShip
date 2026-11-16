@@ -21,7 +21,7 @@ from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.config import settings
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.inputs import bind_task_input
-from src.openship.runs.tasks.models import TaskInputBinding, TaskRecord
+from src.openship.runs.tasks.models import TaskInputBinding, TaskPlanRecord, TaskRecord
 from tests.integration.postgres import bounded_postgres_url
 from tests.sandboxes.test_tool import Lane
 from tests.test_task_input_bindings import _prior_run, _v6_task
@@ -169,6 +169,329 @@ def test_plan_change_during_artifact_io_refuses_without_binding(
             assert (
                 connection.execute(text("SELECT current_schema()")).scalar_one()
                 != "public"
+            )
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+def test_session_epoch_change_during_byte_read_refuses_before_staging_returns(
+    authority_pg, tmp_path, monkeypatch
+):
+    factory, _ = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"epoch changed during read")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        reference = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        session_id = (
+            lane.db.query(ConversationSession.id)
+            .filter_by(conversation_id=lane.conversation.id)
+            .scalar()
+        )
+        lane.db.commit()
+        original_verify = __import__(
+            "src.openship.runs.tasks.inputs", fromlist=["_verify_artifact_bytes"]
+        )._verify_artifact_bytes
+        read_finished = []
+
+        def change_epoch_during_read(row, ref):
+            original_verify(row, ref)
+            with factory.begin() as concurrent:
+                concurrent.execute(
+                    text(
+                        "UPDATE conversation_sessions SET epoch=epoch + 1 WHERE id=:id"
+                    ),
+                    {"id": session_id},
+                )
+            read_finished.append(True)
+
+        monkeypatch.setattr(
+            "src.openship.runs.tasks.inputs._verify_artifact_bytes",
+            change_epoch_during_read,
+        )
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=reference,
+                purpose="data",
+            )
+        assert read_finished
+        assert refused.value.detail["error"]["code"] == "task_input_authority_changed"
+        with factory() as verify:
+            assert (
+                verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+            )
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+def test_authority_rows_are_unlocked_during_artifact_byte_read(
+    authority_pg, tmp_path, monkeypatch
+):
+    factory, _ = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"inspect byte-read lock scope")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        reference = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        original_verify = __import__(
+            "src.openship.runs.tasks.inputs", fromlist=["_verify_artifact_bytes"]
+        )._verify_artifact_bytes
+        observed = []
+
+        def inspect_locks_during_read(row, ref):
+            original_verify(row, ref)
+            with factory() as observer:
+                pid = observer.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                locks = observer.execute(
+                    text(
+                        "SELECT c.relname, l.mode FROM pg_locks l "
+                        "JOIN pg_class c ON c.oid=l.relation "
+                        "WHERE l.pid=:pid AND l.locktype='relation' "
+                        "AND c.relname IN ('task_records', 'task_plans', "
+                        "'task_run_bindings', 'conversation_sessions') "
+                        "AND l.mode IN ('RowShareLock', 'RowExclusiveLock', "
+                        "'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')"
+                    ),
+                    {"pid": pid},
+                ).all()
+                observed.extend(locks)
+
+        monkeypatch.setattr(
+            "src.openship.runs.tasks.inputs._verify_artifact_bytes",
+            inspect_locks_during_read,
+        )
+        bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=reference,
+            purpose="data",
+        )
+        assert observed == []
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+def test_populated_planning044_upgrade_preserves_bindings_and_downgrade_refuses_pins(
+    authority_pg, tmp_path, monkeypatch
+):
+    factory, engine = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    api_root = Path(__file__).parents[2]
+    ini = tmp_path / "alembic-migration.ini"
+    ini.write_text(
+        f"[alembic]\nscript_location = {api_root / 'alembic'}\n"
+        f"sqlalchemy.url = {engine.url.render_as_string(hide_password=False).replace('%', '%%')}\n"
+        "[loggers]\nkeys = root,sqlalchemy,alembic\n"
+        "[handlers]\nkeys = console\n[formatters]\nkeys = generic\n"
+        "[logger_root]\nlevel = WARN\nhandlers = console\n"
+        "[logger_sqlalchemy]\nlevel = WARN\nhandlers =\nqualname = sqlalchemy.engine\n"
+        "[logger_alembic]\nlevel = WARN\nhandlers =\nqualname = alembic\n"
+        "[handler_console]\nclass = StreamHandler\nargs = (sys.stderr,)\n"
+        "[formatter_generic]\nformat = %(levelname)-5.5s [%(name)s] %(message)s\n"
+    )
+
+    def alembic(*args):
+        return subprocess.run(
+            [sys.executable, "-m", "alembic", "-c", str(ini), *args],
+            cwd=api_root,
+            env={**os.environ, "PYTHONPATH": f"{api_root / 'src'}:{api_root}"},
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"legacy populated binding")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        reference = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=reference,
+            purpose="data",
+        )
+        lane.db.commit()
+        binding_id = binding.id
+        plan_id, plan_digest = (
+            lane.db.query(TaskPlanRecord.id, TaskPlanRecord.digest)
+            .filter_by(task_id=task.id, revision=1)
+            .one()
+        )
+        session_id = (
+            lane.db.query(ConversationSession.id)
+            .filter_by(conversation_id=lane.conversation.id)
+            .scalar()
+        )
+        lane.db.commit()
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE task_input_bindings "
+                    "DISABLE TRIGGER ck_task_input_bindings_identity_immutable"
+                )
+            )
+            connection.execute(
+                text(
+                    "UPDATE task_input_bindings SET plan_id=NULL, plan_digest=NULL, "
+                    "session_id=NULL, session_epoch=NULL WHERE id=:id"
+                ),
+                {"id": binding_id},
+            )
+            connection.execute(
+                text(
+                    "ALTER TABLE task_input_bindings "
+                    "ENABLE TRIGGER ck_task_input_bindings_identity_immutable"
+                )
+            )
+        downgraded = alembic("downgrade", "planning044")
+        assert downgraded.returncode == 0, downgraded.stderr
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT count(*) FROM task_input_bindings WHERE id=:id"),
+                    {"id": binding_id},
+                ).scalar_one()
+                == 1
+            )
+        upgraded = alembic("upgrade", "planning045")
+        assert upgraded.returncode == 0, upgraded.stderr
+        with engine.begin() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT plan_id, plan_digest, session_id, session_epoch "
+                    "FROM task_input_bindings WHERE id=:id"
+                ),
+                {"id": binding_id},
+            ).one()
+            assert tuple(row) == (None, None, None, None)
+            connection.execute(
+                text(
+                    "ALTER TABLE task_input_bindings "
+                    "DISABLE TRIGGER ck_task_input_bindings_identity_immutable"
+                )
+            )
+            connection.execute(
+                text(
+                    "UPDATE task_input_bindings SET plan_id=:plan, plan_digest=:digest, "
+                    "session_id=:session, session_epoch=1 WHERE id=:id"
+                ),
+                {
+                    "id": binding_id,
+                    "plan": plan_id,
+                    "digest": plan_digest,
+                    "session": session_id,
+                },
+            )
+            connection.execute(
+                text(
+                    "ALTER TABLE task_input_bindings "
+                    "ENABLE TRIGGER ck_task_input_bindings_identity_immutable"
+                )
+            )
+        refused = alembic("downgrade", "planning044")
+        assert refused.returncode != 0
+        assert (
+            "cannot downgrade while plan/session identity pins exist" in refused.stderr
+        )
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+def test_failure_after_flushed_binding_rolls_back_without_row(
+    authority_pg, tmp_path, monkeypatch
+):
+    factory, _ = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"rollback staged bytes")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        reference = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        from sqlalchemy.orm import Session
+
+        original_flush = Session.flush
+        injected = []
+
+        def flush_then_fail(session, *args, **kwargs):
+            has_binding = any(
+                isinstance(item, TaskInputBinding) for item in session.new
+            )
+            original_flush(session, *args, **kwargs)
+            if has_binding:
+                injected.append(True)
+                raise RuntimeError("injected after binding flush")
+
+        monkeypatch.setattr(Session, "flush", flush_then_fail)
+        with pytest.raises(RuntimeError, match="injected after binding flush"):
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=reference,
+                purpose="data",
+            )
+        assert injected
+        lane.db.rollback()
+        with factory() as verify:
+            assert (
+                verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
             )
     finally:
         lane.db.close()

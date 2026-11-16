@@ -23,6 +23,7 @@ from ...execution.admission import require_live_claim
 from ...execution.models import ToolOperation
 from ...runs.models import Run
 from ...runs.queue import Claim
+from ...runs.sessions.models import ConversationSession
 from ...workspace.schemas import WorkspaceReadResult
 from .contracts import TaskPlan
 from .models import (
@@ -318,6 +319,13 @@ def _bind_task_input(
     from ...execution.admission import require_live_claim
 
     run = require_live_claim(db, claim, lock=False)
+    initial_session = db.get(ConversationSession, run.session_id)
+    if initial_session is None:
+        raise _refused(
+            "task_input_authority_changed",
+            "The active conversation session no longer authorizes this task input",
+        )
+    pre_io_session_identity = (initial_session.id, initial_session.epoch)
     task = db.get(TaskRecord, task_id)
     if (
         task is None
@@ -409,6 +417,11 @@ def _bind_task_input(
             "task_input_authority_changed",
             "The active conversation session no longer authorizes this task input",
         ) from None
+    if (current_session.id, current_session.epoch) != pre_io_session_identity:
+        raise _refused(
+            "task_input_authority_changed",
+            "The active conversation session changed while the input was being verified",
+        )
     current_task = require_current_plan_step(
         db,
         task=task,
