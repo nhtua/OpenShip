@@ -86,20 +86,27 @@ class PythonArguments(BaseModel):
     def parse_input_ids(cls, value):
         if not isinstance(value, dict):
             return value
-        return {key: UUID(item) if isinstance(item, str) else item for key, item in value.items()}
+        return {
+            key: UUID(item) if isinstance(item, str) else item
+            for key, item in value.items()
+        }
 
     @model_validator(mode="after")
     def validate_request(self):
         if (self.source is None) == (self.source_id is None):
             raise ValueError("exactly one source is required")
-        if self.source is not None and (not self.source.strip() or len(self.source.encode()) > 256 * 1024):
+        if self.source is not None and (
+            not self.source.strip() or len(self.source.encode()) > 256 * 1024
+        ):
             raise ValueError("source is empty or too large")
         if len(self.input_ids) > 8 or len(self.output_media) > 8:
             raise ValueError("too many files")
         for alias in (*self.input_ids, *self.output_media):
             _alias(alias)
-        if any(media not in ("text/plain", "application/json", "image/png", "image/jpeg")
-               for media in self.output_media.values()):
+        if any(
+            media not in ("text/plain", "application/json", "image/png", "image/jpeg")
+            for media in self.output_media.values()
+        ):
             raise ValueError("unsupported output media")
         if len(canonical_json(self.parameters)) > 16 * 1024:
             raise ValueError("parameters exceed limit")
@@ -129,9 +136,12 @@ class PythonObservation(BaseModel):
 def validate_python_observation(operation, value) -> PythonObservation:
     observation = PythonObservation.model_validate(value)
     arguments = PythonArguments.model_validate_json(operation.arguments_json)
-    if (set(observation.outputs) != set(arguments.output_media)
-            or observation.exit_code != 0
-            or len(observation.stdout.encode()) + len(observation.stderr.encode()) > 256 * 1024):
+    if (
+        set(observation.outputs) != set(arguments.output_media)
+        or observation.exit_code != 0
+        or len(observation.stdout.encode()) + len(observation.stderr.encode())
+        > 256 * 1024
+    ):
         raise OutputValidationFailed("invalid Python result")
     return observation
 
@@ -139,24 +149,35 @@ def validate_python_observation(operation, value) -> PythonObservation:
 _SOURCE_NAMESPACE = uuid.UUID("b16569c2-80c8-43ae-ab92-f1e8d29ca43a")
 
 
-def capture_python_source(context, claim, operation_id: UUID, source: bytes) -> ArtifactRef:
+def capture_python_source(
+    context, claim, operation_id: UUID, source: bytes
+) -> ArtifactRef:
     """Capture exact source once per authorized operation, before sandbox dispatch."""
     from ..capabilities.contracts import canonical_digest
 
     if not source or len(source) > 256 * 1024:
-        raise ProviderError("invalid_response", safe_message="Python source is empty or too large.")
+        raise ProviderError(
+            "invalid_response", safe_message="Python source is empty or too large."
+        )
     digest = hashlib.sha256(source).hexdigest()
     request_key = str(uuid.uuid5(_SOURCE_NAMESPACE, str(operation_id)))
     store = context.artifact_store
     existing_row = None
     with context.session_factory() as db:
         run = require_live_claim(db, claim, lock=True)
-        operation = db.query(ToolOperation).filter(
-            ToolOperation.id == operation_id, ToolOperation.run_id == run.id,
-            ToolOperation.project_id == run.project_id,
-            ToolOperation.conversation_id == run.conversation_id,
-            ToolOperation.status == "running", ToolOperation.capability_id == "python_execute",
-        ).with_for_update().first()
+        operation = (
+            db.query(ToolOperation)
+            .filter(
+                ToolOperation.id == operation_id,
+                ToolOperation.run_id == run.id,
+                ToolOperation.project_id == run.project_id,
+                ToolOperation.conversation_id == run.conversation_id,
+                ToolOperation.status == "running",
+                ToolOperation.capability_id == "python_execute",
+            )
+            .with_for_update()
+            .first()
+        )
         if operation is None:
             raise ProviderError("lease_lost")
         try:
@@ -176,22 +197,47 @@ def capture_python_source(context, claim, operation_id: UUID, source: bytes) -> 
                 "invalid_response",
                 safe_message="Python source does not match its admitted operation.",
             )
-        row = db.query(Artifact).filter(
-            Artifact.conversation_id == run.conversation_id, Artifact.request_key == request_key,
-        ).with_for_update().first()
+        row = (
+            db.query(Artifact)
+            .filter(
+                Artifact.conversation_id == run.conversation_id,
+                Artifact.request_key == request_key,
+            )
+            .with_for_update()
+            .first()
+        )
         if row is not None:
-            if (row.status != "ready" or row.sha256 != digest or row.size_bytes != len(source)
-                    or row.originating_run_id != run.id or row.originating_operation_id != operation_id):
-                raise ProviderError("invalid_response", safe_message="Saved Python source cannot be reused safely.")
+            if (
+                row.status != "ready"
+                or row.sha256 != digest
+                or row.size_bytes != len(source)
+                or row.originating_run_id != run.id
+                or row.originating_operation_id != operation_id
+            ):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="Saved Python source cannot be reused safely.",
+                )
             existing_row = row
-            ref = ArtifactRef(id=row.id, sha256=row.sha256, size_bytes=row.size_bytes,
-                              media_type=row.media_type)
+            ref = ArtifactRef(
+                id=row.id,
+                sha256=row.sha256,
+                size_bytes=row.size_bytes,
+                media_type=row.media_type,
+            )
         else:
             row = reserve_artifact(
-                db, conversation_id=run.conversation_id, project_id=run.project_id,
-                max_bytes=len(source), kind="upload", request_key=request_key,
-                display_name="generated-python.py", media_type="text/plain", source="generated",
-                originating_run_id=run.id, originating_operation_id=operation_id,
+                db,
+                conversation_id=run.conversation_id,
+                project_id=run.project_id,
+                max_bytes=len(source),
+                kind="upload",
+                request_key=request_key,
+                display_name="generated-python.py",
+                media_type="text/plain",
+                source="generated",
+                originating_run_id=run.id,
+                originating_operation_id=operation_id,
             )
             db.commit()
             artifact_id, storage_key = row.id, row.relative_storage_key
@@ -200,13 +246,22 @@ def capture_python_source(context, claim, operation_id: UUID, source: bytes) -> 
         # Storage reads are outside the lease/operation/artifact row locks.
         with store.open_verified(existing_row) as existing:
             if existing.read() != source:
-                raise ProviderError("invalid_response", safe_message="Saved Python source cannot be verified.")
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="Saved Python source cannot be verified.",
+                )
         with context.session_factory() as db:
             require_live_claim(db, claim, lock=False)
-            current = db.query(ToolOperation).filter_by(
-                id=operation_id, run_id=claim.run_id, status="running",
-                capability_id="python_execute",
-            ).first()
+            current = (
+                db.query(ToolOperation)
+                .filter_by(
+                    id=operation_id,
+                    run_id=claim.run_id,
+                    status="running",
+                    capability_id="python_execute",
+                )
+                .first()
+            )
             artifact = db.query(Artifact).filter_by(id=ref.id).first()
             if (
                 current is None
@@ -218,23 +273,40 @@ def capture_python_source(context, claim, operation_id: UUID, source: bytes) -> 
             ):
                 raise ProviderError("lease_lost")
         return ref
-    ref = ArtifactRef(id=artifact_id, sha256=digest, size_bytes=len(source), media_type="text/plain")
+    ref = ArtifactRef(
+        id=artifact_id, sha256=digest, size_bytes=len(source), media_type="text/plain"
+    )
     commit_started = False
     try:
-        staged = store.stage(artifact_id, (source,), ref, project_id=project_id,
-                             conversation_id=conversation_id)
+        staged = store.stage(
+            artifact_id,
+            (source,),
+            ref,
+            project_id=project_id,
+            conversation_id=conversation_id,
+        )
         with context.session_factory() as db:
             require_live_claim(db, claim, lock=False)
-            operation = db.query(ToolOperation).filter(
-                ToolOperation.id == operation_id, ToolOperation.run_id == claim.run_id,
-                ToolOperation.status == "running", ToolOperation.capability_id == "python_execute",
-            ).first()
-            reservation = db.query(Artifact).filter_by(
-                id=artifact_id,
-                status="staging",
-                originating_operation_id=operation_id,
-                originating_run_id=claim.run_id,
-            ).first()
+            operation = (
+                db.query(ToolOperation)
+                .filter(
+                    ToolOperation.id == operation_id,
+                    ToolOperation.run_id == claim.run_id,
+                    ToolOperation.status == "running",
+                    ToolOperation.capability_id == "python_execute",
+                )
+                .first()
+            )
+            reservation = (
+                db.query(Artifact)
+                .filter_by(
+                    id=artifact_id,
+                    status="staging",
+                    originating_operation_id=operation_id,
+                    originating_run_id=claim.run_id,
+                )
+                .first()
+            )
             if operation is None or reservation is None:
                 raise ProviderError("lease_lost")
         # Publication is external I/O. If fencing changes after this check,
@@ -243,10 +315,17 @@ def capture_python_source(context, claim, operation_id: UUID, source: bytes) -> 
         store.publish_file(staged, storage_key)
         with context.session_factory() as db:
             require_live_claim(db, claim, lock=True)
-            operation = db.query(ToolOperation).filter(
-                ToolOperation.id == operation_id, ToolOperation.run_id == claim.run_id,
-                ToolOperation.status == "running", ToolOperation.capability_id == "python_execute",
-            ).with_for_update().first()
+            operation = (
+                db.query(ToolOperation)
+                .filter(
+                    ToolOperation.id == operation_id,
+                    ToolOperation.run_id == claim.run_id,
+                    ToolOperation.status == "running",
+                    ToolOperation.capability_id == "python_execute",
+                )
+                .with_for_update()
+                .first()
+            )
             if operation is None:
                 raise ProviderError("lease_lost")
             mark_artifact_ready(db, artifact_id, ref)
@@ -258,8 +337,11 @@ def capture_python_source(context, claim, operation_id: UUID, source: bytes) -> 
         if not commit_started:
             try:
                 store.remove_staging(artifact_id, project_id, conversation_id)
-                store.remove_unpublished(storage_key, expected_size=ref.size_bytes,
-                                         expected_sha256=ref.sha256)
+                store.remove_unpublished(
+                    storage_key,
+                    expected_size=ref.size_bytes,
+                    expected_sha256=ref.sha256,
+                )
             except ArtifactStorageError:
                 pass
             with context.session_factory() as db:
@@ -271,7 +353,9 @@ def capture_python_source(context, claim, operation_id: UUID, source: bytes) -> 
         raise
 
 
-async def python_execute(arguments: PythonArguments, invocation, control) -> PythonObservation:
+async def python_execute(
+    arguments: PythonArguments, invocation, control
+) -> PythonObservation:
     """Execute a single fenced request through the configured sandbox client."""
     from src.openship.sandboxes import tool as sandbox_tool
     from src.openship.sandboxes.sessions import (
@@ -285,10 +369,16 @@ async def python_execute(arguments: PythonArguments, invocation, control) -> Pyt
         raise ProviderError("execution_interrupted")
     with invocation.session_factory() as db:
         require_live_claim(db, claim, lock=True)
-        operation = db.query(ToolOperation).filter(
-            ToolOperation.id == invocation.operation_id, ToolOperation.run_id == claim.run_id,
-            ToolOperation.status == "running", ToolOperation.capability_id == "python_execute",
-        ).first()
+        operation = (
+            db.query(ToolOperation)
+            .filter(
+                ToolOperation.id == invocation.operation_id,
+                ToolOperation.run_id == claim.run_id,
+                ToolOperation.status == "running",
+                ToolOperation.capability_id == "python_execute",
+            )
+            .first()
+        )
         if operation is None:
             raise ProviderError("lease_lost")
         try:
@@ -300,7 +390,7 @@ async def python_execute(arguments: PythonArguments, invocation, control) -> Pyt
                 for item in input_rows
             )
             pins = tuple(
-                OperationInputPin.model_validate(item["pin"])
+                OperationInputPin.model_validate_json(json.dumps(item["pin"]))
                 for item in input_rows
                 if isinstance(item, dict) and "pin" in item
             )
@@ -337,53 +427,83 @@ async def python_execute(arguments: PythonArguments, invocation, control) -> Pyt
             )
         requirements = sandbox_tool.runtime_requirements()
     if arguments.source is not None:
-        source = capture_python_source(invocation, claim, invocation.operation_id,
-                                       arguments.source.encode("utf-8"))
+        source = capture_python_source(
+            invocation, claim, invocation.operation_id, arguments.source.encode("utf-8")
+        )
     else:
         source = by_id.get(arguments.source_id)
         if source is None:
             raise ProviderError("invalid_response")
     try:
-        inputs = tuple(InputFile(alias=alias, artifact=by_id[artifact_id])
-                       for alias, artifact_id in sorted(arguments.input_ids.items()))
+        inputs = tuple(
+            InputFile(alias=alias, artifact=by_id[artifact_id])
+            for alias, artifact_id in sorted(arguments.input_ids.items())
+        )
     except KeyError:
         raise ProviderError("invalid_response") from None
     request = ExecutionRequest(
-        root_run_id=claim.run_id, operation_id=invocation.operation_id,
-        requirements=requirements, source=source, inputs=inputs,
+        root_run_id=claim.run_id,
+        operation_id=invocation.operation_id,
+        requirements=requirements,
+        source=source,
+        inputs=inputs,
         task_input_pins=pins,
         parameters=dict(arguments.parameters),
-        outputs=tuple(OutputSpec(alias=alias, media_type=media, kind="data")
-                      for alias, media in sorted(arguments.output_media.items())),
+        outputs=tuple(
+            OutputSpec(alias=alias, media_type=media, kind="data")
+            for alias, media in sorted(arguments.output_media.items())
+        ),
     )
     with invocation.session_factory() as db:
-        files = sandbox_tool.prepare_execution(db, claim=claim, request=request,
-                                               store=invocation.artifact_store)
+        files = sandbox_tool.prepare_execution(
+            db, claim=claim, request=request, store=invocation.artifact_store
+        )
     client = sandbox_tool.sandbox_client_factory()
     try:
         handle = await get_or_create_sandbox(
-            invocation.session_factory, client, claim=claim, root_run_id=claim.run_id,
+            invocation.session_factory,
+            client,
+            claim=claim,
+            root_run_id=claim.run_id,
             requirements=request.requirements,
         )
-        mark_command_uncertain(invocation.session_factory, claim=claim,
-                               sandbox_id=handle.sandbox_id, operation_id=invocation.operation_id)
+        mark_command_uncertain(
+            invocation.session_factory,
+            claim=claim,
+            sandbox_id=handle.sandbox_id,
+            operation_id=invocation.operation_id,
+        )
         try:
             result = await client.execute(handle, request, files, control)
         except BaseException:
             if not client.command_uncertain:
-                clear_command_uncertain(invocation.session_factory, claim=claim,
-                                        sandbox_id=handle.sandbox_id, operation_id=invocation.operation_id)
+                clear_command_uncertain(
+                    invocation.session_factory,
+                    claim=claim,
+                    sandbox_id=handle.sandbox_id,
+                    operation_id=invocation.operation_id,
+                )
             raise
-        clear_command_uncertain(invocation.session_factory, claim=claim,
-                                sandbox_id=handle.sandbox_id, operation_id=invocation.operation_id)
+        clear_command_uncertain(
+            invocation.session_factory,
+            claim=claim,
+            sandbox_id=handle.sandbox_id,
+            operation_id=invocation.operation_id,
+        )
         # Legacy Python tool versions still expose the v1-v5 provider failure
         # contract; v6 can consume the client-owned process observation.
         if (
-            result.exit_code != 0 or result.infrastructure_error is not None
+            result.exit_code != 0
+            or result.infrastructure_error is not None
             or result.output_findings
         ):
             raise ProviderError("provider_unavailable")
-        return PythonObservation(source=source, outputs=validate_outputs(request, result),
-                                 exit_code=result.exit_code, stdout=result.stdout, stderr=result.stderr)
+        return PythonObservation(
+            source=source,
+            outputs=validate_outputs(request, result),
+            exit_code=result.exit_code,
+            stdout=result.stdout,
+            stderr=result.stderr,
+        )
     finally:
         await client.aclose()

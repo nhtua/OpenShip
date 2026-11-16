@@ -2,14 +2,13 @@
 
 ## Status
 
-Partial; **not accepted**. This attempt confirmed and minimally fixed the
-gateway's task-input refusal-code allowlist. The full gateway → persisted pin →
-maintained Python handler → staging → sandbox-provider chain, the actual
-gateway-driven denial matrix, and the PostgreSQL chain variant were not
-implemented or qualified. No 8D3, 8E, 8F, or parent Task 8 acceptance is
-claimed.
+Round 3 has scoped evidence for Gates A–D, including SQLite and UUID-schema
+PostgreSQL chain runs, and the required safe full lane passed. Overall Task
+8D3-G remains **not accepted**; no 8D3, 8E, 8F, or parent Task 8 acceptance is
+claimed. Round-1 and round-2 status below is historical and is superseded by the
+round-3 continuation.
 
-## Production path and change
+## Round 1 baseline call-path map and projection test (historical)
 
 Mapped production path:
 
@@ -35,7 +34,7 @@ that existing map with actionable safe messages for the staging authority,
 binding, plan/session, availability, and digest codes; it adds no adapter and
 does not change refusal conditions.
 
-## RED / GREEN
+### Round-1 RED / GREEN
 
 From `apps/api`, RED:
 
@@ -56,7 +55,7 @@ staging authority/binding codes were added to the message map, but not all
 possible `task_input_*` codes were individually verified through a real
 gateway dispatch. Unknown codes still intentionally project generically.
 
-## Chain bytes, fresh reload, and consumer authority
+### Round-1 chain bytes, fresh reload, and consumer authority
 
 Not qualified in this unit. No distinct producer/consumer gateway runs were
 connected in a new chain test; no provider-route upload bytes or exact
@@ -66,7 +65,7 @@ consumer profile/connector/credential identifiers and actual gateway denials
 through profile resolution, capability admission, and executable-source
 authorization remain unproven here.
 
-## PostgreSQL
+### Round-1 PostgreSQL
 
 The required new PostgreSQL chain variant, contention between pin rehydration
 and staging, zero-staged-byte assertion, and full-column preservation check
@@ -118,3 +117,167 @@ The v6 feature gate remains production-disabled; no `v6_clock.py` changes or
 Task 12 allowances/grants were made. The coordinator's existing unstaged plan
 and Task 8E report were not intentionally edited. The prohibited
 `tests/integration/test_tool_admission_postgres.py` was never run or collected.
+
+## Round 2 continuation — stopped at Gate A production blocker
+
+Round 1 remains committed in `465236f` and report correction `77b2d45`.
+The gateway refusal-map extension and helper-level `_interrupted` regression
+remain useful historical/current projection coverage, but they do not establish
+real-gateway projection behavior.
+
+Gate A was started incrementally with an actual producer
+`workspace_read_file` gateway publication, maintained
+`bind_workspace_reads_for_step`, and a distinct successor consumer run. The
+consumer dispatch used `ToolGateway.execute_tool` with `task_step_context`,
+persisted input refs on its operation row, and reached the maintained
+`python_execute` handler. The sandbox transport was configured as the required
+client-level `OpenSandboxClient` plus `httpx.MockTransport`; no upload or command
+reached the mock provider.
+
+The Gate A SQLite RED command, from `apps/api`, was:
+
+`uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_task8_gateway_input_chain.py::test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_bytes -x`
+
+It fails at the fresh-session pin rehydration assertion. Captured persisted
+`input_artifact_refs` contains the expected artifact and a serialized pin, but
+`OperationInputPin.model_validate(item["pin"])` raises five Pydantic validation
+errors because `binding_id`, `task_id`, `plan_id`, `session_id`, and the nested
+artifact UUID are JSON strings rather than Python `UUID` instances. The real
+`python_execute` handler catches that validation error at
+`src/openship/sandboxes/python_tool.py:294-308` and raises
+`ProviderError("invalid_response")`; the actual gateway then projects this to
+`provider_unavailable` at `src/openship/execution/gateway.py:478-480`.
+Instrumented evidence confirms `prepare_execution` was never called and the
+mock route received no upload or command. Thus exact-byte staging, pin
+re-hydration, and gateway-driven refusal projection cannot be qualified on this
+tree.
+
+This is a real production defect on the required chain, not a fixture-only
+failure. In accordance with the round-2 stop rule, no production fix was made,
+no gateway RED/GREEN was claimed, and Gates B, C, and D were not attempted.
+No PostgreSQL chain schema was created. The continuation has no commit.
+
+The known whole-file Ruff-format exception is unchanged: coordinator verification
+established that `uv run ruff format --check src/openship/execution/gateway.py`
+fails identically on the base blob `d59fb22`, with the same unrelated compact
+formatting differences. No unrelated gateway sections were reformatted. The new
+chain test file passes Ruff check and format check; `git diff --check` passes.
+
+## Round 3 — authorized minimal pin rehydration fix and qualification
+
+The coordinator adjudicated the Gate A failure and authorized one minimal
+production change. `OperationInputPin` is strict/frozen and forbids extras;
+persisted pins are JSON-mode values. Python `model_validate` therefore rejected
+UUID strings even though the equivalent JSON payload validates strictly. The
+single production rehydration site, now at
+`src/openship/sandboxes/python_tool.py:393`, now uses
+`OperationInputPin.model_validate_json(json.dumps(item["pin"]))`, matching the
+adjacent `ArtifactRef.model_validate_json` call. The persisted JSON shape and
+strict model were not changed.
+
+TDD and regression evidence:
+
+- The round-2 RED remains recorded above: the real gateway chain produced
+  `invalid_response` in the handler and generic `provider_unavailable` at the
+  gateway, with no preparation or provider upload.
+- GREEN after the one-site fix:
+  `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_task8_gateway_input_chain.py`
+  — **13 passed** on the final module tree, including SQLite and the
+  UUID-owned PostgreSQL cases.
+- The positive test asserts the JSON round-trip pin equals the exact admitted
+  `OperationInputPin`, the fresh-session operation row contains its persisted
+  pin, the binding reload matches its exact artifact reference, and the
+  provider's multipart route receives the committed artifact bytes exactly
+  once as an individual uploaded part. Artifact `id`, SHA-256, `size_bytes`,
+  and media type are asserted from the pin and reloaded binding/artifact.
+- The malformed-UUID case changes the persisted pin to `task_id="not-a-uuid"`
+  after admission and before handler rehydration. JSON validation still raises
+  Pydantic `ValidationError`; the handler records `ProviderError("invalid_response")`,
+  the gateway refuses with `provider_unavailable`, and neither preparation nor
+  provider upload occurs. This verifies strict malformed-input refusal without
+  weakening validation.
+
+The actual chain hops exercised are `ToolGateway.execute_tool`
+(`execution/gateway.py:193-223`) → `_admit` / `admit_operation`
+(`gateway.py:627-632`, `execution/admission.py:282-291`, pins resolved at
+`:426-441` and serialized on the operation row) → `_resolve_dispatch`
+(`gateway.py:650-708`) → the registered `python_execute` handler →
+`sandboxes/python_tool.py:356-394` (fresh operation-row read and JSON pin
+rehydration) → `prepare_execution` (`sandboxes/python_tool.py:458`,
+`sandboxes/tool.py:268`, pin checks at
+`:316-380`, bytes loaded at `:383-435`, locked recheck at `:436`) →
+`get_or_create_sandbox` and the maintained HTTP client. The client-level
+synthetic `OpenSandboxClient`/`httpx.MockTransport` captures actual multipart
+file-part bytes; internal staging buffers are not used as byte-proof.
+
+Gateway projection RED/GREEN evidence:
+
+- For RED, the `_PRE_DISPATCH_MESSAGES` entry for
+  `task_input_plan_changed` was temporarily removed to restore base behavior.
+  Command:
+  `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py 'tests/test_task8_gateway_input_chain.py::test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_bytes[plan-change]' -x`
+  — **failed as expected**: real `ToolPublicationError("task_input_plan_changed")`
+  was observed in preparation, but the gateway returned
+  `provider_unavailable`. The message-map entry was immediately restored.
+- GREEN: real gateway chain mutation scenarios for binding revocation, plan
+  revision change, and session epoch change each returned the exact
+  `task_input_*` code and actionable safe message, with no upload reaching the
+  mock provider. They passed in the 13-test module run above.
+- PostgreSQL plan-change interleaving mutates through a second session after
+  handler pin rehydration and before preparation. The observer sees revision
+  2; staging returns `task_input_plan_changed`, and no upload is recorded.
+  Full-column snapshots show the pre-existing binding, plan row, and artifact
+  unchanged; the task row differs only in the intentionally changed revision
+  and digest.
+
+Denial and authority outcomes:
+
+- **Profile:** proven through a real `execute_tool` call. The consuming profile
+  is admitted against its pinned profile catalog, then the mounted runtime
+  profile changes before dispatch. Gateway profile resolution returns `changed`;
+  the provider creates no sandbox and executes no command.
+- **Capability:** proven through consumer `execute_tool`; a producer-only
+  `workspace_read_file` ref is refused as `unsupported_capability`.
+- **Executable source:** proven through consumer `execute_tool`; a second
+  producer-published artifact, absent from consumer admitted refs, is refused
+  as `tool_input_unavailable` when supplied as `source_id`.
+- **No producer identifier leakage:** producer and consumer profile,
+  connector, and credential identifiers are textually distinct. The consumer's
+  persisted admitted inputs and `_resolve_dispatch`-resolved execution config
+  contain the consumer markers and none of the producer markers. This is
+  configuration/admission evidence; no actual connector credential lookup is
+  part of this Python execution.
+
+PostgreSQL chain qualification uses the existing `authority_pg` fixture from
+`tests/integration/test_task_input_authority_postgres.py`, which provisions and
+cleans a fresh UUID-owned migrated schema only. The chain module with the
+authorized endpoint passed **13 passed** including SQLite and both PostgreSQL
+cases. The authority module independently passed **39 passed**. No database
+was created or dropped.
+
+Focused verification on the completed implementation:
+
+- Seven focused suites:
+  `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_workspace_task_input_flow.py tests/test_task_input_dispatch_staging.py tests/test_task_input_bindings.py tests/execution/test_gateway.py tests/sandboxes/test_tool.py tests/sandboxes/test_python_tool.py tests/test_sandbox_task_input_compatibility.py`
+  — **180 passed, 1 skipped**.
+- Combined with the five round-1 projection cases this preserves the requested
+  **185 passed, 1 skipped** focused baseline; the complete new module adds
+  eight chain/denial/PostgreSQL cases.
+- Ruff check passed on `gateway.py`, `python_tool.py`, and the new module.
+  Ruff format check passed on `python_tool.py` and the new module.
+  `python_tool.py` required whole-file formatting (style-only changes outside
+  the one-line fix) to meet the requested format gate. The whole-file
+  `gateway.py` exception is unchanged and verified on base `d59fb22` as
+  described above; it was not reformatted.
+- `git diff --check` passed.
+- Final safe credential-free full lane:
+  `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
+  — **2,582 passed, 2 skipped**, across 8 shards in 210.1 seconds. The
+  prohibited fixed-database module was explicitly excluded and never run or
+  collected.
+
+Round 2's stop condition is superseded by the authorized single-site fix and
+the round-3 evidence above. Still residual: entry-point consolidation;
+`runs/task_graph.py:1148-1151` 409 swallowing (8F scope); deployed SQLite
+qualification; public-binding saturation; and the broader 8F composed worker
+journey. No 8D3, 8E, 8F, or parent Task 8 acceptance is claimed.
