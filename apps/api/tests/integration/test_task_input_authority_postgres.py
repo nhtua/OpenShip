@@ -271,13 +271,15 @@ def test_authority_rows_are_unlocked_during_artifact_byte_read(
             with factory() as observer:
                 locks = observer.execute(
                     text(
-                        "SELECT c.relname, l.mode FROM pg_locks l "
+                        "SELECT c.relname, l.locktype, l.mode FROM pg_locks l "
                         "JOIN pg_class c ON c.oid=l.relation "
-                        "WHERE l.pid=:pid AND l.locktype='relation' "
+                        "WHERE l.pid=:pid "
                         "AND c.relname IN ('task_records', 'task_plans', "
                         "'task_run_bindings', 'conversation_sessions') "
+                        "AND (l.locktype='tuple' OR (l.locktype='relation' "
                         "AND l.mode IN ('RowShareLock', 'RowExclusiveLock', "
-                        "'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')"
+                        "'ShareRowExclusiveLock', 'ExclusiveLock', "
+                        "'AccessExclusiveLock')))"
                     ),
                     {"pid": binder_pid},
                 ).all()

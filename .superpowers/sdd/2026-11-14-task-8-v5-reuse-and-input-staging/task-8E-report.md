@@ -192,8 +192,9 @@ plan modification was present before work began and was not staged.
   canonical order.
 - **No-row-lock probe:** the byte-read regression now captures
   `pg_backend_pid()` from the binder's own session before verification and
-  inspects that PID from a separate observer connection. It no longer checks
-  the observer's PID.
+  inspects that PID from a separate observer connection. It checks relation
+  locks (including `RowShareLock`) and tuple locks; it no longer checks the
+  observer's PID or only heavyweight relation locks.
 - **Lease reason:** admission distinguishes a missing/replaced owner from an
   expired lease, and binding maps only the explicit expired-lease error to
   `lease_lost`.
@@ -261,7 +262,9 @@ This round does **not** close all eight review findings or qualify 8E:
   — **1 passed**.
 - Final focused owned-schema module:
   `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
-  — **12 passed**, one existing SQLAlchemy deprecation warning.
+  — **12 passed**, one existing SQLAlchemy deprecation warning, before the
+  final lock-probe query expansion. The corrected binder-lock case was rerun
+  separately and passed (**1 passed**, same warning).
 - The earlier residual-gap statements above are historical at the time of the
   first report edit. The direct binding-revocation case is now covered and the
   lease-reason case is fixed. Still open: a real staging comparison-to-lock
