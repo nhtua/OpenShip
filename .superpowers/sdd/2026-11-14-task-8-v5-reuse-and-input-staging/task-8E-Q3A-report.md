@@ -121,7 +121,9 @@ run. The authorized PostgreSQL endpoint was supplied only through
   — previous fix-round check: **5 passed**.
 - Current cleanup proof focused set (partial start, timeout, both join-error
   cases, false-stopped/empty-backend-map, and quarantine) — **6 passed** on the
-  current interpreter. The false-stopped behavior is emulated as described;
+  `uv` interpreter, Python **3.13.7**. The authority module's **25 passed** and
+  session-admission's **32 passed** also ran under Python **3.13.7**. The
+  false-stopped behavior is emulated as described;
   the isolated actual interrupted-join probe used Python **3.11.16**.
 - `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_session_admission.py`
   — **32 passed**.
