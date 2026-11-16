@@ -503,6 +503,54 @@ def test_failure_after_flushed_binding_rolls_back_without_row(
 
 
 @pytest.mark.postgres
+def test_lease_check_does_not_autoflush_pending_binding(
+    authority_pg, tmp_path, monkeypatch
+):
+    factory, _ = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"check lease before binding insert")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        reference = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        from src.openship.execution import admission
+
+        original_check = admission.require_live_claim_at_db_clock
+        pending_binding_at_check = []
+
+        def inspect_before_check(db, claim):
+            pending_binding_at_check.extend(
+                item for item in db.new if isinstance(item, TaskInputBinding)
+            )
+            return original_check(db, claim)
+
+        monkeypatch.setattr(
+            admission, "require_live_claim_at_db_clock", inspect_before_check
+        )
+        bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=reference,
+            purpose="data",
+        )
+        assert pending_binding_at_check == []
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
 def test_claim_ownership_change_during_artifact_io_is_not_reported_as_expiry(
     authority_pg, tmp_path, monkeypatch
 ):

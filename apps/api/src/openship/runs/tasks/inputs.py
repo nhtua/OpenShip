@@ -567,6 +567,9 @@ def _bind_task_input(
         require_live_claim_at_db_clock(db, claim)
         existing.artifact = artifact
         return existing
+    # The lease query must precede constructing/attaching the row because
+    # assigning its artifact relationship can cascade it into the session.
+    require_live_claim_at_db_clock(db, claim)
     binding = TaskInputBinding(
         task_id=task.id,
         plan_revision=plan_revision,
@@ -584,9 +587,6 @@ def _bind_task_input(
     )
     binding.artifact = artifact
     db.add(binding)
-    # The caller owns the transaction boundary. Check database time directly
-    # before the insert; validity at a later commit/dispatch is not promised.
-    require_live_claim_at_db_clock(db, claim)
     db.flush()
     return binding
 

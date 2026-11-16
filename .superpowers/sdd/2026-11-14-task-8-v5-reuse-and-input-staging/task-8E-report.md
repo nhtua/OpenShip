@@ -2,6 +2,14 @@
 
 ## Status: partial; PostgreSQL contention qualification remains open
 
+The current status and residual gaps are summarized in the final section,
+**Fix round 2 (base `2e4405f`)**. Earlier continuation sections are historical
+records, not the current gap list; statements there that describe the revocation
+case, lock probe, migration guard, or temporal check as absent have been
+superseded. In particular, the existing revocation test deletes the binding
+after byte verification, not before it; the existing staging scope test is a
+bind-path test, not staging evidence.
+
 ## Continuation (base `feb1e09`)
 
 Added three requested PostgreSQL regressions to
@@ -208,9 +216,10 @@ plan modification was present before work began and was not staged.
   command — **1 passed**, one pre-existing SQLAlchemy deprecation warning.
 - **GREEN — owned-schema PostgreSQL module:**
   `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
-  — **11 passed**, one pre-existing SQLAlchemy deprecation warning. Includes
+  — **12 passed**, one pre-existing SQLAlchemy deprecation warning. Includes
   binding deletion during byte verification; the binder refuses and does not
-  recreate the revoked row.
+  recreate the revoked row, and verifies the lease query runs before the new
+  binding is attached to the session.
 - **Required full credential-free API lane:** `uv run python
   scripts/run_selected_tests.py --full-lane` — **2,558 passed, 1 skipped,
   0 failed** across 8 shards in 290.7 seconds.
@@ -244,9 +253,15 @@ This round does **not** close all eight review findings or qualify 8E:
   `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py::test_claim_ownership_change_during_artifact_io_is_not_reported_as_expiry -x`
   — observed `lease_lost` instead of `task_input_authority_changed`. GREEN:
   same command — **1 passed**.
+- The lease-check/autoflush regression was added after a RED run observed the
+  pending binding in the session during the database-clock check. The fix checks
+  the lease before constructing/attaching the binding, because assigning its
+  artifact relationship can cascade the binding into the session. GREEN:
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py::test_lease_check_does_not_autoflush_pending_binding -x`
+  — **1 passed**.
 - Final focused owned-schema module:
   `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
-  — **11 passed**, one existing SQLAlchemy deprecation warning.
+  — **12 passed**, one existing SQLAlchemy deprecation warning.
 - The earlier residual-gap statements above are historical at the time of the
   first report edit. The direct binding-revocation case is now covered and the
   lease-reason case is fixed. Still open: a real staging comparison-to-lock
@@ -254,6 +269,12 @@ This round does **not** close all eight review findings or qualify 8E:
   the lease check at an owned commit boundary (the current public binder still
   returns within a caller-owned transaction). PostgreSQL qualification remains
   open pending these gaps and independent review.
+- A final guard regression verifies the database-clock lease query runs before
+  a pending binding can autoflush:
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py::test_lease_check_does_not_autoflush_pending_binding -x`
+  — **1 passed**, one existing SQLAlchemy deprecation warning. This narrows the
+  controlled-write timing but does not move transaction commit ownership into
+  the binder.
 
 ## Continuation (base `7361369`)
 
@@ -279,3 +300,53 @@ lease-wait timing, revocation-before-read, stale ORM state, staging scope race,
 staging lock state, injected post-insert rollback, or populated migration
 guard requirements specified by 8E. Independent transaction review is also
 outstanding. PostgreSQL contention remains open.
+
+## Fix round 2 (base `2e4405f`)
+
+### Addressed
+
+- Added a PostgreSQL regression proving the final DB-clock lease check does not
+  autoflush a pending `TaskInputBinding`. The previous order added the ORM row
+  before the lease query; that query's implicit autoflush inserted the binding
+  before authority was checked. The row is now added only after that check.
+- The existing consistent binding-before-artifact lock order, binder-PID
+  observer, explicit lease reason distinction, and populated-migration guard
+  setup remain as described in Fix round 1. Migration trigger suppression is
+  used only to construct the legacy pre-upgrade row with identity columns
+  cleared; migration upgrade guard and downgrade refusal assertions run with
+  the trigger enabled. This is not evidence that the trigger itself was
+  exercised during legacy-row construction.
+
+### Exact RED / GREEN commands and results
+
+From `apps/api`:
+
+- **RED — autoflush regression:**
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py::test_lease_check_does_not_autoflush_pending_binding -x`
+  — **1 failed**, as expected: a pending binding was present at the lease check.
+- **GREEN — focused owned-schema PostgreSQL module:**
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
+  — **12 passed**, one existing SQLAlchemy deprecation warning.
+- **Required full credential-free API lane:**
+  `uv run python scripts/run_selected_tests.py --full-lane`
+  — **2,558 passed, 1 skipped, 0 failed** across 8 shards in 228.3 seconds.
+
+### Current residual gaps; qualification remains open
+
+- Binding revocation is still performed after byte verification. The required
+  assertion that a revoked binding is refused before byte reads is not met.
+- The session-epoch scope test calls `bind_task_input`, not the staging path;
+  staging comparison-to-lock scope-change behavior remains unqualified.
+- The lock-state probe establishes binder-path row-lock evidence only. Staging
+  has no independent no-row-lock evidence.
+- Lease expiry contention holds only a task row lock (not a task/plan lock
+  pair). It establishes refusal after that task-lock wait, but does not prove
+  the final lease check is immediately before a controlled commit. The DB-clock
+  check precedes insert/flush and the caller-owned commit; validity at the
+  later commit or dispatch is not guaranteed.
+- No independent transaction review has occurred. PostgreSQL contention
+  qualification remains **open**, not passed.
+
+Other prior tests cover plan mutation, session/claim changes, stale task ORM
+state, rollback after binding flush, and populated migration backfill/downgrade
+guards. They do not close the gaps above or imply full 8E qualification.
