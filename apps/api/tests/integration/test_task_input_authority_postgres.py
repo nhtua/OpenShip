@@ -6,6 +6,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -19,7 +21,7 @@ from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.config import settings
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.inputs import bind_task_input
-from src.openship.runs.tasks.models import TaskInputBinding
+from src.openship.runs.tasks.models import TaskInputBinding, TaskRecord
 from tests.integration.postgres import bounded_postgres_url
 from tests.sandboxes.test_tool import Lane
 from tests.test_task_input_bindings import _prior_run, _v6_task
@@ -232,4 +234,214 @@ def test_session_takeover_during_artifact_io_refuses_without_binding(
                 verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
             )
     finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+def test_unavailable_artifact_before_bind_refuses_without_byte_read(
+    authority_pg, tmp_path, monkeypatch
+):
+    factory, _ = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"revoked binding bytes")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        reference = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        with factory.begin() as concurrent:
+            concurrent.execute(
+                text("UPDATE artifacts SET status='unavailable' WHERE id=:id"),
+                {"id": artifact.id},
+            )
+        reads = []
+        monkeypatch.setattr(
+            "src.openship.runs.tasks.inputs._verify_artifact_bytes",
+            lambda row, ref: reads.append(ref),
+        )
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=reference,
+                purpose="data",
+            )
+        assert refused.value.detail["error"]["code"] == "task_input_unavailable"
+        assert reads == []
+        with factory() as verify:
+            assert (
+                verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+            )
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+def test_stale_task_identity_map_does_not_mask_concurrent_status_change(
+    authority_pg, tmp_path, monkeypatch
+):
+    factory, _ = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"stale task bytes")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        task_id = task.id
+        lane.db.expire_all()
+        stale_task = lane.db.get(TaskRecord, task_id)
+        assert stale_task.status == "planned"
+        reference = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        original_verify = __import__(
+            "src.openship.runs.tasks.inputs", fromlist=["_verify_artifact_bytes"]
+        )._verify_artifact_bytes
+
+        def fail_task_during_io(row, ref):
+            original_verify(row, ref)
+            with factory.begin() as concurrent:
+                concurrent.execute(
+                    text("UPDATE task_records SET status='completed' WHERE id=:id"),
+                    {"id": task_id},
+                )
+
+        monkeypatch.setattr(
+            "src.openship.runs.tasks.inputs._verify_artifact_bytes", fail_task_during_io
+        )
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=reference,
+                purpose="data",
+            )
+        assert refused.value.detail["error"]["code"] == "task_input_authority_changed"
+        with factory() as verify:
+            assert (
+                verify.query(TaskInputBinding).filter_by(task_id=task_id).count() == 0
+            )
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
+def test_lease_expiry_while_waiting_for_task_lock_refuses_without_binding(
+    authority_pg, tmp_path, monkeypatch
+):
+    factory, engine = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    finished = threading.Event()
+    attempting_bind = threading.Event()
+    result = []
+    worker_error = []
+    holder = None
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"expired lease bytes")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        reference = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        holder = engine.connect()
+        transaction = holder.begin()
+        holder.execute(
+            text("SELECT id FROM task_records WHERE id=:id FOR UPDATE"),
+            {"id": task.id},
+        )
+        with factory.begin() as shorten_lease:
+            shorten_lease.execute(
+                text(
+                    "UPDATE run_jobs SET lease_until=clock_timestamp() + interval '1 second' "
+                    "WHERE run_id=:id"
+                ),
+                {"id": lane.claim.run_id},
+            )
+        original_verify = __import__(
+            "src.openship.runs.tasks.inputs", fromlist=["_verify_artifact_bytes"]
+        )._verify_artifact_bytes
+
+        def run_waiting_bind():
+            try:
+                with factory() as contender:
+                    original_verify(artifact, reference)
+                    attempting_bind.set()
+                    result.append(
+                        bind_task_input(
+                            contender,
+                            claim=lane.claim,
+                            task_id=task.id,
+                            plan_revision=1,
+                            step_id="analyze",
+                            artifact=reference,
+                            purpose="data",
+                        )
+                    )
+            except Exception as error:  # noqa: BLE001
+                worker_error.append(error)
+            finally:
+                finished.set()
+
+        worker = threading.Thread(target=run_waiting_bind)
+        worker.start()
+        assert attempting_bind.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with engine.connect() as observer:
+                waiting = observer.execute(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname=current_database() AND wait_event_type='Lock' "
+                        "AND query LIKE '%task_records%'"
+                    )
+                ).scalar_one()
+            if waiting:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("contender never waited on the task row lock")
+        time.sleep(1.2)
+        transaction.commit()
+        holder.close()
+        holder = None
+        assert finished.wait(timeout=15)
+        worker.join(timeout=15)
+        assert not result
+        assert len(worker_error) == 1
+        assert isinstance(worker_error[0], HTTPException)
+        assert worker_error[0].detail["error"]["code"] == "lease_lost"
+        with factory() as verify:
+            assert (
+                verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+            )
+    finally:
+        if holder is not None:
+            holder.close()
         lane.db.close()

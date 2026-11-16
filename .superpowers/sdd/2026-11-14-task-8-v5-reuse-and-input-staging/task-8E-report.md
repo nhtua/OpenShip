@@ -1,0 +1,198 @@
+# Task 8E report — PostgreSQL task-input authority qualification
+
+## Status: partial; PostgreSQL contention qualification remains open
+
+## Continuation (base `feb1e09`)
+
+Added three requested PostgreSQL regressions to
+`apps/api/tests/integration/test_task_input_authority_postgres.py`:
+
+- Artifact marked `unavailable` on a second connection is refused before
+  `_verify_artifact_bytes` is called; no task-input binding is persisted.
+- A task status changed on a second connection during artifact I/O is observed
+  despite the contender's previously loaded ORM instance; no binding persists.
+- A contender waits on a held PostgreSQL task row lock until the database-time
+  lease expires. It is refused as `lease_lost` after lock acquisition and does
+  not persist a binding.
+
+The implementation now refreshes the initial artifact ORM row from the database
+before checking readiness, and distinguishes lease expiry from other session
+authority changes. The existing SQLite lease assertion was updated to the
+precise `lease_lost` code.
+
+### Exact RED / GREEN commands and results
+
+Commands ran from `apps/api`.
+
+- **RED — revocation/readiness regression:**
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
+  — 3 passed, then failed because the contender's stale artifact instance
+  masked the second-connection `unavailable` status (`task_input_changed`
+  instead of the expected pre-read `task_input_unavailable`).
+- **RED — lease-wait reason:**
+  same command — 5 passed, then failed because an expired DB lease was mapped
+  to generic `task_input_authority_changed` instead of `lease_lost`.
+- **GREEN — focused PostgreSQL module:**
+  same command — **6 passed**, one existing SQLAlchemy deprecation warning.
+  Rerun after the test lock-wait synchronization refinement: **6 passed**, one
+  existing SQLAlchemy deprecation warning.
+- **Required full credential-free API lane, final run:**
+  `uv run python scripts/run_selected_tests.py --full-lane`
+  — **2,558 passed, 1 skipped, 0 failed** across 8 shards in 194.2 seconds.
+  An earlier run exposed the expected SQLite assertion change (`lease_lost`);
+  that assertion was updated and the full lane rerun passed.
+- **Lint and whitespace:**
+  `uv run ruff format tests/integration/test_task_input_authority_postgres.py`
+  — 1 file reformatted.
+  `uv run ruff check tests/integration/test_task_input_authority_postgres.py tests/test_task_input_bindings.py src/openship/runs/tasks/inputs.py`
+  — passed.
+  `git diff --check` — passed.
+
+The task/plan-lock lease test proves refusal after a real PostgreSQL row-lock
+wait and checks the DB lease at the post-lock admission check. It does not
+constitute independent transaction review. PostgreSQL contention qualification
+remains **open**, pending independent review.
+
+The stale identity-map mutation regression passed in the first focused run
+after being added; no failing behavior was observed for that case. Broader 8E
+gaps listed below remain open.
+
+## Continuation status
+
+This continuation did not add the remaining contention cases. The fresh reruns
+below confirm the existing two-test module and credential-free lane only; they
+do not close the open 8E qualification matrix.
+
+- Fresh owned-schema PostgreSQL module:
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
+  from `apps/api` — **2 passed**, one pre-existing SQLAlchemy deprecation warning.
+- Fresh full credential-free API lane:
+  `uv run python scripts/run_selected_tests.py --full-lane`
+  from `apps/api` — **2,558 passed, 1 skipped, 0 failed**, across 8 shards.
+
+No additional RED/GREEN cycle was performed in this continuation because no
+new regression test or production behavior was added.
+
+Added `apps/api/tests/integration/test_task_input_authority_postgres.py`. Its
+fixture creates a UUID-named schema, sets a schema-only `search_path`, runs the
+current Alembic head there, and drops only that schema after validating its
+owned-name pattern. The fixture never creates or drops a database and does not
+use the prohibited fixed-database fixture.
+
+The integration test drives `bind_task_input` against real PostgreSQL. During
+artifact byte verification, a second session changes the task's persisted plan
+digest. The binding then refuses the changed authority, and a fresh session
+confirms that no binding row survived. This confirms the tested byte-I/O window
+is not held under the task authority row lock: the concurrent update commits
+before the binder proceeds to its post-I/O locked revalidation.
+
+No production behavior was changed. The result is not a complete 8E
+qualification: the cases listed under residual gaps below remain open. In
+particular, PostgreSQL contention qualification is **not passed** and requires
+independent transaction review.
+
+## Exact RED / GREEN commands and results
+
+Commands ran from `apps/api`.
+
+- **Initial test invocation (RED attempt):**
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
+  — failed, but the first failure was in the test's refusal-detail assertion
+  (`detail` was a validation-error list), not a behavior failure. After making
+  the regression assert the intended `HTTPException`, the next run exposed a
+  fixture SQL table-name error (`tasks` instead of `task_records`); that was
+  corrected in the test.
+- **Post-correction PostgreSQL GREEN:**
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
+  — **2 passed**, 1 existing SQLAlchemy deprecation warning. One test checks
+  cleanup refuses a schema outside the owned namespace; the PostgreSQL test uses the authorized
+  disposable endpoint and only the test's UUID-owned schema.
+- **Final owned-schema module rerun after marker scoping:**
+  same command — **2 passed**, 1 existing SQLAlchemy deprecation warning.
+- **Hook-selection regression:**
+  the first two commit-hook attempts selected the integration file but excluded
+  every test as `postgres`, yielding exit 5 (first **1 deselected**, then
+  **2 deselected**). The module-level marker was narrowed to the PostgreSQL
+  race test; the schema-ownership cleanup regression is now credential-free
+  and the API hook can select it.
+- **Required full credential-free API lane:**
+  `uv run python scripts/run_selected_tests.py --full-lane`
+  — **2,558 passed, 1 skipped, 0 failed** across 8 shards.
+- **Lint / format / whitespace:**
+  `uv run ruff check tests/integration/test_task_input_authority_postgres.py`
+  — passed.
+  `uv run ruff format --check tests/integration/test_task_input_authority_postgres.py`
+  — 1 file already formatted.
+  `git diff --check` — passed.
+
+The first Ruff format check found formatting differences; `uv run ruff format
+tests/integration/test_task_input_authority_postgres.py` corrected them, and
+the checks above were rerun successfully.
+
+## Temporal guarantee
+
+The implementation's binding check establishes lease validity using database
+time after authority/resource lock acquisition. This report does not claim
+lease validity at an arbitrary later point. The intended guarantee is validity
+at the controlled authority commit boundary; a dedicated lock-wait/expiry
+regression is still required to establish that timing on PostgreSQL. Until then,
+the temporal guarantee is an open qualification item, not a proven result.
+
+## Residual gaps
+
+This test does **not** yet exercise the full required matrix:
+
+- No real two-connection session-claim replacement (owner/fence takeover) test.
+  A closed-session-during-I/O case was added in the continuation below, but
+  does not qualify concurrent claim replacement semantics.
+- No lease-expiry-during-lock-wait test proving PostgreSQL database time is
+  checked after all relevant locks and immediately before a controlled commit.
+- No PostgreSQL binding-revocation-before-byte-read test.
+- No stale identity-map regression after concurrent binding/session mutation on
+  this integration path.
+- No staging comparison-to-lock scope-change test.
+- No independent staging dispatch assertion that an authority loser cannot
+  publish or dispatch.
+- The no-row-lock-during-byte-read evidence is limited to the bind path and the
+  concurrent task-digest update described above; storage staging's lock state
+  was not independently inspected.
+- Rollback/no-binding is asserted for this plan-change refusal, but no injected
+  PostgreSQL failure after a flushed binding insert was tested here.
+- Migration upgrade ran to head on an empty owned schema; populated-data
+  upgrade/downgrade guards were not tested by this module.
+- No multi-iteration/repeated contention run was performed.
+- No independent transaction review has occurred.
+- Session takeover, lease expiry after lock wait, revocation-before-byte-read,
+  stale identity map, staging scope-change, staging no-row-lock evidence,
+  injected post-flush rollback, and populated migration upgrade/downgrade
+  guards remain unqualified. These are not implied by the passing full lane.
+
+The schema was cleaned up by the fixture. The fixed-database integration test,
+live/paid calls, production database, push, merge, and deployment were not used.
+The coordinator-owned plan remains untouched by this task; the pre-existing
+plan modification was present before work began and was not staged.
+
+## Continuation (base `7361369`)
+
+Added a UUID-owned-schema PostgreSQL case,
+`test_session_takeover_during_artifact_io_refuses_without_binding`. It closes
+the active conversation session on an independent connection during verified
+artifact I/O, then asserts binding refusal and that no binding row remains.
+The exact focused command was:
+
+`TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q tests/integration/test_task_input_authority_postgres.py -x`
+
+Result: **3 passed**, one existing SQLAlchemy deprecation warning. The added
+test passed on its first run because current code already refuses the closed
+session; no production behavior changed, so this is not claimed as a RED/GREEN
+implementation cycle.
+
+The required full lane was started with
+`uv run python scripts/run_selected_tests.py --full-lane`. A foreground attempt
+timed out at 120 seconds (exit 143). The background rerun completed
+successfully: **2,558 passed, 1 skipped, 0 failed** across 8 shards in 196
+seconds. This continuation does not establish the takeover,
+lease-wait timing, revocation-before-read, stale ORM state, staging scope race,
+staging lock state, injected post-insert rollback, or populated migration
+guard requirements specified by 8E. Independent transaction review is also
+outstanding. PostgreSQL contention remains open.

@@ -768,7 +768,7 @@ def test_binding_rechecks_database_lease_after_artifact_io(tmp_path, monkeypatch
                 purpose="data",
             )
 
-        assert refused.value.detail["error"]["code"] == "task_input_authority_changed"
+        assert refused.value.detail["error"]["code"] == "lease_lost"
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
     finally:
         lane.db.close()

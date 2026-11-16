@@ -345,7 +345,12 @@ def _bind_task_input(
     if task.run_id != run.id and run_binding is None:
         raise _refused("task_input_scope_mismatch", "Run is not bound to this task")
 
-    row = db.query(Artifact).filter(Artifact.id == artifact.id).first()
+    row = (
+        db.query(Artifact)
+        .filter(Artifact.id == artifact.id)
+        .populate_existing()
+        .first()
+    )
     if (
         row is None
         or row.project_id != run.project_id
@@ -395,7 +400,11 @@ def _bind_task_input(
         db.info["_task_input_locked_transaction"] = lock_transaction
     try:
         current_session, current_run, _ = lock_session_claim(db, claim=claim)
-    except SessionAdmissionError:
+    except SessionAdmissionError as exc:
+        if "lease" in str(exc).lower():
+            raise _refused(
+                "lease_lost", "The worker lease expired before task input binding"
+            ) from None
         raise _refused(
             "task_input_authority_changed",
             "The active conversation session no longer authorizes this task input",
