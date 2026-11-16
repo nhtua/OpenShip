@@ -1162,6 +1162,59 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             .all()
         )
         assert len(bindings) == 1
+        # Two committed operations claiming the same exact artifact are
+        # ambiguous provenance, even though the bytes themselves are identical.
+        duplicate_result = await gateway.execute_tool(
+            claim=lane.claim,
+            context=context,
+            logical_call_id="model:duplicate:read",
+            ref=ref,
+            arguments={
+                "artifact_id": str(artifact.id),
+                "offset": 0,
+                "max_bytes": 4096,
+            },
+            control=InvocationControl(),
+        )
+        assert duplicate_result.status == "succeeded"
+        lane.db.add(
+            TaskStepAttempt(
+                task_id=task_id,
+                run_id=lane.run.id,
+                plan_revision=1,
+                step_id="read",
+                ordinal=3,
+                graph_version=6,
+                status="succeeded",
+                operation_id=duplicate_result.operation_id,
+            )
+        )
+        lane.db.commit()
+        with pytest.raises(HTTPException) as ambiguous_origin:
+            bind_workspace_reads_for_step(
+                lane.db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="consume-atomic",
+                selected_artifact_ids=(artifact.id,),
+            )
+        assert ambiguous_origin.value.detail["error"]["code"] == (
+            "task_input_workspace_read_ambiguous"
+        )
+        assert (
+            lane.db.query(TaskInputBinding)
+            .filter_by(task_id=task_id, step_id="consume-atomic")
+            .count()
+            == 1
+        )
+        lane.db.query(TaskStepAttempt).filter_by(
+            operation_id=duplicate_result.operation_id
+        ).delete()
+        lane.db.query(ToolOperation).filter_by(
+            id=duplicate_result.operation_id
+        ).delete()
+        lane.db.commit()
         expected = {
             artifact.id: ArtifactRef(
                 id=artifact.id,

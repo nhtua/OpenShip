@@ -708,19 +708,26 @@ def bind_workspace_reads_for_step(
             .order_by(ToolOperation.created_at, ToolOperation.id)
             .all()
         )
-        references_by_id = {}
+        references_by_id: dict[uuid.UUID, list[ArtifactRef]] = {}
         for operation in operations:
             reference = _workspace_read_reference(operation)
-            references_by_id.setdefault(reference.id, reference)
+            references_by_id.setdefault(reference.id, []).append(reference)
         references = tuple(
-            references_by_id.get(artifact_id)
+            references_by_id.get(artifact_id, [])
             for artifact_id in selected_artifact_ids
         )
-    if any(reference is None for reference in references):
-        raise _refused(
-            "task_input_workspace_read_required",
-            "Every selected task input must have a committed workspace-read origin",
-        )
+    for candidates in references:
+        if not candidates:
+            raise _refused(
+                "task_input_workspace_read_required",
+                "Every selected task input must have a committed workspace-read origin",
+            )
+        if len(candidates) != 1:
+            raise _refused(
+                "task_input_workspace_read_ambiguous",
+                "A selected task input has multiple committed workspace-read origins",
+            )
+    references = tuple(candidates[0] for candidates in references)
     with _independent_session(db) as read_db:
         for reference in references:
             artifact_row = read_db.query(Artifact).filter_by(id=reference.id).one_or_none()
