@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from src.openship.artifacts.contracts import ArtifactRef
+from src.openship.artifacts.filesystem import LocalArtifactStore
 from src.openship.auth.models import Base
 from src.openship.capabilities.catalog import list_capability_manifests
 from src.openship.capabilities.contracts import CapabilityRef, ExecutionConfig
@@ -1444,16 +1445,34 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             binding.artifact_id: binding.id for binding in mixed
         }
 
-        # A valid existing binding replays successfully before a later real
-        # INSERT fails. The owned transaction must roll back its new row,
-        # preserve the old binding, and leave caller-owned work pending.
+        def binding_history_snapshot():
+            with lane.session_factory() as fresh:
+                rows = (
+                    fresh.query(TaskInputBinding)
+                    .filter_by(task_id=task_id)
+                    .order_by(TaskInputBinding.id)
+                    .all()
+                )
+                return tuple(
+                    tuple(
+                        (column.name, getattr(binding, column.name))
+                        for column in TaskInputBinding.__table__.columns
+                    )
+                    for binding in rows
+                )
+
+        # Production orders artifact IDs before binding. Choose the first ID as
+        # a valid committed replay and the second as the new row that will fail.
+        rollback_existing_artifact, rollback_new_artifact = sorted(
+            (artifact, same_name_artifact), key=lambda item: item.id.int
+        )
         rollback_existing = bind_workspace_reads_for_step(
             lane.db,
             claim=lane.claim,
             task_id=task_id,
             plan_revision=1,
             step_id="consume-valid-existing-rollback",
-            selected_artifact_ids=(artifact.id,),
+            selected_artifact_ids=(rollback_existing_artifact.id,),
         )[0]
         replay_control = bind_workspace_reads_for_step(
             lane.db,
@@ -1461,18 +1480,38 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
             task_id=task_id,
             plan_revision=1,
             step_id="consume-valid-existing-rollback",
-            selected_artifact_ids=(artifact.id,),
+            selected_artifact_ids=(rollback_existing_artifact.id,),
         )
         assert len(replay_control) == 1
         assert replay_control[0].id == rollback_existing.id
+        assert replay_control[0].artifact_id == rollback_existing_artifact.id
+        rollback_history_before = binding_history_snapshot()
+        caller_context_pending_before = task.context_json
+        with lane.session_factory() as fresh:
+            persisted_context_before = fresh.get(type(task), task_id).context_json
         task.context_json = '{"caller_pending":"valid-replay-rollback"}'
         rollback_inserts = []
+        rollback_events = []
+        original_private_binder = task_inputs._bind_task_input
+
+        def record_owned_replay(db, **kwargs):
+            binding = original_private_binder(db, **kwargs)
+            if (
+                kwargs.get("step_id") == "consume-valid-existing-rollback"
+                and kwargs.get("bytes_verified")
+                and kwargs.get("snapshot") is not None
+                and kwargs["artifact"].id == rollback_existing_artifact.id
+            ):
+                rollback_events.append(("existing-replay-return", binding.id))
+            return binding
 
         def fail_after_new_binding_insert(_connection, _cursor, statement, *_args):
             if statement.lstrip().lower().startswith("insert into task_input_bindings"):
                 rollback_inserts.append(statement)
+                rollback_events.append(("new-insert", None))
                 raise RuntimeError("injected after real binding INSERT")
 
+        monkeypatch.setattr(task_inputs, "_bind_task_input", record_owned_replay)
         event.listen(
             lane.db.get_bind(),
             "after_cursor_execute",
@@ -1486,34 +1525,63 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                     task_id=task_id,
                     plan_revision=1,
                     step_id="consume-valid-existing-rollback",
-                    selected_artifact_ids=(artifact.id, same_name_artifact.id),
+                    selected_artifact_ids=(
+                        rollback_existing_artifact.id,
+                        rollback_new_artifact.id,
+                    ),
                 )
         finally:
+            monkeypatch.setattr(
+                task_inputs, "_bind_task_input", original_private_binder
+            )
             event.remove(
                 lane.db.get_bind(),
                 "after_cursor_execute",
                 fail_after_new_binding_insert,
             )
         assert len(rollback_inserts) == 1
+        assert rollback_events == [
+            ("existing-replay-return", rollback_existing.id),
+            ("new-insert", None),
+        ]
         assert task.context_json == '{"caller_pending":"valid-replay-rollback"}'
         assert lane.db.is_active
         with lane.session_factory() as fresh:
             persisted_existing = fresh.get(TaskInputBinding, rollback_existing.id)
             assert persisted_existing is not None
-            assert persisted_existing.artifact_id == artifact.id
+            persisted_existing_snapshot = tuple(
+                (column.name, getattr(persisted_existing, column.name))
+                for column in TaskInputBinding.__table__.columns
+            )
+            assert persisted_existing_snapshot == next(
+                row
+                for row in rollback_history_before
+                if dict(row)["id"] == rollback_existing.id
+            )
             assert (
                 fresh.query(TaskInputBinding)
                 .filter_by(
                     task_id=task_id,
                     step_id="consume-valid-existing-rollback",
-                    artifact_id=same_name_artifact.id,
+                    artifact_id=rollback_new_artifact.id,
                 )
                 .count()
                 == 0
             )
+            assert (
+                fresh.get(type(task), task_id).context_json == persisted_context_before
+            )
+            persisted_rollback = (
+                fresh.query(TaskInputBinding)
+                .filter_by(task_id=task_id, step_id="consume-valid-existing-rollback")
+                .all()
+            )
+            assert len(persisted_rollback) == 1
             assert fresh.get(type(task), task_id).context_json != (
                 '{"caller_pending":"valid-replay-rollback"}'
             )
+        assert binding_history_snapshot() == rollback_history_before
+        assert caller_context_pending_before == '{"caller_pending":"preserve"}'
 
         expiry_inserts = []
         expired_once = []
@@ -1723,101 +1791,136 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                 == 0
             )
 
-        # A validated plan's persisted identity changes while the production
-        # selector is verifying bytes. This is distinct from task reparenting.
-        plan_identity_changed = []
+        original_open_verified = LocalArtifactStore.open_verified
 
-        def change_plan_identity_during_read(row, reference):
-            original_verify(row, reference)
-            if plan_identity_changed:
-                return
+        def exercise_mutation_during_stream(
+            *, step_id, mutate_authority, restore_authority, expected_code
+        ):
+            events = []
+            mutation_committed = []
+            history_before = binding_history_snapshot()
+
+            class ObservedVerifiedStream:
+                def __init__(self, stream):
+                    self.stream = stream
+                    self.mutated = False
+
+                def __enter__(self):
+                    self.stream.__enter__()
+                    events.append("stream-enter")
+                    return self
+
+                def read(self, size=-1):
+                    events.append("read-start")
+                    chunk = self.stream.read(5 if size < 0 else min(size, 5))
+                    if chunk:
+                        events.append("partial-data")
+                        if not self.mutated:
+                            mutate_authority()
+                            mutation_committed.append(True)
+                            events.append("mutation-committed")
+                            self.mutated = True
+                    else:
+                        events.append("eof")
+                    return chunk
+
+                def __exit__(self, exc_type, exc, traceback):
+                    events.append("close-start")
+                    result = self.stream.__exit__(exc_type, exc, traceback)
+                    events.append("stream-closed")
+                    return result
+
+            def observe_verified_stream(store, row):
+                return ObservedVerifiedStream(original_open_verified(store, row))
+
+            monkeypatch.setattr(
+                LocalArtifactStore, "open_verified", observe_verified_stream
+            )
+            try:
+                with pytest.raises(HTTPException) as refused:
+                    bind_workspace_reads_for_step(
+                        lane.db,
+                        claim=lane.claim,
+                        task_id=task_id,
+                        plan_revision=1,
+                        step_id=step_id,
+                        selected_artifact_ids=(artifact.id,),
+                    )
+                assert mutation_committed == [True]
+                assert events.index("partial-data") < events.index("mutation-committed")
+                assert events.index("mutation-committed") < max(
+                    index
+                    for index, event_name in enumerate(events)
+                    if event_name == "read-start"
+                )
+                assert events.index("mutation-committed") < events.index("eof")
+                assert events.index("eof") < events.index("stream-closed")
+                assert refused.value.detail["error"]["code"] == expected_code
+                # Compare every persisted binding/pin before restoring authority,
+                # so cleanup cannot conceal an accepted row.
+                assert binding_history_snapshot() == history_before
+                return events
+            finally:
+                monkeypatch.setattr(
+                    LocalArtifactStore, "open_verified", original_open_verified
+                )
+                restore_authority()
+
+        plan_identity_before = plan.digest
+
+        def mutate_plan_identity():
             with lane.session_factory.begin() as concurrent:
                 concurrent.execute(
                     update(TaskPlanRecord)
                     .where(TaskPlanRecord.task_id == task_id)
                     .values(digest="e" * 64)
                 )
-            plan_identity_changed.append(True)
 
-        monkeypatch.setattr(
-            task_inputs, "_verify_artifact_bytes", change_plan_identity_during_read
-        )
-        try:
-            with pytest.raises(HTTPException) as plan_change:
-                bind_workspace_reads_for_step(
-                    lane.db,
-                    claim=lane.claim,
-                    task_id=task_id,
-                    plan_revision=1,
-                    step_id="consume-plan-identity",
-                    selected_artifact_ids=(artifact.id,),
-                )
-        finally:
-            monkeypatch.setattr(task_inputs, "_verify_artifact_bytes", original_verify)
+        def restore_plan_identity():
             with lane.session_factory.begin() as concurrent:
                 concurrent.execute(
                     update(TaskPlanRecord)
                     .where(TaskPlanRecord.task_id == task_id)
-                    .values(digest=plan.digest)
+                    .values(digest=plan_identity_before)
                 )
-        assert plan_identity_changed == [True]
-        assert plan_change.value.detail["error"]["code"] == "task_input_step_unapproved"
-        with lane.session_factory() as fresh:
-            assert (
-                fresh.query(TaskInputBinding)
-                .filter_by(task_id=task_id, step_id="consume-plan-identity")
-                .count()
-                == 0
-            )
 
-        # Replace the active session epoch during actual byte verification,
-        # after production selection and before post-I/O authority revalidation.
-        session_authority_changed = []
+        plan_stream_events = exercise_mutation_during_stream(
+            step_id="consume-plan-identity",
+            mutate_authority=mutate_plan_identity,
+            restore_authority=restore_plan_identity,
+            expected_code="task_input_step_unapproved",
+        )
+        assert plan_stream_events.index(
+            "mutation-committed"
+        ) < plan_stream_events.index("eof")
 
-        def change_session_epoch_during_read(row, reference):
-            original_verify(row, reference)
-            if session_authority_changed:
-                return
+        session_epoch_before = session.epoch
+
+        def mutate_session_epoch():
             with lane.session_factory.begin() as concurrent:
                 concurrent.execute(
                     update(ConversationSession)
                     .where(ConversationSession.id == session.id)
-                    .values(epoch=ConversationSession.epoch + 1)
+                    .values(epoch=session_epoch_before + 1)
                 )
-            session_authority_changed.append(True)
 
-        monkeypatch.setattr(
-            task_inputs, "_verify_artifact_bytes", change_session_epoch_during_read
-        )
-        try:
-            with pytest.raises(HTTPException) as session_change:
-                bind_workspace_reads_for_step(
-                    lane.db,
-                    claim=lane.claim,
-                    task_id=task_id,
-                    plan_revision=1,
-                    step_id="consume-session-epoch",
-                    selected_artifact_ids=(artifact.id,),
-                )
-        finally:
-            monkeypatch.setattr(task_inputs, "_verify_artifact_bytes", original_verify)
+        def restore_session_epoch():
             with lane.session_factory.begin() as concurrent:
                 concurrent.execute(
                     update(ConversationSession)
                     .where(ConversationSession.id == session.id)
-                    .values(epoch=session.epoch)
+                    .values(epoch=session_epoch_before)
                 )
-        assert session_authority_changed == [True], session_change.value.detail
-        assert session_change.value.detail["error"]["code"] == (
-            "task_input_authority_changed"
+
+        session_stream_events = exercise_mutation_during_stream(
+            step_id="consume-session-epoch",
+            mutate_authority=mutate_session_epoch,
+            restore_authority=restore_session_epoch,
+            expected_code="task_input_authority_changed",
         )
-        with lane.session_factory() as fresh:
-            assert (
-                fresh.query(TaskInputBinding)
-                .filter_by(task_id=task_id, step_id="consume-session-epoch")
-                .count()
-                == 0
-            )
+        assert session_stream_events.index(
+            "mutation-committed"
+        ) < session_stream_events.index("eof")
 
         _bind_workspace_inputs_for_step(
             invocation,
