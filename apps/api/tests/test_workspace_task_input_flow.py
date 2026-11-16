@@ -250,6 +250,67 @@ def test_committed_workspace_read_binds_exact_artifact_and_reloads(
         lane.db.close()
 
 
+def test_plan_change_during_artifact_io_refuses_without_binding(tmp_path, monkeypatch):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        monkeypatch.setattr(settings, "artifact_root", lane.store.root)
+        monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"plan identity must remain pinned")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+
+        from src.openship.runs.tasks import inputs
+
+        def change_plan_during_io(_row, _reference):
+            changed = TaskPlan(
+                revision=1,
+                intent="A different plan was validated during artifact I/O.",
+                steps=(
+                    TaskStep(
+                        id="analyze",
+                        intent="Analyze the selected data.",
+                        completion_checks=("Produce a verified analysis.",),
+                    ),
+                ),
+                status="validated",
+            )
+            persisted_task = lane.db.get(type(task), task.id)
+            plan_row = lane.db.query(TaskPlanRecord).filter_by(
+                task_id=task.id, revision=1
+            ).one()
+            persisted_task.digest = changed.digest
+            plan_row.digest = changed.digest
+            plan_row.plan_json = changed.model_dump_json()
+            lane.db.commit()
+
+        monkeypatch.setattr(inputs, "_verify_artifact_bytes", change_plan_during_io)
+        with pytest.raises(HTTPException) as caught:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=ArtifactRef(
+                    id=artifact.id,
+                    sha256=artifact.sha256,
+                    size_bytes=artifact.size_bytes,
+                    media_type=artifact.media_type,
+                ),
+                purpose="data",
+            )
+
+        assert caught.value.detail["error"]["code"] == (
+            "task_input_authority_changed"
+        )
+        assert "plan changed" in caught.value.detail["error"]["message"]
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+    finally:
+        lane.db.close()
+
+
 def test_workspace_input_refuses_non_read_operation(tmp_path, monkeypatch):
     lane = Lane(tmp_path)
     try:
