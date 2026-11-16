@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,10 @@ from sqlalchemy.orm import sessionmaker
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.config import settings
 from src.openship.execution.publication import ToolPublicationError
+from src.openship.messaging.models import MessageTransportState
+from src.openship.messaging.outbox import enqueue_run
+from src.openship.runs.models import Run, RunJob
+from src.openship.runs.queue import claim_run
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.inputs import bind_task_input
 from src.openship.runs.tasks.models import TaskInputBinding, TaskPlanRecord, TaskRecord
@@ -113,6 +118,146 @@ def authority_pg(tmp_path, monkeypatch):
             lane_engine.dispose()
         _drop_owned_schema(admin, schema, created=created)
         admin.dispose()
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("repeat", range(3))
+def test_competing_queue_workers_have_one_persisted_session_owner(
+    authority_pg, tmp_path, repeat
+):
+    del repeat
+    factory, _engine = authority_pg
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        lane.run.status = "completed"
+        session = ConversationSession(
+            conversation_id=lane.conversation.id,
+            project_id=lane.project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="active",
+        )
+        lane.db.add(session)
+        lane.db.flush()
+        run = Run(
+            conversation_id=lane.conversation.id,
+            project_id=lane.project.id,
+            session_id=session.id,
+            client_request_id=str(uuid.uuid4()),
+            status="queued",
+            kind="chat",
+            graph_version=6,
+            fence=0,
+        )
+        lane.db.add(run)
+        lane.db.flush()
+        job = RunJob(run_id=run.id, available_at=datetime.now(UTC))
+        lane.db.add(job)
+        lane.db.flush()
+
+        transport = lane.db.get(MessageTransportState, 1)
+        assert transport is not None
+        transport.active = True
+        transport.execution_open = True
+        generation = job.dispatch_generation
+        epoch = transport.transport_epoch
+        enqueue_run(lane.db, run.id, generation, epoch=epoch)
+        lane.db.commit()
+
+        barrier = threading.Barrier(2)
+        finished = threading.Event()
+        outcomes = []
+        failures = []
+        outcome_lock = threading.Lock()
+
+        def worker(worker_id):
+            try:
+                with factory() as db:
+                    db.execute(text("SET statement_timeout = '10000ms'"))
+                    backend_pid = db.execute(
+                        text("SELECT pg_backend_pid()")
+                    ).scalar_one()
+                    barrier.wait(timeout=10)
+                    decision = claim_run(
+                        db,
+                        run_id=run.id,
+                        generation=generation,
+                        epoch=epoch,
+                        worker_id=worker_id,
+                        lease_seconds=300,
+                    )
+                    with outcome_lock:
+                        outcomes.append((worker_id, backend_pid, decision))
+            except BaseException as error:  # noqa: BLE001
+                with outcome_lock:
+                    failures.append(error)
+                try:
+                    barrier.abort()
+                except threading.BrokenBarrierError:
+                    pass
+            finally:
+                if len(outcomes) + len(failures) == 2:
+                    finished.set()
+
+        workers = [
+            threading.Thread(target=worker, args=(worker_id,), daemon=True)
+            for worker_id in ("q3a-worker-a", "q3a-worker-b")
+        ]
+        try:
+            for thread in workers:
+                thread.start()
+            assert finished.wait(timeout=20), (
+                "claim workers did not finish before deadline"
+            )
+        finally:
+            if not finished.is_set():
+                barrier.abort()
+            for thread in workers:
+                if thread.ident is not None:
+                    thread.join(timeout=12)
+        assert not any(thread.is_alive() for thread in workers), (
+            "claim worker did not join before its database statement deadline"
+        )
+        assert not failures, [repr(error) for error in failures]
+        assert len(outcomes) == 2
+        assert len({pid for _, pid, _ in outcomes}) == 2
+
+        winners = [
+            (worker_id, decision)
+            for worker_id, _, decision in outcomes
+            if decision.kind == "claimed"
+        ]
+        losers = [
+            (worker_id, decision)
+            for worker_id, _, decision in outcomes
+            if decision.kind != "claimed"
+        ]
+        assert len(winners) == 1
+        assert len(losers) == 1
+        winner_id, winner = winners[0]
+        loser_id, loser = losers[0]
+        assert winner.claim is not None
+        assert winner.claim.worker_id == winner_id
+        assert loser_id != winner_id
+        assert loser.kind == "defer"
+        assert loser.code is None
+        assert loser.claim is None
+
+        with factory() as verify:
+            persisted_run = verify.get(Run, run.id)
+            persisted_job = verify.query(RunJob).filter_by(run_id=run.id).one()
+            persisted_session = verify.get(ConversationSession, session.id)
+            assert persisted_run.status == "running"
+            assert persisted_run.fence == winner.claim.fence
+            assert persisted_job.fence == winner.claim.fence
+            assert persisted_job.owner_id == winner_id
+            assert persisted_job.lease_until is not None
+            assert persisted_session.owner_run_id == run.id
+            assert persisted_session.owner_fence == winner.claim.fence
+            assert persisted_session.status == "active"
+    finally:
+        lane.db.close()
 
 
 @pytest.mark.postgres
