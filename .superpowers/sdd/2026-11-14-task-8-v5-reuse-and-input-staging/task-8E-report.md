@@ -1,6 +1,79 @@
 # Task 8E report — PostgreSQL task-input authority qualification
 
-## Status: partial; PostgreSQL contention qualification remains open
+## Fix round 4 status: blocked; not accepted
+
+Base `409a61c`. This attempt changed public direct binding to use an independent
+owned session and changed the step selector to stage operation bindings in one
+session. It is incomplete and **not committed**:
+
+- First reproduced root cause (from `apps/api`):
+  `uv run pytest -q tests/test_workspace_task_input_flow.py::test_real_workspace_read_publication_binds_for_consuming_step\[sqlite\]`
+  — **failed** after instrumentation observed a binding INSERT and an engine
+  `commit`; an independent read found the first input persisted despite the
+  later refusal. Inspection confirmed the nested commit was
+  `_bind_workspace_read_input` calling public `bind_task_input` inside
+  `bind_workspace_reads_for_step`.
+- Stage 1 GREEN: that private helper now invokes the shared noncommitting
+  `_bind_task_input`; the public operation binder is never called in the step
+  batch. The late-failure assertion remains a real INSERT, confirms no commit,
+  and confirms the independent database still contains only its pre-existing
+  conflicting row.
+- Stage 2: step selection now resolves committed operation evidence, captures
+  frozen run/task/plan/session/artifact/binding snapshots and verifies every
+  selected byte before opening the writer phase. The writer sorts artifacts
+  deterministically, calls only the shared private validation/persistence
+  primitive, runs the DB-clock lease check after flush and commits once. The
+  maintained flow regression exercises two-input success, late refusal after a
+  flushed insert, one-commit success, and lease expiry after both inserts. Its
+  read/lock instrumentation asserts both byte reads precede authority locking.
+- Direct binding tests cover success and refusal while an unrelated caller edit
+  remains pending and unchanged. A PostgreSQL-owned-schema equivalent was added.
+- Focused safe run:
+  `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_workspace_task_input_flow.py tests/test_task_input_bindings.py`
+  from `apps/api` — **84 passed, 1 skipped**, one existing SQLAlchemy warning.
+- Ruff:
+  `uv run ruff check src/openship/runs/tasks/inputs.py tests/test_task_input_bindings.py tests/test_workspace_task_input_flow.py tests/integration/test_task_input_authority_postgres.py`
+  and `uv run ruff format --check` on the same four files — passed.
+- PostgreSQL module attempt (with the forbidden module explicitly ignored):
+  `TEST_POSTGRES_URL=postgresql://127.0.0.1:55432/openship_test uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/integration/test_task_input_authority_postgres.py`
+  — initial run **15 passed, 1 failed** because the existing lease-expiry test
+  monkeypatch invoked the newly public `bind_task_input`, causing an inner
+  commit. The test double now uses the private noncommitting primitive, matching
+  production ownership. The specific regression then passed (**1 passed**), and
+  a fresh complete owned-schema module run passed (**16 passed**).
+- PostgreSQL direct and production step matrix (same explicit forbidden-module
+  ignore; password redacted):
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/integration/test_task_input_authority_postgres.py::test_direct_bind_commits_away_from_caller_state 'tests/test_workspace_task_input_flow.py::test_real_workspace_read_publication_binds_for_consuming_step[postgres]'`
+  — **2 passed**. The step test verifies two real INSERTs, one owned commit on
+  success, rollback after a real first INSERT on later refusal, expiry after
+  both INSERTs, and both byte reads before the first authority lock.
+- Bounded repeated contention/staging run (same ignore; password redacted):
+  `TEST_POSTGRES_URL=postgresql://<redacted>@127.0.0.1:55432/openship_test uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/integration/test_task_input_authority_postgres.py::test_authority_rows_are_unlocked_during_artifact_byte_read tests/integration/test_task_input_authority_postgres.py::test_lease_expiry_while_waiting_for_task_lock_refuses_without_binding tests/integration/test_task_input_authority_postgres.py::test_staging_rechecks_revocation_and_scope_around_byte_read`
+  — **3 passed**.
+- Final safe full lane (explicit ignore inherited by all shards):
+  `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
+  — **2,558 passed, 1 skipped**, 8 shards, 192.7 seconds. This run started
+  after production changes and SQLite regressions were final; the only later
+  edit was additional assertions in a `postgres`-marked test, excluded from
+  this credential-free lane.
+- No commit has been made yet. The changes are verified for this round, but 8E
+  remains unaccepted pending Terra review. Repeated-contention qualification
+  beyond the bounded rerun, saturated-pool behavior, deployed SQLite
+  classification, and end-to-end gateway chain remain open.
+
+No claim of 8E acceptance or PostgreSQL contention qualification is made.
+V6 remains disabled. Repeated contention, saturated-pool behavior, deployed
+SQLite classification, and the end-to-end gateway chain remain open. Migration
+trigger suppression has two separate setup windows: one constructs the
+pre-upgrade legacy row without identity columns; the other suppresses the
+trigger again while creating migration-test pins. Neither setup window proves
+trigger enforcement. The migration guard assertions themselves run with the
+trigger enabled.
+
+## Historical report status; fix round 3
+
+The sections below are retained as historical evidence; their former
+round-2-current status statements are superseded by this round-4 status.
 
 The current status and residual gaps are summarized in the final section,
 **Fix round 2 (base `2e4405f`)**. Earlier continuation sections are historical

@@ -1,10 +1,8 @@
 """Exact, task-scoped bindings for artifacts used by v6 plan steps.
 
-The owned workspace-read path performs its final database-clock lease check
-after binding flush and immediately before its controlled commit. This
-establishes validity at that check, not mathematically at the commit instant.
-The caller-owned direct binding path establishes validity only at its decision
-point; it does not guarantee validity at an arbitrary later commit or dispatch.
+Owned binding entry points check lease validity after their writes and
+immediately before their controlled commit. This establishes validity at that
+check, not mathematically at the commit instant.
 """
 
 from __future__ import annotations
@@ -13,6 +11,7 @@ import hashlib
 import json
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -63,6 +62,23 @@ def _task_input_binding_id(
         )
         .scalar()
     )
+
+
+@dataclass(frozen=True)
+class _BindingSnapshot:
+    run_id: uuid.UUID
+    run_project_id: uuid.UUID
+    run_conversation_id: uuid.UUID
+    run_session_id: uuid.UUID
+    task_run_id: uuid.UUID
+    task_id: uuid.UUID
+    task_project_id: uuid.UUID
+    task_conversation_id: uuid.UUID
+    session_identity: tuple[uuid.UUID, int]
+    plan_identity: tuple[int, str]
+    producer_run_id: uuid.UUID
+    binding_id: uuid.UUID | None
+    artifact: ArtifactRef
 
 
 @contextmanager
@@ -291,17 +307,30 @@ def bind_task_input(
     artifact: ArtifactRef,
     purpose: str,
 ) -> TaskInputBinding:
-    """Bind one input through the public byte-verifying boundary."""
-    return _bind_task_input(
-        db,
-        claim=claim,
-        task_id=task_id,
-        plan_revision=plan_revision,
-        step_id=step_id,
-        artifact=artifact,
-        purpose=purpose,
-        bytes_verified=False,
-    )
+    """Bind one input in an integration-owned transaction.
+
+    The caller's pending work is never committed or rolled back. A distinct
+    connection is required so its uncommitted state cannot authorize the bind.
+    """
+    engine = db.get_bind()
+    with _independent_session(db):
+        pass
+    with Session(bind=engine, expire_on_commit=False) as owned_db:
+        binding = _bind_task_input(
+            owned_db,
+            claim=claim,
+            task_id=task_id,
+            plan_revision=plan_revision,
+            step_id=step_id,
+            artifact=artifact,
+            purpose=purpose,
+            bytes_verified=False,
+        )
+        from ...execution.admission import require_live_claim_at_db_clock
+
+        require_live_claim_at_db_clock(owned_db, claim)
+        owned_db.commit()
+        return binding
 
 
 def _bind_task_input(
@@ -314,12 +343,10 @@ def _bind_task_input(
     artifact: ArtifactRef,
     purpose: str,
     bytes_verified: bool,
-) -> TaskInputBinding:
-    """Bind an exact, verified artifact to one v6 task step.
-
-    The caller owns transaction commit. Source execution approval is deliberately
-    separate; a data binding cannot authorize a file as executable source.
-    """
+    prepare_only: bool = False,
+    snapshot: _BindingSnapshot | None = None,
+) -> TaskInputBinding | _BindingSnapshot:
+    """Bind an exact, verified artifact to one v6 task step."""
     if not isinstance(artifact, ArtifactRef):
         raise _refused(
             "task_input_reference_required",
@@ -336,109 +363,91 @@ def _bind_task_input(
         )
     if not settings.planning_v2_enabled:
         raise _refused("planning_v2_disabled", "Planning v2 task inputs are disabled")
-    current_transaction = db.get_transaction()
-    if (
-        current_transaction is not None
-        and db.info.get("_task_input_locked_transaction") is current_transaction
-        and not bytes_verified
-    ):
-        raise _refused(
-            "task_input_transaction_commit_required",
-            "Commit or roll back this task input before binding another input",
-        )
+    if snapshot is None:
+        from ...execution.admission import require_live_claim
 
-    from ...execution.admission import require_live_claim
+        run = require_live_claim(db, claim, lock=False)
+        initial_session = db.get(ConversationSession, run.session_id)
+        if initial_session is None:
+            raise _refused(
+                "task_input_authority_changed",
+                "The active conversation session no longer authorizes this task input",
+            )
+        pre_io_session_identity = (initial_session.id, initial_session.epoch)
+        task = db.get(TaskRecord, task_id)
+        if (
+            task is None
+            or run.kind != "chat"
+            or task.graph_version != 6
+            or task.project_id != run.project_id
+            or task.conversation_id != run.conversation_id
+        ):
+            raise _refused(
+                "task_input_scope_mismatch",
+                "Task input is outside the current task scope",
+            )
+        require_current_plan_step(
+            db, task=task, plan_revision=plan_revision, step_id=step_id
+        )
+        plan_row = (
+            db.query(TaskPlanRecord)
+            .filter_by(task_id=task.id, revision=plan_revision)
+            .one()
+        )
+        pre_io_plan_identity = (plan_row.revision, plan_row.digest)
+        run_binding = (
+            db.query(TaskRunBinding).filter_by(run_id=run.id, task_id=task.id).first()
+        )
+        if task.run_id != run.id and run_binding is None:
+            raise _refused("task_input_scope_mismatch", "Run is not bound to this task")
 
-    run = require_live_claim(db, claim, lock=False)
-    initial_session = db.get(ConversationSession, run.session_id)
-    if initial_session is None:
-        raise _refused(
-            "task_input_authority_changed",
-            "The active conversation session no longer authorizes this task input",
+        row = (
+            db.query(Artifact)
+            .filter(Artifact.id == artifact.id)
+            .populate_existing()
+            .first()
         )
-    pre_io_session_identity = (initial_session.id, initial_session.epoch)
-    task = db.get(TaskRecord, task_id)
-    if (
-        task is None
-        or run.kind != "chat"
-        or task.graph_version != 6
-        or task.project_id != run.project_id
-        or task.conversation_id != run.conversation_id
-    ):
-        raise _refused(
-            "task_input_scope_mismatch", "Task input is outside the current task scope"
+        if (
+            row is None
+            or row.project_id != run.project_id
+            or row.conversation_id != run.conversation_id
+        ):
+            raise _refused(
+                "task_input_scope_mismatch",
+                "Artifact is outside the current conversation",
+            )
+        actual = ArtifactRef(
+            id=row.id,
+            sha256=row.sha256,
+            size_bytes=row.size_bytes,
+            media_type=row.media_type,
         )
-    require_current_plan_step(
-        db, task=task, plan_revision=plan_revision, step_id=step_id
-    )
-    plan_row = (
-        db.query(TaskPlanRecord)
-        .filter_by(task_id=task.id, revision=plan_revision)
-        .one()
-    )
-    pre_io_plan_identity = (plan_row.revision, plan_row.digest)
-    # The task may be rooted in an earlier run and continued by this run.
-    run_binding = (
-        db.query(TaskRunBinding).filter_by(run_id=run.id, task_id=task.id).first()
-    )
-    if task.run_id != run.id and run_binding is None:
-        raise _refused("task_input_scope_mismatch", "Run is not bound to this task")
-
-    row = (
-        db.query(Artifact)
-        .filter(Artifact.id == artifact.id)
-        .populate_existing()
-        .first()
-    )
-    if (
-        row is None
-        or row.project_id != run.project_id
-        or row.conversation_id != run.conversation_id
-    ):
-        raise _refused(
-            "task_input_scope_mismatch", "Artifact is outside the current conversation"
-        )
-    actual = ArtifactRef(
-        id=row.id,
-        sha256=row.sha256,
-        size_bytes=row.size_bytes,
-        media_type=row.media_type,
-    )
-    if row.status != "ready":
-        raise _refused("task_input_unavailable", "The exact task input is not ready")
-    if actual != artifact:
-        raise _refused(
-            "task_input_digest_changed", "Artifact metadata changed since it was read"
-        )
-    producer_run_id = row.originating_run_id
-    if producer_run_id is None:
-        raise _refused(
-            "task_input_producer_missing",
-            "The task input has no producer run and is incomplete",
-        )
-    producer = db.get(Run, producer_run_id)
-    if (
-        producer is None
-        or producer.project_id != run.project_id
-        or producer.conversation_id != run.conversation_id
-    ):
-        raise _refused(
-            "task_input_scope_mismatch",
-            "Artifact producer is outside the current conversation",
-        )
-    pre_io_binding_id = _task_input_binding_id(
-        db,
-        task_id=task.id,
-        plan_revision=plan_revision,
-        step_id=step_id,
-        artifact_id=artifact.id,
-        purpose=purpose,
-    )
-    if not bytes_verified:
-        # Catch a revocation in the admission-to-read window before touching
-        # artifact storage. A missing binding at both checks remains a valid
-        # first bind; a previously observed binding may not disappear.
-        before_read_binding_id = _task_input_binding_id(
+        if row.status != "ready":
+            raise _refused(
+                "task_input_unavailable", "The exact task input is not ready"
+            )
+        if actual != artifact:
+            raise _refused(
+                "task_input_digest_changed",
+                "Artifact metadata changed since it was read",
+            )
+        producer_run_id = row.originating_run_id
+        if producer_run_id is None:
+            raise _refused(
+                "task_input_producer_missing",
+                "The task input has no producer run and is incomplete",
+            )
+        producer = db.get(Run, producer_run_id)
+        if (
+            producer is None
+            or producer.project_id != run.project_id
+            or producer.conversation_id != run.conversation_id
+        ):
+            raise _refused(
+                "task_input_scope_mismatch",
+                "Artifact producer is outside the current conversation",
+            )
+        pre_io_binding_id = _task_input_binding_id(
             db,
             task_id=task.id,
             plan_revision=plan_revision,
@@ -446,24 +455,60 @@ def _bind_task_input(
             artifact_id=artifact.id,
             purpose=purpose,
         )
-        if (
-            pre_io_binding_id is not None
-            and before_read_binding_id != pre_io_binding_id
-        ):
-            raise _refused(
-                "task_input_authority_changed",
-                "The task input binding was revoked before its bytes were verified",
+        if not bytes_verified:
+            before_read_binding_id = _task_input_binding_id(
+                db,
+                task_id=task_id,
+                plan_revision=plan_revision,
+                step_id=step_id,
+                artifact_id=artifact.id,
+                purpose=purpose,
             )
-        _verify_artifact_bytes(row, artifact)
+            if (
+                pre_io_binding_id is not None
+                and before_read_binding_id != pre_io_binding_id
+            ):
+                raise _refused(
+                    "task_input_authority_changed",
+                    "The task input binding was revoked before its bytes were verified",
+                )
+            _verify_artifact_bytes(row, artifact)
+        if prepare_only:
+            return _BindingSnapshot(
+                run_id=run.id,
+                run_project_id=run.project_id,
+                run_conversation_id=run.conversation_id,
+                run_session_id=run.session_id,
+                task_run_id=task.run_id,
+                task_id=task.id,
+                task_project_id=task.project_id,
+                task_conversation_id=task.conversation_id,
+                session_identity=pre_io_session_identity,
+                plan_identity=pre_io_plan_identity,
+                producer_run_id=producer_run_id,
+                binding_id=pre_io_binding_id,
+                artifact=artifact,
+            )
+        run_project_id = run.project_id
+        run_conversation_id = run.conversation_id
+        expected_run_id = run.id
+        expected_task_run_id = task.run_id
+    else:
+        run_project_id = snapshot.run_project_id
+        run_conversation_id = snapshot.run_conversation_id
+        expected_run_id = snapshot.run_id
+        expected_task_run_id = snapshot.task_run_id
+        pre_io_session_identity = snapshot.session_identity
+        pre_io_plan_identity = snapshot.plan_identity
+        producer_run_id = snapshot.producer_run_id
+        pre_io_binding_id = snapshot.binding_id
+        artifact = snapshot.artifact
 
     # Recheck mutable authority after byte I/O; no database lock spans storage I/O.
     from ...runs.sessions.admission import SessionAdmissionError, lock_session_claim
 
     # The scope/session locks can be acquired incrementally. Even if admission
     # fails partway through, this transaction must not perform more storage I/O.
-    lock_transaction = db.get_transaction()
-    if lock_transaction is not None:
-        db.info["_task_input_locked_transaction"] = lock_transaction
     try:
         current_session, current_run, _ = lock_session_claim(db, claim=claim)
     except SessionAdmissionError as exc:
@@ -482,11 +527,20 @@ def _bind_task_input(
         )
     current_task = require_current_plan_step(
         db,
-        task=task,
+        task=db.get(TaskRecord, task_id),
         plan_revision=plan_revision,
         step_id=step_id,
         lock=True,
     )
+    if (
+        current_run.id != expected_run_id
+        or current_run.project_id != run_project_id
+        or current_run.conversation_id != run_conversation_id
+    ):
+        raise _refused(
+            "task_input_authority_changed",
+            "The active run changed while the input was being verified",
+        )
     current_plan = (
         db.query(TaskPlanRecord)
         .filter_by(task_id=current_task.id, revision=plan_revision)
@@ -496,7 +550,7 @@ def _bind_task_input(
     )
     current_binding = (
         db.query(TaskRunBinding)
-        .filter_by(run_id=current_run.id, task_id=current_task.id)
+        .filter_by(run_id=current_run.id, task_id=task_id)
         .populate_existing()
         .with_for_update()
         .first()
@@ -511,6 +565,7 @@ def _bind_task_input(
     )
     if (
         origin is None
+        or current_task.run_id != expected_task_run_id
         or origin.session_id != current_run.session_id
         or current_session.id != current_run.session_id
         or current_task.project_id != current_run.project_id
@@ -533,7 +588,7 @@ def _bind_task_input(
     existing = (
         db.query(TaskInputBinding)
         .filter_by(
-            task_id=task.id,
+            task_id=task_id,
             plan_revision=plan_revision,
             step_id=step_id,
             artifact_id=artifact.id,
@@ -558,12 +613,12 @@ def _bind_task_input(
         .first()
     )
     if (
-        current_run.project_id != run.project_id
-        or current_run.conversation_id != run.conversation_id
+        current_run.project_id != run_project_id
+        or current_run.conversation_id != run_conversation_id
         or current is None
         or current.status != "ready"
-        or current.project_id != run.project_id
-        or current.conversation_id != run.conversation_id
+        or current.project_id != run_project_id
+        or current.conversation_id != run_conversation_id
         or current.sha256 != artifact.sha256
         or current.size_bytes != artifact.size_bytes
         or current.media_type != artifact.media_type
@@ -610,7 +665,7 @@ def _bind_task_input(
     # assigning its artifact relationship can cascade it into the session.
     require_live_claim_at_db_clock(db, claim)
     binding = TaskInputBinding(
-        task_id=task.id,
+        task_id=task_id,
         plan_revision=plan_revision,
         plan_id=current_plan.id,
         plan_digest=current_plan.digest,
@@ -659,10 +714,11 @@ def bind_workspace_read_input(
             )
         except HTTPException as refused:
             code = refused.detail.get("error", {}).get("code")
-            if (
-                code == "task_input_workspace_read_not_found"
-                and db.query(ToolOperation.id).filter_by(id=operation_id).scalar()
-            ):
+            pending_operation = any(
+                isinstance(candidate, ToolOperation) and candidate.id == operation_id
+                for candidate in (*db.new, *db.identity_map.values())
+            )
+            if code == "task_input_workspace_read_not_found" and pending_operation:
                 raise _refused(
                     "task_input_workspace_read_uncommitted",
                     "The workspace-read operation is not committed",
@@ -683,7 +739,8 @@ def _bind_workspace_read_input(
     plan_revision: int,
     step_id: str,
     operation_id: uuid.UUID,
-) -> TaskInputBinding:
+    prepare_only: bool = False,
+) -> TaskInputBinding | _BindingSnapshot:
     """Bind only the exact artifact returned by a committed workspace read.
 
     The operation proves that the consumer read the artifact; it does not
@@ -762,7 +819,7 @@ def _bind_workspace_read_input(
         size_bytes=result.size_bytes,
         media_type=result.media_type,
     )
-    return bind_task_input(
+    return _bind_task_input(
         db,
         claim=claim,
         task_id=task_id,
@@ -770,6 +827,8 @@ def _bind_workspace_read_input(
         step_id=step_id,
         artifact=reference,
         purpose="data",
+        bytes_verified=False,
+        prepare_only=prepare_only,
     )
 
 
@@ -782,11 +841,11 @@ def bind_workspace_reads_for_step(
     step_id: str,
     selected_artifact_ids: tuple[uuid.UUID, ...],
 ) -> tuple[TaskInputBinding, ...]:
-    """Select step inputs and delegate each operation to the operation-level binder.
+    """Select and bind every step input in one owned transaction.
 
     This is the production step-level selector. It narrows committed read
-    operations to artifacts selected by the step, then delegates authoritative
-    operation resolution and binding to :func:`bind_workspace_read_input`.
+    operations to artifacts selected by the step, then resolves each operation
+    within one transaction.
     """
     if not selected_artifact_ids:
         return ()
@@ -794,8 +853,8 @@ def bind_workspace_reads_for_step(
         raise _refused(
             "task_input_selection_invalid", "Selected task input IDs must be unique"
         )
-    run = require_live_claim(db, claim, lock=False)
     with _independent_session(db) as committed_db:
+        run = require_live_claim(committed_db, claim, lock=False)
         operations = (
             committed_db.query(ToolOperation)
             .join(
@@ -836,38 +895,49 @@ def bind_workspace_reads_for_step(
                 "A selected task input has multiple committed workspace-read origins",
             )
     selected = tuple(candidates[0] for candidates in references)
-    # Preserve the selector's all-or-nothing refusal behavior before the
-    # operation-level public binder starts committing individual bindings.
     engine = db.get_bind()
     with _independent_session(db):
         pass
-    for _, reference in selected:
-        with Session(bind=engine, expire_on_commit=False) as preflight_db:
-            try:
-                _bind_task_input(
-                    preflight_db,
+    prepared = []
+    for operation_id, reference in sorted(selected, key=lambda item: item[1].id.int):
+        with Session(bind=engine, expire_on_commit=False) as prepare_db:
+            snapshot = _bind_workspace_read_input(
+                prepare_db,
+                claim=claim,
+                task_id=task_id,
+                plan_revision=plan_revision,
+                step_id=step_id,
+                operation_id=operation_id,
+                prepare_only=True,
+            )
+            prepared.append((reference, snapshot))
+    prepared_by_id = {reference.id: snapshot for reference, snapshot in prepared}
+    with Session(bind=engine, expire_on_commit=False) as owned_db:
+        try:
+            bound_by_artifact = {}
+            for _, reference in sorted(selected, key=lambda item: item[1].id.int):
+                bound_by_artifact[reference.id] = _bind_task_input(
+                    owned_db,
                     claim=claim,
                     task_id=task_id,
                     plan_revision=plan_revision,
                     step_id=step_id,
                     artifact=reference,
                     purpose="data",
-                    bytes_verified=False,
+                    bytes_verified=True,
+                    snapshot=prepared_by_id[reference.id],
                 )
-            finally:
-                preflight_db.rollback()
-    operation_ids = tuple(operation_id for operation_id, _ in selected)
-    return tuple(
-        bind_workspace_read_input(
-            db,
-            claim=claim,
-            task_id=task_id,
-            plan_revision=plan_revision,
-            step_id=step_id,
-            operation_id=operation_id,
-        )
-        for operation_id in operation_ids
-    )
+            bindings = tuple(
+                bound_by_artifact[reference.id] for _, reference in selected
+            )
+            from ...execution.admission import require_live_claim_at_db_clock
+
+            require_live_claim_at_db_clock(owned_db, claim)
+            owned_db.commit()
+            return bindings
+        except Exception:
+            owned_db.rollback()
+            raise
 
 
 def _workspace_read_reference(operation: ToolOperation) -> ArtifactRef:

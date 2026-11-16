@@ -138,6 +138,10 @@ def test_prior_run_workspace_read_can_bind_exact_file(tmp_path, monkeypatch):
         assert binding.artifact_sha256 == ref.sha256
         assert binding.producer_run_id == producer.id
         assert binding.artifact == ref
+        with lane.context().session_factory() as fresh:
+            persisted_binding = fresh.get(TaskInputBinding, binding.id)
+            assert persisted_binding is not None
+            assert persisted_binding.artifact == ref
         plan_row = (
             lane.db.query(TaskPlanRecord).filter_by(task_id=task.id, revision=1).one()
         )
@@ -235,6 +239,7 @@ def test_changed_artifact_producer_refuses_binding_replay(tmp_path, monkeypatch)
             purpose="data",
         )
         lane.db.commit()
+        binding = lane.db.get(TaskInputBinding, binding.id)
         artifact.originating_run_id = replacement_producer.id
         lane.db.commit()
 
@@ -319,6 +324,7 @@ def test_replay_refuses_persisted_null_producer(tmp_path, monkeypatch):
             purpose="data",
         )
         lane.db.commit()
+        binding = lane.db.get(TaskInputBinding, binding.id)
         legacy_values = {
             column.key: getattr(binding, column.key)
             for column in TaskInputBinding.__table__.columns
@@ -424,7 +430,10 @@ def test_deleting_input_producer_invalidates_binding_authority(tmp_path, monkeyp
         event.listen(engine, "checkout", set_sqlite_foreign_keys)
         event.listen(engine, "checkin", clear_sqlite_foreign_keys)
         lane.db.connection().exec_driver_sql("PRAGMA foreign_keys=ON")
-        assert lane.db.connection().exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        assert (
+            lane.db.connection().exec_driver_sql("PRAGMA foreign_keys").scalar_one()
+            == 1
+        )
         producer = _prior_run(lane)
         producer_id = producer.id
         replacement = _prior_run(lane)
@@ -460,16 +469,21 @@ def test_deleting_input_producer_invalidates_binding_authority(tmp_path, monkeyp
                 .values(producer_run_id=replacement.id)
             )
 
-        fk_rows = lane.db.connection().exec_driver_sql(
-            "PRAGMA foreign_key_list(task_input_bindings)"
-        ).all()
+        fk_rows = (
+            lane.db.connection()
+            .exec_driver_sql("PRAGMA foreign_key_list(task_input_bindings)")
+            .all()
+        )
         assert any(
             row[2] == "runs"
             and row[3] == "producer_run_id"
             and row[6].upper() == "SET NULL"
             for row in fk_rows
         )
-        assert lane.db.connection().exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        assert (
+            lane.db.connection().exec_driver_sql("PRAGMA foreign_keys").scalar_one()
+            == 1
+        )
         lane.db.delete(producer)
         lane.db.commit()
         assert lane.db.get(Run, producer_id) is None
@@ -774,7 +788,7 @@ def test_binding_rechecks_database_lease_after_artifact_io(tmp_path, monkeypatch
         lane.db.close()
 
 
-def test_failed_session_lock_marks_transaction_until_rollback(tmp_path, monkeypatch):
+def test_failed_session_lock_does_not_poison_caller_transaction(tmp_path, monkeypatch):
     from src.openship.runs.sessions import admission as session_admission
     from src.openship.runs.sessions.admission import SessionAdmissionError
     from src.openship.runs.tasks import inputs
@@ -782,7 +796,9 @@ def test_failed_session_lock_marks_transaction_until_rollback(tmp_path, monkeypa
     lane = Lane(tmp_path)
     try:
         task = _v6_task(lane, monkeypatch)
+        persisted_title = lane.conversation.title
         artifact = lane.store_artifact(b"candidate")
+        lane.conversation.title = "caller-owned uncommitted edit"
         ref = ArtifactRef(
             id=artifact.id,
             sha256=artifact.sha256,
@@ -818,23 +834,14 @@ def test_failed_session_lock_marks_transaction_until_rollback(tmp_path, monkeypa
                 purpose="data",
             )
         assert first.value.detail["error"]["code"] == "task_input_authority_changed"
-
-        with pytest.raises(HTTPException) as retry:
-            bind_task_input(
-                lane.db,
-                claim=lane.claim,
-                task_id=task.id,
-                plan_revision=1,
-                step_id="analyze",
-                artifact=ref,
-                purpose="data",
+        assert lane.conversation.title == "caller-owned uncommitted edit"
+        assert lane.db.is_modified(lane.conversation)
+        with lane.context().session_factory() as fresh:
+            assert (
+                fresh.get(Conversation, lane.conversation.id).title == persisted_title
             )
-        assert retry.value.detail["error"]["code"] == (
-            "task_input_transaction_commit_required"
-        )
-        assert verify_calls == [artifact.id]
 
-        lane.db.rollback()
+        assert verify_calls == [artifact.id]
         monkeypatch.setattr(session_admission, "lock_session_claim", real_lock)
         bind_task_input(
             lane.db,
@@ -846,13 +853,13 @@ def test_failed_session_lock_marks_transaction_until_rollback(tmp_path, monkeypa
             purpose="data",
         )
         assert verify_calls == [artifact.id, artifact.id]
+        assert lane.conversation.title == "caller-owned uncommitted edit"
+        assert lane.db.is_modified(lane.conversation)
     finally:
         lane.db.close()
 
 
-def test_repeated_bind_in_locked_transaction_refuses_before_storage_io(
-    tmp_path, monkeypatch
-):
+def test_repeated_direct_bind_uses_owned_transactions(tmp_path, monkeypatch):
     from src.openship.runs.tasks import inputs
 
     lane = Lane(tmp_path)
@@ -883,26 +890,21 @@ def test_repeated_bind_in_locked_transaction_refuses_before_storage_io(
             purpose="data",
         )
 
-        with pytest.raises(HTTPException) as refused:
-            bind_task_input(
-                lane.db,
-                claim=lane.claim,
-                task_id=task.id,
-                plan_revision=1,
-                step_id="analyze",
-                artifact=ArtifactRef(
-                    id=second.id,
-                    sha256=second.sha256,
-                    size_bytes=second.size_bytes,
-                    media_type=second.media_type,
-                ),
-                purpose="data",
-            )
-
-        assert refused.value.detail["error"]["code"] == (
-            "task_input_transaction_commit_required"
+        bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ArtifactRef(
+                id=second.id,
+                sha256=second.sha256,
+                size_bytes=second.size_bytes,
+                media_type=second.media_type,
+            ),
+            purpose="data",
         )
-        assert verified == [first.id]
+        assert verified == [first.id, second.id]
     finally:
         lane.db.close()
 
@@ -997,21 +999,33 @@ def test_sandbox_stages_only_the_bytes_from_the_current_task_binding(
         source = lane.store_artifact(b"approved source")
         candidate = lane.store_artifact(b"exact approved input")
         ref = ArtifactRef(
-            id=candidate.id, sha256=candidate.sha256, size_bytes=candidate.size_bytes,
+            id=candidate.id,
+            sha256=candidate.sha256,
+            size_bytes=candidate.size_bytes,
             media_type=candidate.media_type,
         )
         bind_task_input(
-            lane.db, claim=lane.claim, task_id=task.id, plan_revision=1,
-            step_id="analyze", artifact=ref, purpose="data",
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ref,
+            purpose="data",
         )
         pin = resolve_operation_input_pins(
-            lane.db, claim=lane.claim, task_id=task.id, step_id="analyze",
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            step_id="analyze",
             artifacts=(ref,),
         )[0]
         request = SimpleNamespace(
             root_run_id=lane.run.id,
             source=ArtifactRef(
-                id=source.id, sha256=source.sha256, size_bytes=source.size_bytes,
+                id=source.id,
+                sha256=source.sha256,
+                size_bytes=source.size_bytes,
                 media_type=source.media_type,
             ),
             inputs=(SimpleNamespace(alias="data", artifact=ref),),
@@ -1024,9 +1038,13 @@ def test_sandbox_stages_only_the_bytes_from_the_current_task_binding(
 
         assert prepared.inputs == {"data": b"exact approved input"}
         assert pin.artifact == ref
-        assert pin.binding_id == lane.db.query(TaskInputBinding).filter_by(
-            task_id=task.id, artifact_id=candidate.id
-        ).one().id
+        assert (
+            pin.binding_id
+            == lane.db.query(TaskInputBinding)
+            .filter_by(task_id=task.id, artifact_id=candidate.id)
+            .one()
+            .id
+        )
     finally:
         lane.db.close()
 
@@ -1042,15 +1060,25 @@ def test_sandbox_refuses_a_revoked_binding_before_reading_input_bytes(
         source = lane.store_artifact(b"approved source")
         candidate = lane.store_artifact(b"exact approved input")
         ref = ArtifactRef(
-            id=candidate.id, sha256=candidate.sha256, size_bytes=candidate.size_bytes,
+            id=candidate.id,
+            sha256=candidate.sha256,
+            size_bytes=candidate.size_bytes,
             media_type="text/plain",
         )
         binding = bind_task_input(
-            lane.db, claim=lane.claim, task_id=task.id, plan_revision=1,
-            step_id="analyze", artifact=ref, purpose="data",
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=ref,
+            purpose="data",
         )
         pin = resolve_operation_input_pins(
-            lane.db, claim=lane.claim, task_id=task.id, step_id="analyze",
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            step_id="analyze",
             artifacts=(ref,),
         )[0]
         lane.db.delete(binding)
@@ -1058,7 +1086,9 @@ def test_sandbox_refuses_a_revoked_binding_before_reading_input_bytes(
         request = SimpleNamespace(
             root_run_id=lane.run.id,
             source=ArtifactRef(
-                id=source.id, sha256=source.sha256, size_bytes=source.size_bytes,
+                id=source.id,
+                sha256=source.sha256,
+                size_bytes=source.size_bytes,
                 media_type="text/plain",
             ),
             inputs=(SimpleNamespace(alias="data", artifact=ref),),
@@ -1073,7 +1103,9 @@ def test_sandbox_refuses_a_revoked_binding_before_reading_input_bytes(
 
         monkeypatch.setattr(lane.store, "open_verified", record_read)
         with pytest.raises(ToolPublicationError) as refused:
-            prepare_execution(lane.db, claim=lane.claim, request=request, store=lane.store)
+            prepare_execution(
+                lane.db, claim=lane.claim, request=request, store=lane.store
+            )
 
         assert refused.value.code == "task_input_binding_revoked"
         assert candidate.id not in reads
@@ -1647,6 +1679,7 @@ def test_persisted_authority_pins_cannot_be_mutated(tmp_path, monkeypatch):
             purpose="data",
         )
         lane.db.commit()
+        binding = lane.db.get(TaskInputBinding, binding.id)
         with pytest.raises(
             IntegrityError, match="task input authority pins are immutable"
         ):
@@ -1708,7 +1741,10 @@ def test_complete_binding_identity_cannot_be_mutated(
             purpose="data",
         )
         lane.db.commit()
-        with pytest.raises(IntegrityError, match="task input authority pins are immutable"):
+        binding = lane.db.get(TaskInputBinding, binding.id)
+        with pytest.raises(
+            IntegrityError, match="task input authority pins are immutable"
+        ):
             setattr(binding, field, changed)
             lane.db.flush()
         lane.db.rollback()

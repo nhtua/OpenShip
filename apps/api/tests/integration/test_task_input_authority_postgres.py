@@ -116,6 +116,108 @@ def authority_pg(tmp_path, monkeypatch):
 
 
 @pytest.mark.postgres
+def test_direct_bind_commits_away_from_caller_state(
+    authority_pg, tmp_path, monkeypatch
+):
+    factory, _engine = authority_pg
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
+    lane = Lane(tmp_path, session_factory=factory)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        first = lane.store_artifact(b"direct binding success")
+        refused_artifact = lane.store_artifact(b"direct binding refusal")
+        first.originating_run_id = producer.id
+        refused_artifact.originating_run_id = producer.id
+        lane.db.commit()
+        original_title = lane.conversation.title
+        lane.conversation.title = "caller-owned pending edit"
+
+        def reference(artifact):
+            return ArtifactRef(
+                id=artifact.id,
+                sha256=artifact.sha256,
+                size_bytes=artifact.size_bytes,
+                media_type=artifact.media_type,
+            )
+
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=reference(first),
+            purpose="data",
+        )
+        with factory() as fresh:
+            persisted = fresh.get(TaskInputBinding, binding.id)
+            assert persisted is not None
+            assert persisted.artifact == reference(first)
+            assert persisted.task_id == task.id
+            assert persisted.plan_revision == 1
+            assert persisted.plan_id is not None
+            assert persisted.plan_digest == task.digest
+            pinned_session = fresh.get(ConversationSession, persisted.session_id)
+            assert pinned_session is not None
+            assert persisted.session_epoch == pinned_session.epoch
+            assert persisted.producer_run_id == producer.id
+            assert persisted.artifact_sha256 == reference(first).sha256
+            assert persisted.artifact_size_bytes == reference(first).size_bytes
+            assert persisted.artifact_media_type == reference(first).media_type
+            assert fresh.get(type(lane.conversation), lane.conversation.id).title == (
+                original_title
+            )
+        assert lane.conversation.title == "caller-owned pending edit"
+        assert lane.db.is_modified(lane.conversation)
+
+        inputs = __import__(
+            "src.openship.runs.tasks.inputs", fromlist=["_verify_artifact_bytes"]
+        )
+        verify_bytes = inputs._verify_artifact_bytes
+
+        def change_plan_after_bytes(row, artifact_ref):
+            verify_bytes(row, artifact_ref)
+            with factory.begin() as concurrent:
+                concurrent.execute(
+                    text("UPDATE task_records SET digest=:digest WHERE id=:id"),
+                    {"id": task.id, "digest": "f" * 64},
+                )
+
+        monkeypatch.setattr(inputs, "_verify_artifact_bytes", change_plan_after_bytes)
+        with pytest.raises(HTTPException) as refused:
+            bind_task_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                artifact=reference(refused_artifact),
+                purpose="data",
+            )
+        assert refused.value.detail["error"]["code"] in {
+            "task_input_authority_changed",
+            "task_input_step_unapproved",
+        }
+        with factory() as fresh:
+            assert (
+                fresh.query(TaskInputBinding)
+                .filter_by(task_id=task.id, artifact_id=refused_artifact.id)
+                .count()
+                == 0
+            )
+            assert fresh.get(type(lane.conversation), lane.conversation.id).title == (
+                original_title
+            )
+        assert lane.db.is_active
+        assert lane.conversation.title == "caller-owned pending edit"
+        assert lane.db.is_modified(lane.conversation)
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.postgres
 def test_plan_change_during_artifact_io_refuses_without_binding(
     authority_pg, tmp_path, monkeypatch
 ):
@@ -1046,7 +1148,7 @@ def test_owned_workspace_binding_rechecks_expired_lease_before_commit(
         original_bind = inputs_module._bind_workspace_read_input
 
         def insert_then_wait(db, **_kwargs):
-            binding = bind_task_input(
+            binding = inputs_module._bind_task_input(
                 db,
                 claim=lane.claim,
                 task_id=task.id,
@@ -1054,6 +1156,7 @@ def test_owned_workspace_binding_rechecks_expired_lease_before_commit(
                 step_id="analyze",
                 artifact=ref,
                 purpose="data",
+                bytes_verified=False,
             )
             time.sleep(1.2)
             return binding
