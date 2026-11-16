@@ -55,6 +55,93 @@ def _drop_owned_schema(engine, schema: str, *, created: bool) -> None:
             connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
 
 
+def _run_bounded_workers(
+    worker_ids,
+    worker,
+    finished,
+    *,
+    cancel,
+    timeout=20,
+    start_thread=None,
+    on_unterminated=None,
+):
+    """Start workers and prove thread/session exit before returning or raising."""
+    threads = [
+        threading.Thread(target=worker, args=(worker_id,), daemon=False)
+        for worker_id in worker_ids
+    ]
+    start = start_thread or (lambda thread: thread.start())
+    started = []
+    try:
+        for thread in threads:
+            start(thread)
+            if thread.ident is not None:
+                started.append(thread)
+        if not finished.wait(timeout=timeout):
+            raise TimeoutError(f"workers did not finish within {timeout} seconds")
+    except BaseException as original_error:
+        started = [thread for thread in threads if thread.ident is not None]
+        cancellation_error = None
+        try:
+            cancel()
+        except BaseException as error:  # noqa: BLE001
+            cancellation_error = error
+        for thread in started:
+            thread.join(timeout=12)
+        survivors = [thread for thread in started if thread.is_alive()]
+        if survivors:
+            blocker = (
+                on_unterminated(survivors) if on_unterminated is not None else None
+            )
+            names = ", ".join(thread.name for thread in survivors)
+            detail = f"{names}; {blocker}" if blocker else names
+            failure = RuntimeError(
+                "could not safely terminate owned workers before schema teardown: "
+                f"{detail}"
+            )
+            if cancellation_error is not None:
+                failure.add_note(
+                    f"owned-worker cancellation also failed: {cancellation_error!r}"
+                )
+            raise failure from original_error
+        if cancellation_error is not None:
+            original_error.add_note(
+                f"owned-worker cancellation also failed: {cancellation_error!r}"
+            )
+        raise
+
+    for thread in started:
+        thread.join(timeout=12)
+    survivors = [thread for thread in started if thread.is_alive()]
+    if survivors:
+        cancellation_error = None
+        try:
+            cancel()
+        except BaseException as error:  # noqa: BLE001
+            cancellation_error = error
+        for thread in survivors:
+            thread.join(timeout=12)
+        survivors = [thread for thread in started if thread.is_alive()]
+        if survivors:
+            blocker = (
+                on_unterminated(survivors) if on_unterminated is not None else None
+            )
+            names = ", ".join(thread.name for thread in survivors)
+            detail = f"{names}; {blocker}" if blocker else names
+            failure = RuntimeError(
+                "could not safely terminate owned workers before schema teardown: "
+                f"{detail}"
+            )
+            if cancellation_error is not None:
+                raise failure from cancellation_error
+            raise failure
+        if cancellation_error is not None:
+            raise RuntimeError(
+                "owned-worker cancellation failed after worker completion"
+            ) from cancellation_error
+    return threads
+
+
 @pytest.fixture
 def authority_pg(tmp_path, monkeypatch):
     service_url = os.environ.get("TEST_POSTGRES_URL")
@@ -114,10 +201,110 @@ def authority_pg(tmp_path, monkeypatch):
         yield sessionmaker(bind=lane_engine, expire_on_commit=False), lane_engine
     finally:
         settings.database_url = old_database_url
-        if lane_engine is not None:
+        cleanup_safe = lane_engine is None or getattr(
+            lane_engine, "_q3_worker_schema_cleanup_safe", True
+        )
+        if lane_engine is not None and cleanup_safe:
             lane_engine.dispose()
-        _drop_owned_schema(admin, schema, created=created)
+        if cleanup_safe:
+            _drop_owned_schema(admin, schema, created=created)
         admin.dispose()
+
+
+def test_worker_start_failure_waits_for_owned_session_exit():
+    barrier = threading.Barrier(2)
+    finished = threading.Event()
+    session_exits = []
+    worker_errors = []
+    threads = []
+    start_count = 0
+    exit_lock = threading.Lock()
+
+    @contextmanager
+    def owned_session():
+        try:
+            yield
+        finally:
+            with exit_lock:
+                session_exits.append(True)
+                finished.set()
+
+    def worker(_worker_id):
+        try:
+            with owned_session():
+                barrier.wait(timeout=2)
+        except BaseException as error:  # noqa: BLE001
+            worker_errors.append(error)
+
+    def start_thread(thread):
+        nonlocal start_count
+        threads.append(thread)
+        start_count += 1
+        if start_count == 2:
+            raise RuntimeError("injected second worker start failure")
+        thread.start()
+
+    with pytest.raises(RuntimeError, match="injected second worker start failure"):
+        _run_bounded_workers(
+            ("worker-a", "worker-b"),
+            worker,
+            finished,
+            cancel=barrier.abort,
+            start_thread=start_thread,
+        )
+
+    assert len(session_exits) == 1
+    assert len(worker_errors) == 1
+    assert isinstance(worker_errors[0], threading.BrokenBarrierError)
+    assert len(threads) == 2
+    assert all(not thread.daemon for thread in threads)
+    assert all(not thread.is_alive() for thread in threads)
+
+
+def test_worker_timeout_cancels_and_joins_before_returning():
+    entered = threading.Event()
+    release = threading.Event()
+    session_exited = threading.Event()
+    finished = threading.Event()
+    threads = []
+
+    @contextmanager
+    def owned_session():
+        try:
+            yield
+        finally:
+            session_exited.set()
+
+    def worker(_worker_id):
+        try:
+            with owned_session():
+                entered.set()
+                release.wait(timeout=5)
+        finally:
+            finished.set()
+
+    def cancel_owned_worker():
+        release.set()
+
+    def start_thread(thread):
+        threads.append(thread)
+        thread.start()
+
+    with pytest.raises(TimeoutError, match="workers did not finish"):
+        _run_bounded_workers(
+            ("worker-a",),
+            worker,
+            finished,
+            cancel=cancel_owned_worker,
+            timeout=0.01,
+            start_thread=start_thread,
+        )
+
+    assert entered.is_set()
+    assert session_exited.is_set()
+    assert len(threads) == 1
+    assert not threads[0].daemon
+    assert not threads[0].is_alive()
 
 
 @pytest.mark.postgres
@@ -169,15 +356,26 @@ def test_competing_queue_workers_have_one_persisted_session_owner(
         finished = threading.Event()
         outcomes = []
         failures = []
+        active_backends = {}
         outcome_lock = threading.Lock()
+        application_prefix = f"q3a-{uuid.uuid4().hex}"
 
         def worker(worker_id):
+            backend = None
             try:
                 with factory() as db:
                     db.execute(text("SET statement_timeout = '10000ms'"))
+                    application_name = f"{application_prefix}-{worker_id}"
+                    db.execute(
+                        text("SELECT set_config('application_name', :name, false)"),
+                        {"name": application_name},
+                    )
                     backend_pid = db.execute(
                         text("SELECT pg_backend_pid()")
                     ).scalar_one()
+                    backend = (backend_pid, application_name)
+                    with outcome_lock:
+                        active_backends[backend_pid] = application_name
                     barrier.wait(timeout=10)
                     decision = claim_run(
                         db,
@@ -197,28 +395,50 @@ def test_competing_queue_workers_have_one_persisted_session_owner(
                 except threading.BrokenBarrierError:
                     pass
             finally:
+                if backend is not None:
+                    with outcome_lock:
+                        active_backends.pop(backend[0], None)
                 if len(outcomes) + len(failures) == 2:
                     finished.set()
 
-        workers = [
-            threading.Thread(target=worker, args=(worker_id,), daemon=True)
-            for worker_id in ("q3a-worker-a", "q3a-worker-b")
-        ]
-        try:
-            for thread in workers:
-                thread.start()
-            assert finished.wait(timeout=20), (
-                "claim workers did not finish before deadline"
-            )
-        finally:
+        def cancel_owned_workers():
             if not finished.is_set():
                 barrier.abort()
-            for thread in workers:
-                if thread.ident is not None:
-                    thread.join(timeout=12)
-        assert not any(thread.is_alive() for thread in workers), (
-            "claim worker did not join before its database statement deadline"
+            with outcome_lock:
+                owned_backends = tuple(active_backends.items())
+            if owned_backends:
+                with _engine.connect() as cancel_db:
+                    cancel_db.execute(text("SET statement_timeout = '5000ms'"))
+                    for backend_pid, application_name in owned_backends:
+                        cancel_db.execute(
+                            text(
+                                "SELECT pg_cancel_backend(activity.pid) "
+                                "FROM pg_stat_activity AS activity "
+                                "WHERE activity.pid=:pid "
+                                "AND activity.application_name=:application_name"
+                            ),
+                            {
+                                "pid": backend_pid,
+                                "application_name": application_name,
+                            },
+                        )
+
+        def quarantine_schema_if_workers_survive(_survivors):
+            _engine._q3_worker_schema_cleanup_safe = False
+            with outcome_lock:
+                owned_pids = tuple(active_backends)
+            return f"active owned PostgreSQL backend PIDs={owned_pids}"
+
+        workers = _run_bounded_workers(
+            ("q3a-worker-a", "q3a-worker-b"),
+            worker,
+            finished,
+            cancel=cancel_owned_workers,
+            timeout=20,
+            on_unterminated=quarantine_schema_if_workers_survive,
         )
+        assert not any(thread.is_alive() for thread in workers)
+        assert all(not thread.daemon for thread in workers)
         assert not failures, [repr(error) for error in failures]
         assert len(outcomes) == 2
         assert len({pid for _, pid, _ in outcomes}) == 2
@@ -253,6 +473,19 @@ def test_competing_queue_workers_have_one_persisted_session_owner(
             assert persisted_job.fence == winner.claim.fence
             assert persisted_job.owner_id == winner_id
             assert persisted_job.lease_until is not None
+            persisted_lease = persisted_job.lease_until
+            expected_lease = winner.claim.lease_until
+            persisted_lease_utc = (
+                persisted_lease.replace(tzinfo=UTC)
+                if persisted_lease.tzinfo is None
+                else persisted_lease.astimezone(UTC)
+            )
+            expected_lease_utc = (
+                expected_lease.replace(tzinfo=UTC)
+                if expected_lease.tzinfo is None
+                else expected_lease.astimezone(UTC)
+            )
+            assert persisted_lease_utc == expected_lease_utc
             assert persisted_session.owner_run_id == run.id
             assert persisted_session.owner_fence == winner.claim.fence
             assert persisted_session.status == "active"

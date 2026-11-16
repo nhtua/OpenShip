@@ -2,11 +2,13 @@
 
 ## Status and scope
 
-Q3A's one competing-claim race is qualified by this focused PostgreSQL test.
-This does not complete Q3: in-flight binding takeover (Q3B) and task/plan
-lock-wait lease expiry (Q3C) remain open. No production source or coordinator
-document was changed. The previous Q3 report-only commit is `a882135`; it did
-not complete Q3A.
+The competing-claim race and its failure-cleanup assertions have been run
+against the current implementation. Results are recorded for independent
+review; **Q3A acceptance is pending**. This does not complete Q3: in-flight
+binding takeover (Q3B) and task/plan lock-wait lease expiry (Q3C) remain open.
+No production source or coordinator document was changed. The previous Q3
+report-only commit is `a882135`; the initial Q3A test/report commit is
+`2c17276`.
 
 ## Test lifecycle and assertions
 
@@ -20,12 +22,27 @@ epoch. Normal schema constraints remain enabled.
 Two workers use distinct IDs and their own SQLAlchemy sessions. Each obtains and
 records its actual `pg_backend_pid()`, then meets a bounded two-party barrier
 immediately before production `claim_run`. A 10-second database statement
-timeout, barrier timeout, completion event, and thread joins bound contention
-and cleanup. Assertions require distinct backend PIDs, exactly one
+timeout, barrier timeout, completion event, and thread joins bound contention.
+Workers are non-daemon and own their sessions. On timeout or partial thread
+start failure, cleanup aborts the barrier, requests cancellation only for
+recorded still-open worker backend PIDs with the test's unique application
+names, then joins every started worker. The orchestration rethrows the original
+failure only after worker thread exit/session closure is established. If an
+owned worker still cannot be joined, the fixture is marked to preserve its
+engine and UUID schema rather than dispose/drop them under a live worker; the
+test raises a cleanup-blocker error.
+
+Two deterministic orchestration tests inject a second-thread start failure and
+a completion timeout. They assert the session context exits and every started
+thread is dead before the helper propagates the original error. These tests do
+not mock `claim_run` in the PostgreSQL race.
+
+Assertions require distinct backend PIDs, exactly one
 `claimed` result, exactly one `defer` result with no code and no claim, and
 fresh-session persisted run status/fence, job owner/fence/lease, and session
 owner/fence all matching the winning worker. The loser has no second claim
-token.
+token. The persisted job lease is compared to the winning claim lease after
+explicit UTC normalization; non-nullness alone is not treated as a match.
 
 ## Verification
 
@@ -38,7 +55,10 @@ run. The authorized PostgreSQL endpoint was supplied only through
   — **3 passed**. The three parameter executions each used a newly created
   UUID-owned schema.
 - `TEST_POSTGRES_URL=<authorized disposable endpoint> uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/integration/test_task_input_authority_postgres.py`
-  — **19 passed**.
+  — **21 passed**.
+- `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/integration/test_task_input_authority_postgres.py::test_worker_start_failure_waits_for_owned_session_exit tests/integration/test_task_input_authority_postgres.py::test_worker_timeout_cancels_and_joins_before_returning`
+  — **2 passed**. The injected partial-start and timeout paths each verified
+  session exit and thread death before propagating their original error.
 - `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_session_admission.py`
   — **32 passed**.
 - `uv run ruff check tests/integration/test_task_input_authority_postgres.py`,
@@ -46,9 +66,15 @@ run. The authorized PostgreSQL endpoint was supplied only through
   and `git diff --check` — passed.
 - Safe full-lane command:
   `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
-  — **2,565 passed, 2 skipped**; all eight shards exited successfully.
+  — initial Q3A run: **2,565 passed, 2 skipped**; this cleanup fix-round run:
+  **2,567 passed, 2 skipped**. All eight shards exited successfully in both.
+- Previous Q3A commit hook command:
+  `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' git commit --file '/tmp/openship-task-8e-q3a-commit-message.txt'`
+  — file-based message had a fresh `rayloc scan` with **0 findings** immediately
+  before use; **API Ruff Lint passed, API Unit Tests passed, staged Rayloc secret
+  scan passed**; hooks for unrelated paths reported no files to check.
 
 The successful pytest commands emitted the existing SQLAlchemy
 `declarative_base()` deprecation warning. No production behavior failure was
-observed. These results qualify only Q3A; they do not establish Q3, overall 8E,
-or 8F/gateway acceptance.
+observed. Independent re-review remains necessary. No Q3, overall 8E, or
+8F/gateway acceptance is claimed.
