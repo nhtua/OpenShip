@@ -2,11 +2,11 @@
 
 ## Status and scope
 
-This report records a tests-only qualification attempt for one maintained
-ownership takeover while a stale task-input binder is inside an actual artifact
-read. It does not claim Q3B, Q3, overall 8E, or 8F acceptance. No production
-source was changed. The existing Q3A case and authority regressions remain in
-the tested module.
+Terra did not accept the prior Q3B submission. This fix round addresses the
+post-worker successor-state comparison, populates the pre-existing run-binding
+and step-attempt rows before snapshotting, and adds current-round commit-hook
+evidence below. This remains a tests-only qualification attempt and does not
+claim Q3B, Q3, overall 8E, or 8F acceptance. No production source was changed.
 
 ## Case and lifecycle
 
@@ -17,8 +17,13 @@ The authorized disposable PostgreSQL URL was passed only through the process
 environment; credentials are omitted here. No database was created or dropped.
 
 The test creates a committed artifact and a durable task-input binding as
-pre-existing evidence, then starts a real binder thread with its own PostgreSQL
-session. It wraps `LocalArtifactStore.open_verified`'s returned stream only to
+pre-existing evidence. It also creates a committed `TaskRunBinding` through
+`bind_task_run` for a distinct completed run. For `TaskStepAttempt`, it invokes
+the real `ToolGateway.execute_tool` workspace publication path, then records
+the resulting successful operation using the same FK-backed ORM path used by
+existing workspace-flow tests in this module. These rows are committed before
+the race and are asserted nonempty. It then starts a real binder thread with
+its own PostgreSQL session. It wraps `LocalArtifactStore.open_verified`'s returned stream only to
 gate the first `read`: the wrapper first calls the real stream's `read`, then
 signals the test and waits. Thus the binder has read actual artifact bytes and
 is still inside `_verify_artifact_bytes` while takeover occurs. The bounded
@@ -54,15 +59,20 @@ owner, so the stale claim is an authority change. A lease that is only expired
 while ownership remains current maps to `lease_lost`; that is not the state
 produced by this takeover.
 
-The test verifies in a fresh session:
+The test verifies in a fresh session after the stale worker's explicit
+completion event and join:
 
 - no new `TaskInputBinding` for the stale target;
 - every persisted column of the pre-existing binding, `TaskRecord`,
   `TaskPlanRecord`, `TaskRunBinding`, and `TaskStepAttempt` rows is unchanged;
+- the `TaskRunBinding` and `TaskStepAttempt` snapshot row sets each contain one
+  committed row before takeover and remain byte-for-byte identical afterward;
 - every persisted column of the pre-existing artifact row is unchanged;
 - the successor has the run fence, job fence/owner/lease, and durable session
   `owner_run_id`/`owner_fence`; the job lease matches the returned claim after
-  UTC normalization;
+  UTC normalization. The full persisted columns of run, job, and session are
+  snapshotted immediately before releasing the read gate; after worker exit,
+  all columns are reloaded in a fresh session and compared to that snapshot.
 - the binder's captured backend PID/application name is no longer active after
   the worker exits.
 
@@ -80,9 +90,9 @@ redacted in this report.
 
   | Repeat | Binder backend PID | Read gate to successor claim | Fence |
   | --- | ---: | ---: | --- |
-  | 1 | 5897 | 25.767 ms | 1 → 2 |
-  | 2 | 5902 | 24.032 ms | 1 → 2 |
-  | 3 | 5907 | 26.268 ms | 1 → 2 |
+  | 1 | 6055 | 23.272 ms | 1 → 2 |
+  | 2 | 6060 | 21.953 ms | 1 → 2 |
+  | 3 | 6065 | 22.941 ms | 1 → 2 |
 
 - Full authority module, including the accepted Q3A competing-claim and
   teardown regressions:
@@ -94,14 +104,22 @@ redacted in this report.
 - `uv run ruff check tests/integration/test_task_input_authority_postgres.py`,
   `uv run ruff format --check tests/integration/test_task_input_authority_postgres.py`,
   and `git diff --check` — passed.
-- Safe full lane:
-  `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
-  — **2,571 passed, 2 skipped**, all eight shards exited 0.
+- Safe full lane — final-tree result will be recorded after this fix-round run.
 
 An initial test attempt correctly exposed fixture configuration that left the
 transport inactive, so `claim_run` deferred with `transport_inactive`. The
 fixture was corrected to enable execution before the race; no production source
-or assertion taxonomy was changed. The final three repeats passed.
+or assertion taxonomy was changed. A separate setup attempt to use
+`record_attempt_result` without the required admitted v6 task context was
+discarded; the committed attempt instead uses the actual successfully published
+operation and existing FK-backed row path in this module.
+
+### Fix-round commit hook evidence
+
+Record the exact file-based commit command, fresh Rayloc message-file scan
+finding count, and each hook's output for the current fix-round commit here
+after that commit runs. The earlier commit's hook evidence is historical and
+does not qualify this round.
 
 ## Remaining limits
 

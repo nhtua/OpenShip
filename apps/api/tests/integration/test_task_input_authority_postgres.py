@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import subprocess
@@ -21,13 +22,18 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from src.openship.artifacts.contracts import ArtifactRef
+from src.openship.capabilities.catalog import list_capability_manifests
+from src.openship.capabilities.contracts import CapabilityRef, ExecutionConfig
 from src.openship.config import settings
+from src.openship.execution.gateway import ToolGateway
 from src.openship.execution.publication import ToolPublicationError
 from src.openship.messaging.models import MessageTransportState
 from src.openship.messaging.outbox import enqueue_run
+from src.openship.providers.control import InvocationControl
 from src.openship.runs.models import Run, RunJob
 from src.openship.runs.queue import claim_run, reconcile_expired
 from src.openship.runs.sessions.models import ConversationSession
+from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
 from src.openship.runs.tasks.inputs import bind_task_input
 from src.openship.runs.tasks.models import (
     TaskInputBinding,
@@ -1416,6 +1422,33 @@ def test_maintained_takeover_during_artifact_read_fences_stale_binder(
         stale_artifact = lane.store_artifact(b"stale binder target" * 4096)
         committed_artifact.originating_run_id = producer.id
         stale_artifact.originating_run_id = producer.id
+        read_manifest = next(
+            item
+            for item in list_capability_manifests()
+            if item.id == "workspace_read_file"
+        )
+        read_ref = CapabilityRef(
+            id=read_manifest.id,
+            version=read_manifest.version,
+            manifest_digest=read_manifest.manifest_digest,
+        )
+        plan_row = lane.db.query(TaskPlanRecord).filter_by(task_id=task.id).one()
+        plan = TaskPlan.model_validate_json(plan_row.plan_json).model_copy(
+            update={
+                "steps": (
+                    TaskStep(
+                        id="analyze",
+                        intent="Read and analyze the committed evidence.",
+                        capability=read_ref,
+                        completion_checks=("the read completes",),
+                    ),
+                ),
+                "available_capabilities": (read_ref,),
+            }
+        )
+        plan_row.plan_json = plan.model_dump_json()
+        plan_row.digest = plan.digest
+        task.digest = plan.digest
         lane.db.commit()
 
         def ref(artifact):
@@ -1434,6 +1467,47 @@ def test_maintained_takeover_during_artifact_read_fences_stale_binder(
             step_id="analyze",
             artifact=ref(committed_artifact),
             purpose="data",
+        )
+        from src.openship.runs.tasks.v6_state import bind_task_run
+
+        task_run_binding = bind_task_run(lane.db, task_id=task.id, run_id=producer.id)
+        execution = ExecutionConfig(
+            graph_kind="chat",
+            graph_version=6,
+            allowed_capabilities=(read_ref,),
+            selected_artifacts=(ref(committed_artifact),),
+        )
+        lane.run.execution_configuration = execution.model_dump_json()
+        monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_read_file")
+        lane.db.commit()
+        context = lane.context()
+        context.execution = execution
+        read_result = asyncio.run(
+            ToolGateway(lane.session_factory).execute_tool(
+                claim=lane.claim,
+                context=context,
+                logical_call_id=f"q3b:{uuid.uuid4()}",
+                ref=read_ref,
+                arguments={
+                    "artifact_id": str(committed_artifact.id),
+                    "offset": 0,
+                    "max_bytes": 4096,
+                },
+                control=InvocationControl(),
+            )
+        )
+        assert read_result.status == "succeeded"
+        lane.db.add(
+            TaskStepAttempt(
+                task_id=task.id,
+                run_id=lane.run.id,
+                plan_revision=1,
+                step_id="analyze",
+                ordinal=1,
+                graph_version=6,
+                status="succeeded",
+                operation_id=read_result.operation_id,
+            )
         )
         lane.db.commit()
         task_id = task.id
@@ -1467,6 +1541,42 @@ def test_maintained_takeover_during_artifact_read_fences_stale_binder(
                 .order_by(model.id)
             )
 
+        def full_row(session, model, row_id):
+            row = session.get(model, row_id)
+            assert row is not None
+            return tuple(
+                getattr(row, column.name) for column in model.__table__.columns
+            )
+
+        def assert_successor_state(session, claim):
+            persisted_run = session.get(Run, run_id)
+            persisted_job = session.query(RunJob).filter_by(run_id=run_id).one()
+            persisted_session = session.get(ConversationSession, session_id)
+            assert persisted_run.status == "running"
+            assert persisted_run.fence == claim.fence
+            assert persisted_job.owner_id == claim.worker_id
+            assert persisted_job.fence == claim.fence
+            persisted_lease = persisted_job.lease_until
+            persisted_lease_utc = (
+                persisted_lease.replace(tzinfo=UTC)
+                if persisted_lease.tzinfo is None
+                else persisted_lease.astimezone(UTC)
+            )
+            expected_lease = claim.lease_until
+            expected_lease_utc = (
+                expected_lease.replace(tzinfo=UTC)
+                if expected_lease.tzinfo is None
+                else expected_lease.astimezone(UTC)
+            )
+            assert persisted_lease_utc == expected_lease_utc
+            assert persisted_session.owner_run_id == run_id
+            assert persisted_session.owner_fence == claim.fence
+            return {
+                "run": full_row(session, Run, run_id),
+                "job": full_row(session, RunJob, persisted_job.id),
+                "session": full_row(session, ConversationSession, session_id),
+            }
+
         with factory() as before:
             evidence_before = rows(before, TaskInputBinding)
             tasks_before = rows(before, TaskRecord)
@@ -1481,6 +1591,15 @@ def test_maintained_takeover_during_artifact_read_fences_stale_binder(
             )
             assert len(evidence_before) == 1
             assert evidence_before[0][0] == existing_binding.id
+            assert len(run_bindings_before) == 1
+            assert run_bindings_before[0][0] == task_run_binding.id
+            assert len(attempts_before) == 1
+            attempt_operation_index = TaskStepAttempt.__table__.columns.keys().index(
+                "operation_id"
+            )
+            assert (
+                attempts_before[0][attempt_operation_index] == read_result.operation_id
+            )
 
         from src.openship.artifacts.filesystem import LocalArtifactStore
 
@@ -1575,28 +1694,7 @@ def test_maintained_takeover_during_artifact_read_fences_stale_binder(
         assert decision.claim is not None
         assert decision.claim.fence > old_claim.fence
         with factory() as owner_check:
-            persisted_run = owner_check.get(Run, run_id)
-            persisted_job = owner_check.query(RunJob).filter_by(run_id=run_id).one()
-            persisted_session = owner_check.get(ConversationSession, session_id)
-            assert persisted_run.fence == decision.claim.fence
-            assert persisted_job.fence == decision.claim.fence
-            assert persisted_job.owner_id == "q3b-successor"
-            persisted_lease = persisted_job.lease_until
-            expected_lease = decision.claim.lease_until
-            persisted_lease_utc = (
-                persisted_lease.replace(tzinfo=UTC)
-                if persisted_lease.tzinfo is None
-                else persisted_lease.astimezone(UTC)
-            )
-            expected_lease_utc = (
-                expected_lease.replace(tzinfo=UTC)
-                if expected_lease.tzinfo is None
-                else expected_lease.astimezone(UTC)
-            )
-            assert persisted_lease_utc == expected_lease_utc
-            assert persisted_session.owner_run_id == run_id
-            assert persisted_session.owner_fence == decision.claim.fence
-            assert persisted_session.status == "active"
+            successor_snapshot = assert_successor_state(owner_check, decision.claim)
 
         takeover_finished = time.monotonic()
         resume_read.set()
@@ -1608,6 +1706,8 @@ def test_maintained_takeover_during_artifact_read_fences_stale_binder(
         assert isinstance(refusal, HTTPException)
         assert refusal.detail["error"]["code"] == "task_input_authority_changed"
         with factory() as after:
+            successor_after = assert_successor_state(after, decision.claim)
+            assert successor_after == successor_snapshot
             assert rows(after, TaskInputBinding) == evidence_before
             assert rows(after, TaskRecord) == tasks_before
             assert rows(after, TaskPlanRecord) == plans_before
