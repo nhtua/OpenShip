@@ -45,6 +45,9 @@ Commands ran from `apps/api`.
 - **GREEN — focused binding, dispatch/staging, gateway, and sandbox suites:**
   `uv run pytest -q tests/test_workspace_task_input_flow.py tests/test_task_input_dispatch_staging.py tests/test_task_input_bindings.py tests/execution/test_gateway.py tests/sandboxes/test_tool.py tests/sandboxes/test_python_tool.py tests/test_sandbox_task_input_compatibility.py -x`
   — **179 passed, 1 skipped**, 1 existing SQLAlchemy deprecation warning.
+- **GREEN — combined current verification:**
+  `uv run pytest -q tests/test_workspace_task_input_flow.py tests/test_task_input_dispatch_staging.py tests/test_task_input_bindings.py -x`
+  — **102 passed, 1 skipped**, 1 existing SQLAlchemy deprecation warning.
 - **PostgreSQL attempt:**
   `TEST_POSTGRES_URL='postgresql://<authorized-test-credentials>@127.0.0.1:55432/openship_test' uv run pytest -q 'tests/test_workspace_task_input_flow.py::test_real_workspace_read_publication_binds_for_consuming_step[postgres]' -x`
   — **could not run**: connection refused at `127.0.0.1:55432` before the
@@ -54,6 +57,9 @@ Commands ran from `apps/api`.
 - **Required full credential-free API lane:**
   `uv run python scripts/run_selected_tests.py --full-lane`
   — **2,557 passed, 1 skipped, 0 failed** across 8 shards.
+  An initial invocation with a 120-second harness timeout was terminated
+  before results; the same command rerun with a 600-second timeout completed
+  successfully.
 - **Lint / whitespace:**
   `uv run ruff check src/openship/runs/tasks/inputs.py tests/test_workspace_task_input_flow.py`
   and `git diff --check` — passed.
@@ -64,12 +70,14 @@ The existing SQLite flow exercises foreign scope, non-workspace-read operation,
 malformed and absent committed result, uncommitted operation, filename-only
 selection, absent step/revision, changed session epoch, same-name distinct
 artifacts, source-approval refusal, unresolved selection, precise binding
-refusal, and per-step rollback after a binding insert was flushed. This pass
-adds an ambiguous-origin refusal. Plan revision/digest is snapshotted before
-byte I/O and compared with the locked refresh in production; this pass did not
-add the requested test that mutates the plan during artifact I/O. The
-PostgreSQL-parameterized flow exists but could not be executed because the
-authorized endpoint was unavailable.
+refusal, and per-step rollback after a binding insert was flushed. The
+ambiguous-origin regression refuses duplicate matching bindings without
+creating state. The plan-mutation-during-I/O regression changes the persisted
+plan while artifact bytes are being read and asserts refusal with no binding.
+Plan revision/digest is snapshotted as scalar identity before byte I/O and
+compared with the locked refreshed row. The PostgreSQL-parameterized flow
+exists but could not be executed because the authorized endpoint was
+unavailable.
 
 The existing consumer test does exercise gateway admission and dispatch
 resolution after binding and checks the admitted input pin and consumer
@@ -86,7 +94,6 @@ Actual connector-credential lookup and sandbox-profile execution denial remain
   separate resolution entry points with different successful-task-attempt
   requirements; production uses the step-level selector. Consolidation and a
   regression proving a single production entry point remain outstanding.
-- No plan-mutation-during-I/O regression was added in this pass.
 - PostgreSQL database-backed behavior could not be qualified because the
   configured endpoint refused connections. PostgreSQL contention, lock-wait,
   and lease-expiry qualification remains open (8E scope), never passed.
