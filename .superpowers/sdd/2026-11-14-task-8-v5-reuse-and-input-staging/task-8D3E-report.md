@@ -1,4 +1,4 @@
-# Task 8D3-E report — fix round 3
+# Task 8D3-E report — fix round 4
 
 ## Status and history
 
@@ -11,12 +11,16 @@ operation with a linked succeeded attempt. Terra closed the fixture migration
 the independent binder read to accept a newly published or corrected
 operation.
 
-Round 3 closes that path. Item C remains unchanged. Shared selector semantics,
-step-path selection predicates, round-2 expected-reference pinning, and
-no-write refusals remain. One PostgreSQL authority test is incompatible with
-the new required selection boundary (details under verification); no unrelated
-integration test file was changed. This work does not claim 8D3, 8E, 8F, or
-parent Task 8 acceptance.
+Round 3 closed that path: selection always decides, returns a non-optional
+reference on success, and no invalid selection reaches the binder. Its
+qualification run exposed a regression in accepted PostgreSQL lease-expiry
+evidence: the 8E-Q3C test used an absent operation ID and therefore stopped at
+selection before exercising the owned-commit lease recheck. Round 4 migrates
+that evidence to a gateway-published operation linked to a succeeded attempt,
+and adds a distinct absent-operation refusal regression. The round-3 production
+contract, Item C fixture, shared selector semantics, step-path predicates,
+expected-reference pinning, and no-write refusals remain unchanged. This work
+does not claim 8D3, 8E, 8F, or parent Task 8 acceptance.
 
 ## No-None-pin contract and refusal taxonomy
 
@@ -101,6 +105,36 @@ removed immediately after each assertion so they cannot pollute subsequent
 step-selection cases. The absent-operation and foreign-scope expectations now
 assert the shared selector's `task_input_workspace_read_required` outcome.
 
+## Round-4 PostgreSQL qualification evidence
+
+The accepted 8E-Q3C test
+`test_owned_workspace_binding_rechecks_expired_lease_before_commit` is
+migrated, not weakened or re-scoped. It now publishes `workspace_read_file`
+through `ToolGateway.execute_tool` under the consuming task's capability
+configuration, records a succeeded `TaskStepAttempt` linked to the returned
+operation ID, then shortens the run-job lease using PostgreSQL
+`clock_timestamp()`. It calls the public `bind_workspace_read_input` with that
+real operation ID. The private binder still inserts via `_bind_task_input` and
+waits 1.2 seconds, past the one-second lease; the public owned-binding path
+must then recheck the database-clock lease and raise exactly `lease_lost`.
+The existing fresh-session assertion still verifies zero persisted bindings.
+Thus selection succeeds on maintained attempt-linked evidence, and the wait
+still places the lease expiry between insertion and the owned commit check.
+
+The companion
+`test_absent_workspace_operation_refuses_before_binding` supplies a fresh
+absent operation ID to the public entry. It asserts
+`task_input_workspace_read_required`, zero calls to the private binder, and
+unchanged persisted `TaskInputBinding` and `TaskStepAttempt` row counts. It is
+separate from the lease qualification test.
+
+**RED → GREEN:** at base `c727618`, the old lease test failed because the absent
+ID was refused at selection with `task_input_workspace_read_required` rather
+than reaching the lease check. After migrating it to gateway-published,
+attempt-linked evidence, the lease test is GREEN with the same precise
+`lease_lost` expectation and zero persisted bindings. The new absent-ID
+companion is independently GREEN and proves refusal-before-binder.
+
 ## Verification
 
 Every pytest command explicitly ignored
@@ -108,29 +142,21 @@ Every pytest command explicitly ignored
 PostgreSQL endpoint was reachable; all PostgreSQL fixture tests use fresh
 UUID-owned schemas. Endpoint credentials are not recorded.
 
-- SQLite workspace flow module: **25 passed, 8 endpoint-gated skips** when run
-  without the endpoint; this is not PostgreSQL coverage.
+- Workspace flow module with authorized endpoint:
+  `tests/test_workspace_task_input_flow.py` — **33 passed, 0 skipped**.
 - Accepted focused set with the endpoint enabled: **248 passed, 0 skipped**.
   The PostgreSQL publication, status/reference races, and new absent/corrected/
   no-result races all ran on UUID-owned schemas. There are no remaining focused
   skips to explain.
-- `tests/integration/test_task_input_authority_postgres.py`: **25 passed, 1
-  failed** in the first run; the final endpoint-backed rerun after formatting
-  reported **38 passed, 1 failed**. The failure is
-  `test_owned_workspace_binding_rechecks_expired_lease_before_commit`:
-  it supplies a random absent operation ID and monkeypatches the private binder
-  to sleep, expecting the binder to run and return `lease_lost`. Round 3 now
-  correctly refuses the absent operation at selection with
-  `task_input_workspace_read_required` and never calls the binder. Satisfying
-  that assertion would violate this round's explicit no-binder-on-selection-
-  failure contract; the integration fixture requires coordinator adjudication
-  to migrate it to attempt-linked operation evidence. No production workaround
-  or out-of-scope test edit was made.
-- Ruff check and Ruff format check for both touched Python files: passed.
+- `tests/integration/test_task_input_authority_postgres.py` on the authorized
+  endpoint: **40 passed, 0 failed, 0 skipped**. This includes the migrated
+  lease-expiry qualification test and the distinct absent-operation refusal
+  regression.
+- Ruff check and Ruff format check for all three touched Python files: passed.
 - `git diff --check`: passed.
 - Required final-tree credential-free full lane (8 shards): **2,590 passed,
-  2 skipped, 0 failed** in 186 seconds. Both skips are tests marked outside the
-  credential-free lane; the lane summary reports two skips and no failures.
+  2 skipped, 0 failed** in 187 seconds. The two skips are the tests reported as
+  skipped by shards 2 and 6; this is the complete credential-free lane summary.
 
 ## Residual gates
 
@@ -142,8 +168,11 @@ UUID-owned schemas. Endpoint credentials are not recorded.
 
 ## Commit file list
 
-The commit is restricted to:
+The round-4 commit is restricted to the files changed for this evidence
+migration:
 
 - `.superpowers/sdd/2026-11-14-task-8-v5-reuse-and-input-staging/task-8D3E-report.md`
-- `apps/api/src/openship/runs/tasks/inputs.py`
-- `apps/api/tests/test_workspace_task_input_flow.py`
+- `apps/api/tests/integration/test_task_input_authority_postgres.py`
+
+The round-3 production contract and unit regressions are unchanged in this
+round.
