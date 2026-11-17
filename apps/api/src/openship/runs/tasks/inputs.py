@@ -709,11 +709,17 @@ def bind_workspace_read_input(
     step_id: str,
     operation_id: uuid.UUID,
 ) -> TaskInputBinding:
-    """Bind one operation under the shared step-level workspace-read authority.
+    """Bind only an operation selected by the shared step-level authority.
 
     This is the single-operation view of the step-level contract; production
-    steps use ``bind_workspace_reads_for_step``. Lease and ownership are checked
-    with database time before this function's controlled commit.
+    steps use ``bind_workspace_reads_for_step``. Selection must yield exactly
+    one committed, succeeded, attempt-linked origin before binding starts; every
+    path to the binder carries that selected reference as ``expected_reference``.
+    Missing origins refuse as ``task_input_workspace_read_required``, multiple
+    origins as ``task_input_workspace_read_ambiguous``, and genuinely
+    non-succeeded operations as ``task_input_workspace_read_incomplete``.
+    Lease and ownership are checked with database time before the controlled
+    commit.
     """
     engine = db.get_bind()
     with _independent_session(db):
@@ -723,9 +729,20 @@ def bind_workspace_read_input(
             "task_input_reference_required",
             "Select a committed workspace-read operation, not a filename",
         )
-    expected_reference = _require_selected_workspace_read_origin(
-        db, claim=claim, task_id=task_id, operation_id=operation_id
-    )
+    try:
+        expected_reference = _require_selected_workspace_read_origin(
+            db, claim=claim, task_id=task_id, operation_id=operation_id
+        )
+    except HTTPException as refused:
+        code = refused.detail.get("error", {}).get("code")
+        if code == "task_input_workspace_read_required" and _is_uncommitted_operation(
+            db, operation_id
+        ):
+            raise _refused(
+                "task_input_workspace_read_uncommitted",
+                "The workspace-read operation is not committed",
+            ) from None
+        raise
     with Session(bind=engine, expire_on_commit=False) as owned_db:
         try:
             binding = _bind_workspace_read_input(
@@ -739,11 +756,10 @@ def bind_workspace_read_input(
             )
         except HTTPException as refused:
             code = refused.detail.get("error", {}).get("code")
-            pending_operation = any(
-                isinstance(candidate, ToolOperation) and candidate.id == operation_id
-                for candidate in (*db.new, *db.identity_map.values())
-            )
-            if code == "task_input_workspace_read_not_found" and pending_operation:
+            if (
+                code == "task_input_workspace_read_not_found"
+                and _is_uncommitted_operation(db, operation_id)
+            ):
                 raise _refused(
                     "task_input_workspace_read_uncommitted",
                     "The workspace-read operation is not committed",
@@ -754,6 +770,22 @@ def bind_workspace_read_input(
         require_live_claim_at_db_clock(owned_db, claim)
         owned_db.commit()
         return binding
+
+
+def _is_uncommitted_operation(db: Session, operation_id: uuid.UUID) -> bool:
+    caller_has_operation = any(
+        isinstance(candidate, ToolOperation) and candidate.id == operation_id
+        for candidate in (*db.new, *db.identity_map.values())
+    )
+    if not caller_has_operation:
+        return False
+    with _independent_session(db) as committed_db:
+        return (
+            committed_db.query(ToolOperation.id)
+            .filter(ToolOperation.id == operation_id)
+            .one_or_none()
+            is None
+        )
 
 
 def _bind_workspace_read_input(
@@ -950,7 +982,13 @@ def _workspace_read_reference(operation: ToolOperation) -> ArtifactRef:
             or result.offset != arguments.get("offset", 0)
         ):
             raise ValueError("workspace result does not match the operation")
-    except (TypeError, ValueError, ValidationError, json.JSONDecodeError):
+    except (
+        AttributeError,
+        TypeError,
+        ValueError,
+        ValidationError,
+        json.JSONDecodeError,
+    ):
         raise _refused(
             "task_input_workspace_read_invalid",
             "The committed workspace read result is invalid",
@@ -968,9 +1006,11 @@ def _select_workspace_read_origins(
     run: Run,
     task_id: uuid.UUID,
     selected_artifact_ids: tuple[uuid.UUID, ...],
+    *,
+    requested_operation_id: uuid.UUID | None = None,
 ) -> tuple[tuple[tuple[uuid.UUID, ArtifactRef], ...], ...]:
     """Apply the single attempt-linked origin selection rule for both entries."""
-    operations = (
+    eligible_operations = (
         committed_db.query(ToolOperation)
         .join(TaskStepAttempt, TaskStepAttempt.operation_id == ToolOperation.id)
         .filter(
@@ -982,13 +1022,47 @@ def _select_workspace_read_origins(
             ToolOperation.capability_id == "workspace_read_file",
             ToolOperation.status == "succeeded",
         )
-        .order_by(ToolOperation.created_at, ToolOperation.id)
-        .all()
     )
+    if requested_operation_id is not None:
+        requested_operation = eligible_operations.filter(
+            ToolOperation.id == requested_operation_id
+        ).one_or_none()
+        if requested_operation is None:
+            raise _refused(
+                "task_input_workspace_read_required",
+                "Every selected task input must have a committed workspace-read origin",
+            )
+        _workspace_read_reference(requested_operation)
+    operations = eligible_operations.order_by(
+        ToolOperation.created_at, ToolOperation.id
+    ).all()
     references_by_id: dict[uuid.UUID, list[tuple[uuid.UUID, ArtifactRef]]] = {}
     for operation in operations:
         reference = _workspace_read_reference(operation)
         references_by_id.setdefault(reference.id, []).append((operation.id, reference))
+    if requested_operation_id is not None:
+        requested_origin = next(
+            (
+                origin
+                for origins in references_by_id.values()
+                for origin in origins
+                if origin[0] == requested_operation_id
+            ),
+            None,
+        )
+        if requested_origin is None:
+            raise _refused(
+                "task_input_workspace_read_required",
+                "Every selected task input must have a committed workspace-read origin",
+            )
+        requested_reference = requested_origin[1]
+        selected = tuple(references_by_id[requested_reference.id])
+        if len(selected) != 1:
+            raise _refused(
+                "task_input_workspace_read_ambiguous",
+                "A selected task input has multiple committed workspace-read origins",
+            )
+        return (selected,)
     selected = tuple(
         tuple(references_by_id.get(artifact_id, []))
         for artifact_id in selected_artifact_ids
@@ -1009,7 +1083,7 @@ def _select_workspace_read_origins(
 
 def _require_selected_workspace_read_origin(
     db: Session, *, claim: Claim, task_id: uuid.UUID, operation_id: uuid.UUID
-) -> ArtifactRef | None:
+) -> ArtifactRef:
     with _independent_session(db) as committed_db:
         run = require_live_claim(committed_db, claim, lock=False)
         operation = (
@@ -1017,50 +1091,30 @@ def _require_selected_workspace_read_origin(
             .filter(ToolOperation.id == operation_id)
             .one_or_none()
         )
-        if operation is None:
-            return None  # Preserve the established not-found/uncommitted distinction.
-        if operation.status != "succeeded":
+        status = operation.status if operation is not None else None
+        try:
+            selected = _select_workspace_read_origins(
+                committed_db,
+                run,
+                task_id,
+                (),
+                requested_operation_id=operation_id,
+            )
+        except HTTPException as refused:
+            code = refused.detail.get("error", {}).get("code")
             if (
-                operation.capability_id == "workspace_read_file"
-                and operation.project_id == run.project_id
-                and operation.conversation_id == run.conversation_id
-                and operation.run_id == run.id
-                and operation.result_json
+                operation is not None
+                and status != "succeeded"
+                and code == "task_input_workspace_read_required"
             ):
-                reference = _workspace_read_reference(operation)
-                # Run the shared selector even for an incomplete operation: if
-                # it is not yet eligible, a later independent read cannot make
-                # it authority after a concurrent state transition.
-                try:
-                    _select_workspace_read_origins(
-                        committed_db, run, task_id, (reference.id,)
-                    )
-                except HTTPException as refused:
-                    code = refused.detail.get("error", {}).get("code")
-                    if code not in {
-                        "task_input_workspace_read_required",
-                        "task_input_workspace_read_ambiguous",
-                    }:
-                        raise
+                raise _refused(
+                    "task_input_workspace_read_incomplete",
+                    "The workspace read did not commit a successful result",
+                ) from None
+            raise
+        if status != "succeeded":
             raise _refused(
                 "task_input_workspace_read_incomplete",
                 "The workspace read did not commit a successful result",
             )
-        if (
-            operation.capability_id != "workspace_read_file"
-            or operation.project_id != run.project_id
-            or operation.conversation_id != run.conversation_id
-            or operation.run_id != run.id
-            or not operation.result_json
-        ):
-            return None  # The binding primitive retains its precise validation code.
-        reference = _workspace_read_reference(operation)
-        candidates = _select_workspace_read_origins(
-            committed_db, run, task_id, (reference.id,)
-        )[0]
-        if candidates[0][0] != operation_id:
-            raise _refused(
-                "task_input_workspace_read_required",
-                "Every selected task input must have a committed workspace-read origin",
-            )
-        return candidates[0][1]
+        return selected[0][0][1]

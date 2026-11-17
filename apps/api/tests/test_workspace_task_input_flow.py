@@ -467,6 +467,14 @@ async def test_single_operation_refuses_if_unlinked_read_succeeds_after_selectio
             "_require_selected_workspace_read_origin",
             synchronize_after_selection,
         )
+        binder_calls = []
+        original_binder = task_inputs._bind_workspace_read_input
+
+        def record_binder(*args, **kwargs):
+            binder_calls.append(kwargs.get("operation_id"))
+            return original_binder(*args, **kwargs)
+
+        monkeypatch.setattr(task_inputs, "_bind_workspace_read_input", record_binder)
         with pytest.raises(HTTPException) as refused:
             bind_workspace_read_input(
                 lane.db,
@@ -479,6 +487,7 @@ async def test_single_operation_refuses_if_unlinked_read_succeeds_after_selectio
         assert refused.value.detail["error"]["code"] == (
             "task_input_workspace_read_incomplete"
         )
+        assert binder_calls == []
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
         assert lane.db.query(TaskStepAttempt).filter_by(task_id=task.id).count() == 0
         with lane.session_factory() as committed:
@@ -569,6 +578,14 @@ async def test_single_operation_pins_reference_across_selection_and_bind(
             "_require_selected_workspace_read_origin",
             synchronize_after_selection,
         )
+        binder_calls = []
+        original_binder = task_inputs._bind_workspace_read_input
+
+        def record_binder(*args, **kwargs):
+            binder_calls.append(kwargs.get("operation_id"))
+            return original_binder(*args, **kwargs)
+
+        monkeypatch.setattr(task_inputs, "_bind_workspace_read_input", record_binder)
         with pytest.raises(HTTPException) as refused:
             bind_workspace_read_input(
                 lane.db,
@@ -581,7 +598,356 @@ async def test_single_operation_pins_reference_across_selection_and_bind(
         assert refused.value.detail["error"]["code"] == (
             "task_input_workspace_read_changed"
         )
+        assert binder_calls == [operation.id]
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+        with lane.session_factory() as committed:
+            persisted = committed.get(ToolOperation, operation.id)
+            assert persisted.status == "succeeded"
+            assert persisted.result_json == replacement_result_json
+            assert (
+                persisted.result_digest
+                == hashlib.sha256(replacement_result_json.encode()).hexdigest()
+            )
+            assert persisted.arguments_json == json.dumps(
+                {"artifact_id": str(replacement_artifact.id), "offset": 0}
+            )
+            assert (
+                committed.query(TaskStepAttempt)
+                .filter_by(task_id=task.id, operation_id=operation.id)
+                .count()
+                == 1
+            )
+        assert not thread_errors
+    finally:
+        selection_complete.set()
+        if writer is not None:
+            writer.join(timeout=5)
+            assert not writer.is_alive()
+        lane.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flow_session_factory",
+    [
+        pytest.param("sqlite", id="sqlite"),
+        pytest.param("postgres", id="postgres", marks=pytest.mark.postgres),
+    ],
+    indirect=True,
+)
+async def test_single_operation_absent_read_published_after_selection_refuses(
+    tmp_path, monkeypatch, flow_session_factory
+):
+    lane = Lane(tmp_path, session_factory=flow_session_factory)
+    selection_complete = threading.Event()
+    publication_committed = threading.Event()
+    thread_errors = []
+    writer = None
+    try:
+        task = _v6_task(lane, monkeypatch)
+        monkeypatch.setattr(settings, "artifact_root", lane.store.root)
+        monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"publish after absent selection")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        operation, _ = await _publish_read_with_attempt(
+            lane, task, artifact, monkeypatch
+        )
+        operation_values = {
+            column.name: getattr(operation, column.name)
+            for column in ToolOperation.__table__.columns
+        }
+        lane.db.query(TaskStepAttempt).filter_by(
+            task_id=task.id, operation_id=operation.id
+        ).delete()
+        lane.db.delete(operation)
+        lane.db.commit()
+
+        def publish_after_selection():
+            try:
+                if not selection_complete.wait(5):
+                    raise TimeoutError("selection did not finish")
+                with lane.session_factory.begin() as concurrent:
+                    concurrent.add(ToolOperation(**operation_values))
+                publication_committed.set()
+            except (TimeoutError, SQLAlchemyError) as exc:
+                thread_errors.append(exc)
+                publication_committed.set()
+
+        writer = threading.Thread(target=publish_after_selection, daemon=True)
+        writer.start()
+        original_require = task_inputs._require_selected_workspace_read_origin
+
+        def synchronize_after_selection(db, **kwargs):
+            try:
+                return original_require(db, **kwargs)
+            finally:
+                selection_complete.set()
+                if not publication_committed.wait(5):
+                    raise TimeoutError("operation publication did not finish")
+
+        monkeypatch.setattr(
+            task_inputs,
+            "_require_selected_workspace_read_origin",
+            synchronize_after_selection,
+        )
+        binder_calls = []
+        original_binder = task_inputs._bind_workspace_read_input
+
+        def record_binder(*args, **kwargs):
+            binder_calls.append(kwargs.get("operation_id"))
+            return original_binder(*args, **kwargs)
+
+        monkeypatch.setattr(task_inputs, "_bind_workspace_read_input", record_binder)
+        with pytest.raises(HTTPException) as refused:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                operation_id=operation.id,
+            )
+        assert refused.value.detail["error"]["code"] == (
+            "task_input_workspace_read_required"
+        )
+        assert binder_calls == []
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+        with lane.session_factory() as committed:
+            published = committed.get(ToolOperation, operation.id)
+            assert published.status == "succeeded"
+            assert published.result_json == operation_values["result_json"]
+            assert (
+                committed.query(TaskStepAttempt)
+                .filter_by(task_id=task.id, operation_id=operation.id)
+                .count()
+                == 0
+            )
+        assert not thread_errors
+    finally:
+        selection_complete.set()
+        if writer is not None:
+            writer.join(timeout=5)
+            assert not writer.is_alive()
+        lane.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_kind", ("capability", "scope"))
+@pytest.mark.parametrize(
+    "flow_session_factory",
+    [
+        pytest.param("sqlite", id="sqlite"),
+        pytest.param("postgres", id="postgres", marks=pytest.mark.postgres),
+    ],
+    indirect=True,
+)
+async def test_single_operation_corrected_after_invalid_selection_refuses(
+    tmp_path, monkeypatch, invalid_kind, flow_session_factory
+):
+    lane = Lane(tmp_path, session_factory=flow_session_factory)
+    selection_complete = threading.Event()
+    correction_committed = threading.Event()
+    thread_errors = []
+    writer = None
+    try:
+        task = _v6_task(lane, monkeypatch)
+        monkeypatch.setattr(settings, "artifact_root", lane.store.root)
+        monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"correct after invalid selection")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        operation, _ = await _publish_read_with_attempt(
+            lane, task, artifact, monkeypatch
+        )
+        lane.db.query(TaskStepAttempt).filter_by(
+            task_id=task.id, operation_id=operation.id
+        ).delete()
+        if invalid_kind == "capability":
+            operation.capability_id = "python_execute"
+        else:
+            operation.project_id = producer.project_id
+            operation.conversation_id = producer.conversation_id
+            operation.run_id = producer.id
+        lane.db.commit()
+
+        def correct_after_selection():
+            try:
+                if not selection_complete.wait(5):
+                    raise TimeoutError("selection did not finish")
+                with lane.session_factory.begin() as concurrent:
+                    current = concurrent.get(ToolOperation, operation.id)
+                    current.capability_id = "workspace_read_file"
+                    current.project_id = lane.project.id
+                    current.conversation_id = lane.conversation.id
+                    current.run_id = lane.run.id
+                correction_committed.set()
+            except (TimeoutError, SQLAlchemyError) as exc:
+                thread_errors.append(exc)
+                correction_committed.set()
+
+        writer = threading.Thread(target=correct_after_selection, daemon=True)
+        writer.start()
+        original_require = task_inputs._require_selected_workspace_read_origin
+
+        def synchronize_after_selection(db, **kwargs):
+            try:
+                return original_require(db, **kwargs)
+            finally:
+                selection_complete.set()
+                if not correction_committed.wait(5):
+                    raise TimeoutError("operation correction did not finish")
+
+        monkeypatch.setattr(
+            task_inputs,
+            "_require_selected_workspace_read_origin",
+            synchronize_after_selection,
+        )
+        binder_calls = []
+        original_binder = task_inputs._bind_workspace_read_input
+
+        def record_binder(*args, **kwargs):
+            binder_calls.append(kwargs.get("operation_id"))
+            return original_binder(*args, **kwargs)
+
+        monkeypatch.setattr(task_inputs, "_bind_workspace_read_input", record_binder)
+        with pytest.raises(HTTPException) as refused:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                operation_id=operation.id,
+            )
+        assert refused.value.detail["error"]["code"] == (
+            "task_input_workspace_read_required"
+        )
+        assert binder_calls == []
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+        with lane.session_factory() as committed:
+            corrected = committed.get(ToolOperation, operation.id)
+            assert corrected.capability_id == "workspace_read_file"
+            assert corrected.project_id == lane.project.id
+            assert corrected.conversation_id == lane.conversation.id
+            assert corrected.run_id == lane.run.id
+            assert (
+                committed.query(TaskStepAttempt)
+                .filter_by(task_id=task.id, operation_id=operation.id)
+                .count()
+                == 0
+            )
+        assert not thread_errors
+    finally:
+        selection_complete.set()
+        if writer is not None:
+            writer.join(timeout=5)
+            assert not writer.is_alive()
+        lane.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flow_session_factory",
+    [
+        pytest.param("sqlite", id="sqlite"),
+        pytest.param("postgres", id="postgres", marks=pytest.mark.postgres),
+    ],
+    indirect=True,
+)
+async def test_single_operation_no_result_attached_after_selection_refuses(
+    tmp_path, monkeypatch, flow_session_factory
+):
+    lane = Lane(tmp_path, session_factory=flow_session_factory)
+    selection_complete = threading.Event()
+    result_committed = threading.Event()
+    thread_errors = []
+    writer = None
+    try:
+        task = _v6_task(lane, monkeypatch)
+        monkeypatch.setattr(settings, "artifact_root", lane.store.root)
+        monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"result attached after selection")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        operation, _ = await _publish_read_with_attempt(
+            lane, task, artifact, monkeypatch
+        )
+        original_result = operation.result_json
+        original_digest = operation.result_digest
+        lane.db.query(TaskStepAttempt).filter_by(
+            task_id=task.id, operation_id=operation.id
+        ).delete()
+        operation.result_json = None
+        operation.result_digest = None
+        lane.db.commit()
+
+        def attach_result_after_selection():
+            try:
+                if not selection_complete.wait(5):
+                    raise TimeoutError("selection did not finish")
+                with lane.session_factory.begin() as concurrent:
+                    current = concurrent.get(ToolOperation, operation.id)
+                    current.result_json = original_result
+                    current.result_digest = original_digest
+                result_committed.set()
+            except (TimeoutError, SQLAlchemyError) as exc:
+                thread_errors.append(exc)
+                result_committed.set()
+
+        writer = threading.Thread(target=attach_result_after_selection, daemon=True)
+        writer.start()
+        original_require = task_inputs._require_selected_workspace_read_origin
+
+        def synchronize_after_selection(db, **kwargs):
+            try:
+                return original_require(db, **kwargs)
+            finally:
+                selection_complete.set()
+                if not result_committed.wait(5):
+                    raise TimeoutError("result attachment did not finish")
+
+        monkeypatch.setattr(
+            task_inputs,
+            "_require_selected_workspace_read_origin",
+            synchronize_after_selection,
+        )
+        binder_calls = []
+        original_binder = task_inputs._bind_workspace_read_input
+
+        def record_binder(*args, **kwargs):
+            binder_calls.append(kwargs.get("operation_id"))
+            return original_binder(*args, **kwargs)
+
+        monkeypatch.setattr(task_inputs, "_bind_workspace_read_input", record_binder)
+        with pytest.raises(HTTPException) as refused:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                operation_id=operation.id,
+            )
+        assert refused.value.detail["error"]["code"] == (
+            "task_input_workspace_read_required"
+        )
+        assert binder_calls == []
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+        with lane.session_factory() as committed:
+            published = committed.get(ToolOperation, operation.id)
+            assert published.status == "succeeded"
+            assert published.result_json == original_result
+            assert published.result_digest == original_digest
+            assert (
+                committed.query(TaskStepAttempt)
+                .filter_by(task_id=task.id, operation_id=operation.id)
+                .count()
+                == 0
+            )
         assert not thread_errors
     finally:
         selection_complete.set()
@@ -693,7 +1059,9 @@ def test_workspace_input_refuses_non_read_operation(tmp_path, monkeypatch):
         lane.db.close()
 
 
-def test_missing_workspace_read_operation_has_distinct_refusal(tmp_path, monkeypatch):
+def test_missing_workspace_read_operation_has_required_origin_refusal(
+    tmp_path, monkeypatch
+):
     lane = Lane(tmp_path)
     try:
         task = _v6_task(lane, monkeypatch)
@@ -707,7 +1075,7 @@ def test_missing_workspace_read_operation_has_distinct_refusal(tmp_path, monkeyp
                 operation_id=uuid.uuid4(),
             )
         assert caught.value.detail["error"]["code"] == (
-            "task_input_workspace_read_not_found"
+            "task_input_workspace_read_required"
         )
     finally:
         lane.db.close()
@@ -1009,6 +1377,19 @@ def test_non_object_workspace_read_arguments_are_a_controlled_refusal(
             output_artifact_ids="[]",
         )
         lane.db.add(operation)
+        lane.db.flush()
+        lane.db.add(
+            TaskStepAttempt(
+                task_id=task.id,
+                run_id=lane.run.id,
+                plan_revision=1,
+                step_id="read",
+                ordinal=1,
+                graph_version=6,
+                status="succeeded",
+                operation_id=operation.id,
+            )
+        )
         lane.db.commit()
 
         with pytest.raises(HTTPException) as caught:
@@ -1082,7 +1463,9 @@ def test_foreign_scope_workspace_read_operation_is_refused(tmp_path, monkeypatch
                 step_id="analyze",
                 operation_id=operation.id,
             )
-        assert caught.value.detail["error"]["code"] == "task_input_scope_mismatch"
+        assert caught.value.detail["error"]["code"] == (
+            "task_input_workspace_read_required"
+        )
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
     finally:
         lane.db.close()
@@ -1133,6 +1516,19 @@ def test_absent_committed_workspace_result_is_a_controlled_refusal(
             output_artifact_ids="[]",
         )
         lane.db.add(operation)
+        lane.db.flush()
+        lane.db.add(
+            TaskStepAttempt(
+                task_id=task.id,
+                run_id=lane.run.id,
+                plan_revision=1,
+                step_id="read",
+                ordinal=1,
+                graph_version=6,
+                status="succeeded",
+                operation_id=operation.id,
+            )
+        )
         lane.db.commit()
         with pytest.raises(HTTPException) as caught:
             bind_workspace_read_input(
@@ -1492,7 +1888,21 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                 "task_input_workspace_read_invalid",
             ),
         ]
-        for refused_operation, reason in refusal_cases:
+        for ordinal, (refused_operation, reason) in enumerate(refusal_cases, start=10):
+            if reason == "task_input_workspace_read_invalid":
+                lane.db.add(
+                    TaskStepAttempt(
+                        task_id=task_id,
+                        run_id=lane.run.id,
+                        plan_revision=1,
+                        step_id="read",
+                        ordinal=ordinal,
+                        graph_version=6,
+                        status="succeeded",
+                        operation_id=refused_operation.id,
+                    )
+                )
+                lane.db.commit()
             with pytest.raises(HTTPException) as refused:
                 bind_workspace_read_input(
                     lane.db,
@@ -1503,6 +1913,12 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                     operation_id=refused_operation.id,
                 )
             assert refused.value.detail["error"]["code"] == reason
+            if reason == "task_input_workspace_read_invalid":
+                lane.db.query(TaskStepAttempt).filter_by(
+                    task_id=task_id,
+                    operation_id=refused_operation.id,
+                ).delete()
+                lane.db.commit()
         with pytest.raises(HTTPException) as absent_operation:
             bind_workspace_read_input(
                 lane.db,
@@ -1513,7 +1929,7 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                 operation_id=uuid.uuid4(),
             )
         assert absent_operation.value.detail["error"]["code"] == (
-            "task_input_workspace_read_not_found"
+            "task_input_workspace_read_required"
         )
         with pytest.raises(HTTPException) as filename:
             bind_workspace_read_input(
@@ -1544,7 +1960,8 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                 operation_id=foreign_operation.id,
             )
         assert (
-            foreign_scope.value.detail["error"]["code"] == "task_input_scope_mismatch"
+            foreign_scope.value.detail["error"]["code"]
+            == "task_input_workspace_read_required"
         )
 
         with (

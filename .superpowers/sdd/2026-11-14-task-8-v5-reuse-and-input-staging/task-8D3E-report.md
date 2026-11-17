@@ -1,110 +1,136 @@
-# Task 8D3-E report — fix round 2
+# Task 8D3-E report — fix round 3
 
-## Status
+## Status and history
 
-Round 1 landed the shared selection helper and missing-attempt rule in
-`3a5083f`, but Terra did not accept it. This round addresses the two Important
-findings: it closes the selection-to-bind cross-read window and migrates the
-positive fixture to gateway-published operation evidence plus its linked
-succeeded attempt. The accepted shared `_select_workspace_read_origins` reuse,
-step-path selection predicates, no-write refusals, and missing-attempt
-RED/GREEN evidence are retained. No 8D3, 8E, 8F, or parent Task 8 acceptance is
-claimed.
+Round 1 (`3a5083f`) consolidated the two entries around shared
+`_select_workspace_read_origins` selection but Terra rejected it. Round 2
+(`b8603ef`) added incomplete-operation refusal, selection-reference pinning,
+race coverage, and corrected the positive fixture to use a gateway-published
+operation with a linked succeeded attempt. Terra closed the fixture migration
+(Item C) but rejected a remaining path where selection returned `None`, allowing
+the independent binder read to accept a newly published or corrected
+operation.
 
-## Authority contract and round-2 fixes
+Round 3 closes that path. Item C remains unchanged. Shared selector semantics,
+step-path selection predicates, round-2 expected-reference pinning, and
+no-write refusals remain. One PostgreSQL authority test is incompatible with
+the new required selection boundary (details under verification); no unrelated
+integration test file was changed. This work does not claim 8D3, 8E, 8F, or
+parent Task 8 acceptance.
 
-Production continues to call `bind_workspace_reads_for_step`; its selection
-predicates at `runs/tasks/inputs.py:972-985` are unchanged from round 1.
-`_select_workspace_read_origins` at `inputs.py:965` remains the sole
-attempt-linked unique-origin selector shared by the entries.
+## No-None-pin contract and refusal taxonomy
 
-The round-1 single-operation path could return early for a non-succeeded
-operation (`inputs.py:1021-1029` in round 1), then let the binder's separate
-session observe a later success. It also failed to pin selection's
-`ArtifactRef`. Now `bind_workspace_read_input` calls the selection authority
-before opening its owned binding session and passes the returned reference as
-`expected_reference` (`inputs.py:726-738`). For a non-succeeded operation,
-`_require_selected_workspace_read_origin` runs the shared selector and refuses
-immediately with the existing `task_input_workspace_read_incomplete` code
-(`inputs.py:1022-1048`); a later state transition cannot make the binder
-reconsider it. For a unique succeeded origin, the helper returns the selected
-reference (`inputs.py:1057-1066`), and `_bind_workspace_read_input` compares the
-later committed read against that pin, refusing changes as
-`task_input_workspace_read_changed` (`inputs.py:842-852`). These are separate
-short committed-read sessions; no lock is held across artifact I/O.
+`bind_workspace_read_input` (`runs/tasks/inputs.py:703-755`) documents and
+enforces selection before opening its owned binding session. It obtains a
+non-optional `ArtifactRef` from `_require_selected_workspace_read_origin`
+(`inputs.py:1086-1122`) and passes that reference as `expected_reference`
+(`inputs.py:733-755`). It has no path to `_bind_workspace_read_input` with a
+`None` pin.
 
-## Race regressions and RED/GREEN evidence
+Both entry points reuse `_select_workspace_read_origins`
+(`inputs.py:1004-1083`); its step-path filters and selection behavior are
+unchanged. The single-operation view selects by the requested operation ID,
+requiring a committed, succeeded `workspace_read_file` and a succeeded
+`TaskStepAttempt` for the task. It then checks uniqueness among all eligible
+origins for that artifact. Missing operation, wrong capability, wrong scope,
+or no attempt-linked origin refuses `task_input_workspace_read_required`;
+multiple origins refuse `task_input_workspace_read_ambiguous`. A genuinely
+non-succeeded requested operation runs the shared selection and then refuses
+`task_input_workspace_read_incomplete` when no eligible origin exists.
+Post-selection reference drift refuses `task_input_workspace_read_changed`
+(`inputs.py:842-852`). Malformed selected evidence retains the existing
+`task_input_workspace_read_invalid`; caller-pending publication retains
+`task_input_workspace_read_uncommitted`. No new refusal code was added.
 
-The deterministic regressions use `threading.Event` barriers with five-second
-timeouts. Concurrent writers use distinct `lane.session_factory` sessions;
-each session is context-managed, each writer is joined in `finally`, and the
-tests assert zero bindings.
+## Round-3 race regressions
 
-- Status promotion race:
-  `test_single_operation_refuses_if_unlinked_read_succeeds_after_selection`
-  has no attempt for the operation. A second session commits `running` →
-  `succeeded` only after selection has determined there is no linked origin.
-  Before the round-2 fix,
-  `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_workspace_task_input_flow.py::test_single_operation_refuses_if_unlinked_read_succeeds_after_selection -x`
-  failed with **DID NOT RAISE**: the later binder read accepted the newly
-  succeeded operation. After the fix, the same test passes with
-  `task_input_workspace_read_incomplete` and no binding/attempt.
-- Reference substitution race:
-  `test_single_operation_pins_reference_across_selection_and_bind` changes the
-  committed result and matching arguments to a different valid artifact from a
-  separate session after selection and before the binder's read. Before the
-  fix,
-  `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_workspace_task_input_flow.py::test_single_operation_pins_reference_across_selection_and_bind -x`
-  failed with **DID NOT RAISE**. After the fix it passes with
-  `task_input_workspace_read_changed` and no binding.
-- Positive control:
-  `test_committed_workspace_read_binds_exact_artifact_and_reloads` still binds
-  a unique attempt-linked published read and checks exact artifact ID, SHA-256,
-  size, media type, and reloaded binding. It passes on SQLite and PostgreSQL.
+Each test uses event barriers with bounded waits and a writer thread that opens
+and closes its own committed session. Threads are joined in `finally`; tests
+assert the exact refusal, zero binding persistence, and zero binder calls for
+pre-selection failures.
 
-The pre-existing missing-attempt regression remains: base-behavior RED was
-“DID NOT RAISE”; GREEN refuses `task_input_workspace_read_required`, creates
-zero bindings, and leaves operation state otherwise unchanged.
+The four new race cases were first run against base production behavior
+(`b8603ef`) using:
 
-## Fixture migration correction
+`uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_workspace_task_input_flow.py::test_single_operation_absent_read_published_after_selection_refuses[sqlite] tests/test_workspace_task_input_flow.py::test_single_operation_corrected_after_invalid_selection_refuses[sqlite-capability] tests/test_workspace_task_input_flow.py::test_single_operation_corrected_after_invalid_selection_refuses[sqlite-scope] tests/test_workspace_task_input_flow.py::test_single_operation_no_result_attached_after_selection_refuses[sqlite]`
 
-The round-1 report incorrectly called a hand-constructed operation plus a
-hand-inserted attempt “maintained” evidence. The fixture
-`test_committed_workspace_read_binds_exact_artifact_and_reloads` now uses
-`_publish_read_with_attempt` (`tests/test_workspace_task_input_flow.py:245`):
-it invokes `ToolGateway.execute_tool` with the workspace-read capability and
-artifact ID, asserts the gateway-published operation succeeded, then records a
-succeeded `TaskStepAttempt` linked to the returned operation ID, matching the
-publication/attempt sequence already used by the module's larger maintained
-workspace flow. Its exact artifact and reload assertions are preserved.
+**RED:** all four failed as expected with **DID NOT RAISE**: after the writer
+committed the valid state, the old public path proceeded into its independent
+binder read.
+
+- (a) Absent-at-selection, then a separate session publishes a succeeded valid
+  operation with no attempt:
+  `test_single_operation_absent_read_published_after_selection_refuses`
+  **GREEN:** `task_input_workspace_read_required`; operation remains committed,
+  there is no attempt or binding, and the binder was not called.
+- (b) The requested operation is first wrong-capability or out-of-scope, then
+  corrected by a separate session:
+  `test_single_operation_corrected_after_invalid_selection_refuses` covers
+  both variants. **GREEN:** both return
+  `task_input_workspace_read_required`; corrected operation state is preserved,
+  with no attempt/binding and no binder call.
+- (c) No result at selection, then a separate session attaches a valid result
+  with no attempt:
+  `test_single_operation_no_result_attached_after_selection_refuses`
+  **GREEN:** `task_input_workspace_read_required`; committed result is preserved,
+  with no attempt/binding and no binder call.
+- Round-2 status-promotion race remains GREEN with
+  `task_input_workspace_read_incomplete`; the reference-substitution race
+  remains GREEN with `task_input_workspace_read_changed`. Substitution also
+  asserts zero new bindings, unchanged attempt count, and committed
+  `result_json`, digest, and arguments equal to the writer's committed values.
+- Positive control `test_committed_workspace_read_binds_exact_artifact_and_reloads`
+  remains GREEN for the unique attempt-linked origin, with exact artifact
+  identity and reload assertions.
+
+The original missing-attempt RED/GREEN evidence is retained: base behavior
+failed with “DID NOT RAISE”; the corrected public entry refuses
+`task_input_workspace_read_required` without a binding.
+
+## Fixture evidence
+
+Round-2 Item C remains closed and unchanged:
+`test_committed_workspace_read_binds_exact_artifact_and_reloads` uses
+`_publish_read_with_attempt` to call `ToolGateway.execute_tool`, then links the
+returned succeeded operation to a succeeded `TaskStepAttempt`; exact artifact
+ID, SHA-256, size, media type, and reload assertions remain.
+
+Validation-only refusal fixtures now provide succeeded attempt evidence when
+they are intended to reach malformed-result validation; these attempts are
+removed immediately after each assertion so they cannot pollute subsequent
+step-selection cases. The absent-operation and foreign-scope expectations now
+assert the shared selector's `task_input_workspace_read_required` outcome.
 
 ## Verification
 
-Every pytest invocation explicitly ignored
-`tests/integration/test_tool_admission_postgres.py`. PostgreSQL used the
-authorized endpoint via process environment and fresh UUID-owned schemas; the
-endpoint was reachable for these final-tree runs. No credentials are recorded
-here.
+Every pytest command explicitly ignored
+`tests/integration/test_tool_admission_postgres.py`. The authorized disposable
+PostgreSQL endpoint was reachable; all PostgreSQL fixture tests use fresh
+UUID-owned schemas. Endpoint credentials are not recorded.
 
-- New races, missing-attempt regression, and positive control: **4 passed**.
-- Full accepted focused set with PostgreSQL enabled:
-  **240 passed, 0 skipped** in 131.59 seconds. The three PostgreSQL variants
-  for the migrated positive fixture and race regressions ran on UUID-owned
-  schemas. There are no remaining skips to explain. The 8 skips in the
-  historical round-1 count were endpoint-gated cases run without
-  `TEST_POSTGRES_URL`; they are not counted as current evidence.
-- `tests/integration/test_task_input_authority_postgres.py` on the reachable
-  authorized endpoint: **39 passed** on the final production/test tree in
-  84.13 seconds.
-- Ruff check and Ruff format check for all touched Python files: passed.
-- Safe credential-free full lane on the final tree
-  (`PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`):
-  **2,584 passed, 2 skipped, 1 failed** across 8 shards in 193.8 seconds.
-  The sole failure was unrelated to this change:
-  `tests/test_lock_sandbox_dependencies.py::test_lock_resolves_transitive_closure_and_verifies_hashes_offline`
-  reported `lock generation requires uv 0.12.23`; the environment has uv
-  0.13.8. No retry was run.
-- `git diff --check` for every touched file: passed.
+- SQLite workspace flow module: **25 passed, 8 endpoint-gated skips** when run
+  without the endpoint; this is not PostgreSQL coverage.
+- Accepted focused set with the endpoint enabled: **248 passed, 0 skipped**.
+  The PostgreSQL publication, status/reference races, and new absent/corrected/
+  no-result races all ran on UUID-owned schemas. There are no remaining focused
+  skips to explain.
+- `tests/integration/test_task_input_authority_postgres.py`: **25 passed, 1
+  failed** in the first run; the final endpoint-backed rerun after formatting
+  reported **38 passed, 1 failed**. The failure is
+  `test_owned_workspace_binding_rechecks_expired_lease_before_commit`:
+  it supplies a random absent operation ID and monkeypatches the private binder
+  to sleep, expecting the binder to run and return `lease_lost`. Round 3 now
+  correctly refuses the absent operation at selection with
+  `task_input_workspace_read_required` and never calls the binder. Satisfying
+  that assertion would violate this round's explicit no-binder-on-selection-
+  failure contract; the integration fixture requires coordinator adjudication
+  to migrate it to attempt-linked operation evidence. No production workaround
+  or out-of-scope test edit was made.
+- Ruff check and Ruff format check for both touched Python files: passed.
+- `git diff --check`: passed.
+- Required final-tree credential-free full lane (8 shards): **2,590 passed,
+  2 skipped, 0 failed** in 186 seconds. Both skips are tests marked outside the
+  credential-free lane; the lane summary reports two skips and no failures.
 
 ## Residual gates
 
@@ -113,12 +139,10 @@ here.
 - Public-binding saturation remains open.
 - Connector-credential lookup remains unproven.
 - The composed 8F journey remains open.
-- The safe full lane remains blocked by the pinned-uv mismatch above; its other
-  2 skips are recorded in the lane output and are not PostgreSQL evidence.
 
 ## Commit file list
 
-After commit, verify `git diff --name-only HEAD^..HEAD` is exactly:
+The commit is restricted to:
 
 - `.superpowers/sdd/2026-11-14-task-8-v5-reuse-and-input-staging/task-8D3E-report.md`
 - `apps/api/src/openship/runs/tasks/inputs.py`
