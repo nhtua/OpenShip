@@ -8,16 +8,15 @@ consumer reaches the search credential broker” is structurally absent; this
 change records that boundary instead of changing the broker or widening gateway
 error handling.
 
-## Bound workspace-read consumer case
+## Bound workspace-read: binding present, not consumed
 
 The fixture persists a producer run, a produced artifact, and its
 `TaskInputBinding` before dispatch. Producer run, consumer run, connector, and
 credential identifiers are distinct. The consumer executes the matching
 `workspace_read_file` capability reference against an unavailable artifact and
 receives the maintained `artifact_not_found` refusal. The consumer operation
-does not produce a `TaskStepAttempt`, and the fixture asserts counts for
-producer operations, producer artifacts, task attempts, and bindings before,
-after, and after rollback in a fresh session. It also observes that no
+does not consume the persisted binding. This case proves binding presence only;
+the separate Python case below proves consumption. It observes that no
 `SearchCredentialBroker` was constructed.
 
 The earlier 8C identity failures were:
@@ -32,6 +31,37 @@ those identity checks pass. The next maintained boundary is the local workspace
 handler’s artifact lookup, which refuses the deliberately unavailable artifact.
 The broker is not constructed.
 
+## Bound `python_execute`: binding consumed
+
+The new end-to-end case uses the accepted `PythonLane`, `_v6_task`, and
+`_prior_run` helpers. It enables `planning_v2_enabled` in the test only, pins
+the `python_execute` reference, persists the producer artifact binding, and
+passes its artifact id through `input_ids` plus the current task-step context.
+The gateway admits the matching operation; `resolve_chat_inputs` authorizes
+the selected artifact and `resolve_operation_input_pins` resolves its durable
+binding (`admission.py:394-441`). The test verifies the persisted operation pin
+identifies that binding and step, and observes the staged input bytes reaching
+the sandbox preparation.
+
+The consumer operation succeeds with no error (there is no connector
+classification); the `SearchCredentialBroker` constructor observer records
+zero constructions. The precise broker eligibility gate is
+`gateway.py:254-255`: the Python manifest has schema version 1 and no
+`connector_kinds`, so the schema-v2/v3 connector guard is false. The consuming
+step reaches and passes input resolution but does not reach a broker call.
+
+The durable-state comparison uses row counts and these specific fields:
+producer `ToolOperation` `(id, status)`; producer `Artifact`
+`(id, sha256, size_bytes, originating_operation_id)`; task binding
+`(id, producer_run_id, artifact_id, artifact_sha256)`; and producer
+`TaskStepAttempt` `(id, operation_id, status)`. Those values and counts are
+equal before dispatch, after dispatch, and after rollback followed by a fresh
+session. These assertions establish no new rows in those scopes and those
+listed fields unchanged; they do not assert every field of every row is
+unchanged. The consumer operation is separate and contains the exact durable
+input pin. Producer run, consumer run, connector, credential, artifact, and
+binding identifiers are distinct.
+
 ## Structural reachability and denial evidence
 
 Bound input resolution is gated to `python_execute` in
@@ -44,38 +74,47 @@ publication check is at `:1176-1177`). Search manifests are schema version 2,
 carry the connector kind and `web_search` operation at
 `apps/api/src/openship/capabilities/catalog.py:215-244`.
 
-Therefore the broker denial family cannot be exercised by a bound
-`python_execute` consumer: that is an absent path in maintained code, not a
-reachable conjunction lacking a test. The new module separately exercises the
-real `SearchCredentialBroker` lookup against persisted connector rows for
-revoked credential, disabled connector, expired credential, missing credential,
-missing revision, kind mismatch, and unavailable store. It also exercises the
-gateway’s maintained pre-dispatch projection for every closed broker code;
-that projection test injects the broker refusal and is not evidence that a
-bound consumer reached the broker. Existing accepted connector and gateway
-tests remain the evidence for other broker/gateway behaviors.
+Therefore the broker denial family is UNREACHABLE from a bound consumer: the
+only capability that consumes bound step inputs is `python_execute`, whose
+manifest cannot select the connector branch. Binding PRESENT is established by
+the workspace-read case; binding CONSUMED is established only by the successful
+Python case above. The new module separately exercises real
+`SearchCredentialBroker` lookups against persisted connector rows for revoked
+credential, disabled connector, expired credential, missing credential, missing
+revision, kind mismatch, and unavailable store. The separate gateway
+pre-dispatch projection cases inject each closed broker refusal and are not
+evidence of a real broker denial during bound-input consumption.
 
 Plainly: the real broker is proven to return `connector_revoked`,
 `connector_unavailable` (disabled connector), `connector_expired`,
 `connector_scope_denied` (missing credential/revision and kind mismatch), and
-`credential_store_unavailable` for the cases above. A non-active credential
-state cannot be persisted under the current database check constraint
-(`connector_credentials.state IN ('active', 'revoked')`); the disabled
-connector branch proves the required `connector_unavailable` code. All
-connector denials remain upstream of a bound consumer because no maintained
-bound-consumer-to-broker path exists. The gateway projection cases use an
-injected error and are explicitly not presented as real broker lookups.
+`credential_store_unavailable` for the cases above. Credential state is
+constrained to `active` or `revoked` (`connectors/models.py:137-139`), and the
+persistable `revoked` credential state is checked before the non-active
+fallback (`broker.py:87-96`). Other non-active states are excluded by that
+constraint. The gateway projection cases use an injected error and are
+explicitly not presented as real broker lookups. The broker denial family is
+UNREACHABLE from a bound consumer.
 
-## RED observation
+## Fixture/setup failures (not behavioral RED evidence)
 
-The first new-module run failed as expected while establishing fixture
-authority: binding refused with `task_input_scope_mismatch` because the
-artifact’s producer run did not yet exist. After adding a persisted,
-distinct producer run, the next run exposed that workspace-read schema-v1
-manifests do not define `connector_kinds`; the test was corrected to treat the
-field as absent. A later non-active-state case hit the database check constraint
-before broker execution; that case was removed, and the valid disabled
-connector case remains.
+There was no behavioral RED evidence: production code was never changed.
+Round-one setup failures were fixture/setup failures: the first binding attempt
+had no persisted producer and refused with `task_input_scope_mismatch`; an
+assumption that a schema-v1 workspace manifest had `connector_kinds` raised
+`AttributeError`; and a test attempted an invalid non-active credential value,
+which the database check constraint rejected.
+
+In round two, the initial bound-Python attempt failed before exercising binding
+authority because its fixture omitted the submission-pinned `selected_artifacts`
+reference. The observed refusal was `tool_input_unavailable` in
+`resolve_chat_inputs` (`admission.py:190-191`), before
+`resolve_operation_input_pins`. Adding the accepted submission pin corrected
+the fixture; the end-to-end consuming case then passed. This was a fixture/setup
+failure, not a production defect, and no production files were modified.
+One subsequent test run also caught an `UnboundLocalError` from placing the
+distinct-artifact/binding assertion before those fixture rows were created;
+moving the assertion after fixture creation resolved this test-setup error.
 
 ## Verification
 
@@ -83,21 +122,19 @@ Every pytest invocation included
 `--ignore=tests/integration/test_tool_admission_postgres.py`. That fixed-database
 module was not run, collected, or cleaned.
 
-- New module: **13 collected, 13 passed**.
-- New module + `test_task_input_bindings.py` + all `tests/connectors/` modules:
-  **208 passed, 0 skipped**.
+- New module: **14 collected, 14 passed**.
 - Gateway input chain with PostgreSQL endpoint configured:
   **16 passed, 0 skipped**.
 - `tests/integration/test_task_input_authority_postgres.py`:
   **40 passed, 0 failed**.
 - Accepted 13-module focused set with PostgreSQL endpoint configured:
   **331 passed, 0 skipped**.
-- Pool/public-saturation/deployed-engine/compatibility group with PostgreSQL
-  endpoint configured: **19 passed, 0 skipped**.
+- Connector + pool/public-saturation/deployed-engine/compatibility group with
+  PostgreSQL endpoint configured plus the new module: **161 passed, 0 skipped**.
 - Ruff check: passed. Ruff format check: passed. `git diff --check`: passed.
 - Credential-free full lane (run once, last, without `TEST_POSTGRES_URL`):
-  `lane total: 2 skipped, 2646 passed, in 220.2s across 8 shards`.
-  The command exited successfully; this exceeds the ≥2,633 passed baseline.
+  `lane total: 2 skipped, 2647 passed, in 198.1s across 8 shards`.
+  The command exited successfully and met the ≥2,646 passed baseline.
 
 PostgreSQL verification used the process environment URL against the existing
 test database and UUID-owned test schemas only. No database was created or

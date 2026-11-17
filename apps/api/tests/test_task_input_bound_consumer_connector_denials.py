@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -187,6 +188,197 @@ async def test_bound_workspace_read_is_not_a_connector_broker_dispatch(
         lane.db.close()
 
 
+@pytest.mark.asyncio
+async def test_bound_python_consumer_consumes_input_without_connector_broker(
+    monkeypatch, tmp_path
+):
+    import httpx
+
+    from src.openship.capabilities.contracts import ArtifactRef
+    from src.openship.runs.tasks.inputs import bind_task_input
+    from src.openship.sandboxes import tool as sandbox_tool
+    from tests.sandboxes.test_python_tool import PythonLane
+    from tests.sandboxes.test_tool import Provider, enable_sandbox
+    from tests.test_task_input_bindings import _prior_run, _v6_task
+
+    enable_sandbox(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute")
+    lane = PythonLane(tmp_path)
+    broker_constructions = []
+    original_broker = gateway_module.SearchCredentialBroker
+    original_prepare = sandbox_tool.prepare_execution
+    staged_inputs = []
+
+    def observe_broker(*args, **kwargs):
+        broker_constructions.append((args, kwargs))
+        return original_broker(*args, **kwargs)
+
+    def observe_prepare(*args, **kwargs):
+        prepared = original_prepare(*args, **kwargs)
+        staged_inputs.append(prepared.inputs)
+        return prepared
+
+    monkeypatch.setattr(gateway_module, "SearchCredentialBroker", observe_broker)
+    monkeypatch.setattr(sandbox_tool, "prepare_execution", observe_prepare)
+    producer = None
+    try:
+        task = _v6_task(lane, monkeypatch)
+        producer = _prior_run(lane)
+        artifact_bytes = b"bound-consumer-payload"
+        artifact = lane.store_artifact(artifact_bytes)
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        artifact_ref = ArtifactRef(
+            id=artifact.id,
+            sha256=artifact.sha256,
+            size_bytes=artifact.size_bytes,
+            media_type=artifact.media_type,
+        )
+        binding = bind_task_input(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            artifact=artifact_ref,
+            purpose="data",
+        )
+        lane.db.commit()
+
+        python_ref = lane.ref
+        execution = ExecutionConfig(
+            graph_kind="chat",
+            graph_version=6,
+            allowed_capabilities=(python_ref,),
+            selected_artifacts=(artifact_ref,),
+        )
+        lane.execution = execution
+        lane.run.kind = "chat"
+        lane.run.graph_version = 6
+        lane.run.execution_configuration = execution.model_dump_json()
+        lane.db.commit()
+
+        provider = Provider()
+        provider.command_response = lambda _body: httpx.Response(
+            200, content=b'{"type":"execution_complete","exit_code":0}\n'
+        )
+        provider.listing = lambda _path: []
+        provider.install(monkeypatch)
+
+        producer_id = producer.id
+        consumer_id = lane.run.id
+        connector_id = uuid.uuid4()
+        credential_id = uuid.uuid4()
+        assert (
+            len(
+                {
+                    producer_id,
+                    consumer_id,
+                    connector_id,
+                    credential_id,
+                    artifact.id,
+                    binding.id,
+                }
+            )
+            == 6
+        )
+
+        def state(db):
+            operation_rows = (
+                db.query(ToolOperation)
+                .filter_by(run_id=producer_id)
+                .order_by(ToolOperation.id)
+                .all()
+            )
+            artifact_rows = (
+                db.query(Artifact)
+                .filter_by(originating_run_id=producer_id)
+                .order_by(Artifact.id)
+                .all()
+            )
+            binding_rows = (
+                db.query(TaskInputBinding)
+                .filter_by(task_id=task.id)
+                .order_by(TaskInputBinding.id)
+                .all()
+            )
+            attempt_rows = (
+                db.query(TaskStepAttempt)
+                .filter_by(run_id=producer_id)
+                .order_by(TaskStepAttempt.id)
+                .all()
+            )
+            return (
+                tuple((row.id, row.status) for row in operation_rows),
+                tuple(
+                    (row.id, row.sha256, row.size_bytes, row.originating_operation_id)
+                    for row in artifact_rows
+                ),
+                tuple(
+                    (
+                        row.id,
+                        row.producer_run_id,
+                        row.artifact_id,
+                        row.artifact_sha256,
+                    )
+                    for row in binding_rows
+                ),
+                tuple((row.id, row.operation_id, row.status) for row in attempt_rows),
+            )
+
+        with lane.session_factory() as before:
+            before_state = state(before)
+        result = await ToolGateway(lane.context().session_factory).execute_tool(
+            claim=lane.claim,
+            context=lane.context(),
+            logical_call_id="consumer:bound-python-input",
+            ref=python_ref,
+            arguments={
+                "source": "print('consumed bound input')\n",
+                "input_ids": {"bound.txt": str(artifact.id)},
+                "parameters": {},
+                "output_media": {},
+            },
+            inputs=(),
+            task_step_context={
+                "task_id": str(task.id),
+                "step_id": "analyze",
+                "plan_revision": 1,
+            },
+            control=InvocationControl(),
+        )
+
+        assert result.status == "succeeded", result.error
+        assert staged_inputs == [{"bound.txt": artifact_bytes}]
+        assert broker_constructions == []
+        assert result.error is None
+        with lane.session_factory() as after:
+            consumer_operation = after.get(ToolOperation, result.operation_id)
+            assert consumer_operation is not None
+            refs = json.loads(consumer_operation.input_artifact_refs)
+            assert refs[0]["pin"]["binding_id"] == str(binding.id)
+            assert refs[0]["pin"]["task_id"] == str(task.id)
+            assert refs[0]["pin"]["step_id"] == "analyze"
+            assert refs[0]["artifact"]["id"] == str(artifact.id)
+            assert state(after) == before_state
+            after.rollback()
+        with lane.session_factory() as after_rollback:
+            assert state(after_rollback) == before_state
+        python_manifest = next(
+            item for item in list_capability_manifests() if item.id == python_ref.id
+        )
+        assert python_manifest.schema_version == 1
+        assert not getattr(python_manifest, "connector_kinds", ())
+        assert not (
+            python_manifest.schema_version in (2, 3)
+            and getattr(python_manifest, "connector_kinds", ())
+        )
+        assert result.error is None
+    finally:
+        lane.db.close()
+
+
 @pytest.mark.parametrize(
     ("scenario", "expected_code"),
     [
@@ -216,7 +408,7 @@ def test_search_broker_real_lookup_denial_family(
         connector = db.get(Connector, reference.id)
         credential = db.get(CredentialVersion, reference.credential_version_id)
         if scenario == "revoked-credential":
-            credential.revoked_at = datetime.now(UTC)
+            credential.state = "revoked"
         elif scenario == "disabled-connector":
             connector.enabled = False
         elif scenario == "expired-credential":
