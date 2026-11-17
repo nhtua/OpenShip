@@ -583,49 +583,58 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
         assert reloaded_attempt.id == completed_attempt_id
 
 
-def _expected_model_summary(profile, attempts):
-    """Derive terminal model evidence from the pinned fixture and run attempts."""
-    successful = [attempt for attempt in attempts if attempt.outcome == "succeeded"]
-    serving = successful[-1] if successful else None
-    profiles = (profile,)
-    serving_profile = (
-        next(
-            (item for item in profiles if item["id"] == serving.profile_id),
-            None,
-        )
-        if serving
-        else None
+def _expected_model_summary(snapshot, attempts):
+    """Mirror the durable model projection from the run snapshot and attempts."""
+    config = json.loads(snapshot)
+    primary = config["primary"]
+    fallbacks = config.get("fallbacks", ())
+    profiles = (primary, *fallbacks)
+    fallback_ids = tuple(profile["id"] for profile in fallbacks)
+    labels = {profile["id"]: profile["label"] for profile in profiles}
+    serving = next(
+        (
+            attempt
+            for attempt in reversed(tuple(attempts))
+            if attempt.outcome == "succeeded"
+        ),
+        None,
     )
+    assert serving is not None
+    assert serving.actual_model
+    serving_profile = next(
+        (profile for profile in profiles if profile["id"] == serving.profile_id),
+        None,
+    )
+    capabilities = serving_profile.get("capabilities") if serving_profile else None
     context_tokens = (
-        serving_profile.get("capabilities", {}).get("context_tokens")
-        if serving_profile
+        capabilities.get("context_tokens") if isinstance(capabilities, dict) else None
+    )
+    serving_context_tokens = (
+        context_tokens
+        if isinstance(context_tokens, int)
+        and not isinstance(context_tokens, bool)
+        and context_tokens > 0
         else None
     )
-    actual_model = (
-        serving.actual_model
-        if serving is not None and serving.actual_model
-        else next(
-            (
-                attempt.actual_model
-                for attempt in reversed(successful)
-                if attempt.actual_model
-            ),
-            None,
-        )
+    primary_endpoint = primary["endpoint"]
+    serving_destination_label = (
+        destination_label(primary_endpoint)
+        if serving.profile_id == primary["id"]
+        else serving.destination_label
     )
     return {
-        "profile_id": profile["id"],
-        "label": profile["label"],
-        "adapter": profile["adapter"],
-        "requested_model": profile["model"],
-        "serving_context_tokens": context_tokens,
-        "actual_model": actual_model,
-        "destination_label": destination_label(profile["endpoint"]),
-        "serving_profile_id": serving.profile_id if serving else None,
-        "serving_label": serving_profile["label"] if serving_profile else None,
-        "serving_adapter": serving.adapter if serving else None,
-        "serving_destination_label": serving.destination_label if serving else None,
-        "fallback_profile_ids": [],
+        "profile_id": primary["id"],
+        "label": primary["label"],
+        "adapter": primary["adapter"],
+        "requested_model": primary["model"],
+        "serving_context_tokens": serving_context_tokens,
+        "actual_model": serving.actual_model,
+        "destination_label": destination_label(primary_endpoint),
+        "serving_profile_id": serving.profile_id,
+        "serving_label": labels.get(serving.profile_id, serving.profile_id),
+        "serving_adapter": serving.adapter,
+        "serving_destination_label": serving_destination_label,
+        "fallback_profile_ids": list(fallback_ids),
         "recorded": True,
     }
 
@@ -1133,7 +1142,13 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
             .order_by(ProviderAttempt.ordinal)
             .all()
         )
-        expected_model = _expected_model_summary(profile, provider_attempts)
+        pinned_config = json.loads(completed.model_configuration)
+        assert pinned_config["primary"]["id"] == "primary-fixture"
+        assert pinned_config["primary"]["adapter"] == profile["adapter"]
+        assert pinned_config["primary"]["model"] == profile["model"]
+        expected_model = _expected_model_summary(
+            completed.model_configuration, provider_attempts
+        )
         event_payload = json.loads(failure.payload) if failure is not None else None
         counts_after = (
             fresh.query(ToolOperation).filter_by(run_id=run_id).count(),

@@ -305,3 +305,111 @@ The post-full-lane commit ran formatting/lint and secret-scan hooks; the
 API Unit Tests hook was skipped so no pytest run followed the required final
 full lane. All requested test suites above had completed green beforehand,
 except that the selected focused set's observed count remains below 331.
+
+## Round 5
+
+### Durable model-summary derivation
+
+`_expected_model_summary` now accepts the reloaded `Run.model_configuration`
+snapshot and the `ProviderAttempt` rows ordered by ordinal; it no longer accepts
+the in-memory profile dictionary and never reads the event payload. It follows
+`schemas._model_projection`: primary fields and fallback profiles/IDs are read
+from the durable snapshot; the last successful attempt selects the serving
+profile; labels and positive non-boolean context-token limits come from the
+corresponding pinned profile; actual model comes from the durable attempt. The
+primary and serving destination labels use the maintained `destination_label`
+on the pinned primary endpoint when primary served; a non-primary serving
+destination follows the attempt's durable destination label.
+The test also asserts the durable primary id is `primary-fixture`, and its
+adapter/model match the fixture's pinned spec. The whole event dictionary
+continues to be asserted against the derived model object.
+
+### Final round-5 endpoint-backed output
+
+New module:
+
+```text
+.....                                                                    [100%]
+=============================== warnings summary ===============================
+src/openship/auth/models.py:7
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/src/openship/auth/models.py:7: MovedIn20Warning: The ``declarative_base()`` function is now available as sqlalchemy.orm.declarative_base(). (deprecated since: 2.0) (Background on SQLAlchemy 2.0 at: https://sqlalche.me/e/b8d9)
+    Base = declarative_base()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+5 passed, 1 warning in 12.75s
+```
+
+Gateway input chain:
+
+```text
+................                                                         [100%]
+=============================== warnings summary ===============================
+src/openship/auth/models.py:7
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/src/openship/auth/models.py:7: MovedIn20Warning: The ``declarative_base()`` function is now available as sqlalchemy.orm.declarative_base(). (deprecated since: 2.0) (Background on SQLAlchemy 2.0 at: https://sqlalche.me/e/b8d9)
+    Base = declarative_base()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+16 passed, 1 warning in 14.52s
+```
+
+PostgreSQL input authority:
+
+```text
+........................................                                 [100%]
+=============================== warnings summary ===============================
+src/openship/auth/models.py:7
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/src/openship/auth/models.py:7: MovedIn20Warning: The ``declarative_base()`` function is now available as sqlalchemy.orm.declarative_base(). (deprecated since: 2.0) (Background on SQLAlchemy 2.0 at: https://sqlalche.me/e/b8d9)
+    Base = declarative_base()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+40 passed, 1 warning in 85.94s (0:01:25)
+```
+
+Connectors directory + Q6 group:
+
+```text
+........................................................................ [ 44%]
+........................................................................ [ 89%]
+.................                                                        [100%]
+=============================== warnings summary ===============================
+src/openship/auth/models.py:7
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/src/openship/auth/models.py:7: MovedIn20Warning: The ``declarative_base()`` function is now available as sqlalchemy.orm.declarative_base(). (deprecated since: 2.0) (Background on SQLAlchemy 2.0 at: https://sqlalche.me/e/b8d9)
+    Base = declarative_base()
+
+tests/connectors/test_aws_broker.py: 24 warnings
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/.venv/lib/python3.13/site-packages/botocore/session.py:819: DeprecationWarning: Fetching the endpoint_resolver component with the get_component() method is deprecated as the component has always been considered an internal interface of botocore
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+161 passed, 25 warnings in 57.24s
+```
+
+Endpoint-backed commands all carried
+`--ignore=tests/integration/test_tool_admission_postgres.py`. The endpoint was
+provided only through the process environment and is redacted from this report.
+The credential-free full lane was run last, with no `TEST_POSTGRES_URL`:
+
+```text
+PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane
+```
+
+```text
+full-lane
+--full-lane: the whole credential-free lane
+uv run pytest -q -m not postgres and not provider_live and not full_stack and not jetstream
+lane shards: 8
+uv run pytest -q -m not postgres and not provider_live and not full_stack and not jetstream -p scripts.pytest_shard
+shard 1/8 exit 0: 332 passed, 2580 deselected, 2 warnings in 160.05s (0:02:40)
+shard 2/8 exit 0: 332 passed, 2580 deselected, 2 warnings in 195.88s (0:03:15)
+shard 3/8 exit 0: 331 passed, 2581 deselected, 8 warnings in 156.76s (0:02:36)
+shard 4/8 exit 0: 330 passed, 1 skipped, 2581 deselected, 2 warnings in 162.36s (0:02:42)
+shard 5/8 exit 0: 331 passed, 2581 deselected, 26 warnings in 158.26s (0:02:38)
+shard 6/8 exit 0: 331 passed, 2581 deselected, 68 warnings in 180.59s (0:03:00)
+shard 7/8 exit 0: 330 passed, 1 skipped, 2581 deselected, 2 warnings in 191.24s (0:03:11)
+shard 8/8 exit 0: 331 passed, 2581 deselected, 2 warnings in 155.71s (0:02:35)
+lane total: 2 skipped, 2648 passed, in 198.2s across 8 shards
+```
+
+The commit's API Unit Tests hook is skipped so this required full lane remains
+the last pytest invocation; the endpoint-backed suites above passed, and the
+format/lint hooks still run.
