@@ -1,8 +1,8 @@
-"""Round-one Task 8 composition coverage and explicitly tracked blockers.
+"""Task 8F composed-flow coverage.
 
-The accepted component tests remain the source of evidence for individual
-staging and authority boundaries; this module records what can be exercised
-through the maintained chat-v6 gate without simulating internal invocations.
+The gate-off contract is covered here. The round-two composed journey and
+compiled binding-refusal scenarios remain open; the component tests are not
+substituted for those end-to-end cases.
 """
 
 from __future__ import annotations

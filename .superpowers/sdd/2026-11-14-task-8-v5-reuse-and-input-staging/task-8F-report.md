@@ -1,47 +1,40 @@
-# Task 8F round 1 report
+# Task 8F round 2 report
 
-Base and final production tree: `c03ed4d3dda162076d19ba6c0c81d6f5badf5e65`.
-No production source files were changed. The required production diff is empty.
+Base: `518713b7954aca39009c9b488da60cba93cf70e2`.
 
-## Verified
+## Outcome
 
-- The new chat-v6 dispatch path refuses when `settings.planning_v2_enabled` is
-  false: `test_chat_v6_task_path_is_refused_when_planning_gate_is_off` passes.
-  The flag is monkeypatched only in this test; the production default remains
-  unchanged.
-- New module: 1 collected, 1 passed.
+Round 2 did not implement the requested journey or compiled refusal cases.
+`tests/test_task8_end_to_end.py` retains the accepted gate-off test; its docstring
+now states that the composed and compiled scenarios are still open. No accepted
+component test is represented as end-to-end evidence. No production code was
+changed.
 
-## Blockers / acceptance status
+### Requested item status
 
-This round does **not** prove the composed journey or close 8F. In particular:
+1. **Composed read/bind/stage/reload/reuse/expiry journey:** OPEN; no such test
+   was added.
+2. **Compiled chat-v6 binding refusals:** OPEN; none was reached at the
+   compiled surface, on either route.
+   - `task_input_workspace_read_required`: NOT REACHED.
+   - `task_input_workspace_read_ambiguous`: NOT REACHED.
+   - `task_input_workspace_read_changed`: NOT REACHED.
 
-1. **Composed read → binding → staging → reload → sandbox reuse/expiry:** open.
-   The new test does not compose these steps. Existing unit/component evidence
-   was not substituted for the required single maintained-flow journey.
-2. **Compiled chat-v6 binding refusals:** all three are open and were **not**
-   reached at the compiled surface:
-   - `task_input_workspace_read_required`: not reached.
-   - `task_input_workspace_read_ambiguous`: not reached.
-   - `task_input_workspace_read_changed`: not reached.
+   Therefore there are no compiled projection-code, `SAFE_MESSAGES`, cause, or
+   refusal durable-state assertions to report.
+3. **Round-3 item 3:** OPEN and out of round-2 scope.
+4. **Gate-off:** the existing dispatch-level test remains and passes. Broader
+   end-to-end gate coverage remains open.
 
-   This round did not establish a sufficiently supplied fake-model sequence
-   that passes task assessment, planning, tool-call transcript admission, and
-   reaches `task_graph.py` step preparation (`:1097-1104`). No refusal,
-   provider projection, `SAFE_MESSAGES` equality, structured cause, or durable
-   before/after/rollback state is claimed.
-3. **Blocking-only-current-work, no same-name aliasing, policy/profile and
-   foreign-scope refusal, committed-operation reload without redispatch:** open.
-   These are not exercised in the new module.
-4. **Gate-off refusal:** verified only at `resolve_graph` dispatch. The
-   broader end-to-end gate behavior remains open.
-
-The missing coverage is a test-fixture/workflow limitation in this round; no
-production defect was demonstrated. Per the brief, production code was not
-modified. No PostgreSQL credential or URL is included in this report.
+This is a fixture/implementation blocker, not an observed production defect.
+The precise model-leg contracts and route seams in the round-2 brief were not
+translated into the requested maintained-flow fixtures in this round. No
+fabricated invocation or refusal was used. This round is not acceptance
+evidence.
 
 ## Verification
 
-New-module run (full output):
+New module alone (full output; no endpoint required):
 
 ```text
 ============================= test session starts ==============================
@@ -60,11 +53,19 @@ src/openship/auth/models.py:7
     Base = declarative_base()
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-========================= 1 passed, 1 warning in 1.29s =========================
+========================= 1 passed, 1 warning in 1.20s =========================
 ```
 
-Ruff formatting was run first; `ruff format` reported the file unchanged,
-`ruff check` passed, `ruff format --check` reported already formatted, and
-`git diff --check` passed. The full required focused lanes, connector/Q6 group,
-and credential-free full-lane run were not run. This round therefore remains
-incomplete and must not be treated as acceptance evidence.
+The required endpoint lanes (gateway chain 16/0, authority 40/0, focused
+331/0), connector/Q6 group, and credential-free full lane were not run. Thus no
+with-endpoint/group counts and no full-lane result are available. No pytest RED
+run was recorded for the unimplemented cases; the output above is the observed
+green gate-only run, not a RED result. PostgreSQL was not invoked. No database
+credentials are included here.
+
+Ruff formatting was run first: `ruff format` reported the test file unchanged;
+`ruff check` passed; `ruff format --check` reported already formatted; and
+`git diff --check` passed.
+
+Production source diff from `c03ed4d3dda162076d19ba6c0c81d6f5badf5e65`:
+**0 bytes**.
