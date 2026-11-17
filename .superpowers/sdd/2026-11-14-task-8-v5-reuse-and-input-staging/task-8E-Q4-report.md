@@ -2,11 +2,187 @@
 
 ## Status
 
-**Q4 projection implementation is complete. PostgreSQL-endpoint verification is
-blocked because `TEST_POSTGRES_URL` is not set in this environment. No 8E
-overall, 8F, or parent Task 8 acceptance is claimed.**
+**Q4 implementation and requested verification are complete; not 8E overall.**
+The three step-binding refusal cases now exercise actual workspace-read
+publication and the maintained task-graph step-binding wrapper, which invokes
+the real selector/binder and projects the exact provider code and safe copy.
+The compiled v6 conversation journey still does not express a
+workspace-read-consuming task step; the qualification boundary is described
+below rather than represented with fabricated graph behavior. No 8E overall,
+8F, or parent Task 8 acceptance is claimed.
 
-## Projection contract
+## Round 3 continuation
+
+### Contract and implementation state
+
+- `SAFE_MESSAGES` is the task-input vocabulary. `execution/gateway.py` derives
+  every `_PRE_DISPATCH_MESSAGES` key beginning with `task_input_` from that
+  mapping; connector/AWS/tool strings remain in the original literal map.
+- Current gateway copies were retained exactly for the pre-existing
+  `_PRE_DISPATCH_MESSAGES` task-input codes. New private-binder classifications
+  have fixed safe copy. No new code was added to
+  `RETRYABLE_ERROR_CODES`; these refusals require changed authority, a fresh
+  selection, restored lease, or refreshed task state rather than in-place retry.
+- `task_input_workspace_read_uncommitted` was removed from `SAFE_MESSAGES`.
+  Its only raises are in `bind_workspace_read_input` (`inputs.py:740-747,
+  763-768`), the public single-operation entry. The task-graph step selector
+  calls `bind_workspace_reads_for_step` (`inputs.py:900`) and the private binder
+  directly; it does not traverse that public entry.
+- Unknown `task_input_*` classifications outside `SAFE_MESSAGES` project to
+  `task_input_refusal_unclassified`; non-task-input unknowns still project to
+  `execution_interrupted`. A regression covers the aggregate fallback.
+- Injection-based task-graph regressions and direct projector assertions in
+  the gateway-chain test were removed. The current task-graph dispatch tests use
+  `ToolGateway`, including an actual gateway-published download artifact before
+  the refusal. They cover precise `tool_input_unavailable` and `lease_lost`
+  codes/copy, no new task-input binding or successful analyze attempt, and the
+  refused analyze operation is not admitted.
+- `test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_bytes`
+  now also publishes committed workspace-read results through the real
+  `ToolGateway`, then drives the maintained
+  `task_graph._bind_workspace_inputs_for_step` path for:
+  `task_input_workspace_read_required` (no succeeded attempt link),
+  `task_input_workspace_read_ambiguous` (two succeeded attempt-linked reads
+  for the same artifact), and `task_input_workspace_read_changed` (committed
+  result reference mutation after selection, followed by the actual binder).
+  Each asserts the structured HTTP refusal as the projected ProviderError's
+  cause, the exact projected code and `SAFE_MESSAGES` copy, and no change in
+  operation, attempt, or binding counts / no consumer binding. The changed-case
+  hook mutates committed evidence but calls the original private binder; it
+  does not replace the binder or manufacture an HTTP refusal.
+
+### Reachability table
+
+The following codes are raised on the step-input/admission/staging hop. Repeated
+sites are grouped by file; line numbers refer to this round-3 tree.
+
+| Code | Reachable raise sites |
+|---|---|
+| `task_input_workspace_read_required` | `runs/tasks/inputs.py:836, 1034, 1057, 1075` |
+| `task_input_workspace_read_ambiguous` | `runs/tasks/inputs.py:1064, 1080` |
+| `task_input_workspace_read_incomplete` | `runs/tasks/inputs.py:841, 1113, 1119` |
+| `task_input_workspace_read_changed` | `runs/tasks/inputs.py:884` |
+| `task_input_workspace_read_invalid` | `runs/tasks/inputs.py:855, 873, 995` |
+| `task_input_workspace_read_not_found` | `runs/tasks/inputs.py:827` |
+| `task_input_workspace_read_uncommitted` | `runs/tasks/inputs.py:744, 766`; raised only by the public single-operation binder, not reachable through the step selector |
+| `task_input_committed_read_unavailable` | `runs/tasks/inputs.py:90-183` (independent committed-read checks) |
+| `task_input_bytes_unavailable` | `runs/tasks/inputs.py:214, 219`; `sandboxes/tool.py:418` |
+| `task_input_digest_changed` | `runs/tasks/inputs.py:210, 224, 438`; `sandboxes/tool.py:372, 403, 416, 425` |
+| `task_input_scope_mismatch` | `runs/tasks/inputs.py:386, 409, 423, 454`; `execution/admission.py:209` |
+| `task_input_unavailable` | `runs/tasks/inputs.py:434`; `sandboxes/tool.py:401` |
+| `task_input_step_unapproved` | `runs/tasks/inputs.py:245, 258, 279, 294` |
+| `task_input_producer_missing` | `runs/tasks/inputs.py:444, 651` |
+| `task_input_changed` | `runs/tasks/inputs.py:643` |
+| `task_input_reference_changed` | `runs/tasks/inputs.py:672` |
+| `task_input_authority_changed` | `runs/tasks/inputs.py:253, 373, 479, 526, 531, 537, 554, 573, 590, 598, 620, 663`; `execution/admission.py:212, 229, 246, 384, 391, 429`; `sandboxes/tool.py:361` |
+| `task_input_authority_unavailable` | `execution/admission.py:146, 149`; `sandboxes/tool.py:306, 314` |
+| `task_input_plan_changed` | `execution/admission.py:222, 388, 432`; `sandboxes/tool.py:346` |
+| `task_input_session_changed` | `sandboxes/tool.py:378` |
+| `task_input_binding_revoked` | `sandboxes/tool.py:339, 356` |
+| `task_input_binding_missing` | `execution/admission.py:237` |
+| `task_input_binding_ambiguous` | `execution/admission.py:239` |
+| `task_input_binding_incomplete` | `execution/admission.py:242` |
+| `tool_input_unavailable` | `execution/admission.py:160, 191, 360, 505` |
+| `lease_lost` | `execution/admission.py:71, 104, 297, 305, 607`; `runs/tasks/inputs.py:523` |
+| `task_input_refusal_unclassified` | Projection fallback: `runs/task_graph.py:368-371` |
+| `task_input_reference_required` | `runs/tasks/inputs.py:352, 731, 811`; exact artifact references/operation IDs are supplied by the maintained step path, so not reachable on this hop |
+| `task_input_binding_invalid` | `runs/tasks/inputs.py:362`; task/step identity comes from validated task-graph state, so not reachable on this hop |
+| `task_input_selection_invalid` | `runs/tasks/inputs.py:919`; duplicate IDs are removed by `runs/task_graph.py:319` before the step binder, so not reachable on this hop. Malformed model arguments at `task_graph.py:292-318` become a local `unsupported_capability`, not this provider code. |
+
+Added provider entries are `task_input_workspace_read_invalid`,
+`task_input_workspace_read_not_found`, `task_input_authority_unavailable`,
+`task_input_scope_mismatch`, `task_input_plan_changed`,
+`task_input_digest_changed`, `task_input_bytes_unavailable`,
+`task_input_binding_revoked`, `task_input_binding_missing`,
+`task_input_binding_ambiguous`, `task_input_binding_incomplete`,
+`task_input_unavailable`, `task_input_changed`, `task_input_step_unapproved`,
+`task_input_producer_missing`, `task_input_reference_changed`, and
+`task_input_refusal_unclassified`; none was added to the retryable set.
+`task_input_workspace_read_uncommitted` is the sole removed provider entry and
+its unreachable sites are documented above. `task_input_selection_invalid` is
+not a reachable provider refusal on this hop: malformed selection is rejected
+locally, and duplicate IDs are deduplicated before invoking the binder.
+
+### Honest RED/GREEN evidence
+
+At base `3027c8b`, the new real-route dispatch test was copied into a temporary
+detached worktree and run for both cases. Each failed at the intended assertion:
+
+```text
+assert 'unsupported_capability' == 'tool_input_unavailable'
+assert 'unsupported_capability' == 'lease_lost'
+```
+
+The test calls the actual gateway; it first publishes a download artifact and
+then reaches the real gateway refusal. On the round-3 tree, both pass with the
+refusal's own code and `SAFE_MESSAGES` copy. The temporary worktree was removed.
+
+Binding-family qualification uses real publication through
+`ToolGateway.execute_tool` in `tests/test_task8_gateway_input_chain.py`, then
+calls the maintained step-preparation wrapper
+`runs/task_graph.py:322-352` (which invokes the real
+`bind_workspace_reads_for_step` at `:338-349`) and its actual authority selector
+at `runs/tasks/inputs.py:900-967, 1006-1083`. The compiled graph route is not
+used for these three refusal cases: the test task-graph lane is graph v5, while
+`runs/dispatch.py:19-28` maps graph v6 to `build_conversation_graph`, not
+`build_task_graph`; the v5 invocation only initializes `task_context` for
+`ExecutionConfigV6` at `runs/task_graph.py:520-553`. Constructing a purported
+compiled-v6 workspace-read journey here would therefore fake the route. The
+maintained pre-dispatch binding wrapper is the honest qualification boundary;
+there is no claim that these three cases were run through a compiled v6 graph.
+Artifact-byte staging failures remain a separate boundary: actual gateway
+publication returns a failed `PublishedToolResult`, rather than raising the
+original HTTP refusal through the task-graph projection catch.
+
+### Round 3 verification
+
+Every pytest command below explicitly ignores
+`tests/integration/test_tool_admission_postgres.py`; it was never run or
+collected. PostgreSQL fixtures used the authorized endpoint and fresh
+UUID-owned schemas; no database was created or dropped.
+
+- Task graph plus provider worker modules: **77 passed**.
+- Gateway input chain with endpoint: **16 passed, 0 skipped** (includes the
+  three real binding-family refusal cases).
+- Task-input authority PostgreSQL module with endpoint: **40 passed, 0 failed**.
+- Accepted focused set with endpoint, including both lock dependency cases:
+  **253 passed, 0 skipped**.
+- Ruff lint passed. Ruff formatter checks passed for the changed ranges of the
+  touched Python files (whole-file formatting would alter pre-existing
+  formatting outside these changes). `git diff --check` passed.
+- Credential-free full lane:
+  `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane`
+  — **2,622 passed, 2 skipped, 0 failed** across 8 shards in 190.0 seconds.
+  Shards 1–8 respectively reported 328, 327, 328, 328, 328, 327, 328, and
+  328 passed; the two skips were in shards 2 and 6. The fixed-database module
+  was excluded by `PYTEST_ADDOPTS` and was never run or collected.
+
+### Commit state and remaining blocker
+
+The three requested real binding-family cases are verified at the maintained
+step-preparation/binding authority; compiled-v6 journey coverage remains the
+qualification limitation above. The coordinator plan file remains untouched
+and unstaged. `git diff --name-only HEAD^..HEAD` for the requested commit:
+
+```text
+.superpowers/sdd/2026-11-14-task-8-v5-reuse-and-input-staging/task-8E-Q4-report.md
+apps/api/src/openship/execution/gateway.py
+apps/api/src/openship/providers/errors.py
+apps/api/src/openship/runs/task_graph.py
+apps/api/tests/test_provider_worker.py
+apps/api/tests/test_task8_gateway_input_chain.py
+apps/api/tests/test_task_graph.py
+```
+
+Qualification limitation: these binding refusals are not executed inside a
+compiled v6 conversation graph because that graph does not dispatch the v5
+task graph; the real maintained pre-dispatch authority path is tested instead.
+Staged-byte unavailability, deployed SQLite classification,
+public-binding saturation, connector-credential lookup, and the composed 8F
+journey remain outside this Q4 change. This does not claim 8E overall, 8F, or
+parent Task 8 acceptance.
+
+## Projection contract (round-2 state; superseded)
 
 Round 2 follows the coordinator's authorized provider-taxonomy extension. The
 step-0 docstring landed in `b92503b` and documents the caller-held,
@@ -60,7 +236,7 @@ described above; no refusal code is silently remapped to another code.
 `task_input_unavailable` is a distinct existing map entry and is not substituted
 for `tool_input_unavailable`.
 
-## Commits and changed paths
+## Commits and changed paths (round-2 history)
 
 The docstring commit `b92503b` changed:
 
@@ -90,7 +266,7 @@ Rayloc commit-message scans: `b92503b` — 0 findings (both clean scans before
 the successful retry); `df89b4f` — 0 findings. The final commit scan is recorded
 with the final commit.
 
-## Regression evidence
+## Regression evidence (round-2 history)
 
 - `test_task_input_refusal_codes_are_safe_nonretryable_provider_errors`:
   **RED** at the `b92503b` provider contract: all 9 new codes raised
@@ -115,7 +291,7 @@ with the final commit.
   `tool_input_unavailable` assertion stays intact; a ProviderError-vocabulary
   coherence assertion was added.
 
-## Verification
+## Verification (round-2 history; superseded by round 3 above)
 
 Every pytest invocation explicitly ignored
 `tests/integration/test_tool_admission_postgres.py`; that fixed-database module
@@ -148,7 +324,7 @@ was never run or collected.
   endpoint-gated PostgreSQL variants; without `TEST_POSTGRES_URL`, they are not
   PostgreSQL evidence.
 
-## Remaining blockers
+## Remaining blockers (round-2 history)
 
 - `TEST_POSTGRES_URL` is absent: the focused **250 passed / 0 skipped** endpoint
   run, all **40** PostgreSQL authority cases, and both endpoint-gated chain

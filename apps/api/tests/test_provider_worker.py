@@ -64,11 +64,27 @@ from .providers.conftest import (
         "task_input_workspace_read_ambiguous",
         "task_input_workspace_read_changed",
         "task_input_workspace_read_incomplete",
-        "task_input_workspace_read_uncommitted",
         "task_input_authority_changed",
         "task_input_session_changed",
         "tool_input_unavailable",
         "task_input_committed_read_unavailable",
+        "task_input_workspace_read_invalid",
+        "task_input_workspace_read_not_found",
+        "task_input_authority_unavailable",
+        "task_input_scope_mismatch",
+        "task_input_plan_changed",
+        "task_input_digest_changed",
+        "task_input_bytes_unavailable",
+        "task_input_binding_revoked",
+        "task_input_binding_missing",
+        "task_input_binding_ambiguous",
+        "task_input_binding_incomplete",
+        "task_input_unavailable",
+        "task_input_changed",
+        "task_input_step_unapproved",
+        "task_input_producer_missing",
+        "task_input_reference_changed",
+        "task_input_refusal_unclassified",
     ],
 )
 def test_task_input_refusal_codes_are_safe_nonretryable_provider_errors(code):
@@ -78,6 +94,20 @@ def test_task_input_refusal_codes_are_safe_nonretryable_provider_errors(code):
     assert error.safe_message == SAFE_MESSAGES[code]
     assert error.retryable is False
     assert error.public == {"code": code, "message": SAFE_MESSAGES[code]}
+
+
+def test_gateway_task_input_messages_are_single_sourced_from_provider_vocabulary():
+    from src.openship.execution.gateway import _PRE_DISPATCH_MESSAGES
+
+    assert {
+        code: message
+        for code, message in _PRE_DISPATCH_MESSAGES.items()
+        if code.startswith("task_input_")
+    } == {
+        code: message
+        for code, message in SAFE_MESSAGES.items()
+        if code.startswith("task_input_")
+    }
 
 
 # --- The installation, a queued run, and one worker job ----------------------------

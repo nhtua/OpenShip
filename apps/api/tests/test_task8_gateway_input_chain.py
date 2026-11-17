@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email import policy
 from email.parser import BytesParser
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -120,6 +121,9 @@ def test_gateway_interruption_preserves_task_input_refusal_code(code):
         "revoke",
         "plan-change",
         "epoch-change",
+        "step-missing-attempt",
+        "step-ambiguous-origin",
+        "step-changed-after-selection",
         pytest.param("pg-success", marks=pytest.mark.postgres),
         pytest.param("pg-plan-change", marks=pytest.mark.postgres),
     ],
@@ -278,19 +282,112 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
             control=InvocationControl(),
         )
         assert unbound_publication.status == "succeeded", unbound_publication.error
-        lane.db.add(
-            TaskStepAttempt(
-                task_id=consumer_task.id,
-                run_id=producer_run.id,
-                plan_revision=1,
-                step_id="read",
-                ordinal=1,
-                graph_version=6,
-                status="succeeded",
-                operation_id=published.operation_id,
+        if scenario != "step-missing-attempt":
+            lane.db.add(
+                TaskStepAttempt(
+                    task_id=consumer_task.id,
+                    run_id=producer_run.id,
+                    plan_revision=1,
+                    step_id="read",
+                    ordinal=1,
+                    graph_version=6,
+                    status="succeeded",
+                    operation_id=published.operation_id,
+                )
             )
-        )
+        if scenario == "step-ambiguous-origin":
+            duplicate = await gateway.execute_tool(
+                claim=producer_claim,
+                context=producer_context,
+                logical_call_id="producer:duplicate-workspace-read",
+                ref=read_ref,
+                arguments={
+                    "artifact_id": str(source.id),
+                    "offset": 0,
+                    "max_bytes": 4096,
+                },
+                control=InvocationControl(),
+            )
+            assert duplicate.status == "succeeded", duplicate.error
+            lane.db.add(
+                TaskStepAttempt(
+                    task_id=consumer_task.id,
+                    run_id=producer_run.id,
+                    plan_revision=1,
+                    step_id="read-again",
+                    ordinal=2,
+                    graph_version=6,
+                    status="succeeded",
+                    operation_id=duplicate.operation_id,
+                )
+            )
         lane.db.commit()
+
+        if scenario.startswith("step-"):
+            from src.openship.providers.errors import SAFE_MESSAGES, ProviderError
+            from src.openship.runs import task_graph
+            from src.openship.runs.tasks import inputs as task_inputs
+
+            if scenario == "step-changed-after-selection":
+                original_bind = task_inputs._bind_workspace_read_input
+
+                def observe_bind_after_mutating_committed_result(
+                    db, *, operation_id, **kwargs
+                ):
+                    if operation_id == published.operation_id:
+                        with lane.session_factory.begin() as mutation:
+                            operation = mutation.get(ToolOperation, operation_id)
+                            result = json.loads(operation.result_json)
+                            result["sha256"] = "f" * 64
+                            operation.result_json = json.dumps(result)
+                            operation.result_digest = hashlib.sha256(
+                                operation.result_json.encode()
+                            ).hexdigest()
+                    return original_bind(db, operation_id=operation_id, **kwargs)
+
+                monkeypatch.setattr(
+                    task_inputs,
+                    "_bind_workspace_read_input",
+                    observe_bind_after_mutating_committed_result,
+                )
+
+            invocation = SimpleNamespace(
+                claim=producer_claim,
+                session_factory=lane.session_factory,
+            )
+            expected_refusal = {
+                "step-missing-attempt": "task_input_workspace_read_required",
+                "step-ambiguous-origin": "task_input_workspace_read_ambiguous",
+                "step-changed-after-selection": "task_input_workspace_read_changed",
+            }[scenario]
+            with lane.session_factory() as before:
+                before_operations = before.query(ToolOperation).count()
+                before_attempts = before.query(TaskStepAttempt).count()
+                before_bindings = before.query(TaskInputBinding).count()
+            with pytest.raises(ProviderError) as caught:
+                task_graph._bind_workspace_inputs_for_step(
+                    invocation,
+                    SimpleNamespace(task_id=consumer_task.id),
+                    plan_revision=1,
+                    step_id="analyze",
+                    capability_id="python_execute",
+                    selected_artifact_ids=(source.id,),
+                )
+            assert caught.value.code == expected_refusal
+            assert caught.value.safe_message == SAFE_MESSAGES[expected_refusal]
+            assert isinstance(caught.value.cause, HTTPException)
+            with lane.session_factory() as diagnostic:
+                assert diagnostic.query(ToolOperation).count() == before_operations
+                assert diagnostic.query(TaskStepAttempt).count() == before_attempts
+                assert diagnostic.query(TaskInputBinding).count() == before_bindings
+                assert (
+                    diagnostic.query(TaskInputBinding)
+                    .filter_by(task_id=consumer_task.id, step_id="analyze")
+                    .count()
+                    == 0
+                )
+            return
+
         bindings = bind_workspace_reads_for_step(
             lane.db,
             claim=producer_claim,
@@ -544,14 +641,6 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
         assert producer_capability.value.detail["error"]["code"] == (
             "unsupported_capability"
         )
-        from src.openship.runs.task_graph import _project_gateway_refusal
-
-        projected_capability = _project_gateway_refusal(producer_capability.value)
-        assert projected_capability.code == "unsupported_capability"
-        assert (
-            projected_capability.safe_message
-            == "the tool authority check rejected this step."
-        )
         with pytest.raises(HTTPException) as executable_data:
             await gateway.execute_tool(
                 claim=consumer_claim,
@@ -573,13 +662,6 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
                 control=InvocationControl(),
             )
         assert executable_data.value.detail["error"]["code"] == "tool_input_unavailable"
-        projected_input_refusal = _project_gateway_refusal(executable_data.value)
-        assert projected_input_refusal.code == "tool_input_unavailable"
-        assert (
-            projected_input_refusal.safe_message
-            == "the tool authority check rejected this step."
-        )
-        assert projected_input_refusal.cause is executable_data.value
     finally:
         lane.db.close()
 

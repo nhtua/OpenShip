@@ -359,7 +359,18 @@ def _project_gateway_refusal(
     detail = refused.detail
     error = detail.get("error") if isinstance(detail, dict) else None
     code = error.get("code") if isinstance(error, dict) else None
-    if not isinstance(code, str) or code not in SAFE_MESSAGES:
+    if not isinstance(code, str):
+        return ProviderError(
+            "execution_interrupted",
+            safe_message="the tool authority check rejected this step.",
+            cause=refused,
+        )
+    if code.startswith("task_input_") and code not in SAFE_MESSAGES:
+        return ProviderError(
+            "task_input_refusal_unclassified",
+            cause=refused,
+        )
+    if code not in SAFE_MESSAGES:
         return ProviderError(
             "execution_interrupted",
             safe_message="the tool authority check rejected this step.",
@@ -372,10 +383,13 @@ def _project_gateway_refusal(
         code,
         safe_message=_PRE_DISPATCH_MESSAGES.get(
             code,
-            (
-                f"Task input binding refused: {code}"
-                if include_code_in_fallback
-                else "the tool authority check rejected this step."
+            SAFE_MESSAGES.get(
+                code,
+                (
+                    f"Task input binding refused: {code}"
+                    if include_code_in_fallback
+                    else "the tool authority check rejected this step."
+                ),
             ),
         ),
         cause=refused,

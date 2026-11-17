@@ -46,7 +46,8 @@ SAFE_MESSAGES: Mapping[str, str] = {
     ),
     "connector_dismissed": "The Connector wait was dismissed.",
     "task_input_workspace_read_required": (
-        "Select a committed workspace-read result from an earlier step before continuing."
+        "Task input selection is required; select a committed workspace read "
+        "(task_input_workspace_read_required)."
     ),
     "task_input_workspace_read_ambiguous": (
         "Select one committed workspace-read result for this step."
@@ -57,14 +58,58 @@ SAFE_MESSAGES: Mapping[str, str] = {
     "task_input_workspace_read_incomplete": (
         "Complete the selected workspace-read step before using its result."
     ),
-    "task_input_workspace_read_uncommitted": (
-        "Wait for the workspace-read result to be committed, then select it again."
-    ),
     "task_input_authority_changed": (
-        "Task input authority changed. Refresh the task and select an authorized input."
+        "Task input authority changed; refresh the task before continuing."
     ),
     "task_input_session_changed": (
-        "The task session changed. Refresh the task before continuing."
+        "The task session changed; refresh the task before continuing."
+    ),
+    "task_input_workspace_read_invalid": (
+        "The committed workspace read is invalid; run the read again and select its current result."
+    ),
+    "task_input_workspace_read_not_found": (
+        "The workspace-read operation is unavailable; run it again and select its current result."
+    ),
+    "task_input_authority_unavailable": (
+        "Task input authority is unavailable for this execution."
+    ),
+    "task_input_scope_mismatch": (
+        "The task input is outside the consumer task's authorized scope."
+    ),
+    "task_input_plan_changed": (
+        "The validated task plan changed; refresh the task before continuing."
+    ),
+    "task_input_digest_changed": (
+        "The approved task input bytes changed; select a verified artifact again."
+    ),
+    "task_input_bytes_unavailable": (
+        "The approved task input bytes could not be read safely."
+    ),
+    "task_input_binding_revoked": (
+        "The approved task input binding was revoked; reselect an authorized input."
+    ),
+    "task_input_binding_missing": ("No current task binding authorizes this input."),
+    "task_input_binding_ambiguous": (
+        "More than one task binding matches this input; resolve the ambiguity."
+    ),
+    "task_input_binding_incomplete": (
+        "The task input binding is incomplete and cannot be staged."
+    ),
+    "task_input_unavailable": ("The approved task input is no longer available."),
+    "task_input_changed": (
+        "The task input changed while it was being bound; select a current input again."
+    ),
+    "task_input_step_unapproved": (
+        "This task step is not approved to use the selected input; refresh the task."
+    ),
+    "task_input_producer_missing": (
+        "The task input source result is unavailable; run its source step again."
+    ),
+    "task_input_reference_changed": (
+        "The bound artifact changed; select a verified artifact again."
+    ),
+    "task_input_refusal_unclassified": (
+        "A task input was refused for an unclassified reason; refresh the task and select an authorized input again."
     ),
     "tool_input_unavailable": (
         "The selected tool input is unavailable. Select an available source file and try again."
