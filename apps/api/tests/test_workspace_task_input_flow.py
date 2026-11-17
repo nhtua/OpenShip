@@ -286,6 +286,18 @@ def test_committed_workspace_read_binds_exact_artifact_and_reloads(
             output_artifact_ids="[]",
         )
         lane.db.add(operation)
+        lane.db.add(
+            TaskStepAttempt(
+                task_id=task.id,
+                run_id=lane.run.id,
+                plan_revision=1,
+                step_id="read",
+                ordinal=1,
+                graph_version=6,
+                status="succeeded",
+                operation_id=operation_id,
+            )
+        )
         lane.db.commit()
 
         binding = bind_workspace_read_input(
@@ -306,6 +318,69 @@ def test_committed_workspace_read_binds_exact_artifact_and_reloads(
         with lane.context().session_factory() as fresh:
             loaded = fresh.get(TaskInputBinding, binding.id)
             assert loaded.artifact == binding.artifact
+    finally:
+        lane.db.close()
+
+
+def test_single_operation_binding_requires_succeeded_step_attempt(
+    tmp_path, monkeypatch
+):
+    lane = Lane(tmp_path)
+    try:
+        task = _v6_task(lane, monkeypatch)
+        monkeypatch.setattr(settings, "artifact_root", lane.store.root)
+        monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
+        artifact = lane.store_artifact(b"unlinked evidence")
+        content_digest = hashlib.sha256(b"unlinked evidence").hexdigest()
+        result = {
+            "workspace_id": str(uuid.uuid4()),
+            "artifact_id": str(artifact.id),
+            "version_id": str(artifact.id),
+            "sha256": content_digest,
+            "media_type": "text/plain",
+            "size_bytes": len(b"unlinked evidence"),
+            "offset": 0,
+            "content": "unlinked evidence",
+            "next_offset": None,
+        }
+        operation = ToolOperation(
+            run_id=lane.run.id,
+            project_id=lane.project.id,
+            conversation_id=lane.conversation.id,
+            principal_id=lane.user.id,
+            logical_call_id="unlinked-read",
+            capability_id="workspace_read_file",
+            capability_version="1",
+            manifest_digest="a" * 64,
+            arguments_json=json.dumps({"artifact_id": str(artifact.id), "offset": 0}),
+            arguments_digest="b" * 64,
+            request_digest="c" * 64,
+            configuration_revision="test",
+            execution_bundle_digest="d" * 64,
+            status="succeeded",
+            result_json=json.dumps(result),
+            result_digest=hashlib.sha256(json.dumps(result).encode()).hexdigest(),
+            output_artifact_ids="[]",
+        )
+        lane.db.add(operation)
+        lane.db.commit()
+
+        with pytest.raises(HTTPException) as caught:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                operation_id=operation.id,
+            )
+
+        assert caught.value.detail["error"]["code"] == (
+            "task_input_workspace_read_required"
+        )
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+        assert lane.db.get(ToolOperation, operation.id).status == "succeeded"
+        assert lane.db.query(TaskStepAttempt).filter_by(task_id=task.id).count() == 0
     finally:
         lane.db.close()
 
@@ -1091,6 +1166,30 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                 )
             )
             lane.db.commit()
+        ambiguous_source = lane.db.get(ToolOperation, read_operation_ids[0])
+        ambiguous_values = {
+            column.name: getattr(ambiguous_source, column.name)
+            for column in ToolOperation.__table__.columns
+        }
+        ambiguous_values.update(id=uuid.uuid4(), logical_call_id="ambiguous-read")
+        ambiguous_operation = ToolOperation(**ambiguous_values)
+        lane.db.add(ambiguous_operation)
+        lane.db.commit()
+        with pytest.raises(HTTPException) as operation_ambiguity:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task_id,
+                plan_revision=1,
+                step_id="consume",
+                operation_id=ambiguous_operation.id,
+            )
+        assert operation_ambiguity.value.detail["error"]["code"] == (
+            "task_input_workspace_read_required"
+        )
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task_id).count() == 0
+        lane.db.delete(ambiguous_operation)
+        lane.db.commit()
         producer_only_manifest = next(
             item for item in list_capability_manifests() if item.id == "python_execute"
         )
@@ -2035,6 +2134,15 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
         )
         assert len(bindings) == 1
         assert operation_level_calls == []
+        same_origin_binding = original_operation_binder(
+            lane.db,
+            claim=lane.claim,
+            task_id=task_id,
+            plan_revision=1,
+            step_id="consume",
+            operation_id=read_operation_ids[0],
+        )
+        assert same_origin_binding.artifact == bindings[0].artifact
         # Two committed operations claiming the same exact artifact are
         # ambiguous provenance, even though the bytes themselves are identical.
         duplicate_result = await gateway.execute_tool(

@@ -709,14 +709,23 @@ def bind_workspace_read_input(
     step_id: str,
     operation_id: uuid.UUID,
 ) -> TaskInputBinding:
-    """Resolve and validate one committed workspace-read operation, then bind it.
+    """Bind one operation under the shared step-level workspace-read authority.
 
-    Lease and ownership are checked with database time after binding flush as
-    the last database validation before this function's controlled commit.
+    This is the single-operation view of the step-level contract; production
+    steps use ``bind_workspace_reads_for_step``. Lease and ownership are checked
+    with database time before this function's controlled commit.
     """
     engine = db.get_bind()
     with _independent_session(db):
         pass
+    if not isinstance(operation_id, uuid.UUID):
+        raise _refused(
+            "task_input_reference_required",
+            "Select a committed workspace-read operation, not a filename",
+        )
+    _require_selected_workspace_read_origin(
+        db, claim=claim, task_id=task_id, operation_id=operation_id
+    )
     with Session(bind=engine, expire_on_commit=False) as owned_db:
         try:
             binding = _bind_workspace_read_input(
@@ -876,45 +885,9 @@ def bind_workspace_reads_for_step(
         )
     with _independent_session(db) as committed_db:
         run = require_live_claim(committed_db, claim, lock=False)
-        operations = (
-            committed_db.query(ToolOperation)
-            .join(
-                TaskStepAttempt,
-                TaskStepAttempt.operation_id == ToolOperation.id,
-            )
-            .filter(
-                TaskStepAttempt.task_id == task_id,
-                TaskStepAttempt.status == "succeeded",
-                ToolOperation.run_id == run.id,
-                ToolOperation.project_id == run.project_id,
-                ToolOperation.conversation_id == run.conversation_id,
-                ToolOperation.capability_id == "workspace_read_file",
-                ToolOperation.status == "succeeded",
-            )
-            .order_by(ToolOperation.created_at, ToolOperation.id)
-            .all()
+        references = _select_workspace_read_origins(
+            committed_db, run, task_id, selected_artifact_ids
         )
-        references_by_id: dict[uuid.UUID, list[tuple[uuid.UUID, ArtifactRef]]] = {}
-        for operation in operations:
-            reference = _workspace_read_reference(operation)
-            references_by_id.setdefault(reference.id, []).append(
-                (operation.id, reference)
-            )
-        references = tuple(
-            references_by_id.get(artifact_id, [])
-            for artifact_id in selected_artifact_ids
-        )
-    for candidates in references:
-        if not candidates:
-            raise _refused(
-                "task_input_workspace_read_required",
-                "Every selected task input must have a committed workspace-read origin",
-            )
-        if len(candidates) != 1:
-            raise _refused(
-                "task_input_workspace_read_ambiguous",
-                "A selected task input has multiple committed workspace-read origins",
-            )
     selected = tuple(candidates[0] for candidates in references)
     engine = db.get_bind()
     with _independent_session(db):
@@ -987,3 +960,79 @@ def _workspace_read_reference(operation: ToolOperation) -> ArtifactRef:
         size_bytes=result.size_bytes,
         media_type=result.media_type,
     )
+
+
+def _select_workspace_read_origins(
+    committed_db: Session,
+    run: Run,
+    task_id: uuid.UUID,
+    selected_artifact_ids: tuple[uuid.UUID, ...],
+) -> tuple[tuple[tuple[uuid.UUID, ArtifactRef], ...], ...]:
+    """Apply the single attempt-linked origin selection rule for both entries."""
+    operations = (
+        committed_db.query(ToolOperation)
+        .join(TaskStepAttempt, TaskStepAttempt.operation_id == ToolOperation.id)
+        .filter(
+            TaskStepAttempt.task_id == task_id,
+            TaskStepAttempt.status == "succeeded",
+            ToolOperation.run_id == run.id,
+            ToolOperation.project_id == run.project_id,
+            ToolOperation.conversation_id == run.conversation_id,
+            ToolOperation.capability_id == "workspace_read_file",
+            ToolOperation.status == "succeeded",
+        )
+        .order_by(ToolOperation.created_at, ToolOperation.id)
+        .all()
+    )
+    references_by_id: dict[uuid.UUID, list[tuple[uuid.UUID, ArtifactRef]]] = {}
+    for operation in operations:
+        reference = _workspace_read_reference(operation)
+        references_by_id.setdefault(reference.id, []).append((operation.id, reference))
+    selected = tuple(
+        tuple(references_by_id.get(artifact_id, []))
+        for artifact_id in selected_artifact_ids
+    )
+    for candidates in selected:
+        if not candidates:
+            raise _refused(
+                "task_input_workspace_read_required",
+                "Every selected task input must have a committed workspace-read origin",
+            )
+        if len(candidates) != 1:
+            raise _refused(
+                "task_input_workspace_read_ambiguous",
+                "A selected task input has multiple committed workspace-read origins",
+            )
+    return selected
+
+
+def _require_selected_workspace_read_origin(
+    db: Session, *, claim: Claim, task_id: uuid.UUID, operation_id: uuid.UUID
+) -> None:
+    with _independent_session(db) as committed_db:
+        run = require_live_claim(committed_db, claim, lock=False)
+        operation = (
+            committed_db.query(ToolOperation)
+            .filter(ToolOperation.id == operation_id)
+            .one_or_none()
+        )
+        if operation is None:
+            return  # Preserve the established not-found/uncommitted distinction.
+        if (
+            operation.capability_id != "workspace_read_file"
+            or operation.status != "succeeded"
+            or operation.project_id != run.project_id
+            or operation.conversation_id != run.conversation_id
+            or operation.run_id != run.id
+            or not operation.result_json
+        ):
+            return  # The binding primitive retains its precise validation code.
+        reference = _workspace_read_reference(operation)
+        candidates = _select_workspace_read_origins(
+            committed_db, run, task_id, (reference.id,)
+        )[0]
+        if candidates[0][0] != operation_id:
+            raise _refused(
+                "task_input_workspace_read_required",
+                "Every selected task input must have a committed workspace-read origin",
+            )
