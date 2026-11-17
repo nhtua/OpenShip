@@ -1,8 +1,8 @@
-# 8E-Q5 round 3 — deployed SQLite committed-evidence classification
+# 8E-Q5 round 4 — report correction
 
-**Status:** round-3 test evidence completed. This was a test-only unit: the
-guard was never changed, so there was no production-code RED/GREEN cycle. This
-report does not claim 8E overall, 8F, or parent Task 8 acceptance.
+**Status:** report-only correction. The test module and all production files
+remain byte-identical to `8955f98`; there was no production-code RED/GREEN
+cycle. This report does not claim 8E overall, 8F, or parent Task 8 acceptance.
 
 ## Matcher evidence and honest RED accounting
 
@@ -12,25 +12,37 @@ shared-cache memory at an earlier pool check and the safe file-backed
 `NullPool` case passing). It did not demonstrate a production defect, and no
 production code was changed.
 
-The round-2 matcher defect was reproduced against its actual inline matcher
-logic using a guard-shaped function with two `_refused` calls in one `if` body
-and one in its `else`. The observed failure text was:
+The round-2 matcher defect was reproduced from the unchanged test module at
+`8a041d2`, in a temporary detached worktree, using a guard-shaped inline
+function with two `_refused` calls in one `if` body and one in its `else`. For
+the body key, the unchanged round-2 lookup evaluated
+`any(all(part in context for part in branch_context) for context in contexts)`.
+Here `context` is a string, so `part in context` is substring containment; the
+body-key part `"if:flag"` also matches the mutated else context
+`"if:flag:else"`. The observed assertion failure was:
+
+```text
+round-2 body-key matcher failure: AssertionError((('if:flag',), ['body-two', 'else']))
+```
+
+The round-2 dict assignment
+`sites[(context_tuple, code)] = message` also collapsed both body calls,
+retaining only `body-two`. The observed duplicate-count failure text was:
 
 ```text
 round-2 matcher self-check observed: expected 3 refusal sites, found 2
 round-2 matcher retained 2 distinct key(s): {(('if:flag',), 'task_input_committed_read_unavailable'): 'body-two', (('if:flag:else',), 'task_input_committed_read_unavailable'): 'else'}
 ```
 
-The dict key collapsed the two body sites, retaining only `body-two`. The
-round-2 implementation's body/else lookup used `branch_context in contexts`,
-where `contexts` is a tuple; Python tuple membership compares elements for
-equality, not substring containment. Thus the claimed body/else false match was
-not reproduced from that expression. Round 3 nevertheless removes ambiguity:
-contexts are structural `(kind, source_test, arm)` tuples; each site is
-appended to a list; matching uses whole-tuple equality. Inline self-checks
-prove body and else keys select disjoint sites, a missing key raises, and two
-calls in one branch remain two sites (and make the single-site helper raise).
-The production guard is not modified.
+No body/else conflation was observed in the real guard: none of the four
+`task_input_committed_read_unavailable` sites under test is inside an `if`
+having an `else` arm. Round 3's structural `(kind, source_test, arm)` contexts,
+per-site list, and whole-context equality remove the lookup ambiguity; they do
+not fix a product defect. Inline self-checks prove body and else keys select
+disjoint sites, a missing key raises, and two same-branch calls remain two
+sites (and make the single-site helper raise). The temporary worktree at
+`8a041d2` was removed; `git worktree list` showed only the pre-existing
+worktree, and no temporary worktree remained.
 
 Each of the four real guard keys is checked to resolve to exactly one source
 site: pool-class `if`, `SQLAlchemyTimeoutError` handler, caller/evidence driver
@@ -120,16 +132,14 @@ redacted from this report.
   diff is empty.
 
 The credential-free full lane is the final test verification, run once after
-the module formatting and all test edits, with no `TEST_POSTGRES_URL`. Its
-verbatim final line:
+all checks and edits, with no `TEST_POSTGRES_URL`. Its verbatim final line:
 
 ```text
-lane total: 2 skipped, 2631 passed, in 195.4s across 8 shards
+lane total: 2 skipped, 2631 passed, in 193.9s across 8 shards
 ```
 
-Expected `git diff --name-only HEAD^..HEAD` for this round's commit:
+`git diff --name-only HEAD^..HEAD` for this report-only round:
 
 ```text
 .superpowers/sdd/2026-11-14-task-8-v5-reuse-and-input-staging/task-8E-Q5-report.md
-apps/api/tests/test_task_input_deployed_engine.py
 ```
