@@ -17,9 +17,18 @@ The round-2 matcher defect was reproduced from the unchanged test module at
 function with two `_refused` calls in one `if` body and one in its `else`. For
 the body key, the unchanged round-2 lookup evaluated
 `any(all(part in context for part in branch_context) for context in contexts)`.
-Here `context` is a string, so `part in context` is substring containment; the
-body-key part `"if:flag"` also matches the mutated else context
-`"if:flag:else"`. The observed assertion failure was:
+Inside `visit_If`, the round-2 module made the else marker with this in-place
+update at `8a041d2:apps/api/tests/test_task_input_deployed_engine.py:51`
+(`visit_If`, `:46-54`):
+
+```python
+self.context[-1] += ":else"
+```
+
+The same list element that held the if-body marker `"if:flag"` was extended to
+`"if:flag:else"` while visiting the `else` arm. Since `context` is a string,
+`part in context` is substring containment, so the body-key part `"if:flag"`
+also matches the else context. The observed assertion failure was:
 
 ```text
 round-2 body-key matcher failure: AssertionError((('if:flag',), ['body-two', 'else']))
@@ -135,7 +144,7 @@ The credential-free full lane is the final test verification, run once after
 all checks and edits, with no `TEST_POSTGRES_URL`. Its verbatim final line:
 
 ```text
-lane total: 2 skipped, 2631 passed, in 193.9s across 8 shards
+lane total: 2 skipped, 2631 passed, in 193.6s across 8 shards
 ```
 
 `git diff --name-only HEAD^..HEAD` for this report-only round:
