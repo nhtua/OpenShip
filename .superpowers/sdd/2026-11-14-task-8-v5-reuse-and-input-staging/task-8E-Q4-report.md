@@ -60,13 +60,13 @@ step in place cannot resolve the refusal.
 
 | Gateway/tool refusal code | Provider code | `SAFE_MESSAGES` copy | Retryable |
 |---|---|---|---|
-| `task_input_workspace_read_required` | same | Select a completed workspace read before using its result. | No — a committed read must be selected. |
-| `task_input_workspace_read_ambiguous` | same | Select one committed workspace-read result for this step. | No — the user must resolve which result to use. |
+| `task_input_workspace_read_required` | same | Select a completed workspace read before using its result. | No — a completed read must be selected. |
+| `task_input_workspace_read_ambiguous` | same | Select one saved workspace-read result for this step. | No — the user must resolve which result to use. |
 | `task_input_workspace_read_incomplete` | same | Complete the selected workspace-read step before using its result. | No — the prerequisite read must complete. |
 | `task_input_workspace_read_changed` | same | The selected workspace-read result changed. Select a current result before continuing. | No — changed evidence requires a fresh selection. |
-| `task_input_workspace_read_invalid` | same | The committed workspace read is invalid; run the read again and select its current result. | No — the invalid read must be rerun. |
+| `task_input_workspace_read_invalid` | same | The saved workspace read is invalid; run the read again and select its current result. | No — the invalid read must be rerun. |
 | `task_input_workspace_read_not_found` | same | The workspace-read operation is unavailable; run it again and select its current result. | No — a new read result is required. |
-| `task_input_committed_read_unavailable` | same | The committed workspace-read result is unavailable. Select a current result or run the read again. | No — missing committed evidence is not transient retry-in-place. |
+| `task_input_committed_read_unavailable` | same | The saved workspace-read result is unavailable. Select a current result or run the read again. | No — missing saved evidence is not transient retry-in-place. |
 | `task_input_digest_changed` | same | The approved task input bytes changed; select a verified artifact again. | No — changed bytes require a new verified selection. |
 | `task_input_bytes_unavailable` | same | The approved task input bytes could not be read safely. | No — unavailable bytes require recovery or a new selection. |
 | `task_input_step_unapproved` | same | This task step is not approved to use the selected input; refresh the task. | No — task approval must change. |
@@ -96,19 +96,21 @@ are removed before binding.
 
 ### Reachability inventory
 
-#### (a) Provider-hop raise sites
+#### (a) Provider-hop raise sites — step path
 
-These structured HTTP refusals reach the maintained task-graph catch/projection:
+These structured HTTP refusals reach the maintained task-graph catch/projection
+through the step selector (`_select_workspace_read_origins`, lines 1006–1083)
+and private binder (`_bind_workspace_read_input`, beginning at line 793):
 
 | Code | Provider-hop sites |
 |---|---|
 | `task_input_workspace_read_required` | `runs/tasks/inputs.py:835, 1033, 1056, 1074` |
 | `task_input_workspace_read_ambiguous` | `runs/tasks/inputs.py:1063, 1079` |
-| `task_input_workspace_read_incomplete` | `runs/tasks/inputs.py:840, 1112, 1118` |
+| `task_input_workspace_read_incomplete` | `runs/tasks/inputs.py:840` |
 | `task_input_workspace_read_changed` | `runs/tasks/inputs.py:883` |
 | `task_input_workspace_read_invalid` | `runs/tasks/inputs.py:854, 872, 994` |
 | `task_input_workspace_read_not_found` | `runs/tasks/inputs.py:826` |
-| `task_input_committed_read_unavailable` | `runs/tasks/inputs.py:89-183` |
+| `task_input_committed_read_unavailable` | `runs/tasks/inputs.py:89-183` (shared `_independent_session` helper used by step path) |
 | `task_input_digest_changed` | `runs/tasks/inputs.py:209, 223, 437` |
 | `task_input_bytes_unavailable` | `runs/tasks/inputs.py:213, 218` |
 | `task_input_scope_mismatch` | `runs/tasks/inputs.py:385, 409, 422, 453`; `execution/admission.py:209` |
@@ -128,6 +130,18 @@ These structured HTTP refusals reach the maintained task-graph catch/projection:
 | `unsupported_capability` | `execution/admission.py:324` |
 | `task_input_refusal_unclassified` | Projection fallback: `runs/task_graph.py:368-371` |
 | `execution_interrupted` | Projection fallback for non-task-input refusals: `runs/task_graph.py:363-366, 373-377` |
+
+#### (a2) Single-operation-entry-only provider raise sites
+
+The public `bind_workspace_read_input` entry at `runs/tasks/inputs.py:703-747`
+calls `_require_selected_workspace_read_origin` at `:1086`; that helper is not
+used by the step path. These sites therefore do not qualify as step-path
+provider-hop coverage:
+
+| Code | Single-operation-entry-only sites |
+|---|---|
+| `task_input_workspace_read_incomplete` | `runs/tasks/inputs.py:1112, 1118` |
+| Removed `task_input_workspace_read_uncommitted` | `runs/tasks/inputs.py:740-747, 763-768` (only the public entry emits this removed classification) |
 
 #### (b) Staging/publication failures, not provider-hop sites
 
@@ -195,7 +209,103 @@ carried RED requirement in the sub-plan's 8F section. Staging/publication
 failures are separate: they become failed `PublishedToolResult`s rather than
 raising the original HTTP refusal through this provider projection catch.
 
-### Round 3 verification
+### Round 4 changes and evidence
+
+The wrapper's projected-code assertion was absent at `32306f`
+(`apps/api/tests/test_workspace_task_input_flow.py:2036`). The direct
+invocation already asserted the structured refusal at lines 2021–2023, but that
+is a different call than the maintained wrapper. Added the exact code assertion
+next to its copy assertion in `apps/api/tests/test_workspace_task_input_flow.py`
+(line 2036); this is coverage restoration, not a behavior change, so no RED is
+claimed. The wrapper assertion before this round was:
+
+```python
+assert (
+    precise_refusal.value.safe_message
+    == SAFE_MESSAGES["task_input_workspace_read_required"]
+)
+```
+
+After restoration, `apps/api/tests/test_workspace_task_input_flow.py:2036-2040`
+contains:
+
+```python
+assert precise_refusal.value.code == "task_input_workspace_read_required"
+assert (
+    precise_refusal.value.safe_message
+    == SAFE_MESSAGES["task_input_workspace_read_required"]
+)
+```
+
+The copy regression now checks every task-input copy for snake_case identifier
+tokens using `[a-z][a-z0-9]*(?:_[a-z0-9]+)+` and for every known
+`task_input_*` refusal name in the provider vocabulary. On a temporary worktree
+at `769c09c`, the strengthened regression failed with:
+
+```text
+E AssertionError: assert <re.Match object; span=(69, 103), match='task_input_workspace_read_required'> is None
+E  +  where <re.Match object; span=(69, 103), match='task_input_workspace_read_required'> = <built-in method search of re.Pattern object at 0x7fdc9098b240>('Task input selection is required; select a committed workspace read (task_input_workspace_read_required).')
+```
+
+The temporary worktree was removed after capturing this observed RED.
+
+The coordinator grounded the copy ruling at accepted base `3027c8b`: no
+accepted provider or gateway copy used “committed”; accepted domain wording
+includes “approved task input”, “bound task input”, “saved file”, and “stored
+bytes”. Accordingly, only the three new entries were reworded to “saved”:
+`task_input_workspace_read_ambiguous`, `task_input_workspace_read_invalid`, and
+`task_input_committed_read_unavailable`. All other accepted entries, including
+the gateway-derived literals, remain byte-identical; neither
+`execution/gateway.py` nor `runs/task_graph.py` was changed.
+
+The provider-hop inventory now separates step-path sites from the
+single-operation-only `_require_selected_workspace_read_origin` path. In
+particular, `inputs.py:1112,1118` and the removed-code classification at
+`:740-747, :763-768` are not step-path sites.
+
+### Round 4 verification
+
+- `tests/test_provider_worker.py`: **57 passed** (strengthened copy regression
+  and single-source regression included).
+- `tests/test_workspace_task_input_flow.py` with authorized endpoint:
+  **33 passed, 0 skipped**. Its credential-free run was **25 passed, 8 skipped**
+  because the PostgreSQL-gated cases require the endpoint.
+- `tests/test_task_graph.py` plus `tests/test_provider_worker.py`:
+  **78 passed, 0 skipped**.
+- `tests/test_task8_gateway_input_chain.py` with endpoint:
+  **16 passed, 0 skipped**.
+- `tests/integration/test_task_input_authority_postgres.py` with endpoint:
+  **40 passed, 0 failed**.
+- Accepted 13-module focused set with endpoint:
+  **331 passed, 0 skipped**.
+- `ruff check` passed. Format checks passed for `errors.py`, the entire
+  workspace-flow test, and the changed ranges in `test_provider_worker.py`.
+  Whole-file `ruff format --check tests/test_provider_worker.py` still reports
+  pre-existing formatting; the coordinator verified the same deviation at
+  `769c09c`, so unrelated ranges were not reformatted. `git diff --check`
+  passed.
+- Final credential-free full lane, verbatim:
+  `lane total: 2 skipped, 2623 passed, in 191.5s across 8 shards`
+  (0 failed; one skip each in shards 3 and 7).
+
+Every pytest invocation explicitly ignored
+`tests/integration/test_tool_admission_postgres.py`; that fixed-database module
+was never run, collected, or cleaned. Endpoint runs used only the authorized
+PostgreSQL URL through process environment and fresh UUID-owned test schemas;
+no database was created or dropped.
+
+### Round 4 commit paths
+
+The commit's `git diff --name-only HEAD^..HEAD` paths:
+
+```text
+.superpowers/sdd/2026-11-14-task-8-v5-reuse-and-input-staging/task-8E-Q4-report.md
+apps/api/src/openship/providers/errors.py
+apps/api/tests/test_provider_worker.py
+apps/api/tests/test_workspace_task_input_flow.py
+```
+
+### Round 3 verification (historical; pre-round-4 tree)
 
 Every pytest invocation explicitly ignored
 `tests/integration/test_tool_admission_postgres.py`; the fixed-database module

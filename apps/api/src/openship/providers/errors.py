@@ -49,7 +49,7 @@ SAFE_MESSAGES: Mapping[str, str] = {
         "Select a completed workspace read before using its result."
     ),
     "task_input_workspace_read_ambiguous": (
-        "Select one committed workspace-read result for this step."
+        "Select one saved workspace-read result for this step."
     ),
     "task_input_workspace_read_changed": (
         "The selected workspace-read result changed. Select a current result before continuing."
@@ -64,7 +64,7 @@ SAFE_MESSAGES: Mapping[str, str] = {
         "The task session changed; refresh the task before continuing."
     ),
     "task_input_workspace_read_invalid": (
-        "The committed workspace read is invalid; run the read again and select its current result."
+        "The saved workspace read is invalid; run the read again and select its current result."
     ),
     "task_input_workspace_read_not_found": (
         "The workspace-read operation is unavailable; run it again and select its current result."
@@ -114,7 +114,7 @@ SAFE_MESSAGES: Mapping[str, str] = {
         "The selected tool input is unavailable. Select an available source file and try again."
     ),
     "task_input_committed_read_unavailable": (
-        "The committed workspace-read result is unavailable. Select a current result or run the read again."
+        "The saved workspace-read result is unavailable. Select a current result or run the read again."
     ),
     "context_limit_exceeded": (
         "The conversation is larger than the selected model's context limit. "

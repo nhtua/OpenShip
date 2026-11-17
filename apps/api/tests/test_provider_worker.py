@@ -7,6 +7,7 @@ a completed status that lands without its message.
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -111,9 +112,17 @@ def test_gateway_task_input_messages_are_single_sourced_from_provider_vocabulary
 
 
 def test_task_input_copy_never_exposes_its_internal_refusal_code():
+    snake_case_identifier = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+")
+    task_input_refusal_codes = tuple(
+        code for code in SAFE_MESSAGES if code.startswith("task_input_")
+    )
+
     for code, message in SAFE_MESSAGES.items():
         if code.startswith("task_input_"):
-            assert code not in message
+            assert snake_case_identifier.search(message) is None, code
+            assert not any(
+                refusal_code in message for refusal_code in task_input_refusal_codes
+            ), code
 
 
 # --- The installation, a queued run, and one worker job ----------------------------

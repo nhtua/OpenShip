@@ -2033,6 +2033,7 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                     {"input_ids": {"unread_file": str(unrelated_artifact.id)}}
                 ),
             )
+        assert precise_refusal.value.code == "task_input_workspace_read_required"
         assert (
             precise_refusal.value.safe_message
             == SAFE_MESSAGES["task_input_workspace_read_required"]
