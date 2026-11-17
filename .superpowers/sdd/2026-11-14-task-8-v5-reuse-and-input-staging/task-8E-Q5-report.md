@@ -1,114 +1,156 @@
-# 8E-Q5 — deployed SQLite committed-evidence classification
+# 8E-Q5 round 2 — deployed SQLite committed-evidence classification
 
-**Status: partially verified; acceptance blocked.** This unit does not claim
-8E overall, 8F, or parent Task 8 acceptance.
+**Status: round-2 evidence completed; no claim of 8E overall, 8F, or parent
+Task 8 acceptance.** This round changed tests and this report only. There is no
+production-source change relative to `13b9786`.
 
-## Scope and evidence
+## Engine shape and environment boundary
 
-Added `apps/api/tests/test_task_input_deployed_engine.py` (new dedicated test
-module). Its `deployed_sqlite_engine` helper mirrors
+`apps/api/tests/test_task_input_deployed_engine.py` mirrors
 `apps/api/src/openship/database/session.py:6-13`: `create_engine(url)`, the
-SQLite `connect` listener setting `PRAGMA foreign_keys=ON`, and
+SQLite connect listener enabling `PRAGMA foreign_keys=ON`, and
 `sessionmaker(autocommit=False, autoflush=False, bind=engine)`.
 
-The deployed default is not claimed to be SQLite. `Settings.database_url`
-defaults to PostgreSQL (`apps/api/src/openship/config.py:131`); the test
-classifies the engine shape only when explicitly constructed with SQLite URLs.
-No live deployed SQLite instance was observed. Engine shape and guard verdict
-are verified locally; production deployment configuration and live behavior
-remain environment-dependent.
+The plain file URL using the default engine options produced `QueuePool`. The
+guard passed, used a different DBAPI connection from the caller, reported
+`read_uncommitted=0` on that evidence connection, and returned the committed
+row without exposing the caller's pending insert.
 
-The tests verify that:
-
-- Default file SQLite uses `QueuePool`; `_independent_session` passes and reads
-  committed data on an independent evidence session.
-- Shared-cache memory SQLite with `PRAGMA read_uncommitted=1` is refused with
-  code `task_input_committed_read_unavailable`. Its uncommitted row cannot be
-  read through an independent connection; rollback leaves no row.
-- A shared-cache `NullPool` variant is refused and persists no state; an
-  exhausted deployed-shape `QueuePool` is refused on acquisition timeout and
-  persists no pending row.
-- Refusal details are checked against strings extracted from the source guard.
-  The maintained public copy is produced through `ProviderError` and compared
-  to `SAFE_MESSAGES`; the refusal code is not retryable.
-
-There is an incompatibility between the brief's unqualified requirement that a
-`NullPool` variant be refused and the accepted suite's existing behavior:
-`tests/test_task_input_committed_read_pool.py::test_file_sqlite_real_connections_provide_committed_only_view[NullPool]`
-requires a safe file-backed `NullPool` to pass. Since that setup and the
-deployed-shape file `NullPool` have equivalent relevant properties, changing
-the guard to reject all `NullPool` would break that accepted regression. The
-guard in `apps/api/src/openship/runs/tasks/inputs.py:85-103` is therefore
-unchanged; the new NullPool refusal uses the unsafe shared-cache setup, which
-the existing guard precisely rejects at `:143-152`. No retryable codes were
-added.
-
-## RED/GREEN and verification
-
-RED: the first dedicated-module run collected four tests and produced **3
-failures, 1 pass**. It showed that shared-cache memory was refused before
-reaching the `read_uncommitted` check, bare `NullPool` was accepted, and the
-exhausted pool had the timeout refusal. An attempted blanket NullPool rejection
-made two existing accepted regression cases fail in the full lane; that
-production change was reverted. This is why safe file `NullPool` remains
-accepted.
-
-Final targeted run:
+For the shared-cache memory URI, direct observation on the installed SQLite /
+SQLAlchemy was:
 
 ```text
-uv run pytest --ignore=tests/integration/test_tool_admission_postgres.py tests/test_task_input_deployed_engine.py tests/test_task_input_committed_read_pool.py
-12 collected; 10 passed, 2 skipped
+url: sqlite:///file%3Aprobe-c1d87012b8c34a7db807fba9ef3b7d88?cache=shared&mode=memory&uri=true
+pool: QueuePool
+database_list: [(0, 'main', '')]
+caller ru before: 0
+reader ru: 1
+caller driver id: 140221909922288
+reader driver id: 140221910308304
+dirty reader observed: 'dirty-visible'
 ```
 
-Required baseline and focused checks (all pytest commands explicitly ignore
-`tests/integration/test_tool_admission_postgres.py`; that module was not
-collected, run, or cleaned):
+That experiment explicitly enabled `read_uncommitted=1` on the distinct raw
+reader. It **did read** the caller's uncommitted row. In the maintained test,
+the reader's pragma is reset to zero before return to the pool. An event on the
+guard's subsequent evidence checkout observed a distinct DBAPI connection with
+`read_uncommitted=0`; `_independent_session` then raised the structured
+`task_input_committed_read_unavailable` refusal and yielded no evidence session
+because the shared-cache URL is refused. The test separately asserts the dirty
+reader's observed value, the checkout identity/pragma, the exact refusal, and
+that rollback leaves no row.
 
-- Gateway chain with the authorized endpoint:
-  **16 passed, 0 skipped**.
-- `tests/integration/test_task_input_authority_postgres.py` with the authorized
-  endpoint and UUID-owned schemas: **40 passed, 0 failed**.
-- The 13-module focused run with endpoint: **344 passed, 0 skipped**. Modules:
-  `test_workspace_task_input_flow.py`, `test_task_state.py`,
-  `test_task_input_bindings.py`, `test_task_current_lifecycle.py`,
-  `test_task8_gateway_input_chain.py`, `test_task_input_dispatch_staging.py`,
-  `sandboxes/test_tool.py`, `sandboxes/test_python_tool.py`,
-  `execution/test_gateway.py`, `test_task_v6_contracts.py`,
-  `test_task_graph.py`, `test_task_run_bindings.py`, and
-  `integration/test_task_input_authority_postgres.py`.
-- Ruff check, Ruff format check, and `git diff --check` passed on the touched
-  implementation/test files.
+The installed library's **default** `create_engine` pool for a `mode=memory`
+shared-cache URI was separately observed as `SingletonThreadPool` (with a
+SQLAlchemy deprecation warning). The hazard test explicitly uses `QueuePool`
+with the same foreign-key connect listener and sessionmaker binding to obtain
+two physically distinct connections and exercise the dirty-reader hazard and
+the SQLite shared-cache refusal branch. This makes clear which pool shape is
+being observed rather than attributing QueuePool to that default memory URL.
+The default memory URL would be refused earlier by the guard's unsupported
+pool-class branch.
 
-Exactly one credential-free full-lane invocation was made. Its verbatim summary
-was:
+The file-backed `NullPool` case is safe: the test demonstrates distinct DBAPI
+connections over the same file and the committed-only evidence view. This
+matches the coordinator's ruling and the accepted
+`test_file_sqlite_real_connections_provide_committed_only_view[NullPool]`
+regression. No blanket `NullPool` refusal was introduced. The unsafe shared
+cache shape is refused by its SQLite configuration check.
+
+No live deployed SQLite instance was observed. `Settings.database_url` defaults
+to PostgreSQL at `apps/api/src/openship/config.py:131`; the tests classify
+SQLite engine shapes only and do not claim the product runs on SQLite.
+
+## Exact refusal-copy and guard-limit evidence
+
+The test extracts refusal messages from the source AST and keys each site by
+its source branch context plus refusal code. It checks exact equality for the
+pool-class `if`, `SQLAlchemyTimeoutError` acquisition handler, caller/evidence
+driver-identity `if`, and SQLite shared-cache/database-list `if`. There are no
+hand-typed refusal-copy literals. `ProviderError.safe_message` and its public
+message are also compared to source-produced `SAFE_MESSAGES`; the refusal code
+is asserted absent from `RETRYABLE_ERROR_CODES`.
+
+The proven guard boundary in `apps/api/src/openship/runs/tasks/inputs.py` is:
+
+- physical driver identity comparison (`:111-118`);
+- evidence-side `PRAGMA read_uncommitted` and `PRAGMA database_list` main-file
+  presence (`:119-136`);
+- a pool `_creator` name/module heuristic (`:137-142`);
+- the mode, creator heuristic, nonempty main-file and shared-cache URL checks
+  (`:143-152`).
+
+The guard does **not** compare caller and evidence database filenames. The
+creator name/module test is a heuristic, not proof that customized connections
+target the same database. The tests establish the stated deployed-shape and
+fixture observations, not a guarantee for arbitrary customized engines or
+unobserved deployment environments.
+
+## Verification on the final tree
+
+Every pytest invocation included
+`--ignore=tests/integration/test_tool_admission_postgres.py`; that fixed-
+database module was never collected, run, or cleaned. PostgreSQL runs used only
+the process `TEST_POSTGRES_URL` setting for the authorized disposable endpoint
+and the tests' fresh UUID-owned schemas. No database was created or dropped;
+credentials are omitted here.
+
+- New module alone: **6 collected, 6 passed, 0 skipped**.
+- New module + committed-read pool + workspace task-input flow:
+  **37 passed, 10 skipped** (the skips are existing flow/pool skip cases).
+- With endpoint, gateway chain: **16 passed, 0 skipped**.
+- With endpoint, task-input authority PostgreSQL module:
+  **40 passed, 0 failed**.
+- With endpoint, accepted 13-module focused set:
+  `test_workspace_task_input_flow.py`,
+  `test_task_input_dispatch_staging.py`,
+  `test_task_input_bindings.py`,
+  `test_task_input_authority_migration.py`,
+  `test_task_state.py`,
+  `execution/test_gateway.py`,
+  `sandboxes/test_tool.py`,
+  `sandboxes/test_python_tool.py`,
+  `test_sandbox_task_input_compatibility.py`,
+  `test_task8_gateway_input_chain.py`,
+  `test_lock_sandbox_dependencies.py`,
+  `test_task_graph.py`, and `test_provider_worker.py`:
+  **331 passed, 0 skipped**.
+- Ruff check and format check passed on the Python test module;
+  `git diff --check` passed. Ruff does not lint/format Markdown reports.
+- Source diff from `13b9786` is empty:
+  `git diff --name-only 13b9786..HEAD` lists only
+  `.superpowers/sdd/2026-11-14-task-8-v5-reuse-and-input-staging/task-8E-Q5-report.md`
+  and `apps/api/tests/test_task_input_deployed_engine.py`.
+
+Exactly one credential-free full-lane run was made with no
+`TEST_POSTGRES_URL`. Its verbatim final line:
 
 ```text
-lane total: 2 failed, 2 skipped, 2625 passed, in 195.4s across 8 shards
+lane total: 2 skipped, 2629 passed, in 203.4s across 8 shards
 ```
 
-The two failures were the accepted safe-file NullPool committed-view test and
-the in-memory NullPool refusal test's expected-message assertion. Both occurred
-while the temporary blanket NullPool rejection was in place; that production
-change has since been reverted, and the targeted pool regressions pass. The
-full lane was not rerun because the brief allows exactly one such invocation.
-Accordingly, a clean full-lane result is **not verified** and is a remaining
-acceptance blocker.
+The full-lane invocation preceded the final Ruff formatting-only normalization
+of the test module. The final formatted module was rerun alone afterward
+(6 passed); the lane was not repeated because the contract permits exactly one
+full-lane invocation. Thus the lane result is from behavior-identical code, but
+not a byte-for-byte run of the final formatted tree.
 
-## Remaining blockers
+## Remaining boundary
 
-1. The brief's unqualified NullPool refusal conflicts with the accepted
-   regression that requires safe file-backed NullPool to pass. Resolution
-   requires an explicit compatibility decision; this change preserves the
-   accepted behavior and refuses the unsafe shared-cache NullPool variant.
-2. The sole required full-lane run failed under the temporary blanket
-   NullPool rejection and cannot be repeated under the exactly-one-run rule.
-   Therefore its required clean result is unavailable.
+Observed: a distinct shared-cache SQLite reader with its own
+`read_uncommitted=1` did read the uncommitted row (`'dirty-visible'` in the
+pre-test direct observation; `'uncommitted'` in the passing maintained test).
+The guard's checked-out evidence connection was physically distinct and had
+`read_uncommitted=0`, but the guard refused the shared-cache URL and yielded no
+evidence session. The plain-file QueuePool and NullPool cases passed with
+committed-only reads.
 
-No live deployed SQLite instance was observed; no deployment claim is made.
-`apps/api/src/openship/runs/tasks/v6_clock.py` and the accepted plan/report
-files were not changed or staged.
+Still unproven: behavior of any live deployed SQLite instance; equivalence of
+the caller/evidence database files for arbitrary customized engines (the
+guard does not compare their filenames); and that the `_creator` heuristic
+proves connection provenance. No guard or other production code was changed.
 
-Expected `git diff --name-only HEAD^..HEAD` after the scoped commit:
+Expected `git diff --name-only HEAD^..HEAD` for this round's commit:
 
 ```text
 .superpowers/sdd/2026-11-14-task-8-v5-reuse-and-input-staging/task-8E-Q5-report.md
