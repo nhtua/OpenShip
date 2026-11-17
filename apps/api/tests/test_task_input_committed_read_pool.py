@@ -333,6 +333,9 @@ def test_public_binding_refuses_saturation_before_storage_or_owned_transaction(
         assert refused.value.detail["error"]["code"] == (
             "task_input_committed_read_unavailable"
         )
+        assert (
+            "pool capacity" in refused.value.detail["error"]["message"]
+        )  # inputs.py:104
         assert not store_reads
         assert not owned_transactions
         assert lane.db.is_active
@@ -357,6 +360,7 @@ def test_public_binding_refuses_saturation_before_storage_or_owned_transaction(
         with factory() as fresh:
             assert fresh.query(Pending.value).all() == [("committed",)]
             assert fresh.query(TaskInputBinding).filter_by(task_id=task_id).count() == 0
+            assert fresh.query(TaskStepAttempt).filter_by(task_id=task_id).count() == 0
         assert expected_reference.id == artifact.id
     finally:
         lane.db.close()

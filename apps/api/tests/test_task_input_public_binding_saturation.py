@@ -15,7 +15,11 @@ from src.openship.runs.tasks.inputs import (
     _independent_session,
     bind_workspace_reads_for_step,
 )
-from src.openship.runs.tasks.models import TaskInputBinding, TaskStepAttempt
+from src.openship.runs.tasks.models import (
+    TaskInputBinding,
+    TaskRecord,
+    TaskStepAttempt,
+)
 from tests.sandboxes.test_tool import Lane
 from tests.test_task_input_bindings import _v6_task
 from tests.test_task_input_committed_read_pool import _persist_workspace_read
@@ -52,6 +56,7 @@ def test_public_step_binding_classifies_real_queuepool_capacity(
     try:
         task = _v6_task(lane, monkeypatch)
         task_id = task.id
+        call_bindings_before = task.call_bindings_json
         monkeypatch.setattr(settings, "artifact_root", lane.store.root)
         monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
         artifact = lane.store_artifact(b"public pool classification")
@@ -119,6 +124,7 @@ def test_public_step_binding_classifies_real_queuepool_capacity(
             assert refusal.value.detail["error"]["code"] != (
                 "task_input_committed_read_unavailable"
             )
+        assert task.call_bindings_json == call_bindings_before
 
         assert pool_checkouts
         if pool_size == 2:
@@ -146,6 +152,8 @@ def test_public_step_binding_classifies_real_queuepool_capacity(
         lane.db.rollback()
         lane.db.close()
         with factory() as fresh:
+            persisted_task = fresh.query(TaskRecord).filter_by(id=task_id).one()
+            assert persisted_task.call_bindings_json == call_bindings_before
             assert fresh.query(TaskInputBinding).filter_by(task_id=task_id).count() == 0
             assert fresh.query(TaskStepAttempt).filter_by(task_id=task_id).count() == 0
             persisted_operation = (
