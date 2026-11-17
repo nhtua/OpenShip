@@ -21,7 +21,7 @@ from src.openship.runs.tasks.inputs import (
     _independent_session,
     bind_workspace_read_input,
 )
-from src.openship.runs.tasks.models import TaskInputBinding
+from src.openship.runs.tasks.models import TaskInputBinding, TaskStepAttempt
 from tests.integration.postgres import bounded_postgres_url
 from tests.sandboxes.test_tool import Lane
 from tests.test_task_input_bindings import _v6_task
@@ -313,6 +313,11 @@ def test_public_binding_refuses_saturation_before_storage_or_owned_transaction(
 
         monkeypatch.setattr(Session, "commit", observe_commit)
         monkeypatch.setattr(Session, "rollback", observe_rollback)
+        with (
+            pytest.raises(HTTPException) as source_refusal,
+            _independent_session(lane.db),
+        ):
+            pytest.fail("the saturated pool unexpectedly supplied a connection")
         started = time.monotonic()
         with pytest.raises(HTTPException) as refused:
             bind_workspace_read_input(
@@ -324,10 +329,10 @@ def test_public_binding_refuses_saturation_before_storage_or_owned_transaction(
                 operation_id=operation_id,
             )
         assert time.monotonic() - started < 10
+        assert refused.value.detail == source_refusal.value.detail
         assert refused.value.detail["error"]["code"] == (
             "task_input_committed_read_unavailable"
         )
-        assert "pool capacity" in refused.value.detail["error"]["message"]
         assert not store_reads
         assert not owned_transactions
         assert lane.db.is_active
@@ -345,6 +350,7 @@ def test_public_binding_refuses_saturation_before_storage_or_owned_transaction(
             == "committed"
         )
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task_id).count() == 0
+        assert lane.db.query(TaskStepAttempt).filter_by(task_id=task_id).count() == 0
         assert engine.pool.checkedout() == 1
         lane.db.rollback()
         assert engine.pool.checkedout() == 0
