@@ -718,6 +718,8 @@ def bind_workspace_read_input(
     Missing origins refuse as ``task_input_workspace_read_required``, multiple
     origins as ``task_input_workspace_read_ambiguous``, and genuinely
     non-succeeded operations as ``task_input_workspace_read_incomplete``.
+    Caller-held operations that have not been committed refuse as
+    ``task_input_workspace_read_uncommitted``.
     Lease and ownership are checked with database time before the controlled
     commit.
     """
