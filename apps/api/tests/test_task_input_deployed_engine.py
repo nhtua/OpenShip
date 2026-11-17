@@ -3,6 +3,7 @@
 import ast
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -40,25 +41,26 @@ def deployed_sqlite_engine(url: str, **engine_options):
 
 class _RefusalSiteVisitor(ast.NodeVisitor):
     def __init__(self):
-        self.context = []
-        self.sites = {}
+        self.context: tuple[tuple[str, str, str], ...] = ()
+        self.sites: list[_RefusalSite] = []
+
+    def _visit_branch(self, kind, source, arm, statements):
+        previous_context = self.context
+        self.context = (*previous_context, (kind, source, arm))
+        try:
+            for statement in statements:
+                self.visit(statement)
+        finally:
+            self.context = previous_context
 
     def visit_If(self, node):
         condition = ast.unparse(node.test)
-        self.context.append(f"if:{condition}")
-        for statement in node.body:
-            self.visit(statement)
-        self.context[-1] += ":else"
-        for statement in node.orelse:
-            self.visit(statement)
-        self.context.pop()
+        self._visit_branch("if", condition, "body", node.body)
+        self._visit_branch("if", condition, "else", node.orelse)
 
     def visit_ExceptHandler(self, node):
         exception_type = ast.unparse(node.type) if node.type else "bare"
-        self.context.append(f"except:{exception_type}")
-        for statement in node.body:
-            self.visit(statement)
-        self.context.pop()
+        self._visit_branch("except", exception_type, "body", node.body)
 
     def visit_Call(self, node):
         if (
@@ -69,27 +71,66 @@ class _RefusalSiteVisitor(ast.NodeVisitor):
             and node.args[0].value == "task_input_committed_read_unavailable"
             and isinstance(node.args[1], ast.Constant)
         ):
-            self.sites[(tuple(self.context), node.args[0].value)] = node.args[1].value
+            self.sites.append(
+                _RefusalSite(
+                    context=self.context,
+                    code=node.args[0].value,
+                    message=node.args[1].value,
+                )
+            )
         self.generic_visit(node)
 
 
-def _guard_message(branch_context: tuple[str, ...]) -> str:
-    tree = ast.parse(Path(inputs.__file__).read_text())
+@dataclass(frozen=True)
+class _RefusalSite:
+    context: tuple[tuple[str, str, str], ...]
+    code: str
+    message: str
+
+
+def _refusal_sites(source: str, function_name: str) -> list[_RefusalSite]:
+    tree = ast.parse(source)
     guard = next(
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_independent_session"
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == function_name
     )
     visitor = _RefusalSiteVisitor()
     visitor.visit(guard)
-    matching = [
-        message
-        for (contexts, code), message in visitor.sites.items()
-        if code == "task_input_committed_read_unavailable"
-        and any(all(part in context for part in branch_context) for context in contexts)
+    return visitor.sites
+
+
+def _matching_sites(
+    sites: list[_RefusalSite],
+    branch_context: tuple[tuple[str, str, str], ...],
+    code: str = "task_input_committed_read_unavailable",
+) -> list[_RefusalSite]:
+    return [
+        site for site in sites if site.context == branch_context and site.code == code
     ]
-    assert len(matching) == 1, (branch_context, matching)
-    return matching[0]
+
+
+def _one_refusal_message(
+    sites: list[_RefusalSite],
+    branch_context: tuple[tuple[str, str, str], ...],
+) -> str:
+    matching = _matching_sites(sites, branch_context)
+    assert len(matching) == 1, (
+        f"expected exactly one refusal site for {branch_context!r}, "
+        f"found {len(matching)}"
+    )
+    return matching[0].message
+
+
+def _guard_sites() -> list[_RefusalSite]:
+    return _refusal_sites(Path(inputs.__file__).read_text(), "_independent_session")
+
+
+def _guard_message(
+    branch_context: tuple[tuple[str, str, str], ...],
+) -> str:
+    return _one_refusal_message(_guard_sites(), branch_context)
 
 
 def _assert_refused(session, branch_context):
@@ -105,15 +146,65 @@ def _assert_refused(session, branch_context):
     return detail
 
 
-POOL_BRANCH = ("if:type(engine.pool) not in {QueuePool, NullPool}",)
-TIMEOUT_BRANCH = ("except:SQLAlchemyTimeoutError",)
-IDENTITY_BRANCH = ("if:caller_driver is evidence_driver",)
+POOL_BRANCH = (("if", "type(engine.pool) not in {QueuePool, NullPool}", "body"),)
+TIMEOUT_BRANCH = (("except", "SQLAlchemyTimeoutError", "body"),)
+IDENTITY_BRANCH = (("if", "caller_driver is evidence_driver", "body"),)
 SHARED_CACHE_BRANCH = (
-    "if:",
-    "creator_known",
-    "main_database",
-    "engine.url.query.get('cache')",
+    ("if", "engine.dialect.name == 'sqlite'", "body"),
+    (
+        "if",
+        (
+            "mode or not creator_known or (not main_database) or "
+            "(engine.url.query.get('cache') == 'shared')"
+        ),
+        "body",
+    ),
 )
+
+
+def test_refusal_site_matcher_preserves_duplicate_sites_and_branch_arms():
+    inline_source = """
+def guard_shaped(flag):
+    if flag:
+        _refused("task_input_committed_read_unavailable", "body-one")
+        _refused("task_input_committed_read_unavailable", "body-two")
+    else:
+        _refused("task_input_committed_read_unavailable", "else")
+"""
+    sites = _refusal_sites(inline_source, "guard_shaped")
+    body_key = (("if", "flag", "body"),)
+    else_key = (("if", "flag", "else"),)
+    absent_key = (("if", "missing_condition", "body"),)
+
+    body_sites = _matching_sites(sites, body_key)
+    else_sites = _matching_sites(sites, else_key)
+    assert len(sites) == 3
+    assert [site.message for site in body_sites] == ["body-one", "body-two"]
+    assert [site.message for site in else_sites] == ["else"]
+    assert not set(body_sites).intersection(else_sites)
+
+    with pytest.raises(
+        AssertionError,
+        match="expected exactly one refusal site.*found 0",
+    ):
+        _one_refusal_message(sites, absent_key)
+    with pytest.raises(
+        AssertionError,
+        match="expected exactly one refusal site.*found 2",
+    ):
+        _one_refusal_message(sites, body_key)
+
+
+def test_each_real_guard_branch_key_resolves_to_exactly_one_site():
+    sites = _guard_sites()
+    for branch_key in (
+        POOL_BRANCH,
+        TIMEOUT_BRANCH,
+        IDENTITY_BRANCH,
+        SHARED_CACHE_BRANCH,
+    ):
+        assert len(_matching_sites(sites, branch_key)) == 1
+        assert _one_refusal_message(sites, branch_key)
 
 
 def test_deployed_file_engine_reads_only_committed_rows_on_independent_connection(
@@ -212,12 +303,19 @@ def test_shared_cache_dirty_reader_hazard_and_guard_refusal():
             evidence_checkouts = []
 
             def record_guard_evidence_checkout(dbapi_connection, _record, _proxy):
+                database_list = dbapi_connection.execute(
+                    "PRAGMA database_list"
+                ).fetchall()
+                main_file = next(
+                    filename for _seq, name, filename in database_list if name == "main"
+                )
                 evidence_checkouts.append(
                     (
                         dbapi_connection,
                         dbapi_connection.execute("PRAGMA read_uncommitted").fetchone()[
                             0
                         ],
+                        main_file,
                     )
                 )
 
@@ -228,9 +326,22 @@ def test_shared_cache_dirty_reader_hazard_and_guard_refusal():
                 event.remove(engine, "checkout", record_guard_evidence_checkout)
 
             assert len(evidence_checkouts) == 1
-            evidence_driver, evidence_read_uncommitted = evidence_checkouts[0]
+            (
+                evidence_driver,
+                evidence_read_uncommitted,
+                evidence_main_file,
+            ) = evidence_checkouts[0]
             assert evidence_driver is not caller_driver
             assert evidence_read_uncommitted == 0
+            assert evidence_main_file == ""
+            assert engine.url.query.get("cache") == "shared"
+            creator = getattr(engine.pool, "_creator", None)
+            creator_known = (
+                creator is not None
+                and getattr(creator, "__name__", None) == "connect"
+                and "sqlalchemy" in getattr(creator, "__module__", "")
+            )
+            assert creator_known
             assert (
                 caller.execute(text("SELECT value FROM task_state")).scalar_one()
                 == "uncommitted"
@@ -238,6 +349,13 @@ def test_shared_cache_dirty_reader_hazard_and_guard_refusal():
         finally:
             caller.rollback()
             caller.close()
+        with deployed_session() as after_rollback:
+            assert (
+                after_rollback.execute(
+                    text("SELECT count(*) FROM task_state")
+                ).scalar_one()
+                == 0
+            )
 
 
 def test_pool_class_refusal_uses_its_maintained_branch_message(tmp_path: Path):
@@ -289,6 +407,7 @@ def test_exhausted_queue_pool_refusal_uses_timeout_branch_message(tmp_path: Path
 def test_reused_dbapi_connection_refusal_uses_identity_branch_message(
     tmp_path: Path,
 ):
+    """Reach the identity branch using a customized, non-deployed creator."""
     database_path = tmp_path / "same-connection.db"
     shared_dbapi = sqlite3.connect(database_path)
     shared_dbapi.execute("CREATE TABLE task_state (value TEXT)")
