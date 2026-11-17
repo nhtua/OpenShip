@@ -46,8 +46,7 @@ SAFE_MESSAGES: Mapping[str, str] = {
     ),
     "connector_dismissed": "The Connector wait was dismissed.",
     "task_input_workspace_read_required": (
-        "Task input selection is required; select a committed workspace read "
-        "(task_input_workspace_read_required)."
+        "Select a completed workspace read before using its result."
     ),
     "task_input_workspace_read_ambiguous": (
         "Select one committed workspace-read result for this step."

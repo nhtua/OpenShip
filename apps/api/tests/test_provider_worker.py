@@ -110,6 +110,12 @@ def test_gateway_task_input_messages_are_single_sourced_from_provider_vocabulary
     }
 
 
+def test_task_input_copy_never_exposes_its_internal_refusal_code():
+    for code, message in SAFE_MESSAGES.items():
+        if code.startswith("task_input_"):
+            assert code not in message
+
+
 # --- The installation, a queued run, and one worker job ----------------------------
 
 #: A queue order the fixture controls. A case's job is always the oldest

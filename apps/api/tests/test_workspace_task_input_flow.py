@@ -30,7 +30,7 @@ from src.openship.execution.gateway import ToolGateway
 from src.openship.execution.models import ToolOperation
 from src.openship.execution.publication import ToolPublicationError
 from src.openship.providers.control import InvocationControl
-from src.openship.providers.errors import ProviderError
+from src.openship.providers.errors import SAFE_MESSAGES, ProviderError
 from src.openship.runs.models import RunJob
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.task_graph import (
@@ -2033,8 +2033,9 @@ async def test_real_workspace_read_publication_binds_for_consuming_step(
                     {"input_ids": {"unread_file": str(unrelated_artifact.id)}}
                 ),
             )
-        assert "task_input_workspace_read_required" in (
+        assert (
             precise_refusal.value.safe_message
+            == SAFE_MESSAGES["task_input_workspace_read_required"]
         )
         atomic_plan = lane.db.query(TaskPlanRecord).filter_by(task_id=task_id).one()
         session = (

@@ -2,14 +2,14 @@
 
 ## Status
 
-**Q4 implementation and requested verification are complete; not 8E overall.**
+**8E-Q4 projection qualification is complete at the authorized boundary; not 8E overall.**
 The three step-binding refusal cases now exercise actual workspace-read
 publication and the maintained task-graph step-binding wrapper, which invokes
 the real selector/binder and projects the exact provider code and safe copy.
-The compiled v6 conversation journey still does not express a
-workspace-read-consuming task step; the qualification boundary is described
-below rather than represented with fabricated graph behavior. No 8E overall,
-8F, or parent Task 8 acceptance is claimed.
+Compiled chat-v6 binding-refusal coverage is **deferred to unit 8F as a
+mandatory carried requirement**, recorded in the sub-plan's 8F RED section.
+This report does not claim v6 journey coverage. No 8E overall, 8F, or parent
+Task 8 acceptance is claimed.
 
 ## Round 3 continuation
 
@@ -51,90 +51,201 @@ below rather than represented with fabricated graph behavior. No 8E overall,
   hook mutates committed evidence but calls the original private binder; it
   does not replace the binder or manufacture an HTTP refusal.
 
-### Reachability table
+### Current projection mapping
 
-The following codes are raised on the step-input/admission/staging hop. Repeated
-sites are grouped by file; line numbers refer to this round-3 tree.
+All refusals in this table are non-retryable (`ProviderError.retryable` is
+derived from `RETRYABLE_ERROR_CODES`, which contains only `rate_limited` and
+`provider_unavailable`). The one-line reason explains why repeating the same
+step in place cannot resolve the refusal.
 
-| Code | Reachable raise sites |
+| Gateway/tool refusal code | Provider code | `SAFE_MESSAGES` copy | Retryable |
+|---|---|---|---|
+| `task_input_workspace_read_required` | same | Select a completed workspace read before using its result. | No — a committed read must be selected. |
+| `task_input_workspace_read_ambiguous` | same | Select one committed workspace-read result for this step. | No — the user must resolve which result to use. |
+| `task_input_workspace_read_incomplete` | same | Complete the selected workspace-read step before using its result. | No — the prerequisite read must complete. |
+| `task_input_workspace_read_changed` | same | The selected workspace-read result changed. Select a current result before continuing. | No — changed evidence requires a fresh selection. |
+| `task_input_workspace_read_invalid` | same | The committed workspace read is invalid; run the read again and select its current result. | No — the invalid read must be rerun. |
+| `task_input_workspace_read_not_found` | same | The workspace-read operation is unavailable; run it again and select its current result. | No — a new read result is required. |
+| `task_input_committed_read_unavailable` | same | The committed workspace-read result is unavailable. Select a current result or run the read again. | No — missing committed evidence is not transient retry-in-place. |
+| `task_input_digest_changed` | same | The approved task input bytes changed; select a verified artifact again. | No — changed bytes require a new verified selection. |
+| `task_input_bytes_unavailable` | same | The approved task input bytes could not be read safely. | No — unavailable bytes require recovery or a new selection. |
+| `task_input_step_unapproved` | same | This task step is not approved to use the selected input; refresh the task. | No — task approval must change. |
+| `task_input_scope_mismatch` | same | The task input is outside the consumer task's authorized scope. | No — scope must be corrected. |
+| `task_input_unavailable` | same | The approved task input is no longer available. | No — a current input must be selected. |
+| `task_input_producer_missing` | same | The task input source result is unavailable; run its source step again. | No — the source step must be rerun. |
+| `task_input_changed` | same | The task input changed while it was being bound; select a current input again. | No — selection must be refreshed. |
+| `task_input_reference_changed` | same | The bound artifact changed; select a verified artifact again. | No — changed artifact identity requires reselection. |
+| `task_input_authority_changed` | same | Task input authority changed; refresh the task before continuing. | No — authority must be refreshed. |
+| `task_input_authority_unavailable` | same | Task input authority is unavailable for this execution. | No — authority must be restored before retry. |
+| `task_input_plan_changed` | same | The validated task plan changed; refresh the task before continuing. | No — the current plan must be reloaded. |
+| `task_input_binding_missing` | same | No current task binding authorizes this input. | No — a valid binding must be established. |
+| `task_input_binding_ambiguous` | same | More than one task binding matches this input; resolve the ambiguity. | No — the ambiguity must be resolved. |
+| `task_input_binding_incomplete` | same | The task input binding is incomplete and cannot be staged. | No — incomplete authority cannot be retried. |
+| `tool_input_unavailable` | same | The selected tool input is unavailable. Select an available source file and try again. | No — a different available input is needed. |
+| `lease_lost` | same | This worker no longer owns the run, so its result was not published. Another worker will finish it. | No — ownership has transferred. |
+| `unsupported_capability` | same | The selected model profile does not support the requested capability. Choose a profile that declares it, or ask for text only. | No — capability/profile selection must change. |
+| Unknown `task_input_*` code | `task_input_refusal_unclassified` | A task input was refused for an unclassified reason; refresh the task and select an authorized input again. | No — unknown authority refusals require refresh, not replay. |
+| Non-task-input code without a safe provider classification | `execution_interrupted` | The tool execution was interrupted and will not be repeated automatically. | No — dispatch outcome is unknown and must not be replayed automatically. |
+
+`task_input_workspace_read_uncommitted` is removed from the provider vocabulary;
+its public single-operation binder raises are not reachable through the maintained
+step selector. `task_input_reference_required`, `task_input_binding_invalid`,
+and `task_input_selection_invalid` are likewise excluded from this hop: exact
+references/identities are supplied by maintained state and duplicate selections
+are removed before binding.
+
+### Reachability inventory
+
+#### (a) Provider-hop raise sites
+
+These structured HTTP refusals reach the maintained task-graph catch/projection:
+
+| Code | Provider-hop sites |
 |---|---|
-| `task_input_workspace_read_required` | `runs/tasks/inputs.py:836, 1034, 1057, 1075` |
-| `task_input_workspace_read_ambiguous` | `runs/tasks/inputs.py:1064, 1080` |
-| `task_input_workspace_read_incomplete` | `runs/tasks/inputs.py:841, 1113, 1119` |
-| `task_input_workspace_read_changed` | `runs/tasks/inputs.py:884` |
-| `task_input_workspace_read_invalid` | `runs/tasks/inputs.py:855, 873, 995` |
-| `task_input_workspace_read_not_found` | `runs/tasks/inputs.py:827` |
-| `task_input_workspace_read_uncommitted` | `runs/tasks/inputs.py:744, 766`; raised only by the public single-operation binder, not reachable through the step selector |
-| `task_input_committed_read_unavailable` | `runs/tasks/inputs.py:90-183` (independent committed-read checks) |
-| `task_input_bytes_unavailable` | `runs/tasks/inputs.py:214, 219`; `sandboxes/tool.py:418` |
-| `task_input_digest_changed` | `runs/tasks/inputs.py:210, 224, 438`; `sandboxes/tool.py:372, 403, 416, 425` |
-| `task_input_scope_mismatch` | `runs/tasks/inputs.py:386, 409, 423, 454`; `execution/admission.py:209` |
-| `task_input_unavailable` | `runs/tasks/inputs.py:434`; `sandboxes/tool.py:401` |
-| `task_input_step_unapproved` | `runs/tasks/inputs.py:245, 258, 279, 294` |
-| `task_input_producer_missing` | `runs/tasks/inputs.py:444, 651` |
-| `task_input_changed` | `runs/tasks/inputs.py:643` |
-| `task_input_reference_changed` | `runs/tasks/inputs.py:672` |
-| `task_input_authority_changed` | `runs/tasks/inputs.py:253, 373, 479, 526, 531, 537, 554, 573, 590, 598, 620, 663`; `execution/admission.py:212, 229, 246, 384, 391, 429`; `sandboxes/tool.py:361` |
-| `task_input_authority_unavailable` | `execution/admission.py:146, 149`; `sandboxes/tool.py:306, 314` |
-| `task_input_plan_changed` | `execution/admission.py:222, 388, 432`; `sandboxes/tool.py:346` |
-| `task_input_session_changed` | `sandboxes/tool.py:378` |
-| `task_input_binding_revoked` | `sandboxes/tool.py:339, 356` |
+| `task_input_workspace_read_required` | `runs/tasks/inputs.py:835, 1033, 1056, 1074` |
+| `task_input_workspace_read_ambiguous` | `runs/tasks/inputs.py:1063, 1079` |
+| `task_input_workspace_read_incomplete` | `runs/tasks/inputs.py:840, 1112, 1118` |
+| `task_input_workspace_read_changed` | `runs/tasks/inputs.py:883` |
+| `task_input_workspace_read_invalid` | `runs/tasks/inputs.py:854, 872, 994` |
+| `task_input_workspace_read_not_found` | `runs/tasks/inputs.py:826` |
+| `task_input_committed_read_unavailable` | `runs/tasks/inputs.py:89-183` |
+| `task_input_digest_changed` | `runs/tasks/inputs.py:209, 223, 437` |
+| `task_input_bytes_unavailable` | `runs/tasks/inputs.py:213, 218` |
+| `task_input_scope_mismatch` | `runs/tasks/inputs.py:385, 409, 422, 453`; `execution/admission.py:209` |
+| `task_input_unavailable` | `runs/tasks/inputs.py:433` |
+| `task_input_step_unapproved` | `runs/tasks/inputs.py:245, 257, 278, 293` |
+| `task_input_producer_missing` | `runs/tasks/inputs.py:443, 650` |
+| `task_input_changed` | `runs/tasks/inputs.py:642` |
+| `task_input_reference_changed` | `runs/tasks/inputs.py:671` |
+| `task_input_authority_changed` | `runs/tasks/inputs.py:252, 372, 478, 525, 530, 536, 553, 572, 589, 597, 619, 662`; `execution/admission.py:212, 229, 246, 384, 391, 429` |
+| `task_input_authority_unavailable` | `execution/admission.py:146, 149` |
+| `task_input_plan_changed` | `execution/admission.py:222, 388, 432` |
 | `task_input_binding_missing` | `execution/admission.py:237` |
 | `task_input_binding_ambiguous` | `execution/admission.py:239` |
 | `task_input_binding_incomplete` | `execution/admission.py:242` |
 | `tool_input_unavailable` | `execution/admission.py:160, 191, 360, 505` |
-| `lease_lost` | `execution/admission.py:71, 104, 297, 305, 607`; `runs/tasks/inputs.py:523` |
+| `lease_lost` | `execution/admission.py:71, 104, 297, 305, 607`; `runs/tasks/inputs.py:522` |
+| `unsupported_capability` | `execution/admission.py:324` |
 | `task_input_refusal_unclassified` | Projection fallback: `runs/task_graph.py:368-371` |
-| `task_input_reference_required` | `runs/tasks/inputs.py:352, 731, 811`; exact artifact references/operation IDs are supplied by the maintained step path, so not reachable on this hop |
-| `task_input_binding_invalid` | `runs/tasks/inputs.py:362`; task/step identity comes from validated task-graph state, so not reachable on this hop |
-| `task_input_selection_invalid` | `runs/tasks/inputs.py:919`; duplicate IDs are removed by `runs/task_graph.py:319` before the step binder, so not reachable on this hop. Malformed model arguments at `task_graph.py:292-318` become a local `unsupported_capability`, not this provider code. |
+| `execution_interrupted` | Projection fallback for non-task-input refusals: `runs/task_graph.py:363-366, 373-377` |
 
-Added provider entries are `task_input_workspace_read_invalid`,
-`task_input_workspace_read_not_found`, `task_input_authority_unavailable`,
-`task_input_scope_mismatch`, `task_input_plan_changed`,
-`task_input_digest_changed`, `task_input_bytes_unavailable`,
-`task_input_binding_revoked`, `task_input_binding_missing`,
-`task_input_binding_ambiguous`, `task_input_binding_incomplete`,
-`task_input_unavailable`, `task_input_changed`, `task_input_step_unapproved`,
-`task_input_producer_missing`, `task_input_reference_changed`, and
-`task_input_refusal_unclassified`; none was added to the retryable set.
-`task_input_workspace_read_uncommitted` is the sole removed provider entry and
-its unreachable sites are documented above. `task_input_selection_invalid` is
-not a reachable provider refusal on this hop: malformed selection is rejected
-locally, and duplicate IDs are deduplicated before invoking the binder.
+#### (b) Staging/publication failures, not provider-hop sites
+
+`ToolPublicationError` is converted into a failed `PublishedToolResult`; these
+sites do not raise the structured refusal through `_project_gateway_refusal`
+and do not establish a provider-hop requirement:
+
+| Code | Staging/publication sites |
+|---|---|
+| `task_input_authority_unavailable` | `sandboxes/tool.py:306, 314` |
+| `task_input_binding_revoked` | `sandboxes/tool.py:339, 356` |
+| `task_input_plan_changed` | `sandboxes/tool.py:346` |
+| `task_input_authority_changed` | `sandboxes/tool.py:361` |
+| `task_input_digest_changed` | `sandboxes/tool.py:372, 416, 425` |
+| `task_input_session_changed` | `sandboxes/tool.py:378` |
+| `task_input_bytes_unavailable` | `sandboxes/tool.py:418` |
+| Dynamic task-input refusal | `sandboxes/tool.py:405` (`ToolPublicationError(code)`) |
 
 ### Honest RED/GREEN evidence
 
-At base `3027c8b`, the new real-route dispatch test was copied into a temporary
-detached worktree and run for both cases. Each failed at the intended assertion:
+For the copy-token defect, the updated regression was copied into a temporary
+worktree at pre-fix base `769c09c` and run there. The observed failure was:
+
+```text
+E AssertionError: assert 'task_input_workspace_read_required' not in 'Task input selection is required; select a committed workspace read (task_input_workspace_read_required).'
+```
+
+The assertion failed because the old copy embedded that refusal code. The
+temporary worktree was removed after capturing the failure.
+
+At pre-projection base `3027c8b`, the real gateway dispatch regressions observed
+the blanket-code failures:
 
 ```text
 assert 'unsupported_capability' == 'tool_input_unavailable'
 assert 'unsupported_capability' == 'lease_lost'
 ```
 
-The test calls the actual gateway; it first publishes a download artifact and
-then reaches the real gateway refusal. On the round-3 tree, both pass with the
-refusal's own code and `SAFE_MESSAGES` copy. The temporary worktree was removed.
+The three real-publication binding-family cases were also run against that base;
+their exact expected-code assertion failures were:
+
+```text
+assert 'unsupported_capability' == 'task_input_workspace_read_required'
+assert 'unsupported_capability' == 'task_input_workspace_read_ambiguous'
+assert 'unsupported_capability' == 'task_input_workspace_read_changed'
+```
 
 Binding-family qualification uses real publication through
 `ToolGateway.execute_tool` in `tests/test_task8_gateway_input_chain.py`, then
 calls the maintained step-preparation wrapper
-`runs/task_graph.py:322-352` (which invokes the real
-`bind_workspace_reads_for_step` at `:338-349`) and its actual authority selector
-at `runs/tasks/inputs.py:900-967, 1006-1083`. The compiled graph route is not
-used for these three refusal cases: the test task-graph lane is graph v5, while
-`runs/dispatch.py:19-28` maps graph v6 to `build_conversation_graph`, not
-`build_task_graph`; the v5 invocation only initializes `task_context` for
-`ExecutionConfigV6` at `runs/task_graph.py:520-553`. Constructing a purported
-compiled-v6 workspace-read journey here would therefore fake the route. The
-maintained pre-dispatch binding wrapper is the honest qualification boundary;
-there is no claim that these three cases were run through a compiled v6 graph.
-Artifact-byte staging failures remain a separate boundary: actual gateway
-publication returns a failed `PublishedToolResult`, rather than raising the
-original HTTP refusal through the task-graph projection catch.
+`runs/task_graph.py:338-344` → `_project_gateway_refusal`; the dispatch catch is
+`runs/task_graph.py:1174-1176`. The three binding-family cases qualify the
+maintained wrapper/authority catch surface; the two dispatch cases qualify the
+compiled-v5 gateway dispatch catch. Neither is compiled-v6 journey coverage.
+
+The verified v6 delegation is
+`runs/dispatch.py:22` (`("chat", 6)` → `build_conversation_graph`) →
+`runs/conversation_graph.py:251-253` (answer node → `runtime.invoke_task_lifecycle`)
+→ `runs/sessions/runtime.py:33-38` (`clients.task_turn`) →
+`runs/worker.py:425-479` (nested `build_task_graph`) →
+`runs/task_graph.py:515-553` (v6 task context) and `:1097-1104` (step preparation
+→ `_bind_workspace_inputs_for_step` → `_project_gateway_refusal`). Compiled
+chat-v6 binding-refusal journey coverage is deferred to unit 8F as a mandatory
+carried RED requirement in the sub-plan's 8F section. Staging/publication
+failures are separate: they become failed `PublishedToolResult`s rather than
+raising the original HTTP refusal through this provider projection catch.
 
 ### Round 3 verification
+
+Every pytest invocation explicitly ignored
+`tests/integration/test_tool_admission_postgres.py`; the fixed-database module
+was never run, collected, or cleaned. PostgreSQL tests used only the authorized
+endpoint with the fixtures' fresh UUID-owned schemas; no database was created
+or dropped.
+
+- Copy/single-source regressions: **2 passed, 0 skipped**.
+- `tests/test_task_graph.py` plus `tests/test_provider_worker.py`:
+  **78 passed, 0 skipped**.
+- `tests/test_task8_gateway_input_chain.py` with endpoint:
+  **16 passed, 0 skipped**.
+- `tests/integration/test_task_input_authority_postgres.py` with endpoint:
+  **40 passed, 0 failed**.
+- Expanded focused set with endpoint (conversation graph, task graph/current
+  lifecycle/state/contracts/admission/bindings, provider worker, gateway chain,
+  authority PostgreSQL, execution gateway, sandbox task-input compatibility,
+  sandbox tool lanes, and workspace-task-input flow):
+  **421 passed, 0 skipped**.
+- Ruff check passed. Ruff format checks passed for all changed Python ranges;
+  whole-file format checking of `test_provider_worker.py` reports pre-existing
+  formatting outside this diff. `git diff --check` passed.
+- Final credential-free full lane, verbatim:
+  `lane total: 2 skipped, 2623 passed, in 193.5s across 8 shards`
+  (0 failed). The two skips were one each in shards 3 and 7; the prohibited
+  fixed-database module was excluded and never collected.
+
+The full lane initially exposed an existing assertion that required the
+internal refusal code inside user-facing copy. It was updated in
+`tests/test_workspace_task_input_flow.py` to assert the maintained
+`SAFE_MESSAGES` copy instead; its targeted SQLite case passed and the final
+full lane is green. This extra test path is required to land the copy correction.
+
+### Round 3 commit paths
+
+The single authorized commit contains exactly:
+
+```text
+.superpowers/sdd/2026-11-14-task-8-v5-reuse-and-input-staging/task-8E-Q4-report.md
+apps/api/src/openship/providers/errors.py
+apps/api/tests/test_provider_worker.py
+apps/api/tests/test_workspace_task_input_flow.py
+```
+
+The workspace-flow assertion is included because the full lane demonstrated
+that it pinned the removed token in safe copy. Coordinator-owned plan edits
+remain unstaged. No gateway implementation, v6 clock, migration, or Task 12
+work was included.
+
+### Round 2 verification (historical; not round-3 verification)
 
 Every pytest command below explicitly ignores
 `tests/integration/test_tool_admission_postgres.py`; it was never run or
@@ -157,7 +268,7 @@ UUID-owned schemas; no database was created or dropped.
   328 passed; the two skips were in shards 2 and 6. The fixed-database module
   was excluded by `PYTEST_ADDOPTS` and was never run or collected.
 
-### Commit state and remaining blocker
+### Round 2 commit state (historical; round 3 is uncommitted)
 
 The three requested real binding-family cases are verified at the maintained
 step-preparation/binding authority; compiled-v6 journey coverage remains the
@@ -174,12 +285,9 @@ apps/api/tests/test_task8_gateway_input_chain.py
 apps/api/tests/test_task_graph.py
 ```
 
-Qualification limitation: these binding refusals are not executed inside a
-compiled v6 conversation graph because that graph does not dispatch the v5
-task graph; the real maintained pre-dispatch authority path is tested instead.
-Staged-byte unavailability, deployed SQLite classification,
-public-binding saturation, connector-credential lookup, and the composed 8F
-journey remain outside this Q4 change. This does not claim 8E overall, 8F, or
+Other outstanding Task 8 limitations include staged-byte unavailability,
+deployed SQLite classification, public-binding saturation, connector-credential
+lookup, and the composed 8F journey. This does not claim 8E overall, 8F, or
 parent Task 8 acceptance.
 
 ## Projection contract (round-2 state; superseded)
