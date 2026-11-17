@@ -600,7 +600,6 @@ def _expected_model_summary(snapshot, attempts):
         None,
     )
     assert serving is not None
-    assert serving.actual_model
     serving_profile = next(
         (profile for profile in profiles if profile["id"] == serving.profile_id),
         None,
@@ -616,24 +615,25 @@ def _expected_model_summary(snapshot, attempts):
         and context_tokens > 0
         else None
     )
+    actual_model = serving.actual_model if serving.actual_model else None
+    if not actual_model:
+        for attempt in reversed(tuple(attempts)):
+            if attempt.outcome == "succeeded" and attempt.actual_model:
+                actual_model = attempt.actual_model
+                break
     primary_endpoint = primary["endpoint"]
-    serving_destination_label = (
-        destination_label(primary_endpoint)
-        if serving.profile_id == primary["id"]
-        else serving.destination_label
-    )
     return {
         "profile_id": primary["id"],
         "label": primary["label"],
         "adapter": primary["adapter"],
         "requested_model": primary["model"],
         "serving_context_tokens": serving_context_tokens,
-        "actual_model": serving.actual_model,
+        "actual_model": actual_model,
         "destination_label": destination_label(primary_endpoint),
         "serving_profile_id": serving.profile_id,
         "serving_label": labels.get(serving.profile_id, serving.profile_id),
         "serving_adapter": serving.adapter,
-        "serving_destination_label": serving_destination_label,
+        "serving_destination_label": serving.destination_label,
         "fallback_profile_ids": list(fallback_ids),
         "recorded": True,
     }
@@ -1146,6 +1146,8 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
         assert pinned_config["primary"]["id"] == "primary-fixture"
         assert pinned_config["primary"]["adapter"] == profile["adapter"]
         assert pinned_config["primary"]["model"] == profile["model"]
+        assert pinned_config["primary"]["label"] == profile["label"]
+        assert pinned_config["primary"]["endpoint"] == profile["endpoint"]
         expected_model = _expected_model_summary(
             completed.model_configuration, provider_attempts
         )

@@ -413,3 +413,193 @@ lane total: 2 skipped, 2648 passed, in 198.2s across 8 shards
 The commit's API Unit Tests hook is skipped so this required full lane remains
 the last pytest invocation; the endpoint-backed suites above passed, and the
 format/lint hooks still run.
+
+## Round 6
+
+### Terra round-5 findings closed
+
+- **FIX 1 — complete durable primary pin:** in the fresh-session assertions
+  shared by the three compiled refusal scenarios, the old checks only compared
+  `id`, `adapter`, and `model`:
+
+  ```python
+  assert pinned_config["primary"]["id"] == "primary-fixture"
+  assert pinned_config["primary"]["adapter"] == profile["adapter"]
+  assert pinned_config["primary"]["model"] == profile["model"]
+  ```
+
+  The block now also compares both fixture-pinned fields:
+
+  ```python
+  assert pinned_config["primary"]["id"] == "primary-fixture"
+  assert pinned_config["primary"]["adapter"] == profile["adapter"]
+  assert pinned_config["primary"]["model"] == profile["model"]
+  assert pinned_config["primary"]["label"] == profile["label"]
+  assert pinned_config["primary"]["endpoint"] == profile["endpoint"]
+  ```
+
+- **FIX 2 — production-equivalent model evidence:** `_expected_model_summary`
+  previously required `serving.actual_model`, took only that value, and
+  substituted the primary endpoint's label when the primary profile served. It
+  now permits a missing serving-attempt model and mirrors `schemas.py` exactly:
+  use the serving attempt's `actual_model` when truthy; otherwise walk the same
+  ordered attempts in reverse and take the first successful attempt with a
+  truthy `actual_model`, or `None`. The serving destination label now comes
+  unconditionally from `serving.destination_label` (the helper already asserts
+  a serving attempt exists). The top-level destination label remains derived
+  from the durable primary endpoint.
+
+  The changed helper lines, before:
+
+  ```python
+  assert serving.actual_model
+  ...
+  serving_destination_label = (
+      destination_label(primary_endpoint)
+      if serving.profile_id == primary["id"]
+      else serving.destination_label
+  )
+  ...
+  "actual_model": serving.actual_model,
+  ...
+  "serving_destination_label": serving_destination_label,
+  ```
+
+  And after:
+
+  ```python
+  # No serving.actual_model assertion.
+  actual_model = serving.actual_model if serving.actual_model else None
+  if not actual_model:
+      for attempt in reversed(tuple(attempts)):
+          if attempt.outcome == "succeeded" and attempt.actual_model:
+              actual_model = attempt.actual_model
+              break
+  ...
+  "actual_model": actual_model,
+  ...
+  "serving_destination_label": serving.destination_label,
+  ```
+
+  This mirrors `_model_projection`'s `_serving_attempt` / `_served_model`
+  precedence and its `serving_destination_label=serving.destination_label if
+  serving else None`, rather than deriving evidence from the pinned endpoint.
+  `ProviderAttempt.destination_label` is a persisted nullable column, and the
+  maintained adapter records it from `destination_label(profile.endpoint)` when
+  opening each attempt. The helper's context-token gate (integer, not boolean,
+  and greater than zero), pinned labels map, fallback IDs, and `recorded: True`
+  remain unchanged. The strict whole-dictionary failure payload equality at all
+  three refusal sites remains unchanged.
+
+### Final round-6 verification
+
+The three refusal cases were run directly with the process-environment
+PostgreSQL endpoint (value redacted):
+
+```text
+...                                                                      [100%]
+=============================== warnings summary ===============================
+src/openship/auth/models.py:7
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/src/openship/auth/models.py:7: MovedIn20Warning: The ``declarative_base()`` function is now available as sqlalchemy.orm.declarative_base(). (deprecated since: 2.0) (Background on SQLAlchemy 2.0 at: https://sqlalche.me/e/b8d9)
+    Base = declarative_base()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+3 passed, 2 deselected, 1 warning in 10.13s
+```
+
+New module, with the endpoint supplied through the process environment (value
+redacted):
+
+```text
+.....                                                                    [100%]
+=============================== warnings summary ===============================
+src/openship/auth/models.py:7
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/src/openship/auth/models.py:7: MovedIn20Warning: The ``declarative_base()`` function is now available as sqlalchemy.orm.declarative_base(). (deprecated since: 2.0) (Background on SQLAlchemy 2.0 at: https://sqlalche.me/e/b8d9)
+    Base = declarative_base()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+5 passed, 1 warning in 12.67s
+```
+
+Gateway input chain, with the endpoint supplied through the process environment
+(value redacted):
+
+```text
+................                                                         [100%]
+=============================== warnings summary ===============================
+src/openship/auth/models.py:7
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/src/openship/auth/models.py:7: MovedIn20Warning: The ``declarative_base()`` function is now available as sqlalchemy.orm.declarative_base(). (deprecated since: 2.0) (Background on SQLAlchemy 2.0 at: https://sqlalche.me/e/b8d9)
+    Base = declarative_base()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+16 passed, 1 warning in 14.58s
+```
+
+PostgreSQL input-authority module, with the endpoint supplied through the
+process environment (value redacted):
+
+```text
+........................................                                 [100%]
+=============================== warnings summary ===============================
+src/openship/auth/models.py:7
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/src/openship/auth/models.py:7: MovedIn20Warning: The ``declarative_base()`` function is now available as sqlalchemy.orm.declarative_base(). (deprecated since: 2.0) (Background on SQLAlchemy 2.0 at: https://sqlalche.me/e/b8d9)
+    Base = declarative_base()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+40 passed, 1 warning in 86.03s (0:01:26)
+```
+
+Connectors directory + the four Q6 modules (committed-read pool,
+public-binding saturation, deployed engine, and sandbox task-input compatibility)
++ the current 5-test end-to-end module, with endpoint supplied through the
+process environment (value redacted):
+
+```text
+........................................................................ [ 47%]
+........................................................................ [ 94%]
+........                                                                 [100%]
+=============================== warnings summary ===============================
+src/openship/auth/models.py:7
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/src/openship/auth/models.py:7: MovedIn20Warning: The ``declarative_base()`` function is now available as sqlalchemy.orm.declarative_base(). (deprecated since: 2.0) (Background on SQLAlchemy 2.0 at: https://sqlalche.me/e/b8d9)
+    Base = declarative_base()
+
+tests/connectors/test_aws_broker.py: 24 warnings
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/.venv/lib/python3.13/site-packages/botocore/session.py:819: DeprecationWarning: Fetching the endpoint_resolver component with the get_component() method is deprecated as the component has always been considered an internal interface of botocore
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+152 passed, 25 warnings in 62.84s
+```
+
+All endpoint-backed pytest invocations included
+`--ignore=tests/integration/test_tool_admission_postgres.py`. PostgreSQL was
+used only through the process environment with fresh UUID-owned schemas; the
+endpoint credentials are redacted and are not recorded in this artifact.
+`ruff check`, `uv run ruff format --check`, and `git diff --check` passed before
+the final credential-free lane. That lane was run last, without
+`TEST_POSTGRES_URL`:
+
+```text
+PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane
+```
+
+```text
+full-lane
+--full-lane: the whole credential-free lane
+uv run pytest -q -m not postgres and not provider_live and not full_stack and not jetstream
+lane shards: 8
+uv run pytest -q -m not postgres and not provider_live and not full_stack and not jetstream -p scripts.pytest_shard
+shard 1/8 exit 0: 332 passed, 2580 deselected, 2 warnings in 161.14s (0:02:41)
+shard 2/8 exit 0: 332 passed, 2580 deselected, 2 warnings in 199.56s (0:03:19)
+shard 3/8 exit 0: 331 passed, 2581 deselected, 8 warnings in 158.46s (0:02:38)
+shard 4/8 exit 0: 330 passed, 1 skipped, 2581 deselected, 2 warnings in 163.37s (0:02:43)
+shard 5/8 exit 0: 331 passed, 2581 deselected, 26 warnings in 160.28s (0:02:40)
+shard 6/8 exit 0: 331 passed, 2581 deselected, 68 warnings in 184.38s (0:03:04)
+shard 7/8 exit 0: 330 passed, 1 skipped, 2581 deselected, 2 warnings in 193.17s (0:03:13)
+shard 8/8 exit 0: 331 passed, 2581 deselected, 2 warnings in 157.20s (0:02:37)
+lane total: 2 skipped, 2648 passed, in 202.0s across 8 shards
+```
+
+Items 3 and 4 remain deferred/open and are not claimed by this round. No
+production code, v6 gate default, retryability codes, `v6_clock.py`, recipe
+artifacts, or plan/progress documents were changed by this round.
