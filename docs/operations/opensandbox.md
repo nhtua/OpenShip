@@ -131,7 +131,7 @@ a shell execution API, authenticated cloud operations or provider/module bundles
 
 The committed locks are the only build inputs; `build`/`start` never resolve or
 upgrade dependencies. Regenerate one profile explicitly with the pinned host
-`uv` 0.12.23 on Linux x86_64:
+`uv` 0.13.8 on Linux x86_64:
 
 ```bash
 python3 scripts/lock_sandbox_dependencies.py logs-data
