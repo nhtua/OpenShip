@@ -104,8 +104,8 @@ and private binder (`_bind_workspace_read_input`, beginning at line 793):
 
 | Code | Provider-hop sites |
 |---|---|
-| `task_input_workspace_read_required` | `runs/tasks/inputs.py:835, 1033, 1056, 1074` |
-| `task_input_workspace_read_ambiguous` | `runs/tasks/inputs.py:1063, 1079` |
+| `task_input_workspace_read_required` | `runs/tasks/inputs.py:835, 1074` |
+| `task_input_workspace_read_ambiguous` | `runs/tasks/inputs.py:1079` |
 | `task_input_workspace_read_incomplete` | `runs/tasks/inputs.py:840` |
 | `task_input_workspace_read_changed` | `runs/tasks/inputs.py:883` |
 | `task_input_workspace_read_invalid` | `runs/tasks/inputs.py:854, 872, 994` |
@@ -133,15 +133,21 @@ and private binder (`_bind_workspace_read_input`, beginning at line 793):
 
 #### (a2) Single-operation-entry-only provider raise sites
 
-The public `bind_workspace_read_input` entry at `runs/tasks/inputs.py:703-747`
-calls `_require_selected_workspace_read_origin` at `:1086`; that helper is not
-used by the step path. These sites therefore do not qualify as step-path
-provider-hop coverage:
+Two single-operation routes are distinct from the step path. The public
+`bind_workspace_read_input` entry at `runs/tasks/inputs.py:703` calls
+`_require_selected_workspace_read_origin` at `:1086`; that helper is not used by
+the step path. Separately, `_select_workspace_read_origins` has
+`requested_operation_id` branches at `:1028` and `:1045`, reached by the
+single-operation helper passing `requested_operation_id=operation_id` at
+`:1097-1104`. The step path calls the selector at `:921-925` without that
+argument, so these branches do not qualify as step-path provider-hop coverage:
 
 | Code | Single-operation-entry-only sites |
 |---|---|
-| `task_input_workspace_read_incomplete` | `runs/tasks/inputs.py:1112, 1118` |
-| Removed `task_input_workspace_read_uncommitted` | `runs/tasks/inputs.py:740-747, 763-768` (only the public entry emits this removed classification) |
+| `task_input_workspace_read_required` | `runs/tasks/inputs.py:1033, 1056` (`requested_operation_id` branches) |
+| `task_input_workspace_read_ambiguous` | `runs/tasks/inputs.py:1063` (`requested_operation_id` branch) |
+| `task_input_workspace_read_incomplete` | `runs/tasks/inputs.py:1112, 1118` (`_require_selected_workspace_read_origin`) |
+| Removed `task_input_workspace_read_uncommitted` | `runs/tasks/inputs.py:740, 766` (only the public entry emits this removed classification) |
 
 #### (b) Staging/publication failures, not provider-hop sites
 
@@ -198,7 +204,7 @@ maintained wrapper/authority catch surface; the two dispatch cases qualify the
 compiled-v5 gateway dispatch catch. Neither is compiled-v6 journey coverage.
 
 The verified v6 delegation is
-`runs/dispatch.py:22` (`("chat", 6)` → `build_conversation_graph`) →
+`runs/dispatch.py:25` (`("chat", 6)` → `build_conversation_graph`) →
 `runs/conversation_graph.py:251-253` (answer node → `runtime.invoke_task_lifecycle`)
 → `runs/sessions/runtime.py:33-38` (`clients.task_turn`) →
 `runs/worker.py:425-479` (nested `build_task_graph`) →
@@ -263,7 +269,44 @@ single-operation-only `_require_selected_workspace_read_origin` path. In
 particular, `inputs.py:1112,1118` and the removed-code classification at
 `:740-747, :763-768` are not step-path sites.
 
-### Round 4 verification
+### Round 5 report-only correction
+
+Terra round 4 plus coordinator branch reading adjudicated two report-accuracy
+issues: selector `requested_operation_id` raises had been listed as step-path
+sites, and the dispatch mapping citation pointed to line 22 rather than line
+25. Corrected the provider-hop inventory and citation above. The implementation
+was already correct; this round changes no behavior, production code, or tests.
+No RED is claimed.
+
+### Round 5 verification
+
+- `tests/test_task8_gateway_input_chain.py` with authorized endpoint:
+  **16 passed, 0 skipped**.
+- `tests/integration/test_task_input_authority_postgres.py` with authorized
+  endpoint: **40 passed, 0 failed**.
+- Accepted 13-module focused set with authorized endpoint:
+  **331 passed, 0 skipped**.
+- Credential-free full lane, verbatim:
+  `lane total: 2 skipped, 2623 passed, in 192.2s across 8 shards`
+  (0 failed).
+- No production code or test files changed; Ruff/format checks were not run.
+  `git diff --check` passed.
+
+Every pytest invocation explicitly ignored
+`tests/integration/test_tool_admission_postgres.py`; that fixed-database module
+was never run, collected, or cleaned. PostgreSQL verification used only the
+authorized endpoint through process environment and the tests' fresh
+UUID-owned schemas; no database was created or dropped.
+
+### Round 5 commit paths
+
+The commit's `git diff --name-only HEAD^..HEAD` paths:
+
+```text
+.superpowers/sdd/2026-11-14-task-8-v5-reuse-and-input-staging/task-8E-Q4-report.md
+```
+
+### Round 4 verification (historical; pre-round-5 tree)
 
 - `tests/test_provider_worker.py`: **57 passed** (strengthened copy regression
   and single-source regression included).
