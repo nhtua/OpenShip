@@ -69,3 +69,111 @@ Ruff formatting was run first: `ruff format` reported the test file unchanged;
 
 Production source diff from `c03ed4d3dda162076d19ba6c0c81d6f5badf5e65`:
 **0 bytes**.
+
+## Round 3
+
+### Landed coverage
+
+- `test_v6_worker_composes_admitted_input_through_staging_and_reload`: follows
+  inbox admission/pinned `artifact_ids`, first `Worker.process_job` plan park,
+  confirmation and second claim, committed workspace-read publish, and the
+  `python_execute` consumer through the real worker/gateway. The multipart
+  upload includes the exact source payload. The consumer operation pin names
+  the binding, task, and `analyze` step. A separate fresh session reload asserts
+  the same binding id, artifact reference, step, and successful attempt.
+- `test_v6_compiled_surface_task_input_required`: compiled worker run fails with
+  `task_input_workspace_read_required` after a succeeded read operation with no
+  linked succeeded attempt; checks the durable failure event/copy, projection
+  observer, and before/after/rollback durable ledgers.
+- `test_v6_compiled_surface_task_input_ambiguous`: compiled worker run fails
+  with `task_input_workspace_read_ambiguous` after two distinct succeeded
+  read operations are attempt-linked; checks the same provider projection and
+  durable-state assertions.
+- `test_v6_compiled_surface_task_input_changed`: compiled worker run fails
+  with `task_input_workspace_read_changed`. A narrow observer simulates an
+  interposed committed ledger write to the read operation result/digest before
+  delegating to the original binder; the binder is not replaced or altered.
+  Checks the same compiled projection and durable-state assertions.
+- `test_chat_v6_task_path_is_refused_when_planning_gate_is_off` remains
+  unchanged. Production gate default is not modified.
+
+Items 3 (blocking/aliasing/policy/scope/reload composition lines) and 4
+(broader end-to-end gate-off behavior) remain **deferred/open**. This round
+does not verify sandbox reuse or provider-confirmed expiry/recreation.
+
+### Verification results observed
+
+The first combined module run observed `1 failed, 4 passed`: fixture/setup
+failure, caused by omitting the verified pre-second-worker plan read, which left
+the checkpointer's accepted checkpoint out of sync. Restoring that probe
+resolved it. A subsequent targeted run exposed an overstrict supplemental
+fixture assertion that the prior `"read"` attempt appeared in task progress;
+that projection does not include that seed, so the assertion was removed. These
+were fixture/setup failures, not behavioral failures.
+
+Final new-module run, from `apps/api`, with the disposable-schema endpoint and
+the required ignore:
+
+```text
+.....                                                                    [100%]
+=============================== warnings summary ===============================
+src/openship/auth/models.py:7
+  /home/liam/.local/share/opencode/worktree/ba4495/planning-v2-conversation-spec/apps/api/src/openship/auth/models.py:7: MovedIn20Warning: The ``declarative_base()`` function is now available as sqlalchemy.orm.declarative_base(). (deprecated since: 2.0) (Background on SQLAlchemy 2.0 at: https://sqlalche.me/e/b8d9)
+    Base = declarative_base()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+5 passed, 1 warning in 12.49s
+```
+
+Additional observed lanes:
+
+- `tests/test_task8_gateway_input_chain.py`: **16 passed, 1 warning in 14.42s**.
+- `tests/integration/test_task_input_authority_postgres.py`: **40 passed,
+  1 warning in 85.43s**.
+- The focused command run over the selected input/task modules and the new
+  module: **255 passed, 1 warning in 188.29s**. This is below the requested
+  focused-set floor of 331; the coordinator must reproduce the established
+  focused set on the final head.
+- Connectors directory plus the Q6 group: **161 passed, 25 warnings in
+  57.27s**.
+
+All pytest commands included
+`--ignore=tests/integration/test_tool_admission_postgres.py`. The PostgreSQL
+endpoint value was supplied only through the process environment and is not
+recorded here.
+
+Ruff formatting was run first; `ruff format` reformatted the test module,
+`ruff check` passed, `ruff format --check` passed, and `git diff --check`
+passed. The required credential-free full lane was run after the endpoint-backed
+verification and with no `TEST_POSTGRES_URL`:
+
+Command:
+
+```text
+PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' uv run python scripts/run_selected_tests.py --full-lane
+```
+
+```text
+full-lane
+--full-lane: the whole credential-free lane
+uv run pytest -q -m not postgres and not provider_live and not full_stack and not jetstream
+lane shards: 8
+uv run pytest -q -m not postgres and not provider_live and not full_stack and not jetstream -p scripts.pytest_shard
+shard 1/8 exit 0: 332 passed, 2580 deselected, 2 warnings in 159.86s (0:02:39)
+shard 2/8 exit 0: 332 passed, 2580 deselected, 2 warnings in 196.06s (0:03:16)
+shard 3/8 exit 0: 331 passed, 2581 deselected, 8 warnings in 156.39s (0:02:36)
+shard 4/8 exit 0: 330 passed, 1 skipped, 2581 deselected, 2 warnings in 161.90s (0:02:41)
+shard 5/8 exit 0: 331 passed, 2581 deselected, 26 warnings in 158.66s (0:02:38)
+shard 6/8 exit 0: 331 passed, 2581 deselected, 68 warnings in 180.71s (0:03:00)
+shard 7/8 exit 0: 330 passed, 1 skipped, 2581 deselected, 2 warnings in 191.84s (0:03:11)
+shard 8/8 exit 0: 331 passed, 2581 deselected, 2 warnings in 155.30s (0:02:35)
+lane total: 2 skipped, 2648 passed, in 198.4s across 8 shards
+```
+
+Production files remain byte-identical to `c03ed4d` (0-byte diff). The
+focused-set floor (331) remains the sole verification shortfall recorded above;
+coordinator reproduction is required before acceptance.
+
+Staged-content `rayloc scan --staged`: **0 findings** (1 staged file scanned,
+1 excluded by scanner policy). The report was also scanned explicitly: **0
+findings**.
