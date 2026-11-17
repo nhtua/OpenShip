@@ -45,6 +45,33 @@ SAFE_MESSAGES: Mapping[str, str] = {
         "The Connector wait expired before the run was resumed. Submit a new run after restoring its Connector."
     ),
     "connector_dismissed": "The Connector wait was dismissed.",
+    "task_input_workspace_read_required": (
+        "Select a committed workspace-read result from an earlier step before continuing."
+    ),
+    "task_input_workspace_read_ambiguous": (
+        "Select one committed workspace-read result for this step."
+    ),
+    "task_input_workspace_read_changed": (
+        "The selected workspace-read result changed. Select a current result before continuing."
+    ),
+    "task_input_workspace_read_incomplete": (
+        "Complete the selected workspace-read step before using its result."
+    ),
+    "task_input_workspace_read_uncommitted": (
+        "Wait for the workspace-read result to be committed, then select it again."
+    ),
+    "task_input_authority_changed": (
+        "Task input authority changed. Refresh the task and select an authorized input."
+    ),
+    "task_input_session_changed": (
+        "The task session changed. Refresh the task before continuing."
+    ),
+    "tool_input_unavailable": (
+        "The selected tool input is unavailable. Select an available source file and try again."
+    ),
+    "task_input_committed_read_unavailable": (
+        "The committed workspace-read result is unavailable. Select a current result or run the read again."
+    ),
     "context_limit_exceeded": (
         "The conversation is larger than the selected model's context limit. "
         "Shorten the conversation or choose a profile with a larger context."
