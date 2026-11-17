@@ -30,6 +30,7 @@ from src.openship.events.service import append_event
 from src.openship.execution.gateway import ToolGateway
 from src.openship.execution.models import ToolOperation
 from src.openship.messaging.models import MessageTransportState
+from src.openship.providers.configuration import destination_label
 from src.openship.providers.control import InvocationControl
 from src.openship.providers.errors import SAFE_MESSAGES
 from src.openship.providers.registry import _adapter_factories
@@ -38,7 +39,7 @@ from src.openship.runs.dispatch import UnsupportedGraphVersion, resolve_graph
 from src.openship.runs.inbox.admission import submit_message
 from src.openship.runs.inbox.contracts import MessageAdmissionRequest
 from src.openship.runs.inbox.promotion import promote_next_message
-from src.openship.runs.models import Event, Outbox, Run, RunJob
+from src.openship.runs.models import Event, Outbox, ProviderAttempt, Run, RunJob
 from src.openship.runs.queue import claim_run
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.task_graph import _committed_steps, _pending_step
@@ -562,6 +563,7 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
             .filter_by(task_id=task_id, step_id="analyze", status="succeeded")
             .one()
         )
+        completed_attempt_id = completed_attempt.id
         assert completed_attempt.step_id == "analyze"
         assert any(data == payload for data in captured_uploads), captured_uploads
         assert staged_observations, staged_observations
@@ -578,6 +580,54 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
             .one()
         )
         assert reloaded_attempt.operation_id == completed_attempt.operation_id
+        assert reloaded_attempt.id == completed_attempt_id
+
+
+def _expected_model_summary(profile, attempts):
+    """Derive terminal model evidence from the pinned fixture and run attempts."""
+    successful = [attempt for attempt in attempts if attempt.outcome == "succeeded"]
+    serving = successful[-1] if successful else None
+    profiles = (profile,)
+    serving_profile = (
+        next(
+            (item for item in profiles if item["id"] == serving.profile_id),
+            None,
+        )
+        if serving
+        else None
+    )
+    context_tokens = (
+        serving_profile.get("capabilities", {}).get("context_tokens")
+        if serving_profile
+        else None
+    )
+    actual_model = (
+        serving.actual_model
+        if serving is not None and serving.actual_model
+        else next(
+            (
+                attempt.actual_model
+                for attempt in reversed(successful)
+                if attempt.actual_model
+            ),
+            None,
+        )
+    )
+    return {
+        "profile_id": profile["id"],
+        "label": profile["label"],
+        "adapter": profile["adapter"],
+        "requested_model": profile["model"],
+        "serving_context_tokens": context_tokens,
+        "actual_model": actual_model,
+        "destination_label": destination_label(profile["endpoint"]),
+        "serving_profile_id": serving.profile_id if serving else None,
+        "serving_label": serving_profile["label"] if serving_profile else None,
+        "serving_adapter": serving.adapter if serving else None,
+        "serving_destination_label": serving.destination_label if serving else None,
+        "fallback_profile_ids": [],
+        "recorded": True,
+    }
 
 
 def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
@@ -1077,6 +1127,13 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
             .filter_by(task_id=task_id, step_id="analyze")
             .all()
         )
+        provider_attempts = (
+            fresh.query(ProviderAttempt)
+            .filter_by(run_id=run_id)
+            .order_by(ProviderAttempt.ordinal)
+            .all()
+        )
+        expected_model = _expected_model_summary(profile, provider_attempts)
         event_payload = json.loads(failure.payload) if failure is not None else None
         counts_after = (
             fresh.query(ToolOperation).filter_by(run_id=run_id).count(),
@@ -1121,9 +1178,11 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
         }[scenario]
         assert completed.status == "failed", completed.status
         assert completed.error_code == expected
-        assert event_payload is not None
-        assert event_payload["error_code"] == expected
-        assert event_payload["error"] == SAFE_MESSAGES[expected]
+        assert event_payload == {
+            "error_code": expected,
+            "error": SAFE_MESSAGES[expected],
+            "model": expected_model,
+        }
         assert refusal_observations[0][0] == expected
         assert refusal_observations[0][1] == SAFE_MESSAGES[expected]
         assert refusal_observations[0][2] is True
