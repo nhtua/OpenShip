@@ -544,6 +544,14 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
         assert producer_capability.value.detail["error"]["code"] == (
             "unsupported_capability"
         )
+        from src.openship.runs.task_graph import _project_gateway_refusal
+
+        projected_capability = _project_gateway_refusal(producer_capability.value)
+        assert projected_capability.code == "unsupported_capability"
+        assert (
+            projected_capability.safe_message
+            == "the tool authority check rejected this step."
+        )
         with pytest.raises(HTTPException) as executable_data:
             await gateway.execute_tool(
                 claim=consumer_claim,
@@ -565,6 +573,13 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
                 control=InvocationControl(),
             )
         assert executable_data.value.detail["error"]["code"] == "tool_input_unavailable"
+        projected_input_refusal = _project_gateway_refusal(executable_data.value)
+        assert projected_input_refusal.code == "tool_input_unavailable"
+        assert (
+            projected_input_refusal.safe_message
+            == "the tool authority check rejected this step."
+        )
+        assert projected_input_refusal.cause is executable_data.value
     finally:
         lane.db.close()
 

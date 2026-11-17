@@ -49,7 +49,7 @@ from ..capabilities.policy import (
 )
 from ..chat.models import Message
 from ..providers.contracts import ChatMessage, ModelRequest
-from ..providers.errors import ProviderError
+from ..providers.errors import SAFE_MESSAGES, ProviderError
 from ..providers.runner import run_model_turn
 from ..runs.service import parse_run_model_config
 from ..runs.tasks.clarification import (
@@ -349,12 +349,37 @@ def _bind_workspace_inputs_for_step(
             )
             input_db.commit()
     except HTTPException as refused:
-        reason = refused.detail.get("error", {}).get("code", "task_input_selection_invalid")
-        raise ProviderError(
-            "unsupported_capability",
-            safe_message=f"Task input binding refused: {reason}",
+        raise _project_gateway_refusal(refused, include_code_in_fallback=True) from None
+
+
+def _project_gateway_refusal(
+    refused: HTTPException, *, include_code_in_fallback: bool = False
+) -> ProviderError:
+    """Keep the maintained refusal code while exposing only safe copy."""
+    detail = refused.detail
+    error = detail.get("error") if isinstance(detail, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    if not isinstance(code, str) or code not in SAFE_MESSAGES:
+        return ProviderError(
+            "execution_interrupted",
+            safe_message="the tool authority check rejected this step.",
             cause=refused,
-        ) from None
+        )
+
+    from ..execution.gateway import _PRE_DISPATCH_MESSAGES
+
+    return ProviderError(
+        code,
+        safe_message=_PRE_DISPATCH_MESSAGES.get(
+            code,
+            (
+                f"Task input binding refused: {code}"
+                if include_code_in_fallback
+                else "the tool authority check rejected this step."
+            ),
+        ),
+        cause=refused,
+    )
 
 
 def _assessment_of(cursor: dict) -> TaskAssessment | None:
@@ -1145,11 +1170,8 @@ def build_task_graph(
                     control=invocation.control,
                 )
             )
-        except HTTPException:
-            raise ProviderError(
-                "unsupported_capability",
-                safe_message="the tool authority check rejected this step.",
-            ) from None
+        except HTTPException as refused:
+            raise _project_gateway_refusal(refused) from None
         except ProviderError:
             raise
         except Exception as refused:  # noqa: BLE001 - keep provider details private.

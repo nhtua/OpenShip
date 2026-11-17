@@ -56,6 +56,30 @@ from .providers.conftest import (
     sdk_chunk,
 )
 
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "task_input_workspace_read_required",
+        "task_input_workspace_read_ambiguous",
+        "task_input_workspace_read_changed",
+        "task_input_workspace_read_incomplete",
+        "task_input_workspace_read_uncommitted",
+        "task_input_authority_changed",
+        "task_input_session_changed",
+        "tool_input_unavailable",
+        "task_input_committed_read_unavailable",
+    ],
+)
+def test_task_input_refusal_codes_are_safe_nonretryable_provider_errors(code):
+    error = ProviderError(code)
+
+    assert error.code == code
+    assert error.safe_message == SAFE_MESSAGES[code]
+    assert error.retryable is False
+    assert error.public == {"code": code, "message": SAFE_MESSAGES[code]}
+
+
 # --- The installation, a queued run, and one worker job ----------------------------
 
 #: A queue order the fixture controls. A case's job is always the oldest

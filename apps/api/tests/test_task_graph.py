@@ -32,6 +32,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.artifacts.filesystem import LocalArtifactStore
@@ -69,6 +70,7 @@ from src.openship.runs.tasks.contracts import (
 from src.openship.runs.tasks.decisions import apply_decision
 from src.openship.runs.tasks.models import (
     TaskDecisionRecord,
+    TaskInputBinding,
     TaskRecord,
     TaskStepAttempt,
 )
@@ -1101,6 +1103,98 @@ def save_growth(db, claim, catalog) -> None:
         ),
         expected_revision=current.current_revision,
     )
+
+
+@pytest.mark.parametrize(
+    "refusal_code",
+    [
+        "task_input_workspace_read_changed",
+        "task_input_workspace_read_required",
+        "tool_input_unavailable",
+        "lease_lost",
+    ],
+)
+def test_gateway_refusal_keeps_code_at_task_route(monkeypatch, refusal_code):
+    lane = Lane(monkeypatch, mode="auto", behaviors=_journey())
+    dispatched = []
+
+    async def refuse_gateway_call(**request):
+        dispatched.append(request["ref"])
+        if refusal_code == "lease_lost":
+            with TestSessionLocal() as db:
+                job = db.query(RunJob).filter_by(run_id=lane.run_id).one()
+                job.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+                db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": {
+                    "code": refusal_code,
+                    "message": "private gateway detail",
+                }
+            },
+        )
+
+    lane.gateway.execute_tool = refuse_gateway_call
+
+    with pytest.raises(ProviderError) as refused:
+        lane.invoke()
+
+    assert refused.value.code == refusal_code
+    assert refused.value.safe_message == "the tool authority check rejected this step."
+    assert isinstance(refused.value.cause, HTTPException)
+    assert [ref.id for ref in dispatched] == ["download_file"]
+    assert _durable(lane.run_id)["operations"] == []
+    with TestSessionLocal() as db:
+        assert db.query(TaskInputBinding).count() == 0
+
+
+@pytest.mark.parametrize(
+    "refusal_code",
+    [
+        "task_input_workspace_read_changed",
+        "task_input_workspace_read_required",
+    ],
+)
+def test_workspace_binding_refusal_keeps_code_before_dispatch(
+    monkeypatch, refusal_code
+):
+    from src.openship.runs import task_graph
+    from src.openship.runs.tasks import inputs
+
+    lane = Lane(monkeypatch, mode="auto", behaviors=_journey())
+    task_context = SimpleNamespace(task_id=uuid.uuid4())
+    invocation = SimpleNamespace(
+        claim=lane.claim,
+        session_factory=TestSessionLocal,
+    )
+
+    def refuse_binding(*args, **kwargs):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": {
+                    "code": refusal_code,
+                    "message": "private database detail",
+                }
+            },
+        )
+
+    monkeypatch.setattr(inputs, "bind_workspace_reads_for_step", refuse_binding)
+    with pytest.raises(ProviderError) as refused:
+        task_graph._bind_workspace_inputs_for_step(
+            invocation,
+            task_context,
+            plan_revision=1,
+            step_id="analyze",
+            capability_id="python_execute",
+            selected_artifact_ids=(uuid.uuid4(),),
+        )
+
+    assert refused.value.code == refusal_code
+    assert refused.value.safe_message == f"Task input binding refused: {refusal_code}"
+    assert isinstance(refused.value.cause, HTTPException)
+    assert "private database detail" not in refused.value.safe_message
 
 
 def test_call_binding_survives_dispatch_without_result_checkpoint(monkeypatch):
