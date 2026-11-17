@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import create_engine, event, text, update
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -240,10 +242,70 @@ def flow_session_factory(request, tmp_path):
         admin.dispose()
 
 
-def test_committed_workspace_read_binds_exact_artifact_and_reloads(
-    tmp_path, monkeypatch
+async def _publish_read_with_attempt(
+    lane, task, artifact, monkeypatch, *, step_id="read", ordinal=1
 ):
-    lane = Lane(tmp_path)
+    read_manifest = next(
+        item for item in list_capability_manifests() if item.id == "workspace_read_file"
+    )
+    read_ref = CapabilityRef(
+        id=read_manifest.id,
+        version=read_manifest.version,
+        manifest_digest=read_manifest.manifest_digest,
+    )
+    execution = ExecutionConfig(
+        graph_kind="chat", graph_version=6, allowed_capabilities=(read_ref,)
+    )
+    lane.run.kind = "chat"
+    lane.run.graph_version = 6
+    lane.run.execution_configuration = execution.model_dump_json()
+    lane.db.commit()
+    monkeypatch.setattr(
+        settings,
+        "tool_enabled_ids",
+        "workspace_read_file",
+    )
+    context = lane.context()
+    context.execution = execution
+    published = await ToolGateway(lane.session_factory).execute_tool(
+        claim=lane.claim,
+        context=context,
+        logical_call_id=f"test:{step_id}:{ordinal}",
+        ref=read_ref,
+        arguments={"artifact_id": str(artifact.id), "offset": 0, "max_bytes": 4096},
+        control=InvocationControl(),
+    )
+    assert published.status == "succeeded"
+    lane.db.add(
+        TaskStepAttempt(
+            task_id=task.id,
+            run_id=lane.run.id,
+            plan_revision=1,
+            step_id=step_id,
+            ordinal=ordinal,
+            graph_version=6,
+            status="succeeded",
+            operation_id=published.operation_id,
+        )
+    )
+    lane.db.commit()
+    operation = lane.db.get(ToolOperation, published.operation_id)
+    return operation, read_ref
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flow_session_factory",
+    [
+        pytest.param("sqlite", id="sqlite"),
+        pytest.param("postgres", id="postgres", marks=pytest.mark.postgres),
+    ],
+    indirect=True,
+)
+async def test_committed_workspace_read_binds_exact_artifact_and_reloads(
+    tmp_path, monkeypatch, flow_session_factory
+):
+    lane = Lane(tmp_path, session_factory=flow_session_factory)
     try:
         task = _v6_task(lane, monkeypatch)
         monkeypatch.setattr(settings, "artifact_root", lane.store.root)
@@ -252,53 +314,10 @@ def test_committed_workspace_read_binds_exact_artifact_and_reloads(
         content = b"exact earlier conversation bytes"
         artifact = lane.store_artifact(content)
         artifact.originating_run_id = producer.id
-        operation_id = uuid.uuid4()
-        artifact.originating_operation_id = operation_id
-        result = {
-            "workspace_id": str(uuid.uuid4()),
-            "artifact_id": str(artifact.id),
-            "version_id": str(artifact.id),
-            "sha256": hashlib.sha256(content).hexdigest(),
-            "media_type": "text/plain",
-            "size_bytes": len(content),
-            "offset": 0,
-            "content": content.decode(),
-            "next_offset": None,
-        }
-        operation = ToolOperation(
-            id=operation_id,
-            run_id=lane.run.id,
-            project_id=lane.project.id,
-            conversation_id=lane.conversation.id,
-            principal_id=lane.user.id,
-            logical_call_id="workspace-read",
-            capability_id="workspace_read_file",
-            capability_version="1",
-            manifest_digest="a" * 64,
-            arguments_json=json.dumps({"artifact_id": str(artifact.id), "offset": 0}),
-            arguments_digest="b" * 64,
-            request_digest="c" * 64,
-            configuration_revision="test",
-            execution_bundle_digest="d" * 64,
-            status="succeeded",
-            result_json=json.dumps(result),
-            result_digest=hashlib.sha256(json.dumps(result).encode()).hexdigest(),
-            output_artifact_ids="[]",
-        )
-        lane.db.add(operation)
-        lane.db.add(
-            TaskStepAttempt(
-                task_id=task.id,
-                run_id=lane.run.id,
-                plan_revision=1,
-                step_id="read",
-                ordinal=1,
-                graph_version=6,
-                status="succeeded",
-                operation_id=operation_id,
-            )
-        )
         lane.db.commit()
+        operation, _read_ref = await _publish_read_with_attempt(
+            lane, task, artifact, monkeypatch
+        )
 
         binding = bind_workspace_read_input(
             lane.db,
@@ -306,7 +325,7 @@ def test_committed_workspace_read_binds_exact_artifact_and_reloads(
             task_id=task.id,
             plan_revision=1,
             step_id="analyze",
-            operation_id=operation_id,
+            operation_id=operation.id,
         )
         assert binding.artifact == ArtifactRef(
             id=artifact.id,
@@ -382,6 +401,193 @@ def test_single_operation_binding_requires_succeeded_step_attempt(
         assert lane.db.get(ToolOperation, operation.id).status == "succeeded"
         assert lane.db.query(TaskStepAttempt).filter_by(task_id=task.id).count() == 0
     finally:
+        lane.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flow_session_factory",
+    [
+        pytest.param("sqlite", id="sqlite"),
+        pytest.param("postgres", id="postgres", marks=pytest.mark.postgres),
+    ],
+    indirect=True,
+)
+async def test_single_operation_refuses_if_unlinked_read_succeeds_after_selection(
+    tmp_path, monkeypatch, flow_session_factory
+):
+    lane = Lane(tmp_path, session_factory=flow_session_factory)
+    selection_decided = threading.Event()
+    transition_committed = threading.Event()
+    thread_errors = []
+    writer = None
+    try:
+        task = _v6_task(lane, monkeypatch)
+        monkeypatch.setattr(settings, "artifact_root", lane.store.root)
+        monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
+        producer = _prior_run(lane)
+        artifact = lane.store_artifact(b"pending publication result")
+        artifact.originating_run_id = producer.id
+        lane.db.commit()
+        operation, _ = await _publish_read_with_attempt(
+            lane, task, artifact, monkeypatch
+        )
+        lane.db.query(TaskStepAttempt).filter_by(
+            task_id=task.id, operation_id=operation.id
+        ).delete()
+        operation.status = "running"
+        lane.db.commit()
+
+        def mark_operation_succeeded():
+            try:
+                if not selection_decided.wait(5):
+                    raise TimeoutError("selection did not finish")
+                with lane.session_factory.begin() as concurrent:
+                    current = concurrent.get(ToolOperation, operation.id)
+                    current.status = "succeeded"
+                transition_committed.set()
+            except (TimeoutError, SQLAlchemyError) as exc:
+                thread_errors.append(exc)
+                transition_committed.set()
+
+        writer = threading.Thread(target=mark_operation_succeeded, daemon=True)
+        writer.start()
+        original_require = task_inputs._require_selected_workspace_read_origin
+
+        def synchronize_after_selection(db, **kwargs):
+            try:
+                return original_require(db, **kwargs)
+            finally:
+                selection_decided.set()
+                if not transition_committed.wait(5):
+                    raise TimeoutError("committed status transition did not finish")
+
+        monkeypatch.setattr(
+            task_inputs,
+            "_require_selected_workspace_read_origin",
+            synchronize_after_selection,
+        )
+        with pytest.raises(HTTPException) as refused:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                operation_id=operation.id,
+            )
+        assert refused.value.detail["error"]["code"] == (
+            "task_input_workspace_read_incomplete"
+        )
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+        assert lane.db.query(TaskStepAttempt).filter_by(task_id=task.id).count() == 0
+        with lane.session_factory() as committed:
+            assert committed.get(ToolOperation, operation.id).status == "succeeded"
+        assert not thread_errors
+    finally:
+        selection_decided.set()
+        if writer is not None:
+            writer.join(timeout=5)
+            assert not writer.is_alive()
+        lane.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flow_session_factory",
+    [
+        pytest.param("sqlite", id="sqlite"),
+        pytest.param("postgres", id="postgres", marks=pytest.mark.postgres),
+    ],
+    indirect=True,
+)
+async def test_single_operation_pins_reference_across_selection_and_bind(
+    tmp_path, monkeypatch, flow_session_factory
+):
+    lane = Lane(tmp_path, session_factory=flow_session_factory)
+    selection_complete = threading.Event()
+    replacement_committed = threading.Event()
+    thread_errors = []
+    writer = None
+    try:
+        task = _v6_task(lane, monkeypatch)
+        monkeypatch.setattr(settings, "artifact_root", lane.store.root)
+        monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
+        producer = _prior_run(lane)
+        selected_content = b"selected result"
+        replacement_content = b"replacement result"
+        selected_artifact = lane.store_artifact(selected_content)
+        replacement_artifact = lane.store_artifact(replacement_content)
+        selected_artifact.originating_run_id = producer.id
+        replacement_artifact.originating_run_id = producer.id
+        lane.db.commit()
+        operation, _ = await _publish_read_with_attempt(
+            lane, task, selected_artifact, monkeypatch
+        )
+        replacement_result = json.loads(operation.result_json)
+        replacement_result.update(
+            artifact_id=str(replacement_artifact.id),
+            version_id=str(replacement_artifact.id),
+            sha256=replacement_artifact.sha256,
+            media_type=replacement_artifact.media_type,
+            size_bytes=replacement_artifact.size_bytes,
+            content=replacement_content.decode(),
+        )
+        replacement_result_json = json.dumps(replacement_result)
+
+        def replace_committed_result():
+            try:
+                if not selection_complete.wait(5):
+                    raise TimeoutError("selection did not finish")
+                with lane.session_factory.begin() as concurrent:
+                    current = concurrent.get(ToolOperation, operation.id)
+                    current.result_json = replacement_result_json
+                    current.result_digest = hashlib.sha256(
+                        replacement_result_json.encode()
+                    ).hexdigest()
+                    current.arguments_json = json.dumps(
+                        {"artifact_id": str(replacement_artifact.id), "offset": 0}
+                    )
+                replacement_committed.set()
+            except (TimeoutError, SQLAlchemyError) as exc:
+                thread_errors.append(exc)
+                replacement_committed.set()
+
+        writer = threading.Thread(target=replace_committed_result, daemon=True)
+        writer.start()
+        original_require = task_inputs._require_selected_workspace_read_origin
+
+        def synchronize_after_selection(db, **kwargs):
+            selected_reference = original_require(db, **kwargs)
+            selection_complete.set()
+            if not replacement_committed.wait(5):
+                raise TimeoutError("committed reference replacement did not finish")
+            return selected_reference
+
+        monkeypatch.setattr(
+            task_inputs,
+            "_require_selected_workspace_read_origin",
+            synchronize_after_selection,
+        )
+        with pytest.raises(HTTPException) as refused:
+            bind_workspace_read_input(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                operation_id=operation.id,
+            )
+        assert refused.value.detail["error"]["code"] == (
+            "task_input_workspace_read_changed"
+        )
+        assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+        assert not thread_errors
+    finally:
+        selection_complete.set()
+        if writer is not None:
+            writer.join(timeout=5)
+            assert not writer.is_alive()
         lane.db.close()
 
 

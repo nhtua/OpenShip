@@ -723,7 +723,7 @@ def bind_workspace_read_input(
             "task_input_reference_required",
             "Select a committed workspace-read operation, not a filename",
         )
-    _require_selected_workspace_read_origin(
+    expected_reference = _require_selected_workspace_read_origin(
         db, claim=claim, task_id=task_id, operation_id=operation_id
     )
     with Session(bind=engine, expire_on_commit=False) as owned_db:
@@ -735,6 +735,7 @@ def bind_workspace_read_input(
                 plan_revision=plan_revision,
                 step_id=step_id,
                 operation_id=operation_id,
+                expected_reference=expected_reference,
             )
         except HTTPException as refused:
             code = refused.detail.get("error", {}).get("code")
@@ -1008,7 +1009,7 @@ def _select_workspace_read_origins(
 
 def _require_selected_workspace_read_origin(
     db: Session, *, claim: Claim, task_id: uuid.UUID, operation_id: uuid.UUID
-) -> None:
+) -> ArtifactRef | None:
     with _independent_session(db) as committed_db:
         run = require_live_claim(committed_db, claim, lock=False)
         operation = (
@@ -1017,16 +1018,42 @@ def _require_selected_workspace_read_origin(
             .one_or_none()
         )
         if operation is None:
-            return  # Preserve the established not-found/uncommitted distinction.
+            return None  # Preserve the established not-found/uncommitted distinction.
+        if operation.status != "succeeded":
+            if (
+                operation.capability_id == "workspace_read_file"
+                and operation.project_id == run.project_id
+                and operation.conversation_id == run.conversation_id
+                and operation.run_id == run.id
+                and operation.result_json
+            ):
+                reference = _workspace_read_reference(operation)
+                # Run the shared selector even for an incomplete operation: if
+                # it is not yet eligible, a later independent read cannot make
+                # it authority after a concurrent state transition.
+                try:
+                    _select_workspace_read_origins(
+                        committed_db, run, task_id, (reference.id,)
+                    )
+                except HTTPException as refused:
+                    code = refused.detail.get("error", {}).get("code")
+                    if code not in {
+                        "task_input_workspace_read_required",
+                        "task_input_workspace_read_ambiguous",
+                    }:
+                        raise
+            raise _refused(
+                "task_input_workspace_read_incomplete",
+                "The workspace read did not commit a successful result",
+            )
         if (
             operation.capability_id != "workspace_read_file"
-            or operation.status != "succeeded"
             or operation.project_id != run.project_id
             or operation.conversation_id != run.conversation_id
             or operation.run_id != run.id
             or not operation.result_json
         ):
-            return  # The binding primitive retains its precise validation code.
+            return None  # The binding primitive retains its precise validation code.
         reference = _workspace_read_reference(operation)
         candidates = _select_workspace_read_origins(
             committed_db, run, task_id, (reference.id,)
@@ -1036,3 +1063,4 @@ def _require_selected_workspace_read_origin(
                 "task_input_workspace_read_required",
                 "Every selected task input must have a committed workspace-read origin",
             )
+        return candidates[0][1]
