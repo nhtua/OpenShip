@@ -241,7 +241,18 @@ def close_active_interval(
     if row.active_started_at is None or row.active_deadline_at is None:
         return
     if row.active_run_id != claim.run_id or row.active_fence != claim.fence:
-        raise ValueError("active interval belongs to a different claim")
+        # Recovery close: the interval belongs to a crashed owner, not this
+        # claim. Only after its recorded run/fence is no longer live does the
+        # recovery settle conservatively ONCE against the interval's stored
+        # deadline - the single time source stays the owned-clock rows from
+        # 044, so a rolled-back DB clock can neither negate nor lose elapsed
+        # time. The settle clears the interval, so any later close charges
+        # nothing new.
+        if _active_owner_is_live(db, row):
+            raise ValueError("active interval belongs to a different claim")
+        _settle_interval(row, until=_utc(row.active_deadline_at), conservative=True)
+        db.flush()
+        return
     current = _database_now(db, now)
     _settle_interval(row, until=current, conservative=False)
     db.flush()

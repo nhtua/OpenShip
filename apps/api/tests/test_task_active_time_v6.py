@@ -1,3 +1,4 @@
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -7,7 +8,11 @@ from sqlalchemy import select
 from src.openship.runs.queue import Claim
 from src.openship.runs.tasks.allowances import TaskAllowanceRecord, active_deadline
 from src.openship.runs.tasks.models import TaskRecord
-from src.openship.runs.tasks.v6_clock import elapsed_active_ms, open_active_interval
+from src.openship.runs.tasks.v6_clock import (
+    close_active_interval,
+    elapsed_active_ms,
+    open_active_interval,
+)
 from tests.conftest import TestSessionLocal
 
 
@@ -257,3 +262,105 @@ def test_sqlite_preexisting_physical_transaction_nested_call_fails_closed():
         assert db.scalar(
             select(TaskAllowanceRecord).where(TaskAllowanceRecord.task_id == task_id)
         ) is None
+
+
+def _sqlite_open_interval_then_dead_owner(deadline_offset: timedelta):
+    """Open one owned interval, then let its owner die mid-interval.
+
+    The crash is the durable shape a killed worker leaves behind: the ledger
+    still holds the interval open under the crashed run/fence, while the run
+    is back under a new fence whose lease no longer matches it, so
+    ``_active_owner_is_live`` reports the old owner dead. Returns the task,
+    the recovery claim, the interval's stored start/deadline, and the single
+    conservative charge settling started→deadline must apply exactly once.
+    """
+    from src.openship.runs.models import Run, RunJob
+
+    task_id, claim = _sqlite_clock_case(deadline_offset=deadline_offset)
+    with TestSessionLocal() as db:
+        open_active_interval(db, claim=claim, task_id=task_id, now=datetime.now(UTC))
+        db.commit()
+        row = db.get(TaskAllowanceRecord, task_id)
+        started, deadline = row.active_started_at, row.active_deadline_at
+        one_charge = elapsed_active_ms(started, deadline)
+        db.get(Run, claim.run_id).fence = 2
+        job = db.query(RunJob).filter_by(run_id=claim.run_id).one()
+        job.fence = 2
+        job.owner_id = "recovery-clock-worker"
+        job.lease_until = datetime.now(UTC) + timedelta(minutes=5)
+        db.commit()
+        recovery = Claim(claim.run_id, 2, job.lease_until, "recovery-clock-worker", claim.user_id)
+    return task_id, recovery, one_charge, started, deadline
+
+
+def test_active_interval_crash_recovers_charged_once():
+    task_id, recovery, one_charge, _started, _deadline = _sqlite_open_interval_then_dead_owner(
+        timedelta(hours=1)
+    )
+    with TestSessionLocal() as db:
+        close_active_interval(
+            db, claim=recovery, task_id=task_id, now=datetime.now(UTC)
+        )
+        db.commit()
+        settled = db.get(TaskAllowanceRecord, task_id)
+        # The dead owner's open interval settled exactly once: the full
+        # started→deadline charge, conservatively, and nothing else moved.
+        assert settled.active_ms == one_charge
+        assert json.loads(settled.consumed_json)["active_ms"] == one_charge
+        assert (settled.active_started_at, settled.active_deadline_at) == (None, None)
+        assert (settled.active_run_id, settled.active_fence) == (None, None)
+        # No second charge: a later close of the interval that the recovery
+        # already settled adds nothing to the ledger.
+        close_active_interval(
+            db, claim=recovery, task_id=task_id, now=datetime.now(UTC)
+        )
+        db.commit()
+        assert db.get(TaskAllowanceRecord, task_id).active_ms == one_charge
+
+
+def test_clock_rollback_cannot_lose_or_negate_time(monkeypatch):
+    import src.openship.runs.tasks.v6_clock as clock
+
+    task_id, recovery, one_charge, started, _deadline = _sqlite_open_interval_then_dead_owner(
+        timedelta(hours=1)
+    )
+    with TestSessionLocal() as db:
+        # A rolled-back DB clock reads before the interval's own start.
+        monkeypatch.setattr(
+            clock,
+            "_database_now",
+            lambda _db, _fallback: started - timedelta(minutes=30),
+        )
+        close_active_interval(
+            db, claim=recovery, task_id=task_id, now=datetime.now(UTC)
+        )
+        db.commit()
+        settled = db.get(TaskAllowanceRecord, task_id)
+        # The charge clamps to the stored deadline instead of the rolled-back
+        # clock: the earlier reading never negates the interval, never loses
+        # its stored time, and never resets the persisted highwater.
+        assert settled.active_ms == one_charge
+        assert json.loads(settled.consumed_json)["active_ms"] == one_charge
+        assert (settled.active_started_at, settled.active_deadline_at) == (None, None)
+
+
+def test_close_idempotent_after_settlement():
+    task_id, recovery, one_charge, _started, _deadline = _sqlite_open_interval_then_dead_owner(
+        timedelta(hours=1)
+    )
+    with TestSessionLocal() as db:
+        close_active_interval(
+            db, claim=recovery, task_id=task_id, now=datetime.now(UTC)
+        )
+        db.commit()
+        assert db.get(TaskAllowanceRecord, task_id).active_ms == one_charge
+        # Settling then closing charges nothing new - the settle is the last
+        # charge the interval will ever carry, repeated closes are no-ops.
+        close_active_interval(
+            db, claim=recovery, task_id=task_id, now=datetime.now(UTC)
+        )
+        close_active_interval(
+            db, claim=recovery, task_id=task_id, now=datetime.now(UTC)
+        )
+        db.commit()
+        assert db.get(TaskAllowanceRecord, task_id).active_ms == one_charge
