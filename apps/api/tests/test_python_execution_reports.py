@@ -587,3 +587,102 @@ def test_backend_binds_report_identity_and_model_observation_has_no_authority_fi
     assert report.source_artifact_id == source_id
     assert report.source_digest == "b" * 64
     assert report.outcome == "output_invalid"
+
+
+@pytest.mark.asyncio
+async def test_v6_known_failure_binds_typed_report(monkeypatch):
+    from src.openship.config import settings
+    from src.openship.sandboxes.python_tool import consume_python_process_result
+    from src.openship.sandboxes.reports import PythonToolFailure
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    result, _ = await _execute_report(
+        (
+            json.dumps(
+                {"type": "stderr",
+                 "text": 'Traceback (most recent call last):\n  File "main.py", line 7, in <module>\nKeyError: temperature\n'}
+            )
+            + '\n{"type":"execution_complete","exit_code":1}\n'
+        ).encode()
+    )
+    request, _source = _request()
+    task_id, plan_revision_id, step_id, attempt = uuid4(), uuid4(), "fetch-temperature", 1
+    with pytest.raises(PythonToolFailure) as refused:
+        consume_python_process_result(
+            request,
+            result,
+            task_id=task_id,
+            plan_revision_id=plan_revision_id,
+            step_id=step_id,
+            attempt=attempt,
+        )
+    failure = refused.value
+    assert failure.report.outcome == "python_exception"
+    assert failure.report.completion_observed and failure.report.exit_code == 1
+    assert failure.report.diagnostics.exception_type == "KeyError"
+    assert (
+        failure.report.task_id,
+        failure.report.plan_revision_id,
+        failure.report.step_id,
+        failure.report.attempt,
+    ) == (task_id, plan_revision_id, step_id, attempt)
+    assert failure.observation.exit_code == 1 and failure.observation.completion_observed
+    assert failure.source is None
+    assert not isinstance(failure, ProviderError)
+    envelope = model_failure_envelope(failure.report)
+    assert b"KeyError" in envelope and "provider_unavailable" not in envelope.decode()
+    assert len(envelope) <= 16 * 1024
+
+
+@pytest.mark.asyncio
+async def test_v6_infrastructure_failure_keeps_infrastructure_outcome(monkeypatch):
+    from src.openship.capabilities import definitions
+    from src.openship.config import settings
+    from src.openship.sandboxes.python_tool import consume_python_process_result
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    result, report = await _execute_report(b"", ping_status=500)
+    assert result is None, "pre-dispatch unavailability never yields a process result"
+    assert report.outcome == "infrastructure_failed"
+    assert not report.completion_observed and report.exit_code is None
+    assert report.diagnostics.exception_type is None
+    assert definitions.get_tool_definition_by_id("python_execute").map_error(
+        SandboxUnavailable("sandbox inspection unavailable")
+    ) == "provider_unavailable"
+
+    result, _ = await _execute_report(
+        b'{"type":"execution_complete","exit_code":0}\n',
+        (OutputSpec(alias="chart.png", media_type="image/png", kind="data"),),
+        listing="valid-chart",
+        download_status=503,
+    )
+    request, _source = _request(
+        (OutputSpec(alias="chart.png", media_type="image/png", kind="data"),)
+    )
+    with pytest.raises(ProviderError) as refused:
+        consume_python_process_result(request, result)
+    assert refused.value.code == "provider_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_v6_zero_exit_missing_chart_is_output_invalid(monkeypatch):
+    from src.openship.config import settings
+    from src.openship.sandboxes.python_tool import consume_python_process_result
+    from src.openship.sandboxes.reports import PythonToolFailure
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    result, _ = await _execute_report(
+        b'{"type":"execution_complete","exit_code":0}\n',
+        (OutputSpec(alias="chart.png", media_type="image/png", kind="data"),),
+    )
+    request, _source = _request(
+        (OutputSpec(alias="chart.png", media_type="image/png", kind="data"),)
+    )
+    with pytest.raises(PythonToolFailure) as refused:
+        consume_python_process_result(request, result)
+    failure = refused.value
+    assert failure.report.outcome == "output_invalid"
+    assert failure.report.completion_observed and failure.report.exit_code == 0
+    assert any("chart.png" in finding for finding in failure.report.findings)
+    assert failure.report.evidence_refs == ()
+    assert result.outputs == {}, "failed outputs are never accepted deliverables"

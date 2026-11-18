@@ -24,12 +24,18 @@ from src.openship.execution.models import ToolOperation
 from src.openship.providers.errors import ProviderError
 from src.openship.sandboxes.contracts import (
     ExecutionRequest,
+    ExecutionResult,
     InputFile,
     OutputSpec,
     _alias,
 )
 from src.openship.sandboxes.outputs import OutputValidationFailed, validate_outputs
 from src.openship.sandboxes.profile_schema import ProfileId
+from src.openship.sandboxes.reports import (
+    PythonToolFailure,
+    bind_python_execution_report,
+    observe_python_process,
+)
 
 
 class PythonArguments(BaseModel):
@@ -144,6 +150,97 @@ def validate_python_observation(operation, value) -> PythonObservation:
     ):
         raise OutputValidationFailed("invalid Python result")
     return observation
+
+
+def consume_python_process_result(
+    request: ExecutionRequest,
+    result: ExecutionResult,
+    *,
+    task_id: UUID | None = None,
+    plan_revision_id: UUID | None = None,
+    step_id: str | None = None,
+    attempt: int | None = None,
+) -> None:
+    """Consume one client result at the v6 boundary, surfacing typed failures.
+
+    Infrastructure errors and uncertain dispatch keep the availability
+    contract (``provider_unavailable``) because nothing about the Python
+    process outcome is known; a known process/output failure raises
+    ``PythonToolFailure`` carrying the backend-bound report, and successful
+    completions fall through to output publication.
+    """
+    if result.infrastructure_error is not None or not result.completion_observed:
+        raise ProviderError("provider_unavailable")
+    observation = observe_python_process(result)
+    if result.exit_code != 0 or observation.output_findings:
+        raise PythonToolFailure(
+            bind_python_execution_report(
+                request,
+                observation,
+                task_id=task_id,
+                plan_revision_id=plan_revision_id,
+                step_id=step_id,
+                attempt=attempt,
+            ),
+            observation,
+        )
+
+
+def python_task_identity(invocation, claim) -> dict:
+    """Backend-bound task/step/attempt identity for one running operation.
+
+    Reads the committed call binding for this operation's logical call inside
+    a short read-only transaction; returns no identity when the operation is
+    not task-owned or its binding cannot be read unambiguously.
+    """
+    from src.openship.runs.tasks.contracts import TaskCallBinding
+    from src.openship.runs.tasks.models import TaskPlanRecord
+    from src.openship.runs.tasks.v6_state import task_for_run
+
+    with invocation.session_factory() as db:
+        operation = (
+            db.query(ToolOperation)
+            .filter(
+                ToolOperation.id == invocation.operation_id,
+                ToolOperation.run_id == claim.run_id,
+                ToolOperation.capability_id == "python_execute",
+            )
+            .first()
+        )
+        task = task_for_run(db, claim.run_id)
+        if operation is None or task is None or task.graph_version != 6:
+            return {}
+        try:
+            bindings = [
+                TaskCallBinding.model_validate(item)
+                for item in json.loads(task.call_bindings_json)
+            ]
+        except (TypeError, ValueError):
+            return {}
+        matches = [
+            item
+            for item in bindings
+            if item.logical_call_id == operation.logical_call_id
+            and item.plan_revision == task.current_revision
+        ]
+        if len(matches) != 1:
+            return {}
+        plan_row = (
+            db.query(TaskPlanRecord)
+            .filter(
+                TaskPlanRecord.task_id == task.id,
+                TaskPlanRecord.revision == matches[0].plan_revision,
+            )
+            .first()
+        )
+        if plan_row is None:
+            return {}
+        return {
+            "task_id": task.id,
+            "plan_revision_id": plan_row.id,
+            "step_id": matches[0].step_id,
+            "attempt": matches[0].attempt,
+        }
 
 
 _SOURCE_NAMESPACE = uuid.UUID("b16569c2-80c8-43ae-ab92-f1e8d29ca43a")
@@ -398,6 +495,7 @@ async def python_execute(
             raise ProviderError("invalid_response") from None
     by_id = {ref.id: ref for ref in refs}
     execution = getattr(invocation, "execution", None)
+    v6_boundary = getattr(execution, "schema_version", None) == 6
     if getattr(execution, "schema_version", None) == 5:
         if arguments.profile_id is None:
             raise ProviderError(
@@ -474,7 +572,13 @@ async def python_execute(
             operation_id=invocation.operation_id,
         )
         try:
-            result = await client.execute(handle, request, files, control)
+            result = await client.execute(
+                handle,
+                request,
+                files,
+                control,
+                diagnostics_mode="typed" if v6_boundary else "legacy",
+            )
         except BaseException:
             if not client.command_uncertain:
                 clear_command_uncertain(
@@ -491,8 +595,14 @@ async def python_execute(
             operation_id=invocation.operation_id,
         )
         # Legacy Python tool versions still expose the v1-v5 provider failure
-        # contract; v6 can consume the client-owned process observation.
-        if (
+        # contract; v6 consumes the client-owned process observation and raises
+        # the backend-bound typed failure report at this boundary instead of
+        # collapsing every known failure to a provider-availability error.
+        if v6_boundary:
+            consume_python_process_result(
+                request, result, **python_task_identity(invocation, claim)
+            )
+        elif (
             result.exit_code != 0
             or result.infrastructure_error is not None
             or result.output_findings

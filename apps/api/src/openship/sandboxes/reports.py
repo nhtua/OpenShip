@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import Field, field_validator, model_validator
 
 from .contracts import Contract, ExecutionRequest, ExecutionResult
+from .source_versions import SourceVersionRef
 
 _TRACE_FILE = re.compile(r'File "[^"\n]+", line (\d+)')
 _EXCEPTION = re.compile(r"^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*:\s*(.*)$")
@@ -316,3 +317,21 @@ def observe_python_process(result: ExecutionResult) -> PythonProcessObservationV
         infrastructure_error=result.infrastructure_error,
         output_findings=result.output_findings,
     )
+
+
+class PythonToolFailure(Exception):
+    """Typed failed Python payload raised at the v6 tool boundary.
+
+    A known process/output failure is evidence, not an availability failure:
+    the gateway publishes this carrier as a failed tool result with ``report``
+    (backend-bound identity and outcome) instead of collapsing it to
+    ``provider_unavailable``. ``observation`` keeps the client-owned facts that
+    carry no authority fields, and ``source`` is the captured source version
+    reference once production capture precedes dispatch.
+    """
+
+    def __init__(self, report, observation, source=None):
+        super().__init__("the python execution produced a typed failure report")
+        self.report = report
+        self.observation = observation
+        self.source: SourceVersionRef | None = source
