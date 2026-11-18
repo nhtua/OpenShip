@@ -35,6 +35,7 @@ from src.openship.capabilities.contracts import (
 )
 from src.openship.events.service import append_event
 from src.openship.runs.queue import Claim
+from src.openship.runs.tasks.allowances import settle_dispatch_reservations
 from src.openship.runs.tasks.contracts import TaskCallBinding
 from src.openship.runs.tasks.models import TaskPlanRecord, TaskStepAttempt
 from src.openship.runs.tasks.v6_state import task_for_run
@@ -627,6 +628,18 @@ def publish_python_report(
     ):
         release_artifact_reservation(db, staged_output_id)
     if identity:
+        # The published failure is a committed outcome, so this transaction
+        # settles the attempt's dispatch charges beside the slot and staging
+        # reservations it already releases. The row release is the authority:
+        # if the dispatch node settles the same step attempt later, it finds
+        # no reservation row and stays a no-op, so each charge settles once.
+        settle_dispatch_reservations(
+            db,
+            claim=claim,
+            task_id=identity["task_id"],
+            step_id=identity["step_id"],
+            attempt_ordinal=identity["attempt"],
+        )
         step_attempt = (
             db.query(TaskStepAttempt)
             .filter(

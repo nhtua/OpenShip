@@ -52,6 +52,11 @@ from ..providers.contracts import ChatMessage, ModelRequest
 from ..providers.errors import SAFE_MESSAGES, ProviderError
 from ..providers.runner import run_model_turn
 from ..runs.service import parse_run_model_config
+from ..runs.tasks.allowances import (
+    WorkCharge,
+    charge_dispatch_reservation,
+    settle_dispatch_reservations,
+)
 from ..runs.tasks.clarification import (
     apply_clarification_assessment,
     clarification_replies,
@@ -213,6 +218,40 @@ def _task_limits(execution, *, cycle_total_attempts: int | None = None):
         )
         return ceilings
     return getattr(execution, "task_limits", TaskLimits())
+
+
+def _task_allowance_refusal(blocked: ValueError) -> ProviderError:
+    """Turn an exhausted allowance ledger into the honest task-level blocker.
+
+    ``reserve_task_work`` refuses with ``{blocker}_allowance_exhausted:{dimension}``
+    from ``evaluate_allowance``; each blocker names a different exhausted
+    authority (the task's own allowance, this episode's ceiling or a single
+    request beyond its hard cap) and each gets its own safe message. The code
+    is ``budget_exceeded`` - a bounded run out of work is a terminal answer
+    the worker says it timed out with, never a fabricated success and never
+    the uncertain outcome the recovery wait is for. Anything the ledger
+    refuses for another reason is a configuration fault, not exhaustion.
+    """
+    text = str(blocked)
+    for blocker, subject in (
+        ("task", "task allowance"),
+        ("episode", "episode allowance"),
+        ("hard", "request allowance"),
+    ):
+        marker = f"{blocker}_allowance_exhausted:"
+        if marker in text:
+            dimension = text.split(marker, 1)[1].split(",")[0].strip()
+            return ProviderError(
+                "budget_exceeded",
+                safe_message=(
+                    f"The {subject} for {dimension} is exhausted: this task "
+                    "cannot dispatch more work."
+                ),
+            )
+    return ProviderError(
+        "configuration_error",
+        safe_message="the task work allowance ledger is unavailable for this run.",
+    )
 
 
 def _stage(invocation, state: TaskGraphState, execution) -> Any:
@@ -1049,6 +1088,31 @@ def build_task_graph(
                 ),
             )
 
+        # The step's model turn is charged to the task ledger before the
+        # provider call: a worker that dies mid-turn still owes that work,
+        # and a replay of the same attempt ordinal re-admits the same
+        # reservation key instead of adding a second tally. Only the first
+        # attempt of a step consumes the step itself - a repair attempt reruns
+        # the same plan step, so it charges the turn without a second step.
+        if task_context is not None and task_context.task_id is not None:
+            with invocation.session_factory() as db:
+                try:
+                    charge_dispatch_reservation(
+                        db,
+                        claim=invocation.claim,
+                        task_id=task_context.task_id,
+                        step_id=step_id,
+                        attempt_ordinal=attempt_ordinal,
+                        phase="model_turn",
+                        charge=WorkCharge(
+                            steps=1 if attempt_ordinal == 1 else 0,
+                            model_turns=1,
+                        ),
+                    )
+                except ValueError as blocked:
+                    raise _task_allowance_refusal(blocked) from blocked
+                db.commit()
+
         ordinal = _next_model_turn_ordinal(invocation)
         stage = _stage(invocation, state, execution)
         request = ModelRequest(
@@ -1087,6 +1151,19 @@ def build_task_graph(
             cursor["stopped"] = "no_tool_call"
             cursor["step_id"] = step_id
             cursor["attempt"] = attempt_ordinal
+            # The turn's charge settles here because no dispatch follows it:
+            # this graph owns the release for work that completed without a
+            # tool call, exactly as the dispatch node does after its result.
+            if task_context is not None and task_context.task_id is not None:
+                with invocation.session_factory() as db:
+                    settle_dispatch_reservations(
+                        db,
+                        claim=invocation.claim,
+                        task_id=task_context.task_id,
+                        step_id=step_id,
+                        attempt_ordinal=attempt_ordinal,
+                    )
+                    db.commit()
             return {"cursor": cursor}
         call = result.tool_calls[0]
         if len(result.tool_calls) != 1 or call.name != draft.capability.id:
@@ -1160,6 +1237,28 @@ def build_task_graph(
                 safe_message="the capability this step pinned is not in this run's snapshot.",
             )
 
+        # The tool call is charged before the gateway runs, in its own short
+        # transaction: the row lock for the ledger never spans sandbox work,
+        # and a worker that dies mid-call still shows the call it may have
+        # made. An exhausted allowance is a task-level refusal, not a silent
+        # skip: the worker says the bounded run timed out with it.
+        task_context = _task_context(invocation)
+        if task_context is not None and task_context.task_id is not None:
+            with invocation.session_factory() as db:
+                try:
+                    charge_dispatch_reservation(
+                        db,
+                        claim=invocation.claim,
+                        task_id=task_context.task_id,
+                        step_id=step_id,
+                        attempt_ordinal=cursor["attempt"],
+                        phase="tool_call",
+                        charge=WorkCharge(tool_calls=1),
+                    )
+                except ValueError as blocked:
+                    raise _task_allowance_refusal(blocked) from blocked
+                db.commit()
+
         gateway = selected_gateway() if callable(selected_gateway) else selected_gateway
         invocation.control.raise_if_stopped()
         try:
@@ -1223,6 +1322,22 @@ def build_task_graph(
                 ),
             )
             db.commit()
+        # The committed attempt outcome settles the attempt's dispatch
+        # charges exactly once: the reservation row is deleted here, so the
+        # published-failure settlement inside the Python report's own
+        # transaction and this one together release each charge once,
+        # whichever runs first. A published tool failure is a committed
+        # outcome too - the diagnosis is durable - so its charges settle.
+        if task_context is not None and task_context.task_id is not None:
+            with invocation.session_factory() as db:
+                settle_dispatch_reservations(
+                    db,
+                    claim=invocation.claim,
+                    task_id=task_context.task_id,
+                    step_id=step_id,
+                    attempt_ordinal=cursor["attempt"],
+                )
+                db.commit()
         cursor["result_json"] = published.model_dump_json()
         cursor["step_index"] = int(cursor.get("step_index", 0)) + 1
         return {"cursor": cursor}

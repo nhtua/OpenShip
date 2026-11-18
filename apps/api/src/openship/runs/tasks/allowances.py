@@ -34,6 +34,7 @@ from .v6_state import task_for_run
 
 MAX_DB_INTEGER = 2**63 - 1
 MAX_ALLOWANCE_COUNT = 2**31 - 1
+DISPATCH_PHASES = ("model_turn", "tool_call")
 DIMENSIONS = (
     "steps",
     "tool_calls",
@@ -354,6 +355,124 @@ def reserve_task_work(
     )
     db.flush()
     return WorkReservation(reservation_key, values)
+
+
+def dispatch_reservation_key(step_id: str, attempt_ordinal: int, phase: str) -> str:
+    """The stable ledger key for one dispatch phase of one step attempt.
+
+    Attempt identity plus phase is the whole key, so replaying a crashed step
+    re-charges the same reservation instead of adding a second tally, and each
+    of the two dispatch phases a step attempt runs (the model turn, then the
+    tool call) owns exactly one immutable charge row.
+    """
+    if attempt_ordinal < 1:
+        raise ValueError("attempt ordinal must count one-based attempts")
+    key = f"step:{step_id}:attempt:{attempt_ordinal}:{phase}"
+    if not step_id or len(key) > 192:
+        raise ValueError("reservation key must be non-empty and at most 192 characters")
+    return key
+
+
+def charge_dispatch_reservation(
+    db: Session,
+    *,
+    claim: Claim,
+    task_id: uuid.UUID,
+    step_id: str,
+    attempt_ordinal: int,
+    phase: str,
+    charge: WorkCharge,
+) -> WorkReservation:
+    """Charge one dispatch phase's work before its provider or sandbox call.
+
+    The caller owns the transaction; the charge commits before the call it
+    authorizes, so a worker that dies mid-dispatch still shows the work that
+    may have run. Replay re-admits the identical key as a replay, never a
+    second tally.
+    """
+    if phase not in DISPATCH_PHASES:
+        raise ValueError("dispatch charge phase must be one of the dispatch phases")
+    return reserve_task_work(
+        db,
+        claim=claim,
+        task_id=task_id,
+        reservation_key=dispatch_reservation_key(step_id, attempt_ordinal, phase),
+        charge=charge,
+    )
+
+
+def settle_dispatch_reservations(
+    db: Session,
+    *,
+    claim: Claim,
+    task_id: uuid.UUID,
+    step_id: str,
+    attempt_ordinal: int,
+) -> dict[str, int]:
+    """Move one step attempt's dispatch charges from reserved to consumed.
+
+    Settlement runs where the attempt's outcome is committed - completion in
+    the dispatch node, or a published failure inside the same transaction
+    that releases the operation's slot and staging reservations - and it
+    releases each reservation row exactly once: the row itself is the
+    authority, so a second settlement site finds no row and stays a no-op.
+    """
+    run = require_live_claim(db, claim, lock=True)
+    task = task_for_run(db, run.id)
+    if task is None or task.id != task_id or run.graph_version != 6:
+        raise ValueError("task allowance is unavailable for this run")
+    keys = [
+        dispatch_reservation_key(step_id, attempt_ordinal, phase)
+        for phase in DISPATCH_PHASES
+    ]
+    rows = (
+        db.query(TaskWorkReservation)
+        .filter(
+            TaskWorkReservation.task_id == task_id,
+            TaskWorkReservation.run_id == run.id,
+            TaskWorkReservation.reservation_key.in_(keys),
+        )
+        .with_for_update()
+        .all()
+    )
+    if not rows:
+        # Nothing is reserved for this attempt: the other settlement site
+        # already released it, or this attempt never charged anything. The
+        # ledger is left exactly as it is.
+        return {}
+    # The shared allowance row is locked after the reservation rows it
+    # accounts for. A charge locks that row first and only reads the
+    # reservations, so the two paths queue behind each other instead of
+    # deadlocking.
+    row = (
+        db.query(TaskAllowanceRecord)
+        .filter(TaskAllowanceRecord.task_id == task_id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if row is None:
+        raise ValueError("task allowance is unavailable for this run")
+    require_live_claim_at_db_clock(db, claim)
+    consumed = _json(row.consumed_json)
+    reserved = _json(row.reserved_json)
+    usage = _json(row.usage_json)
+    released: dict[str, int] = {}
+    for reservation in rows:
+        for dimension, amount in _json(reservation.charge_json).items():
+            if dimension not in DIMENSIONS or type(amount) is not int or amount < 0:
+                raise ValueError("persisted work reservation is corrupt")
+            reserved[dimension] = max(0, reserved.get(dimension, 0) - amount)
+            consumed[dimension] = consumed.get(dimension, 0) + amount
+            usage[dimension] = usage.get(dimension, 0) + amount
+            released[dimension] = released.get(dimension, 0) + amount
+        db.delete(reservation)
+    row.consumed_json = json.dumps(consumed, sort_keys=True)
+    row.reserved_json = json.dumps(reserved, sort_keys=True)
+    row.usage_json = json.dumps(usage, sort_keys=True)
+    row.revision = int(row.revision) + 1
+    db.flush()
+    return released
 
 
 def active_deadline(now: datetime, *, active_ms: int, base_active_ms: int = 24 * 60 * 60 * 1000) -> datetime:
