@@ -42,6 +42,7 @@ from src.openship.sandboxes.contracts import ExecutionRequest, OutputSpec
 from src.openship.sandboxes.python_tool import PythonArguments
 from src.openship.sandboxes.reports import (
     PythonExecutionReportV1,
+    PythonProcessObservationV1,
     bind_python_execution_report,
 )
 from src.openship.sandboxes.source_versions import SourceVersionRef
@@ -151,6 +152,7 @@ _TYPED_PYTHON_CODES = {
 }
 _FAILED_ENVELOPE_BYTES = 16 * 1024
 _FAILED_EXCERPT_CHARS = 2_048
+_TOOL_MESSAGE_MAX_CHARS = 512  # ToolFailure.message max_length (capabilities/contracts.py)
 
 
 class FailedPythonReportV1(BaseModel):
@@ -357,7 +359,10 @@ def _failure_message(envelope: FailedPythonReportV1) -> str:
         body = "Python exited successfully, but its declared outputs were invalid"
         if findings:
             body = f"{body}: {findings}"
-    return f"{body} (source: artifact {envelope.source_artifact_id})"
+    suffix = f" (source: artifact {envelope.source_artifact_id})"
+    if len(body) + len(suffix) > _TOOL_MESSAGE_MAX_CHARS:
+        body = body[: _TOOL_MESSAGE_MAX_CHARS - len(suffix) - 3] + "..."
+    return f"{body}{suffix}"
 
 
 _DIAGNOSTIC_REQUEST_NAMESPACE = UUID("7c9e5f05-4e0b-4f57-a2db-93f0d70e4d21")
@@ -512,7 +517,7 @@ def publish_python_report(
     *,
     claim: Claim,
     operation_id: UUID,
-    observation,
+    observation: PythonProcessObservationV1,
     source: SourceVersionRef,
 ) -> PublishedToolResult:
     """Atomically publish the typed failed Python result and its evidence."""
@@ -653,6 +658,10 @@ def publish_python_report(
             )
         else:
             step_attempt.status = "failed"
+            if step_attempt.input_digest is None:
+                step_attempt.input_digest = operation.arguments_digest
+            if step_attempt.source_version_id is None and source.source_id is not None:
+                step_attempt.source_version_id = source.source_id
             step_attempt.result_digest = result_digest
             step_attempt.diagnostic_artifact_id = diagnostic_id
             step_attempt.diagnostic_digest = diagnostic_sha

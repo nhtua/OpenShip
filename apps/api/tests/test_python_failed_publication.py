@@ -203,16 +203,16 @@ _V6_FAILURE_STDERR = (
 )
 
 
-def _v6_failure_stream():
+def _v6_failure_stream(stderr=_V6_FAILURE_STDERR):
     return (
-        json.dumps({"type": "stderr", "text": _V6_FAILURE_STDERR})
+        json.dumps({"type": "stderr", "text": stderr})
         + "\n"
         + json.dumps({"type": "execution_complete", "exit_code": 1})
         + "\n"
     ).encode()
 
 
-async def _v6_publish_failure(monkeypatch, tmp_path):
+async def _v6_publish_failure(monkeypatch, tmp_path, stderr=_V6_FAILURE_STDERR):
     """Run the task-bound v6 lane once against a failing program."""
     import httpx
 
@@ -225,7 +225,9 @@ async def _v6_publish_failure(monkeypatch, tmp_path):
     )
 
     lane, provider, task, python_ref, input_ref = _v6_python_lane(monkeypatch, tmp_path)
-    provider.command_response = lambda _body: httpx.Response(200, content=_v6_failure_stream())
+    provider.command_response = lambda _body: httpx.Response(
+        200, content=_v6_failure_stream(stderr)
+    )
     arguments = _v6_route_arguments(input_ref, _V6_FAILURE_SOURCE)
     published = await ToolGateway(lane.session_factory).execute_tool(
         claim=lane.claim,
@@ -369,6 +371,10 @@ async def test_failed_outputs_are_not_accepted_deliverables(monkeypatch, tmp_pat
         assert step_attempt.status == "failed"
         assert step_attempt.diagnostic_artifact_id == report.id
         assert step_attempt.diagnostic_digest == report.sha256
+        assert step_attempt.input_digest == operation.arguments_digest
+        assert str(step_attempt.source_version_id) == published.result[
+            "source_version_id"
+        ]
 
         replay = await ToolGateway(lane.session_factory).execute_tool(
             claim=lane.claim,
@@ -429,5 +435,44 @@ async def test_failed_tool_message_contains_actionable_diagnostic(monkeypatch, t
         )
         assert reloaded.status == "failed"
         assert reloaded.error.message == message
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.asyncio
+async def test_long_exception_messages_keep_tool_message_bounded(monkeypatch, tmp_path):
+    from src.openship.execution.models import ToolOperation
+    from src.openship.execution.publication import project_published_result
+    from src.openship.execution.python_publication import decode_failed_python_result
+
+    long_key = "temperature calibration offset for the north probe" * 120
+    stderr = (
+        "Traceback (most recent call last):\n"
+        "  File \"main.py\", line 7, in <module>\n"
+        f"KeyError: '{long_key}'\n"
+    )
+    lane, _provider, published, _task, _python_ref, _arguments = await _v6_publish_failure(
+        monkeypatch, tmp_path, stderr=stderr
+    )
+    try:
+        assert published.status == "failed", published.error
+        assert published.error.code == "python_exception"
+        message = published.error.message
+        assert len(message) <= 512, "the composed ToolFailure message stays bounded"
+        assert message.startswith("Python exited with code 1: KeyError")
+        assert message.endswith(
+            f" (source: artifact {published.result['source_artifact_id']})"
+        )
+        ledger = decode_failed_python_result(
+            lane.db.get(ToolOperation, published.operation_id).result_json
+        )
+        assert ledger["exception_type"] == "KeyError"
+
+        reloaded = project_published_result(
+            lane.db, lane.db.get(ToolOperation, published.operation_id)
+        )
+        assert reloaded.status == "failed"
+        assert reloaded.error.message == message
+        assert len(reloaded.error.message) <= 512
     finally:
         lane.db.close()
