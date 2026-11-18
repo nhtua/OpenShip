@@ -42,6 +42,11 @@
 
 **Implementation in progress:** the allowance foundation and planning044 compatibility migration exist, but Task 12 remains open pending safe production active-time accounting and dispatch/usage integration. The v6 feature gate remains disabled; no production/service qualification or live acceptance is claimed.
 
+**2026-11-17 evidence-chain sub-plan:** Tasks 9–11 landed reviewed foundations but none has
+production callers; the [evidence-chain sub-plan](2026-11-17-evidence-chain-python-failure-journey.md)
+(draft, awaiting user approval) wires typed reports, source capture and durable publication to
+qualify Checkpoint C. Blocker ordering is tracked in the scratch progress ledger, not in-tree.
+
 **2026-11-14 scope clarification:** reuse v5 planning/execution/backend verification,
 not a replacement v6 planner/validator. Add continuity, Python diagnostics/repair
 and an output-reading satisfaction check. See the
