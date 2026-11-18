@@ -66,5 +66,18 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    allowances = bind.execute(
+        sa.text("SELECT COUNT(*) FROM task_allowances")
+    ).scalar_one()
+    reservations = bind.execute(
+        sa.text("SELECT COUNT(*) FROM task_work_reservations")
+    ).scalar_one()
+    if allowances or reservations:
+        raise RuntimeError(
+            "refusing to downgrade: v6 task allowance or work-reservation data "
+            "would be discarded"
+        )
+
     op.drop_table("task_work_reservations")
     op.drop_table("task_allowances")

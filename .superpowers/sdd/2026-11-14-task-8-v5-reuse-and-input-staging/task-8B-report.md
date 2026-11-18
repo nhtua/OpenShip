@@ -42,7 +42,7 @@ Commands ran from `apps/api`.
   `uv run pytest -q tests/test_task_input_bindings.py tests/test_task_state.py tests/test_conversation_session_models.py::test_upgrade_preserves_legacy_rows tests/integration/test_phase2_migration.py::test_downgrade_restores_phase1_schema`
   — **73 passed**, one pre-existing SQLAlchemy deprecation warning.
 - **PostgreSQL migration lane:**
-  `TEST_POSTGRES_URL='postgresql://postgres:sdd_test_pw@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py`
+  `TEST_POSTGRES_URL='postgresql://<authorized-test-credentials>@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py`
   — **2 passed**, one pre-existing SQLAlchemy deprecation warning.
 - **Initial commit-hook investigation:** the broad API hook caught that the
   SQLite batch migration had placed the session foreign key only inside the
@@ -117,13 +117,13 @@ Commands ran from `apps/api`.
   purpose updates were accepted); four existing plan/session pin cases rejected
   mutation.
 - **RED — one-sided legacy metadata PostgreSQL regression:**
-  `TEST_POSTGRES_URL='postgresql://postgres:sdd_test_pw@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py -k one_sided`
+  `TEST_POSTGRES_URL='postgresql://<authorized-test-credentials>@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py -k one_sided`
   — 2 failed as expected with the artifact-shape check violation.
 - **GREEN — behavior regressions:**
   `uv run pytest -q tests/test_task_input_bindings.py -k 'complete_binding_identity or rechecks_plan_after_artifact_io or persisted_authority_pins or incomplete_legacy'`
   — 15 passed.
 - **GREEN — PostgreSQL one-sided and fresh transitions:**
-  `TEST_POSTGRES_URL='postgresql://postgres:sdd_test_pw@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py -k 'one_sided or fresh_schema'`
+  `TEST_POSTGRES_URL='postgresql://<authorized-test-credentials>@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py -k 'one_sided or fresh_schema'`
   — 5 passed.
 - **GREEN — SQLite one-sided transitions:**
   `uv run pytest -q tests/test_task_input_authority_migration.py -k sqlite_planning044`
@@ -133,7 +133,7 @@ Commands ran from `apps/api`.
   — 86 passed, 4 skipped (PostgreSQL-only tests without the endpoint in that
   invocation); one pre-existing SQLAlchemy deprecation warning.
 - **Full authorized PostgreSQL migration file:**
-  `TEST_POSTGRES_URL='postgresql://postgres:sdd_test_pw@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py`
+  `TEST_POSTGRES_URL='postgresql://<authorized-test-credentials>@127.0.0.1:55432/openship_test' uv run pytest -q tests/test_task_input_authority_migration.py`
   — 7 passed; one pre-existing SQLAlchemy deprecation warning.
 - **Lint:**
   `uv run ruff check src/openship/runs/tasks/models.py src/openship/runs/tasks/inputs.py alembic/versions/045_task_input_authority.py tests/test_task_input_bindings.py tests/test_task_input_authority_migration.py`

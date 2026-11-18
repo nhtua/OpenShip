@@ -82,6 +82,25 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    sessions = bind.execute(
+        sa.text("SELECT COUNT(*) FROM conversation_sessions")
+    ).scalar_one()
+    receipts = bind.execute(
+        sa.text("SELECT COUNT(*) FROM session_checkpoint_receipts")
+    ).scalar_one()
+    entries = bind.execute(
+        sa.text("SELECT COUNT(*) FROM session_entries")
+    ).scalar_one()
+    stage_records = bind.execute(
+        sa.text("SELECT COUNT(*) FROM session_stage_records")
+    ).scalar_one()
+    if sessions or receipts or entries or stage_records:
+        raise RuntimeError(
+            "refusing to downgrade: v6 conversation-session, checkpoint-receipt, "
+            "session-entry or stage-record data would be discarded"
+        )
+
     with op.batch_alter_table("runs") as batch:
         batch.drop_index("ix_runs_session_id")
         batch.drop_constraint("fk_runs_session_id_conversation_sessions", type_="foreignkey")
