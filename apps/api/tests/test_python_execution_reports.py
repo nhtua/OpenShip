@@ -323,6 +323,9 @@ async def test_control_stop_after_completion_does_not_fabricate_or_erase_complet
             )
     assert client.command_uncertain is False
     stopped_report = stopped_error.value.execution_report
+    # Typed-carrier invariant: the raised failure carries a model on every
+    # stop-after-completion timing path, never a dumped dict.
+    assert isinstance(stopped_report, PythonExecutionReportV1)
     assert stopped_report.completion_observed and stopped_report.exit_code == 0
     assert stopped_report.outcome == "infrastructure_failed"
 
@@ -446,9 +449,8 @@ async def test_task_cancellation_during_output_fetch_propagates_and_keeps_comman
         with pytest.raises(asyncio.CancelledError) as cancelled:
             await task
     assert client.command_uncertain is False
-    report = PythonExecutionReportV1.model_validate_json(
-        json.dumps(cancelled.value.execution_report)
-    )
+    report = cancelled.value.execution_report
+    assert isinstance(report, PythonExecutionReportV1)
     assert report.completion_observed and report.exit_code == 0
     assert report.outcome == "infrastructure_failed"
 

@@ -321,24 +321,28 @@ def test_active_interval_crash_recovers_charged_once():
 def test_clock_rollback_cannot_lose_or_negate_time(monkeypatch):
     import src.openship.runs.tasks.v6_clock as clock
 
-    task_id, recovery, one_charge, started, _deadline = _sqlite_open_interval_then_dead_owner(
+    task_id, recovery, one_charge, _started, _deadline = _sqlite_open_interval_then_dead_owner(
         timedelta(hours=1)
     )
     with TestSessionLocal() as db:
-        # A rolled-back DB clock reads before the interval's own start.
-        monkeypatch.setattr(
-            clock,
-            "_database_now",
-            lambda _db, _fallback: started - timedelta(minutes=30),
-        )
+        # A rolled-back DB clock must never be consulted on this path: the
+        # tripwire fires if any regression reintroduces a _database_now-based
+        # until= for settling a dead-owner interval.
+        def rolled_back_clock(*_args, **_kwargs):
+            raise AssertionError(
+                "the recovery settle's only time source is the interval's "
+                "stored deadline; the wall clock must not be read"
+            )
+
+        monkeypatch.setattr(clock, "_database_now", rolled_back_clock)
         close_active_interval(
             db, claim=recovery, task_id=task_id, now=datetime.now(UTC)
         )
         db.commit()
         settled = db.get(TaskAllowanceRecord, task_id)
-        # The charge clamps to the stored deadline instead of the rolled-back
-        # clock: the earlier reading never negates the interval, never loses
-        # its stored time, and never resets the persisted highwater.
+        # The charge is exactly the stored started→deadline span: an earlier
+        # clock reading never negates the interval, never loses its stored
+        # time, and never lowers the persisted highwater.
         assert settled.active_ms == one_charge
         assert json.loads(settled.consumed_json)["active_ms"] == one_charge
         assert (settled.active_started_at, settled.active_deadline_at) == (None, None)

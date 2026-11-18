@@ -207,9 +207,9 @@ class OpenSandboxClient:
                     observation = self._last_process_observation.model_copy(update={
                         "infrastructure_error": "output evidence unavailable",
                     })
-                    report = bind_python_execution_report(request, observation).model_dump(
-                        mode="json"
-                    )
+                    # Typed-carrier invariant: raised failures always carry a
+                    # PythonExecutionReportV1 model, never a dumped dict.
+                    report = bind_python_execution_report(request, observation)
                 if report is not None:
                     try:
                         failure.execution_report = report
