@@ -1,5 +1,8 @@
+import hashlib
+import json
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlalchemy import UniqueConstraint
 
@@ -471,5 +474,456 @@ def test_capture_source_version_rejects_source_not_bound_to_operation_before_sto
         assert lane.db.query(Artifact).filter_by(
             originating_operation_id=operation.id
         ).count() == 0
+    finally:
+        lane.db.close()
+
+
+def _v6_python_lane(monkeypatch, tmp_path):
+    """Task-bound v6 chat lane: validated analysis plan, two committed call
+    bindings, one bound task input artifact, ExecutionConfigV6 pin, and a mock-transport
+    sandbox provider.
+
+    Credential-free sqlite lane with the ``planning_v2_enabled`` gate
+    monkeypatched only; the sandbox provider records every dispatch.
+    """
+    from src.openship.artifacts.contracts import ArtifactRef
+    from src.openship.capabilities.catalog import list_capability_manifests
+    from src.openship.capabilities.contracts import CapabilityRef
+    from src.openship.config import settings
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.runs.tasks.contracts import TaskContext, TaskPlan
+    from src.openship.runs.tasks.inputs import bind_task_input
+    from src.openship.runs.tasks.models import TaskPlanRecord, TaskRecord
+    from src.openship.runs.tasks.v6_contracts import (
+        ConversationEpisodeLimits,
+        ExecutionConfigV6,
+    )
+    from src.openship.sandboxes.profile_schema import ProfileCatalog, catalog_digest
+    from tests.sandboxes.test_python_tool import PythonLane
+    from tests.sandboxes.test_tool import Provider, enable_sandbox
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    enable_sandbox(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute")
+    lane = PythonLane(tmp_path)
+    monkeypatch.setattr(settings, "artifact_root", lane.store.root)
+    monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
+    lane.run.kind = "chat"
+    lane.run.graph_version = 6
+    session = ConversationSession(
+        conversation_id=lane.conversation.id,
+        project_id=lane.project.id,
+        epoch=1,
+        graph_version=6,
+        state_version=1,
+        owner_run_id=lane.run.id,
+        owner_fence=lane.claim.fence,
+        status="active",
+    )
+    lane.db.add(session)
+    lane.db.flush()
+    lane.run.session_id = session.id
+    task = TaskRecord(
+        run_id=lane.run.id,
+        project_id=lane.project.id,
+        conversation_id=lane.conversation.id,
+        initiator_id=lane.user.id,
+        mode="auto",
+        graph_version=6,
+        current_revision=1,
+        status="planned",
+        digest="e" * 64,
+        call_bindings_json=json.dumps(
+            [
+                {
+                    "schema_version": 1,
+                    "plan_revision": 1,
+                    "step_id": "analysis",
+                    "attempt": 1,
+                    "logical_call_id": "model:1:call:1",
+                },
+                {
+                    "schema_version": 1,
+                    "plan_revision": 1,
+                    "step_id": "analysis",
+                    "attempt": 2,
+                    "logical_call_id": "model:1:call:2",
+                },
+            ]
+        ),
+    )
+    lane.db.add(task)
+    lane.db.flush()
+    plan = TaskPlan.model_validate_json(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "revision": 1,
+                "intent": "Analyze the committed data.",
+                "steps": [
+                    {
+                        "schema_version": 1,
+                        "id": "analysis",
+                        "intent": "Analyze the selected data.",
+                        "completion_checks": ["A verified analysis result exists."],
+                    }
+                ],
+                "status": "validated",
+            }
+        )
+    )
+    task.digest = plan.digest
+    lane.db.add(
+        TaskPlanRecord(
+            task_id=task.id,
+            run_id=lane.run.id,
+            revision=1,
+            digest=plan.digest,
+            status="validated",
+            plan_json=plan.model_dump_json(),
+        )
+    )
+    # A v6 Python dispatch only runs on bytes the durable task binding pins.
+    input_artifact = lane.store_artifact(b"analysis-input-42\n")
+    input_artifact.originating_run_id = lane.run.id
+    lane.db.commit()
+    input_ref = ArtifactRef(
+        id=input_artifact.id,
+        sha256=input_artifact.sha256,
+        size_bytes=input_artifact.size_bytes,
+        media_type=input_artifact.media_type,
+    )
+    bind_task_input(
+        lane.db,
+        claim=lane.claim,
+        task_id=task.id,
+        plan_revision=1,
+        step_id="analysis",
+        artifact=input_ref,
+        purpose="data",
+    )
+    lane.db.commit()
+    manifest = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    python_ref = CapabilityRef(
+        id=manifest.id,
+        version=manifest.version,
+        manifest_digest=manifest.manifest_digest,
+    )
+    catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
+    lane.execution = ExecutionConfigV6(
+        session_id=session.id,
+        session_epoch=session.epoch,
+        input_frontier=0,
+        allowed_capabilities=(python_ref,),
+        selected_artifacts=(input_ref,),
+        aws_read_catalog_digest="a" * 64,
+        task_context=TaskContext(
+            root_run_id=lane.run.id,
+            project_id=lane.project.id,
+            conversation_id=lane.conversation.id,
+            initiator_id=lane.user.id,
+            scope="conversation",
+            mode="auto",
+            graph_version=6,
+            original_intent="Analyze the committed data.",
+        ),
+        profile_catalog=catalog,
+        profile_catalog_digest=catalog_digest(catalog),
+        episode_limits=ConversationEpisodeLimits(
+            max_plan_steps=4,
+            max_tool_calls=6,
+            max_model_turns=8,
+            max_generation_attempts=8,
+            max_output_tokens=32_000,
+        ),
+    )
+    lane.run.execution_configuration = lane.execution.model_dump_json()
+    provider = Provider()
+    provider.command_response = lambda _body: httpx.Response(
+        200, content=b'{"type":"execution_complete","exit_code":0}\n'
+    )
+    provider.listing = lambda _path: []
+    provider.install(monkeypatch)
+    lane.db.commit()
+    return lane, provider, task, python_ref, input_ref
+
+
+def _v6_route_arguments(input_ref, source: bytes):
+    """One python route call whose only input is the bound task artifact."""
+    return {
+        "source": source.decode(),
+        "input_ids": {"data.txt": str(input_ref.id)},
+        "parameters": {},
+        "output_media": {},
+    }
+
+
+def _v6_task_step_context(task):
+    return {
+        "task_id": str(task.id),
+        "step_id": "analysis",
+        "plan_revision": 1,
+    }
+
+
+def _seed_analysis_v1(lane, task, source: bytes):
+    """Fully capture the first durable analysis version via reviewed machinery."""
+    from src.openship.capabilities.contracts import canonical_digest
+    from src.openship.execution.models import ToolOperation
+    from src.openship.sandboxes.python_tool import PythonArguments
+    from src.openship.sandboxes.source_versions import capture_source_version
+
+    arguments_json = json.dumps(
+        {
+            "source": source.decode(),
+            "input_ids": {},
+            "parameters": {},
+            "output_media": {},
+        }
+    )
+    operation = ToolOperation(
+        run_id=lane.run.id,
+        project_id=lane.project.id,
+        conversation_id=lane.conversation.id,
+        principal_id=lane.user.id,
+        logical_call_id="model:1:call:1",
+        capability_id="python_execute",
+        capability_version="1.0.0",
+        manifest_digest="a" * 64,
+        arguments_json=arguments_json,
+        arguments_digest=canonical_digest(
+            PythonArguments.model_validate_json(arguments_json).model_dump(mode="json")
+        ),
+        request_digest="c" * 64,
+        configuration_revision="1",
+        execution_bundle_digest="d" * 64,
+        status="running",
+    )
+    lane.db.add(operation)
+    lane.db.commit()
+    return capture_source_version(
+        lane.context(),
+        lane.claim,
+        operation_id=operation.id,
+        task_id=task.id,
+        step_id="analysis",
+        source=source,
+        parent_source_id=None,
+        reason_digest=hashlib.sha256(b"initial").hexdigest(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_v6_capture_allocates_series_once_per_operation(monkeypatch, tmp_path):
+    from src.openship.artifacts.models import Artifact
+    from src.openship.execution.gateway import ToolGateway
+    from src.openship.providers.control import InvocationControl
+    from src.openship.runs.tasks.models import TaskStepAttempt
+    from src.openship.sandboxes.source_versions import SourceVersion
+
+    lane, provider, task, python_ref, input_ref = _v6_python_lane(monkeypatch, tmp_path)
+    try:
+        initial = b"print('analysis v1')\n"
+        first = _seed_analysis_v1(lane, task, initial)
+        repaired = b"print('analysis v2 repaired')\n"
+        published = await ToolGateway(lane.session_factory).execute_tool(
+            claim=lane.claim,
+            context=lane.context(),
+            logical_call_id="model:1:call:2",
+            ref=python_ref,
+            arguments=_v6_route_arguments(input_ref, repaired),
+            inputs=(),
+            task_step_context=_v6_task_step_context(task),
+            control=InvocationControl(),
+        )
+        assert published.status == "succeeded", published.error
+        assert len(provider.commands) == 1, "the repaired program dispatched once"
+        lane.db.expire_all()
+        rows = (
+            lane.db.query(SourceVersion)
+            .filter_by(task_id=task.id, step_id="analysis")
+            .order_by(SourceVersion.version)
+            .all()
+        )
+        assert [row.version for row in rows] == [1, 2]
+        assert len({row.series_id for row in rows}) == 1, "one durable series per step"
+        allocated = [
+            row for row in rows if row.originating_operation_id == published.operation_id
+        ]
+        assert len(allocated) == 1, "analysis_v2 allocated exactly once for the operation"
+        second = allocated[0]
+        assert second.version == 2
+        assert second.parent_source_id == first.source_id
+        assert second.capture_state == "ready"
+        assert second.source_sha256 == hashlib.sha256(repaired).hexdigest()
+        assert rows[0].source_sha256 == hashlib.sha256(initial).hexdigest()
+        assert second.artifact_sha256 == second.source_sha256
+        assert second.artifact_size_bytes == len(repaired)
+        artifact = lane.db.get(Artifact, second.artifact_id)
+        assert artifact.display_name == "analysis_v2.py"
+        assert artifact.status == "ready"
+        assert artifact.originating_operation_id == published.operation_id
+        assert artifact.sha256 == second.artifact_sha256
+        assert published.result["source"]["id"] == str(second.artifact_id)
+
+        lane.db.add(
+            TaskStepAttempt(
+                task_id=task.id,
+                run_id=lane.run.id,
+                plan_revision=1,
+                step_id="analysis",
+                ordinal=2,
+                graph_version=6,
+                status="succeeded",
+                operation_id=published.operation_id,
+                source_version_id=second.id,
+            )
+        )
+        lane.db.commit()
+        lane.db.expire_all()
+        attempt = lane.db.query(TaskStepAttempt).filter_by(
+            task_id=task.id, operation_id=published.operation_id
+        ).one()
+        assert attempt.source_version_id == second.id
+        assert lane.db.get(SourceVersion, attempt.source_version_id).capture_state == "ready"
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.asyncio
+async def test_v6_replay_reuses_source_ref_no_new_version(monkeypatch, tmp_path):
+    from src.openship.execution.gateway import ToolGateway
+    from src.openship.providers.control import InvocationControl
+    from src.openship.sandboxes.source_versions import (
+        SourceVersion,
+        capture_source_version,
+    )
+
+    lane, provider, task, python_ref, input_ref = _v6_python_lane(monkeypatch, tmp_path)
+    try:
+        initial = b"print('analysis v1')\n"
+        first = _seed_analysis_v1(lane, task, initial)
+        repaired = b"print('analysis v2 repaired')\n"
+        arguments = _v6_route_arguments(input_ref, repaired)
+        task_step_context = _v6_task_step_context(task)
+        published = await ToolGateway(lane.session_factory).execute_tool(
+            claim=lane.claim,
+            context=lane.context(),
+            logical_call_id="model:1:call:2",
+            ref=python_ref,
+            arguments=arguments,
+            inputs=(),
+            task_step_context=task_step_context,
+            control=InvocationControl(),
+        )
+        assert published.status == "succeeded", published.error
+        assert len(provider.commands) == 1
+        lane.db.expire_all()
+        allocated = lane.db.query(SourceVersion).filter_by(
+            originating_operation_id=published.operation_id
+        ).one()
+        assert allocated.version == 2 and allocated.capture_state == "ready"
+
+        replay = await ToolGateway(lane.session_factory).execute_tool(
+            claim=lane.claim,
+            context=lane.context(),
+            logical_call_id="model:1:call:2",
+            ref=python_ref,
+            arguments=arguments,
+            inputs=(),
+            task_step_context=task_step_context,
+            control=InvocationControl(),
+        )
+        assert replay == published
+        assert replay.result["source"]["id"] == str(allocated.artifact_id)
+        assert len(provider.commands) == 1, "authorized replay never re-dispatches"
+
+        # Replay of the still-open capture re-derives the same durable
+        # reference through capture's existing-row branch.
+        again = capture_source_version(
+            lane.context(),
+            lane.claim,
+            operation_id=first.originating_operation_id,
+            task_id=task.id,
+            step_id="analysis",
+            source=initial,
+            parent_source_id=first.parent_source_id,
+            reason_digest=first.reason_digest,
+        )
+        assert again == first
+        assert again.source_id == first.source_id
+        assert again.artifact.id == first.artifact.id
+        assert again.version == first.version == 1
+        lane.db.expire_all()
+        assert lane.db.query(SourceVersion).filter_by(
+            originating_operation_id=first.originating_operation_id
+        ).count() == 1, "authorized replay adds no phantom version"
+        assert lane.db.query(SourceVersion).filter_by(
+            originating_operation_id=published.operation_id
+        ).count() == 1, "the dispatched operation still owns exactly one version"
+        assert lane.db.query(SourceVersion).filter_by(
+            task_id=task.id, step_id="analysis"
+        ).count() == 2, "the step series still has exactly two durable versions"
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.asyncio
+async def test_v6_interrupted_capture_blocks_dispatch(monkeypatch, tmp_path):
+    from src.openship.artifacts.filesystem import ArtifactStorageError
+    from src.openship.artifacts.models import Artifact
+    from src.openship.execution.gateway import ToolGateway
+    from src.openship.providers.control import InvocationControl
+    from src.openship.sandboxes.source_versions import SourceVersion
+
+    lane, provider, task, python_ref, input_ref = _v6_python_lane(monkeypatch, tmp_path)
+    try:
+        real_store = lane.store
+
+        class InterruptedStore:
+            def __getattr__(self, name):
+                return getattr(real_store, name)
+
+            def stage(self, *args, **kwargs):
+                raise ArtifactStorageError("injected capture interruption")
+
+        lane.store = InterruptedStore()
+        repaired = b"print('never dispatched')\n"
+        result = await ToolGateway(lane.session_factory).execute_tool(
+            claim=lane.claim,
+            context=lane.context(),
+            logical_call_id="model:1:call:2",
+            ref=python_ref,
+            arguments=_v6_route_arguments(input_ref, repaired),
+            inputs=(),
+            task_step_context=_v6_task_step_context(task),
+            control=InvocationControl(),
+        )
+        assert result.status != "succeeded", "storage-blocked capture never succeeds"
+        assert not provider.commands, "missing bytes are never handed to the sandbox"
+        lane.db.expire_all()
+        pending = lane.db.query(SourceVersion).filter_by(
+            originating_operation_id=result.operation_id
+        ).all()
+        assert len(pending) == 1, "the interrupted allocation stays reconcilable"
+        row = pending[0]
+        assert row.capture_state == "capturing"
+        assert row.version == 1
+        assert row.parent_source_id is None
+        assert row.source_sha256 == hashlib.sha256(repaired).hexdigest()
+        assert (
+            row.artifact_id,
+            row.artifact_sha256,
+            row.artifact_size_bytes,
+            row.artifact_media_type,
+        ) == (None, None, None, None)
+        assert lane.db.query(Artifact).filter_by(
+            originating_operation_id=result.operation_id, status="ready"
+        ).count() == 0, "no ready bytes after the interrupted capture"
+        assert not list(
+            real_store.root.rglob(".staging/*/content")
+        ), "interrupted staging is reconciled away"
     finally:
         lane.db.close()

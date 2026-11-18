@@ -18,7 +18,11 @@ from src.openship.artifacts.service import (
     release_artifact_reservation,
     reserve_artifact,
 )
-from src.openship.capabilities.contracts import OperationInputPin, canonical_json
+from src.openship.capabilities.contracts import (
+    OperationInputPin,
+    canonical_digest,
+    canonical_json,
+)
 from src.openship.execution.admission import require_live_claim
 from src.openship.execution.models import ToolOperation
 from src.openship.providers.errors import ProviderError
@@ -36,6 +40,11 @@ from src.openship.sandboxes.reports import (
     PythonToolFailure,
     bind_python_execution_report,
     observe_python_process,
+)
+from src.openship.sandboxes.source_versions import (
+    SourceVersion,
+    SourceVersionRef,
+    capture_source_version,
 )
 
 
@@ -458,6 +467,78 @@ def capture_python_source(
         raise
 
 
+def _source_lineage_parent(
+    context, operation_id: UUID, *, task_id: UUID, step_id: str
+) -> UUID | None:
+    """Durable parent for one operation's source lineage, stable across replay.
+
+    Reads the committed lineage in one short read-only transaction: an existing
+    row for this operation pins its own parent so a retry reconciles
+    identically, otherwise the latest same-(task, step) version is the only
+    parent the reviewed capture accepts.
+    """
+    with context.session_factory() as db:
+        existing = (
+            db.query(SourceVersion)
+            .filter_by(originating_operation_id=operation_id)
+            .first()
+        )
+        if existing is not None:
+            return existing.parent_source_id
+        latest = (
+            db.query(SourceVersion)
+            .filter_by(task_id=task_id, step_id=step_id)
+            .order_by(SourceVersion.version.desc())
+            .first()
+        )
+        return latest.id if latest is not None else None
+
+
+def _source_lineage_reason_digest(identity: dict) -> str:
+    """Why one operation captured its source: the task call it belongs to."""
+    return canonical_digest(
+        {
+            "task_id": str(identity["task_id"]),
+            "plan_revision_id": str(identity["plan_revision_id"]),
+            "step_id": identity["step_id"],
+            "attempt": identity["attempt"],
+        }
+    )
+
+
+def capture_v6_python_source(
+    invocation, claim, source: bytes, identity: dict
+) -> SourceVersionRef:
+    """Capture one task-bound Python source before any sandbox dispatch.
+
+    Reuses the reviewed lineage machinery (claim locks, pending-row allocation
+    and artifact publication stay inside its own short transactions): the
+    returned reference carries the durable series, parent and reason, and the
+    program the sandbox runs is exactly the artifact that reference names.
+    """
+    try:
+        return capture_source_version(
+            invocation,
+            claim,
+            operation_id=invocation.operation_id,
+            task_id=identity["task_id"],
+            step_id=identity["step_id"],
+            source=source,
+            parent_source_id=_source_lineage_parent(
+                invocation,
+                invocation.operation_id,
+                task_id=identity["task_id"],
+                step_id=identity["step_id"],
+            ),
+            reason_digest=_source_lineage_reason_digest(identity),
+        )
+    except ValueError:
+        raise ProviderError(
+            "invalid_response",
+            safe_message="Python source lineage does not match this task call.",
+        ) from None
+
+
 async def python_execute(
     arguments: PythonArguments, invocation, control
 ) -> PythonObservation:
@@ -532,10 +613,19 @@ async def python_execute(
                 safe_message="This execution version does not select a sandbox profile.",
             )
         requirements = sandbox_tool.runtime_requirements()
+    lineage: SourceVersionRef | None = None
     if arguments.source is not None:
-        source = capture_python_source(
-            invocation, claim, invocation.operation_id, arguments.source.encode("utf-8")
-        )
+        source_bytes = arguments.source.encode("utf-8")
+        identity = python_task_identity(invocation, claim) if v6_boundary else {}
+        if identity:
+            # Production capture allocates the durable source version for this
+            # exact operation before the sandbox ever sees the program.
+            lineage = capture_v6_python_source(invocation, claim, source_bytes, identity)
+            source = lineage.artifact
+        else:
+            source = capture_python_source(
+                invocation, claim, invocation.operation_id, source_bytes
+            )
     else:
         source = by_id.get(arguments.source_id)
         if source is None:
@@ -607,9 +697,13 @@ async def python_execute(
         # the backend-bound typed failure report at this boundary instead of
         # collapsing every known failure to a provider-availability error.
         if v6_boundary:
-            consume_python_process_result(
-                request, result, **python_task_identity(invocation, claim)
-            )
+            try:
+                consume_python_process_result(
+                    request, result, **python_task_identity(invocation, claim)
+                )
+            except PythonToolFailure as failure:
+                failure.source = lineage
+                raise
         elif (
             result.exit_code != 0
             or result.infrastructure_error is not None
