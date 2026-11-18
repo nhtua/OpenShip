@@ -150,7 +150,16 @@ def project_operation(db: Session, operation) -> OperationSummary:
         code = operation.error_code
         if code not in _ERROR_MESSAGES:
             code = "execution_interrupted"
-        error = ToolFailure(code=code, message=_ERROR_MESSAGES[code])
+        message = _ERROR_MESSAGES[code]
+        if operation.capability_id == "python_execute" and operation.result_json:
+            from src.openship.execution.python_publication import (
+                failed_python_publication,
+            )
+
+            decoded = failed_python_publication(operation.result_json)
+            if decoded is not None:
+                result, message = decoded
+        error = ToolFailure(code=code, message=message)
 
     attempts = tuple(
         tool_attempt_summary(attempt)

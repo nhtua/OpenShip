@@ -192,3 +192,242 @@ def test_invalid_input_errors_do_not_expose_payload_or_chain(payload):
 def test_decoder_rejects_malformed_or_unknown_report(payload):
     with pytest.raises(ValueError):
         decode_python_report(payload)
+
+
+_V6_FAILURE_SOURCE = b"values['temperature']\n"
+
+_V6_FAILURE_STDERR = (
+    "Traceback (most recent call last):\n"
+    "  File \"main.py\", line 7, in <module>\n"
+    "KeyError: 'temperature'\n"
+)
+
+
+def _v6_failure_stream():
+    return (
+        json.dumps({"type": "stderr", "text": _V6_FAILURE_STDERR})
+        + "\n"
+        + json.dumps({"type": "execution_complete", "exit_code": 1})
+        + "\n"
+    ).encode()
+
+
+async def _v6_publish_failure(monkeypatch, tmp_path):
+    """Run the task-bound v6 lane once against a failing program."""
+    import httpx
+
+    from src.openship.execution.gateway import ToolGateway
+    from src.openship.providers.control import InvocationControl
+    from tests.test_python_source_versions import (
+        _v6_python_lane,
+        _v6_route_arguments,
+        _v6_task_step_context,
+    )
+
+    lane, provider, task, python_ref, input_ref = _v6_python_lane(monkeypatch, tmp_path)
+    provider.command_response = lambda _body: httpx.Response(200, content=_v6_failure_stream())
+    arguments = _v6_route_arguments(input_ref, _V6_FAILURE_SOURCE)
+    published = await ToolGateway(lane.session_factory).execute_tool(
+        claim=lane.claim,
+        context=lane.context(),
+        logical_call_id="model:1:call:1",
+        ref=python_ref,
+        arguments=arguments,
+        inputs=(),
+        task_step_context=_v6_task_step_context(task),
+        control=InvocationControl(),
+    )
+    return lane, provider, published, task, python_ref, arguments
+
+
+@pytest.mark.asyncio
+async def test_failed_report_survives_publication_replay_and_reload(monkeypatch, tmp_path):
+    import hashlib
+
+    from src.openship.execution.gateway import ToolGateway
+    from src.openship.execution.models import ToolOperation
+    from src.openship.execution.publication import project_published_result
+    from src.openship.execution.python_publication import decode_failed_python_result
+    from src.openship.providers.control import InvocationControl
+    from src.openship.runs.models import Event
+    from tests.test_python_source_versions import _v6_task_step_context
+
+    lane, provider, published, task, python_ref, arguments = await _v6_publish_failure(monkeypatch, tmp_path)
+    try:
+        assert published.status == "failed", published.error
+        assert published.error.code == "python_exception"
+        assert published.result["outcome"] == "python_exception"
+        assert published.result["exit_code"] == 1
+        assert published.result["completion_observed"] is True
+        assert published.result["step_id"] == "analysis"
+        assert published.result["attempt"] == 1
+        assert published.result["diagnostic_excerpt"] == _V6_FAILURE_STDERR
+        assert published.result["exception_type"] == "KeyError"
+        assert published.result["report_digest"] == published.result["diagnostic_digest"]
+
+        lane.db.expire_all()
+        operation = lane.db.get(ToolOperation, published.operation_id)
+        assert operation.status == "failed"
+        assert operation.error_code == "python_exception"
+        assert operation.result_digest == hashlib.sha256(
+            operation.result_json.encode("utf-8")
+        ).hexdigest()
+        ledger = decode_failed_python_result(operation.result_json)
+        assert ledger == json.loads(json.dumps(published.result))
+
+        replay = await ToolGateway(lane.session_factory).execute_tool(
+            claim=lane.claim,
+            context=lane.context(),
+            logical_call_id="model:1:call:1",
+            ref=python_ref,
+            arguments=arguments,
+            inputs=(),
+            task_step_context=_v6_task_step_context(task),
+            control=InvocationControl(),
+        )
+        assert len(provider.commands) == 1, "the failed dispatch is never repeated"
+        assert replay.status == "failed"
+        assert replay.error == published.error
+        assert decode_failed_python_result(
+            json.dumps(replay.result)
+        ) == ledger
+
+        lane.db.expire_all()
+        reloaded = project_published_result(
+            lane.db, lane.db.get(ToolOperation, published.operation_id)
+        )
+        assert reloaded.status == "failed"
+        assert reloaded.error == published.error
+        assert decode_failed_python_result(json.dumps(reloaded.result)) == ledger
+
+        failure_events = (
+            lane.db.query(Event)
+            .filter(Event.run_id == lane.run.id, Event.type == "tool.failed")
+            .all()
+        )
+        assert len(failure_events) == 1
+        payload = json.loads(failure_events[0].payload)
+        assert payload["outcome"] == "python_exception"
+        assert payload["error_code"] == "python_exception"
+        assert payload["exit_code"] == 1
+        assert payload["source_digest"] == ledger["source_digest"]
+        assert payload["result_digest"] == operation.result_digest
+        assert payload["diagnostic_excerpt"] == _V6_FAILURE_STDERR
+        assert payload["report_digest"] == ledger["report_digest"]
+        assert payload["evidence_refs"] == ledger["evidence_refs"]
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_outputs_are_not_accepted_deliverables(monkeypatch, tmp_path):
+    from src.openship.artifacts.models import Artifact
+    from src.openship.execution.gateway import ToolGateway
+    from src.openship.execution.models import ToolOperation
+    from src.openship.execution.publication import project_published_result
+    from src.openship.providers.control import InvocationControl
+    from src.openship.runs.tasks.models import TaskStepAttempt
+    from tests.test_python_source_versions import _v6_task_step_context
+
+    lane, _provider, published, task, python_ref, arguments = await _v6_publish_failure(monkeypatch, tmp_path)
+    try:
+        assert published.status == "failed", published.error
+        assert published.artifacts == (), "a failed report is not an accepted output"
+
+        reports = (
+            lane.db.query(Artifact)
+            .filter(
+                Artifact.originating_operation_id == published.operation_id,
+                Artifact.display_name.like("python-report-%"),
+            )
+            .all()
+        )
+        assert len(reports) == 1, "the failed report stays retained evidence"
+        (report,) = reports
+        assert report.status == "ready"
+        assert report.kind == "upload"
+        assert report.media_type == "application/json"
+        assert report.display_name.startswith("python-report-")
+        assert report.display_name.endswith(".json")
+        assert report.sha256 == published.result["report_digest"]
+        assert published.result["evidence_refs"] == [
+            f"artifact:{report.id}:{report.sha256}",
+        ]
+
+        lane.db.expire_all()
+        operation = lane.db.get(ToolOperation, published.operation_id)
+        assert operation.status == "failed"
+        assert json.loads(operation.output_artifact_ids) == [], "no accepted deliverables"
+
+        attempts = (
+            lane.db.query(TaskStepAttempt)
+            .filter(TaskStepAttempt.operation_id == published.operation_id)
+            .all()
+        )
+        assert len(attempts) == 1
+        (step_attempt,) = attempts
+        assert step_attempt.status == "failed"
+        assert step_attempt.diagnostic_artifact_id == report.id
+        assert step_attempt.diagnostic_digest == report.sha256
+
+        replay = await ToolGateway(lane.session_factory).execute_tool(
+            claim=lane.claim,
+            context=lane.context(),
+            logical_call_id="model:1:call:1",
+            ref=python_ref,
+            arguments=arguments,
+            inputs=(),
+            task_step_context=_v6_task_step_context(task),
+            control=InvocationControl(),
+        )
+        assert replay.status == "failed"
+        assert replay.artifacts == ()
+
+        reloaded = project_published_result(
+            lane.db, lane.db.get(ToolOperation, published.operation_id)
+        )
+        assert reloaded.status == "failed"
+        assert reloaded.artifacts == ()
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_tool_message_contains_actionable_diagnostic(monkeypatch, tmp_path):
+    from src.openship.execution.gateway import ToolGateway
+    from src.openship.execution.models import ToolOperation
+    from src.openship.execution.publication import project_published_result
+    from src.openship.providers.control import InvocationControl
+    from tests.test_python_source_versions import _v6_task_step_context
+
+    lane, _provider, published, task, python_ref, arguments = await _v6_publish_failure(monkeypatch, tmp_path)
+    try:
+        assert published.error is not None
+        assert published.error.code == "python_exception"
+        message = published.error.message
+        assert "KeyError" in message, "the typed failure names the exception"
+        assert "'temperature'" in message, "and the failing lookup key"
+        assert published.result["source_artifact_id"] in message, "with a source artifact ref"
+        assert "unavailable" not in message, "never the generic provider copy"
+
+        replay = await ToolGateway(lane.session_factory).execute_tool(
+            claim=lane.claim,
+            context=lane.context(),
+            logical_call_id="model:1:call:1",
+            ref=python_ref,
+            arguments=arguments,
+            inputs=(),
+            task_step_context=_v6_task_step_context(task),
+            control=InvocationControl(),
+        )
+        assert replay.status == "failed"
+        assert replay.error == published.error
+        assert replay.error.message == message
+
+        reloaded = project_published_result(
+            lane.db, lane.db.get(ToolOperation, published.operation_id)
+        )
+        assert reloaded.status == "failed"
+        assert reloaded.error.message == message
+    finally:
+        lane.db.close()

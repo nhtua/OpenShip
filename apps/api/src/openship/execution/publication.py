@@ -60,6 +60,9 @@ _ERROR_MESSAGES = {
     "quota_exhausted": "The search service account has exhausted its configured quota.",
     "provider_timeout": "The search service did not respond within the allowed time.",
     "provider_unavailable": "The service this step depends on is temporarily unavailable.",
+    "python_exception": "The Python program ended with an unhandled exception.",
+    "python_process_failed": "The Python program exited with a failure status.",
+    "python_output_invalid": "The Python program completed but its declared outputs were invalid.",
     "aws_unavailable": "The AWS service is temporarily unavailable.",
     "aws_account_mismatch": "The AWS role belongs to a different account than the Connector.",
     "aws_identity_mismatch": "The AWS role identity does not match the Connector.",
@@ -668,14 +671,25 @@ def project_published_result(
             if operation.error_code in _ERROR_MESSAGES
             else "execution_interrupted"
         )
+        message = _ERROR_MESSAGES[code]
+        result = None
+        if operation.capability_id == "python_execute" and operation.result_json:
+            from .python_publication import failed_python_publication
+
+            decoded = failed_python_publication(operation.result_json)
+            if decoded is not None:
+                result, message = decoded
+        elif (
+            operation.capability_id == "sandbox_analysis" and operation.result_json
+        ):
+            result = get_tool_definition_by_id(
+                operation.capability_id
+            ).validate_public_result(json.loads(operation.result_json))
         return PublishedToolResult(
             operation_id=operation.id,
             status=operation.status,
-            result=(
-                get_tool_definition_by_id(operation.capability_id).validate_public_result(json.loads(operation.result_json))
-                if operation.capability_id == "sandbox_analysis" and operation.result_json else None
-            ),
-            error=ToolFailure(code=code, message=_ERROR_MESSAGES[code]),
+            result=result,
+            error=ToolFailure(code=code, message=message),
         )
     raise HTTPException(
         status_code=409,
