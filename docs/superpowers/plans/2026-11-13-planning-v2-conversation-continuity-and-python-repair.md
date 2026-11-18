@@ -277,7 +277,55 @@ def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None: ...
 Guard hardening through `d9e1d7e` is scoped-review accepted; actual reused-task
 integration, durable pins, workspace-to-staging and PostgreSQL acceptance remain
 open. The sub-plan tracks these separately and does not require a replacement
-planner or validator.
+planner or validator. Sub-plan units 8A/8A2, 8B, 8C/8D consolidation, 8D1 and
+8E-Q1…Q3C are qualification-accepted through `3027c8b`; 8E-Q4 (task-graph
+refusal projection) is ACCEPTED at `13b9786` on Terra's round-5 verdict at the
+authorized maintained-catch-surface boundary, with the coordinator's independent
+lanes on that tree reproducing every gate (chain 16/0, authority 40/0, focused
+331/0 with the endpoint, credential-free full lane 2,623 passed / 0 failed). 8E-Q5 is in
+round 5: its four rounds landed `b85ee7c`→`8a041d2`→`8955f98`→`42d754d` (test-only, the guard
+never changed; the accepted new module `tests/test_task_input_deployed_engine.py` classifies the
+deployed engine shape, demonstrates the shared-cache dirty-read hazard with its OR operands
+isolated, and refuses exhausted-`QueuePool` acquisition with nothing persisted), Terra's round-4
+verdict was NOT YET ACCEPTED on one report-wording item, and 8E-Q5 is now **ACCEPTED at `d0cbd24`**
+on Terra's round-5 verdict (no remaining source or report-content blocker) plus my lanes on that tree
+reproducing every floor (chain 16/0, PostgreSQL authority 40/0, focused 331/0 with the endpoint,
+deployed-engine trio 17/0, credential-free full lane 2,631 passed / 0 failed). Still open:
+8E-Q6 is **ACCEPTED at `8353541`** (two rounds: `b895bf6` then the closures round; test-only — the new
+`tests/test_task_input_public_binding_saturation.py` proves the acquisition-timeout conversion at the
+maintained public entries under a genuinely exhausted `QueuePool`, the call record `TaskRecord.call_bindings_json`
+is unchanged across the refusal, and the accepted `"pool capacity"` phrase pin coexists with the source-derived
+detail equality; production diff 0 bytes), 8E-Q7 (real connector-credential lookup from a bound
+consumer step) is re-dispatched under a coordinator boundary contract after a declined round: bound-input
+consumption is `python_execute`-only (`admission.py:347-400`, manifest `schema_version: 1` with
+`credential_binding_ref: None`) while the broker branch needs `schema_version in (2,3)` + `connector_kinds`
+(`gateway.py:254-255`), so the bound-consumer→broker conjunction is an ABSENT PATH in maintained code; the
+authorized qualification is to prove which upstream gate fires for the bound consumer (broker never
+constructed) plus the denial family at the furthest maintained call site that does reach the broker
+(Luna session `ses_e153443feffeUp90bnTYk6hJaq`), which landed round 2 at `c03ed4d` (the bound
+`python_execute` consumer now really consumes the persisted binding — staged bytes and durable pin verified —
+with zero broker constructions; credential-state and RED labelling closed); Terra's round-2 verdict found NO
+code or report correction left and my lanes reproduced every floor, so 8E-Q7 is **ACCEPTED at `c03ed4d`** and
+**8E overall is CLOSED at `c03ed4d`** (Q1–Q7 all qualified; branch floors now: chain 16/0, authority 40/0,
+focused 331/0 with endpoint, connectors+Q6 group 161/0, credential-free full lane 2,647 passed / 0 failed);
+8F rounds 1-2 landed WITHOUT ATTEMPT on the compiled fixture; the coordinator VERIFIED a compiled-v6 recipe in a
+scratch worktree (baseline journey `1 passed in 6.32s`, three compiled refusals `3 passed in 9.93s`; recipe saved in
+the 8F brief + `recipe/` artifacts; branch untouched). Round 3 landed `e68eae7` (items 1+2 on the recipe; Terra NOT
+ACCEPTED: payload fieldwise vs equality + reload ROW-ID), round 4 landed `d10fdf7` closing both (Terra NOT ACCEPTED
+again: the expected payload `model` block must derive from the DURABLE `run.model_configuration` snapshot, not the
+in-memory profile); round 5 is AUTHORIZED for exactly that durable-snapshot derivation. Parent Task 8 stays open
+until 8F passes with Terra's ACCEPTED verdict PLUS coordinator-reproduced floors (chain 16/0, authority 40/0,
+focused 13-module endpoint set ≥331+new, connectors+Q6 group ≥161/0, credential-free full lane ≥2,647 passed /
+2 skipped / 0 failed run LAST) on the final head. **8F round 6 landed `283a91f` (scope: module + report only, production
+byte-identical to `c03ed4d`); Qwen own-model scoped re-review ACCEPTED (both round-5 Importants ADDRESSED: full primary
+pin incl. label/endpoint; `_expected_model_summary` mirrors production `actual_model`/`serving_destination_label`
+precedence exactly) and coordinator reproduced ALL floors at `283a91f` (chain 16/0, authority 40/0, group 161/0,
+focused+new 336/0 clean, credential-free full lane LAST 2,648 passed / 2 skipped / 0 failed) — parent Task 8 CLOSED at
+`283a91f`, with items 3+4 (composition lines, broader gate-off qualification) carried as recorded deferrals.**
+the three compiled chat-v6 binding refusals (`task_input_workspace_read_required`/`_ambiguous`/`_changed` at
+the compiled surface) as a mandatory requirement plus the recorded fixture diagnostics, the three compiled
+chat-v6 refusals as a mandatory carried requirement of 8F, then 8F's
+composed journey. Parent Task 8 stays open until 8F passes.
 
 **Dependencies:** 2, 5–7. **Deliverable:** earlier files are genuinely stageable without inheriting producer authority.
 

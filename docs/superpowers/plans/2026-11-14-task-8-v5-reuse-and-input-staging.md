@@ -12,7 +12,7 @@
 
 **Parent:** [Planning V2 Task 8](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md#task-8-admit-exact-earlier-conversation-files-as-task-inputs).
 
-**Status:** User approved execution on 2026-11-14; implementation in progress.
+**Status:** User approved execution on 2026-11-14; all units 8A–8F CLOSED at `283a91f` (recorded deferrals carried); whole-branch review CLEAN with its fix wave landed at `5e14729` (credential redaction + 039/043 downgrade guards; all floors reproduced at head: credential-free full lane 2,656 passed / 2 skipped / 0 failed).
 
 ## Global Constraints
 
@@ -39,8 +39,131 @@
 | 8B Persist complete input authority | Complete through implementation report | Reloaded exact plan/session/artifact pins; migration 045 and populated legacy-row safety test |
 | 8C Connect committed workspace reads to bindings | Not started | Actual workspace operation produces current task input |
 | 8D Dispatch and stage pinned bindings | Not started | Actual gateway-to-preparation path; admitted limits preserved, never widened |
-| 8E Qualify concurrency and transaction ownership | Not started | Safe real PostgreSQL race tests |
-| 8F End-to-end Task 8 acceptance | Not started | Workspace → binding → gateway → staged bytes/reload, independently reviewed |
+| 8E Qualify concurrency and transaction ownership | Q1/Q2/Q3A/Q3B/Q3C accepted through `d59fb22` (Q3C lease evidence re-anchored at `3027c8b`); 8E-Q4 **ACCEPTED at `13b9786`** (Terra round 5; the coordinator's independent lanes on that tree reproduced every gate — chain 16/0, authority 40/0, focused 331/0 with the endpoint, credential-free full lane 2,623 passed / 2 skipped / 0 failed); 8E-Q5 landed `b85ee7c` (test-only: new `tests/test_task_input_deployed_engine.py` + report, guard
+unchanged), **Terra round 1 NOT ACCEPTED** — the message assertion accepts any branch of the
+`task_input_committed_read_unavailable` set instead of the per-branch copy, and the shared-cache case
+sets `read_uncommitted=1` on the caller so it never demonstrates the dirty-reader hazard; round 2 must
+pin per-branch source-derived messages, split the shared-cache claims into hazard / precise refusal /
+selected-reader isolation with identity assertions, and keep the precise NullPool boundary
+(blanket rejection ruled wrong: file-backed `NullPool` gives distinct DBAPI connections over one file,
+and the accepted `..._provide_committed_only_view[NullPool]` regression requires that safe case).
+Coordinator lanes on `b85ee7c` reproduced every gate (chain 16/0, authority 40/0, focused 331/0 with
+the endpoint, credential-free full lane `2 skipped, 2627 passed` / 0 failed — the four new cases plus
+the 2,623 baseline), so the measurement gate holds and only Terra's evidence precision blocks; 8E-Q5
+round 2 landed `8a041d2` (test-only: 6-case module with per-branch source-derived message equality,
+identity assertions, and a direct shared-cache dirty-read hazard demonstration; guard unchanged), Terra
+round 2 **NOT ACCEPTED** (the site matcher collapses duplicate `_refused` sites into one dict slot and
+matches branch contexts by substring, so an `if`-body key also matches its `else`; the report claims a
+post-rollback state the test never asserts, attributes the refusal to the shared-cache URL while the
+guard's OR at `inputs.py:143-152` also fires on this fixture's empty main-file entry, and titles a
+pre-format lane as final-tree). The hazard demonstration, the safe-file `NullPool` boundary and
+non-widening were accepted. Round-3 contract (structural exact-equality site matching with loud inline
+self-checks, report accuracy, single full lane LAST after formatting) recorded in the brief; Q6/Q7
+briefs ready. Coordinator lanes at the round-2 head reproduced every gate (chain 16/0, authority
+40/0, focused 331/0 with the endpoint, new-module trio 15/0, credential-free full lane
+`2 skipped, 2629 passed` / 0 failed), so only the two evidence findings blocked; 8E-Q5 round 3
+(matcher rework + report accuracy, lane LAST after formatting) dispatched, Q6/Q7 briefs ready. 8E-Q5
+round 3 landed `8955f98` (still test-only: production diff from `13b9786` is 0 bytes, 8-case module):
+the matcher is now structural — contexts are `(kind, unparsed test, body|else)` tuples restored
+without in-place mutation, sites are a list so duplicates survive, matching is exact tuple equality and
+exactly-one is asserted; inline self-checks prove body-vs-else separation, duplicate preservation and
+loud zero/two-match failure, and the four real branch keys are pinned against the live guard. The
+shared-cache case isolates the guard's OR operands (evidence main-file asserted `""` AND
+`cache=shared` triggered; `mode` 0 and `creator_known` did not) and now asserts post-rollback emptiness,
+so the report's rollback statement is substantiated; the identity case is labelled a customized
+non-deployed creator. Fast checks on the final tree pass (`ruff check`, `ruff format --check` already
+formatted, `git diff --check` clean). Terra round 3 **NOT ACCEPTED** on one report claim only —
+`task-8E-Q5-report.md:24-28` says the round-2 lookup used tuple membership by equality and that the
+body/else false match "was not reproduced", but the coordinator read the round-2 source
+(`git show 8a041d2:apps/api/tests/test_task_input_deployed_engine.py`, `_guard_message:74-90`): the
+lookup was `any(all(part in context for part in branch_context) for context in contexts)`, i.e.
+substring containment, and the else marker came from `self.context[-1] += ":else"`, so `"if:flag"` is
+contained in `"if:flag:else"`. Matcher soundness, the shared-cache case, labelling and non-widening all
+PASSED. Round 4 authorized as REPORT-ONLY: quote the real expression, keep the duplicate-collapse text
+as observed, reproduce the conflation concretely in a temporary worktree at `8a041d2` (or label it a
+latent ambiguity), and state plainly that no conflation was ever observed in the real guard because none
+of its four sites sits in an `if` with an `else`. Round 4 landed `42d754d` (report only; production and
+all test files byte-identical to `13b9786`/`8955f98`), reproducing the conflation in a temporary worktree
+at `8a041d2` with observed failure text; Terra round 4 **NOT YET ACCEPTED** on one report-wording item
+only — it never states that the else marker came from the in-place list-element update
+`self.context[-1] += ":else"` (round-2 source `apps/api/tests/test_task_input_deployed_engine.py:51`
+inside `visit_If` at `:46-54`), which is why a body-key part is substring-contained in `"if:flag:else"`.
+Terra otherwise passed matcher correction, observed-vs-reasoned accounting, the rest of the report,
+non-widening and the unit brief. Round 5 authorized as report-only with exactly that sentence;
+coordinator lanes on `42d754d` reproduced every gate (chain 16/0, authority 40/0, focused 331/0 with
+the endpoint, trio 17/0, credential-free full lane `2 skipped, 2631 passed` / 0 failed). 8E-Q5 round 5
+landed `d0cbd24` (the report alone: it quotes `self.context[-1] += ":else"` at
+`8a041d2:apps/api/tests/test_task_input_deployed_engine.py:51` inside `visit_If` `:46-54` and says the
+same list element grew from `"if:flag"` to `"if:flag:else"`, so substring containment caused the false
+match; tests and production byte-identical to the accepted bases). Terra round 5 NOT ACCEPTED with
+**no remaining source or report-content blocker** — the only closure requirement is the coordinator's
+pending lanes meeting chain 16/0, authority 40/0, focused 331/0 with the endpoint, trio 17/0, new module
+alone green, credential-free full lane >=2,631 passed / 0 failed (Terra graded the report's stale H1
+"round 4" label a NON-BLOCKING nit, present since `42d754d` and affecting no product/guard/evidence
+claim). Coordinator lanes on `d0cbd24` reproduced every floor (chain 16/0, authority 40/0, focused 331/0
+with the endpoint, trio 17/0, new module alone 8/0, credential-free full lane `2 skipped, 2631 passed` /
+0 failed), so **8E-Q5 is ACCEPTED at `d0cbd24`** — the guard's verdict for the DEPLOYED SQLite engine shape
+is certified (safe file-backed `QueuePool`/`NullPool` pass with a committed-only evidence view; the shared-
+cache memory shape is refused with the dirty-read hazard demonstrated and its OR operands isolated;
+exhausted-`QueuePool` acquisition is refused with nothing persisted) and no production change was authorized.
+8E-Q6 landed `b895bf6` (test-only: new `tests/test_task_input_public_binding_saturation.py` + the accepted
+public-entry saturation case strengthened by source-derived detail equality and a `TaskStepAttempt` count-0;
+production diff 0 bytes), **Terra round 1 NOT ACCEPTED** — the brief's "no call record" was never asserted
+(the record is `TaskRecord.call_bindings_json`, `runs/tasks/models.py:105`), the landing replaced the accepted
+`"pool capacity"` phrase pin with detail equality only (ruled an unauthorized weakening of an accepted
+guarantee), and the report says SQLAlchemy "selected" `QueuePool` while the test requests
+`poolclass=QueuePool` and states no RED-first outcome. Saturation reach, non-vacuity, the `pool_size=2`
+contrast code and non-widening passed; round-2 contract recorded in the brief. Coordinator lanes at the round-1 head reproduced every floor (chain 16/0,
+authority 40/0, focused 331/0 with the endpoint, pool group 19/0, new module 2/0, credential-free full lane
+`2 skipped, 2633 passed` / 0 failed), so only the three evidence/accounting closures blocked; 8E-Q6 round 2
+dispatched (call-record assertion via `TaskRecord.call_bindings_json`, restore the accepted phrase pin
+alongside detail equality, honest RED-first account). 8E-Q6 round 2 landed `8353541` (call record pinned via `TaskRecord.call_bindings_json`
+before/after the refusal and in the fresh post-rollback session; the accepted case now keeps BOTH the detail
+equality and the restored `"pool capacity"` phrase pin plus the fresh-session `TaskStepAttempt` count-0;
+production still 0 bytes from `d0cbd24`). Terra round 2 **NOT ACCEPTED with NO code or report defect** — all
+content items passed (call record non-vacuous, accepted case repaired with both the equality and the phrase
+pin, timing measured on the public call only, report attributes `poolclass=QueuePool` and the timeout knob
+correctly with the first-run failures recorded as fixture/collection failures, non-widening with the
+`NullPool` regression intact); the only requirement left is my six lanes on `8353541`, which reproduced every floor (chain 16/0, authority
+40/0, focused 331/0 with the endpoint, group 19/0, new module 2/0, credential-free full lane `2 skipped,
+2633 passed` / 0 failed), so **8E-Q6 is ACCEPTED at `8353541`** — the acquisition-timeout conversion is
+certified at the maintained public entries under a genuinely exhausted `QueuePool`, the call record
+(`TaskRecord.call_bindings_json`) stays unchanged across the refusal, and the accepted `"pool capacity"`
+phrase pin coexists with the source-derived detail equality. 8E-Q7 round 1 DECLINED (analysis only, no commit); the coordinator verified its boundary claim against the
+tree — bound-input consumption is `python_execute`-only (`admission.py:347-400`, manifest `schema_version: 1`
+with `credential_binding_ref: None` at `catalog.py:612-635`) while the broker branch requires
+`schema_version in (2,3)` + `connector_kinds` (`gateway.py:254-255`, same guard at `:1176-1177`), so the
+bound-consumer→broker conjunction is an ABSENT PATH in maintained code, not an untested gap. The authorized
+qualification (written into the Q7 brief) is: prove which upstream gate fires for the bound consumer with the
+broker never constructed, prove the denial family at the furthest maintained call site that DOES reach the
+broker (a `schema_version` 2 search connector capability), and state the structural unreachability.
+8E-Q7 re-dispatched on that contract and LANDED `d5d954d` (test-only, 13-case module
+`tests/test_task_input_bound_consumer_connector_denials.py`: the bound-consumer case proves the broker is never
+constructed for a bound capability while the 7 real `SearchCredentialBroker` lookups prove the denial family at
+the maintained lookup and 5 injected-refusal cases prove the gateway projection preserves the closed code and
+maintained copy; production diff 0 bytes), **Terra round 1 NOT ACCEPTED** — the workspace-read case proves a
+binding PRESENT but not CONSUMED (round 2 must drive a bound `python_execute` consumer that really consumes it
+and assert zero broker constructions), the credential-state wording is imprecise (`CredentialVersion.state` is
+check-constrained to `active`/`revoked` at `connectors/models.py:137-139`, and the broker classifies revoked
+before the non-active fallback at `broker.py:87-96`), count-based durable-state claims need qualifying the
+asserted fields, and the recorded first-run failures must be labelled fixture/setup rather than behavioral RED.
+The structural unreachability, the 7 real broker lookups and the 5 projection cases passed. Coordinator lanes
+on `d5d954d` reproduced every gate (chain 16/0, PostgreSQL authority 40/0, focused 331/0 with the endpoint,
+new module alone 13/0, connectors+Q6 group 160/0, credential-free full lane `2 skipped, 2646 passed` / 0
+failed), raising the accepted credential-free full-lane floor to 2,646 passed / 0 failed; 8E-Q7 round 2 landed
+`c03ed4d` (the bound `python_execute` case really consumes the persisted binding — staged bytes observed and the
+durable pin verified — with zero broker constructions, and the report's credential-state account, field
+enumeration, and fixture/setup-only RED labels all closed), Terra round 2 and the final-head coordinator lanes
+in flight; acceptance floors: chain 16/0, authority 40/0, focused 331/0 with endpoint, new module 14/0,
+connectors+Q6 group >=160, credential-free full lane >=2,646 passed / 0 failed. Terra round 2 found **no code or report correction left**
+(consumption, broker boundary, credential-state account, field-qualified durable state, fixture/setup RED labels,
+wording, and non-widening all PASS; its sandbox-simulation qualification matches the report's existing phrasing)
+— 8E-Q7 is ACCEPTED at `c03ed4d` once my lanes confirm the floors above. **8E overall CLOSED at `c03ed4d`:** Q7
+lanes reproduced every floor (chain 16/0, authority 40/0, focused 331/0 with the endpoint, new module 14/0,
+connectors+Q6 group 161/0, credential-free full lane `2 skipped, 2647 passed` / 0 failed); 8F must still carry
+the three compiled chat-v6 binding refusals.
+8E-Q4's projection-contract qualification is accepted at the maintained catch surfaces only: compiled-v5 gateway dispatch at `task_graph.py:1174-1176` plus the binding wrapper `_bind_workspace_inputs_for_step`→`_project_gateway_refusal` at `task_graph.py:338-344`, with the CURRENT code→provider→copy→retryability mapping verified byte-for-byte against `SAFE_MESSAGES`, the split provider-hop/single-operation/staging inventories, and the verified v6 delegation chain (`dispatch.py:25` → `conversation_graph.py:251-253` → `sessions/runtime.py:33-38` → `worker.py:425-479` → `task_graph.py:1097-1104`). The three compiled chat-v6 binding refusals stay 8F's carried requirement. 8E overall **CLOSED at `c03ed4d`**: deployed SQLite classification (Q5) **ACCEPTED at `d0cbd24`**, public-binding saturation (Q6) **ACCEPTED at `8353541`**, connector-credential lookup (Q7) **ACCEPTED at `c03ed4d`** (Terra round 2 with no code/report correction + reproduced lanes: chain 16/0, authority 40/0, focused 331/0, new module 14/0, group 161/0, full lane 2,647 passed / 0 failed). Branch floors now: credential-free full lane 2,647 passed / 2 skipped / 0 failed, connectors+Q6 group 161/0 |
+| 8F End-to-end Task 8 acceptance | Round 2 LANDED WITHOUT ATTEMPT at `b994a3e` (module still only the gate-off test; second consecutive non-attempt); coordinator scratch recipe VERIFIED in a temporary worktree (created at `b994a3e`, removed; branch untouched): baseline journey `1 passed in 6.32s` + three compiled refusals `3 passed in 9.93s` with the observed six deltas over route B (profile plumbing, `artifact_ids` pin, `profile_id` omission in v6 tool-call args, seed ordering, admitted-`ExecutionConfigV6` producer publish, sandbox upload observer) — recipe now in the brief's "VERIFIED FIXTURE RECIPE" + `recipe/` artifacts; round 3 LANDED `e68eae7` (scope clean: module + report only; production 0 bytes vs `c03ed4d`; items 1+2 implemented, 3+4 deferred) — coordinator reproduced ALL floors at the head: chain 16/0, authority 40/0, connectors+Q6 group 161/0, accepted 13-module focused set 336/0 (= 331 baseline + new module's 5), credential-free full lane LAST 2,648 passed / 2 skipped / 0 failed (+1 correct: the lane's `-m "not postgres"` marker deselects the new module's four PostgreSQL variants); round 4 LANDED `d10fdf7` (payload equality + reload ROW-ID + verbatim report outputs; Terra Importants closed) — Terra re-review `ses_e147dd21dffedJWuqw4eFIxMQD` **NOT ACCEPTED**, ONE Important: the expected payload `model` block was derived from the IN-MEMORY fixture profile, not the DURABLE `run.model_configuration` snapshot (`runs/schemas.py:234-248` `_model_projection`) — round 5 LANDED `362adcc` (model block now derived from the DURABLE `run.model_configuration` snapshot + `ProviderAttempt` rows) — coordinator reproduced ALL floors at `362adcc` (chain 16/0, authority 40/0, group 161/0, focused+new 336/0 twice, credential-free full lane LAST 2,648 passed / 2 skipped / 0 failed); Terra round-5 review (route substituted to openrouter after two `openai` usage-limit errors) **NOT ACCEPTED**: 2 Important — (i) primary pin missing `label`/`endpoint` equality vs the fixture spec (echo risk), (ii) helper's `assert serving.actual_model` + primary-endpoint label substitution do not mirror production precedence (`_served_model` fallback walk; `serving.destination_label` always from the serving attempt) — round 6 DISPATCHED with exactly those two fixes; round 6 LANDED `283a91f` (scope clean: module + report only; production 0 bytes vs `c03ed4d`) — scoped Qwen own-model re-review `ses_e14309ad2ffegNifpOQZY8U1jH` **ACCEPTED** (both round-5 Importants ADDRESSED: primary pin full equality incl. label/endpoint; helper mirrors production `actual_model`/`serving_destination_label` precedence exactly) and coordinator reproduced ALL floors at `283a91f` (chain 16/0, authority 40/0, group 161/0, focused+new 336/0 clean, credential-free full lane LAST 2,648 passed / 2 skipped / 0 failed) — **8F CLOSED at `283a91f`** with items 3+4 carried DEFERRED/OPEN | Workspace → binding → gateway → staged bytes/reload + three compiled chat-v6 refusals (round 6 = two model-evidence wiring fixes; items 3+4 remain OPEN); round-5-head floors reproduced; **round-6-head floors REPRODUCED at `283a91f`** |
 
 ## Carried items
 
@@ -199,6 +322,7 @@ HTTP client with synthetic transport. Mock the external provider transport,
 not the internal authorization/publication boundary.
 
 - [ ] RED: assert an earlier committed conversation file is read, bound by the current real plan step, admitted and staged byte-for-byte. Reload fresh database sessions and prove the same binding. Repeat with a reused sandbox and with provider-confirmed sandbox expiry/recreation; neither case grants authority from leftover sandbox files.
+- [ ] RED (carried from 8E-Q4, coordinator-deferred): drive the COMPILED chat-v6 conversation graph end to end (gate monkeypatched True locally; `resolve_graph("chat", 6, ExecutionConfigV6)` → `build_conversation_graph` → answer node `invoke_task_lifecycle` at `runs/conversation_graph.py:251-253` → `runs/sessions/runtime.py:33-38` → a `task_turn` client that mirrors `runs/worker.py:425-479` nested `build_task_graph(...)`) so the step reaches the maintained binding authority at `runs/task_graph.py:1097-1104`. For each of `task_input_workspace_read_required` (published succeeded read with no linked succeeded attempt), `task_input_workspace_read_ambiguous` (two attempt-linked committed origins) and `task_input_workspace_read_changed` (committed reference changed after selection), assert the precise projected provider code with its `SAFE_MESSAGES` copy at the compiled surface, that the refusal's cause is the structured `HTTPException`, and honest durable state (pre-dispatch bindings and the call record may already exist at `task_graph.py:1083-1109`; no new `TaskInputBinding` for the consuming step, no step completion, step not executed). 8E-Q4 qualified the projection contract only at the maintained catch surfaces, so this journey-level coverage is 8F's obligation and must not be presented as already proven.
 - [ ] RED: assert missing/pruned/changed artifact bytes block only current work while history remains; same-name artifacts cannot alias; changed consumer policy/profile or foreign scope refuses; a committed operation reload does not redispatch. Assert gate-off refuses all new v6 task paths.
 - [ ] Run `uv run pytest -q tests/test_task8_end_to_end.py`; record RED and finish any missing integration without bypassing downstream safety gates.
 - [ ] GREEN: run all 8A–8F focused modules, current-behavior regressions and the safe PostgreSQL lane. Update or remove tests whose only requirement is obsolete-version compatibility, documenting why; preserve tests for authorization, evidence integrity and current behavior. Report every skip/failure and keep incomplete parent dependencies explicit.
