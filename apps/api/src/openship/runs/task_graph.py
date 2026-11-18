@@ -231,6 +231,15 @@ def _task_allowance_refusal(blocked: ValueError) -> ProviderError:
     the worker says it timed out with, never a fabricated success and never
     the uncertain outcome the recovery wait is for. Anything the ledger
     refuses for another reason is a configuration fault, not exhaustion.
+
+    The hard-cap branch is a completeness path for this ledger: the ceiling
+    that actually bounds a model request is owned by the run budget
+    (``runs/budget.py`` ``RunBudget.reserve_generation``, called by
+    ``providers/runner.py`` for every v6 model turn), which refuses the same
+    ``budget_exceeded`` code when a request reserves more output tokens than
+    the per-request limit or when the run's generation attempts run out. The
+    dispatch path charges steps, tool calls and model turns, so it reaches
+    this branch only if a future charge adds an output-token dimension.
     """
     text = str(blocked)
     for blocker, subject in (
@@ -252,6 +261,33 @@ def _task_allowance_refusal(blocked: ValueError) -> ProviderError:
         "configuration_error",
         safe_message="the task work allowance ledger is unavailable for this run.",
     )
+
+
+def _settle_attempt_charges(
+    invocation,
+    *,
+    task_id: uuid.UUID,
+    step_id: str,
+    attempt_ordinal: int,
+) -> dict[str, int]:
+    """Release one step attempt's dispatch charges exactly once.
+
+    The settlement owns its own short transaction: the ledger row lock never
+    spans a provider or sandbox call. The reservation row is the authority -
+    the first site that settles an attempt deletes its rows, so every other
+    site (the published-failure release beside the evidence chain, or a
+    refusal that ends the attempt) finds nothing left to release.
+    """
+    with invocation.session_factory() as db:
+        released = settle_dispatch_reservations(
+            db,
+            claim=invocation.claim,
+            task_id=task_id,
+            step_id=step_id,
+            attempt_ordinal=attempt_ordinal,
+        )
+        db.commit()
+        return released
 
 
 def _stage(invocation, state: TaskGraphState, execution) -> Any:
@@ -1155,15 +1191,12 @@ def build_task_graph(
             # this graph owns the release for work that completed without a
             # tool call, exactly as the dispatch node does after its result.
             if task_context is not None and task_context.task_id is not None:
-                with invocation.session_factory() as db:
-                    settle_dispatch_reservations(
-                        db,
-                        claim=invocation.claim,
-                        task_id=task_context.task_id,
-                        step_id=step_id,
-                        attempt_ordinal=attempt_ordinal,
-                    )
-                    db.commit()
+                _settle_attempt_charges(
+                    invocation,
+                    task_id=task_context.task_id,
+                    step_id=step_id,
+                    attempt_ordinal=attempt_ordinal,
+                )
             return {"cursor": cursor}
         call = result.tool_calls[0]
         if len(result.tool_calls) != 1 or call.name != draft.capability.id:
@@ -1256,6 +1289,23 @@ def build_task_graph(
                         charge=WorkCharge(tool_calls=1),
                     )
                 except ValueError as blocked:
+                    # The tool call was refused, so this attempt is over: the
+                    # model turn it already paid for is released here, once,
+                    # beside the refusal. The reservation row is the
+                    # authority, so the published-failure site releases the
+                    # same attempt as a no-op and the charge is never
+                    # released twice. A replay of this attempt cannot
+                    # re-charge it either: the step's call binding is
+                    # durable, so the step parks instead of charging again.
+                    db.rollback()
+                    settle_dispatch_reservations(
+                        db,
+                        claim=invocation.claim,
+                        task_id=task_context.task_id,
+                        step_id=step_id,
+                        attempt_ordinal=cursor["attempt"],
+                    )
+                    db.commit()
                     raise _task_allowance_refusal(blocked) from blocked
                 db.commit()
 
@@ -1329,15 +1379,12 @@ def build_task_graph(
         # whichever runs first. A published tool failure is a committed
         # outcome too - the diagnosis is durable - so its charges settle.
         if task_context is not None and task_context.task_id is not None:
-            with invocation.session_factory() as db:
-                settle_dispatch_reservations(
-                    db,
-                    claim=invocation.claim,
-                    task_id=task_context.task_id,
-                    step_id=step_id,
-                    attempt_ordinal=cursor["attempt"],
-                )
-                db.commit()
+            _settle_attempt_charges(
+                invocation,
+                task_id=task_context.task_id,
+                step_id=step_id,
+                attempt_ordinal=cursor["attempt"],
+            )
         cursor["result_json"] = published.model_dump_json()
         cursor["step_index"] = int(cursor.get("step_index", 0)) + 1
         return {"cursor": cursor}

@@ -396,11 +396,19 @@ def _allowance_json(value):
     return json.loads(value or "{}")
 
 
-def _v6_ledger(db, task_id):
-    """One reading of the durable ledger: settled counts, usage, open rows."""
+def _v6_ledger(db, task_id, run_id=None):
+    """One reading of the durable ledger: settled counts, usage, open rows.
+
+    The usage map holds the task-wide totals under their dimension names and
+    each run's settled totals under a namespaced key, so the flat reading
+    keeps only the dimension-keyed totals and the per-run reading is asked
+    for explicitly.
+    """
     from src.openship.runs.tasks.allowances import (
+        DIMENSIONS,
         TaskAllowanceRecord,
         TaskWorkReservation,
+        run_consumed,
     )
 
     row = db.get(TaskAllowanceRecord, task_id)
@@ -410,6 +418,7 @@ def _v6_ledger(db, task_id):
         .order_by(TaskWorkReservation.reservation_key)
         .all()
     )
+
     def _non_zero(value):
         return {
             dimension: amount
@@ -417,15 +426,35 @@ def _v6_ledger(db, task_id):
             if amount
         }
 
-    return {
+    def _dimension_totals(value):
+        return {
+            dimension: amount
+            for dimension, amount in _allowance_json(value).items()
+            if dimension in DIMENSIONS and amount
+        }
+
+    usage = _allowance_json(row.usage_json) if row is not None else {}
+    ledger = {
         "consumed": _non_zero(row.consumed_json) if row is not None else {},
         "reserved": _non_zero(row.reserved_json) if row is not None else {},
-        "usage": _non_zero(row.usage_json) if row is not None else {},
+        "usage": _dimension_totals(row.usage_json) if row is not None else {},
+        "run_usage": {
+            key: value
+            for key, value in usage.items()
+            if key.startswith("run:")
+        },
         "rows": [
             (item.reservation_key, _non_zero(item.charge_json))
             for item in rows
         ],
     }
+    if run_id is not None:
+        ledger["run_consumed"] = {
+            dimension: amount
+            for dimension, amount in run_consumed(usage, run_id).items()
+            if amount
+        }
+    return ledger
 
 
 def _lane_model_turn(probe, lane, *, crash=False, prose=False):
@@ -776,6 +805,200 @@ def test_v6_prose_turn_settles_its_own_charge(monkeypatch):
     assert settled["rows"] == []
     assert settled["consumed"] == {"steps": 1, "model_turns": 1}
     assert settled["usage"] == {"steps": 1, "model_turns": 1}
+
+
+def test_v6_episode_ceiling_counts_settled_work(monkeypatch):
+    """An episode's ceiling is lifetime work, not only work still reserved.
+
+    The episode limits belong to one run. Work this run already settled is
+    released from the reservation ledger, but it still spent the episode's
+    allowance: the next charge in the same run has to be refused honestly
+    instead of quietly starting a fresh episode budget.
+    """
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.models import Run
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.allowances import (
+        WorkCharge,
+        charge_dispatch_reservation,
+        settle_dispatch_reservations,
+    )
+    from src.openship.runs.tasks.models import TaskRecord
+    from tests.conftest import TestSessionLocal
+
+    lane = _v6_dispatch_lane(monkeypatch, episode_limits={"max_model_turns": 1})
+
+    # One model turn inside the episode's ceiling, charged and settled: the
+    # reservation is released, the work is spent.
+    with TestSessionLocal() as db:
+        charge_dispatch_reservation(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="scratch00",
+            attempt_ordinal=1,
+            phase="model_turn",
+            charge=WorkCharge(model_turns=1),
+        )
+        db.commit()
+    with TestSessionLocal() as db:
+        released = settle_dispatch_reservations(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="scratch00",
+            attempt_ordinal=1,
+        )
+        db.commit()
+    assert {
+        dimension: amount for dimension, amount in released.items() if amount
+    } == {"model_turns": 1}
+    with TestSessionLocal() as db:
+        spent = _v6_ledger(db, lane["task_id"], lane["run_id"])
+    assert spent["rows"] == [], "the settled reservation was released"
+    assert spent["run_consumed"] == {"model_turns": 1}, (
+        "the run's settled work is still counted against its episode"
+    )
+
+    # The next model turn in the same run is over that episode's ceiling.
+    probe = []
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _lane_model_turn(probe, lane),
+    )
+    gateway = _LaneGateway(lane=lane, probe=probe)
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    with pytest.raises(ProviderError) as refused:
+        graph.builder.nodes["step"].runnable.invoke(_lane_state(lane))
+    assert refused.value.code == "budget_exceeded"
+    assert "episode allowance" in refused.value.safe_message
+    assert "model_turns" in refused.value.safe_message
+
+    # The refusal is honest: nothing dispatched, no row left behind for the
+    # refused attempt, and the task is neither complete nor successful.
+    assert gateway.operations == []
+    assert probe == [], "the provider was never called for a refused turn"
+    with TestSessionLocal() as db:
+        rows = _v6_ledger(db, lane["task_id"], lane["run_id"])
+        task = db.get(TaskRecord, lane["task_id"])
+        run = db.get(Run, lane["run_id"])
+    assert rows["rows"] == []
+    assert rows["consumed"] == {"model_turns": 1}
+    assert task.status == "planned"
+    assert run.status == "running"
+
+
+def test_v6_refused_dispatch_settles_the_model_turn_once(monkeypatch):
+    """A refused tool call releases the model turn the attempt already paid for.
+
+    The attempt is over when the tool call is refused, so the turn's
+    reservation is released once beside the refusal - never twice, even when
+    the published-failure site settles the same attempt afterwards - and a
+    replay of the attempt cannot charge the same turn again.
+    """
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.models import Run
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.allowances import (
+        WorkCharge,
+        charge_dispatch_reservation,
+        settle_dispatch_reservations,
+    )
+    from src.openship.runs.tasks.models import TaskRecord
+    from tests.conftest import TestSessionLocal
+
+    lane = _v6_dispatch_lane(monkeypatch, episode_limits={"max_tool_calls": 1})
+
+    # The episode's one tool call is spent by earlier work.
+    with TestSessionLocal() as db:
+        charge_dispatch_reservation(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="scratch00",
+            attempt_ordinal=1,
+            phase="tool_call",
+            charge=WorkCharge(tool_calls=1),
+        )
+        db.commit()
+    with TestSessionLocal() as db:
+        settle_dispatch_reservations(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="scratch00",
+            attempt_ordinal=1,
+        )
+        db.commit()
+
+    probe = []
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _lane_model_turn(probe, lane),
+    )
+    gateway = _LaneGateway(lane=lane, probe=probe)
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    with pytest.raises(ProviderError) as refused:
+        graph.builder.nodes["dispatch"].runnable.invoke(
+            {**state, "cursor": step_out["cursor"]}
+        )
+    assert refused.value.code == "budget_exceeded"
+    assert "episode allowance" in refused.value.safe_message
+    assert gateway.operations == [], "a refused tool call dispatches nothing"
+
+    # The model turn the attempt paid for was released exactly once: no open
+    # reservation is left, and the settled usage counts it once.
+    with TestSessionLocal() as db:
+        settled = _v6_ledger(db, lane["task_id"], lane["run_id"])
+    assert settled["rows"] == []
+    assert settled["consumed"] == {"steps": 1, "model_turns": 1, "tool_calls": 1}
+    assert settled["usage"] == {"steps": 1, "model_turns": 1, "tool_calls": 1}
+    assert settled["run_consumed"] == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }
+
+    # The failure-path site settles the same attempt as well: it finds no
+    # reservation left, so the charge is not released a second time.
+    with TestSessionLocal() as db:
+        again = settle_dispatch_reservations(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="analyze",
+            attempt_ordinal=1,
+        )
+        db.commit()
+    assert again == {}
+    with TestSessionLocal() as db:
+        twice = _v6_ledger(db, lane["task_id"], lane["run_id"])
+    assert twice["consumed"] == settled["consumed"]
+    assert twice["usage"] == settled["usage"]
+    assert twice["run_consumed"] == settled["run_consumed"]
+
+    # A replay of the same attempt cannot charge the settled turn again: the
+    # step's call binding is durable, so the step parks instead of charging.
+    replay_out = graph.builder.nodes["step"].runnable.invoke(state)
+    assert replay_out["cursor"]["stopped"] == "dispatch_uncertain"
+    with TestSessionLocal() as db:
+        replayed = _v6_ledger(db, lane["task_id"], lane["run_id"])
+        task = db.get(TaskRecord, lane["task_id"])
+        run = db.get(Run, lane["run_id"])
+    assert replayed["rows"] == []
+    assert replayed["consumed"] == settled["consumed"]
+    assert task.status == "planned"
+    assert run.status == "running"
 
 
 def test_v6_exhausted_allowance_refuses_honestly(monkeypatch):

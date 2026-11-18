@@ -35,6 +35,11 @@ from .v6_state import task_for_run
 MAX_DB_INTEGER = 2**63 - 1
 MAX_ALLOWANCE_COUNT = 2**31 - 1
 DISPATCH_PHASES = ("model_turn", "tool_call")
+#: The namespace the per-run consumed totals live under inside the allowance
+#: record's usage map. A dimension name never contains a colon, so a
+#: namespaced key can never be mistaken for a dimension by a consumer that
+#: only reads the dimension-keyed totals.
+RUN_USAGE_PREFIX = "run:"
 DIMENSIONS = (
     "steps",
     "tool_calls",
@@ -228,6 +233,53 @@ def _base_from_json(value: str) -> TaskBaseAllowance:
     return TaskBaseAllowance(**data)
 
 
+def run_usage_key(run_id: uuid.UUID) -> str:
+    """The usage-map key that holds one run's settled work totals.
+
+    Episode limits are per run, so the settled work of a run has to survive
+    the settlement that released it. The key is namespaced by the run so one
+    task's other member runs never inflate this run's episode usage.
+    """
+    return f"{RUN_USAGE_PREFIX}{run_id}"
+
+
+def run_consumed(usage: dict, run_id: uuid.UUID) -> dict[str, int]:
+    """The work one run has already settled, keyed by dimension.
+
+    Only the dimension-keyed totals of this run's namespace are returned, so
+    the caller reads the same shape ``evaluate_allowance`` validates. A
+    persisted namespace that is not a dimension map is corrupt data and fails
+    closed instead of silently counting as zero.
+    """
+    totals = usage.get(run_usage_key(run_id))
+    if totals is None:
+        return {}
+    if not isinstance(totals, dict):
+        # The ledger's corrupt-data family is ValueError, so a corrupt
+        # namespace fails closed as an unavailable ledger rather than as an
+        # unclassified crash.
+        raise ValueError("persisted run work usage is corrupt")  # noqa: TRY004
+    result: dict[str, int] = {}
+    for dimension, amount in totals.items():
+        if dimension not in DIMENSIONS or type(amount) is not int or amount < 0:
+            raise ValueError("persisted run work usage is corrupt")
+        result[dimension] = amount
+    return result
+
+
+def _add_run_usage(usage: dict, run_id: uuid.UUID, charge: dict[str, int]) -> None:
+    """Add one settled charge to the run's namespace inside the usage map."""
+    key = run_usage_key(run_id)
+    totals = usage.get(key)
+    if totals is None:
+        totals = {}
+    elif not isinstance(totals, dict):
+        raise ValueError("persisted run work usage is corrupt")
+    for dimension, amount in charge.items():
+        totals[dimension] = totals.get(dimension, 0) + amount
+    usage[key] = totals
+
+
 def allowance_row(db: Session, task_id: uuid.UUID) -> TaskAllowanceRecord:
     """Get or initialize the shared row without racing first-use inserts."""
     base = TaskBaseAllowance()
@@ -334,6 +386,7 @@ def reserve_task_work(
         reserved=_json(row.reserved_json),
         count=int(row.count),
         episode_limits=_episode_limits(run),
+        episode_used=run_consumed(_json(row.usage_json), run.id),
         episode_reserved=_episode_reservations(
             db, task_id=task_id, run_id=run.id
         ),
@@ -416,6 +469,9 @@ def settle_dispatch_reservations(
     that releases the operation's slot and staging reservations - and it
     releases each reservation row exactly once: the row itself is the
     authority, so a second settlement site finds no row and stays a no-op.
+    The same transaction records the settled work under the run's namespace
+    in the usage map, so this run's episode usage stays lifetime even though
+    the reservation rows are released.
     """
     run = require_live_claim(db, claim, lock=True)
     task = task_for_run(db, run.id)
@@ -459,13 +515,19 @@ def settle_dispatch_reservations(
     usage = _json(row.usage_json)
     released: dict[str, int] = {}
     for reservation in rows:
-        for dimension, amount in _json(reservation.charge_json).items():
+        charge = _json(reservation.charge_json)
+        for dimension, amount in charge.items():
             if dimension not in DIMENSIONS or type(amount) is not int or amount < 0:
                 raise ValueError("persisted work reservation is corrupt")
             reserved[dimension] = max(0, reserved.get(dimension, 0) - amount)
             consumed[dimension] = consumed.get(dimension, 0) + amount
             usage[dimension] = usage.get(dimension, 0) + amount
             released[dimension] = released.get(dimension, 0) + amount
+        # The episode's limits are per run, so the settled work of this run
+        # is recorded under the run's namespace in the same transaction that
+        # releases the reservation row: the row deletion keeps the settlement
+        # exactly-once, and the namespace keeps the episode usage lifetime.
+        _add_run_usage(usage, run.id, charge)
         db.delete(reservation)
     row.consumed_json = json.dumps(consumed, sort_keys=True)
     row.reserved_json = json.dumps(reserved, sort_keys=True)
