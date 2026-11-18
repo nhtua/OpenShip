@@ -47,8 +47,12 @@ production callers; the [evidence-chain sub-plan](2026-11-17-evidence-chain-pyth
 (CLOSED 2026-11-18 at `76c7c96`: units E1–E4 accepted, Checkpoint C qualified credential-free,
 integrated-PostgreSQL journey recorded as carried open gate) wires typed reports, pre-dispatch
 source capture and durable publication/replay. Parent Tasks 9–11 integration work is now
-closed at this scope; Task 12/13/14 gates remain open. Blocker ordering is tracked in the
-scratch progress ledger, not in-tree.
+closed at this scope; Task 12/13/14 gates remain open.
+
+**2026-11-18 accounting sub-plan:** the [Task 12 accounting and settlement sub-plan](2026-11-18-task-12-accounting-and-settlement.md)
+(user-approved 2026-11-18) wires production reservation charge/settlement, crash-charge-once
+recovery and monotonic DB-clock active-time admission to qualify Task 12 and unblock Task 14.
+Blocker ordering is tracked in the scratch progress ledger, not in-tree.
 
 **2026-11-14 scope clarification:** reuse v5 planning/execution/backend verification,
 not a replacement v6 planner/validator. Add continuity, Python diagnostics/repair
