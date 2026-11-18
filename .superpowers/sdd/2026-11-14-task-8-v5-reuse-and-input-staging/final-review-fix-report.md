@@ -9,14 +9,15 @@ fix-wave findings addressed in one wave; nothing else touched.
 verbatim. Redacted the credential-bearing value on exactly those four lines to the
 established sibling convention — `task-8D3-report.md:52` renders
 `postgresql://<authorized-test-credentials>@127.0.0.1:55432/openship_test`, so the
-same form was used here (`postgres:sdd_test_pw` → `<authorized-test-credentials>`).
-Rest of the report untouched.
+same `<authorized-test-credentials>` placeholder was substituted for the credential
+segment here. Rest of the report untouched.
 
-Verification (tree-wide, after the edit):
+Verification (tree-wide, after the edit; the searched token spelling is itself
+redacted here so this report stays credential-free):
 
 ```
-$ git grep -n 'sdd_test_pw'
-grep exit: 1   # zero hits
+$ git grep -n '<authorized-test-password-token>'
+grep exit: 1   # zero hits in the tracked tree
 ```
 
 ## I1 — downgrade guards (own-refusal pattern)
