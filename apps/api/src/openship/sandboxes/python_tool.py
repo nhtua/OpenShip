@@ -32,6 +32,7 @@ from src.openship.sandboxes.contracts import (
 from src.openship.sandboxes.outputs import OutputValidationFailed, validate_outputs
 from src.openship.sandboxes.profile_schema import ProfileId
 from src.openship.sandboxes.reports import (
+    PythonExecutionReportV1,
     PythonToolFailure,
     bind_python_execution_report,
     observe_python_process,
@@ -164,13 +165,19 @@ def consume_python_process_result(
     """Consume one client result at the v6 boundary, surfacing typed failures.
 
     Infrastructure errors and uncertain dispatch keep the availability
-    contract (``provider_unavailable``) because nothing about the Python
-    process outcome is known; a known process/output failure raises
+    contract (``provider_unavailable``) while carrying the client-bound
+    report on the raised error, so completion certainty already observed
+    survives for later publication; a known process/output failure raises
     ``PythonToolFailure`` carrying the backend-bound report, and successful
     completions fall through to output publication.
     """
     if result.infrastructure_error is not None or not result.completion_observed:
-        raise ProviderError("provider_unavailable")
+        error = ProviderError("provider_unavailable")
+        if result.execution_report is not None:
+            error.execution_report = PythonExecutionReportV1.model_validate_json(
+                json.dumps(result.execution_report)
+            )
+        raise error
     observation = observe_python_process(result)
     if result.exit_code != 0 or observation.output_findings:
         raise PythonToolFailure(
@@ -204,6 +211,7 @@ def python_task_identity(invocation, claim) -> dict:
                 ToolOperation.id == invocation.operation_id,
                 ToolOperation.run_id == claim.run_id,
                 ToolOperation.capability_id == "python_execute",
+                ToolOperation.status == "running",
             )
             .first()
         )

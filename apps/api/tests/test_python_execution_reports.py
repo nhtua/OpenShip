@@ -650,7 +650,7 @@ async def test_v6_infrastructure_failure_keeps_infrastructure_outcome(monkeypatc
         SandboxUnavailable("sandbox inspection unavailable")
     ) == "provider_unavailable"
 
-    result, _ = await _execute_report(
+    result, client_report = await _execute_report(
         b'{"type":"execution_complete","exit_code":0}\n',
         (OutputSpec(alias="chart.png", media_type="image/png", kind="data"),),
         listing="valid-chart",
@@ -662,6 +662,44 @@ async def test_v6_infrastructure_failure_keeps_infrastructure_outcome(monkeypatc
     with pytest.raises(ProviderError) as refused:
         consume_python_process_result(request, result)
     assert refused.value.code == "provider_unavailable"
+    carried = refused.value.execution_report
+    assert carried.outcome == "infrastructure_failed"
+    assert carried.completion_observed and carried.exit_code == 0, (
+        "post-dispatch evidence keeps its completion certainty on the carrier"
+    )
+    assert carried.model_dump(mode="json") == client_report.model_dump(mode="json")
+
+
+@pytest.mark.asyncio
+async def test_v6_replay_rebinds_identical_report(monkeypatch):
+    from src.openship.config import settings
+    from src.openship.sandboxes.python_tool import consume_python_process_result
+    from src.openship.sandboxes.reports import PythonToolFailure
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    result, _ = await _execute_report(
+        (
+            json.dumps(
+                {"type": "stderr",
+                 "text": 'Traceback (most recent call last):\n  File "main.py", line 7, in <module>\nKeyError: temperature\n'}
+            )
+            + '\n{"type":"execution_complete","exit_code":1}\n'
+        ).encode()
+    )
+    request, _source = _request()
+    reports = []
+    for _ in range(2):
+        with pytest.raises(PythonToolFailure) as refused:
+            consume_python_process_result(request, result)
+        reports.append(refused.value.report)
+    replayed, replay = reports
+    assert replay.model_dump(mode="json") == replayed.model_dump(mode="json")
+    envelope, replayed_envelope = (
+        model_failure_envelope(replayed),
+        model_failure_envelope(replay),
+    )
+    assert envelope == replayed_envelope
+    assert hashlib.sha256(envelope).hexdigest() == hashlib.sha256(replayed_envelope).hexdigest()
 
 
 @pytest.mark.asyncio
