@@ -12,7 +12,7 @@
 
 **Parent:** [Planning V2 Tasks 9, 10, 11 and Checkpoint C](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md#task-9-preserve-typed-sandbox-completion-and-bounded-sanitized-diagnostics).
 
-**Status:** Draft — awaiting user approval for execution. Baseline head `c348dc9` (credential-free full lane floor 2,656 passed / 2 skipped / 0 failed).
+**Status:** User approved execution on 2026-11-17 (subagent-driven: implementers on the session's own model `qwen3.8-flash-next-coder-iq1_m`, reviewers `opencode/beam-free`, exactly one subagent at a time). All units E1–E4 CLOSED at head `76c7c96` (chain `6323a44`→`2b7d8d0`→`7464e0b`→`f110873`→`1690d37`→`76c7c96`); final whole-subplan review READY TO MERGE with no fix wave; credential-free full-lane floor coordinator-reproduced at head: 2,671 passed / 2 skipped / 0 failed. Checkpoint C qualified credential-free; integrated-PostgreSQL journey recorded as carried open gate.
 
 ## Global Constraints
 
@@ -43,10 +43,10 @@
 
 | Unit | Scope | Depends on | Status |
 | --- | --- | --- | --- |
-| E1 | v6 typed failure report at the tool boundary (Task 9 residual) | — | Open |
-| E2 | Production source capture before dispatch (Task 10 residual) | — | Open |
-| E3 | Durable publish + replay of failed evidence (Task 11 residual) | E1, E2 | Open |
-| E4 | Checkpoint C journey qualification + lane floors | E1–E3 | Open |
+| E1 | v6 typed failure report at the tool boundary (Task 9 residual) | — | CLOSED `2b7d8d0` |
+| E2 | Production source capture before dispatch (Task 10 residual) | — | CLOSED `7464e0b` |
+| E3 | Durable publish + replay of failed evidence (Task 11 residual) | E1, E2 | CLOSED `1690d37` |
+| E4 | Checkpoint C journey qualification + lane floors | E1–E3 | CLOSED `76c7c96` |
 
 Do not mark parent Tasks 9–11 or Checkpoint C complete because a single unit passes. Update this table and the ledger in the same change as verified progress.
 
@@ -92,7 +92,7 @@ Do not mark parent Tasks 9–11 or Checkpoint C complete because a single unit p
 | Reservation charging/settlement beyond failure-path release (active-time, grants) | Parent Task 12 / blocker 2 | Open by design |
 | Assess-refresh-after-known-failure loop | Parent Task 14 / blocker 4 | Open — consumes this chain once closed |
 | Ambient `__context__` inspectability caveat from Task 11 review | Carry forward as known-boundary note | Recorded |
-| Integrated PG publication journey, if E4 records it blocked | Ledger, at E4 | TBD at E4 |
+| Integrated PostgreSQL Checkpoint C journey (credential-free journey qualified; PG/integrated siblings excluded) | Ledger ruling at E4 — carried OPEN gate, parent Checkpoint C wording does not demand PG | Recorded open, not closure |
 
 ## Review Focus
 

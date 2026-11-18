@@ -44,8 +44,11 @@
 
 **2026-11-17 evidence-chain sub-plan:** Tasks 9–11 landed reviewed foundations but none has
 production callers; the [evidence-chain sub-plan](2026-11-17-evidence-chain-python-failure-journey.md)
-(draft, awaiting user approval) wires typed reports, source capture and durable publication to
-qualify Checkpoint C. Blocker ordering is tracked in the scratch progress ledger, not in-tree.
+(CLOSED 2026-11-18 at `76c7c96`: units E1–E4 accepted, Checkpoint C qualified credential-free,
+integrated-PostgreSQL journey recorded as carried open gate) wires typed reports, pre-dispatch
+source capture and durable publication/replay. Parent Tasks 9–11 integration work is now
+closed at this scope; Task 12/13/14 gates remain open. Blocker ordering is tracked in the
+scratch progress ledger, not in-tree.
 
 **2026-11-14 scope clarification:** reuse v5 planning/execution/backend verification,
 not a replacement v6 planner/validator. Add continuity, Python diagnostics/repair
