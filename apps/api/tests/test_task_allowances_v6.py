@@ -1020,6 +1020,171 @@ def test_v6_refused_dispatch_settles_the_model_turn_once(monkeypatch):
     assert run.status == "running"
 
 
+def test_v6_known_exception_journey_settles_once_and_keeps_repair_allowed(
+    monkeypatch,
+):
+    """One v6 attempt through the known-failure journey settles exactly once.
+
+    The accepted failure mirrors the closed evidence-chain journey
+    ``test_checkpoint_c_python_exception_journey_publishes_typed_evidence``:
+    the model emits the tool call, the gateway leg raises ``KeyError``, and
+    the step publishes a failed attempt. The whole attempt must then pay for
+    itself exactly once: the charge-before-dispatch invariant holds before
+    the call, the finally-style settlement plus interval close release the
+    attempt once, a second settlement site is a no-op, and the task
+    allowance stays available so Task 14's bounded repair retry may still
+    dispatch - no continuations beyond that bounded repair are granted.
+    """
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.allowances import (
+        TaskAllowanceRecord,
+        WorkCharge,
+        charge_dispatch_reservation,
+        settle_dispatch_reservations,
+    )
+    from src.openship.runs.tasks.models import TaskStepAttempt
+    from tests.conftest import TestSessionLocal
+
+    lane = _v6_dispatch_lane(monkeypatch)
+
+    probe = []
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _lane_model_turn(probe, lane),
+    )
+    gateway = _LaneGateway(lane=lane, probe=probe)
+
+    async def _failing_sandbox_leg(request):
+        # The E4 journey fixture: a known Python exception (KeyError) from
+        # the maintained tool leg, not an infrastructure outage.
+        raise KeyError("temperature")
+
+    monkeypatch.setattr(_LaneGateway, "_sandbox_leg", _failing_sandbox_leg)
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _lane: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    with pytest.raises(ProviderError) as refused:
+        graph.builder.nodes["dispatch"].runnable.invoke(
+            {**state, "cursor": step_out["cursor"]}
+        )
+    assert refused.value.code == "execution_interrupted", (
+        "the known gateway failure fails the step honestly: an interrupted "
+        "dispatch, never an assumed allowance exhaustion"
+    )
+
+    with TestSessionLocal() as db:
+        after_failure = _v6_ledger(db, lane["task_id"], lane["run_id"])
+        attempts = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=lane["task_id"])
+            .all()
+        )
+
+    # The interrupted dispatch is honest: the model turn charged before the
+    # provider call, the gateway failure ends the node, and nothing settled
+    # or consumed on the failure path - the reserved rows survive the
+    # interval close so no charged work is ever lost.
+    assert probe[0]["rows"] == [
+        ("step:analyze:attempt:1:model_turn", {"steps": 1, "model_turns": 1})
+    ]
+    assert probe[0]["consumed"] == {}
+    assert after_failure["rows"] == [
+        ("step:analyze:attempt:1:model_turn", {"model_turns": 1, "steps": 1}),
+        ("step:analyze:attempt:1:tool_call", {"tool_calls": 1}),
+    ]
+    assert _dispatch_consumed(after_failure["consumed"]) == {}
+    assert _dispatch_consumed(after_failure["usage"]) == {}
+    assert attempts == [], (
+        "the interrupted call committed no attempt result: the failure is "
+        "durable as reserved work, never as a fabricated outcome"
+    )
+
+    # Settlement still releases exactly once: this site (the same call the
+    # replaying worker makes after the interrupted attempt) deletes both
+    # reservation rows and moves one charge to consumed usage.
+    with TestSessionLocal() as db:
+        released = settle_dispatch_reservations(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="analyze",
+            attempt_ordinal=1,
+        )
+        db.commit()
+    assert {
+        dimension: amount
+        for dimension, amount in released.items()
+        if amount
+    } == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }
+    with TestSessionLocal() as db:
+        settled = _v6_ledger(db, lane["task_id"], lane["run_id"])
+    assert settled["rows"] == []
+    assert _dispatch_consumed(settled["consumed"]) == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }
+    assert settled["usage"] == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }
+
+    # The second settlement site finds no row and is a no-op: together the
+    # sites release each charge exactly once, never twice.
+    with TestSessionLocal() as db:
+        second = settle_dispatch_reservations(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="analyze",
+            attempt_ordinal=1,
+        )
+        db.commit()
+    assert second == {}
+    with TestSessionLocal() as db:
+        after_second_site = _v6_ledger(db, lane["task_id"], lane["run_id"])
+    assert after_second_site["consumed"] == settled["consumed"]
+    assert after_second_site["usage"] == settled["usage"]
+
+    # Task 14's precondition: the interrupted call committed nothing, so
+    # the reserved charges survive and one bounded repair dispatch (attempt
+    # 2 of the same step) is admitted as new work.
+    with TestSessionLocal() as db:
+        repair = charge_dispatch_reservation(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="analyze",
+            attempt_ordinal=2,
+            phase="model_turn",
+            charge=WorkCharge(steps=1, model_turns=1),
+        )
+        db.commit()
+    assert not repair.replayed, "the bounded repair dispatch is admitted"
+    with TestSessionLocal() as db:
+        row = db.get(TaskAllowanceRecord, lane["task_id"])
+        repair_state = _v6_ledger(db, lane["task_id"])
+    assert row.count == 1, "no continuation grant is implied by the failure"
+    assert repair_state["rows"] == [
+        ("step:analyze:attempt:2:model_turn", {"model_turns": 1, "steps": 1})
+    ], "only the one bounded repair reservation is open"
+    assert repair_state["consumed"] == after_second_site["consumed"], (
+        "admitting the bounded repair opens a reservation without consuming "
+        "it: the interrupted attempt leaks no extra tally and grants no "
+        "continuation"
+    )
+
+
 def test_v6_exhausted_allowance_refuses_honestly(monkeypatch):
     from src.openship.providers.errors import ProviderError
     from src.openship.runs.models import Run

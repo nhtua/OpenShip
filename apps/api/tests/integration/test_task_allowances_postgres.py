@@ -29,7 +29,9 @@ from src.openship.runs.tasks.allowances import (
     TaskWorkReservation,
     WorkCharge,
     allowance_row,
+    charge_dispatch_reservation,
     reserve_task_work,
+    settle_dispatch_reservations,
 )
 from src.openship.runs.tasks.contracts import TaskContext
 from src.openship.runs.tasks.models import TaskRecord, TaskRunBinding
@@ -770,6 +772,131 @@ def test_active_clock_revalidates_lease_after_allowance_lock_wait(allowance_pg):
         row = verify_db.get(TaskAllowanceRecord, task.id)
         assert row.active_started_at is None
         assert row.active_deadline_at is None
+
+
+def test_settlement_refused_by_lease_expiry_after_allowance_lock_wait_keeps_counters_intact(allowance_pg):
+    # The sibling lease-expiry tests pinned the refusal itself; this one pins
+    # the settlement half: a settle transaction that waits behind a held
+    # allowance lock whose lease expires refuses honestly and leaves every
+    # ledger counter exactly as it was, with the reservation still reserved
+    # exactly once, so the repair attempt can settle later.
+    sessions = allowance_pg
+    engine = sessions.kw["bind"]
+    with sessions() as setup_db:
+        task, _, claim = _create_task_claim(
+            setup_db, worker="settlement-lease-worker"
+        )
+        allowance_row(setup_db, task.id)
+        charge_dispatch_reservation(
+            setup_db,
+            claim=claim,
+            task_id=task.id,
+            step_id="locked-step",
+            attempt_ordinal=1,
+            phase="model_turn",
+            charge=WorkCharge(model_turns=1),
+        )
+        setup_db.commit()
+        initial = setup_db.get(TaskAllowanceRecord, task.id)
+        before = (
+            initial.consumed_json,
+            initial.reserved_json,
+            initial.usage_json,
+            initial.revision,
+            initial.count,
+        )
+
+    blocker = sessions()
+    blocker.query(TaskAllowanceRecord).filter_by(task_id=task.id).with_for_update().one()
+    reached_allowance_lock = threading.Event()
+
+    def observe_lock(_conn, _cursor, statement, _parameters, _context, _many):
+        if "FROM task_allowances" in statement and "FOR UPDATE" in statement:
+            reached_allowance_lock.set()
+
+    event.listen(engine, "before_cursor_execute", observe_lock)
+
+    def attempt():
+        with sessions() as worker_db:
+            try:
+                settle_dispatch_reservations(
+                    worker_db,
+                    claim=claim,
+                    task_id=task.id,
+                    step_id="locked-step",
+                    attempt_ordinal=1,
+                )
+                worker_db.commit()
+                return "settled"
+            except HTTPException as error:
+                worker_db.rollback()
+                return error.detail["error"]["code"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(attempt)
+        try:
+            assert reached_allowance_lock.wait(timeout=5)
+            time.sleep(2.2)
+        finally:
+            blocker.rollback()
+            blocker.close()
+            event.remove(engine, "before_cursor_execute", observe_lock)
+        outcome = pending.result(timeout=5)
+    assert outcome == "lease_lost"
+
+    with sessions() as verify_db:
+        row = verify_db.get(TaskAllowanceRecord, task.id)
+        assert (
+            row.consumed_json,
+            row.reserved_json,
+            row.usage_json,
+            row.revision,
+            row.count,
+        ) == before
+        remaining = (
+            verify_db.query(TaskWorkReservation)
+            .filter_by(task_id=task.id)
+            .all()
+        )
+        assert len(remaining) == 1, (
+            "the refused settlement released nothing: the charge is still "
+            "reserved exactly once for the repair attempt"
+        )
+        assert {
+            dimension: amount
+            for dimension, amount in json.loads(remaining[0].charge_json).items()
+            if amount
+        } == {"model_turns": 1}
+    with sessions() as retry_db:
+        try:
+            settle_dispatch_reservations(
+                retry_db,
+                claim=claim,
+                task_id=task.id,
+                step_id="locked-step",
+                attempt_ordinal=1,
+            )
+            retry_db.commit()
+            second = "settled"
+        except HTTPException as error:
+            retry_db.rollback()
+            second = error.detail["error"]["code"]
+    assert second == "lease_lost", (
+        "the expired lease refuses again, never half-settling: settlement "
+        "authority is the live claim, not the ledger's mere existence"
+    )
+    with sessions() as after_retry:
+        row = after_retry.get(TaskAllowanceRecord, task.id)
+        assert (
+            row.consumed_json,
+            row.reserved_json,
+            row.usage_json,
+            row.revision,
+            row.count,
+        ) == before, (
+            "repeated refusal keeps every counter exactly where it was, so "
+            "the reserved charge stays settleable once the lease recovers"
+        )
 
 
 def test_preloaded_allowance_row_is_refreshed_after_other_session_commits(allowance_pg):
