@@ -44,6 +44,7 @@ from src.openship.runs.tasks.models import (
 from src.openship.runs.tasks.v6_contracts import (
     EvidenceBinding,
     JsonShapeCriterion,
+    NumericValueCriterion,
     RequiredKeysCriterion,
     SemanticCriterion,
     TaskPlanV2,
@@ -767,3 +768,355 @@ def test_v6_task_completes_only_with_all_required_criteria_passed(monkeypatch, t
     assert partial.criterion_id == "criterion-0"
     assert partial.reason == "needs_input"
     assert "fetch" in partial.message and "criterion-0" in partial.message
+
+
+CLAIM_WORDS = "wrote averages.json claiming mean 3.5 and chart.png from the observations"
+OBSERVATION_CSV = "observations.csv"
+OBSERVATION_CSV_BYTES = b"kind,value\nobs,1\nobs,2\nobs,3\n"
+
+
+def test_v6_wrong_mean_journey_refuses_completion_and_keeps_repair_admissible(
+    monkeypatch,
+    tmp_path,
+):
+    """One real v6 attempt publishes a wrong-mean claim; the gate refuses completion.
+
+    The E4/12D acceptance shape end to end: the step node charges before it
+    dispatches (blocker 2's reservation sites are on the real ledger), the
+    gateway commits a zero-exit operation whose averages and chart really
+    are staged through the blocker-1 publication chain, and the committed
+    attempt settles the ledger. The graph's own switch then routes to the
+    verify edge on a v6 plan whose numeric criterion binds those published
+    rows: ``verify_step_v6`` recomputes the inputs CSV mean (2.0) and the
+    published averages claim 3.5, so the criterion is ``failed`` - the
+    backend's recompute beats the model's words - and ``completion_stop_v6``
+    refuses the completion with an honest bounded blocker naming the
+    criterion. The walk never touches ``task.status`` (the durable v6
+    completion write is a later unit's; this one pins the refusal), the
+    attempt's charges are released exactly once, and one bounded repair
+    dispatch (cycle attempt 2 of 2) stays admissible with no continuation
+    grant.
+
+    Session membership is the lane's own: a seeded ``ConversationSession``
+    owns the claimed run, the state's ``ExecutionConfigV6`` names exactly
+    that session, and step/dispatch/switch all run through
+    ``_task_from_context``, which rejects a session snapshot that does not
+    match the run - so this journey proves membership, unlike the 13C
+    graph-level legs whose ``session_id`` was synthetic.
+    """
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.allowances import (
+        TaskAllowanceRecord,
+        WorkCharge,
+        charge_dispatch_reservation,
+        dispatch_reservation_key,
+        settle_dispatch_reservations,
+    )
+    from src.openship.runs.tasks.models import (
+        TaskPlanRecord,
+        TaskRecord,
+        TaskRepairCycle,
+        TaskStepAttempt,
+    )
+    from tests.test_task_allowances_v6 import (
+        _dispatch_consumed,
+        _lane_invocation,
+        _lane_model_turn,
+        _lane_state,
+        _LaneGateway,
+        _v6_dispatch_lane,
+        _v6_ledger,
+    )
+
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch)
+    probe: list[dict] = []
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _lane_model_turn(probe, lane),
+    )
+
+    published: dict[str, tuple[uuid.UUID, str]] = {}
+
+    class _PublishingLaneGateway(_LaneGateway):
+        """The 12D lane gateway, but its zero-exit leg publishes typed rows."""
+
+        async def _sandbox_leg(self, request):
+            from src.openship.capabilities.contracts import (
+                AuthorizationContext,
+                PublishedToolResult,
+                canonical_digest,
+            )
+            from src.openship.execution.admission import admit_operation
+            from src.openship.runs.models import Run
+            from tests.conftest import TestSessionLocal
+
+            with TestSessionLocal() as db:
+                probe.append(_v6_ledger(db, self.lane["task_id"]))
+            authority = AuthorizationContext(
+                principal_id=self.lane["user_id"],
+                project_id=self.lane["project_id"],
+                conversation_id=self.lane["conversation_id"],
+                action="execute_tool",
+                target_id=str(self.lane["run_id"]),
+            )
+            with TestSessionLocal() as db:
+                operation = admit_operation(
+                    db,
+                    request["claim"],
+                    authority,
+                    request["logical_call_id"],
+                    request["ref"],
+                    request["arguments"],
+                    request["inputs"],
+                    request.get("task_step_context"),
+                )
+                run = db.get(Run, self.lane["run_id"])
+                averages = _publish(
+                    db, store, run, operation,
+                    name=AVERAGES, media_type="application/json", data=AVERAGE_BYTES,
+                )
+                chart = _publish(
+                    db, store, run, operation,
+                    name=CHART, media_type="image/png", data=CHART_BYTES,
+                )
+                inputs = _publish(
+                    db, store, run, operation,
+                    name=OBSERVATION_CSV, media_type="text/plain", data=OBSERVATION_CSV_BYTES,
+                )
+                result = {"exit_code": 0, "outputs": [], "stdout": CLAIM_WORDS}
+                operation.status = "succeeded"
+                operation.result_json = json.dumps(result)
+                operation.result_digest = canonical_digest(result)
+                published.update(
+                    averages=(averages.id, averages.sha256),
+                    chart=(chart.id, chart.sha256),
+                    inputs=(inputs.id, inputs.sha256),
+                )
+                self.operations.append(operation.id)
+                published_result = PublishedToolResult(
+                    operation_id=operation.id,
+                    status="succeeded",
+                    result=result,
+                )
+                db.commit()
+            return published_result
+
+    gateway = _PublishingLaneGateway(lane=lane, probe=probe)
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+
+    # Blocker 2 on the real path: the provider call happens only after the
+    # model-turn charge is a committed reservation row, and the sandbox call
+    # only after the tool-call charge has joined it - nothing is settled
+    # while any call is still outstanding.
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+    model_key = dispatch_reservation_key("analyze", 1, "model_turn")
+    tool_key = dispatch_reservation_key("analyze", 1, "tool_call")
+    assert len(probe) == 2
+    assert probe[0]["rows"] == [(model_key, {"steps": 1, "model_turns": 1})]
+    assert probe[0]["consumed"] == {}
+    assert probe[1]["rows"] == [
+        (model_key, {"steps": 1, "model_turns": 1}),
+        (tool_key, {"tool_calls": 1}),
+    ]
+    assert probe[1]["consumed"] == {}
+
+    # The committed attempt settles the attempt's charges exactly once.
+    with TestSessionLocal() as db:
+        settled = _v6_ledger(db, lane["task_id"])
+    assert settled["rows"] == []
+    assert _dispatch_consumed(settled["consumed"]) == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }, "the published zero-exit attempt released each charge once"
+    assert settled["usage"] == {"steps": 1, "model_turns": 1, "tool_calls": 1}
+
+    # The graph's own switch routes the committed step to the verify edge.
+    switch_out = graph.builder.nodes["switch"].runnable.invoke(
+        {**state, "cursor": dispatch_out["cursor"]}
+    )
+    assert switch_out["cursor"]["next_action"] == "verify"
+    assert switch_out["cursor"]["action_step_id"] == "analyze"
+
+    # The v6 plan record for this task: the durable v6 plan writer is a
+    # later unit's (13C's first concern), so the fixture lands the revision
+    # the verify edge gates against - seeded exactly as the 13B/13C lanes
+    # seed it - and the criterion binds the artifact identities the dispatch
+    # really published above.
+    numeric_criterion = NumericValueCriterion(
+        criterion_id="mean-check",
+        kind="numeric_value",
+        required=True,
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="artifact",
+                ref=published["averages"][0],
+                expected_sha256=published["averages"][1],
+            ),
+            EvidenceBinding(
+                kind="artifact",
+                ref=published["inputs"][0],
+                expected_sha256=published["inputs"][1],
+            ),
+        ),
+        json_path=("mean",),
+        csv_artifact_ref=published["inputs"][0],
+        csv_column="value",
+        csv_operation="mean",
+        equality_filters=(("kind", "obs"),),
+        absolute_tolerance=0.25,
+    )
+    plan_v2 = TaskPlanV2(
+        revision=2,
+        goal="Chart the supplied observations and report their averages.",
+        summary="One analyze step charts the observations and reports their averages.",
+        steps=(
+            TaskStepV2(
+                id="analyze",
+                title="Chart the observations and report their averages",
+                completion_criteria=(numeric_criterion,),
+            ),
+        ),
+    )
+    plan_json = plan_v2.model_dump_json()
+    plan_digest = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
+    with TestSessionLocal() as db:
+        db.add(
+            TaskPlanRecord(
+                task_id=lane["task_id"],
+                run_id=lane["run_id"],
+                revision=2,
+                digest=plan_digest,
+                status="validated",
+                plan_json=plan_json,
+            )
+        )
+        task = db.get(TaskRecord, lane["task_id"])
+        task.current_revision = 2
+        task.digest = plan_digest
+        db.commit()
+
+    # ``verify_step_v6`` is the independent authority: the published
+    # averages (the model's claim) vs the backend's recompute of the
+    # published inputs CSV - the claim never wins.
+    with TestSessionLocal() as db:
+        report = verify_step_v6(
+            db, claim=lane["claim"], task_id=lane["task_id"], step_id="analyze"
+        )
+    assert report.plan_revision == 2
+    assert report.status == "failed", "a zero-exit publication is not a pass"
+    assert [(item.criterion_id, item.status) for item in report.outcomes] == [
+        ("mean-check", "failed")
+    ]
+    assert report.outcomes[0].evidence_refs == (published["averages"][0],)
+    assert "outside the reviewed numeric tolerance" in report.outcomes[0].explanation
+
+    # The real verify node refuses the completion on that verdict, naming
+    # the criterion with an honest bounded blocker (13C's edge).
+    verify_out = graph.builder.nodes["verify"].runnable.invoke(
+        {**state, "cursor": switch_out["cursor"]}
+    )
+    verdict = verify_out["cursor"]
+    assert verdict["advance"] == "finish", "the walk stops; it never walks on to a completion"
+    assert verdict["stopped"] == "blocked"
+    assert "mean-check" in verdict["awaiting"], "the blocker names the criterion"
+    assert "failed against the records" in verdict["awaiting"]
+    assert len(verdict["awaiting"]) <= 512, "a bounded, honest blocker"
+    assert "analyze" not in verdict["verification_recorded"], (
+        "a failed verdict never records the step as verified"
+    )
+    assert verdict["verification_inspected"] == ["analyze"]
+
+    # Session membership is the lane's own, and the refusal left the task
+    # untouched: no durable completion, no fabricated uncertainty.
+    with TestSessionLocal() as db:
+        task = db.get(TaskRecord, lane["task_id"])
+        attempt = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=lane["task_id"], step_id="analyze")
+            .one()
+        )
+        plan_rows = (
+            db.query(TaskPlanRecord)
+            .filter_by(task_id=lane["task_id"])
+            .order_by(TaskPlanRecord.revision)
+            .all()
+        )
+        session = db.get(ConversationSession, lane["session_id"])
+        operation = db.get(ToolOperation, attempt.operation_id)
+        cycle = (
+            db.query(TaskRepairCycle)
+            .filter_by(task_id=lane["task_id"], status="active")
+            .one()
+        )
+    assert task.status != "completed", "the refused completion stays refused"
+    assert task.last_disposition != "uncertain"
+    assert attempt.status == "succeeded", "the claim survives as recorded evidence"
+    assert CLAIM_WORDS in operation.result_json, "the claim is evidence, never authority"
+    assert json.loads(operation.output_artifact_ids) == [
+        str(published[name][0]) for name in ("averages", "chart", "inputs")
+    ], "the zero-exit operation published the typed rows the criterion binds"
+    assert [row.revision for row in plan_rows] == [1, 2]
+    assert session.owner_run_id == lane["run_id"]
+    assert session.epoch == lane["execution"].session_epoch
+    assert lane["execution"].session_id == lane["session_id"], (
+        "the state's ExecutionConfigV6 names the seeded session, not a "
+        "synthetic identity as in the 13C graph-level legs"
+    )
+
+    # Exactly-once discipline holds under a replayed settlement site: the
+    # row is gone, so the second release is a no-op and the tallies stay.
+    with TestSessionLocal() as db:
+        second_site = settle_dispatch_reservations(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="analyze",
+            attempt_ordinal=1,
+        )
+        db.commit()
+    assert second_site == {}, "the second settlement site finds no row: never twice"
+    with TestSessionLocal() as db:
+        after_second_site = _v6_ledger(db, lane["task_id"])
+    assert after_second_site["consumed"] == settled["consumed"]
+
+    # Task 14's precondition: one bounded repair dispatch (cycle attempt 2
+    # of 2) is still admitted as new work, and admitting it grants nothing
+    # else - the continuation count stays at the seeded one.
+    with TestSessionLocal() as db:
+        repair = charge_dispatch_reservation(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="analyze",
+            attempt_ordinal=2,
+            phase="model_turn",
+            charge=WorkCharge(steps=1, model_turns=1),
+        )
+        db.commit()
+    assert not repair.replayed, "the bounded repair dispatch is admitted"
+    assert cycle.grant_id is None and cycle.total_attempts == 2, (
+        "the repair fits the active cycle's two bound attempts; no grant widens it"
+    )
+    with TestSessionLocal() as db:
+        allowance = db.get(TaskAllowanceRecord, lane["task_id"])
+        repair_state = _v6_ledger(db, lane["task_id"])
+    assert allowance.count == 1, "no continuation grant is implied by the refusal"
+    assert repair_state["rows"] == [
+        ("step:analyze:attempt:2:model_turn", {"model_turns": 1, "steps": 1})
+    ], "only the one bounded repair reservation is open"
+    assert _dispatch_consumed(repair_state["consumed"]) == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }, "admitting the repair consumes nothing extra"
