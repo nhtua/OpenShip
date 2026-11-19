@@ -128,7 +128,7 @@ A fixture that hand-builds the record being asserted is disqualifying; a broken 
 
 ### Unit 5D — Reviewed semantic-judging method
 
-**Status of this unit's design: PROPOSAL — needs the user's review before implementation, and must not be treated as decided because it was written down.**
+**Status of this unit's design: APPROVED by the user 2026-11-19** — the deterministic, credential-free, cited-evidence-only predicate judge as specified below is approved for implementation (predicate set: `equal_normalized`, `contains`, `set_inclusion`, `field_match`, `numeric_agree` over cited published evidence rows; anything not expressible abstains to `needs_input`; no LLM call in this lane). Model-as-judge stays out of scope: it would require the authorization-gated service lane with a recorded judge identity.
 
 **Files:**
 - Modify: `apps/api/src/openship/runs/tasks/v6_verification.py` (blocker 3's gate; `evaluate_criterion`, `CriterionResult`, `CriterionOutcomeV2` shapes)
