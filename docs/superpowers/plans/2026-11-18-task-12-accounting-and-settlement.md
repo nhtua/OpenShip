@@ -12,7 +12,7 @@
 
 **Parent:** Planning V2 Task 12. **Blocker ref:** progress-ledger blocker 2 (hard dependency of Task 14 repair loop / blocker 4).
 
-**Status:** User approved execution on 2026-11-18 (subagent-driven; implementers on the session's own model `qwen3.8-flash-next-coder-iq1_m`, reviewers `opencode/beam-free`, exactly one subagent at a time). Baseline head `5000b45` (credential-free full-lane floor 2,671 passed / 2 skipped / 0 failed).
+**Status:** User approved execution on 2026-11-18 (subagent-driven; implementers on the session's own model `qwen3.8-flash-next-coder-iq1_m`, reviewers `opencode/beam-free`, exactly one subagent at a time). Baseline head `5000b45` (credential-free full-lane floor 2,671 passed / 2 skipped / 0 failed). **CLOSED 2026-11-18 at `c511b06`** — units 12A–12D accepted; final credential-free lane floor 2,685 passed / 2 skipped / 0 failed; PG contention evidence 17 passed / 2 pre-existing failures (attributed by BASE reproduction, owned by earlier v6-allowance fixtures); whole-subplan merge-grade review READY TO MERGE (carried open gates documented, not closure).
 
 ## Global Constraints
 
@@ -41,10 +41,10 @@
 
 | Unit | Scope | Depends on | Status |
 | --- | --- | --- | --- |
-| 12A | production reservation charge + settlement on the v6 dispatch path | — | Open |
-| 12B | crash-charge-once recovery for active intervals (ownership + liveness) | — | Open |
-| 12C | monotonic DB-clock active-time admission wired behind the gate | 12A, 12B | Open |
-| 12D | integrated qualification (credential-free floors + PG contention evidence) + subplan review | 12A–12C | Open |
+| 12A | production reservation charge + settlement on the v6 dispatch path | — | Closed 2026-11-18 at `cdd5f24` (impl `9f9d720` + fix round 1) |
+| 12B | crash-charge-once recovery for active intervals (ownership + liveness) | — | Closed 2026-11-18 at `2f61eea` (impl `005a606` + fix round 1) |
+| 12C | monotonic DB-clock active-time admission wired behind the gate | 12A, 12B | Closed 2026-11-18 at `1ecc804` (review Acceptable, 3 Minors deferred) |
+| 12D | integrated qualification (credential-free floors + PG contention evidence) + subplan review | 12A–12C | Closed 2026-11-18 at `c511b06` (whole-subplan review READY TO MERGE) |
 
 Do not mark parent Task 12 or blocker 2 complete because a single unit passes.
 
@@ -88,7 +88,7 @@ Do not mark parent Task 12 or blocker 2 complete because a single unit passes.
 | --- | --- | --- |
 | Continuation grants + successor admission (TaskDecisionCommand) | Blocker 6 / Tasks 15–16 | Open — explicitly out of this sub-plan |
 | Live acceptance (Task 20) | parent | Out of scope |
-| Task 14 repair loop consumes closed accounting | Blocker 4 | Becomes unblocked at 12D close |
+| Task 14 repair loop consumes closed accounting | Blocker 4 | Unblocked at 12D close (2026-11-18) — owned by blocker 4 work |
 | SQLite Core-savepoint outer-rollback caveat | parent Task 12 history | Re-verify at 12A (savepoint fixes already landed; journey will re-prove) |
 
 ## Review Focus

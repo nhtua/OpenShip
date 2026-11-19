@@ -50,8 +50,14 @@ source capture and durable publication/replay. Parent Tasks 9–11 integration w
 closed at this scope; Task 12/13/14 gates remain open.
 
 **2026-11-18 accounting sub-plan:** the [Task 12 accounting and settlement sub-plan](2026-11-18-task-12-accounting-and-settlement.md)
-(user-approved 2026-11-18) wires production reservation charge/settlement, crash-charge-once
-recovery and monotonic DB-clock active-time admission to qualify Task 12 and unblock Task 14.
+CLOSED 2026-11-18 at `c511b06` (units 12A–12D accepted; merge-grade subplan review READY TO MERGE):
+production charge-before-dispatch/settle-once wiring, crash-charge-once interval recovery,
+monotonic DB-clock active-time admission and the credential-free acceptance journey (bounded
+repair retry preserved as the Task 14 precondition) now qualify parent Task 12 at this scope.
+Carried open gates, not closure: integrated-PostgreSQL Checkpoint-C journey; two pre-existing
+PG fixture failures (planning044 seed graph + new_fence seed, owned by earlier v6-allowance
+work); gateway-node settlement move owed to Task 14/15; continuation grants (Tasks 15–16)
+remain out of scope. Task 14 becomes unblocked; Task 13/14 gates remain open.
 Blocker ordering is tracked in the scratch progress ledger, not in-tree.
 
 **2026-11-14 scope clarification:** reuse v5 planning/execution/backend verification,
