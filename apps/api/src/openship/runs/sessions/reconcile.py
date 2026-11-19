@@ -13,6 +13,28 @@ class DispatchRecord(FrozenModel):
     status: Literal["pending", "dispatched", "started", "succeeded", "failed", "cancelled"]
 
 
+#: The durable tool-operation statuses in this reconciliation's vocabulary.
+#: The operation table is what a dispatch is on the ledger, so reading it here
+#: needs one bridge and no more: a status that never named a dispatch maps to
+#: None and stays out of the reconciliation. An interrupted operation was made
+#: terminal by recovery without its result, so it is preserved, not uncertain:
+#: the reconciliation never repeats it, and Task 15 owns its diagnosis.
+_OPERATION_DISPATCH_STATUSES = {
+    "admitted": "pending",
+    "dispatching": "dispatched",
+    "running": "started",
+    "succeeded": "succeeded",
+    "failed": "failed",
+    "cancelled": "cancelled",
+    "interrupted": "cancelled",
+}
+
+
+def operation_dispatch_status(status: str) -> str | None:
+    """One durable operation status as this reconciliation reads it."""
+    return _OPERATION_DISPATCH_STATUSES.get(status)
+
+
 class DispatchReconciliation(FrozenModel):
     committed: tuple[UUID, ...]
     uncertain: tuple[UUID, ...]

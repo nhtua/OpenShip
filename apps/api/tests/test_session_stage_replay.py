@@ -553,3 +553,169 @@ def test_malformed_committed_stage_fails_closed():
             load_committed_stage(db, key)
     finally:
         db.close()
+
+
+def test_unsettled_dispatch_becomes_uncertain(monkeypatch):
+    """A dispatch the ledger never settled is uncertainty, never a re-dispatch.
+
+    The operation, the charges and the attempt come only from the maintained
+    task graph's own node bodies and the real admission door; the fixture
+    supplies the sandbox transport a killed process leaves unreturned. The
+    reconciliation then reads exactly those ledger rows and keeps the charged
+    attempt accounted without paying for it again.
+    """
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.sessions.reconcile import (
+        DispatchRecord,
+        operation_dispatch_status,
+        reconcile_pending_dispatch,
+    )
+    from src.openship.runs.tasks.allowances import TaskWorkReservation
+    from src.openship.runs.tasks.models import TaskRepairCycle, TaskStepAttempt
+    from tests.conftest import TestSessionLocal
+    from tests.test_v6_checkpoint_b_qualification import (
+        _ledger_reading,
+        _v6_worker_lane,
+    )
+
+    lane, gateway, _seen, worker = _v6_worker_lane(monkeypatch, crash=True)
+    try:
+        worker.process_job(lane["claim"])
+    finally:
+        worker.engine.dispose()
+    assert gateway.operations, "the maintained admission really dispatched"
+    dispatch = gateway.operations[0]
+
+    with TestSessionLocal() as before:
+        rows = before.query(ToolOperation).filter_by(run_id=lane["run_id"]).all()
+        ledger_before = _ledger_reading(before, lane["task_id"])
+    assert len(rows) == 1 and rows[0].id == dispatch
+    assert rows[0].status == "admitted"
+
+    mapped = tuple(
+        DispatchRecord(operation_id=row.id, status=operation_dispatch_status(row.status))
+        for row in rows
+    )
+    outcome = reconcile_pending_dispatch(mapped, committed_operation_ids=set())
+    assert outcome.automatic_executions == 0
+    assert outcome.uncertain == (dispatch,)
+    assert outcome.committed == () and outcome.preserved == ()
+    assert outcome.dispatches == mapped
+
+    # Reconciling writes nothing: no second operation, no re-charge, and the
+    # one charged attempt stays settled exactly once with nothing left open.
+    with TestSessionLocal() as after:
+        rows_after = after.query(ToolOperation).filter_by(run_id=lane["run_id"]).all()
+        open_after = after.query(TaskWorkReservation).filter_by(task_id=lane["task_id"]).all()
+        ledger_after = _ledger_reading(after, lane["task_id"])
+        attempt_rows = after.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
+        cycle_rows = after.query(TaskRepairCycle).filter_by(task_id=lane["task_id"]).all()
+    assert len(rows_after) == 1, "the unsettled dispatch was never repeated"
+    assert rows_after[0].status == "admitted"
+    assert open_after == [] and ledger_after["rows"] == [], "no charge stayed open"
+    assert ledger_after["consumed"] == ledger_before["consumed"], "nothing re-charged"
+    assert attempt_rows == [], "nothing repaired an unsettled dispatch"
+    assert len(cycle_rows) == 1, "no repair cycle joined the ledger"
+
+
+def test_checkpoint_lag_between_operation_and_publication_publishes_once(monkeypatch):
+    """Operation committed, checkpoint lost, publication replayed: one each.
+
+    The lane's task dispatch goes through the maintained graph's own node
+    bodies and real admission; the conversation episode then goes through the
+    maintained graph with a saver that fails its write AFTER the committed
+    stage, the crash order Checkpoint B names. Replaying reuses the committed
+    answer and publishes exactly one public response identity.
+    """
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.sessions.reconcile import (
+        DispatchRecord,
+        operation_dispatch_status,
+        reconcile_pending_dispatch,
+    )
+    from src.openship.runs.tasks.models import TaskStepAttempt
+    from src.openship.runs.transcript import commit_public_response
+    from tests.conftest import TestSessionLocal
+    from tests.test_task_allowances_v6 import _lane_invocation, _lane_state
+    from tests.test_v6_checkpoint_b_qualification import _v6_worker_lane
+
+    lane, _gateway, _seen, _worker = _v6_worker_lane(monkeypatch, crash=False)
+    from src.openship.runs.task_graph import build_task_graph
+    from tests.test_task_allowances_v6 import _LaneGateway
+
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: _LaneGateway(lane=lane, probe=[]),
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    graph.builder.nodes["dispatch"].runnable.invoke({**state, "cursor": step_out["cursor"]})
+    with TestSessionLocal() as db:
+        dispatched = db.query(ToolOperation).filter_by(run_id=lane["run_id"]).all()
+    assert len(dispatched) == 1, "the maintained dispatch committed one operation"
+    committed_operation_ids = {row.id for row in dispatched}
+
+    session_id, run_id = lane["session_id"], lane["run_id"]
+    published = []
+
+    def publish(response):
+        with TestSessionLocal() as publication_db:
+            entry = commit_public_response(
+                publication_db,
+                session_id=session_id,
+                conversation_id=lane["conversation_id"],
+                run_id=run_id,
+                response=response,
+            )
+            publication_db.commit()
+            published.append(entry.id)
+            return entry
+
+    clients = _Clients(answer="saved answer", publish=publish)
+    runtime = _runtime(clients, session_id, run_id)
+    saver = _FailAfterStageSaver(session_id)
+    episode = build_conversation_graph(saver, runtime_factory=lambda: runtime)
+    config = {"configurable": {"thread_id": str(session_id)}}
+    with pytest.raises(RuntimeError, match="checkpoint write injected"):
+        episode.invoke({"new_input": _input()}, config=config, durability="sync")
+    checkpoint = episode.get_state(config).values
+    episode.invoke(
+        {
+            "invocation_mode": "recover",
+            "cursor": checkpoint.get("cursor") or {"stage": "answer"},
+            "active_run_id": str(run_id),
+            "entries": checkpoint.get("entries", ()),
+        },
+        config=config,
+        durability="sync",
+    )
+
+    assert clients.calls == 1, "the replay reused the committed answer"
+    assert len(published) == 1, "the crash order published one response"
+    identity = published[0]
+    with TestSessionLocal() as db:
+        assistant = db.query(Message).filter_by(run_id=run_id, role="assistant").all()
+        entries = db.query(SessionEntry).filter_by(session_id=session_id).filter(
+            SessionEntry.reference_id == str(identity)
+        ).all()
+        operations = db.query(ToolOperation).filter_by(run_id=run_id).all()
+        attempts = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
+    assert len(assistant) == 1 and assistant[0].id == identity
+    assert len(entries) == 1
+    assert len(operations) == 1, "the replayed episode dispatched nothing again"
+    assert attempts and len(attempts) == 1, "one committed attempt, never two"
+
+    settled = reconcile_pending_dispatch(
+        tuple(
+            DispatchRecord(
+                operation_id=row.id, status=operation_dispatch_status(row.status)
+            )
+            for row in operations
+        ),
+        committed_operation_ids=committed_operation_ids,
+    )
+    assert settled.uncertain == (), "a committed dispatch is never uncertain"
+    assert settled.committed == tuple(row.id for row in operations)
+    assert settled.automatic_executions == 0
+

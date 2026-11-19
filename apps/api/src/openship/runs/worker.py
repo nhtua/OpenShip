@@ -58,6 +58,7 @@ from .queue import (
     reconcile_expired,
     renew,
 )
+from .sessions.reconcile import DispatchReconciliation
 
 logger = logging.getLogger("worker")
 
@@ -245,6 +246,8 @@ class Worker:
         self.worker_id = worker_id
         self.running = True
         self._closed = False
+        #: The worker's reading of this run's dispatch ledger, set once per job.
+        self.v6_dispatch_reconciliation = None
         self._checkpointer_injected = checkpointer is not _INSTALLATION
         self.refresh_availability_during_run = refresh_availability_during_run
         # Load the mounted snapshot once per process, and only when enabled
@@ -550,6 +553,61 @@ class Worker:
             deadline_seconds=deadline_seconds,
             graph_thread_id=graph_thread_id,
         )
+
+    @staticmethod
+    def _v6_committed_operation_ids(graph_state) -> set[uuid.UUID]:
+        """The operation identities the durable graph state already references."""
+        committed: set[uuid.UUID] = set()
+        for entry in (graph_state or {}).get("entries") or ():
+            provenance = entry.get("provenance") or {}
+            raw = provenance.get("operation_id")
+            if raw is None:
+                continue
+            try:
+                committed.add(uuid.UUID(str(raw)))
+            except (ValueError, TypeError, AttributeError):
+                logger.warning(
+                    "[worker] A committed conversation entry names an unreadable operation"
+                )
+        return committed
+
+    def _reconcile_v6_unsettled_dispatch(self, job, *, run_id, graph_state) -> DispatchReconciliation:
+        """One reading of this run's dispatch ledger, as an honest disposition.
+
+        The operations are the ones the ledger holds for this run, mapped through
+        the reconciliation's own vocabulary; the committed identities are the
+        ones the durable graph state already references. A dispatch neither
+        committed nor settled is uncertain, and nothing here writes, charges or
+        dispatches: the charged attempt keeps its one settlement and Task 15
+        owns any recovery choice.
+        """
+        from ..execution.models import ToolOperation
+        from .sessions.reconcile import (
+            DispatchRecord,
+            operation_dispatch_status,
+            reconcile_pending_dispatch,
+        )
+
+        dispatches = []
+        for operation in job.query(ToolOperation).filter_by(run_id=run_id).all():
+            status = operation_dispatch_status(operation.status)
+            if status is None:
+                continue
+            dispatches.append(
+                DispatchRecord(operation_id=operation.id, status=status)
+            )
+        outcome = reconcile_pending_dispatch(
+            tuple(dispatches),
+            committed_operation_ids=self._v6_committed_operation_ids(graph_state),
+        )
+        if outcome.uncertain:
+            logger.warning(
+                "[%s] Run %s keeps %s dispatch(es) unsettled: uncertain, never repeated or repaired",
+                self.worker_id,
+                run_id,
+                len(outcome.uncertain),
+            )
+        return outcome
 
     @staticmethod
     def _v6_published_entry_id(graph_state, response: str) -> uuid.UUID:
@@ -1657,6 +1715,32 @@ class Worker:
                     "publishing no final message or completion"
                 )
                 return True
+
+            # Checkpoint B: a dispatch this run's ledger never settled is
+            # uncertainty the worker must name, not permission to run that work
+            # again or to repair it - Task 15 owns that decision and is absent.
+            # The committed identities are the operations the durable graph
+            # state already references; every other operation this run recorded
+            # is still pending, dispatched or unreturned. Reconciling reads the
+            # ledger only: it writes nothing and dispatches nothing, so the
+            # charged attempt stays accounted exactly once and no new automatic
+            # execution can join this turn.
+            self.v6_dispatch_reconciliation = None
+            if run.graph_version == 6:
+                self.v6_dispatch_reconciliation = self._reconcile_v6_unsettled_dispatch(
+                    job,
+                    run_id=run_id,
+                    graph_state=graph_state if failure is None else None,
+                )
+                if self.v6_dispatch_reconciliation.uncertain and failure is None:
+                    # Fail closed: this turn's answer is not this run's success
+                    # while one of its own dispatches is still unresolved.
+                    failure = ProviderError(
+                        "execution_interrupted",
+                        safe_message=(
+                            "A tool dispatch from this run is unresolved and will not be repeated automatically."
+                        ),
+                    )
 
             published_entry_id = None
             if run.graph_version == 6 and failure is None:
