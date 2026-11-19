@@ -266,6 +266,62 @@ class TaskStopV6(FrozenModel):
         return self
 
 
+class SettledFailure(FrozenModel):
+    """One failure claim to prove against the durable attempt rows.
+
+    The claim carries the attempt identity and the digest of the report the
+    attempt published, but proves nothing by itself: ``select_repair`` reads
+    the task's own ``TaskAttemptV2`` rows to decide whether the claim names a
+    settled, failure-shaped attempt. A claim for a running or uncertain
+    attempt - one that may still be dispatched or may have run - is not a
+    settled failure, and nothing here repairs it.
+    """
+
+    schema_version: Literal[1] = 1
+    attempt_id: UUID
+    task_id: UUID
+    step_id: str = Field(pattern=STEP_ID_PATTERN)
+    ordinal: int = Field(ge=1)
+    status: Literal["failed", "interrupted", "uncertain", "running"]
+    report_digest: str | None = Field(default=None, pattern=SHA256_PATTERN)
+
+
+class RepairDisposition(FrozenModel):
+    """What the durable records decide about one settled failure.
+
+    ``repair`` names the same logical step whose next attempt would run;
+    ``refuse`` reuses a blocker kind and limiting dimension an ``evaluate_allowance``
+    outcome already named, and says it in the open. Neither action dispatches,
+    charges, or records anything.
+    """
+
+    schema_version: Literal[1] = 1
+    action: Literal["repair", "refuse"]
+    step_id: str | None = Field(default=None, pattern=STEP_ID_PATTERN)
+    next_ordinal: int | None = Field(default=None, ge=1)
+    reason: Literal["allowance_exhausted"] | None = None
+    blocker: Literal["task", "episode", "hard"] | None = None
+    dimension: str | None = Field(default=None, min_length=1, max_length=64)
+    message: str = Field(min_length=1, max_length=512)
+
+    @model_validator(mode="after")
+    def _refusal_names_the_blocker(self) -> RepairDisposition:
+        if self.action == "refuse":
+            if self.blocker is None or self.dimension is None:
+                raise ValueError(
+                    "an allowance refusal must reuse the blocker kind and limiting dimension "
+                    "the allowance evaluation already named"
+                )
+            if self.dimension not in self.message:
+                raise ValueError("a refusal must name the limiting dimension it hit")
+        else:
+            if self.step_id is None or self.next_ordinal is None:
+                raise ValueError("a repair disposition names the step and the next attempt ordinal")
+            if self.blocker is not None or self.reason is not None:
+                raise ValueError("an admissible repair carries no blocker or refusal reason")
+        return self
+
+
 def _first_required_criterion(step: TaskStepV2) -> str | None:
     """The criterion that makes that step's completion mean anything at all."""
     for criterion in step.completion_criteria:
