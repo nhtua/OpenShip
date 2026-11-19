@@ -194,35 +194,79 @@ def test_planning044_upgrades_populated_postgres_043_schema(tmp_path):
             connection.execute(
                 text("INSERT INTO alembic_version VALUES ('planning043')")
             )
+            # The seed mirrors the committed ``planning043`` surface exactly —
+            # ``git show 8930c5e:apps/api/alembic/versions/043_task_allowances.py``
+            # is the variant ``044_task_allowance_clock_ownership`` exists to
+            # upgrade: no ``active_run_id``/``active_fence`` columns, no
+            # reservation ``run_id``, the legacy ``uq_task_work_reservation_key``
+            # UNIQUE pair and the weaker ``ck_task_allowances_counts`` CHECK.
+            # Both FK constraints stay live, so a populated seed needs its real
+            # ``task_records`` row (``044`` refuses legacy rows whose run/fence
+            # provenance it cannot establish — see its refusal messages below).
             connection.execute(text("CREATE TABLE runs (id UUID PRIMARY KEY)"))
             connection.execute(text("CREATE TABLE task_records (id UUID PRIMARY KEY)"))
+            task_id = "50000000-0000-0000-0000-000000000001"
+            connection.execute(
+                text("INSERT INTO task_records VALUES (:task_id)"),
+                {"task_id": task_id},
+            )
             connection.execute(
                 text(
                     "CREATE TABLE task_allowances ("
-                    "task_id UUID PRIMARY KEY, base_json TEXT NOT NULL, "
-                    "consumed_json TEXT NOT NULL, reserved_json TEXT NOT NULL, "
-                    "usage_json TEXT NOT NULL, revision INTEGER NOT NULL, "
-                    "count INTEGER NOT NULL, active_started_at TIMESTAMPTZ, "
-                    "active_deadline_at TIMESTAMPTZ, active_ms BIGINT NOT NULL)"
+                    "task_id UUID NOT NULL PRIMARY KEY "
+                    "REFERENCES task_records (id) ON DELETE CASCADE, "
+                    "base_json TEXT NOT NULL, "
+                    "consumed_json TEXT NOT NULL DEFAULT '{}', "
+                    "reserved_json TEXT NOT NULL DEFAULT '{}', "
+                    "usage_json TEXT NOT NULL DEFAULT '{}', "
+                    "revision INTEGER NOT NULL DEFAULT 1, "
+                    "count INTEGER NOT NULL DEFAULT 1, "
+                    "active_started_at TIMESTAMPTZ, "
+                    "active_deadline_at TIMESTAMPTZ, "
+                    "active_ms BIGINT NOT NULL DEFAULT 0, "
+                    "CONSTRAINT ck_task_allowances_counts "
+                    "CHECK (revision >= 1 AND count >= 1 AND active_ms >= 0))"
                 )
             )
             connection.execute(
                 text(
                     "CREATE TABLE task_work_reservations ("
-                    "id UUID PRIMARY KEY, task_id UUID NOT NULL, "
+                    "id UUID PRIMARY KEY, "
+                    "task_id UUID NOT NULL "
+                    "REFERENCES task_allowances (task_id) ON DELETE CASCADE, "
                     "reservation_key VARCHAR(192) NOT NULL, charge_json TEXT NOT NULL, "
                     "created_at TIMESTAMPTZ NOT NULL DEFAULT now(), "
                     "CONSTRAINT uq_task_work_reservation_key "
                     "UNIQUE(task_id, reservation_key))"
                 )
             )
+            # A real populated row carries the pinned base allowance exactly as
+            # ``allowances.TaskBaseAllowance`` persists it — never a placeholder
+            # ``{}`` that ``_base_from_json`` would call incomplete.
+            base_json = json.dumps(
+                {
+                    "steps": 32,
+                    "tool_calls": 64,
+                    "model_turns": 128,
+                    "generation_attempts": 256,
+                    "output_tokens": 48_000,
+                    "active_ms": 24 * 60 * 60 * 1000,
+                },
+                sort_keys=True,
+            )
             connection.execute(
                 text(
-                    "INSERT INTO task_allowances VALUES "
-                    "('50000000-0000-0000-0000-000000000001', '{}', "
-                    ":consumed, '{}', '{}', 1, 1, NULL, NULL, 37)"
+                    "INSERT INTO task_allowances "
+                    "(task_id, base_json, consumed_json, reserved_json, usage_json, "
+                    "revision, count, active_started_at, active_deadline_at, active_ms) "
+                    "VALUES (:task_id, :base_json, :consumed, '{}', '{}', 1, 1, NULL, "
+                    "NULL, 37)"
                 ),
-                {"consumed": '{"tool_calls":2}'},
+                {
+                    "task_id": task_id,
+                    "base_json": base_json,
+                    "consumed": '{"tool_calls":2}',
+                },
             )
         lane_engine.dispose()
         lane_engine = None
@@ -241,8 +285,13 @@ def test_planning044_upgrades_populated_postgres_043_schema(tmp_path):
             "[handler_console]\nclass = StreamHandler\nargs = (sys.stderr,)\n"
             "[formatter_generic]\nformat = %(levelname)-5.5s [%(name)s] %(message)s\n"
         )
+        # Qualify exactly ``043 -> 044``: ``044`` is 043's compatibility successor
+        # (alembic down_revision chain), while the alembic head is
+        # ``045_task_input_authority``, whose real surface reflects
+        # ``task_input_bindings`` — a table this 043-schema lane seed deliberately
+        # does not build. ``upgrade head`` overshoots the transition under test.
         upgraded = subprocess.run(
-            [sys.executable, "-m", "alembic", "-c", str(ini), "upgrade", "head"],
+            [sys.executable, "-m", "alembic", "-c", str(ini), "upgrade", "planning044"],
             cwd=api_root,
             env={**os.environ, "PYTHONPATH": f"{api_root / 'src'}:{api_root}"},
             capture_output=True,
@@ -1094,10 +1143,37 @@ def test_active_clock_preserves_higher_consumed_highwater(allowance_pg):
         assert json.loads(row.consumed_json)["active_ms"] >= 123
 
 
+def _pinned_v6_lane_with_episode_deadline(db, run, claim, *, active_deadline_at):
+    """Pin the run's v6 configuration with an explicit episode active deadline.
+
+    ``v6_clock._open_active_interval`` caps a fresh interval deadline at the
+    pinned ``ExecutionConfigV6.episode_limits.active_deadline_at``. Without a
+    cap, a fresh interval already carries the whole task-level active budget
+    (base ``active_ms`` = 24h), so recovery of such an abandoned interval would
+    legitimately refuse with ``task_allowance_exhausted:active_ms``. The near
+    deadline here is what makes the abandoned interval bounded — the real
+    takeover shape — leaving task-level budget for the replacement fence.
+    """
+    run.execution_configuration = _pinned_v6_configuration(
+        run.id,
+        run.project_id,
+        run.conversation_id,
+        claim.user_id,
+        active_deadline_at=active_deadline_at,
+    )
+    db.commit()
+
+
 def test_new_fence_recovers_abandoned_interval_once(allowance_pg):
     with allowance_pg() as db:
         task, run, old_claim = _create_task_claim(
             db, worker="abandoned-clock-worker"
+        )
+        episode_deadline = db.execute(
+            text("SELECT clock_timestamp() + interval '1500 milliseconds'")
+        ).scalar_one()
+        _pinned_v6_lane_with_episode_deadline(
+            db, run, old_claim, active_deadline_at=episode_deadline
         )
         open_active_interval(
             db, claim=old_claim, task_id=task.id, now=datetime.now(UTC)
@@ -1106,6 +1182,9 @@ def test_new_fence_recovers_abandoned_interval_once(allowance_pg):
         old_row = db.get(TaskAllowanceRecord, task.id)
         old_started = old_row.active_started_at
         old_deadline = old_row.active_deadline_at
+        # The pinned episode deadline caps the fresh interval: that cap is the
+        # only durable bound recovery can settle the abandoned interval against.
+        assert old_deadline == episode_deadline
         run.fence = 2
         job = db.query(RunJob).filter_by(run_id=run.id).one()
         job.fence = 2
@@ -1124,16 +1203,34 @@ def test_new_fence_recovers_abandoned_interval_once(allowance_pg):
         )
         db.commit()
         recovered = db.get(TaskAllowanceRecord, task.id)
+        # Recovery settles the abandoned interval conservatively ONCE up to its
+        # stored (capped) deadline — ``v6_clock._settle_interval`` with
+        # ``conservative=True`` charges exactly ``elapsed_active_ms(started,
+        # stored_deadline)`` and clears the interval, so no later takeover can
+        # charge this interval a second time.
+        abandoned = old_deadline - old_started
+        settled_ms = (
+            abandoned.days * 86_400_000
+            + abandoned.seconds * 1000
+            + (abandoned.microseconds + 999) // 1000
+        )
         assert recovered.active_ms >= int(
             (old_deadline - old_started).total_seconds() * 1000
         )
+        assert recovered.active_ms == settled_ms
+        assert recovered.active_run_id == run.id
+        assert recovered.active_fence == 2
+        assert new_deadline == episode_deadline
         recovered_total = recovered.active_ms
-        open_active_interval(
+        # The same run/fence owns the open interval now, so a second open is
+        # the idempotent replay branch — no new settle, no re-charge.
+        replay_deadline = open_active_interval(
             db, claim=new_claim, task_id=task.id, now=datetime.now(UTC)
         )
         db.commit()
         assert db.get(TaskAllowanceRecord, task.id).active_ms == recovered_total
-        assert new_deadline <= datetime.now(UTC) + timedelta(milliseconds=20)
+        assert replay_deadline == new_deadline == episode_deadline
+        assert new_deadline <= datetime.now(UTC) + timedelta(seconds=2)
 
 
 def test_second_live_run_cannot_steal_task_active_interval(allowance_pg):
