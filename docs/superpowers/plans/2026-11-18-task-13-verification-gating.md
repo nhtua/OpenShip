@@ -18,7 +18,7 @@
 - `planning_v2_enabled` default stays `False` (`config.py:33`); tests may only monkeypatch the gate.
 - NO new Alembic revision (head stays `045_task_input_authority`; planning046-class stays absent). If `verify_step_v6` needs storage, it reuses existing rows.
 - No new `RETRYABLE_ERROR_CODES` (`providers/errors.py:164` stays `{"rate_limited", "provider_unavailable"}`); honest blockers reuse existing stop kinds (`v6_contracts.py:186` incl. `needs_input`).
-- Credential hygiene: `TEST_POSTGRES_URL` credentials only in process env; `git grep 'sdd_test_pw' <head>` must be 0 hits.
+- Credential hygiene: `TEST_POSTGRES_URL` credentials only in process env; a `git grep` for the committed fixture password must return 0 hits at head.
 - Commit discipline: fresh `/tmp` message file, staged rayloc secret scan must pass, explicit paths on `git add`/`git commit --`, never `-A`/`-a`/amend; no push/merge without user consent.
 - Inspect at most existing admitted artifact-byte limits; oversized unsupported evidence stays unverified (never "passed", never fabricated).
 - Continuation grants (Tasks 15–16), the Task 14 repair loop itself, and live acceptance (Task 20) are out of this sub-plan.
