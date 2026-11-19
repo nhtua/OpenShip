@@ -227,8 +227,17 @@ def test_v6_worker_reconciles_unsettled_dispatch_without_redispatch(monkeypatch)
         operations = db.query(ToolOperation).filter_by(run_id=lane["run_id"]).all()
         reservations = db.query(TaskWorkReservation).filter_by(task_id=lane["task_id"]).all()
         attempts = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
-        tool_attempts = db.query(ToolAttempt).all()
-        slots = db.query(ExecutionSlot).all()
+        tool_attempts = (
+            db.query(ToolAttempt).filter_by(operation_id=unsettled.operation_id).all()
+        )
+        slots = (
+            db.query(ExecutionSlot)
+            .filter_by(
+                run_id=lane["run_id"],
+                operation_id=unsettled.operation_id,
+            )
+            .all()
+        )
         ledger = _ledger_reading(db, lane["task_id"])
         run = db.get(Run, lane["run_id"])
 
