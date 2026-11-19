@@ -28,6 +28,8 @@ import hashlib
 import math
 from datetime import UTC, datetime
 
+import pytest
+
 from src.openship.execution.models import ToolAttempt, ToolOperation
 from src.openship.runs.tasks.allowances import AllowanceAdmission
 from src.openship.runs.tasks.checks import CriterionResult
@@ -1404,6 +1406,141 @@ def test_exhausted_diagnosis_publishes_retained_error_no_fresh_generation(
         "one ledger snapshot per dispatch leg (model turn + gateway), none for a diagnosis"
     )
     assert task.status != "completed"
+    assert cycle.grant_id is None
+    assert {row.status for row in rows} == {"failed"}
+
+
+def test_no_automatic_fourth_attempt(monkeypatch, tmp_path):
+    """Exactly three dispatches per cycle: the fourth selection refuses by name.
+
+    The cycle's ``total_attempts`` bound (the config value pinned at 3 for the
+    cycle) is the whole bound: three distinct settled failures on one step
+    consume it, and the switch's next selection is an allowance-blocked stop
+    NAMING the binding dimension (``total_attempts``), never a silent cap and
+    never an uncapped dispatch. The attempt rows, the ledger tallies and the
+    ledger's open reservations all prove it, and the step node's own ceiling
+    refuses the same way when the refused cursor is forced back through
+    selection.
+    """
+    from src.openship.config import settings
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.models import (
+        TaskRecord,
+        TaskRepairCycle,
+        TaskStepAttempt,
+    )
+    from tests.conftest import TestSessionLocal
+    from tests.test_python_failed_publication import (
+        _V6_FAILURE_SOURCE,
+        _v6_failure_stream,
+    )
+    from tests.test_task_allowances_v6 import (
+        _dispatch_consumed,
+        _lane_invocation,
+        _lane_state,
+        _v6_dispatch_lane,
+        _v6_ledger,
+    )
+    from tests.test_task_verification_v6 import _store
+
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    _widen_v6_loop_limits(lane)
+    from tests.sandboxes.test_tool import REQUIREMENTS
+
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list[dict] = []
+    # Three DIFFERENT sources: three different fingerprints, so the two-match
+    # rule cannot stand in for the cycle bound here.
+    sources = (
+        _V6_FAILURE_SOURCE,
+        _V6_FAILURE_SOURCE + b"# attempt two\n",
+        _V6_FAILURE_SOURCE + b"# attempt three\n",
+    )
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _repair_model_turn(probe, lane, sources),
+    )
+    gateway = _PublishingRepairGateway(
+        lane=lane,
+        probe=probe,
+        store=store,
+        published={},
+        programs=sources,
+        streams=(_v6_failure_stream(),) * 3,
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    for attempt in range(3):
+        dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+            {**state, "cursor": step_out["cursor"]}
+        )
+        switch_out = graph.builder.nodes["switch"].runnable.invoke(
+            {**state, "cursor": dispatch_out["cursor"]}
+        )
+        if attempt < 2:
+            assert switch_out["cursor"]["next_action"] == "repair"
+            step_out = graph.builder.nodes["step"].runnable.invoke(
+                {**state, "cursor": switch_out["cursor"]}
+            )
+
+    refusal = switch_out["cursor"]
+    assert refusal["stopped"] == "allowance_exhausted"
+    assert refusal["next_action"] == "stop"
+    assert "total_attempts" in refusal["awaiting"]
+    assert "no fresh model diagnosis ran" in refusal["awaiting"]
+
+    # The step node's own ceiling is honest too: even a selection that asks
+    # for the repair action refuses the fourth ordinal by naming the binding
+    # dimension - the bound is never a silent cap and never a dispatch.
+    forced_cursor = {
+        key: value
+        for key, value in refusal.items()
+        if key not in ("stopped", "next_action", "awaiting")
+    }
+    forced_cursor.update({"next_action": "repair", "action_step_id": "analyze"})
+    with pytest.raises(ProviderError) as forced:
+        graph.builder.nodes["step"].runnable.invoke({**state, "cursor": forced_cursor})
+    assert forced.value.code == "budget_exceeded"
+    assert "total_attempts" in forced.value.safe_message
+
+    with TestSessionLocal() as db:
+        rows = (db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"])).all()
+        settled = _v6_ledger(db, lane["task_id"])
+        task = db.get(TaskRecord, lane["task_id"])
+        cycle = (
+            db.query(TaskRepairCycle)
+            .filter_by(task_id=lane["task_id"], status="active")
+            .one()
+        )
+    assert len(rows) == 3, "exactly three dispatches - never a fourth"
+    assert sorted(row.ordinal for row in rows) == [1, 2, 3]
+    assert {row.step_id for row in rows} == {"analyze"}
+    assert settled["rows"] == [], "every attempt's charges settled exactly once"
+    assert _dispatch_consumed(settled["consumed"]) == {
+        "steps": 1,
+        "model_turns": 3,
+        "tool_calls": 3,
+    }, "one logical step charged its step once, plus three attempts of work"
+    assert settled["usage"] == {"steps": 1, "model_turns": 3, "tool_calls": 3}
+    assert gateway.legs == 3
+    assert len(probe) == 6, (
+        "one snapshot per dispatch leg: three model turns, no diagnosis"
+    )
+    assert task.status != "completed"
+    assert cycle.total_attempts == 3
     assert cycle.grant_id is None
     assert {row.status for row in rows} == {"failed"}
 
