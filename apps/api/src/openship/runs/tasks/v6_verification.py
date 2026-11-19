@@ -1,0 +1,259 @@
+"""Per-criterion v6 step verdicts built from durable published evidence.
+
+This module reads only records: the task's current plan revision, the
+committed attempts that bind step attempts to operations, the artifact rows
+those operations recorded, and the bytes the store still proves for them.
+It reuses the v5 verification discipline exactly - ``_published_rows`` makes
+the operation the only authority for what it published (no model-named
+identity is ever consulted), ``_artifact_covers`` revalidates same-scope
+provenance and ``_stored_bytes`` rehashes what is actually stored - and
+delegates each criterion to ``evaluate_criterion``, whose outcome is what
+appears in the report with its evidence-binding refs.
+
+What it deliberately cannot do:
+
+* Supply evidence through a dependency that was skipped or whose latest
+  attempt failed: such a step contributes nothing to a dependent criterion,
+  so the dependent outcome stays ``needs_input``/``failed``, never ``passed``.
+* Judge a semantic criterion: with no reviewed judge method its honest stage
+  is ``needs_input`` (Blocker 5 owns the reviewed semantic evaluator).
+* Charge or dispatch anything: verification reads evidence only, and the
+  attempt's own accounting (blocker 2) is never re-opened here.
+* Fabricate coverage: an unsupported, oversized or unresolvable criterion
+  stays unverified.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from uuid import UUID
+
+from ...runs.queue import Claim
+from .checks import evaluate_criterion
+from .models import TaskPlanRecord, TaskRecord, TaskRunBinding, TaskStepAttempt
+from .v6_contracts import CriterionOutcomeV2, TaskPlanV2, VerificationReportV2
+from .verification import (
+    VerificationError,
+    _artifact_covers,
+    _operation_row,
+    _published_rows,
+    _stored_bytes,
+)
+
+
+def _step_attempts(db, task_id: UUID, step_id: str) -> list[TaskStepAttempt]:
+    """This task's committed attempts for one step, oldest first.
+
+    The task-member variant of the v5 ``_step_attempts``: a v6 task spans
+    several bound runs, so its attempts are read by task identity, not one
+    run.
+    """
+    return (
+        db.query(TaskStepAttempt)
+        .filter(TaskStepAttempt.task_id == task_id, TaskStepAttempt.step_id == step_id)
+        .order_by(TaskStepAttempt.ordinal)
+        .all()
+    )
+
+
+def _published_evidence(
+    db,
+    *,
+    task: TaskRecord,
+    task_id: UUID,
+    step_id: str,
+) -> dict[UUID, bytes]:
+    """Bytes the step's latest succeeded attempt published, or nothing at all.
+
+    A failed, skipped or missing attempt publishes no evidence: the operation
+    rows and provenance checks below are never reached, so neither a failed
+    dependency's real failure-diagnostic artifacts nor a skipped step's
+    planned outputs can bind into a dependent criterion.
+    """
+    attempts = _step_attempts(db, task_id, step_id)
+    if not attempts or attempts[-1].status != "succeeded":
+        return {}
+    operation = _operation_row(db, attempts[-1].operation_id)
+    if (
+        operation is None
+        or operation.status != "succeeded"
+        or operation.project_id != task.project_id
+        or operation.conversation_id != task.conversation_id
+    ):
+        return {}
+    evidence: dict[UUID, bytes] = {}
+    for row in _published_rows(db, operation):
+        if not _artifact_covers(row, operation):
+            continue
+        data = _stored_bytes(row)
+        if data is not None:
+            evidence[row.id] = data
+    return evidence
+
+
+def _skipped_steps(task: TaskRecord) -> set[str]:
+    """The durable skip state this task carries (a resolved user-skip)."""
+    try:
+        skipped = json.loads(task.skipped_steps_json)
+    except (TypeError, ValueError):
+        raise VerificationError(
+            "state_corrupt", "the durable skip state is not readable"
+        ) from None
+    return {str(step) for step in skipped} if isinstance(skipped, list) else set()
+
+
+def verify_step_v6(
+    db,
+    *,
+    claim: Claim,
+    task_id: UUID,
+    step_id: str,
+) -> VerificationReportV2:
+    """One v6 step's per-criterion verdict, or the gap that keeps it unverified.
+
+    Every criterion of the step's plan entry is evaluated against evidence
+    the backend resolved from published rows only: the step's own
+    operation's rows plus each dependency's rows - the latter only if that
+    dependency's latest attempt really succeeded and it was not skipped.
+    A cited binding that resolves to nothing makes its criterion outcome
+    ``needs_input``; ``evaluate_criterion`` decides the rest, and the report
+    can only claim ``passed`` when every recorded outcome passed.
+    """
+    if not isinstance(claim, Claim):
+        raise VerificationError(
+            "claim_invalid", "a worker claim is required to verify a v6 step"
+        )
+    task = db.get(TaskRecord, task_id)
+    if task is None:
+        raise VerificationError("task_unknown", "the task does not exist in this scope")
+    if task.graph_version != 6:
+        raise VerificationError(
+            "graph_version", "v6 verification applies to v6 tasks only"
+        )
+    if claim.user_id is None or claim.user_id != task.initiator_id:
+        raise VerificationError(
+            "claim_scope", "the claim does not belong to the task's initiator"
+        )
+    binding = db.query(TaskRunBinding).filter_by(run_id=claim.run_id).one_or_none()
+    if (binding is None and task.run_id != claim.run_id) or (
+        binding is not None and binding.task_id != task_id
+    ):
+        raise VerificationError(
+            "claim_task_mismatch", "the claimed run does not belong to this task"
+        )
+
+    row = (
+        db.query(TaskPlanRecord)
+        .filter(
+            TaskPlanRecord.task_id == task_id,
+            TaskPlanRecord.revision == task.current_revision,
+        )
+        .one_or_none()
+    )
+    if row is None:
+        raise VerificationError(
+            "plan_missing", "the task has no current plan revision to verify"
+        )
+    try:
+        plan = TaskPlanV2.model_validate_json(row.plan_json)
+    except ValueError as exc:
+        raise VerificationError(
+            "plan_invalid", "the stored plan is not a valid v6 plan"
+        ) from exc
+    if (
+        plan.revision != row.revision
+        or row.digest
+        != hashlib.sha256(row.plan_json.encode("utf-8")).hexdigest()
+    ):
+        raise VerificationError(
+            "state_corrupt",
+            "the stored plan identity does not match its digest",
+        )
+    step = next((item for item in plan.steps if item.id == step_id), None)
+    if step is None:
+        raise VerificationError(
+            "step_unknown", "the step does not belong to the current plan"
+        )
+
+    skipped = _skipped_steps(task)
+    evidence_pool: dict[UUID, bytes] = {}
+    if step_id not in skipped:
+        evidence_pool.update(
+            _published_evidence(db, task=task, task_id=task_id, step_id=step_id)
+        )
+        for dependency in step.dependencies:
+            if dependency not in skipped:
+                evidence_pool.update(
+                    _published_evidence(
+                        db, task=task, task_id=task_id, step_id=dependency
+                    )
+                )
+
+    outcomes = [
+        evaluate_criterion(
+            criterion,
+            evidence={
+                binding.ref: evidence_pool[binding.ref]
+                for binding in criterion.evidence_bindings
+                if binding.ref in evidence_pool
+            },
+        )
+        for criterion in step.completion_criteria
+    ]
+
+    required = [
+        result
+        for result, criterion in zip(outcomes, step.completion_criteria)
+        if criterion.required
+    ]
+    if not step.completion_criteria:
+        status = "needs_input"
+    elif any(result.status == "failed" for result in required):
+        status = "failed"
+    elif outcomes and all(result.status == "passed" for result in outcomes):
+        status = "passed"
+    else:
+        status = "needs_input"
+
+    cited = tuple(
+        dict.fromkeys(
+            ref for result in outcomes for ref in result.evidence_refs
+        )
+    )[:32]
+    explanation = (
+        f"Step {step_id} is covered: every recorded criterion outcome passed "
+        "against the evidence cited below."
+        if status == "passed"
+        else (
+            f"Step {step_id} declares no completion criteria to verify."
+            if not outcomes
+            else (
+                f"Step {step_id} has a failed criterion outcome: the records "
+                "contradict the criterion."
+                if status == "failed"
+                else (
+                    f"Step {step_id} is not verified: at least one criterion "
+                    "outcome is unresolved (missing, unsupported or "
+                    "unjudgeable evidence)."
+                )
+            )
+        )
+    )
+    return VerificationReportV2(
+        task_id=task_id,
+        step_id=step_id,
+        plan_revision=plan.revision,
+        status=status,
+        outcomes=tuple(
+            CriterionOutcomeV2(
+                criterion_id=result.criterion_id,
+                status=result.status,
+                explanation=result.explanation,
+                evidence_refs=result.evidence_refs,
+            )
+            for result in outcomes
+        ),
+        evidence_refs=cited,
+        explanation=explanation,
+    )

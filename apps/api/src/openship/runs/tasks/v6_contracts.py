@@ -211,3 +211,30 @@ class TaskProgressV2(FrozenModel):
     verified_step_ids: tuple[str, ...] = ()
     skipped_step_ids: tuple[str, ...] = ()
     pending_decision_id: UUID | None = None
+
+
+class CriterionOutcomeV2(FrozenModel):
+    criterion_id: str = Field(min_length=1, max_length=64, pattern=STEP_ID_PATTERN)
+    status: Literal["passed", "failed", "needs_input"]
+    explanation: str = Field(default="", max_length=1024)
+    evidence_refs: tuple[UUID, ...] = Field(default=(), max_length=16)
+
+
+class VerificationReportV2(FrozenModel):
+    schema_version: Literal[2] = 2
+    task_id: UUID
+    step_id: str = Field(pattern=STEP_ID_PATTERN)
+    plan_revision: int = Field(ge=1)
+    status: Literal["passed", "failed", "needs_input"]
+    outcomes: tuple[CriterionOutcomeV2, ...] = Field(max_length=16)
+    evidence_refs: tuple[UUID, ...] = Field(default=(), max_length=32)
+    explanation: str = Field(default="", max_length=2048)
+
+    @model_validator(mode="after")
+    def _passed_only_with_all_outcomes(self) -> VerificationReportV2:
+        if self.status == "passed" and (
+            not self.outcomes
+            or any(outcome.status != "passed" for outcome in self.outcomes)
+        ):
+            raise ValueError("a passing report requires every recorded criterion outcome to pass")
+        return self
