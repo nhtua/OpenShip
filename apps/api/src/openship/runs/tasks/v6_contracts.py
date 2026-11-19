@@ -238,3 +238,150 @@ class VerificationReportV2(FrozenModel):
         ):
             raise ValueError("a passing report requires every recorded criterion outcome to pass")
         return self
+
+
+class TaskStopV6(FrozenModel):
+    """One honest task stop, stated in the vocabulary ``TaskProgressV2`` already has.
+
+    A stop carries no success and no uncertainty: the records either prove the
+    step or they do not, and the gap that says so is named so the person can
+    see what is missing rather than being handed a bare refusal.
+    """
+
+    disposition: Literal["blocked", "stopped"]
+    reason: Literal[
+        "needs_input", "policy", "repair_exhausted", "allowance_exhausted"
+    ] | None = None
+    step_id: str | None = Field(default=None, pattern=STEP_ID_PATTERN)
+    criterion_id: str | None = Field(
+        default=None, min_length=1, max_length=64, pattern=STEP_ID_PATTERN
+    )
+    evidence_refs: tuple[UUID, ...] = Field(default=(), max_length=8)
+    message: str = Field(min_length=1, max_length=512)
+
+    @model_validator(mode="after")
+    def _names_the_gap(self) -> TaskStopV6:
+        if self.criterion_id is not None and self.criterion_id not in self.message:
+            raise ValueError("a stop must name the criterion it blocks")
+        return self
+
+
+def _first_required_criterion(step: TaskStepV2) -> str | None:
+    """The criterion that makes that step's completion mean anything at all."""
+    for criterion in step.completion_criteria:
+        if criterion.required:
+            return criterion.criterion_id
+    return step.completion_criteria[0].criterion_id if step.completion_criteria else None
+
+
+def completion_stop_v6(
+    *,
+    plan: TaskPlanV2,
+    step_id: str,
+    report: VerificationReportV2 | None = None,
+    verified_step_ids: tuple[str, ...] = (),
+) -> TaskStopV6 | None:
+    """Map one v6 verdict onto the task's stop vocabulary, or allow completion.
+
+    ``verified_step_ids`` names the plan steps whose own report passed; a
+    settled attempt is not one of them, so a dependency that only ran its
+    operation cannot stand in for a verified dependency path. ``None`` is
+    returned only when the task may complete: this step's report passed, every
+    plan step is verified - so every required criterion passed - and every
+    dependency of every step is verified with it. Every refusal reuses an
+    existing ``TaskProgressV2`` kind, never ``uncertain``, and names the one
+    criterion that blocks. Nothing here dispatches or charges anything.
+    """
+    current = next((step for step in plan.steps if step.id == step_id), None)
+    if current is None or (report is not None and report.step_id != step_id):
+        raise ValueError("the plan and the report must name the step being gated")
+    if report is None:
+        return TaskStopV6(
+            disposition="blocked",
+            reason="needs_input",
+            step_id=step_id,
+            message=(
+                f"Step {step_id} carries no verdict yet, so completion has "
+                "nothing to gate on."
+            ),
+        )
+    if report.status != "passed":
+        blocking = next(
+            (
+                outcome
+                for outcome in report.outcomes
+                if outcome.status == "failed"
+            ),
+            None,
+        )
+        if blocking is None:
+            blocking = next(
+                (
+                    outcome
+                    for outcome in report.outcomes
+                    if outcome.status == "needs_input"
+                ),
+                None,
+            )
+        if blocking is None:
+            criterion = _first_required_criterion(current)
+            return TaskStopV6(
+                disposition="blocked",
+                reason="needs_input",
+                step_id=step_id,
+                criterion_id=criterion,
+                message=(
+                    f"Step {step_id} cannot complete: criterion {criterion} "
+                    "carries no verdict the records could resolve."
+                    if criterion is not None
+                    else f"Step {step_id} declares no criterion that could verify it."
+                )[:512],
+            )
+        return TaskStopV6(
+            disposition="blocked",
+            reason=(
+                "needs_input" if blocking.status == "needs_input" else None
+            ),
+            step_id=step_id,
+            criterion_id=blocking.criterion_id,
+            evidence_refs=blocking.evidence_refs[:8],
+            message=(
+                f"Step {step_id} cannot complete: criterion {blocking.criterion_id} "
+                f"is {blocking.status} against the records"
+                + (f" ({blocking.explanation[:180]})" if blocking.explanation else "")
+            )[:512],
+        )
+
+    verified = set(verified_step_ids) | {step_id}
+    for step in plan.steps:
+        if step.id in verified:
+            continue
+        criterion = _first_required_criterion(step)
+        return TaskStopV6(
+            disposition="blocked",
+            reason="needs_input",
+            step_id=step.id,
+            criterion_id=criterion,
+            message=(
+                f"Step {step.id} is not verified yet: criterion {criterion} "
+                "has no passing verdict, so the task cannot complete."
+                if criterion is not None
+                else f"Step {step.id} declares no criterion that could verify it."
+            )[:512],
+        )
+    for step in plan.steps:
+        for dependency in step.dependencies:
+            if dependency not in verified:
+                criterion = _first_required_criterion(step)
+                return TaskStopV6(
+                    disposition="blocked",
+                    reason="needs_input",
+                    step_id=step.id,
+                    criterion_id=criterion,
+                    message=(
+                        f"Step {step.id} waits on step {dependency}: criterion "
+                        f"{criterion} needs that dependency path verified, and a "
+                        "settled operation is not a verified dependency."
+                    )[:512],
+                )
+    return None

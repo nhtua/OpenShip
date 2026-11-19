@@ -99,7 +99,12 @@ from ..runs.tasks.state import (
 )
 from ..runs.tasks.task_context import TaskExecutionContext
 from ..runs.tasks.v6_clock import close_active_interval, open_active_interval
-from ..runs.tasks.v6_contracts import ExecutionConfigV6
+from ..runs.tasks.v6_contracts import (
+    ExecutionConfigV6,
+    TaskPlanV2,
+    completion_stop_v6,
+)
+from ..runs.tasks.v6_verification import verify_step_v6
 from ..runs.tasks.verification import verify_step
 from .agent_graph import _failure_for_tool, _result_message
 from .transcript import append_transcript, read_transcript
@@ -1559,6 +1564,12 @@ def build_task_graph(
         the disposition the records support; nothing here can read as a
         completed task. The step's verdict is recorded at most once per
         invocation so a failing verdict cannot spin the switch.
+
+        On the v6 edge the authority is ``verify_step_v6`` and completion is
+        gated on the ``VerificationReportV2``: only a passing verdict for every
+        required criterion, with every dependency path verified, may complete
+        the task, and a refusal reuses the task's existing stop vocabulary -
+        never a new code, never a claimed uncertainty.
         """
         invocation = _invocation(state)
         cursor = _cursor_of(state)
@@ -1584,9 +1595,87 @@ def build_task_graph(
                 classification="task",
                 explanation="This stage cites no evidence of its own.",
             )
+        execution = _execution_of(state)
         with invocation.session_factory() as db:
+            if isinstance(execution, ExecutionConfigV6):
+                # The v6 step-completion edge. The verdict is ``verify_step_v6``
+                # reading published evidence, and completion is gated on that
+                # report: a step whose required criterion is unverified, failed
+                # or unverifiable ends the walk with the gap named, and a passing
+                # step is recorded as verified for the task to weigh. Nothing
+                # here re-dispatches the step or re-opens its accounting: the
+                # attempt's own charge (blocker 2) is already settled upstream.
+                advance = "finish"
+                context = _task_context(invocation)
+                task_id = getattr(context, "task_id", None)
+                if task_id is None:
+                    cursor = {
+                        **cursor,
+                        "stopped": "blocked",
+                        "awaiting": (
+                            f"Step {step_id} has no current task membership, so "
+                            "its verdict cannot gate a completion."
+                        ),
+                    }
+                else:
+                    report = verify_step_v6(
+                        db,
+                        claim=invocation.claim,
+                        task_id=task_id,
+                        step_id=step_id,
+                    )
+                    plan_row = (
+                        db.query(TaskPlanRecord)
+                        .filter_by(
+                            task_id=task_id,
+                            revision=report.plan_revision,
+                        )
+                        .one_or_none()
+                    )
+                    plan = (
+                        TaskPlanV2.model_validate_json(plan_row.plan_json)
+                        if plan_row is not None
+                        else None
+                    )
+                    if plan is None:
+                        cursor = {
+                            **cursor,
+                            "stopped": "blocked",
+                            "awaiting": (
+                                f"Step {step_id} has no current plan revision to "
+                                "gate its verdict against."
+                            ),
+                        }
+                    else:
+                        stop = completion_stop_v6(
+                            plan=plan,
+                            step_id=step_id,
+                            report=report,
+                            verified_step_ids=tuple(recorded),
+                        )
+                        if report.status != "passed":
+                            cursor = {
+                                **cursor,
+                                "stopped": stop.disposition,
+                                "awaiting": stop.message,
+                            }
+                        elif stop is not None:
+                            recorded.append(step_id)
+                            cursor = {**cursor, "awaiting": stop.message}
+                        else:
+                            recorded.append(step_id)
+                return {
+                    "cursor": {
+                        **cursor,
+                        "verification_recorded": recorded,
+                        "verification_inspected": inspected,
+                        "advance": advance,
+                    }
+                }
             progress = read_progress(
-                db, invocation.claim.run_id, context=_task_context(invocation)
+                db,
+                invocation.claim.run_id,
+                context=_task_context(invocation),
             )
             has_attempt = any(
                 attempt.step_id == step_id for attempt in progress.attempts
