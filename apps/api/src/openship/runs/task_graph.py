@@ -33,7 +33,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from datetime import UTC
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import HTTPException
@@ -98,6 +98,7 @@ from ..runs.tasks.state import (
     save_plan,
 )
 from ..runs.tasks.task_context import TaskExecutionContext
+from ..runs.tasks.v6_clock import close_active_interval, open_active_interval
 from ..runs.tasks.v6_contracts import ExecutionConfigV6
 from ..runs.tasks.verification import verify_step
 from .agent_graph import _failure_for_tool, _result_message
@@ -261,6 +262,26 @@ def _task_allowance_refusal(blocked: ValueError) -> ProviderError:
         "configuration_error",
         safe_message="the task work allowance ledger is unavailable for this run.",
     )
+
+
+def _close_attempt_interval(invocation, task_id: uuid.UUID) -> None:
+    """Close the attempt's active interval in its own short transaction.
+
+    The interval was opened before the attempt's first dispatch charge, so
+    every way an attempt ends - a published result, a provider or gateway
+    failure, or an exhausted allowance refusal - runs this finally-style
+    close exactly once. The close settles honestly for the live owner and
+    charges nothing when no interval is open, and its row lock ends with
+    the transaction, never around provider or sandbox work.
+    """
+    with invocation.session_factory() as db:
+        close_active_interval(
+            db,
+            claim=invocation.claim,
+            task_id=task_id,
+            now=datetime.now(UTC),
+        )
+        db.commit()
 
 
 def _settle_attempt_charges(
@@ -1124,6 +1145,26 @@ def build_task_graph(
                 ),
             )
 
+        # The attempt's active interval is opened before any dispatch charge,
+        # in its own short owned transaction: opening commits, so no ledger
+        # row lock can span the provider or sandbox work that follows. A task
+        # whose own active allowance has already been spent is refused here -
+        # with the same honest task-level blocker as any exhausted ledger
+        # dimension - before this attempt charges anything or dispatches.
+        if task_context is not None and task_context.task_id is not None:
+            with invocation.session_factory() as db:
+                try:
+                    open_active_interval(
+                        db,
+                        claim=invocation.claim,
+                        task_id=task_context.task_id,
+                        now=datetime.now(UTC),
+                    )
+                except ValueError as blocked:
+                    db.rollback()
+                    raise _task_allowance_refusal(blocked) from blocked
+                db.commit()
+
         # The step's model turn is charged to the task ledger before the
         # provider call: a worker that dies mid-turn still owes that work,
         # and a replay of the same attempt ordinal re-admits the same
@@ -1146,6 +1187,17 @@ def build_task_graph(
                         ),
                     )
                 except ValueError as blocked:
+                    # The refusal ends this attempt before its provider call,
+                    # so the interval opened for it settles exactly once
+                    # here, in the transaction the refusal owns.
+                    db.rollback()
+                    close_active_interval(
+                        db,
+                        claim=invocation.claim,
+                        task_id=task_context.task_id,
+                        now=datetime.now(UTC),
+                    )
+                    db.commit()
                     raise _task_allowance_refusal(blocked) from blocked
                 db.commit()
 
@@ -1162,17 +1214,26 @@ def build_task_graph(
                 execution.loop_limits.max_output_tokens_per_request,
             ),
         )
-        result = asyncio.run(
-            run_model_turn(
-                request,
-                stage.model_config,
-                stage.control,
-                stage.recorder,
-                authorize_profile=stage.authorize_profile,
-                budget=stage.budget,
-                model_turn_ordinal=ordinal,
+        try:
+            result = asyncio.run(
+                run_model_turn(
+                    request,
+                    stage.model_config,
+                    stage.control,
+                    stage.recorder,
+                    authorize_profile=stage.authorize_profile,
+                    budget=stage.budget,
+                    model_turn_ordinal=ordinal,
+                )
             )
-        )
+        except BaseException:
+            # A model turn that died still ran inside the interval opened
+            # for this attempt: close it in a finally-style short
+            # transaction so its active time settles exactly once on the
+            # failure path, then let the refusal keep its own identity.
+            if task_context is not None and task_context.task_id is not None:
+                _close_attempt_interval(invocation, task_context.task_id)
+            raise
         assistant = ChatMessage(
             role="assistant",
             content=result.text,
@@ -1197,6 +1258,9 @@ def build_task_graph(
                     step_id=step_id,
                     attempt_ordinal=attempt_ordinal,
                 )
+                # No dispatch follows a prose turn, so this graph owns the
+                # attempt interval's exactly-once close beside the release.
+                _close_attempt_interval(invocation, task_context.task_id)
             return {"cursor": cursor}
         call = result.tool_calls[0]
         if len(result.tool_calls) != 1 or call.name != draft.capability.id:
@@ -1306,6 +1370,9 @@ def build_task_graph(
                         attempt_ordinal=cursor["attempt"],
                     )
                     db.commit()
+                    # The refusal ends the attempt: the interval opened for
+                    # it settles exactly once here, beside the release.
+                    _close_attempt_interval(invocation, task_context.task_id)
                     raise _task_allowance_refusal(blocked) from blocked
                 db.commit()
 
@@ -1343,6 +1410,13 @@ def build_task_graph(
                 safe_message="the step could not be executed safely.",
                 cause=refused,
             ) from None
+        finally:
+            # The attempt ends either way - published result or refused
+            # gateway call - so its interval's finally-style close settles
+            # the active time exactly once after the dispatch completed or
+            # failed. The close owns its own short transaction.
+            if task_context is not None and task_context.task_id is not None:
+                _close_attempt_interval(invocation, task_context.task_id)
         try:
             published = PublishedToolResult.model_validate(published)
         except (TypeError, ValueError, ValidationError) as invalid:

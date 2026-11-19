@@ -191,6 +191,13 @@ def _open_active_interval(
         active_ms=int(row.active_ms),
         base_active_ms=base_active_ms,
     )
+    if deadline <= current:
+        # The task's own active allowance has already been spent. The only
+        # clock consulted is the owned DB clock and the only elapsed source
+        # is the persisted highwater, so this admission is monotonic by
+        # construction, and the refusal carries the ledger's task-level
+        # marker so callers map it exactly like an exhausted dimension.
+        raise ValueError("task_allowance_exhausted:active_ms")
     if episode_deadline is not None:
         deadline = min(
             deadline, _utc(episode_deadline)

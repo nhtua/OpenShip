@@ -348,6 +348,257 @@ def test_clock_rollback_cannot_lose_or_negate_time(monkeypatch):
         assert (settled.active_started_at, settled.active_deadline_at) == (None, None)
 
 
+def _v6_active_state(db, task_id):
+    """One reading of the active-interval fields of the task allowance row."""
+    from src.openship.runs.tasks.allowances import TaskAllowanceRecord
+
+    row = db.get(TaskAllowanceRecord, task_id)
+    if row is None:
+        return None
+    return {
+        "started": row.active_started_at,
+        "deadline": row.active_deadline_at,
+        "run_id": row.active_run_id,
+        "fence": row.active_fence,
+        "active_ms": row.active_ms,
+    }
+
+
+def test_v6_attempt_wrapped_in_owned_active_interval(monkeypatch):
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.models import TaskRecord, TaskStepAttempt
+    from tests.conftest import TestSessionLocal
+    from tests.test_task_allowances_v6 import (
+        _lane_invocation,
+        _lane_model_turn,
+        _lane_state,
+        _LaneGateway,
+        _v6_dispatch_lane,
+        _v6_ledger,
+    )
+
+    lane = _v6_dispatch_lane(monkeypatch)
+    turn = _lane_model_turn([], lane)
+    probe = []
+
+    async def _probe_model_turn(*args, **kwargs):
+        with TestSessionLocal() as db:
+            probe.append(_v6_active_state(db, lane["task_id"]))
+        return await turn(*args, **kwargs)
+
+    inner = _LaneGateway(lane=lane, probe=[])
+
+    class _ProbeGateway:
+        async def execute_tool(self, **request):
+            with TestSessionLocal() as db:
+                probe.append(_v6_active_state(db, lane["task_id"]))
+            return await inner.execute_tool(**request)
+
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn", _probe_model_turn
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: _ProbeGateway(),
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+
+    during_provider, during_gateway = probe[0], probe[1]
+
+    # The interval is open and already committed while the provider call runs:
+    # the open ran in its own short transaction before dispatch, so no row
+    # lock can span the provider I/O the probe observes.
+    assert during_provider["started"] is not None
+    assert during_provider["deadline"] > during_provider["started"]
+    assert during_provider["run_id"] == lane["claim"].run_id
+    assert during_provider["fence"] == lane["claim"].fence
+    assert during_provider["active_ms"] == 0
+
+    # The same interval is still open and still uncharged during the sandbox
+    # call: one owned interval wraps the whole attempt, charged only at close.
+    assert during_gateway["started"] == during_provider["started"]
+    assert during_gateway["deadline"] == during_provider["deadline"]
+    assert during_gateway["active_ms"] == 0
+
+    # After the committed attempt the interval has closed and charged once.
+    with TestSessionLocal() as db:
+        settled = _v6_active_state(db, lane["task_id"])
+        ledger = _v6_ledger(db, lane["task_id"])
+    assert (settled["started"], settled["deadline"]) == (None, None)
+    assert (settled["run_id"], settled["fence"]) == (None, None)
+    assert settled["active_ms"] >= 1
+
+    # The wrapped dispatch still ran and settled its charges exactly once.
+    assert ledger["rows"] == []
+    from tests.test_task_allowances_v6 import _dispatch_consumed
+    assert _dispatch_consumed(ledger["consumed"]) == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }
+    assert ledger["consumed"]["active_ms"] >= 1
+    with TestSessionLocal() as db:
+        attempts = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=lane["task_id"], step_id="analyze")
+            .all()
+        )
+        assert db.get(TaskRecord, lane["task_id"]).status == "running"
+    assert len(attempts) == 1
+    assert attempts[0].status == "succeeded"
+
+
+def test_v6_active_deadline_blocks_honestly(monkeypatch):
+    import json
+
+    from src.openship.providers.errors import RETRYABLE_ERROR_CODES, ProviderError
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.allowances import (
+        DIMENSIONS,
+        TaskBaseAllowance,
+        allowance_row,
+    )
+    from tests.conftest import TestSessionLocal
+    from tests.test_task_allowances_v6 import (
+        _lane_invocation,
+        _lane_model_turn,
+        _lane_state,
+        _v6_dispatch_lane,
+        _v6_ledger,
+    )
+
+    lane = _v6_dispatch_lane(monkeypatch)
+    base = TaskBaseAllowance()
+    payload = {dimension: getattr(base, dimension) for dimension in DIMENSIONS}
+    payload["active_ms"] = 0
+    with TestSessionLocal() as db:
+        row = allowance_row(db, lane["task_id"])
+        row.base_json = json.dumps(payload, sort_keys=True)
+        db.commit()
+        before = (row.base_json, row.consumed_json, row.reserved_json)
+
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _lane_model_turn([], lane, crash=True),
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: None,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    with pytest.raises(ProviderError) as refused:
+        graph.builder.nodes["step"].runnable.invoke(_lane_state(lane))
+
+    assert refused.value.code == "budget_exceeded"
+    assert refused.value.retryable is False
+    assert RETRYABLE_ERROR_CODES == frozenset({"rate_limited", "provider_unavailable"})
+    message = refused.value.safe_message
+    assert "task allowance" in message and "active_ms" in message
+    assert "cannot dispatch more work." in message
+
+    # The refusal is honest: it names the task's own active-time authority, is
+    # bounded, and charged nothing - the open refused before any reservation.
+    with TestSessionLocal() as db:
+        ledger = _v6_ledger(db, lane["task_id"])
+        row = db.get(TaskAllowanceRecord, lane["task_id"])
+    assert ledger["rows"] == []
+    assert ledger["consumed"] == {}
+    assert (row.base_json, row.consumed_json, row.reserved_json) == before
+
+
+def test_v6_replay_after_crash_within_allowance(monkeypatch):
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.allowances import (
+        dispatch_reservation_key,
+    )
+    from src.openship.runs.tasks.models import TaskRecord, TaskStepAttempt
+    from tests.conftest import TestSessionLocal
+    from tests.test_task_allowances_v6 import (
+        _dispatch_consumed,
+        _lane_invocation,
+        _lane_model_turn,
+        _lane_state,
+        _LaneGateway,
+        _v6_dispatch_lane,
+        _v6_ledger,
+    )
+
+    lane = _v6_dispatch_lane(monkeypatch)
+    model_key = dispatch_reservation_key("analyze", 1, "model_turn")
+
+    # The first pass crashes mid-provider: the attempt's interval was already
+    # open, so the failed dispatch settles that charge exactly once.
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _lane_model_turn([], lane, crash=True),
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: _LaneGateway(lane=lane, probe=[]),
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+    with pytest.raises(ProviderError):
+        graph.builder.nodes["step"].runnable.invoke(state)
+
+    with TestSessionLocal() as db:
+        crashed = _v6_active_state(db, lane["task_id"])
+        first = _v6_ledger(db, lane["task_id"])
+    assert (crashed["started"], crashed["deadline"]) == (None, None)
+    assert crashed["active_ms"] >= 1
+    assert first["rows"] == [(model_key, {"steps": 1, "model_turns": 1})]
+    assert _dispatch_consumed(first["consumed"]) == {}
+
+    # The replay re-admits the same reservation key and dispatches exactly
+    # once: no second model-turn tally, one committed attempt, and the
+    # crash-charged interval stays inside the task's own active allowance.
+    gateway = _LaneGateway(lane=lane, probe=[])
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _lane_model_turn([], lane),
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+
+    with TestSessionLocal() as db:
+        replayed = _v6_active_state(db, lane["task_id"])
+        ledger = _v6_ledger(db, lane["task_id"])
+        attempts = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=lane["task_id"], step_id="analyze")
+            .all()
+        )
+        task = db.get(TaskRecord, lane["task_id"])
+    assert ledger["rows"] == []
+    assert _dispatch_consumed(ledger["consumed"]) == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }
+    assert (replayed["started"], replayed["deadline"]) == (None, None)
+    assert replayed["active_ms"] >= 1
+    assert task.status == "running"
+
+    # The replay re-admitted the stable reservation key instead of adding a
+    # second tally, and the single committed attempt is the only dispatch.
+    assert len(attempts) == 1
+    assert attempts[0].status == "succeeded"
+
+
 def test_close_idempotent_after_settlement():
     task_id, recovery, one_charge, _started, _deadline = _sqlite_open_interval_then_dead_owner(
         timedelta(hours=1)

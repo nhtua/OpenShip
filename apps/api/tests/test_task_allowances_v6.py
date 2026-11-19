@@ -457,6 +457,21 @@ def _v6_ledger(db, task_id, run_id=None):
     return ledger
 
 
+def _dispatch_consumed(reading):
+    """The dispatch dimensions of a consumed reading, excluding active time.
+
+    Unit 12C's monotonic interval admission charges the active_ms dimension
+    into the same consumed_json; the exactness claims of this file's
+    dispatch tallies are stated against the dispatch dimensions, and the
+    interval charge itself is owned by the active-time test module.
+    """
+    return {
+        dimension: amount
+        for dimension, amount in reading.items()
+        if dimension != "active_ms"
+    }
+
+
 def _lane_model_turn(probe, lane, *, crash=False, prose=False):
     """An async model turn that snapshots the ledger before it answers.
 
@@ -665,7 +680,7 @@ def test_v6_step_charge_before_dispatch(monkeypatch):
     with TestSessionLocal() as db:
         settled = _v6_ledger(db, lane["task_id"])
     assert settled["rows"] == []
-    assert settled["consumed"] == {
+    assert _dispatch_consumed(settled["consumed"]) == {
         "steps": 1,
         "model_turns": 1,
         "tool_calls": 1,
@@ -727,7 +742,7 @@ def test_v6_replay_reuses_reservation_no_double_charge(monkeypatch):
     with TestSessionLocal() as db:
         crashed = _v6_ledger(db, lane["task_id"])
     assert crashed["rows"] == [(model_key, {"steps": 1, "model_turns": 1})]
-    assert crashed["consumed"] == {}
+    assert _dispatch_consumed(crashed["consumed"]) == {}
 
     # The replayed worker re-enters the step node for the same attempt
     # ordinal: the same key re-admits the same charge (a replay), and the
@@ -752,7 +767,7 @@ def test_v6_replay_reuses_reservation_no_double_charge(monkeypatch):
     with TestSessionLocal() as db:
         settled = _v6_ledger(db, lane["task_id"])
     assert settled["rows"] == []
-    assert settled["consumed"] == {
+    assert _dispatch_consumed(settled["consumed"]) == {
         "steps": 1,
         "model_turns": 1,
         "tool_calls": 1,
@@ -803,7 +818,7 @@ def test_v6_prose_turn_settles_its_own_charge(monkeypatch):
     with TestSessionLocal() as db:
         settled = _v6_ledger(db, lane["task_id"])
     assert settled["rows"] == []
-    assert settled["consumed"] == {"steps": 1, "model_turns": 1}
+    assert _dispatch_consumed(settled["consumed"]) == {"steps": 1, "model_turns": 1}
     assert settled["usage"] == {"steps": 1, "model_turns": 1}
 
 
@@ -887,7 +902,7 @@ def test_v6_episode_ceiling_counts_settled_work(monkeypatch):
         task = db.get(TaskRecord, lane["task_id"])
         run = db.get(Run, lane["run_id"])
     assert rows["rows"] == []
-    assert rows["consumed"] == {"model_turns": 1}
+    assert _dispatch_consumed(rows["consumed"]) == {"model_turns": 1}
     assert task.status == "planned"
     assert run.status == "running"
 
@@ -961,7 +976,11 @@ def test_v6_refused_dispatch_settles_the_model_turn_once(monkeypatch):
     with TestSessionLocal() as db:
         settled = _v6_ledger(db, lane["task_id"], lane["run_id"])
     assert settled["rows"] == []
-    assert settled["consumed"] == {"steps": 1, "model_turns": 1, "tool_calls": 1}
+    assert _dispatch_consumed(settled["consumed"]) == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }
     assert settled["usage"] == {"steps": 1, "model_turns": 1, "tool_calls": 1}
     assert settled["run_consumed"] == {
         "steps": 1,
@@ -1038,7 +1057,7 @@ def test_v6_exhausted_allowance_refuses_honestly(monkeypatch):
     assert spent["reserved"] == {"steps": base.steps}, (
         "the task's own step ceiling is spent"
     )
-    assert spent["consumed"] == {}
+    assert _dispatch_consumed(spent["consumed"]) == {}
 
     probe = []
     monkeypatch.setattr(
@@ -1070,7 +1089,7 @@ def test_v6_exhausted_allowance_refuses_honestly(monkeypatch):
         task = db.get(TaskRecord, lane["task_id"])
         run = db.get(Run, lane["run_id"])
     assert {key for key, _charge in rows["rows"]} == scratch_keys
-    assert rows["consumed"] == {}
+    assert _dispatch_consumed(rows["consumed"]) == {}
     assert task.status == "planned"
     assert run.status == "running"
     assert dispatch_reservation_key("analyze", 1, "model_turn") not in {
