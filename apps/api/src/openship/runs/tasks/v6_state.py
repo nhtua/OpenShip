@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
 from ...config import settings
-from .models import TaskRecord, TaskRepairCycle, TaskRunBinding
+from ..queue import Claim
+from .models import TaskPlanRecord, TaskRecord, TaskRepairCycle, TaskRunBinding
+from .v6_contracts import TaskPlanV2
 
 
 class TaskCycleError(ValueError):
@@ -53,6 +58,63 @@ def task_for_run(db: Session, run_id: UUID) -> TaskRecord | None:
     if binding is not None:
         return db.get(TaskRecord, binding.task_id)
     return db.query(TaskRecord).filter(TaskRecord.run_id == run_id).one_or_none()
+
+
+def _decoded_ids(value: str | None) -> tuple[str, ...]:
+    try:
+        decoded = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return ()
+    return tuple(str(item) for item in decoded) if isinstance(decoded, list) else ()
+
+
+def record_v6_step_verification(
+    db: Session,
+    *,
+    claim: Claim,
+    task_id: UUID,
+    verified_step_ids: tuple[str, ...],
+) -> None:
+    """Land the durable v6 verification state for one step verdict.
+
+    The verify edge owns the gate: this writer is only reached after the
+    step's ``VerificationReportV2`` passed and the completion gate said the
+    task may advance. It reuses the existing rows - no new storage - and
+    commits only what the passing verdicts support: the step is recorded
+    verified, and the task reaches ``completed`` only once EVERY plan step
+    is verified, never before.
+    """
+    task = db.get(TaskRecord, task_id)
+    if task is None or task.graph_version != 6:
+        raise ValueError("only a v6 task carries durable step verification")
+    if not verified_step_ids or not claim:
+        raise ValueError("verification needs the claim and at least one step")
+    plan_row = (
+        db.query(TaskPlanRecord)
+        .filter_by(task_id=task_id, revision=task.current_revision)
+        .one_or_none()
+    )
+    if plan_row is None or plan_row.status != "validated":
+        raise ValueError("the task has no current validated plan to complete against")
+    plan = TaskPlanV2.model_validate_json(plan_row.plan_json)
+    if (
+        plan.revision != plan_row.revision
+        or plan_row.digest
+        != hashlib.sha256(plan_row.plan_json.encode("utf-8")).hexdigest()
+        or task.digest != plan_row.digest
+    ):
+        raise ValueError("the current plan identity does not match the task's")
+    verified = dict.fromkeys(
+        (*_decoded_ids(task.verified_steps_json), *verified_step_ids)
+    )
+    unknown = set(verified) - {step.id for step in plan.steps}
+    if unknown:
+        raise ValueError("verified steps must belong to the current plan")
+    task.verified_steps_json = json.dumps(list(verified))
+    if {step.id for step in plan.steps} <= set(verified):
+        task.status = "completed"
+    task.updated_at = datetime.now(UTC)
+    db.commit()
 
 
 def bind_task_run(

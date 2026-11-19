@@ -209,7 +209,7 @@ def python_task_identity(invocation, claim) -> dict:
     a short read-only transaction; returns no identity when the operation is
     not task-owned or its binding cannot be read unambiguously.
     """
-    from src.openship.runs.tasks.contracts import TaskCallBinding
+    from src.openship.runs.tasks.contracts import task_call_bindings_from_json
     from src.openship.runs.tasks.models import TaskPlanRecord
     from src.openship.runs.tasks.v6_state import task_for_run
 
@@ -228,10 +228,7 @@ def python_task_identity(invocation, claim) -> dict:
         if operation is None or task is None or task.graph_version != 6:
             return {}
         try:
-            bindings = [
-                TaskCallBinding.model_validate(item)
-                for item in json.loads(task.call_bindings_json)
-            ]
+            bindings = list(task_call_bindings_from_json(task.call_bindings_json))
         except (TypeError, ValueError):
             return {}
         matches = [

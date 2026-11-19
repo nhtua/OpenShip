@@ -1,7 +1,6 @@
 """Durable source-series contracts for gated Python repair integration."""
 
 import hashlib
-import json
 import re
 import uuid
 from uuid import UUID
@@ -215,7 +214,10 @@ def capture_source_version(
     from ..capabilities.contracts import canonical_digest
     from ..execution.admission import require_live_claim
     from ..execution.models import ToolOperation
-    from ..runs.tasks.contracts import TaskCallBinding, TaskPlan
+    from ..runs.tasks.contracts import (
+        TaskPlan,
+        task_call_bindings_from_json,
+    )
     from ..runs.tasks.models import (
         TaskDecisionRecord,
         TaskPlanRecord,
@@ -274,10 +276,7 @@ def capture_source_version(
             raise ValueError("source operation is not active in this run")
         try:
             arguments = PythonArguments.model_validate_json(operation.arguments_json)
-            raw_bindings = json.loads(task.call_bindings_json)
-            call_bindings = tuple(
-                TaskCallBinding.model_validate(item) for item in raw_bindings
-            )
+            call_bindings = task_call_bindings_from_json(task.call_bindings_json)
             plan_row = db.query(TaskPlanRecord).filter_by(
                 task_id=task.id, revision=task.current_revision
             ).one_or_none()

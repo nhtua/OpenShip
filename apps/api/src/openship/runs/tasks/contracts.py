@@ -450,6 +450,27 @@ class TaskCallBinding(FrozenModel):
     logical_call_id: str = Field(pattern=r"^model:[0-9]+:call:[0-9]+$")
 
 
+def task_call_bindings_from_json(call_bindings_json: str) -> tuple[TaskCallBinding, ...]:
+    """Decode the durable binding list one committed record writes.
+
+    A UUID persisted as its canonical string is the same identity: the record
+    (``task_records.call_bindings_json``) stores the digest-ready JSON form, so
+    every reader normalizes that field before the strict model check, which
+    stays the authority for everything else.
+    """
+    data = json.loads(call_bindings_json)
+    if not isinstance(data, list):
+        raise TypeError("task call bindings are not a list")
+    return tuple(
+        TaskCallBinding.model_validate(
+            {**item, "run_id": UUID(item["run_id"])}
+            if isinstance(item, dict) and isinstance(item.get("run_id"), str)
+            else item
+        )
+        for item in data
+    )
+
+
 class ClarificationAssessment(FrozenModel):
     """Whether accumulated replies answer the open clarification.
 

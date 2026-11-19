@@ -11,6 +11,7 @@ an attempt's result, digests and evidence.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from collections.abc import Callable
@@ -39,6 +40,7 @@ from .contracts import (
     TaskLimits,
     TaskPlan,
     TaskRecoveryReport,
+    TaskStep,
     VerificationReport,
 )
 from .models import (
@@ -51,7 +53,7 @@ from .models import (
 )
 from .projections import TaskProgressProjection, TaskStepProgress, read_task_summary
 from .task_context import TaskExecutionContext
-from .v6_contracts import ExecutionConfigV6
+from .v6_contracts import ExecutionConfigV6, TaskPlanV2
 from .v6_state import TaskCycleError, task_for_run, validate_attempt_cycle
 
 TERMINAL_RUN_STATUSES = frozenset(
@@ -139,11 +141,37 @@ def _call_bindings(task: TaskRecord) -> tuple[TaskCallBinding, ...]:
         ) from invalid
 
 
-def _load_plan(row: TaskPlanRecord) -> TaskPlan:
+def _stored_plan_digest(payload: str) -> str:
+    """The v6 plan-row identity: the digest of the stored document itself.
+
+    A v6 lane writes its current revision as a ``TaskPlanV2`` document and
+    pins ``TaskPlanRecord.digest`` to the sha256 of exactly that JSON (the
+    same identity ``v6_state`` gates complete against), so a v2 row carries
+    its digest as storage, not as a model-computed property.
+    """
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _load_plan(row: TaskPlanRecord) -> TaskPlan | TaskPlanV2:
+    """Read one plan row through its stored identity - v1 shape or v6 shape.
+
+    Both documents expose the step identities every reader below needs
+    (``step.id``), so the fenced state machine reads either honestly; a row
+    that validates as neither, or whose stored digest disagrees with the
+    document it carries, stays corrupt - never a guess.
+    """
     try:
         plan = TaskPlan.model_validate_json(row.plan_json)
-    except ValueError as exc:
-        raise TaskStateError("state_corrupt", "stored plan is invalid") from exc
+    except ValueError:
+        try:
+            plan = TaskPlanV2.model_validate_json(row.plan_json)
+        except ValueError as exc:
+            raise TaskStateError("state_corrupt", "stored plan is invalid") from exc
+        if plan.revision != row.revision or row.digest != _stored_plan_digest(row.plan_json):
+            raise TaskStateError(
+                "state_corrupt", "stored plan identity does not match its digest"
+            )
+        return plan
     if plan.revision != row.revision or plan.digest != row.digest:
         raise TaskStateError(
             "state_corrupt", "stored plan identity does not match its digest"
@@ -309,11 +337,15 @@ def _project(db, task: TaskRecord | None) -> TaskProgressProjection:
                 for row in rows_by_step.get(step.id, ())
             )
             flat_attempts.extend(attempts)
+            # A v6 plan step names itself with a title and orders itself with
+            # ``dependencies``; the projection's vocabulary is the v1 one, so
+            # the v2 step's own fields fill the same slots - never an
+            # invention: identity, copy, and order come from the stored plan.
             steps.append(
                 TaskStepProgress(
                     id=step.id,
-                    intent=step.intent,
-                    depends_on=step.depends_on,
+                    intent=step.intent if isinstance(step, TaskStep) else step.title,
+                    depends_on=step.depends_on if isinstance(step, TaskStep) else step.dependencies,
                     status=_step_status(step.id, attempts, verified_steps),
                     attempts=attempts,
                 )
@@ -795,7 +827,13 @@ def _save_plan(
             .one_or_none()
         )
         if existing is not None:
-            if _load_plan(existing).digest == digest and (
+            existing_plan = _load_plan(existing)
+            existing_digest = (
+                existing_plan.digest
+                if isinstance(existing_plan, TaskPlan)
+                else _stored_plan_digest(existing.plan_json)
+            )
+            if existing_digest == digest and (
                 plan.revision == expected_revision + 1
             ):
                 return _project(db, task)
@@ -1018,7 +1056,12 @@ def _record_attempt_result(
                 "attempt_conflict",
                 "that operation is already recorded for another attempt",
             )
-        return _project(db, task)
+        # A replay still owns its side effect: a publication chain that already
+        # committed the attempt row (the repair loop's published-failure leg)
+        # leaves its transcript append pending here, and the owned v6 session
+        # is closed WITHOUT an implicit commit, so the replay must commit it -
+        # append_transcript's own replay equivalence keeps the append idempotent.
+        return _commit_projection(db, task)
 
     existing_ordinal = (
         db.query(TaskStepAttempt)

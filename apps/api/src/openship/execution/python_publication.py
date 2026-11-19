@@ -36,7 +36,7 @@ from src.openship.capabilities.contracts import (
 from src.openship.events.service import append_event
 from src.openship.runs.queue import Claim
 from src.openship.runs.tasks.allowances import settle_dispatch_reservations
-from src.openship.runs.tasks.contracts import TaskCallBinding
+from src.openship.runs.tasks.contracts import task_call_bindings_from_json
 from src.openship.runs.tasks.models import TaskPlanRecord, TaskStepAttempt
 from src.openship.runs.tasks.v6_state import task_for_run
 from src.openship.sandboxes.contracts import ExecutionRequest, OutputSpec
@@ -214,10 +214,7 @@ def _python_task_identity(db, claim, operation) -> dict:
     if task is None or task.graph_version != 6:
         return {}
     try:
-        bindings = [
-            TaskCallBinding.model_validate(item)
-            for item in json.loads(task.call_bindings_json)
-        ]
+        bindings = list(task_call_bindings_from_json(task.call_bindings_json))
     except (TypeError, ValueError):
         return {}
     matches = [

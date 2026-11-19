@@ -1086,27 +1086,34 @@ def test_v6_known_exception_journey_settles_once_and_keeps_repair_allowed(
         )
 
     # The interrupted dispatch is honest: the model turn charged before the
-    # provider call, the gateway failure ends the node, and nothing settled
-    # or consumed on the failure path - the reserved rows survive the
-    # interval close so no charged work is ever lost.
+    # provider call, the gateway failure ends the node, and the node's own
+    # finally settlement releases the attempt's charges exactly once beside
+    # the interval close - reserved rows never survive past the attempt that
+    # ended - while nothing committed an attempt RESULT (a reserved call with
+    # no committed outcome is uncertainty, not a fabricated failure).
     assert probe[0]["rows"] == [
         ("step:analyze:attempt:1:model_turn", {"steps": 1, "model_turns": 1})
     ]
     assert probe[0]["consumed"] == {}
-    assert after_failure["rows"] == [
-        ("step:analyze:attempt:1:model_turn", {"model_turns": 1, "steps": 1}),
-        ("step:analyze:attempt:1:tool_call", {"tool_calls": 1}),
-    ]
-    assert _dispatch_consumed(after_failure["consumed"]) == {}
-    assert _dispatch_consumed(after_failure["usage"]) == {}
+    assert after_failure["rows"] == []
+    assert _dispatch_consumed(after_failure["consumed"]) == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }
+    assert _dispatch_consumed(after_failure["usage"]) == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }
     assert attempts == [], (
         "the interrupted call committed no attempt result: the failure is "
-        "durable as reserved work, never as a fabricated outcome"
+        "durable as settled reserved work, never as a fabricated outcome"
     )
 
-    # Settlement still releases exactly once: this site (the same call the
-    # replaying worker makes after the interrupted attempt) deletes both
-    # reservation rows and moves one charge to consumed usage.
+    # Settlement still releases exactly once: the moved site inside the node
+    # already released both reservation rows, so this replaying site (the
+    # same call a worker makes after the interrupted attempt) is a no-op.
     with TestSessionLocal() as db:
         released = settle_dispatch_reservations(
             db,
@@ -1116,15 +1123,7 @@ def test_v6_known_exception_journey_settles_once_and_keeps_repair_allowed(
             attempt_ordinal=1,
         )
         db.commit()
-    assert {
-        dimension: amount
-        for dimension, amount in released.items()
-        if amount
-    } == {
-        "steps": 1,
-        "model_turns": 1,
-        "tool_calls": 1,
-    }
+    assert released == {}, "the settlement site is the row: no row, no release"
     with TestSessionLocal() as db:
         settled = _v6_ledger(db, lane["task_id"], lane["run_id"])
     assert settled["rows"] == []

@@ -352,6 +352,44 @@ def _episode_reservations(
     return used
 
 
+def allowance_snapshot(db: Session, *, task_id: uuid.UUID, run: Run) -> AllowanceSnapshot:
+    """The durable ledger as one read-back snapshot: settled, reserved, limits."""
+    row = allowance_row(db, task_id)
+    return AllowanceSnapshot(
+        base=_base_from_json(row.base_json),
+        consumed=_json(row.consumed_json),
+        reserved=_json(row.reserved_json),
+        count=int(row.count),
+        episode_limits=_episode_limits(run),
+        episode_used=run_consumed(_json(row.usage_json), run.id),
+        episode_reserved=_episode_reservations(
+            db, task_id=task_id, run_id=run.id
+        ),
+    )
+
+
+def assess_work_admission(
+    db: Session,
+    *,
+    claim: Claim,
+    task_id: uuid.UUID,
+    charge: WorkCharge,
+) -> AllowanceAdmission:
+    """Read the ledger's yes/no for one work charge without charging it.
+
+    The repair routing asks the same evaluator ``reserve_task_work`` uses -
+    same limits, same precedence - so a refusal it names is the refusal the
+    eventual charge would give. Nothing is reserved, consumed, or written.
+    """
+    run = require_live_claim(db, claim, lock=False)
+    task = task_for_run(db, run.id)
+    if run.graph_version != 6 or task is None or task.id != task_id:
+        raise ValueError("task allowance is unavailable for this run")
+    return evaluate_allowance(
+        allowance_snapshot(db, task_id=task_id, run=run), charge
+    )
+
+
 def reserve_task_work(
     db: Session,
     *,

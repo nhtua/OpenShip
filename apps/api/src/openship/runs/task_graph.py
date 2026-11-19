@@ -41,6 +41,7 @@ from langgraph.graph import END, StateGraph
 from pydantic import ValidationError
 from typing_extensions import TypedDict
 
+from ..artifacts.models import Artifact
 from ..capabilities.contracts import PublishedToolResult, decode_execution_config
 from ..capabilities.definitions import task_tool_definitions
 from ..capabilities.policy import (
@@ -54,6 +55,7 @@ from ..providers.runner import run_model_turn
 from ..runs.service import parse_run_model_config
 from ..runs.tasks.allowances import (
     WorkCharge,
+    assess_work_admission,
     charge_dispatch_reservation,
     settle_dispatch_reservations,
 )
@@ -81,13 +83,16 @@ from ..runs.tasks.inference import (
 from ..runs.tasks.models import (
     TaskDecisionRecord,
     TaskPlanRecord,
+    TaskRecord,
     TaskRepairCycle,
+    TaskStepAttempt,
 )
 from ..runs.tasks.recovery import (
     capture_recovery_evidence,
     confirmed_recovery_choice,
     prepare_task_recovery,
 )
+from ..runs.tasks.repair import select_repair
 from ..runs.tasks.routing import classify_revision, has_open_uncertainty, select_action
 from ..runs.tasks.state import (
     read_plan,
@@ -101,9 +106,13 @@ from ..runs.tasks.task_context import TaskExecutionContext
 from ..runs.tasks.v6_clock import close_active_interval, open_active_interval
 from ..runs.tasks.v6_contracts import (
     ExecutionConfigV6,
+    SettledFailure,
+    TaskAttemptV2,
     TaskPlanV2,
+    TaskProgressV2,
     completion_stop_v6,
 )
+from ..runs.tasks.v6_state import record_v6_step_verification
 from ..runs.tasks.v6_verification import verify_step_v6
 from ..runs.tasks.verification import verify_step
 from .agent_graph import _failure_for_tool, _result_message
@@ -590,6 +599,177 @@ def _bound_step(
     return None
 
 
+def _settled_failure_repair(invocation, published) -> dict | None:
+    """Route one settled v6 failure through 14A's decision machinery.
+
+    The claim is proven against durable records only: the attempt row the
+    published operation committed, and the published report ``Artifact`` row
+    blocker-1's chain wrote beside it. The envelope's report digest must
+    equal that row's digest - the cross-check the claim never does alone -
+    and the attempt must be the LATEST settled attempt on its step, so
+    superseded evidence can neither match nor be reused. The allowance
+    admission is read from the same ledger the next attempt's charge-before
+    -dispatch sites will use, so a refusal names the limiting dimension the
+    charge would honestly hit, and reading it charges nothing. A claim that
+    does not match its durable records routes to the existing recovery wait
+    with its own words - never an unhandled graph crash.
+    """
+    envelope = published.result if published is not None else None
+    if not isinstance(envelope, dict):
+        return None
+    with invocation.session_factory() as db:
+        attempt_row = (
+            db.query(TaskStepAttempt)
+            .filter_by(
+                task_id=invocation.task_context.task_id,
+                operation_id=published.operation_id,
+            )
+            .one_or_none()
+        )
+        if (
+            attempt_row is None
+            or attempt_row.status not in ("failed", "interrupted")
+            or attempt_row.finished_at is None
+        ):
+            return None
+        if (
+            envelope.get("step_id") != attempt_row.step_id
+            or envelope.get("attempt") != attempt_row.ordinal
+        ):
+            return None
+        diagnostic_id = envelope.get("diagnostic_artifact_id")
+        report_digest = envelope.get("report_digest")
+        artifact_row = (
+            db.get(Artifact, uuid.UUID(str(diagnostic_id))) if diagnostic_id else None
+        )
+        if (
+            artifact_row is None
+            or artifact_row.status != "ready"
+            or report_digest is None
+            or report_digest != artifact_row.sha256
+            or attempt_row.diagnostic_artifact_id != artifact_row.id
+            or (
+                attempt_row.diagnostic_digest is not None
+                and attempt_row.diagnostic_digest != artifact_row.sha256
+            )
+        ):
+            return None
+        latest_on_step = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=attempt_row.task_id, step_id=attempt_row.step_id)
+            .order_by(TaskStepAttempt.ordinal)
+            .all()
+        )
+        if latest_on_step[-1].ordinal != attempt_row.ordinal:
+            return None
+        task = db.get(TaskRecord, attempt_row.task_id)
+        active_cycle = (
+            db.query(TaskRepairCycle)
+            .filter_by(task_id=attempt_row.task_id, status="active")
+            .one_or_none()
+        )
+        if task is None or active_cycle is None:
+            return None
+        rows = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=task.id)
+            .order_by(TaskStepAttempt.step_id, TaskStepAttempt.ordinal)
+            .all()
+        )
+        try:
+            progress_v2 = TaskProgressV2(
+                schema_version=2,
+                task_id=task.id,
+                origin_run_id=task.run_id,
+                current_run_id=invocation.claim.run_id,
+                plan_revision=task.current_revision,
+                disposition="pending",
+                reason=None,
+                attempts=tuple(
+                    TaskAttemptV2(
+                        schema_version=2,
+                        attempt_id=row.id,
+                        task_id=row.task_id,
+                        run_id=row.run_id,
+                        plan_revision=row.plan_revision,
+                        step_id=row.step_id,
+                        ordinal=row.ordinal,
+                        cycle_id=row.cycle_id or active_cycle.id,
+                        cycle_ordinal=row.cycle_ordinal or active_cycle.ordinal,
+                        operation_id=row.operation_id,
+                        status=row.status,
+                        input_digest=row.input_digest,
+                        result_digest=row.result_digest,
+                        started_at=row.created_at,
+                        completed_at=row.finished_at,
+                    )
+                    for row in rows
+                ),
+                verified_step_ids=_decoded_step_ids(task.verified_steps_json),
+                skipped_step_ids=_decoded_step_ids(task.skipped_steps_json),
+                pending_decision_id=None,
+            )
+        except (TypeError, ValueError):
+            return None
+        # The digests this edge assesses against are the LATEST PUBLISHED
+        # rows: the blocker-1 report row above (its sha is the report digest
+        # the claim is proven against) and, once the verify edge records
+        # reports, their digests join through ``repair_assessment_is_current``
+        # - this graph caches no verdicts, so the decision below is always
+        # fresh and stale evidence can neither match nor be reused.
+        admission = assess_work_admission(
+            db,
+            claim=invocation.claim,
+            task_id=task.id,
+            charge=WorkCharge(model_turns=1, tool_calls=1),
+        )
+        try:
+            disposition = select_repair(
+                progress_v2,
+                failure=SettledFailure(
+                    schema_version=1,
+                    attempt_id=attempt_row.id,
+                    task_id=task.id,
+                    step_id=attempt_row.step_id,
+                    ordinal=attempt_row.ordinal,
+                    status=attempt_row.status,
+                    report_digest=artifact_row.sha256,
+                ),
+                allowance=admission,
+            )
+        except ValueError as claim_mismatch:
+            # The claim and the durable rows disagree: honest refusal through
+            # the existing wait edge, not a crash of the graph.
+            return {
+                "next_action": "wait",
+                "awaiting": (
+                    "the failure claim does not match the durable records it "
+                    f"names ({claim_mismatch}): recovery diagnoses it, repair "
+                    "does not."
+                )[:512],
+            }
+    if disposition is None:
+        return None
+    if disposition.action == "refuse":
+        return {
+            "stopped": disposition.reason,
+            "awaiting": disposition.message,
+        }
+    return {
+        "next_action": "repair",
+        "action_step_id": disposition.step_id or attempt_row.step_id,
+        "awaiting": disposition.message,
+    }
+
+
+def _decoded_step_ids(value: str | None) -> tuple[str, ...]:
+    try:
+        decoded = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return ()
+    return tuple(str(item) for item in decoded) if isinstance(decoded, list) else ()
+
+
 def build_task_graph(
     checkpointer=None,
     gateway_factory=None,
@@ -1069,7 +1249,24 @@ def build_task_graph(
             return {"cursor": {**cursor, "stopped": "plan_revision_stale"}}
         task_context = _task_context(invocation)
         committed = _committed_steps(progress)
+        # A settled failure keeps the step SELECTABLE: under the repair action
+        # the failed attempt's own step re-opens for its next attempt (its
+        # attempt ordinal continues from the durable rows). Dependents of the
+        # named step stay ineligible until the repaired attempt commits a
+        # result the verify edge can pass, so no dependent dispatch can run
+        # ahead of the step the repair re-ran.
+        repair_target = (
+            cursor.get("action_step_id")
+            if cursor.get("next_action") == "repair"
+            else None
+        )
+        if repair_target:
+            committed = committed - {repair_target}
         target = _pending_step(plan, cursor, progress, committed)
+        if repair_target and target is not None and target[1] != repair_target:
+            # The repair names its own step; running a different step first
+            # would reorder the plan around a failure that owes a retry.
+            target = None
         if target is None:
             raise ProviderError(
                 "configuration_error", safe_message="no step is eligible to execute."
@@ -1383,6 +1580,7 @@ def build_task_graph(
 
         gateway = selected_gateway() if callable(selected_gateway) else selected_gateway
         invocation.control.raise_if_stopped()
+        gateway_returned = False
         try:
             published = asyncio.run(
                 gateway.execute_tool(
@@ -1405,6 +1603,7 @@ def build_task_graph(
                     control=invocation.control,
                 )
             )
+            gateway_returned = True
         except HTTPException as refused:
             raise _project_gateway_refusal(refused) from None
         except ProviderError:
@@ -1419,8 +1618,21 @@ def build_task_graph(
             # The attempt ends either way - published result or refused
             # gateway call - so its interval's finally-style close settles
             # the active time exactly once after the dispatch completed or
-            # failed. The close owns its own short transaction.
+            # failed. The close owns its own short transaction. Now that the
+            # graph re-enters the same step for a bounded repair, the
+            # gateway-exception path settles the attempt's charges INSIDE
+            # this node too: an attempt that ended without a committed
+            # outcome still pays for itself once, beside the interval close,
+            # and the later published-failure/refusal settlement sites find
+            # no row and stay no-ops - each charge is never released twice.
             if task_context is not None and task_context.task_id is not None:
+                if not gateway_returned:
+                    _settle_attempt_charges(
+                        invocation,
+                        task_id=task_context.task_id,
+                        step_id=step_id,
+                        attempt_ordinal=cursor["attempt"],
+                    )
                 _close_attempt_interval(invocation, task_context.task_id)
         try:
             published = PublishedToolResult.model_validate(published)
@@ -1497,9 +1709,33 @@ def build_task_graph(
                 published = None
         if (
             published is not None
-            and _failure_for_tool(published) is not None
+            and (
+                _failure_for_tool(published) is not None
+                # A published typed failure (blocker 1's envelope: status
+                # ``failed`` with the python publication error code) is failure
+                # shaped too - the vocabulary _failure_for_tool keeps to the
+                # possibly-run codes for the agent graphs, while the v6 task
+                # switch also owns the SETTLED-failure decision below.
+                or published.status == "failed"
+            )
             and recovery_choice is None
         ):
+            if (
+                isinstance(execution, ExecutionConfigV6)
+                and getattr(invocation, "task_context", None) is not None
+                and invocation.task_context.task_id is not None
+            ):
+                # Blocker 4's repair edge: a SETTLED v6 failure whose
+                # published evidence cross-checks against its own durable
+                # rows is decided by 14A's machinery over records only -
+                # same logical step, next attempt ordinal - rather than
+                # parked. Anything not proven settled (or whose claim
+                # disagrees with the rows) keeps the existing wait edge:
+                # Task 15 owns that recovery choice, not automatic repair.
+                route = _settled_failure_repair(invocation, published)
+                if route is not None:
+                    cursor.pop("stopped", None)
+                    return {"cursor": {**cursor, **route}}
             # The step's identity is already durable (binding plus committed
             # operation); what is missing is a settled outcome, and this graph
             # must not read that as a call that never ran: the recovery wait
@@ -1659,11 +1895,36 @@ def build_task_graph(
                                 "stopped": stop.disposition,
                                 "awaiting": stop.message,
                             }
-                        elif stop is not None:
-                            recorded.append(step_id)
-                            cursor = {**cursor, "awaiting": stop.message}
                         else:
                             recorded.append(step_id)
+                            # THE DURABLE WRITE: only a passing verdict reaches
+                            # it, and only the completion gate decides WHETHER
+                            # the task itself may land - ``completion_stop_v6``
+                            # said may-complete (every required criterion
+                            # passed, every dependency path verified), and the
+                            # writer commits ``completed`` only once EVERY plan
+                            # step is verified. Reuses existing rows; no new
+                            # storage.
+                            try:
+                                record_v6_step_verification(
+                                    db,
+                                    claim=invocation.claim,
+                                    task_id=task_id,
+                                    verified_step_ids=tuple(recorded),
+                                )
+                            except ValueError:
+                                cursor = {
+                                    **cursor,
+                                    "stopped": "blocked",
+                                    "awaiting": (
+                                        f"Step {step_id} passed, but its durable "
+                                        "completion state cannot be recorded "
+                                        "against the current plan."
+                                    )[:512],
+                                }
+                            else:
+                                if stop is not None:
+                                    cursor = {**cursor, "awaiting": stop.message}
                 return {
                     "cursor": {
                         **cursor,
