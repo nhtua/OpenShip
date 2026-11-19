@@ -60,6 +60,17 @@ work); gateway-node settlement move owed to Task 14/15; continuation grants (Tas
 remain out of scope. Task 14 becomes unblocked; Task 13/14 gates remain open.
 Blocker ordering is tracked in-tree in the [master-plan blocker ledger](2026-11-18-master-plan-blocker-ledger.md).
 
+**2026-11-18 verification-gating sub-plan:** the [Task 13 verification-gating sub-plan](2026-11-18-task-13-verification-gating.md)
+CLOSED 2026-11-19 at `52a6739` (units 13A–13D accepted; whole-subplan merge-grade review READY TO MERGE,
+0 Critical/Important): independent goal-check recomputation now beats model-claimed values, `verify_step_v6 →
+VerificationReportV2` binds ONLY published blocker-1 artifacts with byte-snapshot revalidation, skipped/failed
+dependencies and failure diagnostics never supply verified input, and task completion on the v6 graph is gated
+on all-required-criteria-passed plus verified dependency paths with honest named-criterion blockers — parent
+Task 13 is now qualified at this scope. Carried open gates, not closure: the durable v6 completion write is
+ABSENT by design (owner Task 14/15; v6 tasks stay `verification_pending` until it lands); verify-node-local
+session re-check; rev-2 fixture-seeded plan record; semantic judging needs a reviewed method (Blocker 5);
+integrated-PG Checkpoint-C journey. Task 14 (repair loop) is the remaining prereq consumer — next blocker.
+
 **2026-11-14 scope clarification:** reuse v5 planning/execution/backend verification,
 not a replacement v6 planner/validator. Add continuity, Python diagnostics/repair
 and an output-reading satisfaction check. See the

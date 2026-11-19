@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/plans/2026-11-13-planning-v2-conversation-continuity-and-python-repair.md` §Task 13 (line 418) — interfaces and RED names are copied from there.
 
-**Status:** Proposed 2026-11-18; execution method (subagent-driven, implementer = session's own model `qwen3.8-flash-next-coder-iq1_m`, reviewer = `opencode/beam-free`, one subagent at a time) carried from the sibling sub-plans and awaiting explicit user approval. Baseline head `93110b5` (credential-free full-lane floor 2,685 passed / 2 skipped / 0 failed at blocker-2 close).
+**Status:** User approved execution on 2026-11-18 (subagent-driven; implementers on the session's own model `qwen3.8-flash-next-coder-iq1_m`, reviewers `opencode/beam-free`, exactly one subagent at a time). Baseline head `5c6fa8a` (credential-free full-lane floor 2,685 passed / 2 skipped / 0 failed at blocker-2 close). **CLOSED 2026-11-18 at `52a6739`** — units 13A–13D accepted; final credential-free lane floor 2,707 passed / 2 skipped / 0 failed; whole-subplan merge-grade review READY TO MERGE (0 Critical/Important). Carried OPEN gates, not closure: integrated-PostgreSQL Checkpoint-C journey; the durable v6 completion write is ABSENT by design (owner: Task 14/15 — v6 tasks stay `verification_pending` until it lands); verify-node-local session re-check; rev-2 fixture-seeded plan record (durable writer still legacy); semantic judging needs a reviewed method (Blocker 5); continuation grants (Tasks 15–16) out of scope.
 
 ## Global Constraints
 
@@ -27,10 +27,10 @@
 
 | Unit | Scope | Depends on | Status |
 | --- | --- | --- | --- |
-| 13A | independent criterion evaluation: numeric recomputation, tolerance, NaN/inf, duplicate/ambiguous paths | — | Open |
-| 13B | `v6_verification.py` report surface: `verify_step_v6 → VerificationReportV2`, evidence binding to published blocker-1 artifacts, dependency-input honesty | 13A | Open |
-| 13C | goal-check gating wired on the v6 task-graph completion path: required criteria all-pass, honest refusals, model-pass-never-overrides-backend-failure | 13A, 13B | Open |
-| 13D | integrated qualification (credential-free floors + acceptance journey) + whole-subplan review | 13A–13C | Open |
+| 13A | independent criterion evaluation: numeric recomputation, tolerance, NaN/inf, duplicate/ambiguous paths | — | Closed 2026-11-18 at `207a4f4` (RED 15→GREEN 45; review Acceptable, 3 Minors deferred) |
+| 13B | `v6_verification.py` report surface: `verify_step_v6 → VerificationReportV2`, evidence binding to published blocker-1 artifacts, dependency-input honesty | 13A | Closed 2026-11-18 at `0ad359e` (GREEN 3 + 78 regression; review Acceptable, 4 Minors deferred) |
+| 13C | goal-check gating wired on the v6 task-graph completion path: required criteria all-pass, honest refusals, model-pass-never-overrides-backend-failure | 13A, 13B | Closed 2026-11-18 at `c685f93` (module 6; regression 132; review Acceptable, 3 deferrals) |
+| 13D | integrated qualification (credential-free floors + acceptance journey) + whole-subplan review | 13A–13C | Closed 2026-11-18 at `52a6739` (journey 7/7; lane floor 2,707/2/0; whole-subplan READY TO MERGE) |
 
 Do not mark parent Task 13 or blocker 3 complete because a single unit passes.
 
