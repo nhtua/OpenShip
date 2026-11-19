@@ -1,0 +1,55 @@
+# Planning V2 — Master-Plan Blocker Ledger (side-check tracker)
+
+Type: progress ledger · Date: 2026-11-18 · Status: ACTIVE — blockers 3–7 open · Summary: blocker scorecard for [parent plan](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md) with task status, lane floors and next sequence.
+
+**Goal:** Track the master plan's numbered blockers and what is next, so resumed sessions can find current state without re-deriving it. This is a tracker, not an execution plan; unit-level detail lives in the sub-plan documents.
+
+**Parent:** [Planning V2 conversation continuity and Python repair](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md). Sub-plans: [Task 8 staging](2026-11-14-task-8-v5-reuse-and-input-staging.md) (8A–8F), [evidence chain](2026-11-17-evidence-chain-python-failure-journey.md) (E1–E4), [Task 12 accounting](2026-11-18-task-12-accounting-and-settlement.md) (12A–12D).
+
+**Head chain:** `c348dc9` (master snapshot) → E-chain `2b7d8d0`→`7464e0b`→`1690d37`→`76c7c96`→`5000b45` → accounting `f499b01`→`9f9d720`→`cdd5f24`→`005a606`→`2f61eea`→`1ecc804`→`c511b06`→`93110b5` (branch `task/planning-v2-conversation-spec`; nothing pushed or merged).
+
+## Task status (baseline at `c348dc9`, updated through blocker-2 close)
+
+| Task | Baseline at `c348dc9` | Now |
+| --- | --- | --- |
+| 1–6 sessions/identity/history/checkpoints/admission/chat | ✅ implemented + reviewed; Checkpoint A passed (real-PG saver evidence) | ✅ unchanged |
+| 7 replay/reconciliation | foundation reviewed; `reconcile_publication` deferred to Task 11's path; Checkpoint B NOT closed | ⚠ still open — Checkpoint B evidence owed to blocker 5 |
+| 8 authorized prior-artifact inputs | ✅ CLOSED via 8A–8F (journey + three compiled refusals; items 3+4 carried) | ✅ CLOSED (carried minors = blocker 7) |
+| 9 Python diagnostics | ❌ no production consumer | ✅ CLOSED at scope — typed report consumed on the v6 tool path (E1) |
+| 10 source lineage | ❌ no production capture caller | ✅ CLOSED at scope — capture/replay wired (E2) |
+| 11 failed-evidence publication | ❌ durable publication + replay unimplemented; Checkpoint C open | ✅ credential-free Checkpoint C qualified (E3/E4); integrated-PG Checkpoint-C journey carried OPEN (blocker 5) |
+| 12 allowances/accounting | ❌ `v6_clock.py` zero production imports; wiring open | ✅ CLOSED — blocker 2 complete at `c511b06`, docs close `93110b5` |
+| 13 verification/completion gating | ❌ `completion_checks` authored but never evaluated | ❌ OPEN — blocker 3, NEXT |
+| 14 repair loop | routing primitives only; blocked by 9/11/12/13 | ⚠ UNBLOCKED prerequisites except 13 (12D journey preserves the bounded-repair-retry precondition) — blocker 4, after 3 |
+| 15–16 continuation decisions/successors | contracts only (`TaskDecisionCommand`), no endpoint, no 046-class migration | ❌ OPEN — blocker 6 |
+| 17–20 projections/retention/integrated qualification/live acceptance | partial `PythonOperation.vue`/`TaskDecision.vue` views; lanes/acceptance not started | ❌ OPEN — blocker 5/6 territory |
+
+## Blocker scorecard
+
+1. ~~Evidence chain (Tasks 9+10+11, Checkpoint C)~~ — **CLOSED 2026-11-18** (E1 `2b7d8d0`, E2 `7464e0b`, E3 `1690d37`, E4 `76c7c96`; whole-subplan READY TO MERGE; docs `5000b45`). Carried OPEN: integrated-PostgreSQL Checkpoint-C journey → blocker 5.
+2. ~~Safe task accounting (Task 12)~~ — **CLOSED 2026-11-18** (12A `cdd5f24` (impl `9f9d720` + fix round), 12B `2f61eea` (`005a606` + fix round), 12C `1ecc804` (3 Minors deferred), 12D `c511b06`; whole-subplan merge-grade review READY TO MERGE; docs close `93110b5`). Carried OPEN gates, explicitly NOT closure: integrated-PG Checkpoint-C journey; two pre-existing PG fixture failures (`planning044` seed graph + `new_fence` seed, owned by earlier v6-allowance fixtures, independently reproduced at BASE); gateway-node settlement move owed to Task 14/15; journey once-settle proof relocates if Task 14 settles in-node.
+3. **Verification + completion gating (Task 13)** — OPEN → **next when asked**. Semantic/date/numeric/CSV criteria and `completion_checks` never evaluated against authoritative evidence in `runs/tasks/verification.py`; evidence authority/provenance and completion gating open. Task 14's "verified completion" depends on this.
+4. **Repair loop (Task 14)** — UNBLOCKED; runs after 3. Refresh graph assessment after each known failure, explicitly re-select the failed logical step, bounded by blocker 2's accounting; the gateway settlement move lands here.
+5. **Checkpoints B & C closure + integrated qualification (Tasks 7/11/19)** — OPEN. Checkpoint B replay evidence still unclosed; integrated-PG Checkpoint-C journey carried; credential-free integrated lane remains.
+6. **Continuation decisions & successors (Tasks 15–17)** — OPEN: decision endpoint + 046-class continuation-decisions migration (stays absent) + one-successor admission + API/UI projections.
+7. **Carried Task-8 residuals (8F items 3+4)** — composition lines, broader gate-off qualification — low-priority deferrals.
+
+## Lane floors (credential-free canonical lane)
+
+- 2,671/2/0 at `76c7c96` → 2,676/2/0 at `9f9d720` → 2,678/2/0 at `cdd5f24` → 2,684/2/0 at `1ecc804` → **2,685/2/0 at `c511b06`/`93110b5` (HEAD)** — floor rule: never regress below recorded.
+- Recorded load flakes (not regressions): `test_gateway` wall-clock flake under 8-way load; `setup_db` alembic-subprocess timeout ×2 at `c511b06` lane run 1 (green isolated, green re-run).
+- PG contention evidence at `c511b06`: task-allowances PG module 17 passed / 2 failed; both failures pre-existing (BASE reproduction). Endpoint via process-env `TEST_POSTGRES_URL` only — credentials never written here or any tracked file.
+
+## Active policy anchors
+
+- One subagent at a time; implementers = session model `qwen3.8-flash-next-coder-iq1_m`; reviewers = `opencode/beam-free`.
+- Every pytest carries `--ignore=tests/integration/test_tool_admission_postgres.py` (exception: authorized PG-module run, env-only URL). Credential grep at head = 0 hits.
+- `planning_v2_enabled` default `False` (`config.py:33`, monkeypatch only); no new Alembic revision (046-class absent); no new `RETRYABLE_ERROR_CODES`.
+- Commit discipline: explicit paths, fresh message file CLEAN-scanned, never `-A`/`-a`/amend; no push/merge without user consent.
+- Model server is user-owned (Strata instance on `:1212`) — do not start it.
+
+## Next recommended sequence
+
+1. **Blocker 3** — verification + completion gating (Task 13): new sub-plan; evaluate `completion_checks` against blocker 1's authoritative evidence artifacts, honest completion gate.
+2. **Blocker 4** — Task 14 repair loop consuming blockers 1–3 + blocker 2's accounting (gateway settlement move here).
+3. Then blockers 5–7: Checkpoint B, integrated-PG lanes, continuation controls (15–17), projections/lifecycle (17–18), integrated qualification (19), live acceptance (20).

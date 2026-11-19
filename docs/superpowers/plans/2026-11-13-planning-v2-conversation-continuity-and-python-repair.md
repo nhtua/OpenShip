@@ -58,14 +58,7 @@ Carried open gates, not closure: integrated-PostgreSQL Checkpoint-C journey; two
 PG fixture failures (planning044 seed graph + new_fence seed, owned by earlier v6-allowance
 work); gateway-node settlement move owed to Task 14/15; continuation grants (Tasks 15–16)
 remain out of scope. Task 14 becomes unblocked; Task 13/14 gates remain open.
-
-**2026-11-18 verification sub-plan:** the [Task 13 verification gating sub-plan](2026-11-18-task-13-verification-gating.md)
-(proposed 2026-11-18; awaiting user approval to execute) independently recomputes goal criteria
-from published evidence, adds the `verify_step_v6 → VerificationReportV2` report surface and gates
-v6 task completion on all-required-criteria-pass — closing blocker 3, qualifying parent Task 13 and
-supplying the honest-completion floor Task 14 consumes. Blocker ordering is tracked in the scratch
-progress ledger, not in-tree.
-Blocker ordering is tracked in the scratch progress ledger, not in-tree.
+Blocker ordering is tracked in-tree in the [master-plan blocker ledger](2026-11-18-master-plan-blocker-ledger.md).
 
 **2026-11-14 scope clarification:** reuse v5 planning/execution/backend verification,
 not a replacement v6 planner/validator. Add continuity, Python diagnostics/repair
