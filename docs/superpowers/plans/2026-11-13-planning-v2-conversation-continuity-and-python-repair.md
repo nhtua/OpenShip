@@ -81,7 +81,7 @@ landing at the verify edge gated on `completion_stop_v6` may-complete plus the g
 qualified at this scope and Checkpoint D is qualified credential-free. Carried open gates, not closure: the graph-level two-matching-fingerprint
 exercise (no authorized-reuse capture path exists; `source_versions.py` refusal + v1-only parse intact) → Task 15; which ceiling binds
 first under default `LoopLimits` in a real deployment → Task 19 integrated lane. Continuation grants (Tasks 15–16) remain out of scope.
-**Blocker 5 (Checkpoints B/C closure + integrated lanes + Task 19) is NEXT.**
+**Blocker 5 (Checkpoints B/C closure + the Tasks 1–14 integration buffer) is NEXT** — see [blocker 5 sub-plan](2026-11-19-blocker-5-integrated-qualification-and-checkpoints.md) (units 5A–5E, drafted 2026-11-19, awaiting approval). **Parent Task 19 is deliberately NOT part of it:** its header says `Dependencies: 1–18`, and Tasks 15–18 are absent, so qualifying it now would mean stubbing the doors it exists to qualify. Sequence after blocker 5: Task 15 → 16 → 17A/17B → 18 → Task 19 → Task 20.
 
 **2026-11-14 scope clarification:** reuse v5 planning/execution/backend verification,
 not a replacement v6 planner/validator. Add continuity, Python diagnostics/repair
@@ -475,6 +475,8 @@ composed journey. Parent Task 8 stays open until 8F passes.
 **Migration dependency:** continuation decisions use `planning046` after task-input authority `planning045` and the Task 12 ownership compatibility migration `planning044`.
 
 **Files:** Create migration 045, `runs/tasks/v6_decisions.py`; modify v6 contracts, task routes; test `apps/api/tests/test_task_decisions_v6.py`.
+
+*Coordinator note 2026-11-19: the number above is stale. The tree already contains `045_task_input_authority.py` (alembic head, 45 revisions, no 046-class), and the migration table above reserves `046_task_continuation_decisions` — so Task 15 creates a NEW revision `046`, not `045`. This is the one place the long-carried "no new Alembic revision" policy reads against the plan; confirm the 046 revision with the user before Task 15 starts.*
 
 **Interfaces:** the exact command/result/request types are defined in the API section above. `apply_task_decision_v2(db: Session, *, principal_id: UUID, task_id: UUID, command: TaskDecisionCommandV2, now: datetime) -> TaskDecisionResultV2`. Caller commits. `prepare_continuation_request(db: Session, *, task_id: UUID, originating_run_id: UUID, kind: Literal["execution_continuation","repair_cycle","combined_continuation"], now: datetime) -> TaskDecisionRequestV2` reads retained usage/evidence, allocates at most one current request and consumes no generation.
 
