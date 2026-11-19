@@ -345,3 +345,158 @@ def test_actual_artifact_byte_limit_is_enforced(monkeypatch):
         "src.openship.runs.tasks.checks.settings.artifact_upload_max_bytes", 4
     )
     assert evaluate_criterion(check, evidence=evidence).status == "failed"
+
+
+def numeric_pair(json_data: bytes, csv_data: bytes) -> tuple[tuple[EvidenceBinding, ...], dict]:
+    json_ref = uuid4()
+    csv_ref = uuid4()
+    bindings = (
+        EvidenceBinding(kind="artifact", ref=json_ref, expected_sha256=hashlib.sha256(json_data).hexdigest()),
+        EvidenceBinding(kind="artifact", ref=csv_ref, expected_sha256=hashlib.sha256(csv_data).hexdigest()),
+    )
+    return bindings, {json_ref: json_data, csv_ref: csv_data}
+
+
+def numeric_criterion(bindings, **kwargs):
+    return NumericValueCriterion(
+        criterion_id="check",
+        kind="numeric_value",
+        required=True,
+        evidence_bindings=bindings,
+        **kwargs,
+    )
+
+
+CSV_INPUT = (
+    b"value,region\n"
+    b"1.0,west\n"
+    b"1.5,west\n"
+    b"2.0,west\n"
+    b"2.5,west\n"
+    b"7.0,east\n"
+)
+
+
+def test_valid_chart_wrong_mean_fails():
+    json_data = b'{"mean": 3.5, "chart": "chart.png"}'
+    bindings, evidence = numeric_pair(json_data, CSV_INPUT)
+    check = numeric_criterion(
+        bindings,
+        json_path=("mean",),
+        csv_operation="mean",
+        csv_column="value",
+        csv_artifact_ref=bindings[1].ref,
+        equality_filters=(("region", "west"),),
+        absolute_tolerance=0.25,
+    )
+    result = evaluate_criterion(check, evidence=evidence)
+    assert result.status == "failed"
+    assert result.evidence_refs == (bindings[0].ref,)
+
+
+def test_numeric_value_passes_at_absolute_tolerance_boundary():
+    json_data = b'{"mean": 2.625}'
+    bindings, evidence = numeric_pair(json_data, CSV_INPUT)
+    check = numeric_criterion(
+        bindings,
+        json_path=("mean",),
+        csv_operation="mean",
+        csv_column="value",
+        csv_artifact_ref=bindings[1].ref,
+        equality_filters=(("region", "west"),),
+        absolute_tolerance=0.875,
+    )
+    assert evaluate_criterion(check, evidence=evidence).status == "passed"
+
+
+def test_numeric_value_reviewed_literal_target_boundary():
+    json_data = b'{"result": {"mean": 1.75}}'
+    ref, evidence = binding(json_data)
+    exact = criterion(
+        NumericValueCriterion,
+        ref,
+        json_path=("result", "mean"),
+        target=1.75,
+        absolute_tolerance=0.0,
+    )
+    assert evaluate_criterion(exact, evidence=evidence).status == "passed"
+    off = criterion(
+        NumericValueCriterion,
+        ref,
+        json_path=("result", "mean"),
+        target=1.875,
+        absolute_tolerance=0.124,
+    )
+    assert evaluate_criterion(off, evidence=evidence).status == "failed"
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+def test_numeric_value_non_finite_reported_literals_fail(literal):
+    json_data = f'{{"mean": {literal}}}'.encode()
+    bindings, evidence = numeric_pair(json_data, CSV_INPUT)
+    check = numeric_criterion(
+        bindings,
+        json_path=("mean",),
+        csv_operation="mean",
+        csv_column="value",
+        csv_artifact_ref=bindings[1].ref,
+        equality_filters=(("region", "west"),),
+        absolute_tolerance=0.25,
+    )
+    assert evaluate_criterion(check, evidence=evidence).status == "failed"
+
+
+@pytest.mark.parametrize(
+    "json_data",
+    [
+        b'{"mean": 3.5, "mean": 1.75}',
+        b'{"mean": {"reported": 3.5}}',
+        b'{"mean": "3.5"}',
+    ],
+    ids=("duplicate-keys", "ambiguous-path", "numeric-string"),
+)
+def test_numeric_value_duplicate_keys_or_ambiguous_path_needs_input(json_data):
+    bindings, evidence = numeric_pair(json_data, CSV_INPUT)
+    check = numeric_criterion(
+        bindings,
+        json_path=("mean",),
+        csv_operation="mean",
+        csv_column="value",
+        csv_artifact_ref=bindings[1].ref,
+        equality_filters=(("region", "west"),),
+        absolute_tolerance=0.25,
+    )
+    assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
+
+
+def test_numeric_csv_over_admitted_row_limit_needs_input(monkeypatch):
+    json_data = b'{"mean": 2.625}'
+    bindings, evidence = numeric_pair(json_data, CSV_INPUT)
+    check = numeric_criterion(
+        bindings,
+        json_path=("mean",),
+        csv_operation="mean",
+        csv_column="value",
+        csv_artifact_ref=bindings[1].ref,
+        absolute_tolerance=0.875,
+    )
+    monkeypatch.setattr("src.openship.runs.tasks.checks.MAX_CSV_ROWS", 3)
+    assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
+
+
+@pytest.mark.parametrize(
+    ("operation", "reported"),
+    [("count", 5.0), ("sum", 14.0), ("mean", 2.8), ("min", 1.0), ("max", 7.0)],
+)
+def test_numeric_csv_operations_match_backend_values(operation, reported):
+    json_data = f'{{"mean": {reported}}}'.encode()
+    bindings, evidence = numeric_pair(json_data, CSV_INPUT)
+    check = numeric_criterion(
+        bindings,
+        json_path=("mean",),
+        csv_operation=operation,
+        csv_column="value",
+        csv_artifact_ref=bindings[1].ref,
+        absolute_tolerance=0.0,
+    )
+    assert evaluate_criterion(check, evidence=evidence).status == "passed"

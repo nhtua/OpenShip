@@ -57,29 +57,55 @@ def _result(check, status: str, explanation: str, ref: UUID | None = None):
     )
 
 
-def _bound_bytes(check, evidence: Mapping[UUID, bytes]):
-    if len(check.evidence_bindings) != 1:
-        return None, None, "criterion requires exactly one unambiguous evidence binding"
-    binding = check.evidence_bindings[0]
-    data = evidence.get(binding.ref)
-    if not isinstance(data, bytes):
-        return None, binding.ref, "bound evidence is missing"
-    if len(data) > settings.artifact_upload_max_bytes:
-        return None, binding.ref, "evidence exceeds the admitted artifact byte limit"
-    if binding.expected_sha256 is None:
-        return None, binding.ref, "evidence binding has no expected digest"
-    if hashlib.sha256(data).hexdigest() != binding.expected_sha256:
-        return None, binding.ref, "evidence digest does not match its binding"
-    return data, binding.ref, ""
+def _bound_bytes(
+    check,
+    evidence: Mapping[UUID, bytes],
+    csv_ref: UUID | None = None,
+):
+    if csv_ref is None:
+        if len(check.evidence_bindings) != 1:
+            return (
+                None,
+                None,
+                "criterion requires exactly one unambiguous evidence binding",
+                None,
+            )
+        bindings = check.evidence_bindings
+    else:
+        json_bindings = [b for b in check.evidence_bindings if b.ref != csv_ref]
+        csv_bindings = [b for b in check.evidence_bindings if b.ref == csv_ref]
+        if len(check.evidence_bindings) != 2 or len(json_bindings) != 1 or len(csv_bindings) != 1:
+            return (
+                None,
+                None,
+                "numeric CSV comparison requires exactly two unambiguous artifact bindings",
+                None,
+            )
+        bindings = (json_bindings[0], csv_bindings[0])
+    bounded: list[bytes] = []
+    for binding in bindings:
+        data = evidence.get(binding.ref)
+        if not isinstance(data, bytes):
+            return None, binding.ref, "bound evidence is missing", None
+        if len(data) > settings.artifact_upload_max_bytes:
+            return None, binding.ref, "evidence exceeds the admitted artifact byte limit", None
+        if binding.expected_sha256 is None:
+            return None, binding.ref, "evidence binding has no expected digest", None
+        if hashlib.sha256(data).hexdigest() != binding.expected_sha256:
+            return None, binding.ref, "evidence digest does not match its binding", None
+        bounded.append(data)
+    return bounded[0], bindings[0].ref, "", (bounded[1] if csv_ref is not None else None)
 
 
-def _json(data: bytes):
+def _json(data: bytes, *, allow_non_finite: bool = False):
     def reject_constant(value: str):
+        if allow_non_finite:
+            return float(value)
         raise ValueError(f"non-finite JSON number: {value}")
 
     def reject_overflow_float(value: str):
         number = float(value)
-        if not math.isfinite(number):
+        if not allow_non_finite and not math.isfinite(number):
             raise ValueError("non-finite JSON number")
         return number
 
@@ -97,6 +123,71 @@ def _json(data: bytes):
         parse_float=reject_overflow_float,
         object_pairs_hook=reject_duplicates,
     )
+
+
+def _reported_number(value: object, path: tuple[str, ...]) -> tuple[float | None, str]:
+    """Walk the reviewed JSON path; ambiguity is honest needs_input, not a guess."""
+    for key in path:
+        if not isinstance(value, dict) or key not in value:
+            return None, "the JSON evidence does not contain the reviewed path"
+        value = value[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None, "the reviewed JSON path does not resolve to an unambiguous number"
+    if not math.isfinite(value):
+        return None, "non-finite"
+    return float(value), ""
+
+
+def _csv_expected(check, data: bytes) -> tuple[float | None, str]:
+    """Recompute a reviewed CSV count|sum|mean|min|max; never interprets model text."""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None, "input CSV evidence is not utf-8 text"
+    rows: list[list[str]] = []
+    for row in csv.reader(io.StringIO(text, newline=""), strict=True):
+        rows.append(row)
+        if len(rows) > MAX_CSV_ROWS:
+            return None, "input CSV exceeds the admitted row limit"
+    if not rows:
+        return None, "input CSV has no header row"
+    header, data_rows = rows[0], rows[1:]
+    if any(not row or len(row) != len(header) for row in data_rows):
+        return None, "input CSV contains an ambiguous or malformed row"
+    columns: dict[str, int] = {}
+    for index, name in enumerate(header):
+        if name in columns:
+            return None, "input CSV header repeats a column name"
+        columns[name] = index
+    for column, _ in check.equality_filters:
+        if column not in columns:
+            return None, f"filter column {column} is not in the CSV header"
+    if check.csv_column not in columns:
+        return None, f"csv column {check.csv_column} is not in the CSV header"
+    selected = data_rows
+    for column, expected_value in check.equality_filters:
+        selected = [row for row in selected if row[columns[column]] == expected_value]
+    values: list[float] = []
+    for row in selected:
+        cell = row[columns[check.csv_column]]
+        try:
+            number = float(cell)
+        except (ValueError, OverflowError):
+            return None, "csv column contains a non-numeric value"
+        if not math.isfinite(number):
+            return None, "csv column contains a non-finite value"
+        values.append(number)
+    if check.csv_operation == "count":
+        return float(len(selected)), ""
+    if not values:
+        return None, "csv column has no selected rows to aggregate"
+    if check.csv_operation == "sum":
+        return sum(values), ""
+    if check.csv_operation == "mean":
+        return sum(values) / len(values), ""
+    if check.csv_operation == "min":
+        return min(values), ""
+    return max(values), ""
 
 
 def _strict_png_dimensions(data: bytes) -> tuple[int, int] | None:
@@ -207,7 +298,8 @@ def evaluate_criterion(
     check: CompletionCriterion, *, evidence: Mapping[UUID, bytes]
 ) -> CriterionResult:
     """Evaluate deterministic evidence checks; ambiguity and unsupported checks fail closed."""
-    data, ref, error = _bound_bytes(check, evidence)
+    csv_ref = check.csv_artifact_ref if isinstance(check, NumericValueCriterion) else None
+    data, ref, error, csv_data = _bound_bytes(check, evidence, csv_ref)
     if error:
         return _result(
             check,
@@ -237,10 +329,48 @@ def evaluate_criterion(
             )
 
         if isinstance(check, NumericValueCriterion):
+            if check.json_path is None:
+                return _result(
+                    check,
+                    "needs_input",
+                    "numeric path and independently reviewed target are not specified",
+                    ref,
+                )
+            value = _json(data, allow_non_finite=True)
+            reported, problem = _reported_number(value, check.json_path)
+            if reported is None:
+                if problem == "non-finite":
+                    return _result(
+                        check,
+                        "failed",
+                        "the reviewed JSON path reports a non-finite number",
+                        ref,
+                    )
+                return _result(check, "needs_input", problem, ref)
+            if check.csv_operation is not None:
+                expected, problem = _csv_expected(check, csv_data)
+                if expected is None:
+                    return _result(check, "needs_input", problem, ref)
+            elif check.target is None:
+                return _result(
+                    check,
+                    "needs_input",
+                    "no reviewed literal target or backend CSV computation is specified",
+                    ref,
+                )
+            else:
+                expected = check.target
+            if abs(reported - expected) <= check.absolute_tolerance:
+                return _result(
+                    check,
+                    "passed",
+                    "reported value is within tolerance of the independently reviewed target",
+                    ref,
+                )
             return _result(
                 check,
-                "needs_input",
-                "numeric path and independently reviewed target are not specified",
+                "failed",
+                "the reported value is outside the reviewed numeric tolerance",
                 ref,
             )
 

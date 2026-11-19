@@ -77,13 +77,35 @@ class RequiredKeysCriterion(_CriterionBase):
 
 class NumericValueCriterion(_CriterionBase):
     kind: Literal["numeric_value"]
-    minimum: float = Field(ge=0, le=1e15)
-    maximum: float = Field(ge=0, le=1e15)
+    minimum: float | None = Field(default=None, ge=0, le=1e15)
+    maximum: float | None = Field(default=None, ge=0, le=1e15)
+    json_path: tuple[str, ...] | None = Field(default=None, min_length=1, max_length=8)
+    target: float | None = Field(default=None, ge=-1e15, le=1e15)
+    csv_operation: Literal["count", "sum", "mean", "min", "max"] | None = None
+    csv_column: str | None = Field(default=None, min_length=1, max_length=128)
+    csv_artifact_ref: UUID | None = None
+    equality_filters: tuple[tuple[str, str], ...] = Field(default=(), max_length=8)
+    absolute_tolerance: float = Field(default=0.0, ge=0, le=1e15)
 
     @model_validator(mode="after")
     def _ordered_bounds(self) -> NumericValueCriterion:
-        if self.minimum > self.maximum:
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
             raise ValueError("minimum must not exceed maximum")
+        if self.csv_operation is None and (
+            self.csv_artifact_ref is not None or self.csv_column is not None
+        ):
+            raise ValueError("csv input requires an explicit count|sum|mean|min|max operation")
+        if self.csv_operation is not None and self.csv_column is None:
+            raise ValueError("csv computation requires an explicit column")
+        if self.csv_artifact_ref not in (
+            None,
+            *(binding.ref for binding in self.evidence_bindings),
+        ):
+            raise ValueError("csv artifact reference must name one of the evidence bindings")
+        if self.target is not None and self.csv_operation is not None:
+            raise ValueError("a criterion selects exactly one reviewed numeric source")
+        if len({column for column, _ in self.equality_filters}) != len(self.equality_filters):
+            raise ValueError("equality filters must name distinct columns")
         return self
 
 
