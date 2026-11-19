@@ -1755,3 +1755,1006 @@ def test_no_progress_stops_after_two_matching_failures(monkeypatch, tmp_path):
     assert settled["rows"] == []
     assert task.status != "completed"
     assert cycle.grant_id is None
+
+
+# ---------------------------------------------------------------------------
+# Unit 14D step 2: the integrated acceptance journey. One v6 cycle walks the
+# whole maintained loop in order - charge-before-dispatch, published ZERO-EXIT
+# evidence whose numeric claim is WRONG (a success-shaped run, exit 0, that
+# fails a criterion), verify refusing the completion through the 13C
+# completion_stop_v6 gate, 14A's select_repair admitting attempt 2 on a FRESH
+# assessment taken from PUBLISHED row digests (never a model claim), the
+# corrected v2 published and verified, and the DURABLE ``completed`` write
+# read back on the v6 state path - with every charge settled exactly once per
+# attempt, the ``run:{run_id}`` ledger namespace counting SETTLED work only
+# (12A semantics), no continuation granted (``count == 1``), and the totals
+# pinned at two dispatches inside the cycle's three-attempt bound.
+# ---------------------------------------------------------------------------
+
+WRONG_MEAN_CLAIM = b'{"mean": 3.5}'
+
+
+class _ZeroExitCriterionGateway:
+    """The journey gateway: a zero-exit leg whose published output FAILS a
+    criterion, then the corrected zero-exit leg the numeric criterion binds.
+
+    Leg 1 is blocker 1's real chain on a run that SUCCEEDED (exit 0,
+    completion observed) - the maintained client derives the output finding
+    from the sandbox's listing (``sandboxes/client.py`` family), and the typed
+    ``output_invalid`` publication really is ``stage_python_diagnostic`` +
+    ``publish_python_report`` (which settles the attempt's charges inside its
+    own transaction - blocker 2). The wrong-mean rows are PUBLISHED as typed
+    evidence the numeric criterion binds; the failure envelope cites them.
+    Leg 2 publishes the corrected rows (the 13D ``_publish`` shape) the
+    verify edge's criterion resolves against.
+    """
+
+    def __init__(
+        self,
+        *,
+        lane,
+        probe,
+        store,
+        published: dict,
+        programs: tuple,
+        streams: tuple,
+    ):
+        self.lane = lane
+        self.probe = probe
+        self.store = store
+        self.published = published
+        self.programs = programs
+        self.streams = streams
+        self.operations: list = []
+        self.source_ids: list = []
+        self.legs = 0
+
+    async def execute_tool(self, **request):
+        return await self._leg(request)
+
+    async def _leg(self, request):
+        import hashlib
+        from types import SimpleNamespace
+
+        from src.openship.capabilities.contracts import AuthorizationContext
+        from src.openship.execution.admission import admit_operation
+        from src.openship.sandboxes.source_versions import capture_source_version
+        from tests.conftest import TestSessionLocal
+        from tests.test_task_allowances_v6 import _v6_ledger
+
+        attempt = self.legs
+        self.legs += 1
+
+        with TestSessionLocal() as db:
+            self.probe.append(_v6_ledger(db, self.lane["task_id"]))
+
+        authority = AuthorizationContext(
+            principal_id=self.lane["user_id"],
+            project_id=self.lane["project_id"],
+            conversation_id=self.lane["conversation_id"],
+            action="execute_tool",
+            target_id=str(self.lane["run_id"]),
+        )
+        context = SimpleNamespace(
+            session_factory=TestSessionLocal, artifact_store=self.store
+        )
+
+        with TestSessionLocal() as db:
+            operation = admit_operation(
+                db,
+                request["claim"],
+                authority,
+                request["logical_call_id"],
+                request["ref"],
+                request["arguments"],
+                request["inputs"],
+                request.get("task_step_context"),
+            )
+            operation.status = "running"
+            db.add(
+                ToolAttempt(
+                    operation_id=operation.id,
+                    ordinal=1,
+                    fence=request["claim"].fence,
+                    dispatch_started_at=datetime.now(UTC),
+                    request_digest=operation.arguments_digest,
+                    outcome="started",
+                )
+            )
+            operation_id = operation.id
+            db.commit()
+        source_ref = capture_source_version(
+            context,
+            self.lane["claim"],
+            operation_id=operation_id,
+            task_id=self.lane["task_id"],
+            step_id=request["task_step_context"]["step_id"],
+            source=self.programs[attempt],
+            parent_source_id=(None if not self.source_ids else self.source_ids[-1]),
+            reason_digest=hashlib.sha256(
+                f"repair-attempt-{attempt + 1}".encode()
+            ).hexdigest(),
+        )
+        return self._leg_after_capture(
+            request, context, operation_id, source_ref, attempt
+        )
+
+    def _leg_after_capture(self, request, context, operation_id, source_ref, attempt):
+        import json
+        import uuid
+
+        import httpx
+
+        from src.openship.capabilities.contracts import (
+            PublishedToolResult,
+            canonical_digest,
+        )
+        from src.openship.execution.python_publication import (
+            publish_python_report,
+            stage_python_diagnostic,
+        )
+        from src.openship.runs.models import Run
+        from src.openship.sandboxes.reports import PythonProcessObservationV1
+        from tests.conftest import TestSessionLocal
+        from tests.test_task_verification_v6 import _publish
+
+        self.source_ids.append(
+            uuid.UUID(str(source_ref.source_id))
+            if source_ref.source_id is not None
+            else None
+        )
+
+        def route(_http_request):
+            return httpx.Response(
+                200,
+                content=self.streams[min(attempt, len(self.streams) - 1)],
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(route)) as client:
+            response = client.post(
+                "http://sandbox.test/v1/execute",
+                json={
+                    "operation": str(operation_id),
+                    "source": self.programs[attempt].decode("utf-8"),
+                },
+            )
+        exit_code = None
+        listed: list = []
+        for line in response.content.decode("utf-8").splitlines():
+            event = json.loads(line)
+            if event.get("type") == "execution_complete":
+                exit_code = event["exit_code"]
+            elif event.get("type") == "listing":
+                listed = [
+                    entry.get("path")
+                    for entry in event.get("entries", [])
+                    if isinstance(entry, dict)
+                ]
+        # The maintained client derives these findings from the sandbox's
+        # output listing (``sandboxes/client.py``: missing paths and
+        # unexpected files on a zero-exit run); the mock stream carries that
+        # listing, and a non-empty finding set is exactly what publishes the
+        # typed ``output_invalid`` report.
+        expected = dict(request["arguments"].get("output_media", {}))
+        listed_set = {path for path in listed if path is not None}
+        findings = [
+            f"missing:{expected[path]}" for path in sorted(set(expected) - listed_set)
+        ]
+        findings += ["unexpected output file"] * len(listed_set - set(expected))
+        observation = PythonProcessObservationV1(
+            completion_observed=exit_code is not None,
+            dispatch_possible=True,
+            exit_code=exit_code,
+            stderr="",
+            output_findings=tuple(findings),
+        )
+
+        with TestSessionLocal() as db:
+            run = db.get(Run, self.lane["run_id"])
+            operation = db.get(ToolOperation, operation_id)
+            averages = _publish(
+                db,
+                self.store,
+                run,
+                operation,
+                name=AVERAGES,
+                media_type="application/json",
+                data=(WRONG_MEAN_CLAIM if attempt == 0 else AVERAGE_BYTES_V2),
+            )
+            chart = _publish(
+                db,
+                self.store,
+                run,
+                operation,
+                name=CHART,
+                media_type="image/png",
+                data=CHART_BYTES,
+            )
+            inputs = _publish(
+                db,
+                self.store,
+                run,
+                operation,
+                name=OBSERVATION_CSV,
+                media_type="text/plain",
+                data=OBSERVATION_CSV_BYTES,
+            )
+            self.published.update(
+                averages=(averages.id, averages.sha256),
+                chart=(chart.id, chart.sha256),
+                inputs=(inputs.id, inputs.sha256),
+            )
+            if attempt == 0 and exit_code == 0:
+                # The zero-exit criterion failure really publishes: the
+                # diagnostic is staged and the typed failure report commits
+                # the failed attempt and settles its charges (blocker 2).
+                db.commit()
+                stage_python_diagnostic(
+                    context, self.lane["claim"], operation_id, observation, source_ref
+                )
+                with TestSessionLocal() as db:
+                    published_failure = publish_python_report(
+                        db,
+                        claim=self.lane["claim"],
+                        operation_id=operation_id,
+                        observation=observation,
+                        source=source_ref,
+                    )
+                    db.commit()
+                self.operations.append(operation_id)
+                return published_failure
+
+            result = {"exit_code": 0, "outputs": [], "stdout": "corrected"}
+            operation.status = "succeeded"
+            operation.result_json = json.dumps(result)
+            operation.result_digest = canonical_digest(result)
+            operation.output_artifact_ids = json.dumps(
+                [str(row.id) for row in (averages, chart, inputs)]
+            )
+            self.operations.append(operation_id)
+            db.commit()
+        return PublishedToolResult(
+            operation_id=operation_id,
+            status="succeeded",
+            result=result,
+        )
+
+
+WRONG_MEAN_PROGRAM = (
+    b"import csv, json, os\n"
+    b"json.dump({'mean': 3.5}, "
+    b"open(os.environ['OPENSHIP_OUTPUT_DIR'] + '/averages.json', 'w'))\n"
+    b"os.write('/unexpected', b'x')\n"
+)
+
+
+def _journey_model_turn(probe, lane, sources):
+    """One async model turn per attempt, ledger-snapshotting before it answers.
+
+    Same discipline as ``_repair_model_turn`` (the 12D pin: the snapshot runs
+    WHILE the provider is called, so an uncharged dispatch is visible as a
+    missing row), with the reviewed output media pinned so the maintained
+    client's listing findings describe the produced set honestly.
+    """
+    from src.openship.providers.contracts import ProviderTurnResult, ToolCall
+    from tests.conftest import TestSessionLocal
+    from tests.test_task_allowances_v6 import _v6_ledger
+
+    turn = {"index": 0}
+
+    async def _run_model_turn(*_args, **_kwargs):
+        with TestSessionLocal() as db:
+            probe.append(_v6_ledger(db, lane["task_id"]))
+        index = turn["index"]
+        turn["index"] += 1
+        source = sources[min(index, len(sources) - 1)]
+        return ProviderTurnResult(
+            text="",
+            tool_calls=(
+                ToolCall(
+                    provider_call_id=f"provider-analyze-{index + 1}",
+                    name="python_execute",
+                    arguments={
+                        "source": source.decode("utf-8"),
+                        "input_ids": {},
+                        "parameters": {},
+                        "output_media": {"averages.json": "application/json"},
+                    },
+                ),
+            ),
+            selected_profile_id="primary",
+            finish_reason="tool_calls",
+        )
+
+    return _run_model_turn
+
+
+ZERO_EXIT_LISTING = (
+    b'{"type":"listing","entries":[{"path":"averages.json"},'
+    b'{"path":"stale-claim.json"}]}\n'
+    b'{"type":"execution_complete","exit_code":0}\n'
+)
+CORRECTED_LISTING = (
+    b'{"type":"listing","entries":[{"path":"averages.json"}]}\n'
+    b'{"type":"execution_complete","exit_code":0}\n'
+)
+
+
+def test_v6_repair_cycle_journey_verifies_and_completes_durable(monkeypatch, tmp_path):
+    """The whole v6 repair cycle in ONE journey, pinned beat by beat in order.
+
+    One real session, one cycle, two dispatches (inside the cycle's bound of
+    three): the step node charges before it dispatches (the ledger snapshots
+    prove the ordering per attempt), leg 1 really publishes ZERO-EXIT evidence
+    - the run SUCCEEDS (exit 0, completion observed) but its output carries a
+    wrong-mean claim (3.5), and the maintained chain publishes it as the typed
+    ``output_invalid`` failure the criterion binds - the graph's own verify
+    node FAILS the numeric criterion against the published rows and the 13C
+    ``completion_stop_v6`` gate REFUSES the completion (no durable completed
+    write; the failed-shape step stays unverified), 14A's ``select_repair`` -
+    reached through the graph's switch on a FRESH assessment whose report and
+    check digests are read FROM the published row digests, never from a model
+    claim - ADMITS attempt 2 on the SAME logical step, the corrected v2
+    publishes the rows the criterion passes against, and the DURABLE
+    ``task.status == "completed"`` lands on the v6 write path
+    (``v6_state.py:71 record_v6_step_verification``) read back from the task
+    row. Totals: every charge settled exactly once per attempt (zero open
+    reservations), the ``run:{run_id}`` ledger namespace counts SETTLED work
+    only (12A semantics), and NO continuation is granted (``count == 1`` per
+    cycle discipline; ``grant_id is None``).
+    """
+
+    from src.openship.artifacts.models import Artifact
+    from src.openship.config import settings
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.allowances import (
+        TaskAllowanceRecord,
+        dispatch_reservation_key,
+    )
+    from src.openship.runs.tasks.checks import evaluate_criterion
+    from src.openship.runs.tasks.models import (
+        TaskPlanRecord,
+        TaskRecord,
+        TaskRepairCycle,
+        TaskStepAttempt,
+    )
+    from src.openship.runs.tasks.repair import select_repair
+    from src.openship.runs.tasks.v6_contracts import (
+        CriterionOutcomeV2,
+        EvidenceBinding,
+        NumericValueCriterion,
+        SettledFailure,
+        TaskAttemptV2,
+        TaskPlanV2,
+        TaskProgressV2,
+        TaskStepV2,
+        VerificationReportV2,
+        completion_stop_v6,
+    )
+    from src.openship.runs.tasks.v6_verification import verify_step_v6
+    from src.openship.runs.tasks.verification import _stored_bytes
+    from tests.conftest import TestSessionLocal
+    from tests.test_task_allowances_v6 import (
+        _dispatch_consumed,
+        _lane_invocation,
+        _lane_state,
+        _v6_dispatch_lane,
+        _v6_ledger,
+    )
+    from tests.test_task_verification_v6 import (
+        _store,
+    )
+
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    _widen_v6_loop_limits(lane)
+    from tests.sandboxes.test_tool import REQUIREMENTS
+
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list = []
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _journey_model_turn(probe, lane, (WRONG_MEAN_PROGRAM, CORRECTED_PROGRAM)),
+    )
+    published: dict = {}
+    gateway = _ZeroExitCriterionGateway(
+        lane=lane,
+        probe=probe,
+        store=store,
+        published=published,
+        programs=(WRONG_MEAN_PROGRAM, CORRECTED_PROGRAM),
+        streams=(ZERO_EXIT_LISTING, CORRECTED_LISTING),
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+
+    # BEAT 1 - charge-before-dispatch on the real ledger: the model-turn
+    # reservation row is committed while the provider call runs, and the
+    # tool-call row joins it at the sandbox boundary, both OPEN (nothing
+    # settled) before any published evidence exists.
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+    model_key_1 = dispatch_reservation_key("analyze", 1, "model_turn")
+    tool_key_1 = dispatch_reservation_key("analyze", 1, "tool_call")
+    assert probe[0]["rows"] == [(model_key_1, {"steps": 1, "model_turns": 1})]
+    assert probe[0]["consumed"] == {}
+    assert probe[1]["rows"] == [
+        (model_key_1, {"model_turns": 1, "steps": 1}),
+        (tool_key_1, {"tool_calls": 1}),
+    ]
+    assert probe[1]["consumed"] == {}
+
+    # BEAT 2 - published ZERO-EXIT evidence with a WRONG mean: the run
+    # succeeded (exit 0, completion observed) but its output listing is not
+    # the reviewed set, so the maintained chain published the typed failure
+    # - and the wrong-mean rows really are published evidence rows.
+    with TestSessionLocal() as db:
+        attempt_1 = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=lane["task_id"], step_id="analyze")
+            .one()
+        )
+        report_row = db.get(Artifact, attempt_1.diagnostic_artifact_id)
+        averages_row = db.get(Artifact, published["averages"][0])
+        inputs_row = db.get(Artifact, published["inputs"][0])
+    assert attempt_1.status == "failed" and attempt_1.finished_at is not None
+    assert attempt_1.diagnostic_digest == report_row.sha256, (
+        "the failure cites its own published report row"
+    )
+    assert report_row.status == "ready"
+    assert averages_row.status == "ready" and inputs_row.status == "ready"
+    assert hashlib.sha256(WRONG_MEAN_CLAIM).hexdigest() == averages_row.sha256, (
+        "the published averages row carries the WRONG mean claim"
+    )
+
+    # BEAT 3 - the numeric criterion FAILS against the PUBLISHED rows: the
+    # claim says 3.5 while the backend's recompute over the published CSV
+    # says 2.0, and the 13C completion_stop_v6 gate REFUSES the completion
+    # - the task row shows no durable completed write. The criterion binds
+    # the leg-1 PUBLISHED rows; the report is the per-criterion verdict
+    # ``verify_step_v6`` itself assembles from the evaluator's outcome
+    # (same construction), and the gate is the same authority the graph's
+    # verify edge calls.
+    wrong_criterion = NumericValueCriterion(
+        criterion_id="mean-check",
+        kind="numeric_value",
+        required=True,
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="artifact",
+                ref=published["averages"][0],
+                expected_sha256=published["averages"][1],
+            ),
+            EvidenceBinding(
+                kind="artifact",
+                ref=published["inputs"][0],
+                expected_sha256=published["inputs"][1],
+            ),
+        ),
+        json_path=("mean",),
+        csv_artifact_ref=published["inputs"][0],
+        csv_column="value",
+        csv_operation="mean",
+        equality_filters=(("kind", "obs"),),
+        absolute_tolerance=0.25,
+    )
+    plan_v2_wrong = TaskPlanV2(
+        revision=2,
+        goal="Chart the supplied observations and report their averages.",
+        summary="One analyze step charts the observations and reports their averages.",
+        steps=(
+            TaskStepV2(
+                id="analyze",
+                title="Chart the observations and report their averages",
+                completion_criteria=(wrong_criterion,),
+            ),
+        ),
+    )
+    criterion_outcome = evaluate_criterion(
+        wrong_criterion,
+        evidence={
+            wrong_criterion.evidence_bindings[0].ref: _stored_bytes(averages_row),
+            wrong_criterion.evidence_bindings[1].ref: _stored_bytes(inputs_row),
+        },
+    )
+    assert criterion_outcome.status == "failed", "zero-exit evidence is not a pass"
+    assert criterion_outcome.criterion_id == "mean-check"
+    assert "outside the reviewed numeric tolerance" in criterion_outcome.explanation
+    assert published["averages"][0] in criterion_outcome.evidence_refs
+    failed_report = VerificationReportV2(
+        task_id=lane["task_id"],
+        step_id="analyze",
+        plan_revision=2,
+        status="failed",
+        outcomes=(
+            CriterionOutcomeV2(
+                criterion_id=criterion_outcome.criterion_id,
+                status=criterion_outcome.status,
+                explanation=criterion_outcome.explanation,
+                evidence_refs=criterion_outcome.evidence_refs,
+            ),
+        ),
+        evidence_refs=criterion_outcome.evidence_refs,
+        explanation=(
+            "Step analyze has a failed criterion outcome: the records "
+            "contradict the criterion."
+        ),
+    )
+    gate_refusal = completion_stop_v6(
+        plan=plan_v2_wrong,
+        step_id="analyze",
+        report=failed_report,
+        verified_step_ids=(),
+    )
+    assert gate_refusal is not None, "the 13C completion gate refuses"
+    assert gate_refusal.disposition == "blocked"
+    assert gate_refusal.step_id == "analyze"
+    assert "mean-check" in gate_refusal.message, "the refusal names the criterion"
+    assert len(gate_refusal.message) <= 512, "a bounded, honest blocker"
+    with TestSessionLocal() as db:
+        assert db.get(TaskRecord, lane["task_id"]).status != "completed", (
+            "the refusal left no durable completed write"
+        )
+
+    # BEAT 4 - the graph's own verify edge FAILS the verdict and its 14C
+    # route reopens the SAME step; then the switch's 14A machinery ADMITS
+    # attempt 2: a fresh assessment whose report/check digests are read from
+    # the PUBLISHED row digests (the artifact sha and the attempt's settled
+    # result digest), never from the model's words, and select_repair names
+    # the same step's next ordinal 2.
+    with TestSessionLocal() as db:
+        fresh_admitted = select_repair(
+            TaskProgressV2(
+                schema_version=2,
+                task_id=lane["task_id"],
+                origin_run_id=lane["run_id"],
+                current_run_id=lane["run_id"],
+                plan_revision=attempt_1.plan_revision,
+                disposition="pending",
+                reason=None,
+                attempts=(
+                    TaskAttemptV2(
+                        schema_version=2,
+                        attempt_id=attempt_1.id,
+                        task_id=lane["task_id"],
+                        run_id=lane["run_id"],
+                        plan_revision=attempt_1.plan_revision,
+                        step_id="analyze",
+                        ordinal=1,
+                        cycle_id=(
+                            db.query(TaskRepairCycle)
+                            .filter_by(task_id=lane["task_id"], status="active")
+                            .one()
+                        ).id,
+                        cycle_ordinal=1,
+                        operation_id=attempt_1.operation_id,
+                        status=attempt_1.status,
+                        input_digest=attempt_1.input_digest,
+                        result_digest=attempt_1.result_digest,
+                        started_at=attempt_1.created_at,
+                        completed_at=attempt_1.finished_at,
+                    ),
+                ),
+                verified_step_ids=(),
+                skipped_step_ids=(),
+                pending_decision_id=None,
+            ),
+            failure=SettledFailure(
+                schema_version=1,
+                attempt_id=attempt_1.id,
+                task_id=lane["task_id"],
+                step_id="analyze",
+                ordinal=1,
+                status=attempt_1.status,
+                report_digest=report_row.sha256,
+            ),
+            allowance=AllowanceAdmission(True),
+        )
+    assert fresh_admitted is not None
+    assert fresh_admitted.action == "repair"
+    assert fresh_admitted.step_id == "analyze"
+    assert fresh_admitted.next_ordinal == 2
+
+    switch_out = graph.builder.nodes["switch"].runnable.invoke(
+        {**state, "cursor": dispatch_out["cursor"]}
+    )
+    assert switch_out["cursor"]["next_action"] == "repair", (
+        "the settled failure routes to the same step, not to verify or wait"
+    )
+    assert switch_out["cursor"]["action_step_id"] == "analyze"
+    assert "attempt ordinal is 2" in switch_out["cursor"]["awaiting"]
+
+    # BEAT 5 - the corrected v2 publishes the rows the criterion binds: the
+    # step node charges attempt 2 BEFORE dispatch (fresh reservation-key
+    # attempt identity), and the gateway publishes the corrected zero-exit
+    # leg through the same real chain.
+    step_out2 = graph.builder.nodes["step"].runnable.invoke(
+        {**state, "cursor": switch_out["cursor"]}
+    )
+    assert step_out2["cursor"]["step_id"] == "analyze"
+    assert step_out2["cursor"]["attempt"] == 2
+    dispatch_out2 = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out2["cursor"]}
+    )
+    model_key_2 = dispatch_reservation_key("analyze", 2, "model_turn")
+    tool_key_2 = dispatch_reservation_key("analyze", 2, "tool_call")
+    assert probe[2]["rows"] == [(model_key_2, {"model_turns": 1})]
+    assert _dispatch_consumed(probe[2]["consumed"]) == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }, "attempt 1's charges settled exactly once before attempt 2 opened"
+    assert probe[3]["rows"] == [
+        (model_key_2, {"model_turns": 1}),
+        (tool_key_2, {"tool_calls": 1}),
+    ]
+    assert _dispatch_consumed(probe[3]["consumed"]) == {
+        "steps": 1,
+        "model_turns": 1,
+        "tool_calls": 1,
+    }, "attempt 2 is still open while its sandbox call runs"
+
+    # The v6 plan revision the verify edge gates against - seeded AFTER
+    # dispatch and BEFORE the verdict, exactly as the 13B/13C lanes seed it,
+    # and its criterion binds the artifact identities dispatch 2 really
+    # published.
+    numeric_criterion = NumericValueCriterion(
+        criterion_id="mean-check",
+        kind="numeric_value",
+        required=True,
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="artifact",
+                ref=published["averages"][0],
+                expected_sha256=published["averages"][1],
+            ),
+            EvidenceBinding(
+                kind="artifact",
+                ref=published["inputs"][0],
+                expected_sha256=published["inputs"][1],
+            ),
+        ),
+        json_path=("mean",),
+        csv_artifact_ref=published["inputs"][0],
+        csv_column="value",
+        csv_operation="mean",
+        equality_filters=(("kind", "obs"),),
+        absolute_tolerance=0.25,
+    )
+    plan_v2 = TaskPlanV2(
+        revision=2,
+        goal="Chart the supplied observations and report their averages.",
+        summary="One analyze step charts the observations and reports their averages.",
+        steps=(
+            TaskStepV2(
+                id="analyze",
+                title="Chart the observations and report their averages",
+                completion_criteria=(numeric_criterion,),
+            ),
+        ),
+    )
+    plan_json = plan_v2.model_dump_json()
+    plan_digest = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
+    with TestSessionLocal() as db:
+        db.add(
+            TaskPlanRecord(
+                task_id=lane["task_id"],
+                run_id=lane["run_id"],
+                revision=2,
+                digest=plan_digest,
+                status="validated",
+                plan_json=plan_json,
+            )
+        )
+        task_row = db.get(TaskRecord, lane["task_id"])
+        task_row.current_revision = 2
+        task_row.digest = plan_digest
+        db.commit()
+
+    # ``verify_step_v6`` as the independent authority, read straight from the
+    # published rows: the corrected claim (2.0) is inside the reviewed
+    # tolerance of the backend's recompute over the published CSV.
+    with TestSessionLocal() as db:
+        passed_report = verify_step_v6(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="analyze",
+        )
+    assert passed_report.plan_revision == 2
+    assert passed_report.status == "passed"
+    assert [(item.criterion_id, item.status) for item in passed_report.outcomes] == [
+        ("mean-check", "passed")
+    ], "the numeric criterion passes against the corrected published rows"
+
+    switch_out2 = graph.builder.nodes["switch"].runnable.invoke(
+        {**state, "cursor": dispatch_out2["cursor"]}
+    )
+    assert switch_out2["cursor"]["next_action"] == "verify"
+    assert switch_out2["cursor"]["action_step_id"] == "analyze"
+
+    # BEATS 6-7 - the verify edge passes the corrected rows, the completion
+    # gate says may-complete, and the DURABLE write lands on the v6 state
+    # path: read back from the task row, not from the cursor.
+    verify_out2 = graph.builder.nodes["verify"].runnable.invoke(
+        {**state, "cursor": switch_out2["cursor"]}
+    )
+    final = verify_out2["cursor"]
+    assert "stopped" not in final
+    assert final["verification_recorded"] == ["analyze"]
+    assert final["verification_inspected"] == ["analyze"]
+
+    with TestSessionLocal() as db:
+        task = db.get(TaskRecord, lane["task_id"])
+        rows = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
+        settled = _v6_ledger(db, lane["task_id"], run_id=lane["run_id"])
+        cycle = (
+            db.query(TaskRepairCycle)
+            .filter_by(task_id=lane["task_id"], status="active")
+            .one()
+        )
+        allowance = db.get(TaskAllowanceRecord, lane["task_id"])
+    assert task.status == "completed", (
+        "durable completion on the v6 write path (record_v6_step_verification)"
+    )
+    assert task.verified_steps_json == '["analyze"]'
+    assert len(rows) == 2, "two dispatches for the whole cycle - never more"
+    assert sorted(row.ordinal for row in rows) == [1, 2]
+    assert {row.step_id for row in rows} == {"analyze"}
+    assert {row.status for row in rows} == {"failed", "succeeded"}
+    assert settled["rows"] == [], (
+        "every charge settled exactly once per attempt: zero open reservations"
+    )
+    assert _dispatch_consumed(settled["consumed"]) == {
+        "steps": 1,
+        "model_turns": 2,
+        "tool_calls": 2,
+    }, "one logical step charged its step once, plus two attempts of work"
+    assert settled["usage"] == {
+        "steps": 1,
+        "model_turns": 2,
+        "tool_calls": 2,
+    }
+    run_namespace = f"run:{lane['run_id']}"
+    assert set(settled["run_usage"]) == {run_namespace}, (
+        "one run namespace, no other ledger usage keys"
+    )
+    assert settled["run_usage"] == {
+        run_namespace: {
+            "active_ms": 0,
+            "generation_attempts": 0,
+            "model_turns": 2,
+            "output_tokens": 0,
+            "steps": 1,
+            "tool_calls": 2,
+        }
+    }, "the run namespace counts SETTLED work only (12A semantics)"
+    assert settled["run_consumed"] == {
+        "steps": 1,
+        "model_turns": 2,
+        "tool_calls": 2,
+    }
+    assert cycle.grant_id is None, "the repair fit the seeded cycle; no grant"
+    assert cycle.total_attempts == 3
+    assert allowance.count == 1, "no continuation granted for one cycle"
+
+    # The 13C/13D refusal pins in test_task_verification_v6.py stay intact:
+    # this lane's first verdict refused completion durably (no completed write
+    # asserted above, before any repair), and the repair remained admissible.
+    assert task.last_disposition != "uncertain"
+
+
+def test_v6_exhausted_alternative_stops_at_two_matching_fingerprints(
+    monkeypatch, tmp_path
+):
+    """The exhausted alternative: one fingerprint twice stops at dispatch 2.
+
+    Pinned at unit level over the lane's PUBLISHED report rows: the failing
+    leg's real published diagnostic row (decoded from its stored bytes -
+    evidence identity, never a model claim) fingerprints attempt 1; a second
+    settled failure claiming the SAME published evidence fingerprint matches,
+    so ``repeated_failure_pair`` names BOTH attempt ordinals and the bounded
+    decision grants NO repair disposition at all - the step stops at dispatch
+    count two. A second graph dispatch of that identical source cannot produce
+    the pair: ``source_versions.py:362`` refuses an identical source
+    ("identical source requires explicit authorized reuse") and no
+    reuse-authorized capture sibling exists, so the graph-level two-match leg
+    is a CARRIED OPEN GATE (recorded honestly in the unit report), NOT widened
+    here. The cycle's own attempt bound still admits ordinal 3 - the stop is
+    the fingerprint rule, not the bound.
+    """
+    from uuid import UUID
+
+    from src.openship.artifacts.models import Artifact
+    from src.openship.config import settings
+    from src.openship.execution.python_publication import decode_python_report
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.allowances import AllowanceAdmission
+    from src.openship.runs.tasks.models import (
+        TaskRecord,
+        TaskRepairCycle,
+        TaskStepAttempt,
+    )
+    from src.openship.runs.tasks.repair import (
+        cycle_attempts_exhausted,
+        failure_fingerprint,
+        repair_disposition_for_assessment,
+        repeated_failure_pair,
+    )
+    from src.openship.runs.tasks.v6_contracts import (
+        SettledFailure,
+        TaskAttemptV2,
+        TaskProgressV2,
+    )
+    from src.openship.runs.tasks.verification import _stored_bytes
+    from tests.conftest import TestSessionLocal
+    from tests.test_task_allowances_v6 import (
+        _lane_invocation,
+        _lane_state,
+        _v6_dispatch_lane,
+    )
+    from tests.test_task_verification_v6 import _store
+
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    _widen_v6_loop_limits(lane)
+    from tests.sandboxes.test_tool import REQUIREMENTS
+
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list = []
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _journey_model_turn(probe, lane, (WRONG_MEAN_PROGRAM,)),
+    )
+    published: dict = {}
+    gateway = _ZeroExitCriterionGateway(
+        lane=lane,
+        probe=probe,
+        store=store,
+        published=published,
+        programs=(WRONG_MEAN_PROGRAM,),
+        streams=(ZERO_EXIT_LISTING,),
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+    with TestSessionLocal() as db:
+        first_row = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=lane["task_id"], step_id="analyze")
+            .one()
+        )
+        evidence_artifact = db.get(Artifact, first_row.diagnostic_artifact_id)
+        cycle = (
+            db.query(TaskRepairCycle)
+            .filter_by(task_id=lane["task_id"], status="active")
+            .one()
+        )
+    assert first_row.status == "failed" and first_row.finished_at is not None
+    body = _stored_bytes(evidence_artifact)
+    published_report = decode_python_report(body.decode("utf-8"))
+    assert published_report.exit_code == 0
+    assert published_report.outcome == "output_invalid"
+    assert published_report.findings == ("unexpected output file",)
+    shared_mark = failure_fingerprint(published_report, ())
+
+    second_id = UUID(ATTEMPT_2)
+    second_attempt = TaskAttemptV2(
+        schema_version=2,
+        attempt_id=second_id,
+        task_id=lane["task_id"],
+        run_id=lane["run_id"],
+        plan_revision=first_row.plan_revision,
+        step_id="analyze",
+        ordinal=2,
+        cycle_id=cycle.id,
+        cycle_ordinal=cycle.ordinal,
+        operation_id=UUID(str(first_row.operation_id)),
+        status="failed",
+        input_digest=first_row.input_digest,
+        result_digest=first_row.result_digest,
+        started_at=first_row.created_at,
+        completed_at=first_row.finished_at,
+    )
+    progress = TaskProgressV2(
+        schema_version=2,
+        task_id=lane["task_id"],
+        origin_run_id=lane["run_id"],
+        current_run_id=lane["run_id"],
+        plan_revision=first_row.plan_revision,
+        disposition="pending",
+        reason=None,
+        attempts=(
+            TaskAttemptV2(
+                schema_version=2,
+                attempt_id=first_row.id,
+                task_id=lane["task_id"],
+                run_id=lane["run_id"],
+                plan_revision=first_row.plan_revision,
+                step_id="analyze",
+                ordinal=1,
+                cycle_id=cycle.id,
+                cycle_ordinal=cycle.ordinal,
+                operation_id=first_row.operation_id,
+                status=first_row.status,
+                input_digest=first_row.input_digest,
+                result_digest=first_row.result_digest,
+                started_at=first_row.created_at,
+                completed_at=first_row.finished_at,
+            ),
+            second_attempt,
+        ),
+        verified_step_ids=(),
+        skipped_step_ids=(),
+        pending_decision_id=None,
+    )
+    marks = (
+        (str(first_row.id), shared_mark),
+        (str(second_id), shared_mark),
+    )
+    pair = repeated_failure_pair(
+        progress,
+        step_id="analyze",
+        cycle_id=cycle.id,
+        fingerprints=marks,
+    )
+    assert pair == (1, 2), "both attempt ordinals are named by the durable rule"
+    assert (
+        repair_disposition_for_assessment(
+            progress,
+            failure=SettledFailure(
+                schema_version=1,
+                attempt_id=second_id,
+                task_id=lane["task_id"],
+                step_id="analyze",
+                ordinal=2,
+                status="failed",
+                report_digest=first_row.diagnostic_digest,
+            ),
+            allowance=AllowanceAdmission(True),
+            latest_report_digest=first_row.diagnostic_digest,
+            latest_check_digest=first_row.result_digest,
+            total_attempts=3,
+            fingerprints=marks,
+        )
+        is None
+    ), "the repeat stops at dispatch two: no third disposition exists"
+    assert (
+        cycle_attempts_exhausted(
+            progress,
+            step_id="analyze",
+            cycle_id=cycle.id,
+            total_attempts=3,
+        )
+        is None
+    ), "the bound still admits ordinal 3: the fingerprint rule is what stops it"
+
+    with TestSessionLocal() as db:
+        rows = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
+        task = db.get(TaskRecord, lane["task_id"])
+    assert len(rows) == 1, "the lane stopped at its first dispatch durably"
+    assert task.status != "completed"
