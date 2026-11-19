@@ -4,11 +4,11 @@ Type: progress ledger · Date: 2026-11-18 · Status: ACTIVE — blockers 5–7 o
 
 **Goal:** Track the master plan's numbered blockers and what is next, so resumed sessions can find current state without re-deriving it. This is a tracker, not an execution plan; unit-level detail lives in the sub-plan documents.
 
-**Parent:** [Planning V2 conversation continuity and Python repair](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md). Sub-plans: [Task 8 staging](2026-11-14-task-8-v5-reuse-and-input-staging.md) (8A–8F), [evidence chain](2026-11-17-evidence-chain-python-failure-journey.md) (E1–E4), [Task 12 accounting](2026-11-18-task-12-accounting-and-settlement.md) (12A–12D).
+**Parent:** [Planning V2 conversation continuity and Python repair](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md). Sub-plans: [Task 8 staging](2026-11-14-task-8-v5-reuse-and-input-staging.md) (8A–8F), [evidence chain](2026-11-17-evidence-chain-python-failure-journey.md) (E1–E4), [Task 12 accounting](2026-11-18-task-12-accounting-and-settlement.md) (12A–12D), [Task 13 verification gating](2026-11-18-task-13-verification-gating.md) (13A–13D), [Task 14 repair loop](2026-11-19-task-14-repair-loop.md) (14A–14D).
 
 **Head chain:** `c348dc9` (master snapshot) → E-chain `2b7d8d0`→`7464e0b`→`1690d37`→`76c7c96`→`5000b45` → accounting `f499b01`→`9f9d720`→`cdd5f24`→`005a606`→`2f61eea`→`1ecc804`→`c511b06`→`93110b5` → docs `f597008`/`c0b2e9a`/`5c6fa8a` → verification `207a4f4`→`0ad359e`→`c685f93`→`52a6739` → repair loop docs-open `e433926`→14A `09c3c2e`→14B `33843c9`→14C `ca89c1d`→`239acb3`→14D `60a56c0`→ this docs-close commit (branch `task/planning-v2-conversation-spec`; nothing pushed or merged).
 
-## Task status (baseline at `c348dc9`, updated through blocker-2 close)
+## Task status (baseline at `c348dc9`, updated through blocker-4 close)
 
 | Task | Baseline at `c348dc9` | Now |
 | --- | --- | --- |
@@ -36,13 +36,13 @@ Type: progress ledger · Date: 2026-11-18 · Status: ACTIVE — blockers 5–7 o
 
 ## Lane floors (credential-free canonical lane)
 
-- 2,671/2/0 at `76c7c96` → 2,676/2/0 at `9f9d720` → 2,678/2/0 at `cdd5f24` → 2,684/2/0 at `1ecc804` → 2,685/2/0 at `c511b06` → 2,700/2/0 at `207a4f4` → 2,703/2/0 at `0ad359e` → 2,706/2/0 at `c685f93` → 2,707/2/0 at `52a6739` → 2,711/2/0 at `09c3c2e` (14A) → 2,715/2/0 at `33843c9` (14B) → **2,719/2/0 at `239acb3` (14C, HEAD code)** — floor rule: never regress below recorded. Credential grep 0 at every head.
+- 2,671/2/0 at `76c7c96` → 2,676/2/0 at `9f9d720` → 2,678/2/0 at `cdd5f24` → 2,684/2/0 at `1ecc804` → 2,685/2/0 at `c511b06` → 2,700/2/0 at `207a4f4` → 2,703/2/0 at `0ad359e` → 2,706/2/0 at `c685f93` → 2,707/2/0 at `52a6739` (blocker 3 close) → 2,711/2/0 at `09c3c2e` (14A) → 2,715/2/0 at `33843c9` (14B) → 2,719/2/0 at `239acb3` (14C) → **2,721/2/0 at `60a56c0` (14D, HEAD code)** — floor rule: never regress below recorded. Credential grep 0 at every head.
 - Recorded load flakes (not regressions): `test_gateway` wall-clock flake under 8-way load; `setup_db` alembic-subprocess timeout ×2 at `c511b06`; `setup_db` ×7 + synthetic-AWS-worker 60 s subprocess timeout ×1 at `c685f93` lane run 1 (zero assertion failures, all isolated-green, clean re-run 2,706/2/0).
 - PG contention evidence at `c511b06`: task-allowances PG module 17 passed / 2 failed; both failures pre-existing (BASE reproduction). Endpoint via process-env only — credentials never tracked.
 
 ## Active policy anchors
 
-- One subagent at a time; implementers = session model `qwen3.8-flash-next-coder-iq1_m`; reviewers = `opencode/deepseek-v4.1-flash-free` (preferred) with `opencode/beam-free` as the in-session fallback while the DeepSeek free quota is exhausted — 14A/14B/14C reviews ran on `beam-free`.
+- One subagent at a time; implementers = session model `qwen3.8-flash-next-coder-iq1_m`; reviewers = `opencode/deepseek-v4.1-flash-free` (preferred) with `opencode/beam-free` as the in-session fallback while the DeepSeek free quota is exhausted — ALL blocker-4 reviews (14A/14B/14C unit reviews + 14D whole-subplan merge-grade review) ran on `beam-free` after one quota-exhausted attempt produced no work product.
 - Every pytest carries `--ignore=tests/integration/test_tool_admission_postgres.py` (exception: authorized PG-module run, env-only URL). Credential grep at head = 0 hits.
 - `planning_v2_enabled` default `False` (`config.py:33`, monkeypatch only); no new Alembic revision (046-class absent); no new `RETRYABLE_ERROR_CODES`.
 - Commit discipline: explicit paths, fresh message file CLEAN-scanned, never `-A`/`-a`/amend; no push/merge without user consent.
