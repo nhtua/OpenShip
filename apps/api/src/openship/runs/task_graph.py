@@ -49,6 +49,7 @@ from ..capabilities.policy import (
     read_effective_tool_policy,
 )
 from ..chat.models import Message
+from ..execution.python_publication import decode_python_report
 from ..providers.contracts import ChatMessage, ModelRequest
 from ..providers.errors import SAFE_MESSAGES, ProviderError
 from ..providers.runner import run_model_turn
@@ -92,7 +93,13 @@ from ..runs.tasks.recovery import (
     confirmed_recovery_choice,
     prepare_task_recovery,
 )
-from ..runs.tasks.repair import select_repair
+from ..runs.tasks.repair import (
+    assessment_is_current_for_claim,
+    cycle_attempts_exhausted,
+    failure_fingerprint,
+    repeated_failure_pair,
+    select_repair,
+)
 from ..runs.tasks.routing import classify_revision, has_open_uncertainty, select_action
 from ..runs.tasks.state import (
     read_plan,
@@ -114,7 +121,7 @@ from ..runs.tasks.v6_contracts import (
 )
 from ..runs.tasks.v6_state import record_v6_step_verification
 from ..runs.tasks.v6_verification import verify_step_v6
-from ..runs.tasks.verification import verify_step
+from ..runs.tasks.verification import _stored_bytes, verify_step
 from .agent_graph import _failure_for_tool, _result_message
 from .transcript import append_transcript, read_transcript
 
@@ -711,12 +718,106 @@ def _settled_failure_repair(invocation, published) -> dict | None:
             )
         except (TypeError, ValueError):
             return None
-        # The digests this edge assesses against are the LATEST PUBLISHED
-        # rows: the blocker-1 report row above (its sha is the report digest
-        # the claim is proven against) and, once the verify edge records
-        # reports, their digests join through ``repair_assessment_is_current``
-        # - this graph caches no verdicts, so the decision below is always
-        # fresh and stale evidence can neither match nor be reused.
+        # 14C's bounded stopping, read from the SAME durable rows the claim
+        # was proven against, in the order the switch asks it. (1) The
+        # assessment must still be FRESH: the key binds the claim's published
+        # report row and the attempt's settled check digest, and it is read
+        # back through ``repair_assessment_is_current`` against the LATEST
+        # published rows - a lagging key grants no repair disposition at all,
+        # so ``select_repair`` is not reached and the existing wait edge owns
+        # that recovery. (2) Two settled failures on the step whose PUBLISHED
+        # evidence carries ONE ``failure_fingerprint`` are no progress: the
+        # task stops at that dispatch count, naming both attempt ordinals. (3)
+        # The admitted cycle's ``total_attempts`` bound (config's
+        # planning_v2_total_attempts_per_cycle, pinned on the cycle row when
+        # the cycle was opened) is the whole attempt ceiling: past it the
+        # selection is an allowance-blocked refusal NAMING the binding
+        # dimension - never a silent cap and never an uncapped dispatch.
+        # None of these legs dispatches, charges or diagnoses: the retained
+        # blocker-1 publication is the whole evidence, and no fresh model
+        # turn runs for it.
+        latest_digest = latest_on_step[-1]
+        if not assessment_is_current_for_claim(
+            progress_v2,
+            failure=SettledFailure(
+                schema_version=1,
+                attempt_id=attempt_row.id,
+                task_id=task.id,
+                step_id=attempt_row.step_id,
+                ordinal=attempt_row.ordinal,
+                status=attempt_row.status,
+                report_digest=artifact_row.sha256,
+            ),
+            latest_report_digest=latest_digest.diagnostic_digest,
+            latest_check_digest=latest_digest.result_digest,
+        ):
+            return None
+        published_marks: list[tuple[str, str]] = []
+        for row in latest_on_step:
+            if (
+                row.status not in ("failed", "interrupted")
+                or row.diagnostic_artifact_id is None
+            ):
+                continue
+            evidence = db.get(Artifact, row.diagnostic_artifact_id)
+            if evidence is None or evidence.status != "ready":
+                continue
+            body = _stored_bytes(evidence)
+            if body is None:
+                continue
+            try:
+                published_marks.append(
+                    (
+                        str(row.id),
+                        failure_fingerprint(
+                            decode_python_report(body.decode("utf-8")), ()
+                        ),
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
+        repeated = repeated_failure_pair(
+            progress_v2,
+            step_id=attempt_row.step_id,
+            cycle_id=active_cycle.id,
+            fingerprints=tuple(published_marks),
+        )
+        if repeated is not None:
+            return {
+                "stopped": "repair_exhausted",
+                # The bounded stop owns the cursor: no repair action survives
+                # from the attempt that just settled.
+                "next_action": "stop",
+                "awaiting": (
+                    f"No progress: attempt {repeated[0]} and attempt {repeated[1]} "
+                    f"on step {attempt_row.step_id} published the same failure "
+                    f"fingerprint, so another attempt would repeat the same "
+                    f"evidence. The retained published error "
+                    f"(report {artifact_row.sha256}) is the whole record of "
+                    f"this stop, and no fresh model diagnosis ran."
+                )[:512],
+            }
+        exhausted = cycle_attempts_exhausted(
+            progress_v2,
+            step_id=attempt_row.step_id,
+            cycle_id=active_cycle.id,
+            total_attempts=active_cycle.total_attempts,
+        )
+        if exhausted is not None:
+            return {
+                "stopped": "allowance_exhausted",
+                "next_action": "stop",
+                "awaiting": (
+                    f"Repair of step {attempt_row.step_id} is not admissible: "
+                    f"repair cycle {active_cycle.ordinal} already carries "
+                    f"{active_cycle.total_attempts} attempts, so its "
+                    f"total_attempts dimension is exhausted for a "
+                    f"{exhausted}th attempt - never a silent cap, never an "
+                    f"uncapped dispatch. The retained published error "
+                    f"(report {artifact_row.sha256}) is the whole record, and "
+                    f"no fresh model diagnosis ran."
+                )[:512],
+            }
         admission = assess_work_admission(
             db,
             claim=invocation.claim,
@@ -759,6 +860,134 @@ def _settled_failure_repair(invocation, published) -> dict | None:
         "next_action": "repair",
         "action_step_id": disposition.step_id or attempt_row.step_id,
         "awaiting": disposition.message,
+    }
+
+
+def _verify_repair_route(db, *, task_id, step_id) -> dict | None:
+    """14C's verify→repair-source edge: a failed verdict on a settled failure.
+
+    Only a verdict disproved while the step's LATEST attempt is a settled
+    failure re-opens that step under the repair action: the repair is the
+    next attempt of the SAME logical step, decided by the same bounded rules
+    the switch uses (fresh assessment, no repeated fingerprint, the cycle's
+    attempt bound). Every other refusal keeps the existing blocked edge
+    exactly as 13C/13D pinned it - a verdict disproved by a step whose
+    attempt SUCCEEDED is a blocked completion, not a repair - and a
+    bounded step stays blocked too. Nothing dispatches or diagnoses here:
+    the retained blocker-1 publication is the whole evidence, and no fresh
+    model turn runs.
+    """
+    rows = (
+        db.query(TaskStepAttempt)
+        .filter_by(task_id=task_id, step_id=step_id)
+        .order_by(TaskStepAttempt.ordinal)
+        .all()
+    )
+    if not rows:
+        return None
+    latest = rows[-1]
+    if latest.status not in ("failed", "interrupted") or latest.finished_at is None:
+        return None
+    cycle = (
+        db.query(TaskRepairCycle)
+        .filter_by(task_id=task_id, status="active")
+        .one_or_none()
+    )
+    task = db.get(TaskRecord, task_id)
+    if cycle is None or task is None:
+        return None
+    all_rows = db.query(TaskStepAttempt).filter_by(task_id=task_id).all()
+    try:
+        progress = TaskProgressV2(
+            schema_version=2,
+            task_id=task.id,
+            origin_run_id=task.run_id,
+            current_run_id=task.run_id,
+            plan_revision=task.current_revision,
+            disposition="pending",
+            reason=None,
+            attempts=tuple(
+                TaskAttemptV2(
+                    schema_version=2,
+                    attempt_id=row.id,
+                    task_id=row.task_id,
+                    run_id=row.run_id,
+                    plan_revision=row.plan_revision,
+                    step_id=row.step_id,
+                    ordinal=row.ordinal,
+                    cycle_id=row.cycle_id or cycle.id,
+                    cycle_ordinal=row.cycle_ordinal or cycle.ordinal,
+                    operation_id=row.operation_id,
+                    status=row.status,
+                    input_digest=row.input_digest,
+                    result_digest=row.result_digest,
+                    started_at=row.created_at,
+                    completed_at=row.finished_at,
+                )
+                for row in all_rows
+            ),
+            verified_step_ids=(),
+            skipped_step_ids=(),
+            pending_decision_id=None,
+        )
+    except (TypeError, ValueError):
+        return None
+    marks: list[tuple[str, str]] = []
+    for row in rows:
+        if (
+            row.status not in ("failed", "interrupted")
+            or row.diagnostic_artifact_id is None
+        ):
+            continue
+        evidence = db.get(Artifact, row.diagnostic_artifact_id)
+        if evidence is None or evidence.status != "ready":
+            continue
+        body = _stored_bytes(evidence)
+        if body is None:
+            continue
+        try:
+            marks.append(
+                (
+                    str(row.id),
+                    failure_fingerprint(decode_python_report(body.decode("utf-8")), ()),
+                )
+            )
+        except (TypeError, ValueError):
+            continue
+    if (
+        not assessment_is_current_for_claim(
+            progress,
+            failure=SettledFailure(
+                schema_version=1,
+                attempt_id=latest.id,
+                task_id=task_id,
+                step_id=latest.step_id,
+                ordinal=latest.ordinal,
+                status=latest.status,
+                report_digest=latest.diagnostic_digest,
+            ),
+            latest_report_digest=latest.diagnostic_digest,
+            latest_check_digest=latest.result_digest,
+        )
+        or repeated_failure_pair(
+            progress,
+            step_id=step_id,
+            cycle_id=cycle.id,
+            fingerprints=tuple(marks),
+        )
+        is not None
+        or cycle_attempts_exhausted(
+            progress,
+            step_id=step_id,
+            cycle_id=cycle.id,
+            total_attempts=cycle.total_attempts,
+        )
+        is not None
+    ):
+        return None
+    return {
+        "next_action": "repair",
+        "action_step_id": step_id,
     }
 
 
@@ -1319,9 +1548,15 @@ def build_task_graph(
             else _MAX_STEP_ATTEMPTS
         )
         if attempt_ordinal > attempt_ceiling:
+            # Honest exhaustion, not a silent cap: the refusal names the
+            # binding dimension - the admitted cycle's total_attempts bound -
+            # so the accounting says what actually bounded the run.
             raise ProviderError(
                 "budget_exceeded",
-                safe_message="this step already carries its bounded attempts.",
+                safe_message=(
+                    f"this step already carries its bounded attempts: the "
+                    f"cycle's total_attempts dimension bound is {attempt_ceiling}."
+                ),
             )
         if repeating:
             # The user chose to run this step again: the dead call keeps its
@@ -1890,11 +2125,37 @@ def build_task_graph(
                             verified_step_ids=tuple(recorded),
                         )
                         if report.status != "passed":
-                            cursor = {
-                                **cursor,
-                                "stopped": stop.disposition,
-                                "awaiting": stop.message,
-                            }
+                            # 14C's verify→repair-source edge, ONLY for a
+                            # settled failure: a failed verdict while the step's
+                            # latest attempt is settled-failure-shaped re-opens
+                            # the same step for its next attempt. Every other
+                            # refusal keeps 13C/13D's pinned blocked edge.
+                            routed = _verify_repair_route(
+                                db,
+                                task_id=task_id,
+                                step_id=step_id,
+                            )
+                            if routed is not None:
+                                cursor = {
+                                    key: value
+                                    for key, value in cursor.items()
+                                    if key not in ("stopped", "next_action")
+                                }
+                                cursor.update(routed)
+                                cursor["awaiting"] = (
+                                    f"Step {step_id}'s verdict failed while its "
+                                    f"latest attempt settled as a failure, so the "
+                                    f"same step's next attempt is admissible; the "
+                                    f"retained published error stays the whole "
+                                    f"evidence and no fresh model diagnosis ran."
+                                )[:512]
+                                advance = "step"
+                            else:
+                                cursor = {
+                                    **cursor,
+                                    "stopped": stop.disposition,
+                                    "awaiting": stop.message,
+                                }
                         else:
                             recorded.append(step_id)
                             # THE DURABLE WRITE: only a passing verdict reaches

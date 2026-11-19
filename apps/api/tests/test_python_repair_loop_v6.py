@@ -33,8 +33,11 @@ from src.openship.runs.tasks.allowances import AllowanceAdmission
 from src.openship.runs.tasks.checks import CriterionResult
 from src.openship.runs.tasks.repair import (
     RepairAssessmentKey,
+    cycle_attempts_exhausted,
     failure_fingerprint,
     repair_assessment_is_current,
+    repair_disposition_for_assessment,
+    repeated_failure_pair,
     select_repair,
 )
 from src.openship.runs.tasks.v6_contracts import (
@@ -73,7 +76,12 @@ def _digest(label: str) -> str:
     return hashlib.sha256(label.encode("utf-8")).hexdigest()
 
 
-def _report(*, source_digest: str, evidence: tuple[str, ...] = (), findings: tuple[str, ...] = ()):
+def _report(
+    *,
+    source_digest: str,
+    evidence: tuple[str, ...] = (),
+    findings: tuple[str, ...] = (),
+):
     """One published task-report row from the blocker-1 chain."""
     return PythonExecutionReportV1(
         schema_version=1,
@@ -167,11 +175,16 @@ def test_fingerprint_is_evidence_identity():
     # equality: two independently produced NaN cells share one fingerprint.
     nan_cell = f"mean {float('nan')!s}"
     other_nan_cell = f"mean {float('nan')!s}"
-    nan_one = failure_fingerprint(_report(source_digest=source_v1), (_finding("failed", nan_cell),))
-    nan_two = failure_fingerprint(_report(source_digest=source_v1), (_finding("failed", other_nan_cell),))
+    nan_one = failure_fingerprint(
+        _report(source_digest=source_v1), (_finding("failed", nan_cell),)
+    )
+    nan_two = failure_fingerprint(
+        _report(source_digest=source_v1), (_finding("failed", other_nan_cell),)
+    )
     assert nan_one == nan_two
     assert nan_one != failure_fingerprint(
-        _report(source_digest=source_v1), (_finding("failed", f"mean {float('inf')!s}"),)
+        _report(source_digest=source_v1),
+        (_finding("failed", f"mean {float('inf')!s}"),),
     )
     assert math.isnan(float("nan")) and one != ""
 
@@ -243,7 +256,11 @@ def test_allowance_blocker_refuses_repair_disposition():
         status="failed",
         report_digest=_digest("report-v1"),
     )
-    for kind, dimension in (("task", "output_tokens"), ("episode", "tool_calls"), ("hard", "model_turns")):
+    for kind, dimension in (
+        ("task", "output_tokens"),
+        ("episode", "tool_calls"),
+        ("hard", "model_turns"),
+    ):
         admission = AllowanceAdmission(False, kind, dimension)
         disposition = select_repair(
             _progress(attempt),
@@ -358,9 +375,8 @@ def test_fingerprint_ignores_attempt_identity():
             "attempt": 2,
         }
     )
-    assert (
-        failure_fingerprint(first, repeated)
-        == failure_fingerprint(second, tuple(reversed(repeated)))
+    assert failure_fingerprint(first, repeated) == failure_fingerprint(
+        second, tuple(reversed(repeated))
     )
 
     moved = first.model_copy(update={"source_digest": _digest("source-v2")})
@@ -508,7 +524,9 @@ class _PublishingRepairGateway:
                 f"repair-attempt-{attempt + 1}".encode()
             ).hexdigest(),
         )
-        return self._leg_after_capture(request, context, operation_id, source_ref, attempt)
+        return self._leg_after_capture(
+            request, context, operation_id, source_ref, attempt
+        )
 
     def _leg_after_capture(self, request, context, operation_id, source_ref, attempt):
         import json
@@ -707,7 +725,9 @@ def test_client_gateway_graph_repairs_same_step_then_verifies(monkeypatch, tmp_p
     # credential-free, exactly the values enable_sandbox installs.
     monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
     monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
-    monkeypatch.setattr(settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
     probe: list[dict] = []
     monkeypatch.setattr(
         "src.openship.runs.task_graph.run_model_turn",
@@ -720,7 +740,10 @@ def test_client_gateway_graph_repairs_same_step_then_verifies(monkeypatch, tmp_p
         store=store,
         published=published,
         programs=(_V6_FAILURE_SOURCE, CORRECTED_PROGRAM),
-        streams=(_v6_failure_stream(), b'{"type":"execution_complete","exit_code":0}\n'),
+        streams=(
+            _v6_failure_stream(),
+            b'{"type":"execution_complete","exit_code":0}\n',
+        ),
     )
     graph = build_task_graph(
         None,
@@ -747,7 +770,9 @@ def test_client_gateway_graph_repairs_same_step_then_verifies(monkeypatch, tmp_p
     # The ledger after attempt 1: its charges were open at the provider and
     # sandbox snapshots, and the published failure settled them exactly once
     # (the report transaction released the reservation rows).
-    assert probe[0]["rows"] == [("step:analyze:attempt:1:model_turn", {"steps": 1, "model_turns": 1})]
+    assert probe[0]["rows"] == [
+        ("step:analyze:attempt:1:model_turn", {"steps": 1, "model_turns": 1})
+    ]
     assert probe[0]["consumed"] == {}
     assert probe[1]["rows"] == [
         ("step:analyze:attempt:1:model_turn", {"model_turns": 1, "steps": 1}),
@@ -789,7 +814,9 @@ def test_client_gateway_graph_repairs_same_step_then_verifies(monkeypatch, tmp_p
     dispatch_out2 = graph.builder.nodes["dispatch"].runnable.invoke(
         {**state, "cursor": step_out2["cursor"]}
     )
-    assert probe[2]["rows"] == [("step:analyze:attempt:2:model_turn", {"model_turns": 1})]
+    assert probe[2]["rows"] == [
+        ("step:analyze:attempt:2:model_turn", {"model_turns": 1})
+    ]
     assert probe[3]["rows"] == [
         ("step:analyze:attempt:2:model_turn", {"model_turns": 1}),
         ("step:analyze:attempt:2:tool_call", {"tool_calls": 1}),
@@ -868,11 +895,7 @@ def test_client_gateway_graph_repairs_same_step_then_verifies(monkeypatch, tmp_p
     # Exactly two dispatches, both on the SAME logical step, zero dependent
     # dispatch before the step verified; every charge settled exactly once.
     with TestSessionLocal() as db:
-        rows = (
-            db.query(TaskStepAttempt)
-            .filter_by(task_id=lane["task_id"])
-            .all()
-        )
+        rows = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
         task = db.get(TaskRecord, lane["task_id"])
         settled = _v6_ledger(db, lane["task_id"])
         cycle = (
@@ -941,7 +964,9 @@ def test_failed_attempt_never_marks_step_ineligible(monkeypatch, tmp_path):
     # credential-free, exactly the values enable_sandbox installs.
     monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
     monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
-    monkeypatch.setattr(settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
     probe: list[dict] = []
     monkeypatch.setattr(
         "src.openship.runs.task_graph.run_model_turn",
@@ -953,7 +978,10 @@ def test_failed_attempt_never_marks_step_ineligible(monkeypatch, tmp_path):
         store=store,
         published={},
         programs=(_V6_FAILURE_SOURCE, CORRECTED_PROGRAM),
-        streams=(_v6_failure_stream(), b'{"type":"execution_complete","exit_code":0}\n'),
+        streams=(
+            _v6_failure_stream(),
+            b'{"type":"execution_complete","exit_code":0}\n',
+        ),
     )
     graph = build_task_graph(
         None,
@@ -1018,12 +1046,19 @@ def test_completed_write_only_when_verified(monkeypatch, tmp_path):
         monkeypatch,
         tmp_path,
         store=store,
-        criteria=[(RequiredKeysCriterion, "own"), (RequiredKeysCriterion, "dependency")],
+        criteria=[
+            (RequiredKeysCriterion, "own"),
+            (RequiredKeysCriterion, "dependency"),
+        ],
         dependency_criteria=[(RequiredKeysCriterion, "dependency")],
     )
     fetch_cursor = _verify_edge(
         lane_pass,
-        {"action_step_id": "fetch", "verification_recorded": [], "verification_inspected": []},
+        {
+            "action_step_id": "fetch",
+            "verification_recorded": [],
+            "verification_inspected": [],
+        },
     )
     assert fetch_cursor["verification_recorded"] == ["fetch"]
     with TestSessionLocal() as db:
@@ -1053,7 +1088,11 @@ def test_completed_write_only_when_verified(monkeypatch, tmp_path):
     )
     fail_cursor = _verify_edge(
         lane_fail,
-        {"action_step_id": "render", "verification_recorded": [], "verification_inspected": []},
+        {
+            "action_step_id": "render",
+            "verification_recorded": [],
+            "verification_inspected": [],
+        },
     )
     assert "stopped" in fail_cursor
     with TestSessionLocal() as db:
@@ -1072,9 +1111,510 @@ def test_completed_write_only_when_verified(monkeypatch, tmp_path):
     )
     needs_cursor = _verify_edge(
         lane_needs,
-        {"action_step_id": "render", "verification_recorded": [], "verification_inspected": []},
+        {
+            "action_step_id": "render",
+            "verification_recorded": [],
+            "verification_inspected": [],
+        },
     )
     assert "stopped" in needs_cursor
     with TestSessionLocal() as db:
         needs = db.get(TaskRecord, lane_needs["task_id"])
     assert needs.status != "completed"
+
+
+# ---------------------------------------------------------------------------
+# Unit 14C: the attempt bound, the stop rules and the honesty of exhaustion.
+# The cycle's total_attempts ceiling (config.py's planning_v2_total_attempts_per_cycle,
+# default 3, pinned per cycle here) is the whole bound: the FOURTH selection is
+# refused as an honest allowance-blocked stop NAMING the binding dimension, never
+# a silent cap and never an uncapped dispatch. Two settled attempts whose published
+# evidence carries ONE failure fingerprint stop at dispatch count 2 with a bounded
+# "no progress" stop naming both attempt ordinals. Every refusal reuses blocker 1's
+# durable publication: the RETAINED error stays published, and NO fresh model
+# diagnosis runs - the generation counters prove zero extra generation.
+# ---------------------------------------------------------------------------
+
+ATTEMPT_2 = "3b3b3b3b-3b3b-4b3b-8b3b-00000000000a"
+ATTEMPT_3 = "4c4c4c4c-4c4c-4c4c-8c4c-00000000000b"
+
+
+def _widen_v6_loop_limits(lane):
+    """Re-pin the lane's OWN run row with wide loop ceilings, then hand it back.
+
+    The lane's defaults pin TWO tool calls (``LoopLimits``): the journeys here
+    exercise the cycle's own attempt bound (three dispatches), so the loop
+    ceilings are re-pinned on the run row and the same object goes back into
+    the lane - session, epoch, catalog, capabilities and episode ceilings stay
+    exactly as admitted, so the snapshot pin still proves the records.
+    """
+    from src.openship.capabilities.contracts import LoopLimits
+    from src.openship.runs.models import Run
+    from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+    from tests.conftest import TestSessionLocal
+
+    pinned = ExecutionConfigV6.model_validate_json(lane["execution"].model_dump_json())
+    widened = pinned.model_copy(
+        update={
+            "loop_limits": LoopLimits(
+                deadline_seconds=pinned.loop_limits.deadline_seconds,
+                max_tool_calls=8,
+                max_model_turns=8,
+                max_generation_attempts=8,
+                max_output_tokens_per_request=pinned.loop_limits.max_output_tokens_per_request,
+                max_total_output_tokens=pinned.loop_limits.max_total_output_tokens,
+            )
+        }
+    )
+    with TestSessionLocal() as db:
+        run = db.get(Run, lane["run_id"])
+        run.execution_configuration = widened.model_dump_json()
+        db.commit()
+    lane["execution"] = widened
+    return lane
+
+
+def test_stale_assessment_grants_no_repair():
+    """A lagging assessment key yields NO fresh assessment, so no repair.
+
+    ``repair_assessment_is_current`` is the pin: a ``RepairAssessmentKey`` whose
+    report and check digests lag the LATEST published rows is not assessable at
+    all, so the graph never reaches ``select_repair`` on it and no repair
+    disposition exists. A key taken from the latest published rows still assesses.
+    """
+    latest_report = _digest("report-v2")
+    latest_check = _digest("check-v2")
+
+    lagging = RepairAssessmentKey(
+        schema_version=1,
+        stage="repair",
+        task_digest=_digest("task"),
+        plan_digest=_digest("plan-v1"),
+        attempt_digest=_digest("attempt-1"),
+        source_digest=_digest("source-v1"),
+        input_digest=_digest("input-v1"),
+        report_digest=_digest("report-v1"),
+        check_digest=_digest("check-v1"),
+    )
+    assert not repair_assessment_is_current(
+        lagging,
+        latest_report_digest=latest_report,
+        latest_check_digest=latest_check,
+    )
+
+    current = RepairAssessmentKey(
+        schema_version=1,
+        stage="repair",
+        task_digest=_digest("task"),
+        plan_digest=_digest("plan-v1"),
+        attempt_digest=_digest("attempt-1"),
+        source_digest=_digest("source-v1"),
+        input_digest=_digest("input-v1"),
+        report_digest=latest_report,
+        check_digest=latest_check,
+    )
+    assert repair_assessment_is_current(
+        current,
+        latest_report_digest=latest_report,
+        latest_check_digest=latest_check,
+    )
+
+    # No fresh assessment means no repair disposition: the claim whose published
+    # rows lag the latest published rows reaches neither a repair action nor a
+    # refusal, exactly as the graph routes it to the recovery wait instead.
+    first = _failed_attempt(completed_at=datetime(2026, 11, 19, 1, tzinfo=UTC))
+    second = first.model_copy(
+        update={
+            "attempt_id": _uuid(ATTEMPT_2),
+            "ordinal": 2,
+            "result_digest": latest_check,
+        }
+    )
+    stale_claim = SettledFailure(
+        schema_version=1,
+        attempt_id=_uuid(ATTEMPT),
+        task_id=_uuid(TASK),
+        step_id="analysis",
+        ordinal=1,
+        status="failed",
+        report_digest=_digest("report-v1"),
+    )
+    assert (
+        repair_disposition_for_assessment(
+            _progress(first, second),
+            failure=stale_claim,
+            allowance=AllowanceAdmission(True),
+            latest_report_digest=latest_report,
+            latest_check_digest=latest_check,
+            total_attempts=3,
+            fingerprints=(),
+        )
+        is None
+    ), "a stale assessment grants no repair disposition (select_repair is not reached)"
+    fresh_claim = stale_claim.model_copy(
+        update={
+            "attempt_id": _uuid(ATTEMPT_2),
+            "ordinal": 2,
+            "report_digest": latest_report,
+        }
+    )
+    admitted = repair_disposition_for_assessment(
+        _progress(first, second),
+        failure=fresh_claim,
+        allowance=AllowanceAdmission(True),
+        latest_report_digest=latest_report,
+        latest_check_digest=latest_check,
+        total_attempts=3,
+        fingerprints=(),
+    )
+    assert admitted is not None
+    assert admitted.action == "repair"
+    assert admitted.step_id == "analysis"
+    assert admitted.next_ordinal == 3
+
+
+def test_exhausted_diagnosis_publishes_retained_error_no_fresh_generation(
+    monkeypatch, tmp_path
+):
+    """Exhaustion republishes nothing: the RETAINED error is the whole evidence.
+
+    Three settled failures published their evidence through blocker 1's durable
+    chain (a ready diagnostic ``Artifact`` row whose sha proves the attempt
+    row's digest). When the cycle's attempts are used up, the switch refuses
+    with the RETAINED report named in words and the pinned phrase that no
+    fresh model diagnosis ran - and the counters prove it: the ledger is
+    identical across the refusal, no new model turn or dispatch happened, and
+    the earlier attempt evidence is never reused as a fresh diagnosis.
+    """
+    from src.openship.artifacts.models import Artifact
+    from src.openship.config import settings
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.models import (
+        TaskRecord,
+        TaskRepairCycle,
+        TaskStepAttempt,
+    )
+    from tests.conftest import TestSessionLocal
+    from tests.test_python_failed_publication import (
+        _V6_FAILURE_SOURCE,
+        _v6_failure_stream,
+    )
+    from tests.test_task_allowances_v6 import (
+        _dispatch_consumed,
+        _lane_invocation,
+        _lane_state,
+        _v6_dispatch_lane,
+        _v6_ledger,
+    )
+    from tests.test_task_verification_v6 import _store
+
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    _widen_v6_loop_limits(lane)
+    from tests.sandboxes.test_tool import REQUIREMENTS
+
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list[dict] = []
+    sources = (
+        _V6_FAILURE_SOURCE,
+        _V6_FAILURE_SOURCE + b"# second attempt source\n",
+        _V6_FAILURE_SOURCE + b"# third attempt source\n",
+    )
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _repair_model_turn(probe, lane, sources),
+    )
+    gateway = _PublishingRepairGateway(
+        lane=lane,
+        probe=probe,
+        store=store,
+        published={},
+        programs=sources,
+        streams=(_v6_failure_stream(),) * 3,
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    for attempt in range(3):
+        dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+            {**state, "cursor": step_out["cursor"]}
+        )
+        switch_out = graph.builder.nodes["switch"].runnable.invoke(
+            {**state, "cursor": dispatch_out["cursor"]}
+        )
+        if attempt < 2:
+            assert switch_out["cursor"]["next_action"] == "repair"
+            step_out = graph.builder.nodes["step"].runnable.invoke(
+                {**state, "cursor": switch_out["cursor"]}
+            )
+
+    refusal = switch_out["cursor"]
+    assert refusal["stopped"] == "allowance_exhausted"
+    assert refusal["next_action"] == "stop"
+    assert "no fresh model diagnosis ran" in refusal["awaiting"]
+    assert "total_attempts" in refusal["awaiting"]
+
+    # The retained blocker-1 publication is the whole evidence, and the
+    # refusal charged nothing: identical ledger readings across the switch,
+    # three model turns for three dispatches, none of them a diagnosis.
+    with TestSessionLocal() as db:
+        before = _v6_ledger(db, lane["task_id"])
+        latest = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=lane["task_id"], step_id="analyze")
+            .order_by(TaskStepAttempt.ordinal.desc())
+            .first()
+        )
+        report_row = db.get(Artifact, latest.diagnostic_artifact_id)
+        rows = (db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"])).all()
+        task = db.get(TaskRecord, lane["task_id"])
+        cycle = (
+            db.query(TaskRepairCycle)
+            .filter_by(task_id=lane["task_id"], status="active")
+            .one()
+        )
+    assert latest.status == "failed"
+    assert latest.finished_at is not None
+    assert report_row is not None and report_row.status == "ready"
+    assert report_row.sha256 == latest.diagnostic_digest
+    assert report_row.sha256 in refusal["awaiting"], (
+        "the refusal cites the retained row"
+    )
+    before_counts = _dispatch_consumed(before["consumed"])
+    assert before_counts == {"steps": 1, "model_turns": 3, "tool_calls": 3}
+    with TestSessionLocal() as db:
+        after = _v6_ledger(db, lane["task_id"])
+    assert _dispatch_consumed(after["consumed"]) == before_counts
+    assert after["usage"] == before["usage"], "zero extra generation across the refusal"
+    assert after["rows"] == []
+    assert len(rows) == 3
+    assert sorted(row.ordinal for row in rows) == [1, 2, 3]
+    assert gateway.legs == 3, "three dispatches: the refusal ran no extra leg"
+    assert len(probe) == 6, (
+        "one ledger snapshot per dispatch leg (model turn + gateway), none for a diagnosis"
+    )
+    assert task.status != "completed"
+    assert cycle.grant_id is None
+    assert {row.status for row in rows} == {"failed"}
+
+
+def test_no_progress_stops_after_two_matching_failures(monkeypatch, tmp_path):
+    """One fingerprint twice stops at dispatch 2; a moved one respects the cap.
+
+    The durable part is unit-pure (14A's record shapes, 14C's rules): two
+    settled attempts whose PUBLISHED report rows carry ONE ``failure_fingerprint``
+    make ``repeated_failure_pair`` name both attempt ordinals, and the bounded
+    decision grants no repair disposition at all - so the step stops at
+    dispatch count two, and the switch says it in words ("no progress" plus
+    both ordinals, no fresh diagnosis). A moved fingerprint is progress:
+    ``repair_disposition_for_assessment`` still admits the next attempt and
+    ``cycle_attempts_exhausted`` refuses only past the cycle's own bound. The
+    graph journey then proves the same rules run over the switch's own durable
+    rows: three distinct failures dispatch three times, never four.
+    """
+    first_report = _report(source_digest=_digest("source-v1"))
+    second_report = first_report.model_copy(
+        update={
+            "operation_id": _uuid(OPERATION_2),
+            "attempt": 2,
+        }
+    )
+    shared = failure_fingerprint(first_report, ())
+    assert shared == failure_fingerprint(second_report, ())
+
+    first = _failed_attempt(completed_at=datetime(2026, 11, 19, 1, tzinfo=UTC))
+    second = first.model_copy(
+        update={
+            "attempt_id": _uuid(ATTEMPT_2),
+            "ordinal": 2,
+            "result_digest": _digest("check-v2"),
+        }
+    )
+    progress = _progress(first, second)
+    marks = ((str(first.attempt_id), shared), (str(second.attempt_id), shared))
+    pair = repeated_failure_pair(
+        progress,
+        step_id="analysis",
+        cycle_id=_uuid(CYCLE),
+        fingerprints=marks,
+    )
+    assert pair == (1, 2), "both attempt ordinals are named by the durable rule"
+    stale_claim = SettledFailure(
+        schema_version=1,
+        attempt_id=_uuid(ATTEMPT_2),
+        task_id=_uuid(TASK),
+        step_id="analysis",
+        ordinal=2,
+        status="failed",
+        report_digest=_digest("report-v2"),
+    )
+    assert (
+        repair_disposition_for_assessment(
+            progress,
+            failure=stale_claim,
+            allowance=AllowanceAdmission(True),
+            latest_report_digest=_digest("report-v2"),
+            latest_check_digest=_digest("check-v2"),
+            total_attempts=3,
+            fingerprints=marks,
+        )
+        is None
+    ), "the repeat stops at dispatch two: no third disposition exists"
+
+    moved = _report(source_digest=_digest("source-v2")).model_copy(
+        update={"operation_id": _uuid(OPERATION_2), "attempt": 2}
+    )
+    different = (
+        (str(first.attempt_id), shared),
+        (str(second.attempt_id), failure_fingerprint(moved, ())),
+    )
+    assert (
+        repeated_failure_pair(
+            progress,
+            step_id="analysis",
+            cycle_id=_uuid(CYCLE),
+            fingerprints=different,
+        )
+        is None
+    ), "a moved fingerprint is progress, not a repeat"
+    admitted = repair_disposition_for_assessment(
+        progress,
+        failure=stale_claim,
+        allowance=AllowanceAdmission(True),
+        latest_report_digest=_digest("report-v2"),
+        latest_check_digest=_digest("check-v2"),
+        total_attempts=3,
+        fingerprints=different,
+    )
+    assert admitted is not None
+    assert admitted.action == "repair"
+    assert admitted.next_ordinal == 3
+    assert (
+        cycle_attempts_exhausted(
+            progress,
+            step_id="analysis",
+            cycle_id=_uuid(CYCLE),
+            total_attempts=3,
+        )
+        is None
+    )
+    assert (
+        cycle_attempts_exhausted(
+            _progress(
+                first,
+                second,
+                second.model_copy(
+                    update={"attempt_id": _uuid(ATTEMPT_3), "ordinal": 3}
+                ),
+            ),
+            step_id="analysis",
+            cycle_id=_uuid(CYCLE),
+            total_attempts=3,
+        )
+        == 4
+    ), "the bound refuses the fourth attempt by name"
+
+    # The graph half: three DIFFERENT fingerprints really do dispatch three
+    # times and stop at the cycle bound, with the switch's own rule fed by the
+    # published rows (the same digests the unit half proves).
+    from src.openship.config import settings
+    from src.openship.runs.task_graph import build_task_graph
+    from src.openship.runs.tasks.models import (
+        TaskRecord,
+        TaskRepairCycle,
+        TaskStepAttempt,
+    )
+    from tests.conftest import TestSessionLocal
+    from tests.test_python_failed_publication import (
+        _V6_FAILURE_SOURCE,
+        _v6_failure_stream,
+    )
+    from tests.test_task_allowances_v6 import (
+        _dispatch_consumed,
+        _lane_invocation,
+        _lane_state,
+        _v6_dispatch_lane,
+        _v6_ledger,
+    )
+    from tests.test_task_verification_v6 import _store
+
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    _widen_v6_loop_limits(lane)
+    from tests.sandboxes.test_tool import REQUIREMENTS
+
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list[dict] = []
+    sources = (
+        _V6_FAILURE_SOURCE,
+        _V6_FAILURE_SOURCE + b"# different source v2\n",
+        _V6_FAILURE_SOURCE + b"# different source v3\n",
+    )
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _repair_model_turn(probe, lane, sources),
+    )
+    gateway = _PublishingRepairGateway(
+        lane=lane,
+        probe=probe,
+        store=store,
+        published={},
+        programs=sources,
+        streams=(_v6_failure_stream(),) * 3,
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    for attempt in range(3):
+        dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+            {**state, "cursor": step_out["cursor"]}
+        )
+        switch_out = graph.builder.nodes["switch"].runnable.invoke(
+            {**state, "cursor": dispatch_out["cursor"]}
+        )
+        if attempt < 2:
+            assert switch_out["cursor"]["next_action"] == "repair"
+            step_out = graph.builder.nodes["step"].runnable.invoke(
+                {**state, "cursor": switch_out["cursor"]}
+            )
+
+    assert switch_out["cursor"]["stopped"] == "allowance_exhausted"
+    assert "total_attempts" in switch_out["cursor"]["awaiting"]
+    with TestSessionLocal() as db:
+        rows = (db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"])).all()
+        settled = _v6_ledger(db, lane["task_id"])
+        task = db.get(TaskRecord, lane["task_id"])
+        cycle = (
+            db.query(TaskRepairCycle)
+            .filter_by(task_id=lane["task_id"], status="active")
+            .one()
+        )
+    assert len(rows) == 3, "the cycle cap is respected: three dispatches, never four"
+    assert sorted(row.ordinal for row in rows) == [1, 2, 3]
+    assert _dispatch_consumed(settled["consumed"]) == {
+        "steps": 1,
+        "model_turns": 3,
+        "tool_calls": 3,
+    }
+    assert settled["rows"] == []
+    assert task.status != "completed"
+    assert cycle.grant_id is None

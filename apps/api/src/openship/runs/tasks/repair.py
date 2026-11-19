@@ -136,6 +136,172 @@ def repair_assessment_is_current(
     )
 
 
+def _identity_digest(label: str) -> str:
+    """Deterministic identity digest for a key slot with no stored digest.
+
+    Task, plan revision and attempt identity are proven by their ids, not by
+    stored content: their key slots bind the identity itself, so a key can
+    never be compared across two different records. The staleness rule this
+    feeds only ever compares the CONTENT slots (report and check).
+    """
+    return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def repeated_failure_pair(
+    task: TaskProgressV2,
+    *,
+    step_id: str,
+    cycle_id: UUID | None = None,
+    fingerprints: tuple[tuple[str, str], ...],
+) -> tuple[int, int] | None:
+    """The ordinals of the two latest settled failures sharing one fingerprint.
+
+    Counted from the task's DURABLE attempt rows - never in-memory counters or
+    cursors. ``fingerprints`` maps attempt id to the evidence digest the caller
+    computed with ``failure_fingerprint`` over that attempt's PUBLISHED rows;
+    an attempt with no published evidence contributes nothing, so an
+    unprovable pair never stops the repair. Only the two latest settled
+    failures on this step inside this cycle are compared: they are the pair a
+    further attempt would repeat, so equal digests mean no progress.
+    """
+    settled = sorted(
+        (
+            row
+            for row in task.attempts
+            if row.step_id == step_id
+            and row.status in _SETTLED_FAILURE_STATUSES
+            and row.completed_at is not None
+            and (cycle_id is None or row.cycle_id == cycle_id)
+        ),
+        key=lambda row: row.ordinal,
+    )
+    if len(settled) < 2:
+        return None
+    latest, previous = settled[-1], settled[-2]
+    marks = dict(fingerprints)
+    latest_mark = marks.get(str(latest.attempt_id))
+    previous_mark = marks.get(str(previous.attempt_id))
+    if latest_mark is None or previous_mark is None or latest_mark != previous_mark:
+        return None
+    return (previous.ordinal, latest.ordinal)
+
+
+def cycle_attempts_exhausted(
+    task: TaskProgressV2,
+    *,
+    step_id: str,
+    cycle_id: UUID | None = None,
+    total_attempts: int,
+) -> int | None:
+    """The next ordinal the cycle's attempt bound no longer admits, else None.
+
+    The bound is the admitted cycle's ``total_attempts`` (the config ceiling
+    pinned when the cycle was opened): attempts inside one cycle for one step
+    are counted from the durable attempt rows, so a crashed-and-resumed worker
+    sees the same bound it would otherwise have double-run. ``None`` means the
+    next attempt is still admissible; the ordinal returned is the one that is
+    not - so the refusal can name the number it actually refused.
+    """
+    if type(total_attempts) is not int or total_attempts < 1:
+        raise ValueError("the cycle attempt bound must be a positive integer")
+    rows = [
+        row
+        for row in task.attempts
+        if row.step_id == step_id and (cycle_id is None or row.cycle_id == cycle_id)
+    ]
+    if not rows:
+        return None
+    next_ordinal = max(row.ordinal for row in rows) + 1
+    return next_ordinal if next_ordinal > total_attempts else None
+
+
+def assessment_is_current_for_claim(
+    task: TaskProgressV2,
+    *,
+    failure: SettledFailure,
+    latest_report_digest: str | None,
+    latest_check_digest: str | None,
+) -> bool:
+    """Is the assessment under this claim still fresh at all?
+
+    The key binds the claim's own published rows (its report digest and the
+    check digest the attempt settled) and is read back through 14A's
+    ``repair_assessment_is_current`` against the LATEST published digests. A
+    claim whose evidence lags - a newer published report or check row exists -
+    is not assessable, so the repair decision must not be taken from it at
+    all. Unproven claims (no durable settled row) are never current.
+    """
+    attempt = next(
+        (row for row in task.attempts if row.attempt_id == failure.attempt_id), None
+    )
+    if attempt is None or attempt.status not in _SETTLED_FAILURE_STATUSES:
+        return False
+    key = RepairAssessmentKey(
+        schema_version=1,
+        stage="repair",
+        task_digest=_identity_digest(f"task:{task.task_id}"),
+        plan_digest=_identity_digest(f"plan:{task.plan_revision}"),
+        attempt_digest=_identity_digest(f"attempt:{attempt.attempt_id}"),
+        source_digest=_identity_digest(f"step:{attempt.step_id}"),
+        input_digest=attempt.input_digest,
+        report_digest=failure.report_digest,
+        check_digest=attempt.result_digest,
+    )
+    return repair_assessment_is_current(
+        key,
+        latest_report_digest=latest_report_digest,
+        latest_check_digest=latest_check_digest,
+    )
+
+
+def repair_disposition_for_assessment(
+    task: TaskProgressV2,
+    *,
+    failure: SettledFailure,
+    allowance: AllowanceAdmission,
+    latest_report_digest: str | None,
+    latest_check_digest: str | None,
+    total_attempts: int,
+    fingerprints: tuple[tuple[str, str], ...] = (),
+) -> RepairDisposition | None:
+    """The whole bounded decision, in the order the switch asks it.
+
+    The assessment must be fresh first (a stale claim grants no repair
+    disposition and never reaches ``select_repair``), then the step must not
+    already be repeating one failure fingerprint, then the cycle's attempt
+    bound must still admit the next ordinal. Only then does 14A's ``select_repair``
+    decide repair-or-allowance-refusal from the allowance ledger. ``None``
+    means no disposition: the caller says the bounded stop in words, and every
+    leg here reads records only - nothing dispatches or charges.
+    """
+    if not assessment_is_current_for_claim(
+        task,
+        failure=failure,
+        latest_report_digest=latest_report_digest,
+        latest_check_digest=latest_check_digest,
+    ):
+        return None
+    if (
+        repeated_failure_pair(
+            task,
+            step_id=failure.step_id,
+            fingerprints=fingerprints,
+        )
+        is not None
+    ):
+        return None
+    if (
+        cycle_attempts_exhausted(
+            task,
+            step_id=failure.step_id,
+            total_attempts=total_attempts,
+        )
+        is not None
+    ):
+        return None
+    return select_repair(task, failure=failure, allowance=allowance)
+
+
 def select_repair(
     task: TaskProgressV2,
     *,
@@ -154,11 +320,15 @@ def select_repair(
     """
     if failure.task_id != task.task_id:
         raise ValueError("the failure claim must name the task being progressed")
-    attempt = next((row for row in task.attempts if row.attempt_id == failure.attempt_id), None)
+    attempt = next(
+        (row for row in task.attempts if row.attempt_id == failure.attempt_id), None
+    )
     if attempt is None:
         return None
     if attempt.step_id != failure.step_id or attempt.ordinal != failure.ordinal:
-        raise ValueError("the failure claim must match the durable attempt row it names")
+        raise ValueError(
+            "the failure claim must match the durable attempt row it names"
+        )
     if attempt.status not in _SETTLED_FAILURE_STATUSES or attempt.completed_at is None:
         return None
     if attempt.step_id in task.verified_step_ids:
