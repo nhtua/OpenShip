@@ -71,6 +71,18 @@ ABSENT by design (owner Task 14/15; v6 tasks stay `verification_pending` until i
 session re-check; rev-2 fixture-seeded plan record; semantic judging needs a reviewed method (Blocker 5);
 integrated-PG Checkpoint-C journey. Task 14 (repair loop) is the remaining prereq consumer — next blocker.
 
+**2026-11-19 repair-loop sub-plan:** the [Task 14 repair-loop sub-plan](2026-11-19-task-14-repair-loop.md) CLOSED 2026-11-19 at `60a56c0`
+(units 14A `09c3c2e`–14D accepted; whole-subplan merge-grade review READY WITH MINORS, 0 Critical/Important, no fix wave):
+a settled failure now re-dispatches the SAME logical step under a FRESH assessment read from PUBLISHED row digests (never model claims),
+bounded by `planning_v2_total_attempts_per_cycle` AND every allowance with honest dimension-named stops on two matching fingerprints
+(`repeated_failure_pair`) or cycle exhaustion (`cycle_attempts_exhausted`), retained-error publication with zero fresh generation,
+no stale-evidence reuse across source revisions, and the durable v6 `completed` write — previously ABSENT by design in blocker 3 —
+landing at the verify edge gated on `completion_stop_v6` may-complete plus the gateway settlement move; parent Task 14 is now
+qualified at this scope and Checkpoint D is qualified credential-free. Carried open gates, not closure: the graph-level two-matching-fingerprint
+exercise (no authorized-reuse capture path exists; `source_versions.py` refusal + v1-only parse intact) → Task 15; which ceiling binds
+first under default `LoopLimits` in a real deployment → Task 19 integrated lane. Continuation grants (Tasks 15–16) remain out of scope.
+**Blocker 5 (Checkpoints B/C closure + integrated lanes + Task 19) is NEXT.**
+
 **2026-11-14 scope clarification:** reuse v5 planning/execution/backend verification,
 not a replacement v6 planner/validator. Add continuity, Python diagnostics/repair
 and an output-reading satisfaction check. See the
