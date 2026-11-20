@@ -28,8 +28,18 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from ...capabilities.contracts import canonical_digest, canonical_json
-from ..models import Run
+from ...chat.models import Conversation
+from ...execution.models import ToolOperation
+from ...messaging.models import MessageTransportState
+from ...messaging.outbox import enqueue_run
+from ...workspace.models import Project
+from ..models import Run, RunJob
 from ..sessions.models import ConversationSession
+from ..sessions.reconcile import (
+    DispatchRecord,
+    operation_dispatch_status,
+    reconcile_pending_dispatch,
+)
 from .allowances import (
     DIMENSIONS,
     AllowanceSnapshot,
@@ -53,7 +63,7 @@ from .v6_contracts import (
     TaskPlanV2,
     TaskSummaryV2,
 )
-from .v6_state import TaskCycleError, validate_attempt_cycle
+from .v6_state import TaskCycleError, bind_task_run, validate_attempt_cycle
 
 REQUEST_EXPIRY = timedelta(hours=24)
 #: The dimensions a grant can grow: linear allowance growth only, per spec §5.
@@ -434,6 +444,100 @@ def _task_summary(db: Session, *, task: TaskRecord, origin: Run) -> TaskSummaryV
     )
 
 
+def _uncertain_lane_dispatches(
+    db: Session, *, task_id: UUID, origin_run_id: UUID
+) -> bool:
+    """True when the task's lane holds a dispatch the ledger has not settled.
+
+    The lane is the run the decision request belongs to plus every maintained
+    ``TaskRunBinding`` lineage row for the task. A durable tool operation whose
+    status names a dispatch (5A's pending/dispatched/started) and that no
+    committed ``TaskStepAttempt`` names is uncertain in 5A's own
+    reconciliation - the guard borrows that classification, it does not
+    invent a second one.
+    """
+    lane_run_ids = [origin_run_id] + [
+        bound_run_id
+        for (bound_run_id,) in db.query(TaskRunBinding.run_id).filter_by(
+            task_id=task_id
+        ).all()
+    ]
+    operations = (
+        db.query(ToolOperation)
+        .filter(ToolOperation.run_id.in_(lane_run_ids))
+        .all()
+    )
+    dispatches = tuple(
+        DispatchRecord(
+            operation_id=operation.id,
+            status=operation_dispatch_status(operation.status),
+        )
+        for operation in operations
+        if operation_dispatch_status(operation.status) is not None
+    )
+    if not dispatches:
+        return False
+    committed_operation_ids = {
+        operation_id
+        for (operation_id,) in db.query(TaskStepAttempt.operation_id).filter_by(
+            task_id=task_id
+        ).all()
+        if operation_id is not None
+    }
+    return bool(
+        reconcile_pending_dispatch(
+            dispatches,
+            committed_operation_ids=committed_operation_ids,
+        ).uncertain
+    )
+
+
+def _create_successor_run(
+    db: Session,
+    *,
+    task: TaskRecord,
+    session: ConversationSession,
+    origin: Run,
+) -> Run:
+    """The authorized successor: one queued v6 run plus one command intent.
+
+    The shape mirrors the maintained admission door: the run carries the
+    session identity and the graph thread it resumes, fenced one past the run
+    the consumed request belongs to, with a fresh ``RunJob`` at its fence and
+    the maintained outbox door creating the single ``run.execute`` command
+    intent for that queued generation (idempotent per run and generation).
+    The lineage binding goes through 14's maintained door so a later decision
+    can name the successor as its own origin. What the successor may spend
+    is the granted allowance; re-pinning its own execution configuration is
+    Task 16/18 material (spec §11), so the run's stays unrecorded here.
+    """
+    successor = Run(
+        conversation_id=task.conversation_id,
+        project_id=task.project_id,
+        session_id=session.id,
+        graph_thread_id=str(session.id),
+        status="queued",
+        attempt=0,
+        fence=int(origin.fence or 0) + 1,
+        kind="chat",
+        graph_version=6,
+    )
+    db.add(successor)
+    db.flush()
+    job = RunJob(run_id=successor.id, fence=successor.fence)
+    db.add(job)
+    db.flush()
+    transport = db.query(MessageTransportState).filter_by(id=1).one()
+    enqueue_run(
+        db,
+        successor.id,
+        job.dispatch_generation,
+        epoch=transport.transport_epoch,
+    )
+    bind_task_run(db, task_id=task.id, run_id=successor.id)
+    return successor
+
+
 def apply_task_decision_v2(
     db: Session,
     *,
@@ -445,11 +549,11 @@ def apply_task_decision_v2(
     """Consume one bound request into server-minted grants, in one transaction.
 
     The caller commits. Every validation runs before any ledger row is mutated,
-    so a refusal leaves nothing the caller could commit. The order is spec §4
-    minus the successor leg (15D records ``resuming_run_id``, 15C leaves it
-    ``None``): validate → consume the open request (or allocate one for a
-    grant-bearing action) → mint grants from the task's pinned base → bump the
-    allowance revision → transition the task → record the command and its result.
+    so a refusal leaves nothing the caller could commit. The order is spec §4:
+    validate → consume the open request (or allocate one for a grant-bearing
+    action) → mint grants from the task's pinned base → bump the allowance
+    revision → transition the task → record the command and its result →
+    successor intent + dispatch/outbox through the maintained machinery (P5).
     """
     if now.tzinfo is None or now.utcoffset() is None:
         raise TaskDecisionError("an aware timestamp is required")
@@ -613,6 +717,37 @@ def apply_task_decision_v2(
             "the ledger the request was allocated against has moved",
         )
 
+    # The lifecycle refusals come with the staleness pins, after the replay
+    # ledger: an archived lane or a cancelled task holds nothing for a grant,
+    # and both map onto the 409 family at the route (spec §6: archive/cancel
+    # dispatch nothing).
+    project = db.get(Project, task.project_id)
+    if project is None or project.archived_at is not None:
+        raise TaskDecisionError(
+            "project_archived",
+            "the task's project is archived or gone: a grant would reach nothing",
+        )
+    conversation = db.get(Conversation, task.conversation_id)
+    if conversation is None or conversation.archived_at is not None:
+        raise TaskDecisionError(
+            "conversation_archived",
+            "the task's conversation is archived or gone: a grant would reach nothing",
+        )
+    if task.status == "cancelled":
+        raise TaskDecisionError(
+            "task_cancelled",
+            "the task was cancelled: a continuation decision grants nothing",
+        )
+
+    # P4, before any grant: an unsettled dispatch on the task's lane (5A's
+    # reconciliation vocabulary) refuses with its own code - a grant may not
+    # paper over uncertainty, so reconciliation comes first.
+    if _uncertain_lane_dispatches(db, task_id=task_id, origin_run_id=request.run_id):
+        raise TaskDecisionError(
+            "decision_uncertainty",
+            "the lane carries a dispatch the ledger has not settled",
+        )
+
     base = {dimension: getattr(snapshot.base, dimension) for dimension in GRANT_DIMENSIONS}
     granted = _granted_increments(db, task_id)
     grant_kinds = ACTION_GRANT_KINDS.get(command.action, ())
@@ -680,13 +815,40 @@ def apply_task_decision_v2(
         task.status = status
     task.updated_at = now
 
+    # Spec §4 step 6 (P5), last of the consumption legs: a grant-bearing
+    # decision records its authorized successor. One resuming run per lineage,
+    # not one stacked per grant: if the lineage already holds its authorized
+    # queued successor, this decision resumes through that recorded intent -
+    # the maintained one-active-run-per-conversation invariant keeps its place,
+    # and a replay returned above so a request either grants nothing or
+    # records exactly one successor.
+    resuming_run_id = None
+    if grant_kinds:
+        pending_successor = None
+        for binding in db.query(TaskRunBinding).filter_by(task_id=task_id).all():
+            candidate = db.get(Run, binding.run_id)
+            if candidate is not None and candidate.status == "queued":
+                pending_successor = candidate
+                break
+        if pending_successor is not None:
+            resuming_run_id = pending_successor.id
+        else:
+            successor = _create_successor_run(
+                db,
+                task=task,
+                session=session,
+                origin=db.get(Run, request.run_id),
+            )
+            resuming_run_id = successor.id
+        request.resuming_run_id = resuming_run_id
+        db.flush()
+
     result = TaskDecisionResultV2(
         schema_version=2,
         request_id=request.request_id,
         task_id=task_id,
         originating_run_id=request.run_id,
-        # 15D records the successor association; 15C leaves it None (deferred leg).
-        resuming_run_id=None,
+        resuming_run_id=resuming_run_id,
         grant_id=(minted[0].id if minted else None),
         allowance_revision=revision,
         task=_task_summary(db, task=task, origin=origin),

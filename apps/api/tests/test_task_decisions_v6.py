@@ -14,6 +14,13 @@ repair grant unlocks its own cycle once through ``validate_attempt_cycle``
 plus the durable grant ledger, replays return the one committed result, and
 expired/capped/stale bindings and foreign scopes refuse with the ledger
 untouched.
+
+The Task 15D legs authorize the successor intent: a grant-bearing action
+creates exactly one resuming run and one outbox command intent in the same
+transaction (replays create neither), the uncertainty guard refuses an
+unsettled lane before any grant, moved-ledger refusals dispatch nothing, and
+the v6 route maps refusal codes onto HTTP while the legacy v5 route stays
+schema-1 byte-for-byte.
 """
 
 from __future__ import annotations
@@ -29,19 +36,22 @@ import pytest
 from src.openship.auth.models import User
 from src.openship.capabilities.contracts import SHA256_PATTERN
 from src.openship.chat.models import Conversation
-from src.openship.runs.models import Run
+from src.openship.execution.models import ToolOperation
+from src.openship.runs.models import Outbox, Run
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.allowances import (
     TaskAllowanceRecord,
     allowance_snapshot,
 )
 from src.openship.runs.tasks.contracts import TaskContext
+from src.openship.runs.tasks.decisions import park_task_wait
 from src.openship.runs.tasks.models import (
     TaskDecisionCommandRecord,
     TaskDecisionRecord,
     TaskGrantRecord,
     TaskRecord,
 )
+from src.openship.runs.tasks.state import save_plan
 from src.openship.runs.tasks.v6_contracts import (
     ConversationEpisodeLimits,
     ExecutionConfigV6,
@@ -61,6 +71,7 @@ from src.openship.runs.tasks.v6_state import (
 from src.openship.sandboxes.profile_schema import ProfileCatalog, catalog_digest
 from src.openship.workspace.models import Project
 from tests.conftest import TestSessionLocal
+from tests.test_task_state import _identity, _plan
 
 BASE_ALLOWANCE = {
     "steps": 32,
@@ -433,7 +444,9 @@ def test_combined_request_displays_and_grants_both():
         # P2 note: the result names the continuation grant; the repair grant is
         # read from the grant ledger through the task.
         assert result.grant_id == by_kind["execution_continuation"].id
-        assert result.resuming_run_id is None
+        # 15D's authorized successor: the combined decision records the run
+        # its grants authorize.
+        assert result.resuming_run_id is not None
         assert result.allowance_revision == 3
         assert db.get(TaskGrantRecord, by_kind["repair_cycle"].id).cycle_ordinal == 2
 
@@ -1037,3 +1050,368 @@ def test_stale_evidence_and_moved_revision_refuse_without_granting():
         assert stale_pin.value.code == "revision_stale"
         assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
         assert db.get(TaskAllowanceRecord, task.id).revision == 2
+
+
+def test_grant_action_creates_exactly_one_successor_run():
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        runs_before = (
+            db.query(Run)
+            .filter(Run.conversation_id == task.conversation_id)
+            .count()
+        )
+        result = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(db, task, request, "continue_execution"),
+            now=now,
+        )
+        db.commit()
+        assert result.resuming_run_id is not None
+        successor = db.get(Run, result.resuming_run_id)
+        assert successor is not None
+        assert successor.status == "queued"
+        assert successor.graph_version == 6
+        origin = db.get(Run, task.run_id)
+        assert successor.session_id == origin.session_id
+        assert successor.fence == origin.fence + 1
+        # One new run and one command intent, both bound to this lane.
+        assert (
+            db.query(Run)
+            .filter(Run.conversation_id == task.conversation_id)
+            .count()
+            == runs_before + 1
+        )
+        assert (
+            db.query(Outbox)
+            .filter(
+                Outbox.conversation_id == task.conversation_id,
+                Outbox.destination == "command",
+            )
+            .count()
+            == 1
+        )
+        decision = (
+            db.query(TaskDecisionRecord).filter_by(task_id=task.id).one()
+        )
+        assert decision.resuming_run_id == successor.id
+        # Replay of the same consumed request and payload returns the committed
+        # result: no second run, no second intent, no second grant.
+        replayed = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(db, task, request, "continue_execution"),
+            now=now,
+        )
+        assert replayed.resuming_run_id == successor.id
+        assert (
+            db.query(Run)
+            .filter(Run.conversation_id == task.conversation_id)
+            .count()
+            == runs_before + 1
+        )
+        assert (
+            db.query(Outbox)
+            .filter(
+                Outbox.conversation_id == task.conversation_id,
+                Outbox.destination == "command",
+            )
+            .count()
+            == 1
+        )
+        assert (
+            db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
+        )
+
+
+def test_stale_evidence_changed_plan_archive_cancel_dispatch_nothing():
+    """Every moved-ledger refusal dispatches nothing: no run, no outbox, no grant."""
+    legs = [
+        (
+            "project_archived",
+            lambda db, task: setattr(
+                db.get(Project, task.project_id),
+                "archived_at",
+                datetime(2026, 11, 20, 13, 0, tzinfo=UTC),
+            ),
+        ),
+        (
+            "conversation_archived",
+            lambda db, task: setattr(
+                db.get(Conversation, task.conversation_id),
+                "archived_at",
+                datetime(2026, 11, 20, 13, 0, tzinfo=UTC),
+            ),
+        ),
+        ("task_cancelled", lambda db, task: setattr(task, "status", "cancelled")),
+        ("revision_stale", lambda db, task: setattr(task, "current_revision", 2)),
+        (
+            "stale_evidence",
+            lambda db, task: setattr(
+                task,
+                "accepted_evidence_json",
+                json.dumps([str(uuid.uuid4())]),
+            ),
+        ),
+    ]
+    for expected_code, move_the_ledger in legs:
+        with TestSessionLocal() as db:
+            task = _seed_v6_lane(db)
+            now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+            request = prepare_continuation_request(
+                db,
+                task_id=task.id,
+                originating_run_id=task.run_id,
+                kind="execution_continuation",
+                now=now,
+            )
+            db.commit()
+            command = _displayed_command(db, task, request, "continue_execution")
+            move_the_ledger(db, task)
+            db.commit()
+            with pytest.raises(TaskDecisionError) as refused:
+                apply_task_decision_v2(
+                    db,
+                    principal_id=task.initiator_id,
+                    task_id=task.id,
+                    command=command,
+                    now=now,
+                )
+            assert refused.value.code == expected_code
+            # The refusal granted and dispatched nothing, and the ledger stays.
+            assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 0
+            assert (
+                db.query(Run)
+                .filter(Run.conversation_id == task.conversation_id)
+                .count()
+                == 1
+            )
+            assert (
+                db.query(Outbox)
+                .filter(Outbox.conversation_id == task.conversation_id)
+                .count()
+                == 0
+            )
+            assert db.get(TaskAllowanceRecord, task.id).revision == 1
+            assert (
+                db.query(TaskDecisionRecord)
+                .filter_by(task_id=task.id)
+                .filter(TaskDecisionRecord.schema_version == 2)
+                .one()
+                .state
+                == "open"
+            )
+
+
+def test_uncertain_lane_blocks_grants():
+    """An unsettled 5A dispatch refuses with the uncertainty code before any grant."""
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        # The lane carries a dispatch the ledger has not settled: it was never
+        # committed as an attempt, so 5A's reconciliation names it uncertain.
+        db.add(
+            ToolOperation(
+                run_id=task.run_id,
+                project_id=task.project_id,
+                conversation_id=task.conversation_id,
+                principal_id=task.initiator_id,
+                logical_call_id="model:0:call:unsettled",
+                capability_id="python_execute",
+                capability_version="1.0.0",
+                manifest_digest="a" * 64,
+                arguments_json="{}",
+                arguments_digest="d" * 64,
+                request_digest="e" * 64,
+                input_artifact_refs="[]",
+                configuration_revision="1",
+                execution_bundle_digest="f" * 64,
+                status="dispatching",
+                result_json=None,
+                result_digest=None,
+                output_artifact_ids="[]",
+            )
+        )
+        db.flush()
+        db.commit()
+        with pytest.raises(TaskDecisionError) as refused:
+            apply_task_decision_v2(
+                db,
+                principal_id=task.initiator_id,
+                task_id=task.id,
+                command=_displayed_command(db, task, request, "continue_execution"),
+                now=now,
+            )
+        assert refused.value.code == "decision_uncertainty"
+        # The guard runs before consumption: the request is still open, and the
+        # ledger never moved.
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 0
+        assert (
+            db.query(Run)
+            .filter(Run.conversation_id == task.conversation_id)
+            .count()
+            == 1
+        )
+        assert (
+            db.query(Outbox)
+            .filter(Outbox.conversation_id == task.conversation_id)
+            .count()
+            == 0
+        )
+        assert db.get(TaskAllowanceRecord, task.id).revision == 1
+        assert (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .one()
+            .state
+            == "open"
+        )
+
+
+def test_v6_decision_route_matches_schema_two_and_legacy_stays(client):
+    """The v6 route maps refusal codes onto HTTP; the legacy v5 route stays schema-1."""
+    from types import SimpleNamespace
+
+    from src.openship.auth.routes import require_jwt
+
+    def _lane_payload(db, task, request) -> dict:
+        origin = db.get(Run, task.run_id)
+        return {
+            "schema_version": 2,
+            "client_request_id": str(uuid.uuid4()),
+            "request_id": str(request.request_id),
+            "session_id": str(origin.session_id),
+            "epoch": 1,
+            "task_id": str(task.id),
+            "originating_run_id": str(task.run_id),
+            "plan_revision": int(task.current_revision),
+            "expected_digest": request.expected_digest,
+            "allowance_revision": 1,
+            "action": "continue_execution",
+            "answer": None,
+        }
+
+    def _seed_open_v6_request(db, *, expired: bool = False) -> tuple:
+        task = _seed_v6_lane(db)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=datetime(2026, 11, 20, 12, 0, tzinfo=UTC),
+        )
+        if expired:
+            (
+                db.query(TaskDecisionRecord)
+                .filter_by(task_id=task.id)
+                .filter(TaskDecisionRecord.schema_version == 2)
+                .one()
+            ).expires_at = datetime(2026, 11, 20, 11, 0, tzinfo=UTC)
+        payload = _lane_payload(db, task, request)
+        return task.id, task.initiator_id, payload
+
+    try:
+        with TestSessionLocal() as db:
+            task_id, initiator, payload = _seed_open_v6_request(db)
+            db.commit()
+        route = f"/api/tasks/{task_id}/decisions"
+        client.app.dependency_overrides[require_jwt] = lambda: SimpleNamespace(
+            id=initiator
+        )
+        malformed = dict(payload, action="raise_alarm")
+        assert client.post(route, json=malformed).status_code == 422
+        client.app.dependency_overrides[require_jwt] = lambda: SimpleNamespace(
+            id=uuid.uuid4()
+        )
+        assert client.post(route, json=payload).status_code == 404
+        client.app.dependency_overrides[require_jwt] = lambda: SimpleNamespace(
+            id=initiator
+        )
+        conflict = dict(payload, allowance_revision=3)
+        assert client.post(route, json=conflict).status_code == 409
+        with TestSessionLocal() as db:
+            stale_id, stale_initiator, stale_payload = _seed_open_v6_request(
+                db, expired=True
+            )
+            db.commit()
+        client.app.dependency_overrides[require_jwt] = lambda: SimpleNamespace(
+            id=stale_initiator
+        )
+        assert (
+            client.post(
+                f"/api/tasks/{stale_id}/decisions", json=stale_payload
+            ).status_code
+            == 410
+        )
+        client.app.dependency_overrides[require_jwt] = lambda: SimpleNamespace(
+            id=initiator
+        )
+        first = client.post(route, json=payload)
+        assert first.status_code == 200
+        committed = first.json()
+        assert committed["schema_version"] == 2
+        assert committed["resuming_run_id"] is not None
+        with TestSessionLocal() as fresh:
+            successor = fresh.get(Run, uuid.UUID(committed["resuming_run_id"]))
+            assert successor is not None
+            assert successor.status == "queued"
+            assert (
+                fresh.query(Outbox)
+                .filter(
+                    Outbox.run_id == successor.id,
+                    Outbox.destination == "command",
+                )
+                .count()
+                == 1
+            )
+            assert fresh.get(TaskAllowanceRecord, task_id).revision == 2
+        with TestSessionLocal() as db:
+            user, _, _, run, claim = _identity(db)
+            save_plan(db, claim, _plan(), expected_revision=0)
+            parked = park_task_wait(
+                db,
+                claim,
+                kind="plan_confirmation",
+                prompt="Approve?",
+                now=datetime.now(UTC),
+            ).pending_decision
+            legacy_payload = {
+                "client_request_id": str(uuid.uuid4()),
+                "request_id": str(parked.request_id),
+                "plan_revision": parked.plan_revision,
+                "expected_digest": parked.expected_digest,
+                "action": "reject",
+            }
+            run_id, user_id = run.id, user.id
+            db.commit()
+        client.app.dependency_overrides[require_jwt] = lambda: SimpleNamespace(
+            id=user_id
+        )
+        legacy_route = f"/api/runs/{run_id}/task-decisions"
+        legacy = client.post(legacy_route, json=legacy_payload)
+        assert legacy.status_code == 200
+        assert legacy.json()["schema_version"] == 1
+        replayed = client.post(legacy_route, json=legacy_payload)
+        assert replayed.text == legacy.text
+    finally:
+        client.app.dependency_overrides.pop(require_jwt, None)
