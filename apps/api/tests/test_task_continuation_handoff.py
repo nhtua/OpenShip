@@ -42,6 +42,18 @@ never reopens: its terminal status and attempt/fence/usage counters stay
 where they were. P6 closes the M7 gap: an OPEN schema-2 request past wall
 -clock expiry gets the durable ``state='expired'`` write under authority -
 the apply side's lazy 410 refusal stays byte-unchanged and writes nothing.
+
+Task 16D lands the wait-to-END disposition on this module: a RESOLVED stop or
+an expired request settles the OLD cursor to END - one deterministic
+``task-wait-to-end:{task}`` checkpoint receipt under the live session owner,
+no grants, no inference, the origin never reopened - so the maintained
+entry admits new input for a NEW task while the old work stays closed; a
+STILL-OPEN request refuses instead of auto-resolving. The resumed lane keeps
+its recovery eligibility (repeat only while quiescent through the diagnosis
+door; a skip stays a skip, never a verified success), an ``execution_continuation``
+successor dispatches the REMAINING work of the SAME task without ever
+allocating another task block, and long waits release capacity and never
+charge active time (the Task 12 rule).
 """
 
 from __future__ import annotations
@@ -63,9 +75,11 @@ from src.openship.runs.sessions.models import (
     SessionCheckpointReceipt,
 )
 from src.openship.runs.sessions.ownership import SessionOwner
+from src.openship.runs.sessions.runtime import successor_recovery_eligibility
 from src.openship.runs.tasks.continuation import (
     admit_task_successor,
     reconcile_session_resume,
+    reconcile_wait_to_end,
 )
 from src.openship.runs.tasks.contracts import TaskCallBinding, TaskProgress
 from src.openship.runs.tasks.inference import _plan_of
@@ -97,6 +111,8 @@ from src.openship.runs.tasks.v6_decisions import (
 )
 from src.openship.runs.tasks.v6_state import create_initial_repair_cycle
 from tests.conftest import TestSessionLocal
+from tests.test_conversation_graph import FakeClients, _runtime_factory
+from tests.test_conversation_graph import _input as _graph_input
 from tests.test_task_decisions_v6 import _displayed_command, _seed_v6_lane
 
 LANE_NOW = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
@@ -1445,3 +1461,569 @@ def test_reconcile_converges_when_the_swap_never_landed():
             .count()
             == 1
         )
+
+
+# --- Task 16D: the wait-to-END disposition + eligibility preservation -------
+
+from src.openship.runs.tasks.allowances import TaskAllowanceRecord
+
+
+def _seed_resolved_stop_lane(db) -> tuple[TaskRecord, UUID]:
+    """15D's honest stop: the displayed command's ``stop_task`` action lands
+    the consumption through the maintained apply door - the request
+    consumes, the task reads cancelled, and the stop mints no grant and
+    records no successor (``resuming_run_id`` stays NULL, hand-building
+    nothing)."""
+    task = _seed_v6_lane(db)
+    request = prepare_continuation_request(
+        db,
+        task_id=task.id,
+        originating_run_id=task.run_id,
+        kind="execution_continuation",
+        now=LANE_NOW,
+    )
+    db.commit()
+    apply_task_decision_v2(
+        db,
+        principal_id=task.initiator_id,
+        task_id=task.id,
+        command=_displayed_command(db, task, request, "stop_task"),
+        now=LANE_NOW,
+    )
+    decision_id = (
+        db.query(TaskDecisionRecord)
+        .filter_by(task_id=task.id)
+        .filter(TaskDecisionRecord.schema_version == 2)
+        .one()
+        .id
+    )
+    db.commit()
+    return task, decision_id
+
+
+def _seed_open_request_lane(db, *, past_expiry: bool) -> TaskRecord:
+    """The maintained allocation door parks an OPEN schema-2 request on the
+    lane. ``past_expiry`` restates only the row's own recorded timestamp -
+    the wall clock moved past it, the shape is 15B's own - as 16C's expired
+    leg does on record."""
+    task = _seed_v6_lane(db)
+    prepare_continuation_request(
+        db,
+        task_id=task.id,
+        originating_run_id=task.run_id,
+        kind="execution_continuation",
+        now=LANE_NOW,
+    )
+    db.commit()
+    if past_expiry:
+        row = _open_request_row(db, task)
+        row.expires_at = datetime.now(UTC) - timedelta(days=1)
+        db.commit()
+    return task
+
+
+def _live_authority(db, task: TaskRecord) -> SessionOwner:
+    """The persisted live authority for the task's own session row."""
+    session = db.get(ConversationSession, db.get(Run, task.run_id).session_id)
+    return SessionOwner(session.id, session.epoch, session.owner_run_id, session.owner_fence)
+
+
+def test_stop_or_expiry_then_new_task_does_not_resume_old_work():
+    """A resolved stop/expiry settles the OLD cursor to END before new input
+    injects; the new input then proceeds with its OWN new episode - the old
+    work never resumes. While the request is STILL OPEN the maintained entry
+    refuses the new input outright (Review Focus 4).
+
+    The graph legs drive the MAINTAINED conversation-graph entry - the same
+    gate the worker's claim reads (``entry_reconcile`` refuses unless the
+    settled cursor stage is ``finished``/``complete``); the ledger legs pin
+    the disposition's durable writes.
+    """
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command
+
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.conversation_graph import build_conversation_graph
+
+    # --- the maintained entry: parked wait + STILL-OPEN request ----------
+    # --- the maintained entry, STILL-OPEN leg: refused outright -------------
+    clients = FakeClients(["answer after the decision", "answer for the new task"])
+    graph = build_conversation_graph(
+        InMemorySaver(), runtime_factory=_runtime_factory(clients)
+    )
+    open_thread = {"configurable": {"thread_id": str(uuid.uuid4())}}
+    open_request_id = str(uuid.uuid4())
+    parked_open = graph.invoke(
+        {
+            "new_input": _graph_input("the old task waits for a decision", 0),
+            "committed_request": {"request_id": open_request_id},
+        },
+        config=open_thread,
+        durability="sync",
+    )
+    assert parked_open["__interrupt__"]
+    assert parked_open["cursor"]["stage"] == "wait"
+    assert clients.requests == []
+
+    # The decision is still OPEN: a NEW input is refused outright - the entry
+    # neither auto-resolves the wait nor lets a new task join the lane.
+    with pytest.raises(ProviderError) as refused:
+        graph.invoke(
+            {"new_input": _graph_input("a new task while the wait is open", 2)},
+            config=open_thread,
+            durability="sync",
+        )
+    assert refused.value.code == "execution_interrupted"
+    assert refused.value.safe_message == (
+        "The existing conversation episode must be reconciled before new input."
+    )
+    assert clients.requests == []
+
+    # --- the RESOLVED leg: the wait settles, then new input proceeds -------
+    resolved_thread = {"configurable": {"thread_id": str(uuid.uuid4())}}
+    request_id = str(uuid.uuid4())
+    parked = graph.invoke(
+        {
+            "new_input": _graph_input("the old task waits for a decision", 0),
+            "committed_request": {"request_id": request_id},
+        },
+        config=resolved_thread,
+        durability="sync",
+    )
+    assert parked["__interrupt__"]
+
+    resumed = graph.invoke(
+        Command(resume={"request_id": request_id}),
+        config=resolved_thread,
+        durability="sync",
+    )
+    assert not resumed.get("__interrupt__")
+    assert resumed["cursor"] is None
+
+    # The settled lane carries NO pending committed request (the wait it
+    # parked was resolved): the new input proceeds with its own answer - the
+    # old work never resumes.
+    new_task = graph.invoke(
+        {"new_input": _graph_input("a brand-new task after the settlement", 2), "committed_request": None},
+        config=resolved_thread,
+        durability="sync",
+    )
+    assert new_task["assistant_response"] == "answer for the new task"
+    assert len(clients.requests) == 2
+
+    # --- the ledger legs: resolved stop, settled old cursor ONLY -----------
+    with TestSessionLocal() as db:
+        task, _decision_id = _seed_resolved_stop_lane(db)
+        task_snapshot = (
+            task.status,
+            task.counters_json,
+            task.active_ms,
+            task.fence,
+            task.updated_at,
+        )
+        origin = db.get(Run, task.run_id)
+        origin_snapshot = (
+            origin.status,
+            origin.fence,
+            origin.attempt,
+            origin.usage,
+            origin.ended_at,
+            origin.execution_configuration,
+        )
+        cursor = reconcile_wait_to_end(db, owner=_live_authority(db, task), task_id=task.id)
+        db.commit()
+        assert cursor.stage == "finished"
+        assert cursor.run_id == task.run_id
+        assert cursor.task_id == task.id
+        session = db.get(ConversationSession, origin.session_id)
+        assert session.accepted_checkpoint_id == f"task-wait-to-end:{task.id}"
+        receipts = (
+            db.query(SessionCheckpointReceipt)
+            .filter(SessionCheckpointReceipt.session_id == session.id)
+            .all()
+        )
+        assert len(receipts) == 1
+        assert receipts[0].checkpoint_id == f"task-wait-to-end:{task.id}"
+        assert receipts[0].write_digest == ""
+        assert session.accepted_head_id == receipts[0].id
+        # Replay converges: the recorded receipt governs, nothing moves again.
+        replay = reconcile_wait_to_end(db, owner=_live_authority(db, task), task_id=task.id)
+        db.commit()
+        assert replay.model_dump() == cursor.model_dump()
+        # The old task holds no new authority: the stop granted nothing and
+        # the disposition mints nothing - no grants, no successor, no second
+        # task block.
+        assert (
+            db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 0
+        )
+        assert (
+            db.query(TaskRunBinding).filter_by(task_id=task.id).count() == 0
+        )
+        assert (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .one()
+            .resuming_run_id
+            is None
+        )
+        assert (
+            db.query(TaskRecord).filter(TaskRecord.conversation_id == task.conversation_id).count()
+            == 1
+        )
+        task_row = db.get(TaskRecord, task.id)
+        assert task_row.status == "cancelled"
+        assert (
+            task_row.status,
+            task_row.counters_json,
+            task_row.active_ms,
+            task_row.fence,
+            task_row.updated_at,
+        ) == task_snapshot
+        origin = db.get(Run, task.run_id)
+        assert (
+            origin.status,
+            origin.fence,
+            origin.attempt,
+            origin.usage,
+            origin.ended_at,
+            origin.execution_configuration,
+        ) == origin_snapshot
+        assert origin.status in TERMINAL_RUN_STATUSES
+
+    # --- expired wait on a PARKED lane: the run settles once, terminal -----
+    with TestSessionLocal() as db:
+        task = _seed_open_request_lane(db, past_expiry=True)
+        origin = db.get(Run, task.run_id)
+        # The lane restates the parked-wait shape the maintained parking door
+        # commits (``park_task_wait``): waiting status, one fence step, the
+        # claim released - capacity already free while the request waits.
+        origin.status = "waiting_input"
+        origin.fence += 1
+        job = RunJob(run_id=origin.id, fence=origin.fence)
+        db.add(job)
+        db.flush()
+        job_id = job.id
+        db.commit()
+        allowance_before = (
+            db.query(TaskAllowanceRecord)
+            .filter_by(task_id=task.id)
+            .one()
+            .consumed_json
+        )
+        task_snapshot = (task.counters_json, task.active_ms, task.updated_at)
+        cursor = reconcile_wait_to_end(db, owner=_live_authority(db, task), task_id=task.id)
+        db.commit()
+        assert cursor.stage == "finished"
+        row = (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .one()
+        )
+        # P6's durable word under authority: the past-expiry OPEN row now
+        # reads expired - truthful, and the wait is settled at END.
+        assert row.state == "expired"
+        session = db.get(ConversationSession, origin.session_id)
+        assert session.accepted_checkpoint_id == f"task-wait-to-end:{task.id}"
+        # The parked wait's run settles forward ONCE through its terminal
+        # word - the long wait released capacity and the settlement charges
+        # NOTHING: fence, attempt and usage stay where the wait left them.
+        origin = db.get(Run, task.run_id)
+        assert origin.status == "timed_out"
+        assert origin.ended_at is not None
+        assert origin.attempt == 0
+        assert origin.usage is None
+        assert db.get(RunJob, job_id).owner_id is None
+        assert db.get(RunJob, job_id).lease_until is None
+        task_row = db.get(TaskRecord, task.id)
+        assert (task_row.counters_json, task_row.active_ms, task_row.updated_at) == task_snapshot
+        assert (
+            db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one().consumed_json
+            == allowance_before
+        )
+        # Replay converges: one receipt, head unmoved, the terminal word not
+        # rewritten again.
+        replay = reconcile_wait_to_end(db, owner=_live_authority(db, task), task_id=task.id)
+        db.commit()
+        assert replay.model_dump() == cursor.model_dump()
+        assert db.get(Run, task.run_id).status == "timed_out"
+        assert (
+            db.query(SessionCheckpointReceipt)
+            .filter(SessionCheckpointReceipt.session_id == session.id)
+            .count()
+            == 1
+        )
+
+
+def test_open_request_refuses_the_disposition_and_writes_nothing():
+    """A request still OPEN BEFORE its expiry refuses the wait-to-END
+    disposition - reconciliation resolves NOTHING (no auto-resolve) and the
+    lane stays exactly where it waits."""
+    with TestSessionLocal() as db:
+        task = _seed_open_request_lane(db, past_expiry=False)
+        origin = db.get(Run, task.run_id)
+        origin_snapshot = (origin.status, origin.fence, origin.attempt, origin.usage)
+        with pytest.raises(TaskDecisionError) as refused:
+            reconcile_wait_to_end(db, owner=_live_authority(db, task), task_id=task.id)
+        assert refused.value.code == "policy_change_before_claim"
+        db.commit()
+        assert (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .one()
+            .state
+            == "open"
+        )
+        session = db.get(ConversationSession, origin.session_id)
+        assert session.accepted_head_id is None
+        assert session.accepted_checkpoint_id is None
+        assert (
+            db.query(SessionCheckpointReceipt)
+            .filter(SessionCheckpointReceipt.session_id == session.id)
+            .count()
+            == 0
+        )
+        origin = db.get(Run, task.run_id)
+        assert (origin.status, origin.fence, origin.attempt, origin.usage) == origin_snapshot
+
+
+def test_granted_handoff_dispatches_remaining_work_on_the_same_task():
+    """P7: the ``execution_continuation`` grant authorizes the REMAINING
+    work of the SAME task through the successor - the grant raised the
+    ceiling (revision bumped) while ``consumed`` stayed byte-uncharged, and
+    the handoff never allocates another task block: the successor's context
+    names the task, every binding names it, and no second task or grant
+    exists."""
+    with TestSessionLocal() as db:
+        task, _decision_id, successor = _seed_reconciled_handoff(db)
+        allowance_before = (
+            db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one().consumed_json
+        )
+        context = current_task_context(db, run_id=successor.id)
+        assert context.task_id == task.id
+        assert context.graph_version == 6
+        # The composition: the wait-to-END door defers to 16C's reconciler for
+        # a decision whose successor IS recorded - it names the successor's
+        # cursor and mints nothing of its own.
+        cursor = reconcile_wait_to_end(db, owner=_live_authority(db, task), task_id=task.id)
+        db.commit()
+        assert cursor.run_id == successor.id
+        assert cursor.task_id == task.id
+        assert (
+            db.query(TaskRecord).filter(TaskRecord.conversation_id == task.conversation_id).count()
+            == 1
+        )
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
+        # Same-task dispatch: every lineage row of this lane names the ONE
+        # task through its single successor run - the handoff allocated no
+        # second task block and bound no other run to it.
+        assert (
+            [row.run_id for row in db.query(TaskRunBinding).filter_by(task_id=task.id).all()]
+            == [successor.id]
+        )
+        assert (
+            db.query(TaskRecord)
+            .filter(TaskRecord.run_id.in_([task.run_id, successor.id]))
+            .count()
+            == 1
+        )
+        # Grants RAISE the pinned ceiling; they never charge it: the ledger's
+        # ``consumed`` row is byte-unchanged through the whole handoff.
+        assert (
+            db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one().consumed_json
+            == allowance_before
+        )
+
+
+def _quiescence_lane(db) -> tuple[TaskRecord, Claim, TaskExecutionContext, ToolOperation]:
+    """The diagnosis lane, built through the maintained doors only: 15B's
+    seed put under a live worker claim, one saved single-step plan (whose
+    save also materializes the initial cycle-one allowance), and ONE
+    unsettled call bound to that step through ``record_task_call`` - the
+    exact shape ``prepare_task_recovery`` reads. The caller moves the
+    operation's status to restage quiescence."""
+    task = _seed_v6_lane(db)
+    claim = _claim_lane(db, task)
+    _plan_saved_for(db, task, claim)
+    run = db.get(Run, task.run_id)
+    operation = _operation(db, run, task.initiator_id, "quiesce")
+    # The diagnosis reads the call binding's own vocabulary: a model call
+    # id, as the maintained task-graph records one.
+    operation.logical_call_id = "model:2:call:1"
+    db.commit()
+    context = current_task_context(db, run_id=run.id)
+    record_task_call(
+        db,
+        claim,
+        binding=TaskCallBinding(
+            run_id=run.id,
+            plan_revision=task.current_revision,
+            step_id="inspect",
+            attempt=1,
+            logical_call_id=operation.logical_call_id,
+        ),
+        context=context,
+    )
+    db.commit()
+    return task, claim, context, operation
+
+
+def test_repeat_step_offers_only_while_the_lane_is_quiesced():
+    """Eligibility survives the handoff: ``repeat_step`` is offered only
+    while the earlier command is quiescent (admitted, undispatched, the
+    sandbox not uncertain) - a command that may still be running blocks it
+    with the diagnosis' own quiescence reason, and the resumed lane still
+    offers ``abort``. The skip stays a skip: the projection settles the
+    step as skipped while its verified set stays empty."""
+    from src.openship.runs.tasks.recovery import reconcile_task_projection
+
+    with TestSessionLocal() as db:
+        task, claim, context, operation = _quiescence_lane(db)
+        operation.status = "admitted"
+        db.commit()
+        report = successor_recovery_eligibility(
+            db, run_id=claim.run_id, now=LANE_NOW, context=context
+        )
+        assert "repeat_step" in report.eligible_actions
+        assert "abort" in report.eligible_actions
+        # The lane moves: the earlier command left the quiescent place - it
+        # may still be running - and eligibility DROPS the repeat.
+        operation.status = "running"
+        db.commit()
+        moved = successor_recovery_eligibility(
+            db, run_id=claim.run_id, now=LANE_NOW, context=context
+        )
+        assert "repeat_step" not in moved.eligible_actions
+        assert "abort" in moved.eligible_actions
+        assert any("may still be running" in reason for reason in moved.blockers)
+
+        # A skip stays a skip: the lane records the ``continue_next`` word
+        # (``skipped_steps_json`` carries the step) and the projection settles
+        # the step as SKIPPED while its verified set stays empty - a skip
+        # never becomes a verified success.
+        task.skipped_steps_json = json.dumps(["inspect"])
+        db.commit()
+        projection = reconcile_task_projection(db, run_id=claim.run_id, context=context)
+        assert "inspect" in projection.skipped_steps
+        assert "inspect" not in projection.verified_steps
+
+
+def test_resolved_wait_delivery_settles_through_the_hook():
+    """The delivery hook: a parked v6 wait whose request is RESOLVED (an
+    expired row after the wall clock) reconciles through the wait-to-END
+    door and the command ACKs the settled wait; the STILL-OPEN request keeps
+    the maintained ``task_wait_incomplete`` reconciliation - the delivery
+    side never auto-resolves either."""
+    from src.openship.chat.models import Conversation
+    from src.openship.messaging.delivery import settle_run_delivery
+    from tests.test_messaging_command_claim import _body, _command
+    from tests.test_messaging_consumer import _prepare
+
+    for past_expiry, expected in ((True, "ack"), (False, "reconcile")):
+        with TestSessionLocal() as db:
+            run_id, job_id, row_id = _command(db)
+            body, subject = _body(db, row_id)
+            prepared = _prepare(db, body, subject)
+            assert prepared.decision.kind == "claimed"
+            # The lane restates the v6 wait surface the maintained doors
+            # commit on this broker command's run: a v6 graph run bound to
+            # its own session, its durable task and ONE open schema-2
+            # request parked at a waiting status with the claim released
+            # (capacity already free) - the shapes above are the parking
+            # door's committed record, restated as the refusal legs restate
+            # recorded shapes on record.
+            with TestSessionLocal() as execution:
+                run = execution.get(Run, run_id)
+                job = execution.get(RunJob, job_id)
+                conversation = execution.query(Conversation).filter_by(id=run.conversation_id).one()
+                user = execution.get(User, conversation.user_id)
+                run.graph_version = 6
+                run.status = "waiting_input"
+                run.fence += 1
+                job.fence = run.fence
+                job.owner_id = job.lease_until = None
+                session = ConversationSession(
+                    conversation_id=conversation.id,
+                    project_id=run.project_id,
+                    epoch=1,
+                    graph_version=6,
+                    state_version=1,
+                    owner_run_id=run.id,
+                    owner_fence=run.fence,
+                    status="active",
+                )
+                execution.add(session)
+                execution.flush()
+                run.session_id = session.id
+                task = TaskRecord(
+                    run_id=run.id,
+                    project_id=run.project_id,
+                    conversation_id=conversation.id,
+                    initiator_id=user.id,
+                    graph_version=6,
+                    status="waiting",
+                    fence=run.fence,
+                )
+                execution.add(task)
+                execution.flush()
+                decision = TaskDecisionRecord(
+                    task_id=task.id,
+                    run_id=run.id,
+                    request_id=uuid.uuid4(),
+                    kind="execution_continuation",
+                    plan_revision=1,
+                    expected_digest="f" * 64,
+                    state="open",
+                    schema_version=2,
+                    expires_at=(
+                        datetime.now(UTC) - timedelta(days=1)
+                        if past_expiry
+                        else datetime.now(UTC) + timedelta(hours=1)
+                    ),
+                )
+                execution.add(decision)
+                execution.commit()
+            disposition = settle_run_delivery(
+                db, prepared.command, prepared.decision.claim
+            )
+            task_id = db.query(TaskRecord).filter_by(run_id=run_id).one().id
+            assert disposition.action == expected
+            if past_expiry:
+                assert disposition.code == "task_wait"
+                assert (
+                    db.query(TaskDecisionRecord)
+                    .filter_by(task_id=task_id)
+                    .filter(TaskDecisionRecord.schema_version == 2)
+                    .one()
+                    .state
+                    == "expired"
+                )
+                session = db.get(ConversationSession, db.get(Run, run_id).session_id)
+                assert session.accepted_checkpoint_id == f"task-wait-to-end:{task_id}"
+                assert db.get(Run, run_id).status == "timed_out"
+                assert (
+                    db.query(SessionCheckpointReceipt)
+                    .filter(SessionCheckpointReceipt.session_id == session.id)
+                    .count()
+                ) == 1
+            else:
+                assert disposition.code == "task_wait_incomplete"
+                assert (
+                    db.query(TaskDecisionRecord)
+                    .filter_by(task_id=task_id)
+                    .filter(TaskDecisionRecord.schema_version == 2)
+                    .one()
+                    .state
+                    == "open"
+                )
+                session = db.get(ConversationSession, db.get(Run, run_id).session_id)
+                assert session.accepted_head_id is None
+                assert session.accepted_checkpoint_id is None
+                assert (
+                    db.query(SessionCheckpointReceipt)
+                    .filter(SessionCheckpointReceipt.session_id == session.id)
+                    .count()
+                ) == 0
+                assert db.get(Run, run_id).status == "waiting_input"

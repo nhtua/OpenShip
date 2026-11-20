@@ -17,7 +17,11 @@ from sqlalchemy.orm import Session
 from ..chat.models import Conversation
 from ..runs.models import Outbox, Run, RunJob
 from ..runs.queue import Claim, ClaimDecision
+from ..runs.sessions.models import ConversationSession
+from ..runs.sessions.ownership import SessionOwner
+from ..runs.tasks.continuation import reconcile_wait_to_end
 from ..runs.tasks.models import TaskDecisionRecord, TaskRecord
+from ..runs.tasks.v6_decisions import CONSUMED_STATE
 from .command import (
     InvalidCommandEnvelope,
     RunCommand,
@@ -70,6 +74,55 @@ def durable_task_wait(db: Session, run: Run, job: RunJob) -> bool:
         and decision.task_id == task.id
         and decision.kind in kinds[run.status]
     )
+
+
+def resolved_wait_reconciliation(db: Session, run: Run) -> bool:
+    """P5's hook: a parked v6 wait whose request is RESOLVED reconciles
+    through the wait-to-END door - the settled cursor lets the entry admit
+    the next input while the old work stays closed.
+
+    RESOLVED means: an OPEN schema-2 request the wall clock already passed
+    (the disposition writes the durable ``expired`` word under authority), an
+    already-expired row, or a request consumed by a stop (the maintained
+    apply door cancels the task and grants nothing). A request still OPEN
+    BEFORE its expiry resolves NOTHING here - reconciliation refuses and the
+    maintained ``task_wait_incomplete`` reconciliation keeps governing the
+    lane (Review Focus 4's refusal from the delivery side). The authority is
+    the session's own persisted live owner; the disposition charges nothing,
+    grants nothing and never reopens the origin. The caller owns the commit.
+    """
+    task = db.query(TaskRecord).filter_by(run_id=run.id).one_or_none()
+    if task is None or task.graph_version != 6:
+        return False
+    decision = (
+        db.query(TaskDecisionRecord)
+        .filter_by(task_id=task.id)
+        .filter(TaskDecisionRecord.schema_version == 2)
+        .one_or_none()
+    )
+    if decision is None:
+        return False
+    resolved = decision.state == "expired" or (
+        decision.state == CONSUMED_STATE and task.status == "cancelled"
+    )
+    if decision.state == "open":
+        expires_at = decision.expires_at
+        if expires_at.tzinfo is None or expires_at.utcoffset() is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        resolved = expires_at < datetime.now(UTC)
+    if not resolved or decision.resuming_run_id is not None:
+        return False
+    session = db.get(ConversationSession, run.session_id)
+    if session is None:
+        return False
+    reconcile_wait_to_end(
+        db,
+        owner=SessionOwner(
+            session.id, session.epoch, session.owner_run_id, session.owner_fence
+        ),
+        task_id=task.id,
+    )
+    return True
 
 
 def _unclaimed(decision: ClaimDecision) -> DeliveryDisposition | None:
@@ -214,6 +267,8 @@ def _settle_locked(
         return DeliveryDisposition("reconcile", "connector_wait_incomplete")
     if run.status in {"waiting_plan", "waiting_input", "waiting_config"}:
         if durable_task_wait(db, run, job):
+            return complete("task_wait")
+        if resolved_wait_reconciliation(db, run):
             return complete("task_wait")
         return DeliveryDisposition("reconcile", "task_wait_incomplete")
     if job.dispatch_generation > command.dispatch_generation:

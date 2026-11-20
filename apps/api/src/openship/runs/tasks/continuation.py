@@ -33,7 +33,13 @@ cursor for the successor's under live owner authority, persisting the
 wait cursor's ``SessionCheckpointReceipt`` (maintained encoding) BEFORE
 the swap finalizes the origin, and writes the durable ``expired`` state
 on past-expiry OPEN schema-2 requests. The caller owns the commit
-boundary.
+boundary. Task 16D lands the wait-to-END disposition beside it:
+``reconcile_wait_to_end`` settles a RESOLVED stop or a past-expiry request
+to END - one deterministic ``task-wait-to-end:{task}`` receipt under live
+authority, the parked wait's run settling forward once through its terminal
+word - while a still-open request refuses rather than auto-resolving, and a
+recorded successor COMPOSES through 16C's reconciler; it grants nothing and
+charges nothing.
 """
 
 from __future__ import annotations
@@ -50,7 +56,7 @@ from ..sessions.ownership import SessionOwner
 from ..sessions.state import ExecutionCursor
 from .models import TaskDecisionRecord, TaskRecord, TaskRunBinding
 from .state import TERMINAL_RUN_STATUSES
-from .v6_decisions import TaskDecisionError
+from .v6_decisions import CONSUMED_STATE, TaskDecisionError
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -392,3 +398,180 @@ def reconcile_session_resume(
     session.updated_at = datetime.now(UTC)
     db.flush()
     return cursor
+
+
+def reconcile_wait_to_end(
+    db: Session,
+    *,
+    owner: SessionOwner,
+    task_id: UUID,
+) -> ExecutionCursor:
+    """Settle a resolved stop/expiry wait to END - the old cursor only.
+
+    P5's deterministic path, run BEFORE new input injects. The decision pair
+    this disposition names is a SETTLED one: the task's request consumed by a
+    stop (the maintained apply door cancels the task, mints no grant and
+    records no successor) or an OPEN request past wall-clock expiry - which
+    gets P6's durable ``state='expired'`` write under the same authority
+    rule as 16C. A request still OPEN before its expiry REFUSES
+    (``policy_change_before_claim``): reconciliation resolves nothing and the
+    lane stays exactly where it waits - the refusal, not an auto-resolve, is
+    Review Focus 4. A decision whose successor IS recorded COMPOSES with
+    16C: the reconciler governs that pair and this disposition defers to it.
+
+    What lands is one thing: the old cursor's deterministic END checkpoint -
+    a ``task-wait-to-end:{task}`` ``SessionCheckpointReceipt`` riding the
+    maintained encoding (empty ``write_digest``, payload digest in
+    ``checkpoint_digest``, head naming it), recorded under the live session
+    authority (a stale or forged token refuses with ``scope_mismatch`` and
+    writes nothing) and moved onto before a parked wait's run settles
+    FORWARD exactly once through its terminal word - ``cancelled`` for a
+    stop, ``timed_out`` for an expiry - so the maintained entry admits the
+    NEXT input while the old episode stays closed. The disposition grants no
+    old-task authority (no grant row, no successor, no lineage row), runs no
+    inference or tool work, and never reopens the origin: its attempt/fence/
+    usage counters and the task's ledger (counters, active time, consumed,
+    stamps) stay exactly where the wait left them - the long wait released
+    capacity already (the Task 12 rule) and never charged active time. A
+    crash before commit replays through the ledger: the recorded receipt
+    governs, exactly one lands, the head moves once, and the settled
+    cursor comes back identical.
+    """
+    task = db.get(TaskRecord, task_id)
+    if task is None or task.graph_version != 6:
+        raise TaskDecisionError(
+            "scope_mismatch", "only a durable v6 task can own a wait-to-END disposition"
+        )
+    rows = (
+        db.query(TaskDecisionRecord)
+        .filter_by(task_id=task_id)
+        .filter(TaskDecisionRecord.schema_version == 2)
+        .all()
+    )
+    resumed = [row for row in rows if row.resuming_run_id is not None]
+    if resumed:
+        if len(resumed) > 1:
+            raise TaskDecisionError(
+                "policy_change_before_claim",
+                "the ledger already records several successors for this task",
+            )
+        # Composition with 16C: a recorded successor's pair is reconciled by
+        # the session-resume reconciler - the cursor swap it owns, restated
+        # nowhere here.
+        return reconcile_session_resume(db, owner=owner, decision_id=resumed[0].id)
+    if len(rows) > 1:
+        raise TaskDecisionError(
+            "policy_change_before_claim",
+            "the ledger already records several unresolved requests for this task",
+        )
+    decision = rows[0] if rows else None
+    if decision is None:
+        raise TaskDecisionError(
+            "successor_missing",
+            "no settled stop or expired request names this task's wait",
+        )
+    origin = db.get(Run, decision.run_id)
+    if origin is None:
+        raise TaskDecisionError(
+            "successor_unbound", "the wait cursor's run is no longer recorded"
+        )
+    session = db.get(ConversationSession, origin.session_id) if origin.session_id is not None else None
+    if session is None:
+        raise TaskDecisionError(
+            "successor_unbound", "the wait cursor carries no session identity"
+        )
+    live = SessionOwner(session.id, session.epoch, session.owner_run_id, session.owner_fence)
+    if owner != live:
+        raise TaskDecisionError(
+            "scope_mismatch",
+            "the injected owner is not the live session authority at its current fence",
+        )
+
+    now = datetime.now(UTC)
+    if decision.state == "open":
+        if _as_utc(decision.expires_at) >= now:
+            raise TaskDecisionError(
+                "policy_change_before_claim",
+                "the task's request is still open: its own decision governs "
+                "before any new task joins the lane",
+            )
+        decision.state = "expired"
+        db.flush()
+        terminal_word = "timed_out"
+    elif decision.state == "expired":
+        terminal_word = "timed_out"
+    elif decision.state == CONSUMED_STATE and task.status == "cancelled":
+        terminal_word = "cancelled"
+    else:
+        raise TaskDecisionError(
+            "successor_missing",
+            "nothing settled names this task's wait: the lane still waits for its next decision",
+        )
+
+    end_cursor = ExecutionCursor(
+        run_id=origin.id,
+        task_id=task.id,
+        stage="finished",
+        stage_key=None,
+        decision_id=decision.id,
+    )
+    checkpoint_id = f"task-wait-to-end:{task_id}"
+    checkpoint_digest = canonical_digest(end_cursor.model_dump(mode="json"))
+    priors = (
+        db.query(SessionCheckpointReceipt)
+        .filter(
+            SessionCheckpointReceipt.session_id == session.id,
+            SessionCheckpointReceipt.checkpoint_id == checkpoint_id,
+            SessionCheckpointReceipt.write_digest == "",
+        )
+        .all()
+    )
+    if len(priors) > 1:
+        raise TaskDecisionError(
+            "policy_change_before_claim",
+            "the ledger already records several wait-to-END receipts for this checkpoint",
+        )
+    prior = priors[0] if priors else None
+    if prior is not None and prior.checkpoint_digest != checkpoint_digest:
+        raise TaskDecisionError(
+            "policy_change_before_claim",
+            "a wait-to-END checkpoint for this task is already recorded with different content",
+        )
+    if session.accepted_checkpoint_id == checkpoint_id:
+        if prior is not None and session.accepted_head_id != prior.id:
+            raise TaskDecisionError(
+                "scope_mismatch", "the accepted head does not name this task's receipt"
+            )
+        return end_cursor
+    if prior is not None and prior.parent_checkpoint_id != session.accepted_checkpoint_id:
+        raise TaskDecisionError(
+            "scope_mismatch",
+            "the session head moved away from the parent this wait cursor was recorded under",
+        )
+    if prior is None:
+        receipt = SessionCheckpointReceipt(
+            session_id=session.id,
+            parent_checkpoint_id=session.accepted_checkpoint_id,
+            checkpoint_id=checkpoint_id,
+            write_digest="",
+            checkpoint_digest=checkpoint_digest,
+        )
+        db.add(receipt)
+        db.flush()
+    else:
+        receipt = prior
+    session.accepted_head_id = receipt.id
+    session.accepted_checkpoint_id = checkpoint_id
+    session.accepted_checkpoint_digest = checkpoint_digest
+    session.updated_at = now
+    db.flush()
+    # The cursor is settled: a PARKED wait's run now settles forward exactly
+    # once through its terminal word (a terminal origin is already settled and
+    # stays untouched with its counters). Only the waiting vocabulary moves;
+    # a running or queued lane is not a settled wait and this disposition
+    # names no wait for it.
+    if origin.status in {"waiting_plan", "waiting_input", "waiting_config"}:
+        origin.status = terminal_word
+        origin.ended_at = now
+        db.flush()
+    return end_cursor
