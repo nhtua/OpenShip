@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from ...artifacts.contracts import ArtifactRef
 from ...capabilities.contracts import (
@@ -19,6 +19,7 @@ from ...capabilities.contracts import (
 )
 from ...sandboxes.profile_schema import ProfileCatalog
 from .contracts import STEP_ID_PATTERN, ConversationArtifact, TaskContext
+from .v6_projections import TaskSummaryV2
 
 
 class ConversationEpisodeLimits(FrozenModel):
@@ -192,6 +193,107 @@ CompletionCriterion = Annotated[
     | SemanticCriterion,
     Field(discriminator="kind"),
 ]
+
+
+class TaskDecisionCommandV2(FrozenModel):
+    """One v6 task-level decision command; identifiers stay strict UUIDs.
+
+    The seven legacy actions keep their v5 meaning at the task level, and the
+    five v6 actions name the grant-bearing and stopping shapes. UUIDs parse
+    explicitly only at the HTTP boundary (Task 15D); here they are UUID-typed
+    fields. ``answer`` carries text only for ``answer`` and ``provide_guidance``,
+    the two actions the design admits bounded text on.
+    """
+
+    schema_version: Literal[2] = 2
+    client_request_id: UUID
+    request_id: UUID
+    session_id: UUID
+    epoch: int = Field(ge=1)
+    task_id: UUID
+    originating_run_id: UUID
+    plan_revision: int = Field(ge=1)
+    expected_digest: str = Field(pattern=SHA256_PATTERN)
+    allowance_revision: int = Field(ge=1)
+    action: Literal[
+        "confirm",
+        "reject",
+        "answer",
+        "resume_configuration",
+        "abort",
+        "repeat_step",
+        "continue_next",
+        "continue_execution",
+        "authorize_repair_cycle",
+        "continue_and_repair",
+        "stop_task",
+        "provide_guidance",
+    ]
+    answer: str | None = Field(default=None, max_length=10_000)
+
+    @field_validator("answer")
+    @classmethod
+    def _answer(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("an answer must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _text_only_where_admitted(self) -> TaskDecisionCommandV2:
+        if self.action in ("answer", "provide_guidance"):
+            if self.answer is None:
+                raise ValueError(
+                    "answer and provide_guidance commands carry their text"
+                )
+        elif self.answer is not None:
+            raise ValueError("only answer and provide_guidance actions carry text")
+        return self
+
+
+class TaskDecisionRequestV2(FrozenModel):
+    """The durable bound request as one frozen projection.
+
+    ``request_id`` is the stable request identity; ``origin_run_id`` names
+    the run the request is bound to, so an apply must re-state the same
+    origin. ``expected_digest`` covers the task ledger the request was
+    allocated against, and ``expires_at`` is the P7 expiry the request
+    carries from the moment it opens.
+    """
+
+    schema_version: Literal[2] = 2
+    request_id: UUID
+    task_id: UUID
+    origin_run_id: UUID
+    kind: Literal[
+        "execution_continuation",
+        "repair_cycle",
+        "combined_continuation",
+    ]
+    state: Literal["open", "expired", "consumed"]
+    plan_revision: int = Field(ge=1)
+    expected_digest: str = Field(pattern=SHA256_PATTERN)
+    expires_at: datetime
+
+
+class TaskDecisionResultV2(FrozenModel):
+    """The result of applying one v6 command, read back from the ledger.
+
+    ``resuming_run_id`` names the authorized successor run when the action
+    grants one (Task 15D records it; allocation never does), and ``grant_id``
+    names the continuation grant for ``continue_and_repair`` per the P2
+    note - the repair grant is read from the grant ledger via the task.
+    ``allowance_revision`` is the ledger revision after grant minting, never
+    a client-supplied number.
+    """
+
+    schema_version: Literal[2] = 2
+    request_id: UUID
+    task_id: UUID
+    originating_run_id: UUID
+    resuming_run_id: UUID | None = None
+    grant_id: UUID | None = None
+    allowance_revision: int = Field(ge=1)
+    task: TaskSummaryV2
 
 
 class TaskStepV2(FrozenModel):

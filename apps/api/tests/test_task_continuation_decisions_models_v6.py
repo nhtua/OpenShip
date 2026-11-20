@@ -187,6 +187,11 @@ def test_v6_open_request_unique_per_task_legacy_untouched():
 
 
 def test_legacy_decision_rows_default_to_schema_one():
+    # The seed decision stays inside its expiry window on the shared SQLite
+    # lane: this module's committed rows must not become expiry candidates a
+    # maintained v5 decisions module could sweep (its assertions count
+    # candidates DB-globally). The schema-version pins asserted below are
+    # unchanged.
     with TestSessionLocal() as db:
         task = _identity(db)
         decision = TaskDecisionRecord(
@@ -196,7 +201,7 @@ def test_legacy_decision_rows_default_to_schema_one():
             kind="plan_confirmation",
             plan_revision=1,
             expected_digest="a" * 64,
-            expires_at=datetime(2026, 1, 1, tzinfo=UTC),
+            expires_at=datetime(2027, 1, 1, tzinfo=UTC),
         )
         db.add(decision)
         db.commit()
@@ -213,7 +218,7 @@ def test_legacy_decision_rows_default_to_schema_one():
                 kind="execution_continuation",
                 plan_revision=1,
                 expected_digest="b" * 64,
-                expires_at=datetime(2026, 1, 1, tzinfo=UTC),
+                expires_at=datetime(2027, 1, 1, tzinfo=UTC),
             )
         )
         with pytest.raises(IntegrityError):
