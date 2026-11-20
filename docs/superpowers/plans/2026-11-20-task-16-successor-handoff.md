@@ -12,7 +12,7 @@
 
 **Parent:** [Task 16 §491](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md:491). Closed sibling: [Task 15 sub-plan](2026-11-20-task-15-task-owned-continuation-decisions.md) (CLOSED, head `5b2e97b`; its carried pointers M4–M7 are this plan's material).
 
-**Status:** Proposed 2026-11-20 — **awaiting explicit user approval before execution.** BASE is code head `d9c9655` (credential-free lane floor **2,760 / 2 / 0**; Alembic head `planning046`).
+**Status:** **CLOSED 2026-11-20** — units 16A `975dba3`+fix `2927ed7`, 16B `0a35668`+fix `c750614`, 16C `b91d5e3`+fix `e25272f`, 16D `70bb618` (parent-mandated `feat: hand off task continuation to one successor run`), plus the user-consented gateway-deadline hygiene `4b603a6`. Whole-subplan merge grade **READY WITH MINORS** (0 Critical/Important outstanding; MIN-1…MIN-5 recorded as 17A/18 pointers). Credential-free lane floor **2,784 / 2 / 0**; Alembic head `planning046` (D2a honored — zero new revisions through Task 16). BASE was code head `d9c9655` (credential-free lane floor 2,760/2/0).
 
 ## Global Constraints
 

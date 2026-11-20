@@ -415,3 +415,50 @@ parked-turn disposition not asserted); public-snapshot projections (Task 17A); c
 journeys (Task 19); service lanes (authorization). M1 hygiene note: 15D's route-test expired
 seed retired post-assertion (`d9c9655`) so co-located v5 expiry sweeps stay green on the
 shared per-session DB (canonical shard lane was green throughout).
+
+## Task 16 successor handoff — cycle-grant authority closed (2026-11-20)
+
+Landed via the Task-16 sub-plan (units 16A `975dba3`+fix `2927ed7`, 16B `0a35668`+fix
+`c750614`, 16C `b91d5e3`+fix `e25272f`, 16D `70bb618` parent-mandated subject, consented
+hygiene `4b603a6`; whole-subplan merge grade READY WITH MINORS, 0 Critical/Important).
+
+- **Grant-aware dispatch door (D2b Option A, user-approved):** cycle ≥ 2 admitted ONLY on the
+  task's own unconsumed `repair_cycle` grant + unchanged `validate_attempt_cycle`; consumption
+  witness-first so both recorder legs (`record_task_call`/`record_attempt_result`) and idempotent
+  replay admit with the grant spent EXACTLY once; spend-once refusals pinned (second task, spent
+  grant, foreign UNSPENT grant). Fabrication-first `cycle_grant_invalid` byte-identical. Truthful
+  door prose `no unconsumed repair-cycle grant names that cycle for this task` — the journeys J11
+  prose-move is the ONE relocated assertion in the whole 8-commit range (verified: exactly one
+  removed `assert` line), refusal CODE `cycle_grant_unavailable` kept.
+- **Admission exactly once (16A):** `admit_task_successor` revalidates queued-same-task-same-session
+  successor + outbox intent; NON-mutating except the idempotent FLAT `ExecutionConfigV6` pin via the
+  maintained `decode_execution_config` (claim-path decodability reproduced); NULL-honest choice;
+  `policy_change_before_claim` on moved/unreadable pin; both crash orders converge to ONE successor.
+- **Reconciler (16C):** live-owner equality BEFORE any write (pre-fix Important reproduced then fixed
+  — refused authority flushes NOTHING); cursor swap advances the accepted-head trio to
+  `task-resume:<decision_id>` naming the successor cursor; origin pinned (status/counters/updated_at);
+  receipt persisted BEFORE head; replay returns EQUAL cursor. **P6 durable `expired` write CLOSED M7:**
+  authority-bearing `state='expired'` on past-expiry OPEN rows (legacy CHECK, no widening), `_request_view`
+  truthful, apply-side lazy 410 `request_expired` unchanged AND write-free (pinned before/after).
+- **Disposition + eligibility (16D):** RESOLVED stop/expiry settles to END via deterministic
+  `task-wait-to-end:{task}` receipt under persisted live authority — settle gated to NON-TERMINAL parked
+  runs exactly once, zero inference/tool work, capacity already released, `active_ms`/`consumed`/fence/
+  counters unmoved; STILL-OPEN refuses (`policy_change_before_claim`, writes nothing) and the MAINTAINED
+  entry refuses new-input invoke (`execution_interrupted` verbatim safe message, zero provider requests);
+  `repeat_step` requires quiescence, skip never verified-success; P7 structural episode pin (successor
+  dispatches remaining SAME-task work, `consumed` byte-uncharged, no second block). `durable_task_wait`
+  vocabulary un-widened; delivery hook hunk-scoped (RESOLVED ACKs `task_wait`, OPEN stays `task_wait_incomplete`).
+- **PG qualification:** credential-free 3 skipped; on `openship-sdd-pg` :55432 **3/0** (fresh chain to
+  `planning046`, populated grant-bearing decision + successor + crash re-admission + cursor swap on PG rows;
+  password runtime-substitution only, credential grep 0 at every head).
+- **Lane chain:** 2,760 → 2,763 (16A+3) → 2,766 (fix+3) → 2,770 (16B+4) → 2,773 (fix+3) → 2,779 (16C+6)
+  → **2,784/2/0 at `70bb618`** (16D+5), all new tests accounted. Contention-flake note: at `c750614` the
+  canonical 8-shard lane deterministically tripped the pre-existing gateway capacity-wait test's 1s wall-clock
+  (rebalance exposure; single-process/4-shard green); attributed by experiment and retired by the USER-CONSENTED
+  hygiene `4b603a6` (deadline 1s→3s, property retry-after-release→success unchanged; 8/8 heavy copies green),
+  canonical lane green at `4b603a6` and at `70bb618`.
+- **Carried OPEN after Task 16 (recorded, NOT closure):** durable hard-cap carrier → Task 18; public schema-2
+  projections → 17A (incl. truthful `expired` projection surfaced here); chat presentation → 17B; bootstrap/retain/restore
+  → 18; cross-run multi-run continuation journeys → Task 19 (own lane); service lanes → authorization; plus merge-grade
+  pointers MIN-1 (delivery-hook `one_or_none` vs multiplicity → 17A), MIN-2 (owner-guard symmetry → 17A), MIN-3 (origin-config
+  decode mapping → 18), MIN-4 (P7 behavioral strengthen — later pass), MIN-5 (cosmetic comment/wording — documentation-only).
