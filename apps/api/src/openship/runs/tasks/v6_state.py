@@ -148,18 +148,27 @@ def validate_attempt_cycle(
     total_attempts: int,
     grant_id: UUID | None,
 ) -> None:
-    """Reject attempts outside their pinned cycle and ungranted repair cycles."""
+    """Reject attempts outside their pinned cycle and ungranted repair cycles.
+
+    The initial cycle still refuses any grant reference (fabricated grant), and a
+    non-initial cycle with no grant named stays refused with the pinned
+    ``cycle_grant_unavailable`` prose: that leg is blocker 5's observation and the
+    journeys pin keeps it. A non-initial cycle that DOES name a grant is admitted
+    by this authority: naming is the durable ledger's job, so the decision
+    surface (``apply_task_decision_v2``) matches the id against an unconsumed
+    ``TaskGrantRecord`` for the command's task and cycle and marks it consumed.
+    """
     if cycle_ordinal < 1 or total_attempts < 1 or attempt_ordinal < 1:
         raise TaskCycleError("attempt and cycle values must be positive")
-    if cycle_ordinal > 1:
-        raise TaskCycleError(
-            "cycle_grant_unavailable",
-            "repair-cycle grant authority is not implemented; non-initial cycles are refused",
-        )
-    if grant_id is not None:
+    if cycle_ordinal == 1 and grant_id is not None:
         raise TaskCycleError(
             "cycle_grant_invalid",
             "the initial cycle cannot carry a fabricated grant reference",
+        )
+    if cycle_ordinal > 1 and grant_id is None:
+        raise TaskCycleError(
+            "cycle_grant_unavailable",
+            "repair-cycle grant authority is not implemented; non-initial cycles are refused",
         )
     first_ordinal = (cycle_ordinal - 1) * total_attempts + 1
     last_ordinal = cycle_ordinal * total_attempts

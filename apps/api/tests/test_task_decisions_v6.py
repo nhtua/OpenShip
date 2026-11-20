@@ -6,6 +6,14 @@ covers the task's pinned ledger (session/epoch, origin, revision, evidence,
 usage/reservations, limiting dimensions, the exact proposed grants, hard
 caps, expiry), so a changed ledger moves it. Allocation consumes nothing:
 no grant row and no allowance revision bump.
+
+The Task 15C legs consume a bound request atomically: grants are minted
+server-side from the task's pinned base (linear growth, no client numeric),
+the allowance revision bumps while ``usage``/``consumed`` never move, the
+repair grant unlocks its own cycle once through ``validate_attempt_cycle``
+plus the durable grant ledger, replays return the one committed result, and
+expired/capped/stale bindings and foreign scopes refuse with the ledger
+untouched.
 """
 
 from __future__ import annotations
@@ -13,16 +21,23 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
+
+import pytest
 
 from src.openship.auth.models import User
 from src.openship.capabilities.contracts import SHA256_PATTERN
 from src.openship.chat.models import Conversation
 from src.openship.runs.models import Run
 from src.openship.runs.sessions.models import ConversationSession
-from src.openship.runs.tasks.allowances import TaskAllowanceRecord
+from src.openship.runs.tasks.allowances import (
+    TaskAllowanceRecord,
+    allowance_snapshot,
+)
 from src.openship.runs.tasks.contracts import TaskContext
 from src.openship.runs.tasks.models import (
+    TaskDecisionCommandRecord,
     TaskDecisionRecord,
     TaskGrantRecord,
     TaskRecord,
@@ -30,8 +45,19 @@ from src.openship.runs.tasks.models import (
 from src.openship.runs.tasks.v6_contracts import (
     ConversationEpisodeLimits,
     ExecutionConfigV6,
+    TaskDecisionCommandV2,
 )
-from src.openship.runs.tasks.v6_decisions import prepare_continuation_request
+from src.openship.runs.tasks.v6_decisions import (
+    TaskDecisionError,
+    apply_task_decision_v2,
+    consume_repair_cycle_grant,
+    prepare_continuation_request,
+)
+from src.openship.runs.tasks.v6_state import (
+    TaskCycleError,
+    create_initial_repair_cycle,
+    validate_attempt_cycle,
+)
 from src.openship.sandboxes.profile_schema import ProfileCatalog, catalog_digest
 from src.openship.workspace.models import Project
 from tests.conftest import TestSessionLocal
@@ -225,3 +251,718 @@ def test_request_digest_covers_grants_and_hard_caps():
             assert carried["proposed_grants"] == {"execution_continuation": increments}
             digests.append(request.expected_digest)
     assert len(set(digests)) == 4
+
+
+def _command(
+    db,
+    task: TaskRecord,
+    *,
+    request_id: uuid.UUID,
+    expected_digest: str,
+    action: str,
+    allowance_revision: int = 1,
+    answer: str | None = None,
+    client_request_id: uuid.UUID | None = None,
+    epoch: int = 1,
+    originating_run_id: uuid.UUID | None = None,
+) -> TaskDecisionCommandV2:
+    """One v6 command bound to the seeded lane's persisted identity."""
+    origin = db.get(Run, task.run_id)
+    return TaskDecisionCommandV2(
+        schema_version=2,
+        client_request_id=client_request_id or uuid.uuid4(),
+        request_id=request_id,
+        session_id=origin.session_id,
+        epoch=epoch,
+        task_id=task.id,
+        originating_run_id=originating_run_id or task.run_id,
+        plan_revision=int(task.current_revision),
+        expected_digest=expected_digest,
+        allowance_revision=allowance_revision,
+        action=action,
+        answer=answer,
+    )
+
+
+def _displayed_command(db, task, request, action, **overrides) -> TaskDecisionCommandV2:
+    """One command that restates an already-allocated request exactly."""
+    return _command(
+        db,
+        task,
+        request_id=request.request_id,
+        expected_digest=request.expected_digest,
+        action=action,
+        **overrides,
+    )
+
+
+def test_continue_limits_grow_linearly():
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        first = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(db, task, request, "continue_execution"),
+            now=now,
+        )
+        db.commit()
+        # The second continuation arrives with no request displayed: apply
+        # allocates it through the maintained door, so the digest cannot drift.
+        second = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_command(
+                db,
+                task,
+                request_id=uuid.uuid4(),
+                expected_digest="0" * 64,
+                action="continue_execution",
+                allowance_revision=2,
+            ),
+            now=now,
+        )
+        db.commit()
+        grants = db.query(TaskGrantRecord).filter_by(task_id=task.id).all()
+        assert len(grants) == 2
+        pinned = {"model_turns": 128, "generation_attempts": 256}
+        effective = dict(pinned)
+        observed = {"model_turns": [128], "generation_attempts": [256]}
+        for grant in sorted(grants, key=lambda row: row.allowance_revision):
+            increments = json.loads(grant.increments_json)
+            assert increments == pinned
+            for dimension, increment in increments.items():
+                effective[dimension] += increment
+                observed[dimension].append(effective[dimension])
+        assert observed["model_turns"] == [128, 256, 384]
+        assert observed["generation_attempts"] == [256, 512, 768]
+        assert first.grant_id != second.grant_id
+        assert (first.allowance_revision, second.allowance_revision) == (2, 3)
+        allowance = db.get(TaskAllowanceRecord, task.id)
+        assert allowance.revision == 3
+        # Grants raise the pinned ceiling; they never move the accounting.
+        assert allowance.count == 1
+        assert json.loads(allowance.consumed_json) == {}
+        assert json.loads(allowance.usage_json) == {}
+        assert json.loads(allowance.reserved_json) == {}
+
+
+def test_general_continue_does_not_grant_repairs():
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(db, task, request, "continue_execution"),
+            now=now,
+        )
+        db.commit()
+        assert [
+            row.kind for row in db.query(TaskGrantRecord).filter_by(task_id=task.id).all()
+        ] == ["execution_continuation"]
+        assert (
+            db.query(TaskGrantRecord).filter_by(task_id=task.id, kind="repair_cycle").count()
+            == 0
+        )
+        # An exhausted cycle stays exhausted: with no repair grant the cycle
+        # authority still refuses a non-initial cycle that names no grant.
+        with pytest.raises(TaskCycleError) as exhausted:
+            validate_attempt_cycle(
+                attempt_ordinal=4, cycle_ordinal=2, total_attempts=3, grant_id=None
+            )
+        assert exhausted.value.code == "cycle_grant_unavailable"
+        with pytest.raises(TaskDecisionError) as ledger:
+            consume_repair_cycle_grant(
+                db, task_id=task.id, cycle_ordinal=2, grant_id=None, now=now
+            )
+        assert ledger.value.code == "cycle_grant_unavailable"
+
+
+def test_combined_request_displays_and_grants_both():
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        cycle = create_initial_repair_cycle(db, task=task)
+        db.commit()
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="combined_continuation",
+            now=now,
+        )
+        db.commit()
+        result = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(
+                db, task, request, "continue_and_repair", allowance_revision=1
+            ),
+            now=now,
+        )
+        db.commit()
+        grants = db.query(TaskGrantRecord).filter_by(task_id=task.id).all()
+        assert len(grants) == 2
+        by_kind = {row.kind: row for row in grants}
+        assert set(by_kind) == {"execution_continuation", "repair_cycle"}
+        assert by_kind["execution_continuation"].cycle_ordinal is None
+        assert by_kind["repair_cycle"].cycle_ordinal == cycle.ordinal + 1
+        assert {row.decision_id for row in grants} == {by_kind["repair_cycle"].decision_id}
+        assert all(row.state == "open" for row in grants)
+        # P2 note: the result names the continuation grant; the repair grant is
+        # read from the grant ledger through the task.
+        assert result.grant_id == by_kind["execution_continuation"].id
+        assert result.resuming_run_id is None
+        assert result.allowance_revision == 3
+        assert db.get(TaskGrantRecord, by_kind["repair_cycle"].id).cycle_ordinal == 2
+
+
+def test_guidance_alone_creates_no_run_or_grant():
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        status_before = task.status
+        result = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(
+                db,
+                task,
+                request,
+                "provide_guidance",
+                answer="warm the oven first",
+            ),
+            now=now,
+        )
+        db.commit()
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 0
+        assert result.grant_id is None
+        assert result.resuming_run_id is None
+        assert result.allowance_revision == 1
+        assert (
+            db.query(Run).filter(Run.conversation_id == task.conversation_id).count() == 1
+        )
+        assert (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id, state="open")
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .count()
+            == 0
+        )
+        decision = (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id, request_id=request.request_id)
+            .one()
+        )
+        # The durable CHECK has no ``consumed`` name, so consumption records the
+        # legacy ``confirmed`` state and the contract projects it as consumed.
+        assert decision.state == "confirmed"
+        assert decision.actor_id == task.initiator_id
+        commands = db.query(TaskDecisionCommandRecord).filter_by(task_id=task.id).all()
+        assert len(commands) == 1
+        assert commands[0].action == "provide_guidance"
+        assert commands[0].answer == "warm the oven first"
+        assert task.status == status_before
+
+
+def test_replay_consumed_and_expired_request_refuses_new_command():
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        opened = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=opened,
+        )
+        db.commit()
+        command = _displayed_command(db, task, request, "continue_execution")
+        first = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=command,
+            now=opened,
+        )
+        db.commit()
+        # Same client id: the one committed grant comes back, the request is
+        # not consumed twice and nothing grants again.
+        same_client = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=command,
+            now=opened,
+        )
+        assert same_client.grant_id == first.grant_id
+        assert same_client.allowance_revision == first.allowance_revision
+        # A different client id replaying the same consumed request and command
+        # payload is the same committed command, even after the ledger moved.
+        replayed = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(
+                db,
+                task,
+                request,
+                "continue_execution",
+                client_request_id=uuid.uuid4(),
+            ),
+            now=opened,
+        )
+        assert replayed.grant_id == first.grant_id
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
+        assert db.get(TaskAllowanceRecord, task.id).revision == 2
+        # Review Focus 2: consumed-and-expired, replayed by a NEW command, so
+        # the 410 refusals come before the id-conflict refusal.
+        later = datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
+        with pytest.raises(TaskDecisionError) as expired:
+            apply_task_decision_v2(
+                db,
+                principal_id=task.initiator_id,
+                task_id=task.id,
+                command=_displayed_command(
+                    db,
+                    task,
+                    request,
+                    "authorize_repair_cycle",
+                    allowance_revision=2,
+                ),
+                now=later,
+            )
+        assert expired.value.code == "request_expired"
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
+        assert db.get(TaskAllowanceRecord, task.id).revision == 2
+        # The committed command is still replayable after expiry and cannot
+        # grant again.
+        after_expiry = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(
+                db,
+                task,
+                request,
+                "continue_execution",
+                client_request_id=uuid.uuid4(),
+            ),
+            now=later,
+        )
+        assert after_expiry.grant_id == first.grant_id
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
+
+
+def test_narrowed_hard_cap_refuses_grant_without_moving_counters(monkeypatch):
+    maintained = allowance_snapshot
+    pinned_caps = {"output_tokens": 4000, "model_turns": 192}
+
+    def narrowed(db, *, task_id, run):
+        # The fixture route for caps: the ledger pins a ceiling below the next
+        # grant's increment (spec P6). Nothing in config changes.
+        return replace(maintained(db, task_id=task_id, run=run), hard_caps=dict(pinned_caps))
+
+    monkeypatch.setattr("src.openship.runs.tasks.v6_decisions.allowance_snapshot", narrowed)
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        first = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(db, task, request, "continue_execution"),
+            now=now,
+        )
+        db.commit()
+        assert first.grant_id is not None
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
+        # The cap was narrowed between the request opening and the next apply:
+        # the next pinned increment would cross it, so that grant is disabled.
+        again = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        with pytest.raises(TaskDecisionError) as capped:
+            apply_task_decision_v2(
+                db,
+                principal_id=task.initiator_id,
+                task_id=task.id,
+                command=_displayed_command(
+                    db, task, again, "continue_execution", allowance_revision=2
+                ),
+                now=now,
+            )
+        assert capped.value.code == "grant_hard_cap"
+        assert "model_turns" in str(capped.value)
+        db.rollback()
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
+        allowance = db.get(TaskAllowanceRecord, task.id)
+        assert allowance.revision == 2
+        assert allowance.count == 1
+        assert json.loads(allowance.consumed_json) == {}
+        assert json.loads(allowance.usage_json) == {}
+
+
+def test_command_binding_epoch_and_origin_must_match():
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        foreign = Run(
+            conversation_id=task.conversation_id,
+            project_id=task.project_id,
+            status="completed",
+            kind="chat",
+            graph_version=6,
+        )
+        db.add(foreign)
+        db.flush()
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        with pytest.raises(TaskDecisionError) as stale_epoch:
+            apply_task_decision_v2(
+                db,
+                principal_id=task.initiator_id,
+                task_id=task.id,
+                command=_displayed_command(
+                    db, task, request, "continue_execution", epoch=2
+                ),
+                now=now,
+            )
+        assert stale_epoch.value.code == "command_binding_mismatch"
+        with pytest.raises(TaskDecisionError) as foreign_origin:
+            apply_task_decision_v2(
+                db,
+                principal_id=task.initiator_id,
+                task_id=task.id,
+                command=_displayed_command(
+                    db,
+                    task,
+                    request,
+                    "continue_execution",
+                    originating_run_id=foreign.id,
+                ),
+                now=now,
+            )
+        assert foreign_origin.value.code == "scope_mismatch"
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 0
+        assert db.get(TaskAllowanceRecord, task.id).revision == 1
+        assert (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id, state="open")
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .count()
+            == 1
+        )
+
+
+def test_grant_uniques_pin_one_grant_per_decision_and_cycle():
+    table = TaskGrantRecord.__table__
+    triples = {
+        constraint.name: tuple(column.key for column in constraint.columns)
+        for constraint in table.constraints
+        if constraint.name == "uq_task_grants_task_decision_kind"
+    }
+    assert triples == {"uq_task_grants_task_decision_kind": ("task_id", "decision_id", "kind")}
+    guarded = next(index for index in table.indexes if index.name == "uq_task_grants_repair_cycle")
+    assert guarded.unique is True
+    assert [column.key for column in guarded.columns] == ["task_id", "cycle_ordinal"]
+    for dialect in ("sqlite", "postgresql"):
+        assert str(guarded.dialect_options[dialect]["where"]) == (
+            "kind = 'repair_cycle' AND cycle_ordinal IS NOT NULL"
+        )
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        first = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(db, task, request, "continue_execution"),
+            now=now,
+        )
+        db.commit()
+        # The triple is load-bearing here: a second continue grant under the
+        # SAME decision would collide, so the replay with a fresh client id
+        # must return the committed grant instead of minting one.
+        replay = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(
+                db,
+                task,
+                request,
+                "continue_execution",
+                client_request_id=uuid.uuid4(),
+            ),
+            now=now,
+        )
+        assert replay.grant_id == first.grant_id
+        assert (
+            db.query(TaskGrantRecord)
+            .filter_by(task_id=task.id, kind="execution_continuation")
+            .count()
+            == 1
+        )
+
+
+def test_initial_cycle_grant_fabrication_and_pinned_refusal_stay_refused():
+    # Blocker 5's pinned leg and the initial-cycle fabrication stay refused:
+    # grants only add an admitted path for cycles at or above two.
+    with pytest.raises(TaskCycleError) as pinned:
+        validate_attempt_cycle(
+            attempt_ordinal=1, cycle_ordinal=2, total_attempts=3, grant_id=None
+        )
+    assert pinned.value.code == "cycle_grant_unavailable"
+    assert "grant authority is not implemented" in str(pinned.value)
+    with pytest.raises(TaskCycleError, match="fabricated grant reference"):
+        validate_attempt_cycle(
+            attempt_ordinal=1,
+            cycle_ordinal=1,
+            total_attempts=3,
+            grant_id=uuid.uuid4(),
+        )
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        create_initial_repair_cycle(db, task=task)
+        db.commit()
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="combined_continuation",
+            now=now,
+        )
+        db.commit()
+        apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(
+                db, task, request, "continue_and_repair", allowance_revision=1
+            ),
+            now=now,
+        )
+        db.commit()
+        grants = db.query(TaskGrantRecord).filter_by(task_id=task.id).all()
+        assert [row.kind for row in grants] == [
+            "execution_continuation",
+            "repair_cycle",
+        ]
+        # The ledger door keeps the same order: an initial-cycle grant
+        # reference refuses before any grant match, and it consumes nothing.
+        with pytest.raises(TaskDecisionError, match="fabricated grant reference") as fabricated:
+            consume_repair_cycle_grant(
+                db, task_id=task.id, cycle_ordinal=1, grant_id=uuid.uuid4(), now=now
+            )
+        assert fabricated.value.code == "cycle_grant_invalid"
+        assert all(row.state == "open" for row in grants)
+
+
+def test_repair_grant_unlocks_only_its_own_cycle_once():
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        cycle = create_initial_repair_cycle(db, task=task)
+        db.commit()
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="repair_cycle",
+            now=now,
+        )
+        db.commit()
+        result = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(
+                db, task, request, "authorize_repair_cycle", allowance_revision=1
+            ),
+            now=now,
+        )
+        db.commit()
+        grants = db.query(TaskGrantRecord).filter_by(task_id=task.id).all()
+        assert [row.kind for row in grants] == ["repair_cycle"]
+        grant = grants[0]
+        assert grant.cycle_ordinal == cycle.ordinal + 1
+        assert result.grant_id == grant.id
+        claimed = consume_repair_cycle_grant(
+            db,
+            task_id=task.id,
+            cycle_ordinal=grant.cycle_ordinal,
+            grant_id=grant.id,
+            now=now,
+        )
+        db.commit()
+        assert claimed.id == grant.id
+        assert claimed.state == "consumed"
+        assert claimed.consumed_at is not None
+        # A second attempt of that cycle finds the grant consumed: the grant
+        # unlocks exactly one first attempt.
+        with pytest.raises(TaskDecisionError) as claimed_once:
+            consume_repair_cycle_grant(
+                db,
+                task_id=task.id,
+                cycle_ordinal=grant.cycle_ordinal,
+                grant_id=grant.id,
+                attempt_ordinal=(grant.cycle_ordinal - 1) * int(cycle.total_attempts) + 2,
+                now=now,
+            )
+        assert claimed_once.value.code == "cycle_grant_unavailable"
+        # A later cycle's attempt is not unlocked by THIS cycle's grant.
+        later_attempt = int(cycle.total_attempts) * 2 + 1
+        with pytest.raises(TaskDecisionError) as other_cycle:
+            consume_repair_cycle_grant(
+                db,
+                task_id=task.id,
+                cycle_ordinal=grant.cycle_ordinal + 1,
+                grant_id=grant.id,
+                attempt_ordinal=later_attempt,
+                now=now,
+            )
+        assert other_cycle.value.code == "cycle_grant_unavailable"
+
+
+def test_stale_evidence_and_moved_revision_refuse_without_granting():
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        command = _displayed_command(db, task, request, "continue_execution")
+        # Evidence published after the request opened moves the ledger the
+        # request was allocated against, so the request is stale (409).
+        task.accepted_evidence_json = json.dumps([str(uuid.uuid4())])
+        db.commit()
+        with pytest.raises(TaskDecisionError) as moved:
+            apply_task_decision_v2(
+                db,
+                principal_id=task.initiator_id,
+                task_id=task.id,
+                command=command,
+                now=now,
+            )
+        assert moved.value.code == "stale_evidence"
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 0
+        assert db.get(TaskAllowanceRecord, task.id).revision == 1
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(db, task, request, "continue_execution"),
+            now=now,
+        )
+        db.commit()
+        # A NEW command naming the consumed request conflicts: grants come once
+        # per request, and the committed command keeps its own replay identity.
+        with pytest.raises(TaskDecisionError) as consumed_again:
+            apply_task_decision_v2(
+                db,
+                principal_id=task.initiator_id,
+                task_id=task.id,
+                command=_displayed_command(
+                    db, task, request, "authorize_repair_cycle", allowance_revision=2
+                ),
+                now=now,
+            )
+        assert consumed_again.value.code == "command_conflict"
+        # The next continuation is a NEW request; a command pinned to an
+        # allowance revision the ledger no longer carries refuses stale.
+        second = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        with pytest.raises(TaskDecisionError) as stale_pin:
+            apply_task_decision_v2(
+                db,
+                principal_id=task.initiator_id,
+                task_id=task.id,
+                command=_displayed_command(
+                    db, task, second, "continue_execution", allowance_revision=1
+                ),
+                now=now,
+            )
+        assert stale_pin.value.code == "revision_stale"
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
+        assert db.get(TaskAllowanceRecord, task.id).revision == 2

@@ -6,6 +6,7 @@ import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 
@@ -27,6 +28,10 @@ from src.openship.runs.tasks.models import (
     TaskRecord,
     TaskRepairCycle,
     TaskStepAttempt,
+)
+from src.openship.runs.tasks.v6_decisions import (
+    TaskDecisionError,
+    consume_repair_cycle_grant,
 )
 from src.openship.runs.tasks.v6_state import (
     TaskCycleError,
@@ -182,13 +187,9 @@ def test_v6_attempt_four_requires_new_cycle():
         validate_attempt_cycle(
             attempt_ordinal=4, cycle_ordinal=2, total_attempts=3, grant_id=None
         )
-    with pytest.raises(TaskCycleError, match="grant authority is not implemented"):
-        validate_attempt_cycle(
-            attempt_ordinal=4,
-            cycle_ordinal=2,
-            total_attempts=3,
-            grant_id=uuid.uuid4(),
-        )
+    # Task 15C closes this seam: naming a grant is what the cycle authority
+    # admits (spec P3), so the "grant authority is not implemented" refusal for
+    # an ungranted non-initial cycle moves to the durable ledger door below.
     with TestSessionLocal() as db:
         user, _, _, run, task = _identity(db)
         operation = _operation(db, run, user)
@@ -220,6 +221,23 @@ def test_v6_attempt_four_requires_new_cycle():
             )
         )
         db.commit()
+
+        # The moved pin: the authority admits the grant-bearing shape (15C P3),
+        # and the durable ledger door keeps the refusal for a cycle no grant
+        # names, so an attempt still cannot open an ungranted repair cycle.
+        validate_attempt_cycle(
+            attempt_ordinal=4, cycle_ordinal=2, total_attempts=3, grant_id=uuid.uuid4()
+        )
+        with pytest.raises(TaskDecisionError, match="no unconsumed repair-cycle grant") as ungranted:
+            consume_repair_cycle_grant(
+                db,
+                task_id=task.id,
+                cycle_ordinal=2,
+                grant_id=uuid.uuid4(),
+                attempt_ordinal=4,
+                now=datetime(2026, 11, 20, 12, 0, tzinfo=UTC),
+            )
+        assert ungranted.value.code == "cycle_grant_unavailable"
 
 
 def test_multiple_attempts_per_cycle_use_task_step_global_ordinal():
