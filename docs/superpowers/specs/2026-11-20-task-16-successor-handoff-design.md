@@ -1,7 +1,7 @@
 ---
 type: design-spec
 summary: Task 16 successor handoff — admit the Task-15-recorded successor, grant-aware dispatch door, session-resume cursor reconciliation, wait-to-END disposition.
-status: proposal (awaiting user approval)
+status: approved (D2a + D2b Option A user-approved 2026-11-20)
 date: 2026-11-20
 ---
 
@@ -14,7 +14,7 @@ Task 15 left OPEN, by design: `runs/tasks/state.py`'s dispatch door refuses ALL 
 ## D2 — Decisions Owed From The User (proposed; approve or amend)
 
 - **D2a: Task 16 lands NO new Alembic revision.** Every durable carrier Task 16 needs already exists: 046's `resuming_run_id` + grant ledger + decision/command tables; `SessionCheckpointReceipt` (wait cursor/checkpoint persistence); `Run`/`RunJob` + command outbox (Task 15's recorded successor); queue claim/fence machinery. The policy pin lifted for blocker 6 (D1) allowed 046 ONLY — a 047-class is not needed here and is not reserved in the parent's migration table. Propose: head stays `planning046` (46 revisions) through Task 16.
-- **D2b: the dispatch-door widening and its prose-pin relocation are authorized in Task 16.** `runs/tasks/state.py` becomes grant-aware (the "cycle-grant authority at the dispatch door" carried OPEN since blocker 5). Honest consequence: the door's refusal prose "repair-cycle grant authority is not implemented" and the J11 journeys prose pin must MOVE — the security property re-pins honestly (forged/unmatched grants still refused, now with truthful reason prose), following the precedent of 15C's relocated BASE pin. If the user wants the legacy prose preserved byte-for-byte, the door CANNOT become grant-aware — the two are logically incompatible; propose the relocation.
+- **D2b: the dispatch-door widening and its prose-pin relocation are AUTHORIZED — user approved Option A 2026-11-20.** `runs/tasks/state.py` becomes grant-aware (the "cycle-grant authority at the dispatch door" carried OPEN since blocker 5). Consequence ACCEPTED: the door's refusal prose "repair-cycle grant authority is not implemented" and the journeys J11 prose-match move to truthful reason prose in one recorded, honest edit (precedent: 15C's relocated BASE pin); the refusal CODES (`cycle_grant_unavailable` unmatched / `cycle_grant_invalid` cycle-1 fabrication) stay enforced, the ledger-door pin (`test_task_decisions_v6.py` direct `validate_attempt_cycle` call) stays byte-green because 16 never re-edits `validate_attempt_cycle`. Option B (keep the lying prose) and Option C (never widen — grants stay dead weight) were both rejected.
 
 ## P1–P7 — Proposals
 
