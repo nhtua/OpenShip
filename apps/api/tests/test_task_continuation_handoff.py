@@ -1177,13 +1177,19 @@ def test_reconcile_refuses_a_stale_owner_token():
         session = db.get(ConversationSession, successor.session_id)
         origin = db.get(Run, task.run_id)
         stale = SessionOwner(session.id, session.epoch, origin.id, 1)
+        pinned_before = db.get(Run, successor.id).execution_configuration
         with pytest.raises(TaskDecisionError) as refused:
             reconcile_session_resume(db, owner=stale, decision_id=decision_id)
         assert refused.value.code == "scope_mismatch"
-        # The refusal wrote nothing on the session side: no receipt, no head
-        # move, and the lane keeps its recorded shape.
+        # The refusal wrote NOTHING on the session side AND left the
+        # successor's pinned configuration byte-unchanged: authority is
+        # checked before admission, so no config pin flushes either (a NULL
+        # "not recorded" would stay NULL, this pinned payload stays pinned).
         session = db.get(ConversationSession, successor.session_id)
+        assert db.get(Run, successor.id).execution_configuration == pinned_before
         assert session.accepted_head_id is None
+        assert session.accepted_checkpoint_id is None
+        assert session.accepted_checkpoint_digest is None
         assert (
             db.query(SessionCheckpointReceipt)
             .filter(SessionCheckpointReceipt.session_id == session.id)
@@ -1200,11 +1206,17 @@ def test_reconcile_refuses_a_forged_owner_token():
         _task, decision_id, successor = _seed_reconciled_handoff(db)
         session = db.get(ConversationSession, successor.session_id)
         forged = SessionOwner(session.id, session.epoch, uuid.uuid4(), 7)
+        pinned_before = db.get(Run, successor.id).execution_configuration
         with pytest.raises(TaskDecisionError) as refused:
             reconcile_session_resume(db, owner=forged, decision_id=decision_id)
         assert refused.value.code == "scope_mismatch"
+        # Nothing flushed on the session side and the successor's pinned
+        # configuration is byte-unchanged after the refused call.
         session = db.get(ConversationSession, successor.session_id)
+        assert db.get(Run, successor.id).execution_configuration == pinned_before
         assert session.accepted_head_id is None
+        assert session.accepted_checkpoint_id is None
+        assert session.accepted_checkpoint_digest is None
         assert (
             db.query(SessionCheckpointReceipt)
             .filter(SessionCheckpointReceipt.session_id == session.id)

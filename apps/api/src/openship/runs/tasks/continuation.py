@@ -213,14 +213,15 @@ def reconcile_session_resume(
     (a) The decision must name a settled pair: its origin run already reads a
     TERMINAL status (an unsettled origin has no finalized cursor to replace -
     reconciliation names no successor at this moment yet, the pinned
-    ``successor_missing`` vocabulary), and the recorded successor passes
-    16A's admission in full (membership, bindings and the idempotent pin
-    delegate to it rather than restating it). (b) Authority is live: the
-    injected owner token must EQUAL the freshly-read persisted
-    ``(session, epoch, owner_run, owner_fence)`` - the maintained
-    ``acquire_session_owner`` identity rule - so a token from a moved lane
-    or a forged tuple refuses with ``scope_mismatch`` and NOTHING is
-    written. Then P4 first, P6 alongside: an OPEN schema-2 request of the
+    ``successor_missing`` vocabulary). (b) Authority is checked BEFORE
+    admission and BEFORE any write: the injected owner token must EQUAL the
+    freshly-read persisted ``(session, epoch, owner_run, owner_fence)`` - the
+    maintained ``acquire_session_owner`` identity rule - so a stale token
+    from a moved lane or a forged tuple refuses with ``scope_mismatch`` and
+    NOTHING is flushed (no config pin, no receipt, no head move). Only then
+    does the recorded successor pass 16A's admission in full (membership,
+    bindings and the idempotent pin delegate to it rather than restating it).
+    Then P4 first, P6 alongside: an OPEN schema-2 request of the
     task past wall-clock expiry gets the durable ``state='expired'`` write
     (the legacy ``ck_task_decisions_state`` CHECK already admits it - no
     widening - and the maintained ``_request_view`` then projects
@@ -258,12 +259,6 @@ def reconcile_session_resume(
             "the decision's origin has not settled terminal yet: no successor "
             "cursor can be adopted before the origin finalizes",
         )
-    successor = admit_task_successor(
-        db,
-        decision_id=decision_id,
-        task_id=task.id,
-        principal_id=decision.actor_id or task.initiator_id,
-    )
     session = db.get(ConversationSession, origin.session_id)
     if session is None:
         raise TaskDecisionError(
@@ -281,6 +276,15 @@ def reconcile_session_resume(
             "scope_mismatch",
             "the injected owner is not the live session authority at its current fence",
         )
+    # Authority first (I1): nothing - not even 16A's idempotent config pin -
+    # is flushed until the injected owner EQUALS the freshly-read live
+    # authority, so a stale or forged token refuses with a clean lane.
+    successor = admit_task_successor(
+        db,
+        decision_id=decision_id,
+        task_id=task.id,
+        principal_id=decision.actor_id or task.initiator_id,
+    )
 
     open_request = (
         db.query(TaskDecisionRecord)
@@ -315,15 +319,34 @@ def reconcile_session_resume(
     )
     checkpoint_id = f"task-resume:{decision_id}"
     checkpoint_digest = canonical_digest(wait_cursor.model_dump(mode="json"))
-    prior = (
+    # The durable UNIQUE key of a receipt is (session, parent, checkpoint_id,
+    # write_digest) (039 uq_session_checkpoint_receipt_identity), so the
+    # (session, checkpoint_id, '') triple alone is NOT unique: the prior read
+    # is an ALL read so a second recorded wait-cursor receipt for this
+    # deterministic checkpoint_id cannot raise MultipleResultsFound. Several
+    # priors disagree about the parent chain - a durable ledger collision
+    # carried by the pinned policy code, never an unclassified escape. That
+    # multiplicity stays unpinned in tests on record: honest seeding would
+    # need the session head moved to another accepted checkpoint BETWEEN the
+    # two writes and back, and no maintained door does that (this
+    # reconciler is the only head writer here and it moves exactly once onto
+    # this checkpoint_id; the checkpointer's put() lives on the PG-only
+    # saver surface the SQLite lane has not).
+    priors = (
         db.query(SessionCheckpointReceipt)
         .filter(
             SessionCheckpointReceipt.session_id == session.id,
             SessionCheckpointReceipt.checkpoint_id == checkpoint_id,
             SessionCheckpointReceipt.write_digest == "",
         )
-        .one_or_none()
+        .all()
     )
+    if len(priors) > 1:
+        raise TaskDecisionError(
+            "policy_change_before_claim",
+            "the ledger already records several wait-cursor receipts for this decision's checkpoint",
+        )
+    prior = priors[0] if priors else None
     if prior is not None and prior.checkpoint_digest != checkpoint_digest:
         raise TaskDecisionError(
             "policy_change_before_claim",
