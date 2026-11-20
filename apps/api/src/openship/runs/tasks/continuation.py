@@ -27,21 +27,37 @@ code-bearing family of the decision surface (``TaskDecisionError`` from
 v6_decisions.py, the same TaskStateError-style shape) with the handoff
 codes the spec pins: ``successor_missing``, ``scope_mismatch``,
 ``successor_started``, ``successor_unbound``, ``successor_outbox_lost`` and
-``policy_change_before_claim``. The caller owns the commit boundary; the
-session-resume reconciler arrives with Task 16C.
+``policy_change_before_claim``. ``reconcile_session_resume`` lands here
+with Task 16C: the session-resume reconciler swaps the terminal origin's
+cursor for the successor's under live owner authority, persisting the
+wait cursor's ``SessionCheckpointReceipt`` (maintained encoding) BEFORE
+the swap finalizes the origin, and writes the durable ``expired`` state
+on past-expiry OPEN schema-2 requests. The caller owns the commit
+boundary.
 """
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from ...capabilities.contracts import decode_execution_config
+from ...capabilities.contracts import canonical_digest, decode_execution_config
 from ..models import Outbox, Run
-from ..sessions.models import ConversationSession
+from ..sessions.models import ConversationSession, SessionCheckpointReceipt
+from ..sessions.ownership import SessionOwner
+from ..sessions.state import ExecutionCursor
 from .models import TaskDecisionRecord, TaskRecord, TaskRunBinding
+from .state import TERMINAL_RUN_STATUSES
 from .v6_decisions import TaskDecisionError
+
+
+def _as_utc(value: datetime) -> datetime:
+    """One stamp as an aware UTC datetime (SQLite hands naive ones back)."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def admit_task_successor(
@@ -165,12 +181,15 @@ def admit_task_successor(
     else:
         try:
             recorded = decode_execution_config(successor.execution_configuration)
-        except ValueError as unreadable:
+        except (ValueError, TypeError) as unreadable:
             # Honest mapping: an unreadable or unsupported recorded policy is
             # indistinguishable, for the claim, from a superseded one - both
             # must block and dispatch nothing - so the maintained decode
             # failure carries the pinned policy code rather than an invented
-            # seventh code.
+            # seventh code. TypeError is the maintained decoder's fail-closed
+            # verdict on a valid-JSON payload that is not an object at all
+            # (_json_object in capabilities/contracts.py raises it): the same
+            # "nobody can support this policy" fact, folded in 16C.
             raise TaskDecisionError(
                 "policy_change_before_claim",
                 "the successor configuration is unreadable or unsupported",
@@ -181,3 +200,172 @@ def admit_task_successor(
                 "the lane configuration moved against the successor's pinned one",
             )
     return successor
+
+
+def reconcile_session_resume(
+    db: Session,
+    *,
+    owner: SessionOwner,
+    decision_id: UUID,
+) -> ExecutionCursor:
+    """Swap the terminal origin's cursor for the successor's, under live authority.
+
+    (a) The decision must name a settled pair: its origin run already reads a
+    TERMINAL status (an unsettled origin has no finalized cursor to replace -
+    reconciliation names no successor at this moment yet, the pinned
+    ``successor_missing`` vocabulary), and the recorded successor passes
+    16A's admission in full (membership, bindings and the idempotent pin
+    delegate to it rather than restating it). (b) Authority is live: the
+    injected owner token must EQUAL the freshly-read persisted
+    ``(session, epoch, owner_run, owner_fence)`` - the maintained
+    ``acquire_session_owner`` identity rule - so a token from a moved lane
+    or a forged tuple refuses with ``scope_mismatch`` and NOTHING is
+    written. Then P4 first, P6 alongside: an OPEN schema-2 request of the
+    task past wall-clock expiry gets the durable ``state='expired'`` write
+    (the legacy ``ck_task_decisions_state`` CHECK already admits it - no
+    widening - and the maintained ``_request_view`` then projects
+    ``expired`` truthfully, closing the M7 gap at this surface; the lazy
+    apply-side 410 refusal is untouched and never writes it). The wait
+    cursor's ``SessionCheckpointReceipt`` - maintained encoding: empty
+    ``write_digest``, payload digest in ``checkpoint_digest``, ``accepted_head_id``
+    naming the receipt, parent the accepted head - is persisted BEFORE the
+    cursor swap finalizes the origin, and the session's accepted head moves
+    onto the successor cursor. A crash between the checkpoint write and the
+    swap converges on replay: the recorded receipt governs, exactly one
+    lands, and the SAME successor cursor comes back. The origin itself never
+    reopens: its terminal status and attempt/fence/usage counters stay where
+    the handoff recorded them.
+    """
+    decision = db.get(TaskDecisionRecord, decision_id)
+    if decision is None or decision.schema_version != 2:
+        raise TaskDecisionError(
+            "successor_missing", "no v6 decision row carries that decision id"
+        )
+    task = db.get(TaskRecord, decision.task_id)
+    if task is None or task.graph_version != 6:
+        raise TaskDecisionError(
+            "scope_mismatch", "the decision's task is not a durable v6 task"
+        )
+    origin = db.get(Run, decision.run_id)
+    if origin is None:
+        raise TaskDecisionError(
+            "successor_unbound",
+            "the decision's terminal origin run is no longer recorded",
+        )
+    if origin.status not in TERMINAL_RUN_STATUSES:
+        raise TaskDecisionError(
+            "successor_missing",
+            "the decision's origin has not settled terminal yet: no successor "
+            "cursor can be adopted before the origin finalizes",
+        )
+    successor = admit_task_successor(
+        db,
+        decision_id=decision_id,
+        task_id=task.id,
+        principal_id=decision.actor_id or task.initiator_id,
+    )
+    session = db.get(ConversationSession, origin.session_id)
+    if session is None:
+        raise TaskDecisionError(
+            "successor_unbound", "the decision's session identity is no longer recorded"
+        )
+    if session.owner_run_id is None:
+        raise TaskDecisionError(
+            "scope_mismatch", "the session carries no live execution authority"
+        )
+    live_owner = SessionOwner(
+        session.id, session.epoch, session.owner_run_id, session.owner_fence
+    )
+    if owner != live_owner:
+        raise TaskDecisionError(
+            "scope_mismatch",
+            "the injected owner is not the live session authority at its current fence",
+        )
+
+    open_request = (
+        db.query(TaskDecisionRecord)
+        .filter_by(task_id=task.id, state="open")
+        .filter(TaskDecisionRecord.schema_version == 2)
+        .one_or_none()
+    )
+    if open_request is not None and _as_utc(open_request.expires_at) < datetime.now(
+        UTC
+    ):
+        # P6 closes the M7 gap: only authority-bearing reconciliation writes
+        # the durable expired state on a past-expiry OPEN row; apply's lazy
+        # 410 refusal (v6_decisions.py, byte-unchanged) refuses without
+        # touching the ledger, and this is the vocabulary's own word - the
+        # legacy CHECK already admits it.
+        open_request.state = "expired"
+        db.flush()
+
+    wait_cursor = ExecutionCursor(
+        run_id=origin.id,
+        task_id=task.id,
+        stage="wait",
+        stage_key=None,
+        decision_id=decision_id,
+    )
+    cursor = ExecutionCursor(
+        run_id=successor.id,
+        task_id=task.id,
+        stage="answer",
+        stage_key=None,
+        decision_id=decision_id,
+    )
+    checkpoint_id = f"task-resume:{decision_id}"
+    checkpoint_digest = canonical_digest(wait_cursor.model_dump(mode="json"))
+    prior = (
+        db.query(SessionCheckpointReceipt)
+        .filter(
+            SessionCheckpointReceipt.session_id == session.id,
+            SessionCheckpointReceipt.checkpoint_id == checkpoint_id,
+            SessionCheckpointReceipt.write_digest == "",
+        )
+        .one_or_none()
+    )
+    if prior is not None and prior.checkpoint_digest != checkpoint_digest:
+        raise TaskDecisionError(
+            "policy_change_before_claim",
+            "a wait-cursor checkpoint for this decision is already recorded with different content",
+        )
+    if session.accepted_checkpoint_id == checkpoint_id:
+        if prior is not None and session.accepted_head_id != prior.id:
+            raise TaskDecisionError(
+                "scope_mismatch",
+                "the accepted head does not name this decision's receipt",
+            )
+        # The swap already landed: idempotent replay of a reconciled lane.
+        return cursor
+    if (
+        prior is not None
+        and prior.parent_checkpoint_id != session.accepted_checkpoint_id
+    ):
+        raise TaskDecisionError(
+            "scope_mismatch",
+            "the session head moved away from the parent this wait cursor was recorded under",
+        )
+    if prior is None:
+        # P4, before the swap finalizes the origin: the wait cursor's
+        # checkpoint receipt rides the maintained encoding - replayed
+        # crashes find it already recorded instead of stacking a second one.
+        receipt = SessionCheckpointReceipt(
+            session_id=session.id,
+            parent_checkpoint_id=session.accepted_checkpoint_id,
+            checkpoint_id=checkpoint_id,
+            write_digest="",
+            checkpoint_digest=checkpoint_digest,
+        )
+        db.add(receipt)
+        db.flush()
+    else:
+        receipt = prior
+    # The cursor swap finalizes the origin's place: the session's accepted
+    # head now names the successor's cursor; the origin row itself is not
+    # touched - it stays terminal with its counters where they were.
+    session.accepted_head_id = receipt.id
+    session.accepted_checkpoint_id = checkpoint_id
+    session.accepted_checkpoint_digest = checkpoint_digest
+    session.updated_at = datetime.now(UTC)
+    db.flush()
+    return cursor

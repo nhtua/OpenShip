@@ -25,6 +25,23 @@ claim. The refusal table below pins the handoff codes the maintained
 decision family carries: missing (null and unknown-id), foreign
 (principal/task/decision/recorded-actor), started, unbound and outbox-lost
 each refuse with their own code.
+
+Task 16C adds the session-resume reconciler to this module:
+``reconcile_session_resume`` names only a decision whose TERMINAL origin's
+recorded successor passes 16A's admission (an unsettled origin has no pair
+to reconcile yet), demands the injected ``SessionOwner`` EQUAL a freshly-read
+live ``(session, epoch, owner_run, owner_fence)`` authority - a stale token
+from a moved lane or a forged tuple refuses and writes nothing - and only
+then swaps the terminal origin's cursor for the successor's: a
+``SessionCheckpointReceipt`` for the wait cursor, riding the maintained
+encoding (empty ``write_digest``, payload digest in ``checkpoint_digest``,
+``accepted_head_id`` naming the receipt), is persisted BEFORE the cursor
+swap finalizes the origin, so a crash between checkpoint write and swap
+converges to the SAME successor cursor and one receipt. The origin itself
+never reopens: its terminal status and attempt/fence/usage counters stay
+where they were. P6 closes the M7 gap: an OPEN schema-2 request past wall
+-clock expiry gets the durable ``state='expired'`` write under authority -
+the apply side's lazy 410 refusal stays byte-unchanged and writes nothing.
 """
 
 from __future__ import annotations
@@ -41,8 +58,15 @@ from src.openship.capabilities.contracts import CapabilityRef, decode_execution_
 from src.openship.execution.models import ToolOperation
 from src.openship.runs.models import Outbox, Run, RunJob
 from src.openship.runs.queue import Claim
-from src.openship.runs.sessions.models import ConversationSession
-from src.openship.runs.tasks.continuation import admit_task_successor
+from src.openship.runs.sessions.models import (
+    ConversationSession,
+    SessionCheckpointReceipt,
+)
+from src.openship.runs.sessions.ownership import SessionOwner
+from src.openship.runs.tasks.continuation import (
+    admit_task_successor,
+    reconcile_session_resume,
+)
 from src.openship.runs.tasks.contracts import TaskCallBinding, TaskProgress
 from src.openship.runs.tasks.inference import _plan_of
 from src.openship.runs.tasks.models import (
@@ -54,6 +78,7 @@ from src.openship.runs.tasks.models import (
     TaskStepAttempt,
 )
 from src.openship.runs.tasks.state import (
+    TERMINAL_RUN_STATUSES,
     TaskStateError,
     record_attempt_result,
     record_task_call,
@@ -65,6 +90,7 @@ from src.openship.runs.tasks.task_context import (
 )
 from src.openship.runs.tasks.v6_decisions import (
     TaskDecisionError,
+    _request_view,
     apply_task_decision_v2,
     consume_repair_cycle_grant,
     prepare_continuation_request,
@@ -829,9 +855,7 @@ def _opened_cycle_two_lane(
     )
     db.commit()
     grant = (
-        db.query(TaskGrantRecord)
-        .filter_by(task_id=task.id, kind="repair_cycle")
-        .one()
+        db.query(TaskGrantRecord).filter_by(task_id=task.id, kind="repair_cycle").one()
     )
     assert grant.state == "open"
     decision_id = (
@@ -906,9 +930,7 @@ def test_granted_cycle_opening_admits_through_both_recorder_legs():
     lands on the granted cycle.
     """
     with TestSessionLocal() as db:
-        task, grant, cycle_two, claim, context, operation = _opened_cycle_two_lane(
-            db
-        )
+        task, grant, cycle_two, claim, context, operation = _opened_cycle_two_lane(db)
         first_attempt = (cycle_two.ordinal - 1) * cycle_two.total_attempts + 1
         record_task_call(
             db,
@@ -945,9 +967,7 @@ def test_granted_cycle_opening_admits_through_both_recorder_legs():
 def test_opening_replay_admits_without_a_second_consume():
     """The result door's idempotent replay re-enters through the witness."""
     with TestSessionLocal() as db:
-        _task, grant, cycle_two, claim, context, operation = _opened_cycle_two_lane(
-            db
-        )
+        _task, grant, cycle_two, claim, context, operation = _opened_cycle_two_lane(db)
         first_attempt = (cycle_two.ordinal - 1) * cycle_two.total_attempts + 1
         record_attempt_result(
             db,
@@ -972,8 +992,7 @@ def test_opening_replay_admits_without_a_second_consume():
         assert grant.consumed_at == consumed_at
         assert grant.state == "consumed"
         assert (
-            db.query(TaskStepAttempt).filter_by(operation_id=operation.id).count()
-            == 1
+            db.query(TaskStepAttempt).filter_by(operation_id=operation.id).count() == 1
         )
 
 
@@ -1007,3 +1026,410 @@ def test_foreign_task_cannot_claim_an_open_repair_grant():
         assert refused.value.code == "cycle_grant_unavailable"
         assert GRANT_UNMATCHED_PROSE in str(refused.value)
         assert grant.state == "open"
+
+
+# --- Task 16C: the session-resume reconciler (continuation.py) --------------
+
+
+def _seed_reconciled_handoff(db) -> tuple[TaskRecord, UUID, Run]:
+    """The honest 16C lane: 15D's ledger decision records the successor
+    through the maintained doors, 16A admits and pins it, and the successor
+    then carries the resume state both 16B's door and 16C's reconciler
+    validate - the session owner naming it at its own fence, its job claimed
+    by the worker (mirroring 16B's lane setup). Hand-building nothing.
+    """
+    task, decision_id = _seed_recorded_successor(db)
+    successor = admit_task_successor(
+        db,
+        decision_id=decision_id,
+        task_id=task.id,
+        principal_id=task.initiator_id,
+    )
+    db.commit()
+    session = db.get(ConversationSession, successor.session_id)
+    session.owner_run_id = successor.id
+    session.owner_fence = successor.fence
+    db.query(RunJob).filter_by(run_id=successor.id).one().owner_id = "handoff-worker"
+    db.commit()
+    return task, decision_id, successor
+
+
+def _open_request_row(db, task: TaskRecord) -> TaskDecisionRecord:
+    """The task's single OPEN schema-2 request row, as the ledger has it."""
+    return (
+        db.query(TaskDecisionRecord)
+        .filter_by(task_id=task.id, state="open")
+        .filter(TaskDecisionRecord.schema_version == 2)
+        .one()
+    )
+
+
+def test_terminal_origin_continues_on_same_thread():
+    """The cursor swap moves the session onto the successor, under live authority.
+
+    Same session, epoch, task and thread - the successor is a DISTINCT queued
+    run on the decision's own persisted session identity, and the swap only
+    lands while the injected owner EQUALS the freshly-read live authority
+    (session owner naming the successor at its fence). The terminal origin
+    never reopens: its status and attempt/fence/usage stay where the
+    handoff recorded them. The wait cursor's SessionCheckpointReceipt
+    persists first and the session's accepted head names it - the
+    maintained receipt encoding: empty write_digest, payload digest in
+    checkpoint_digest, accepted_head_id naming the receipt.
+    """
+    with TestSessionLocal() as db:
+        task, decision_id, successor = _seed_reconciled_handoff(db)
+        origin = db.get(Run, task.run_id)
+        origin_snapshot = (
+            origin.status,
+            origin.attempt,
+            origin.fence,
+            origin.usage,
+            origin.updated_at,
+        )
+        task_snapshot = (
+            task.status,
+            task.counters_json,
+            task.active_ms,
+            task.fence,
+            task.updated_at,
+        )
+        session = db.get(ConversationSession, successor.session_id)
+        owner = SessionOwner(
+            session.id, session.epoch, session.owner_run_id, session.owner_fence
+        )
+        cursor = reconcile_session_resume(db, owner=owner, decision_id=decision_id)
+        db.commit()
+        # Same session/epoch/task/thread, successor run distinct.
+        origin = db.get(Run, task.run_id)
+        assert origin.session_id == successor.session_id
+        assert origin.id != successor.id
+        assert successor.status == "queued"
+        # The swapped cursor names the SUCCESSOR for the task, under the
+        # decision the reconciliation was called for.
+        assert cursor.run_id == successor.id
+        assert cursor.task_id == task.id
+        assert cursor.decision_id == decision_id
+        # The swap lands only under the live acquired owner: the fence
+        # governs - the live authority still names the successor's run and
+        # fence after the swap.
+        session = db.get(ConversationSession, successor.session_id)
+        assert owner == SessionOwner(
+            session.id,
+            session.epoch,
+            session.owner_run_id,
+            session.owner_fence,
+        )
+        assert session.owner_fence == successor.fence
+        # Wait cursor persisted, swap finalized: exactly one receipt for the
+        # session, and the accepted head names it.
+        receipts = (
+            db.query(SessionCheckpointReceipt)
+            .filter(SessionCheckpointReceipt.session_id == session.id)
+            .all()
+        )
+        assert len(receipts) == 1
+        receipt = receipts[0]
+        assert receipt.write_digest == ""
+        assert session.accepted_head_id == receipt.id
+        assert session.accepted_checkpoint_id == f"task-resume:{decision_id}"
+        assert session.accepted_checkpoint_digest == receipt.checkpoint_digest
+        # The terminal origin stays terminal and every source/attempt/usage
+        # counter is untouched by the swap - it was never reopened.
+        origin = db.get(Run, task.run_id)
+        assert (
+            origin.status,
+            origin.attempt,
+            origin.fence,
+            origin.usage,
+            origin.updated_at,
+        ) == origin_snapshot
+        assert origin.status in TERMINAL_RUN_STATUSES
+        assert (
+            task.status,
+            task.counters_json,
+            task.active_ms,
+            task.fence,
+            task.updated_at,
+        ) == task_snapshot
+        assert task.status == "running"
+        # Re-admission revalidates and converges to the SAME cursor: one
+        # receipt, one head, nothing moved.
+        replay = reconcile_session_resume(
+            db,
+            owner=owner,
+            decision_id=decision_id,
+        )
+        db.commit()
+        assert replay.model_dump() == cursor.model_dump()
+        assert (
+            db.query(SessionCheckpointReceipt)
+            .filter(SessionCheckpointReceipt.session_id == session.id)
+            .count()
+            == 1
+        )
+
+
+def test_reconcile_refuses_a_stale_owner_token():
+    """A writer holding the pre-handoff owner token is not the live authority."""
+    with TestSessionLocal() as db:
+        task, decision_id, successor = _seed_reconciled_handoff(db)
+        session = db.get(ConversationSession, successor.session_id)
+        origin = db.get(Run, task.run_id)
+        stale = SessionOwner(session.id, session.epoch, origin.id, 1)
+        with pytest.raises(TaskDecisionError) as refused:
+            reconcile_session_resume(db, owner=stale, decision_id=decision_id)
+        assert refused.value.code == "scope_mismatch"
+        # The refusal wrote nothing on the session side: no receipt, no head
+        # move, and the lane keeps its recorded shape.
+        session = db.get(ConversationSession, successor.session_id)
+        assert session.accepted_head_id is None
+        assert (
+            db.query(SessionCheckpointReceipt)
+            .filter(SessionCheckpointReceipt.session_id == session.id)
+            .count()
+            == 0
+        )
+        assert db.get(Run, successor.id).status == "queued"
+        assert db.get(Run, task.run_id).status == "completed"
+
+
+def test_reconcile_refuses_a_forged_owner_token():
+    """A tuple no session row names owns nothing: reconciliation refuses."""
+    with TestSessionLocal() as db:
+        _task, decision_id, successor = _seed_reconciled_handoff(db)
+        session = db.get(ConversationSession, successor.session_id)
+        forged = SessionOwner(session.id, session.epoch, uuid.uuid4(), 7)
+        with pytest.raises(TaskDecisionError) as refused:
+            reconcile_session_resume(db, owner=forged, decision_id=decision_id)
+        assert refused.value.code == "scope_mismatch"
+        session = db.get(ConversationSession, successor.session_id)
+        assert session.accepted_head_id is None
+        assert (
+            db.query(SessionCheckpointReceipt)
+            .filter(SessionCheckpointReceipt.session_id == session.id)
+            .count()
+            == 0
+        )
+        assert db.get(Run, successor.id).status == "queued"
+
+
+def _refusal_unknown_decision(db) -> tuple[TaskRecord, UUID, Run]:
+    """A decision id the ledger never recorded names no pair at all."""
+    task, _decision_id, successor = _seed_reconciled_handoff(db)
+    return task, uuid.uuid4(), successor
+
+
+def _refusal_unsettled_origin(db) -> tuple[TaskRecord, UUID, Run]:
+    """The decision's origin is parked waiting when reconcile arrives early.
+
+    Crash order A's shape: the decision and its recorded successor committed,
+    but the origin finalization never ran - the origin still reads the
+    waiting vocabulary, not a terminal one, so no cursor may move yet (the
+    one-active-run index stays satisfied: a parked origin is not active).
+    """
+    task, decision_id, successor = _seed_reconciled_handoff(db)
+    db.get(Run, task.run_id).status = "waiting_input"
+    db.commit()
+    return task, decision_id, successor
+
+
+def _refusal_superseded_pin(db) -> tuple[TaskRecord, UUID, Run]:
+    """The successor's pinned payload is not a JSON object the decode can read."""
+    task, decision_id, successor = _seed_reconciled_handoff(db)
+    db.get(Run, successor.id).execution_configuration = json.dumps(
+        ["superseded-not-an-object"]
+    )
+    db.commit()
+    return task, decision_id, successor
+
+
+def test_reconcile_refuses_shapes_naming_no_settled_handoff():
+    """Unknown decision, unsettled origin and unreadable pin refuse stable."""
+    legs = [
+        ("successor_missing", _refusal_unknown_decision),
+        ("successor_missing", _refusal_unsettled_origin),
+        ("policy_change_before_claim", _refusal_superseded_pin),
+    ]
+    for expected_code, seed_the_leg in legs:
+        with TestSessionLocal() as db:
+            _task, decision_id, successor = seed_the_leg(db)
+            session = db.get(ConversationSession, successor.session_id)
+            live_owner = SessionOwner(
+                session.id,
+                session.epoch,
+                session.owner_run_id,
+                session.owner_fence,
+            )
+            with pytest.raises(TaskDecisionError) as refused:
+                reconcile_session_resume(
+                    db,
+                    owner=live_owner,
+                    decision_id=decision_id,
+                )
+            assert refused.value.code == expected_code
+            session = db.get(ConversationSession, successor.session_id)
+            assert session.accepted_head_id is None
+            assert (
+                db.query(SessionCheckpointReceipt)
+                .filter(SessionCheckpointReceipt.session_id == session.id)
+                .count()
+                == 0
+            )
+
+
+def test_reconcile_closes_an_expired_request_the_apply_side_only_refused():
+    """The lazy 410 rule stays lazy; authority writes the durable expired.
+
+    A second OPEN schema-2 request minted through the maintained door moves
+    past its expiry (the wall clock advanced - the row is the ledger's own
+    shape, only its timestamp is restated). A fresh command naming it refuses
+    ``request_expired`` and writes NOTHING - the apply-side rule is byte-
+    unchanged and lazy. Under live authority, reconciliation writes
+    ``state='expired'`` on the durable row (the legacy CHECK already admits
+    it) and the maintained ``_request_view`` projects ``expired`` - closing
+    the M7 gap at this surface - and the apply refusal stays the same after.
+    """
+    with TestSessionLocal() as db:
+        task, decision_id, successor = _seed_reconciled_handoff(db)
+        open_request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=LANE_NOW,
+        )
+        db.commit()
+        # The wall clock passed the request's expiry: the row restates its
+        # own recorded timestamp, the ledger shape is the maintained door's.
+        row = _open_request_row(db, task)
+        row.expires_at = LANE_NOW - timedelta(days=1)
+        db.commit()
+        # Apply side unchanged: a FRESH command (new client id, not a replay)
+        # names the expired request - the lazy 410 refusal, no durable write.
+        with pytest.raises(TaskDecisionError) as refused:
+            apply_task_decision_v2(
+                db,
+                principal_id=task.initiator_id,
+                task_id=task.id,
+                command=_displayed_command(
+                    db,
+                    task,
+                    open_request,
+                    "continue_execution",
+                    client_request_id=uuid.uuid4(),
+                ),
+                now=LANE_NOW,
+            )
+        assert refused.value.code == "request_expired"
+        assert _open_request_row(db, task).state == "open"
+        # Authority-bearing reconciliation closes the durable row: now the
+        # request reads expired, truthfully.
+        session = db.get(ConversationSession, successor.session_id)
+        live_owner = SessionOwner(
+            session.id, session.epoch, session.owner_run_id, session.owner_fence
+        )
+        cursor = reconcile_session_resume(db, owner=live_owner, decision_id=decision_id)
+        db.commit()
+        row = (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .filter(TaskDecisionRecord.request_id == open_request.request_id)
+            .one()
+        )
+        assert row.state == "expired"
+        assert _request_view(row).state == "expired"
+        assert cursor.run_id == successor.id
+        # The apply-side 410 rule still reads the same after the write: the
+        # same fresh command still refuses request_expired, unchanged.
+        with pytest.raises(TaskDecisionError) as refused:
+            apply_task_decision_v2(
+                db,
+                principal_id=task.initiator_id,
+                task_id=task.id,
+                command=_displayed_command(
+                    db,
+                    task,
+                    open_request,
+                    "continue_execution",
+                    client_request_id=uuid.uuid4(),
+                ),
+                now=LANE_NOW,
+            )
+        assert refused.value.code == "request_expired"
+        # The consumed decision row and its recorded successor stayed exactly
+        # where the handoff recorded them, and nothing re-minted.
+        consumed_row = (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .filter(TaskDecisionRecord.resuming_run_id.isnot(None))
+            .one()
+        )
+        assert consumed_row.state == "confirmed"
+        assert consumed_row.resuming_run_id == successor.id
+        assert (
+            db.query(Run).filter(Run.conversation_id == task.conversation_id).count()
+            == 2
+        )
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
+
+
+def test_reconcile_converges_when_the_swap_never_landed():
+    """Checkpoint-before-swap: a crash between them converges to ONE cursor.
+
+    The maintained put() lands the receipt and the accepted-head move in ONE
+    guarded transaction (checkpointer.py:245-276), so a crash mid-
+    reconciliation loses BOTH together - replay rebuilds them once through
+    the ledger. A crash that left the receipt committed but the head
+    unmoved converges the same way: the replay adopts the recorded receipt
+    instead of stacking a second one. Either way the SAME successor cursor
+    comes back and the lane moved nothing else.
+    """
+    with TestSessionLocal() as db:
+        task, decision_id, successor = _seed_reconciled_handoff(db)
+        session = db.get(ConversationSession, successor.session_id)
+        live_owner = SessionOwner(
+            session.id, session.epoch, session.owner_run_id, session.owner_fence
+        )
+        lost = reconcile_session_resume(db, owner=live_owner, decision_id=decision_id)
+        # Crash: the reconciliation died before its transaction committed.
+        db.rollback()
+        replayed = reconcile_session_resume(
+            db,
+            owner=live_owner,
+            decision_id=decision_id,
+        )
+        db.commit()
+        assert replayed.model_dump() == lost.model_dump()
+        # Re-admission after the swap landed: the recorded receipt governs,
+        # the head never moves twice and no second receipt stacks.
+        replay_again = reconcile_session_resume(
+            db, owner=live_owner, decision_id=decision_id
+        )
+        db.commit()
+        assert replay_again.model_dump() == lost.model_dump()
+        session = db.get(ConversationSession, successor.session_id)
+        assert session.accepted_checkpoint_id == f"task-resume:{decision_id}"
+        receipts = (
+            db.query(SessionCheckpointReceipt)
+            .filter(SessionCheckpointReceipt.session_id == session.id)
+            .all()
+        )
+        assert len(receipts) == 1
+        assert session.accepted_head_id == receipts[0].id
+        assert (
+            db.query(Run).filter(Run.conversation_id == task.conversation_id).count()
+            == 2
+        )
+        assert db.get(Run, successor.id).status == "queued"
+        assert (
+            db.query(Outbox)
+            .filter(
+                Outbox.run_id == successor.id,
+                Outbox.destination == "command",
+            )
+            .count()
+            == 1
+        )
