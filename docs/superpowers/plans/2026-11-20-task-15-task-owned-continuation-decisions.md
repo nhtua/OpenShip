@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan unit-by-unit. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**STATUS 2026-11-20: CLOSED** — all four units accepted + one pre-close hygiene fix; whole-subplan merge-grade review **READY WITH MINORS** (0 Critical/Important outstanding). Chain: 15A `eea1ffd` · 15B `18af7b5` · 15C `b948720` + fix `e9347ab` (hard-cap effective-allowance rule, ruling R3) · 15D `5730502` + M1 hygiene fix `d9c9655` · this docs close. Credential-free lane at final head **2,760 / 2 / 0** (floor chain 2,740 → +3 → +2 → +11 → +4 → +0, every new test accounted). Alembic head now `046_task_continuation_decisions` (DECISION D1). Evidence entry: `docs/validations.md` (Task 15 section). Next work: parent **Task 16**.
+
 **Goal:** Land parent Task 15: task-owned v6 continuation/repair decisions consumed atomically into explicit, independent, server-minted grants — closing the `cycle_grant_unavailable` seam blocker 5 pinned — plus the `046_task_continuation_decisions` durable records (user DECISION D1).
 
 **Architecture:** Additive durable records (v6 `schema_version` discriminator on the two existing decision tables + a grant ledger + successor association) behind frozen contract types; one request per task allocated idempotently; `apply_task_decision_v2` consumes request → grants → allowance revision → task transition → command/result → successor intent in ONE transaction; `validate_attempt_cycle` stays the single cycle authority and is admitted-to only by an exact unconsumed grant.

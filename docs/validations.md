@@ -331,3 +331,87 @@ parked-turn disposition); reviewed-judge refinements owed at merge time (empty
 row-sets agreeing under `field_match`/`equal_normalized`, blank-listed
 `expected_values` items, single-artifact self-compare arity, `contains`
 resolves JSON-path only, two abstain branches cite empty `evidence_refs`).
+
+### Planning V2 — Task 15 task-owned continuation decisions, cycle-grant authority closed (2026-11-20)
+
+Task 15 (blocker 6) landed the task-owned v6 continuation/repair decision surface
+on the maintained path. Commits: 15A `eea1ffd`, 15B `18af7b5`, 15C `b948720` +
+hard-cap fix `e9347ab`, 15D `5730502` + test-hygiene fix `d9c9655`; whole-subplan
+merge-grade **READY WITH MINORS** (0 Critical/Important outstanding). Credential-free
+lane at final head **2,760 passed / 2 skipped / 0 failed** across 8 shards (floor
+chain 2,740 → 2,743 → 2,745 → 2,756 → 2,760; every new credential-free test accounted:
+3+2+11+4; 3 postgres-marked legs deselected credential-free, 3/0 on real PG). Alembic:
+**DECISION D1 (user-approved 2026-11-20)** — new revision `046_task_continuation_decisions`
+landed, head now `planning046` (46 revisions).
+
+**Durable records (15A):** `schema_version` discriminator (server_default 1) on the two
+decision tables + `TaskGrantRecord` grant ledger (`increments_json` is the ONLY numeric
+carrier — column-shape pin proves no hidden allowance fields) + successor association
+(`resuming_run_id`, FK `SET NULL`). Uniqueness: grant triple `(task_id, decision_id, kind)`
+(R1: the combined command mints exactly continue+repair) + guarded repair-cycle index
+`(task_id, cycle_ordinal)` where `kind='repair_cycle' AND cycle_ordinal IS NOT NULL`,
+both dialects. Legacy CHECKs preserved as verbatim leading disjuncts with v6 clauses gated
+`schema_version = 2` under unchanged names (034 precedent, ruling R2); a v6 `kind` at
+`schema_version=1` still refuses with `IntegrityError`. PG qualification (045-module pattern,
+`TEST_POSTGRES_URL` process-env only): fresh chain `planning045`→head, populated inbox038
+seed preserving v5 rows byte-level (`schema_version == 1`, digests, `resuming_run_id` NULL),
+downgrade REFUSAL preflight (three COUNTs before any drop) leaving stamp/rows intact — 3/0.
+
+**Grant arithmetic (15C):** `test_continue_limits_grow_linearly` observes effective
+allowances exactly `model_turns [128,256,384]` and `generation_attempts [256,512,768]`
+— each grant mints ONE base unit of the task's PINNED `TaskBaseAllowance` (128/256) via
+`increments_json`; `count`/`usage`/`consumed`/`reserved` pinned unmoved across grants.
+Guidance/stop mint zero grants and no run (`provide_guidance` text persisted). Hard caps
+DISABLE grants, never reset: the rule (ruling R3, design-spec P6) refuses when
+`base + Σ granted + increment` would cross a pinned cap — refusal names the dimension and
+happens before any mutation; fixture binds at the FIRST grant (cap 192 < base+increment 256)
+and at the SECOND (cap 256 admits one, refuses the next), counters unmoved both times
+(`e9347ab` replaced an earlier Σ-increments-only reading that allowed one overshoot).
+`allowance_revision` bumps per grant; stale revision/evidence, moved plan, epoch/origin
+binding mismatch all refuse without granting.
+
+**Cycle-grant authority (the seam blocker 5 pinned, CLOSED for the task ledger, P3):**
+`validate_attempt_cycle` (signature unchanged) admits `cycle_ordinal ≥ 2` ONLY when
+`grant_id` names an exact UNCONSUMED `repair_cycle` grant for the COMMAND's task; the
+first attempt of that cycle consumes it once (`unlocks only its own cycle once` pinned).
+Refusal order preserved: initial-cycle fabrication → `cycle_grant_invalid` FIRST;
+unmatched cycle ≥ 2 still `cycle_grant_unavailable`. Blocker-5 leg `validate_attempt_cycle(1,2,3,None)`
+with the "grant authority is not implemented" prose stays green at BOTH sites (journeys J11
++ new module). One BASE pin demanding a grant-BEARING cycle-2 attempt refuse was relocated
+(logically incompatible with P3; re-pinned at the durable ledger door with `cycle_grant_unavailable`
+code asserted) — recorded honestly, not weakened. `runs/tasks/state.py`'s own dispatch door
+stays UN-widened (forged-grant lifecycle pin green): grants land durably; the dispatch
+surface reaching a granted cycle is Task 16's honest boundary.
+
+**Request allocation (15B, P7 lazy expiry):** `prepare_continuation_request` idempotent —
+while one v6 request is open for a task, ANY second allocation (any kind) returns the SAME
+request, exactly one open row; consumes no generation (grant rows 0, `revision == 1` pinned);
+digest = canonical sha256 over session/epoch/task/origin, revisions, evidence, usage/reservations,
+limiting dimensions, exact proposed grants (repair-bearing `cycle_ordinal = max+1`), HARD CAPS
+and expiry; `expires_at = now + 24h`. Apply REUSES the same digest door (no drift).
+
+**Uncertainty (P4) + successor (P5) + route (15D):** unsettled 5A dispatch state
+(`reconcile_pending_dispatch` vocabulary, committed set from `TaskStepAttempt.operation_id`)
+→ `decision_uncertainty` refusal BEFORE any grant/mutation (request still open, ledger
+unchanged). Grant-bearing consumption creates ONE queued v6 successor `Run` + `RunJob` +
+`enqueue_run` command intent in the SAME transaction via maintained doors, records
+`resuming_run_id`; replay creates NO second successor (pinned); archive/cancel/terminal +
+stale evidence + changed plan dispatch nothing (table-driven leg). Route `POST /api/tasks/{task_id}/decisions`
+(schema 2): explicit boundary UUID parsing, URL/body + principal must match persisted bindings;
+mapping malformed→422, foreign scope→404, expired→410, conflict/stale/uncertainty/hard-cap/lifecycle→409;
+200 leg pins `schema_version=2` + exactly one command outbox row; legacy `POST /api/runs/{run_id}/task-decisions`
+response byte-identical (`schema_version: 1`).
+
+**Carried open (recorded, NOT closure):** successor HANDOFF at the dispatch door — Task 16
+(`admit_task_successor`) must consume the recorded successor; same-task successor reuse in
+the unsettled window (active-run invariant forces one queued run; "one successor per
+decision" not literal there) + no dedicated second-decision-resume pin (Task 16 pointers);
+durable hard-cap carrier absent (caps via fixture route; 16/18); no durable `expired` state
+write for v6 requests — expiry is a lazy projection, an expired request projects `open`
+(17A/16 pointer); client owns `request_id` on fresh allocations (replay identity still
+ledger-owned); replay-envelope decode `strict=False` over server-owned committed JSON only;
+park-path disposition observation carried from blocker 5 (archive/cancel refusals landed,
+parked-turn disposition not asserted); public-snapshot projections (Task 17A); cross-run
+journeys (Task 19); service lanes (authorization). M1 hygiene note: 15D's route-test expired
+seed retired post-assertion (`d9c9655`) so co-located v5 expiry sweeps stay green on the
+shared per-session DB (canonical shard lane was green throughout).

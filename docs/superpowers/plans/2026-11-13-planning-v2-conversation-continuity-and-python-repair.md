@@ -468,7 +468,9 @@ composed journey. Parent Task 8 stays open until 8F passes.
 
 **Checkpoint D:** integrated fixture loop proves actual maintained boundaries; wrong-mean and attempt-exhaustion checks pass. Accounting reports the binding dimension truthfully; no product activation yet.
 
-### Task 15: Consume task-owned continuation and repair decisions atomically
+### ~~Task 15: Consume task-owned continuation and repair decisions atomically~~ — **CLOSED 2026-11-20 (blocker 6)**
+
+*Coordinator close 2026-11-20: landed via [task-15 sub-plan](2026-11-20-task-15-task-owned-continuation-decisions.md) — 15A `eea1ffd`, 15B `18af7b5`, 15C `b948720`+fix `e9347ab`, 15D `5730502`+M1 hygiene fix `d9c9655`, docs close this commit; migration landed as the NEW revision `046_task_continuation_decisions` (DECISION D1, 46 revisions, PG-qualified). Credential-free lane 2,760/2/0. The `cycle_grant_unavailable` seam blocker 5 pinned is CLOSED for the task ledger — `runs/tasks/state.py`'s own dispatch door intentionally stays un-widened (Task 16 resumes the recorded successor). Next: parent Task 16.*
 
 **Dependencies:** 2, 12–14. **Deliverable:** explicit independent grants, idempotency and guidance without dispatch.
 
