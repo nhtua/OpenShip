@@ -1363,6 +1363,20 @@ def test_v6_decision_route_matches_schema_two_and_legacy_stays(client):
             ).status_code
             == 410
         )
+        with TestSessionLocal() as db:
+            # Hygiene (same class as 15B's future-expiry seed fix): lazy
+            # expiry is a projection, so the refusal above leaves the seeded
+            # row OPEN and past-clock in the shared lane DB - a co-located
+            # v5 expiry sweep would count it. Retire the fixture seed far
+            # ahead; the leg above already observed the past expiry it was
+            # seeded against the route's clock-derived now.
+            (
+                db.query(TaskDecisionRecord)
+                .filter_by(task_id=stale_id)
+                .filter(TaskDecisionRecord.schema_version == 2)
+                .one()
+            ).expires_at = datetime(2027, 12, 31, 0, 0, tzinfo=UTC)
+            db.commit()
         client.app.dependency_overrides[require_jwt] = lambda: SimpleNamespace(
             id=initiator
         )
