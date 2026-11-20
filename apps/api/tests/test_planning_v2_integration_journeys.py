@@ -1,0 +1,1257 @@
+"""Planning-v2 integrated journeys: Tasks 1-14 qualified in one module.
+
+Every leg enters through a maintained door (session admission, charge/settle,
+verification, stage replay); the only synthesized parts are external transport
+(model turns through the maintained turn contract, sandbox wire payloads,
+injected checkpoint deaths). Legs that would need the absent Tasks 15-18/19/20
+doors are recorded OPEN (see the unit report), never stubbed.
+"""
+import hashlib
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+
+from src.openship.artifacts.contracts import ArtifactRef
+from src.openship.artifacts.models import Artifact
+from src.openship.capabilities.contracts import ExecutionConfig
+from src.openship.chat.models import Message
+from src.openship.config import settings
+from src.openship.execution.gateway import ToolGateway
+from src.openship.execution.models import ToolOperation
+from src.openship.execution.python_publication import decode_python_report
+from src.openship.providers.control import InvocationControl
+from src.openship.providers.errors import ProviderError
+from src.openship.runs.conversation_graph import build_conversation_graph
+from src.openship.runs.inbox.assignment import assign_next_message
+from src.openship.runs.inbox.models import ConversationInboxEntry
+from src.openship.runs.models import Run, RunJob
+from src.openship.runs.queue import Claim
+from src.openship.runs.sessions.admission import (
+    SessionAdmissionError,
+    acquire_session_owner,
+    admit_session_input,
+    import_manual_outcome,
+    release_session_owner,
+)
+from src.openship.runs.sessions.models import (
+    ConversationSession,
+    SessionEntry,
+    SessionStageRecord,
+)
+from src.openship.runs.task_graph import build_task_graph
+from src.openship.runs.tasks.allowances import TaskAllowanceRecord
+from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
+from src.openship.runs.tasks.inputs import bind_task_input
+from src.openship.runs.tasks.models import (
+    TaskDecisionRecord,
+    TaskInputBinding,
+    TaskPlanRecord,
+    TaskRecord,
+    TaskRepairCycle,
+    TaskStepAttempt,
+)
+from src.openship.runs.tasks.state import read_progress
+from src.openship.runs.tasks.task_context import current_task_context
+from src.openship.runs.tasks.v6_contracts import (
+    EvidenceBinding,
+    NumericValueCriterion,
+    TaskPlanV2,
+    TaskStepV2,
+)
+from src.openship.runs.tasks.v6_state import TaskCycleError, validate_attempt_cycle
+from src.openship.runs.tasks.v6_verification import verify_step_v6
+from src.openship.runs.tasks.verification import _stored_bytes
+from src.openship.runs.worker import Worker
+from src.openship.sandboxes import tool as sandbox_tool
+from tests.conftest import TestSessionLocal
+from tests.fixtures.planning_v2 import sources, stages
+from tests.sandboxes.test_python_tool import PythonLane
+from tests.sandboxes.test_tool import REQUIREMENTS, Provider, enable_sandbox
+from tests.test_conversation_graph import FakeClients, _runtime_factory
+from tests.test_conversation_graph import _input as _graph_input
+from tests.test_python_failed_publication import _V6_FAILURE_SOURCE, _v6_failure_stream
+from tests.test_python_repair_loop_v6 import (
+    CORRECTED_LISTING,
+    CORRECTED_PROGRAM,
+    WRONG_MEAN_PROGRAM,
+    ZERO_EXIT_LISTING,
+    _journey_model_turn,
+    _PublishingRepairGateway,
+    _repair_model_turn,
+    _widen_v6_loop_limits,
+    _ZeroExitCriterionGateway,
+)
+from tests.test_session_admission import _v6_identity
+from tests.test_session_stage_replay import (
+    _Clients,
+    _database_session,
+    _FailAfterStageSaver,
+    _runtime,
+)
+from tests.test_session_stage_replay import (
+    _input as _stage_input,
+)
+from tests.test_task_allowances_v6 import (
+    _dispatch_consumed,
+    _lane_invocation,
+    _lane_state,
+    _v6_dispatch_lane,
+    _v6_ledger,
+)
+from tests.test_task_input_bindings import _prior_run, _v6_task
+from tests.test_task_verification_v6 import _store
+
+
+def test_one_thread_spans_two_runs_with_one_session_identity():
+    """Tasks 1/2/5/6: one session thread carries two admitted runs under
+    one session identity, each run with its own rows and durable entries."""
+    with TestSessionLocal() as db:
+        user, _project, conversation, prior_run, _claim, session = _v6_identity(db)
+        prior_run.status = "completed"
+        db.commit()
+
+        first_message = Message(
+            conversation_id=conversation.id, role="user", content="first thread leg"
+        )
+        db.add(first_message)
+        db.flush()
+        run_1 = admit_session_input(
+            db,
+            user_id=user.id,
+            conversation_id=conversation.id,
+            message_id=first_message.id,
+            through_sequence=1,
+        )
+        db.commit()
+        assert run_1.session_id == session.id
+
+        run_1.status = "completed"
+        db.query(RunJob).filter_by(run_id=run_1.id).one().lease_until = None
+        db.commit()
+        second_message = Message(
+            conversation_id=conversation.id, role="user", content="second thread leg"
+        )
+        db.add(second_message)
+        db.flush()
+        run_2 = admit_session_input(
+            db,
+            user_id=user.id,
+            conversation_id=conversation.id,
+            message_id=second_message.id,
+            through_sequence=2,
+        )
+        db.commit()
+        assert run_2.session_id == session.id
+        assert run_2.id != run_1.id
+
+        entries = (
+            db.query(SessionEntry)
+            .filter_by(session_id=session.id)
+            .order_by(SessionEntry.sequence)
+            .all()
+        )
+        assert [entry.sequence for entry in entries] == [0, 1]
+        assert len({entry.reference_id for entry in entries}) == 2
+        assert session.input_frontier == 2
+
+
+def test_discuss_clarify_in_fifo_order_then_confirm_exact_plan():
+    """Tasks 3/5/6: a live run's session refuses out-of-order admission
+    (FIFO), a typed "yes" cannot consume an open plan confirmation, and
+    the parked wait resumes only with its exact request id."""
+    with TestSessionLocal() as db:
+        user, _project, conversation, run, claim, session = _v6_identity(db)
+        acquire_session_owner(db, claim=claim)
+        db.commit()
+
+        late = Message(
+            conversation_id=conversation.id, role="user", content="clarify first"
+        )
+        db.add(late)
+        db.flush()
+        with pytest.raises(
+            SessionAdmissionError, match="already has an admitted execution"
+        ):
+            admit_session_input(
+                db,
+                user_id=user.id,
+                conversation_id=conversation.id,
+                message_id=late.id,
+                through_sequence=1,
+            )
+        db.rollback()
+        assert session.input_frontier == 0
+
+        decision = TaskDecisionRecord(
+            task_id=uuid.uuid4(),
+            run_id=run.id,
+            request_id=uuid.uuid4(),
+            kind="plan_confirmation",
+            plan_revision=1,
+            expected_digest="a" * 64,
+            request_json="{}",
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            state="open",
+        )
+        db.add(decision)
+        db.flush()
+        yes = Message(conversation_id=conversation.id, run_id=None, role="user",
+                      content="yes")
+        db.add(yes)
+        db.flush()
+        db.add(
+            ConversationInboxEntry(
+                conversation_id=conversation.id,
+                message_id=yes.id,
+                client_request_id=str(uuid.uuid4()),
+                request_digest="b" * 64,
+                sequence=1,
+                disposition=None,
+                status="awaiting",
+                request_json="{}",
+            )
+        )
+        db.commit()
+        assigned = assign_next_message(
+            db,
+            conversation_id=conversation.id,
+            user_id=user.id,
+            now=datetime.now(UTC),
+        )
+        assert assigned is not None
+        assert assigned.disposition == "queued"
+        assert assigned.run_id is None
+        assert db.get(TaskDecisionRecord, decision.id).state == "open"
+        db.rollback()
+
+    clients = FakeClients(["plan confirmed, executing"])
+    graph = build_conversation_graph(
+        InMemorySaver(), runtime_factory=_runtime_factory(clients)
+    )
+    config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+    request_id = str(uuid.uuid4())
+    parked = graph.invoke(
+        {
+            "new_input": _graph_input("confirm the plan?", 0),
+            "committed_request": {"request_id": request_id},
+        },
+        config=config,
+        durability="sync",
+    )
+    assert parked["__interrupt__"]
+    assert clients.requests == []
+    resumed = graph.invoke(
+        Command(resume={"request_id": request_id}),
+        config=config,
+        durability="sync",
+    )
+    assert not resumed.get("__interrupt__")
+    assert resumed["assistant_response"] == "plan confirmed, executing"
+    assert len(clients.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_admitted_prior_artifact_drives_a_task_step(monkeypatch, tmp_path):
+    """Tasks 8/10/12: a prior run's published artifact is pinned as the
+    step's input; the tool stages exactly those bytes under the owner,
+    while a listing-name-only call reaches nothing."""
+    enable_sandbox(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute")
+    lane = PythonLane(tmp_path)
+    staged: list = []
+    original_prepare = sandbox_tool.prepare_execution
+
+    def observe_prepare(*args, **kwargs):
+        prepared = original_prepare(*args, **kwargs)
+        staged.append(prepared.inputs)
+        return prepared
+
+    monkeypatch.setattr(sandbox_tool, "prepare_execution", observe_prepare)
+    task = _v6_task(lane, monkeypatch)
+    producer = _prior_run(lane)
+    artifact_bytes = stages.OBSERVATION_CSV_BYTES
+    artifact = lane.store_artifact(artifact_bytes)
+    artifact.originating_run_id = producer.id
+    lane.db.commit()
+    reference = ArtifactRef(
+        id=artifact.id,
+        sha256=artifact.sha256,
+        size_bytes=artifact.size_bytes,
+        media_type=artifact.media_type,
+    )
+    binding = bind_task_input(
+        lane.db,
+        claim=lane.claim,
+        task_id=task.id,
+        plan_revision=1,
+        step_id="analyze",
+        artifact=reference,
+        purpose="data",
+    )
+    lane.db.commit()
+    assert lane.db.get(TaskInputBinding, binding.id) is not None
+
+    execution = ExecutionConfig(
+        graph_kind="chat",
+        graph_version=6,
+        allowed_capabilities=(lane.ref,),
+        selected_artifacts=(reference,),
+    )
+    lane.execution = execution
+    lane.run.kind = "chat"
+    lane.run.graph_version = 6
+    lane.run.execution_configuration = execution.model_dump_json()
+    lane.db.commit()
+
+    provider = Provider()
+    provider.command_response = lambda _body: httpx.Response(
+        200, content=b'{"type":"execution_complete","exit_code":0}\n'
+    )
+    provider.listing = lambda _path: []
+    provider.install(monkeypatch)
+
+    pinned = await ToolGateway(lane.context().session_factory).execute_tool(
+        claim=lane.claim,
+        context=lane.context(),
+        logical_call_id="consumer:pinned-input",
+        ref=lane.ref,
+        arguments={
+            "source": sources.CONSUMER_PROGRAM,
+            "input_ids": {"observations.csv": str(artifact.id)},
+            "parameters": {},
+            "output_media": {},
+        },
+        inputs=(),
+        task_step_context={
+            "task_id": str(task.id),
+            "step_id": "analyze",
+            "plan_revision": 1,
+        },
+        control=InvocationControl(),
+    )
+    assert pinned.status == "succeeded", pinned.error
+    assert staged == [{"observations.csv": artifact_bytes}]
+    assert hashlib.sha256(
+        staged[0]["observations.csv"]
+    ).hexdigest() == artifact.sha256
+    with lane.session_factory() as after:
+        operation = after.get(ToolOperation, pinned.operation_id)
+        refs = json.loads(operation.input_artifact_refs)
+        assert operation.run_id == lane.run.id
+        assert len(refs) == 1
+        assert refs[0]["pin"]["binding_id"] == str(binding.id)
+
+    name_only = await ToolGateway(lane.context().session_factory).execute_tool(
+        claim=lane.claim,
+        context=lane.context(),
+        logical_call_id="consumer:name-only",
+        ref=lane.ref,
+        arguments={
+            "source": sources.LISTING_NAME_ONLY_PROGRAM,
+            "parameters": {},
+            "output_media": {},
+        },
+        inputs=(),
+        task_step_context={
+            "task_id": str(task.id),
+            "step_id": "analyze",
+            "plan_revision": 1,
+        },
+        control=InvocationControl(),
+    )
+    assert name_only.status == "failed", name_only.error
+    assert (
+        name_only.error.code == "task_input_authority_unavailable"
+    ), "a name-only call reaches no pinned content"
+    assert len(staged) == 1, "the refused call staged nothing"
+
+
+def test_keyerror_then_v2_correction_then_independent_verification_then_end(
+    monkeypatch, tmp_path
+):
+    """Tasks 9/10/11/13/14: retained KeyError evidence -> fresh assessment
+    -> corrected v2 rows -> independent verification -> durable END."""
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    _widen_v6_loop_limits(lane)
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list = []
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _journey_model_turn(probe, lane, (_V6_FAILURE_SOURCE, CORRECTED_PROGRAM)),
+    )
+    published: dict = {}
+    gateway = _PublishingRepairGateway(
+        lane=lane,
+        probe=probe,
+        store=store,
+        published=published,
+        programs=(_V6_FAILURE_SOURCE, CORRECTED_PROGRAM),
+        streams=(_v6_failure_stream(), CORRECTED_LISTING),
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+
+    # BEAT: the KeyError leg's FAILURE EVIDENCE is published and retained;
+    # the attempt cites its own published report row.
+    with TestSessionLocal() as db:
+        attempt_1 = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=lane["task_id"], step_id="analyze")
+            .one()
+        )
+        report_row = db.get(Artifact, attempt_1.diagnostic_artifact_id)
+    assert attempt_1.status == "failed" and attempt_1.finished_at is not None
+    assert attempt_1.diagnostic_digest == report_row.sha256, (
+        "the failure cites its own published report row"
+    )
+    assert "KeyError: 'temperature'" in _stored_bytes(report_row).decode("utf-8")
+
+    switch_out = graph.builder.nodes["switch"].runnable.invoke(
+        {**state, "cursor": dispatch_out["cursor"]}
+    )
+    assert switch_out["cursor"]["next_action"] == "repair"
+    assert switch_out["cursor"]["action_step_id"] == "analyze"
+    assert "attempt ordinal is 2" in switch_out["cursor"]["awaiting"]
+
+    step_out2 = graph.builder.nodes["step"].runnable.invoke(
+        {**state, "cursor": switch_out["cursor"]}
+    )
+    assert step_out2["cursor"]["step_id"] == "analyze"
+    assert step_out2["cursor"]["attempt"] == 2
+    dispatch_out2 = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out2["cursor"]}
+    )
+
+    # The v2 plan revision the verify edge gates against, with its numeric
+    # criterion bound to the artifact identities the corrected leg REALLY
+    # published.
+    numeric_criterion = NumericValueCriterion(
+        criterion_id="mean-check",
+        kind="numeric_value",
+        required=True,
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="artifact",
+                ref=published["averages"][0],
+                expected_sha256=published["averages"][1],
+            ),
+            EvidenceBinding(
+                kind="artifact",
+                ref=published["inputs"][0],
+                expected_sha256=published["inputs"][1],
+            ),
+        ),
+        json_path=("mean",),
+        csv_artifact_ref=published["inputs"][0],
+        csv_column="value",
+        csv_operation="mean",
+        equality_filters=(("kind", "obs"),),
+        absolute_tolerance=0.25,
+    )
+    plan_v2 = TaskPlanV2(
+        revision=2,
+        goal="Chart the supplied observations and report their averages.",
+        summary="One analyze step charts the observations and reports their averages.",
+        steps=(
+            TaskStepV2(
+                id="analyze",
+                title="Chart the observations and report their averages",
+                completion_criteria=(numeric_criterion,),
+            ),
+        ),
+    )
+    plan_json = plan_v2.model_dump_json()
+    plan_digest = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
+    with TestSessionLocal() as db:
+        db.add(
+            TaskPlanRecord(
+                task_id=lane["task_id"],
+                run_id=lane["run_id"],
+                revision=2,
+                digest=plan_digest,
+                status="validated",
+                plan_json=plan_json,
+            )
+        )
+        task_row = db.get(TaskRecord, lane["task_id"])
+        task_row.current_revision = 2
+        task_row.digest = plan_digest
+        db.commit()
+
+    with TestSessionLocal() as db:
+        passed_report = verify_step_v6(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            step_id="analyze",
+        )
+    assert passed_report.plan_revision == 2
+    assert passed_report.status == "passed"
+    assert [(item.criterion_id, item.status) for item in passed_report.outcomes] == [
+        ("mean-check", "passed")
+    ], "the numeric criterion passes against the corrected published rows"
+
+    switch_out2 = graph.builder.nodes["switch"].runnable.invoke(
+        {**state, "cursor": dispatch_out2["cursor"]}
+    )
+    assert switch_out2["cursor"]["next_action"] == "verify"
+    assert switch_out2["cursor"]["action_step_id"] == "analyze"
+
+    verify_out = graph.builder.nodes["verify"].runnable.invoke(
+        {**state, "cursor": switch_out2["cursor"]}
+    )
+    final = verify_out["cursor"]
+    assert "stopped" not in final
+    assert final["verification_recorded"] == ["analyze"]
+    assert final["verification_inspected"] == ["analyze"]
+
+    with TestSessionLocal() as db:
+        task = db.get(TaskRecord, lane["task_id"])
+        rows = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
+        settled = _v6_ledger(db, lane["task_id"], run_id=lane["run_id"])
+        cycle = (
+            db.query(TaskRepairCycle)
+            .filter_by(task_id=lane["task_id"], status="active")
+            .one()
+        )
+        allowance = db.get(TaskAllowanceRecord, lane["task_id"])
+    assert task.status == "completed", "durable completion on the v6 write path"
+    assert task.verified_steps_json == '["analyze"]'
+    assert len(rows) == 2
+    assert sorted(row.ordinal for row in rows) == [1, 2]
+    assert {row.status for row in rows} == {"failed", "succeeded"}
+    assert settled["rows"] == [], "every charge settled exactly once per attempt"
+    assert _dispatch_consumed(settled["consumed"]) == {
+        "steps": 1,
+        "model_turns": 2,
+        "tool_calls": 2,
+    }
+    assert cycle.grant_id is None
+    assert cycle.total_attempts == 3
+    assert allowance.count == 1, "no continuation granted for one cycle"
+    assert len(probe) == 4
+    assert gateway.legs == 2
+
+
+def test_restart_replays_committed_effects_without_generation():
+    """Tasks 4/7: a checkpoint death after the committed stage survives
+    restart by reusing the committed stage/ledger rows - never a second
+    generation (asserted at the ledger and session row level)."""
+    clients = _Clients()
+    db, session, run, _conversation = _database_session()
+    try:
+        runtime = _runtime(clients, session.id, run.id)
+        graph = build_conversation_graph(
+            _FailAfterStageSaver(session.id), runtime_factory=lambda: runtime
+        )
+        config = {"configurable": {"thread_id": str(session.id)}}
+        with pytest.raises(RuntimeError, match="checkpoint write injected"):
+            graph.invoke({"new_input": _stage_input("summarize the workspace")},
+                         config=config, durability="sync")
+        checkpoint = graph.get_state(config).values
+        graph.invoke(
+            {
+                "invocation_mode": "recover",
+                "cursor": checkpoint.get("cursor") or {"stage": "answer"},
+                "active_run_id": str(run.id),
+                "entries": checkpoint.get("entries", ()),
+            },
+            config=config,
+            durability="sync",
+        )
+        committed = (
+            db.query(SessionStageRecord).filter_by(session_id=session.id).all()
+        )
+        assert len(committed) == 1, "the stage was committed exactly once"
+        assert committed[0].stage_key == committed[0].digest
+        assert clients.calls == 1, (
+            "the restart reused the committed stage: no second generation"
+        )
+        recovered = graph.get_state(config).values
+        assert len(recovered["entries"]) >= 2, "input stays durable across the death"
+    finally:
+        db.close()
+
+
+def test_two_v6_tasks_share_context_not_authority(monkeypatch, tmp_path):
+    """Tasks 2/5/12: two v6 tasks in one conversation share the context
+    rows, while session authority transfers only through the owner door
+    and each task's ledger stays its own."""
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    _widen_v6_loop_limits(lane)
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list = []
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _journey_model_turn(probe, lane, (CORRECTED_PROGRAM,)),
+    )
+    published: dict = {}
+    gateway = _PublishingRepairGateway(
+        lane=lane,
+        probe=probe,
+        store=_store(monkeypatch, tmp_path),
+        published=published,
+        programs=(CORRECTED_PROGRAM,),
+        streams=(CORRECTED_LISTING,),
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+    assert "stopped" not in dispatch_out["cursor"]
+
+    lease = datetime.now(UTC) + timedelta(minutes=5)
+    with TestSessionLocal() as db:
+        # Authority is NOT shared while the first task owns the session.
+        late = Message(
+            conversation_id=lane["conversation_id"],
+            role="user",
+            content="companion task leg",
+        )
+        db.add(late)
+        db.flush()
+        with pytest.raises(
+            SessionAdmissionError, match="already has an admitted execution"
+        ):
+            admit_session_input(
+                db,
+                user_id=lane["user_id"],
+                conversation_id=lane["conversation_id"],
+                message_id=late.id,
+                through_sequence=1,
+            )
+        db.rollback()
+
+        # Context IS shared: the same session row underlies both tasks.
+        session = db.get(ConversationSession, lane["session_id"])
+        assert session.conversation_id == lane["conversation_id"]
+
+        # Transfer through the door only: finish A, release, then admit B.
+        owner_a = acquire_session_owner(db, claim=lane["claim"])
+        db.commit()
+        run_a = db.get(Run, lane["run_id"])
+        run_a.status = "completed"
+        db.query(RunJob).filter_by(run_id=run_a.id).one().lease_until = None
+        db.commit()
+        release_session_owner(db, owner=owner_a, disposition="idle")
+        db.commit()
+        late2 = Message(
+            conversation_id=lane["conversation_id"],
+            role="user",
+            content="companion task leg",
+        )
+        db.add(late2)
+        db.flush()
+        run_b = admit_session_input(
+            db,
+            user_id=lane["user_id"],
+            conversation_id=lane["conversation_id"],
+            message_id=late2.id,
+            through_sequence=1,
+        )
+        db.commit()
+        assert str(run_b.session_id) == str(lane["session_id"])
+        assert run_b.id != run_a.id
+
+        job_b = db.query(RunJob).filter_by(run_id=run_b.id).one()
+        job_b.fence = 1
+        job_b.owner_id = "companion-worker"
+        job_b.lease_until = lease
+        run_b.fence = 1
+        run_b.status = "running"
+        db.commit()
+        claim_b = Claim(
+            run_id=run_b.id,
+            fence=1,
+            lease_until=lease,
+            worker_id="companion-worker",
+            user_id=lane["user_id"],
+        )
+        owner_b = acquire_session_owner(db, claim=claim_b)
+        db.commit()
+        assert owner_b.run_id == run_b.id
+
+        plan_b = TaskPlan(
+            revision=1,
+            intent="Summarize the thread so far.",
+            steps=(
+                TaskStep(
+                    id="summarize",
+                    intent="Summarize the thread so far.",
+                    capability=lane["python_ref"],
+                    completion_checks=("The summary exists.",),
+                ),
+            ),
+            available_capabilities=(lane["python_ref"],),
+            status="validated",
+        )
+        task_b = TaskRecord(
+            run_id=run_b.id,
+            project_id=lane["project_id"],
+            conversation_id=lane["conversation_id"],
+            initiator_id=lane["user_id"],
+            mode="auto",
+            graph_version=6,
+            current_revision=1,
+            status="planned",
+            digest=plan_b.digest,
+        )
+        db.add(task_b)
+        db.flush()
+        db.add(
+            TaskPlanRecord(
+                task_id=task_b.id,
+                run_id=run_b.id,
+                revision=1,
+                digest=plan_b.digest,
+                status="validated",
+                plan_json=plan_b.model_dump_json(),
+            )
+        )
+        db.add(
+            TaskRepairCycle(
+                task_id=task_b.id,
+                ordinal=1,
+                total_attempts=3,
+                grant_id=None,
+                status="active",
+            )
+        )
+        db.commit()
+
+        # Ledgers are disjoint: A's dispatch charged only A's task.
+        settled_a = _v6_ledger(db, lane["task_id"], run_id=lane["run_id"])
+        settled_b = _v6_ledger(db, task_b.id, run_id=run_b.id)
+        assert _dispatch_consumed(settled_a["consumed"]) == {
+            "steps": 1,
+            "model_turns": 1,
+            "tool_calls": 1,
+        }
+        assert settled_b["rows"] == []
+        assert _dispatch_consumed(settled_b["consumed"]) == {}
+        assert (
+            db.query(TaskStepAttempt).filter_by(run_id=run_b.id).count() == 0
+        ), "the companion did no work of its own yet"
+        assert db.get(TaskRecord, task_b.id).status != "completed"
+        assert db.get(TaskRecord, lane["task_id"]).status != "completed"
+        assert db.get(TaskRecord, task_b.id).id != db.get(
+            TaskRecord, lane["task_id"]
+        ).id
+
+
+def test_wrong_mean_never_marks_step_ineligible(monkeypatch, tmp_path):
+    """Tasks 9/11 (PIN: behavior already at BASE): a zero-exit run whose
+    output is not the reviewed set publishes an output_invalid verdict -
+    the step stays selectable for a fresh attempt, never banned."""
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch)
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list = []
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _repair_model_turn(probe, lane, (WRONG_MEAN_PROGRAM, CORRECTED_PROGRAM)),
+    )
+    gateway = _ZeroExitCriterionGateway(
+        lane=lane,
+        probe=probe,
+        store=store,
+        published={},
+        programs=(WRONG_MEAN_PROGRAM, CORRECTED_PROGRAM),
+        streams=(ZERO_EXIT_LISTING, CORRECTED_LISTING),
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+
+    with TestSessionLocal() as db:
+        attempt_1 = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=lane["task_id"], step_id="analyze")
+            .one()
+        )
+        report_row = db.get(Artifact, attempt_1.diagnostic_artifact_id)
+    published_report = decode_python_report(
+        _stored_bytes(report_row).decode("utf-8")
+    )
+    assert published_report.outcome == "output_invalid"
+    assert published_report.exit_code == 0, "a zero-exit run stays eligible work"
+
+    switch_out = graph.builder.nodes["switch"].runnable.invoke(
+        {**state, "cursor": dispatch_out["cursor"]}
+    )
+    assert switch_out["cursor"]["next_action"] == "repair"
+    assert switch_out["cursor"]["action_step_id"] == "analyze"
+
+    step_out2 = graph.builder.nodes["step"].runnable.invoke(
+        {**state, "cursor": switch_out["cursor"]}
+    )
+    assert step_out2["cursor"]["step_id"] == "analyze"
+    assert step_out2["cursor"]["attempt"] == 2, (
+        "the failed step was re-selected: never banned"
+    )
+
+    with TestSessionLocal() as db:
+        rows = db.query(TaskStepAttempt).filter_by(
+            task_id=lane["task_id"], step_id="analyze"
+        ).all()
+        context = current_task_context(db, run_id=lane["run_id"])
+        progress = read_progress(db, run_id=lane["run_id"], context=context)
+    assert len(rows) == 1 and rows[0].status == "failed"
+    assert "analyze" in progress.step_ids
+    assert "analyze" not in progress.verified_steps
+    assert "analyze" not in progress.skipped_steps
+
+
+def test_exhausted_repairs_stop_honestly_within_one_cycle(monkeypatch, tmp_path):
+    """Tasks 9/11/14: three DISTINCT settled failures consume exactly the
+    configured cycle cap (config :34 = 3); the stop names the binding
+    dimension, the ledger stays settled, and no grant is invented."""
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    _widen_v6_loop_limits(lane)
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list = []
+    cycle_sources = (
+        _V6_FAILURE_SOURCE,
+        _V6_FAILURE_SOURCE + b"# attempt two\n",
+        _V6_FAILURE_SOURCE + b"# attempt three\n",
+    )
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _repair_model_turn(probe, lane, cycle_sources),
+    )
+    gateway = _PublishingRepairGateway(
+        lane=lane,
+        probe=probe,
+        store=store,
+        published={},
+        programs=cycle_sources,
+        streams=(_v6_failure_stream(),) * 3,
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    for attempt in range(3):
+        dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+            {**state, "cursor": step_out["cursor"]}
+        )
+        switch_out = graph.builder.nodes["switch"].runnable.invoke(
+            {**state, "cursor": dispatch_out["cursor"]}
+        )
+        if attempt < 2:
+            assert switch_out["cursor"]["next_action"] == "repair"
+            step_out = graph.builder.nodes["step"].runnable.invoke(
+                {**state, "cursor": switch_out["cursor"]}
+            )
+
+    refusal = switch_out["cursor"]
+    assert refusal["stopped"] == "allowance_exhausted"
+    assert refusal["next_action"] == "stop"
+    assert "total_attempts" in refusal["awaiting"]
+    assert "no fresh model diagnosis ran" in refusal["awaiting"]
+
+    with TestSessionLocal() as db:
+        rows = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
+        settled = _v6_ledger(db, lane["task_id"])
+        task = db.get(TaskRecord, lane["task_id"])
+        cycle = (
+            db.query(TaskRepairCycle)
+            .filter_by(task_id=lane["task_id"], status="active")
+            .one()
+        )
+    assert len(rows) == 3, "exactly three dispatches - never a fourth"
+    assert sorted(row.ordinal for row in rows) == [1, 2, 3]
+    assert settled["rows"] == []
+    assert _dispatch_consumed(settled["consumed"]) == {
+        "steps": 1,
+        "model_turns": 3,
+        "tool_calls": 3,
+    }
+    assert task.status != "completed"
+    assert cycle.grant_id is None
+    assert cycle.total_attempts == 3
+    assert gateway.legs == 3
+    assert len(probe) == 6
+
+
+def test_context_overflow_persists_input_and_blocks_dispatch():
+    """Tasks 5/7: an overflowing turn's input stays durable at the
+    session level while the honest provider error stops any dispatch,
+    charge, or attempt from happening."""
+    with TestSessionLocal() as db:
+        user, _project, conversation, prior_run, _claim, session = _v6_identity(db)
+        prior_run.status = "completed"
+        db.commit()
+        big_message = Message(
+            conversation_id=conversation.id, role="user", content="large " * 99 + "large"
+        )
+        db.add(big_message)
+        db.flush()
+        admitted = admit_session_input(
+            db,
+            user_id=user.id,
+            conversation_id=conversation.id,
+            message_id=big_message.id,
+            through_sequence=1,
+        )
+        db.commit()
+        assert (
+            db.query(SessionEntry).filter_by(session_id=session.id).count() == 1
+        ), "the admitted input is durable"
+        assert session.input_frontier == 1
+
+        clients = FakeClients(["must not be used"])
+        graph = build_conversation_graph(
+            InMemorySaver(),
+            runtime_factory=_runtime_factory(clients, context_bytes=80),
+        )
+        config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+        with pytest.raises(ProviderError) as refused:
+            graph.invoke(
+                {"new_input": _graph_input("large " * 100, 0)},
+                config=config,
+                durability="sync",
+            )
+        assert refused.value.code == "context_limit_exceeded"
+        assert clients.requests == []
+        checkpoint = graph.get_state(config)
+        assert checkpoint.values["entries"][0]["message"]["content"] == "large " * 100
+        assert Worker._v6_checkpoint_disposition(checkpoint) == "recover"
+
+        assert db.query(ToolOperation).filter_by(run_id=admitted.id).count() == 0
+        assert db.query(TaskStepAttempt).filter_by(run_id=admitted.id).count() == 0
+        assert (
+            db.query(SessionEntry).filter_by(session_id=session.id).count() == 1
+        ), "the overflow did not double-admit"
+
+
+def test_manual_tool_outcome_imported_once_under_owner():
+    """Tasks 5/6 (PIN: door exists at BASE): a manual tool outcome imports
+    exactly once through the owned-session door; replays stay idempotent
+    and the owner release closes the session cleanly."""
+    with TestSessionLocal() as db:
+        _user, _project, conversation, run, claim, session = _v6_identity(db)
+        outcome = Message(
+            conversation_id=conversation.id,
+            run_id=run.id,
+            role="tool",
+            content='{"result":"ok"}',
+        )
+        db.add(outcome)
+        db.commit()
+        with pytest.raises(SessionAdmissionError):
+            import_manual_outcome(
+                db,
+                session_id=session.id,
+                claim=claim,
+                outcome_id=uuid.uuid4(),
+            )
+        db.rollback()
+        owner = acquire_session_owner(db, claim=claim)
+        first = import_manual_outcome(
+            db, session_id=session.id, claim=claim, outcome_id=outcome.id
+        )
+        replay = import_manual_outcome(
+            db, session_id=session.id, claim=claim, outcome_id=outcome.id
+        )
+        assert first.id == replay.id
+        assert first.session_id == owner.session_id
+        db.commit()
+        entries = db.query(SessionEntry).filter_by(session_id=session.id).all()
+        assert len(entries) == 1, "one durable entry for the imported outcome"
+        assert first.sequence == entries[0].sequence
+
+        run.status = "completed"
+        db.query(RunJob).filter_by(run_id=run.id).one().lease_until = None
+        release_session_owner(db, owner=owner, disposition="idle")
+        db.commit()
+        assert session.owner_run_id is None
+        assert session.owner_fence is None
+        with pytest.raises(SessionAdmissionError, match="session is unavailable"):
+            import_manual_outcome(
+                db, session_id=session.id, claim=claim, outcome_id=outcome.id
+            )
+        db.rollback()
+
+
+def test_no_inference_escalation_without_authorization(monkeypatch, tmp_path):
+    """Tasks 6/8/12/13/14 gating: the initial cycle's doors admit within
+    their pins, and the non-initial cycle stays an OPEN door - validate
+    refuses with grant-absence, proving no inference escalated beyond
+    authorization (Task 15's door is NOT stubbed)."""
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    _widen_v6_loop_limits(lane)
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list = []
+    cycle_sources = (
+        _V6_FAILURE_SOURCE,
+        _V6_FAILURE_SOURCE + b"# attempt two\n",
+    )
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _repair_model_turn(probe, lane, cycle_sources),
+    )
+    gateway = _PublishingRepairGateway(
+        lane=lane,
+        probe=probe,
+        store=store,
+        published={},
+        programs=cycle_sources,
+        streams=(_v6_failure_stream(),) * 2,
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+    switch_out = graph.builder.nodes["switch"].runnable.invoke(
+        {**state, "cursor": dispatch_out["cursor"]}
+    )
+    assert switch_out["cursor"]["next_action"] == "repair"
+    step_out2 = graph.builder.nodes["step"].runnable.invoke(
+        {**state, "cursor": switch_out["cursor"]}
+    )
+    dispatch_out2 = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out2["cursor"]}
+    )
+    assert dispatch_out2["cursor"]["attempt"] == 2, (
+        "the second dispatch ran within attempt 2 of the same cycle"
+    )
+
+    with TestSessionLocal() as db:
+        cycle = (
+            db.query(TaskRepairCycle)
+            .filter_by(task_id=lane["task_id"], status="active")
+            .one()
+        )
+        # Within the pinned initial cycle: admitted, no grant fabricated.
+        validate_attempt_cycle(
+            attempt_ordinal=2,
+            cycle_ordinal=1,
+            total_attempts=3,
+            grant_id=None,
+        )
+        # The second cycle would need grant authority: OPEN door, pinned
+        # as refused, never stubbed.
+        with pytest.raises(TaskCycleError) as open_door:
+            validate_attempt_cycle(
+                attempt_ordinal=1,
+                cycle_ordinal=2,
+                total_attempts=3,
+                grant_id=None,
+            )
+        assert open_door.value.code == "cycle_grant_unavailable"
+        assert "grant authority is not implemented" in str(open_door.value)
+        rows = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
+    assert sorted(row.ordinal for row in rows) == [1, 2]
+    assert cycle.grant_id is None
+    assert gateway.legs == 2
+    assert len(probe) == 4, "no extra generation beyond the two attempts"
+
+
+def test_binding_ceiling_reported_for_default_cycle(monkeypatch, tmp_path):
+    """Gate 1 (blocker-4 carry): with config :34 = 3 and UNTOUCHED LoopLimits
+    defaults, pin which ceiling the maintained machinery reports as binding
+    first on a real v6 cycle - observed first, then pinned."""
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    # DEFAULTS UNTOUCHED: no _widen_v6_loop_limits here.
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list = []
+    cycle_sources = (
+        _V6_FAILURE_SOURCE,
+        _V6_FAILURE_SOURCE + b"# attempt two\n",
+    )
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _repair_model_turn(probe, lane, cycle_sources),
+    )
+    gateway = _PublishingRepairGateway(
+        lane=lane,
+        probe=probe,
+        store=store,
+        published={},
+        programs=cycle_sources,
+        streams=(_v6_failure_stream(),) * 2,
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+    switch_out = graph.builder.nodes["switch"].runnable.invoke(
+        {**state, "cursor": dispatch_out["cursor"]}
+    )
+    assert switch_out["cursor"]["next_action"] == "repair"
+    step_out2 = graph.builder.nodes["step"].runnable.invoke(
+        {**state, "cursor": switch_out["cursor"]}
+    )
+    assert step_out2["cursor"]["attempt"] == 2
+    dispatch_out2 = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out2["cursor"]}
+    )
+    switch_out2 = graph.builder.nodes["switch"].runnable.invoke(
+        {**state, "cursor": dispatch_out2["cursor"]}
+    )
+    assert switch_out2["cursor"]["next_action"] == "repair"
+    with pytest.raises(ProviderError) as refused:
+        graph.builder.nodes["step"].runnable.invoke(
+            {**state, "cursor": switch_out2["cursor"]}
+        )
+    assert refused.value.code == "tool_limit_exceeded"
+    assert refused.value.safe_message == (
+        "The model requested another tool after this run's tool allowance "
+        "ended. Start another turn to continue the search."
+    ), (
+        "OBSERVED at BASE: with LoopLimits defaults (max_tool_calls=2) and the "
+        "config cycle cap at 3, the LOOP tool allowance binds first and the "
+        "report names the tool allowance, not total_attempts"
+    )
+    assert "total_attempts" not in refused.value.safe_message
+
+    with TestSessionLocal() as db:
+        rows = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
+    assert len(rows) == 2, "two dispatches: the loop ceiling stopped the third"
+    assert gateway.legs == 2
+
+
+def test_graph_level_two_matching_fingerprints_end_to_end_attempt(monkeypatch, tmp_path):
+    """Gate 2 (blocker-4 carry, OPEN unless closed): one graph dispatch,
+    then a second with the IDENTICAL source. The reviewed capture door
+    refuses it ("identical source requires explicit authorized reuse"),
+    so the graph never yields the two matching fingerprints the pair rule
+    needs. No parse widened, no refusal weakened; the gate stays OPEN."""
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    store = _store(monkeypatch, tmp_path)
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    _widen_v6_loop_limits(lane)
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe: list = []
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _repair_model_turn(
+            probe, lane, (_V6_FAILURE_SOURCE, _V6_FAILURE_SOURCE)
+        ),
+    )
+    gateway = _PublishingRepairGateway(
+        lane=lane,
+        probe=probe,
+        store=store,
+        published={},
+        programs=(_V6_FAILURE_SOURCE, _V6_FAILURE_SOURCE),
+        streams=(_v6_failure_stream(),) * 2,
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    dispatch_out = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+    switch_out = graph.builder.nodes["switch"].runnable.invoke(
+        {**state, "cursor": dispatch_out["cursor"]}
+    )
+    assert switch_out["cursor"]["next_action"] == "repair"
+    step_out2 = graph.builder.nodes["step"].runnable.invoke(
+        {**state, "cursor": switch_out["cursor"]}
+    )
+    assert step_out2["cursor"]["step_id"] == "analyze"
+    assert step_out2["cursor"]["attempt"] == 2
+    with pytest.raises(ProviderError) as refused:
+        graph.builder.nodes["dispatch"].runnable.invoke(
+            {**state, "cursor": step_out2["cursor"]}
+        )
+    assert refused.value.code == "execution_interrupted"
+    assert "identical source requires explicit authorized reuse" in str(
+        refused.value.cause
+    )
+
+    with TestSessionLocal() as db:
+        rows = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
+    assert len(rows) == 1, (
+        "the graph never produced the second attempt the pair rule would need"
+    )
