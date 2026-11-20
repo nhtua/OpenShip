@@ -641,3 +641,35 @@ OPENSHIP_LIVE_SANDBOX_PROFILE_ID=<pinned profile> \
 id against the manager's own engine. Where the manager executes the pinned
 engine-local id only by pulling or retagging, this gate blocks and the design is
 reviewed: qualification is never weakened to a mutable tag.
+
+## Planning V2 qualification lanes — 2026-11-19
+
+Credential-free lane (default for every normal run — no database needed,
+postgres-marked modules deselect themselves) from `apps/api`:
+
+```sh
+env -u TEST_POSTGRES_URL PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' \
+  uv run python scripts/run_selected_tests.py --full-lane
+# recorded 2026-11-19 at blocker-5 head: 2,740 passed / 2 skipped / 0 failed, 8 shards
+```
+
+Integrated-PG lanes (5B seeds repaired + journey qualified; ONLY here do PG-marked
+modules run). Credentials are env-only: the disposable container
+`openship-sdd-pg` (postgres:15, host port `55432`) keeps its password in its own
+metadata — read it at runtime, never in arguments, files, reports or commits:
+
+```sh
+docker start openship-sdd-pg   # plain start; never a fresh docker run, never the model server on :1212
+TEST_POSTGRES_URL=<service URL assembled in the shell from the container's own env (user/password read at runtime, never written)> \
+  uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py \
+  tests/integration/test_task_allowances_postgres.py tests/integration/test_python_failed_publication_postgres.py
+# recorded: 19/0 allowance (after seed repair; BASE was 2 failed / 17 passed) + 3/0 journey
+```
+
+Service lanes NOT run, gates stay open behind explicit operator authorization:
+JetStream journey lane, full-stack browser lane (`OPENSHIP_FULL_STACK_*`
+selectors) and live provider acceptance (`OPENSHIP_LIVE_*` selectors above) —
+each names its own prerequisites and fails by design without them; none was
+synthesized. Parent Task 19 (its own journey/full-stack legs, `Dependencies:
+1–18`) and Task 20 (live acceptance) remain open until Tasks 15–18 exist; the
+feature gate `planning_v2_enabled` stays `False` in every lane.

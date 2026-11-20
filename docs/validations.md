@@ -246,3 +246,88 @@ change. JSON mode guarantees valid JSON, not the envelope's shape - the
 contract validators remain the authority - and strict `json_schema` stays a
 proposal because the request contract has no per-request schema carrier. No
 live tuple is claimed from this: the live lanes stay `pending`.
+
+### Planning V2 — blocker 5 integrated qualification, Checkpoints B & C closed (2026-11-19)
+
+Blocker 5 is an **integration buffer**, not a task close: it qualified the seams
+where the fourteen committed tasks meet, on the maintained v6 path
+(`config.py:33 planning_v2_enabled` stays `False`; feature gate never widened).
+Commits: `2e45d09`+`d3e6ea3` (5A), `f7410e4`+`c4daa2f` (5B), `8972c1d` (5C),
+`0c36e71` (5D). Credential-free lane at final head: **2,740 passed / 2 skipped /
+0 failed** across 8 shards (floor chain 2,721 → 2,725 → 2,738 → 2,740, every
+new test accounted, zero failures).
+
+**Checkpoint B (parent §313), per clause:** committed-stage replay across the
+lag order (operation committed → checkpoint write injected → death before
+publication → recover) publishes exactly **one** public response identity and
+reuses the committed stage (`test_checkpoint_lag_between_operation_and_publication_publishes_once`);
+an unsettled dispatch becomes **explicit uncertainty** — `0` new automatic
+executions, the charged attempt settled exactly once with zero open
+reservations and no live `ToolAttempt`/`ExecutionSlot` claim for the lane's
+dispatch, fail-closed through the pre-existing `execution_interrupted`
+vocabulary, never auto-repair (`test_unsettled_dispatch_becomes_uncertain`,
+`test_v6_worker_reconciles_unsettled_dispatch_without_redispatch` — the
+missing production consumer of `reconcile_pending_dispatch` wired beside the
+`graph_version == 6` block; v5 publication byte-for-byte unchanged); v6
+admission draws **bounded user-visible history only** — pinned, existing
+exclusion at `task_graph.py:351-352`, system prompt / current turn / hidden
+reasoning never injected (`test_v6_admission_draws_bounded_history_only`,
+labelled a pin); existing v5 graph/worker tests green (lane). Cross-run
+multi-run continuation journey stays **OPEN for parent Task 19** — recorded,
+not asserted.
+
+**Checkpoint C (parent §425), both legs:** credential-free leg qualified earlier
+(E3/E4); the integrated-PG leg now runs on real PostgreSQL (container
+`openship-sdd-pg`, host port 55432; `TEST_POSTGRES_URL` built ONLY into the
+process environment — password read at runtime, never in any tracked file or
+report; a `git grep` of the tracked tree for the container's fixture password
+returns **0 hits at every head** — the record names the policy, never the
+pattern itself). Seeds repaired from the
+REAL `043` migration surface first (BASE reproduction: 2 failed / 17 passed →
+19 passed / 0 failed after repair; the impossible 20 ms clock pin replaced by
+equality pins under real fence/clock semantics with evidence comments). Then
+`test_failed_report_survives_publication_replay_and_reload`,
+`test_failed_outputs_are_not_accepted_deliverables` and
+`test_failed_tool_message_contains_actionable_diagnostic` (3 passed / 0 failed
+on PG) drive the maintained client/gateway/publication over real PG with
+synthetic HTTP transport only: retained failure report artifact on PG rows with
+matching digests, identical reload byte-for-byte via `expire_all()` +
+projection, failed outputs refused as deliverables, actionable diagnostic in
+the tool message. Sanitizer + unchanged sandbox output-safety pins green
+(43 credential-free).
+
+**Ceiling binding observed at untouched defaults:** for a real v6 cycle, the
+LOOP ceiling (`LoopLimits.max_tool_calls = 2`, `capabilities/contracts.py:247-248`,
+UNTOUCHED) binds BEFORE the config cycle cap (`planning_v2_total_attempts_per_cycle`
+default 3): the third step-node selection raises `ProviderError`
+`tool_limit_exceeded` naming the tool allowance, and the message never
+invents the cycle dimension (`test_binding_ceiling_reported_for_default_cycle`).
+
+**Reviewed semantic judging (user-approved 2026-11-19, deterministic):** the
+`semantic` arm of the strict criterion union is now judged by closed-set
+predicates (`equal_normalized`, `contains`, `set_inclusion`, `field_match`,
+`numeric_agree`) over CITED published evidence rows only — digest-verified,
+byte-bounded, normalized — with abstain → `needs_input` for everything else;
+the missing/unsupported-method-cannot-pass invariant holds on every probed
+shape; the other six arms and `CriterionOutcomeV2` stayed byte-identical
+(`predicate=None` preserves the old abstain meaning). Model-as-judge remains
+out of this lane's scope; the blocker-3 `needs_input` floor stays standing.
+
+**Service lanes NOT run (gates stay open, by authorization design):** JetStream
+journey lane, full-stack (browser) lane and live provider acceptance — each
+requires explicit operator authorization/prerequisites (`OPENSHIP_FULL_STACK_*`
+selectors, disposable PostgreSQL/NATS, consented live calls); none was
+silently synthesized. Parent Task 19/20 legs stay OPEN deliberately
+(`Dependencies: 1–18`; Tasks 15–18 absent).
+
+**Carried open gates (recorded, not closed):** graph-level two-matching-fingerprint
+authorized reuse (maintained refusal at `sandboxes/source_versions.py:362` intact,
+v1-only parse at `:283` unwidened — second identical source refuses with
+"identical source requires explicit authorized reuse", pair never forms);
+cycle-grant authority (Tasks 15–18 — `cycle_grant_unavailable` refusal pinned,
+not stubbed); public-snapshot reload projections (Task 17A — deliberately not
+asserted); park-path reconciliation observation attribute (Task 15 owns
+parked-turn disposition); reviewed-judge refinements owed at merge time (empty
+row-sets agreeing under `field_match`/`equal_normalized`, blank-listed
+`expected_values` items, single-artifact self-compare arity, `contains`
+resolves JSON-path only, two abstain branches cite empty `evidence_refs`).

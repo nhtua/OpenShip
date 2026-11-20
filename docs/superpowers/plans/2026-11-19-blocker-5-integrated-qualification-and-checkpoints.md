@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan unit-by-unit. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**STATUS 2026-11-19: CLOSED** — all five units accepted at merge grade (`READY WITH MINORS`, 0 Critical; the one Important was a wording fix inside this unit's own evidence record, scoped fix applied before commit). Chain: 5A `2e45d09`+fix `d3e6ea3` · 5B `f7410e4`+`c4daa2f` · 5C `8972c1d` · 5D `0c36e71` · 5E docs close. Credential-free lane at final head: **2,740 / 2 / 0** (floor chain 2,721 → +4 → +0 → +13 → +2 = 2,740, every new test accounted). Evidence record: `docs/validations.md` (blocker-5 section) + `docs/operations/opensandbox.md` (lane commands). Blocker 5 closes NO parent task beyond the Task 7/Task 11 evidence gates; Tasks 15–20 and every service lane stay open. Next work: parent **Task 15** (with the 046-migration decision owed first).
+
 **Goal:** Close blocker 5 — a **buffered integration step**, not a master-plan task: take what blockers 1–4 proved (Tasks 1–14) and make it work as ONE maintained v6 agent path, qualifying the seams between tasks that no single task's tests exercised: Checkpoint B (committed-stage replay + uncertainty reconciliation, unproven on the worker path), Checkpoint C against real PostgreSQL, a cross-task integration journey over Tasks 1–14, and a reviewed semantic-judging method.
 
 **What blocker 5 deliberately does NOT do:** it closes no master-plan task beyond the Task 7 and Task 11 **evidence gates**. Parent **Task 19 stays OPEN** — its own header says `Dependencies: 1–18`, and Tasks 15–18 (continuation decisions, successor handoff, public API/UI projections, bootstrap/retain/restore) are absent, so its browser-reload, cross-run-continuation and full-stack legs cannot be exercised honestly without stubbing the doors it exists to qualify. Task 19 runs later, after blocker 6. The same for Task 20 (live, needs authorization).
@@ -32,11 +34,11 @@
 
 | Unit | Scope | Depends on | Status |
 | --- | --- | --- | --- |
-| 5A | Checkpoint B: wire unsettled-dispatch uncertainty reconciliation into the v6 worker path + qualification evidence for replay, crash order and bounded v6 admission history | 1–4 | Open |
-| 5B | Checkpoint C against real PostgreSQL: repair the two drifting allowance-PG fixture seeds, then qualify the failed-evidence journey on real PG | 5A | Open |
-| 5C | Cross-task integration qualification: one composed credential-free journey wiring Tasks 1–14 through the maintained doors (identity → admission → chat → replay → inputs → evidence → accounting → verification → repair), plus the two carried blocker-4 gates exercised honestly | 5A, 5B | Open |
-| 5D | Reviewed semantic-judging method: `semantic` criteria judged over cited evidence, deterministic and credential-free; missing method still cannot pass | 5C | Open |
-| 5E | Integrated qualification close: evidence record in `docs/validations.md` + runbook + whole-subplan merge-grade review | 5A–5D | Open |
+| 5A | Checkpoint B: wire unsettled-dispatch uncertainty reconciliation into the v6 worker path + qualification evidence for replay, crash order and bounded v6 admission history | 1–4 | **CLOSED** — `2e45d09`+`d3e6ea3`, Acceptable with minors, lane 2,725/2/0 |
+| 5B | Checkpoint C against real PostgreSQL: repair the two drifting allowance-PG fixture seeds, then qualify the failed-evidence journey on real PG | 5A | **CLOSED** — `f7410e4`+`c4daa2f`, Acceptable with minors, lane 2,725/2/0 (+3 PG deselected credential-free) |
+| 5C | Cross-task integration qualification: one composed credential-free journey wiring Tasks 1–14 through the maintained doors (identity → admission → chat → replay → inputs → evidence → accounting → verification → repair), plus the two carried blocker-4 gates exercised honestly | 5A, 5B | **CLOSED** — `8972c1d`, Acceptable with minors, lane 2,738/2/0; ceiling gate CLOSED by observation, fingerprint gate carried OPEN |
+| 5D | Reviewed semantic-judging method: `semantic` criteria judged over cited evidence, deterministic and credential-free; missing method still cannot pass | 5C | **CLOSED** — `0c36e71`, Acceptable with minors, lane 2,740/2/0; method approved by user before implementation |
+| 5E | Integrated qualification close: evidence record in `docs/validations.md` + runbook + whole-subplan merge-grade review | 5A–5D | **CLOSED** — merge-grade READY WITH MINORS (0 Critical, I1 credential-wording fix applied in the record); docs close committed |
 
 Do not mark parent Tasks 7/11/19 or blocker 5 complete because a single unit passes.
 
