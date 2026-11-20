@@ -584,19 +584,80 @@ def test_replay_consumed_and_expired_request_refuses_new_command():
         assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
 
 
-def test_narrowed_hard_cap_refuses_grant_without_moving_counters(monkeypatch):
+def test_hard_cap_measures_the_effective_allowance(monkeypatch):
     maintained = allowance_snapshot
-    pinned_caps = {"output_tokens": 4000, "model_turns": 192}
+    # The fixture route for caps: the ledger pins a ceiling on a GRANTED
+    # dimension (spec P6); nothing in config changes. ``base`` is the seeded
+    # lane's pinned base: model_turns 128, generation_attempts 256.
+    pinned_caps: dict[str, int] = {}
 
     def narrowed(db, *, task_id, run):
-        # The fixture route for caps: the ledger pins a ceiling below the next
-        # grant's increment (spec P6). Nothing in config changes.
-        return replace(maintained(db, task_id=task_id, run=run), hard_caps=dict(pinned_caps))
+        return replace(
+            maintained(db, task_id=task_id, run=run), hard_caps=dict(pinned_caps)
+        )
 
     monkeypatch.setattr("src.openship.runs.tasks.v6_decisions.allowance_snapshot", narrowed)
+    # The seeded lane's pinned base: the one unit every grant carries.
+    base = {"model_turns": 128, "generation_attempts": 256}
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+
+    def effective(lane, task_id):
+        """The task's effective allowance: pinned base plus every grant raised."""
+        totals = dict(base)
+        for row in lane.query(TaskGrantRecord).filter_by(task_id=task_id).all():
+            for dimension, amount in json.loads(row.increments_json).items():
+                totals[dimension] += amount
+        return totals
+
     with TestSessionLocal() as db:
+        # LEG 1 - the cap binds at the FIRST grant: the effective allowance is
+        # the pinned base (128), and this grant's pinned increment (128) would
+        # put it at 256, past a pinned cap of 192. Grants disable, they never
+        # reset: no grant row, no revision bump, no accounting moves.
+        pinned_caps.update({"output_tokens": 4000, "model_turns": 192})
         task = _seed_v6_lane(db)
-        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=now,
+        )
+        db.commit()
+        with pytest.raises(TaskDecisionError) as capped:
+            apply_task_decision_v2(
+                db,
+                principal_id=task.initiator_id,
+                task_id=task.id,
+                command=_displayed_command(db, task, request, "continue_execution"),
+                now=now,
+            )
+        assert capped.value.code == "grant_hard_cap"
+        assert "model_turns" in str(capped.value)
+        assert (
+            db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 0
+        )
+        allowance = db.get(TaskAllowanceRecord, task.id)
+        assert allowance.revision == 1
+        assert allowance.count == 1
+        assert json.loads(allowance.consumed_json) == {}
+        assert json.loads(allowance.usage_json) == {}
+        assert json.loads(allowance.reserved_json) == {}
+        # A refusal consumes nothing: the request stays open and displayable.
+        assert (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id, state="open")
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .count()
+            == 1
+        )
+    with TestSessionLocal() as db:
+        # LEG 2 - the cap sits exactly ON one grant's effective allowance, so
+        # the first grant lands and the SECOND refuses. ``generation_attempts``
+        # carries no cap and grows linearly to 512 while ``model_turns`` stays
+        # pinned at its cap: growth assertions stay true where no cap binds.
+        pinned_caps.update({"output_tokens": 4000, "model_turns": 256})
+        task = _seed_v6_lane(db)
         request = prepare_continuation_request(
             db,
             task_id=task.id,
@@ -614,9 +675,14 @@ def test_narrowed_hard_cap_refuses_grant_without_moving_counters(monkeypatch):
         )
         db.commit()
         assert first.grant_id is not None
-        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
-        # The cap was narrowed between the request opening and the next apply:
-        # the next pinned increment would cross it, so that grant is disabled.
+        grant_row = db.query(TaskGrantRecord).filter_by(task_id=task.id).one()
+        assert json.loads(grant_row.increments_json) == base
+        assert grant_row.allowance_revision == 2
+        assert grant_row.state == "open"
+        assert first.allowance_revision == 2
+        # One grant landed, so the effective allowance is base + one increment:
+        # model_turns reached its cap exactly, generation_attempts 512 uncapped.
+        assert effective(db, task.id) == {"model_turns": 256, "generation_attempts": 512}
         again = prepare_continuation_request(
             db,
             task_id=task.id,
@@ -637,13 +703,18 @@ def test_narrowed_hard_cap_refuses_grant_without_moving_counters(monkeypatch):
             )
         assert capped.value.code == "grant_hard_cap"
         assert "model_turns" in str(capped.value)
-        db.rollback()
-        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
+        assert (
+            db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
+        )
         allowance = db.get(TaskAllowanceRecord, task.id)
         assert allowance.revision == 2
         assert allowance.count == 1
         assert json.loads(allowance.consumed_json) == {}
         assert json.loads(allowance.usage_json) == {}
+        # The cap DISABLED the second grant; it did not reset or refund anything,
+        # so the effective allowance still stands at base + one increment and
+        # the uncapped dimension grew linearly to 512 (spec P6 and §5 growth).
+        assert effective(db, task.id) == {"model_turns": 256, "generation_attempts": 512}
 
 
 def test_command_binding_epoch_and_origin_must_match():

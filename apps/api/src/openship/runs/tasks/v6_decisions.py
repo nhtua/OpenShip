@@ -622,21 +622,26 @@ def apply_task_decision_v2(
     revision = int(allowance.revision)
 
     # P6 first, before anything moves: a pinned hard cap DISABLES the grant, it
-    # never resets a counter, so a refusal here leaves the ledger untouched.
-    prospective = dict(granted)
+    # never resets a counter, so a refusal here leaves the ledger untouched. The
+    # rule reads the EFFECTIVE allowance - the pinned base plus every grant
+    # already raised, projected forward by the one base unit this grant carries.
+    effective = {
+        dimension: base[dimension] + granted.get(dimension, 0)
+        for dimension in GRANT_DIMENSIONS
+    }
     for grant_kind in grant_kinds:
         for dimension in GRANT_DIMENSIONS:
             cap = snapshot.hard_caps.get(dimension)
             if cap is None:
                 continue
-            raised = prospective.get(dimension, 0) + base[dimension]
+            raised = effective[dimension] + base[dimension]
             if raised > cap:
                 raise TaskDecisionError(
                     "grant_hard_cap",
                     f"the pinned grant would push {dimension} past its pinned hard cap",
                 )
         for dimension in GRANT_DIMENSIONS:
-            prospective[dimension] = prospective.get(dimension, 0) + base[dimension]
+            effective[dimension] += base[dimension]
 
     # Spec §4 step 2: consume the request before the grants it spends exist.
     request.state = CONSUMED_STATE
