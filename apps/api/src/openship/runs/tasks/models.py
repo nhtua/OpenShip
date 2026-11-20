@@ -57,6 +57,16 @@ DECISION_ACTIONS = (
     "repeat_step",
     "continue_next",
 )
+V6_DECISION_KINDS = ("execution_continuation", "repair_cycle", "combined_continuation")
+V6_DECISION_ACTIONS = (
+    "continue_execution",
+    "authorize_repair_cycle",
+    "continue_and_repair",
+    "stop_task",
+    "provide_guidance",
+)
+GRANT_KINDS = ("execution_continuation", "repair_cycle")
+GRANT_STATES = ("open", "consumed")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:
@@ -302,6 +312,12 @@ class TaskDecisionRecord(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     resolved_at = Column(DateTime(timezone=True), nullable=True)
+    schema_version = Column(Integer, nullable=True, server_default="1")
+    resuming_run_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
     __table_args__ = (
         UniqueConstraint("run_id", "request_id", name="uq_task_decisions_run_request"),
@@ -309,8 +325,18 @@ class TaskDecisionRecord(Base):
             "plan_revision >= 0 AND (kind NOT IN ('plan_confirmation', 'recovery') OR plan_revision >= 1)",
             name="ck_task_decisions_revision",
         ),
-        CheckConstraint(_in("kind", DECISION_KINDS), name="ck_task_decisions_kind"),
+        CheckConstraint(
+            _in("kind", DECISION_KINDS)
+            + " OR (schema_version = 2 AND "
+            + _in("kind", V6_DECISION_KINDS)
+            + ")",
+            name="ck_task_decisions_kind",
+        ),
         CheckConstraint(_in("state", DECISION_STATES), name="ck_task_decisions_state"),
+        CheckConstraint(
+            "resuming_run_id IS NULL OR schema_version = 2",
+            name="ck_task_decisions_resuming_run",
+        ),
         Index("ix_task_decisions_task_id", "task_id"),
         Index("ix_task_decisions_run_id", "run_id"),
         Index(
@@ -319,6 +345,13 @@ class TaskDecisionRecord(Base):
             unique=True,
             postgresql_where=text("state = 'open'"),
             sqlite_where=text("state = 'open'"),
+        ),
+        Index(
+            "uq_task_decisions_open_task",
+            "task_id",
+            unique=True,
+            postgresql_where=text("state = 'open' AND schema_version = 2"),
+            sqlite_where=text("state = 'open' AND schema_version = 2"),
         ),
     )
 
@@ -359,6 +392,7 @@ class TaskDecisionCommandRecord(Base):
     created_at = Column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    schema_version = Column(Integer, nullable=True, server_default="1")
 
     __table_args__ = (
         UniqueConstraint(
@@ -367,13 +401,74 @@ class TaskDecisionCommandRecord(Base):
             name="uq_task_decision_commands_run_client_request",
         ),
         CheckConstraint(
-            _in("action", DECISION_ACTIONS), name="ck_task_decision_commands_action"
+            _in("action", DECISION_ACTIONS)
+            + " OR (schema_version = 2 AND "
+            + _in("action", V6_DECISION_ACTIONS)
+            + ")",
+            name="ck_task_decision_commands_action",
         ),
         CheckConstraint(
             "plan_revision >= 0", name="ck_task_decision_commands_revision"
         ),
         Index("ix_task_decision_commands_task_id", "task_id"),
         Index("ix_task_decision_commands_decision_id", "decision_id"),
+    )
+
+
+class TaskGrantRecord(Base):
+    """One explicit, server-minted grant consumed from a bound v6 decision.
+
+    The pinned per-dimension increments are carried only in ``increments_json``;
+    no numeric allowance column exists so no client field can request one.
+    """
+
+    __tablename__ = "task_grants"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    task_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("task_records.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    origin_run_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("runs.id", ondelete="SET NULL"),
+        nullable=False,
+    )
+    decision_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("task_decisions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    kind = Column(String(24), nullable=False)
+    cycle_ordinal = Column(Integer, nullable=True)
+    increments_json = Column(Text, nullable=False, server_default="{}")
+    allowance_revision = Column(Integer, nullable=False)
+    state = Column(String(16), nullable=False, server_default="open")
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    consumed_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "task_id",
+            "decision_id",
+            "kind",
+            name="uq_task_grants_task_decision_kind",
+        ),
+        Index(
+            "uq_task_grants_repair_cycle",
+            "task_id",
+            "cycle_ordinal",
+            unique=True,
+            postgresql_where=text(
+                "kind = 'repair_cycle' AND cycle_ordinal IS NOT NULL"
+            ),
+            sqlite_where=text("kind = 'repair_cycle' AND cycle_ordinal IS NOT NULL"),
+        ),
+        CheckConstraint(_in("kind", GRANT_KINDS), name="ck_task_grants_kind"),
+        CheckConstraint(_in("state", GRANT_STATES), name="ck_task_grants_state"),
     )
 
 
@@ -433,9 +528,7 @@ class TaskInputBinding(Base):
     producer_run_id = Column(
         UUID(as_uuid=True), ForeignKey("runs.id", ondelete="SET NULL"), nullable=True
     )
-    producer_run_required = Column(
-        Boolean, nullable=True
-    )
+    producer_run_required = Column(Boolean, nullable=True)
     purpose = Column(String(64), nullable=False)
     artifact_sha256 = Column(String(64), nullable=False)
     artifact_size_bytes = Column(Integer, nullable=True)
