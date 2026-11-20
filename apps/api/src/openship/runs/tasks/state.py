@@ -230,11 +230,15 @@ def _validated_attempt_cycle(
         )
     # Grant authority arrives with the ledger (D2b Option A): a fabricated
     # reference on the initial cycle still refuses FIRST, before any grant
-    # row is read, and a non-initial cycle opens only when this task's own
-    # durable grant names it. That grant is spent exactly once - at the
-    # cycle's first admitted attempt - through the maintained ledger
-    # authority; later attempts of the same active cycle revalidate through
-    # the active-cycle authority row above instead of re-consuming it. The
+    # row is read. A non-initial cycle opens only when this task's own
+    # durable grant names it, and that grant is spent exactly once - at the
+    # cycle's FIRST true admission. Both recorder legs reach the opening
+    # ordinal (task_graph.py binds the call AND records the result there,
+    # and the result door supports idempotent replays), so the spend is
+    # consulted BEFORE consuming: a grant already consumed for this task
+    # and this cycle - named by the active-cycle authority row validated
+    # above - re-enters ADMITTED without re-consuming, and only a still
+    # open grant is spent, through the maintained ledger authority. The
     # door mints and widens nothing.
     if cycle.grant_id is not None and cycle.ordinal == 1:
         raise TaskStateError(
@@ -247,31 +251,31 @@ def _validated_attempt_cycle(
                 "cycle_grant_unavailable",
                 "no unconsumed repair-cycle grant names that cycle for this task",
             )
-        first_attempt = (cycle.ordinal - 1) * cycle.total_attempts + 1
-        if attempt == first_attempt:
-            try:
-                consume_repair_cycle_grant(
-                    db,
-                    task_id=task.id,
-                    cycle_ordinal=cycle.ordinal,
-                    grant_id=cycle.grant_id,
-                    now=_now(),
-                )
-            except TaskDecisionError as spent:
-                raise TaskStateError(spent.code, str(spent)) from spent
-        else:
-            spent_row = (
-                db.query(TaskGrantRecord)
-                .filter_by(
-                    task_id=task.id,
-                    kind="repair_cycle",
-                    cycle_ordinal=cycle.ordinal,
-                )
-                .filter(TaskGrantRecord.id == cycle.grant_id)
-                .filter(TaskGrantRecord.state == "consumed")
-                .one_or_none()
+        spent_row = (
+            db.query(TaskGrantRecord)
+            .filter_by(
+                task_id=task.id,
+                kind="repair_cycle",
+                cycle_ordinal=cycle.ordinal,
             )
-            if spent_row is None:
+            .filter(TaskGrantRecord.id == cycle.grant_id)
+            .filter(TaskGrantRecord.state == "consumed")
+            .one_or_none()
+        )
+        if spent_row is None:
+            first_attempt = (cycle.ordinal - 1) * cycle.total_attempts + 1
+            if attempt == first_attempt:
+                try:
+                    consume_repair_cycle_grant(
+                        db,
+                        task_id=task.id,
+                        cycle_ordinal=cycle.ordinal,
+                        grant_id=cycle.grant_id,
+                        now=_now(),
+                    )
+                except TaskDecisionError as spent:
+                    raise TaskStateError(spent.code, str(spent)) from spent
+            else:
                 raise TaskStateError(
                     "cycle_grant_unavailable",
                     "no unconsumed repair-cycle grant names that cycle for this task",

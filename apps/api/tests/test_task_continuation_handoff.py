@@ -43,7 +43,7 @@ from src.openship.runs.models import Outbox, Run, RunJob
 from src.openship.runs.queue import Claim
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.continuation import admit_task_successor
-from src.openship.runs.tasks.contracts import TaskProgress
+from src.openship.runs.tasks.contracts import TaskCallBinding, TaskProgress
 from src.openship.runs.tasks.inference import _plan_of
 from src.openship.runs.tasks.models import (
     TaskDecisionRecord,
@@ -56,6 +56,7 @@ from src.openship.runs.tasks.models import (
 from src.openship.runs.tasks.state import (
     TaskStateError,
     record_attempt_result,
+    record_task_call,
     save_plan,
 )
 from src.openship.runs.tasks.task_context import (
@@ -777,3 +778,232 @@ def test_door_refuses_an_unmatched_cycle_two_with_truthful_prose():
             )
         assert refused.value.code == "cycle_grant_unavailable"
         assert GRANT_UNMATCHED_PROSE in str(refused.value)
+
+
+def _opened_cycle_two_lane(
+    db,
+) -> tuple[
+    TaskRecord,
+    TaskGrantRecord,
+    TaskRepairCycle,
+    Claim,
+    TaskExecutionContext,
+    ToolOperation,
+]:
+    """The OPENING of cycle two, reached the way task_graph reaches it.
+
+    The ledger decision AUTHORIZES the next cycle through 15C's doors first
+    (grant OPEN, hand-building nothing), 16A admits the recorded successor,
+    and the successor carries the resume state the door validates: session
+    owner naming it at its fence, its job claimed by the worker. One plan
+    revision is saved through the maintained recorder door and the cycle-
+    one band of the step is put through the SAME door - so when the opening
+    arrives the step already carries ``(ordinal - 1) * total_attempts``
+    committed attempts, the arithmetic task_graph.py's attempt ordinals run
+    on (:1527-1529), and record_task_call accepts the opening ordinal. The
+    grant stays OPEN: the door spends it, not the seed. The cycle-two row is
+    the durable shape materialized here because no maintained writer mints
+    one yet - the door mints neither cycles nor grants.
+    """
+    task = _seed_v6_lane(db)
+    request = prepare_continuation_request(
+        db,
+        task_id=task.id,
+        originating_run_id=task.run_id,
+        kind="repair_cycle",
+        now=LANE_NOW,
+    )
+    db.commit()
+    apply_task_decision_v2(
+        db,
+        principal_id=task.initiator_id,
+        task_id=task.id,
+        command=_displayed_command(
+            db,
+            task,
+            request,
+            "authorize_repair_cycle",
+            allowance_revision=1,
+        ),
+        now=LANE_NOW,
+    )
+    db.commit()
+    grant = (
+        db.query(TaskGrantRecord)
+        .filter_by(task_id=task.id, kind="repair_cycle")
+        .one()
+    )
+    assert grant.state == "open"
+    decision_id = (
+        db.query(TaskDecisionRecord)
+        .filter_by(task_id=task.id)
+        .filter(TaskDecisionRecord.schema_version == 2)
+        .one()
+        .id
+    )
+    successor = admit_task_successor(
+        db,
+        decision_id=decision_id,
+        task_id=task.id,
+        principal_id=task.initiator_id,
+    )
+    db.commit()
+    session = db.get(ConversationSession, successor.session_id)
+    session.owner_run_id = successor.id
+    session.owner_fence = successor.fence
+    db.query(RunJob).filter_by(run_id=successor.id).one().owner_id = "handoff-worker"
+    db.commit()
+    claim = Claim(
+        run_id=successor.id,
+        fence=successor.fence,
+        lease_until=LANE_NOW + timedelta(minutes=5),
+        worker_id="handoff-worker",
+        user_id=task.initiator_id,
+    )
+    _plan_saved_for(db, task, claim)
+    cycle_one = db.query(TaskRepairCycle).filter_by(task_id=task.id, ordinal=1).one()
+    assert grant.cycle_ordinal == cycle_one.ordinal + 1
+    origin_row = db.get(Run, successor.id)
+    cycle_one_context = current_task_context(db, run_id=successor.id)
+    for ordinal in (1, 2, 3):
+        spent = _operation(db, origin_row, task.initiator_id, f"cycle-one:{ordinal}")
+        db.commit()
+        record_attempt_result(
+            db,
+            claim,
+            step_id="inspect",
+            attempt=ordinal,
+            operation_id=spent.id,
+            context=cycle_one_context,
+        )
+        db.commit()
+    cycle_two = TaskRepairCycle(
+        task_id=task.id,
+        ordinal=grant.cycle_ordinal,
+        total_attempts=cycle_one.total_attempts,
+        grant_id=grant.id,
+        status="active",
+    )
+    db.add(cycle_two)
+    db.commit()
+    context = current_task_context(db, run_id=successor.id)
+    operation = _operation(db, origin_row, task.initiator_id, "cycle-two:opening")
+    db.commit()
+    return task, grant, cycle_two, claim, context, operation
+
+
+def test_granted_cycle_opening_admits_through_both_recorder_legs():
+    """The opening ordinal enters the cycle leg through BOTH recorder doors.
+
+    task_graph.py records the opening attempt twice: record_task_call binds
+    the logical call BEFORE dispatch, then record_attempt_result settles the
+    committed operation AFTER dispatch - both at the SAME opening ordinal
+    (the attempt arithmetic at :1527-1529). The call-binding leg is the
+    FIRST true admission and spends the open grant through the ledger
+    authority; the result leg re-enters the door and finds the consumed
+    witness for this task and cycle, so it is admitted WITHOUT a second
+    consume - the grant's consumed_at never moves and one attempt row
+    lands on the granted cycle.
+    """
+    with TestSessionLocal() as db:
+        task, grant, cycle_two, claim, context, operation = _opened_cycle_two_lane(
+            db
+        )
+        first_attempt = (cycle_two.ordinal - 1) * cycle_two.total_attempts + 1
+        record_task_call(
+            db,
+            claim,
+            binding=TaskCallBinding(
+                schema_version=1,
+                run_id=claim.run_id,
+                plan_revision=task.current_revision,
+                step_id="inspect",
+                attempt=first_attempt,
+                logical_call_id="model:1:call:0",
+            ),
+            context=context,
+        )
+        db.commit()
+        assert grant.state == "consumed"
+        consumed_at = grant.consumed_at
+        record_attempt_result(
+            db,
+            claim,
+            step_id="inspect",
+            attempt=first_attempt,
+            operation_id=operation.id,
+            context=context,
+        )
+        db.commit()
+        recorded = db.query(TaskStepAttempt).filter_by(operation_id=operation.id).one()
+        assert recorded.cycle_ordinal == cycle_two.ordinal
+        assert recorded.cycle_id == cycle_two.id
+        assert grant.state == "consumed"
+        assert grant.consumed_at == consumed_at
+
+
+def test_opening_replay_admits_without_a_second_consume():
+    """The result door's idempotent replay re-enters through the witness."""
+    with TestSessionLocal() as db:
+        _task, grant, cycle_two, claim, context, operation = _opened_cycle_two_lane(
+            db
+        )
+        first_attempt = (cycle_two.ordinal - 1) * cycle_two.total_attempts + 1
+        record_attempt_result(
+            db,
+            claim,
+            step_id="inspect",
+            attempt=first_attempt,
+            operation_id=operation.id,
+            context=context,
+        )
+        db.commit()
+        assert grant.state == "consumed"
+        consumed_at = grant.consumed_at
+        record_attempt_result(
+            db,
+            claim,
+            step_id="inspect",
+            attempt=first_attempt,
+            operation_id=operation.id,
+            context=context,
+        )
+        db.commit()
+        assert grant.consumed_at == consumed_at
+        assert grant.state == "consumed"
+        assert (
+            db.query(TaskStepAttempt).filter_by(operation_id=operation.id).count()
+            == 1
+        )
+
+
+def test_foreign_task_cannot_claim_an_open_repair_grant():
+    """Another task's cycle two naming an OPEN grant names no grant of its own."""
+    with TestSessionLocal() as db:
+        _task, grant, cycle_two, _claim, _context, _first_operation = (
+            _granted_cycle_two_lane(db)
+        )
+        assert grant.state == "open"
+        other = _seed_v6_lane(db)
+        foreign = TaskRepairCycle(
+            task_id=other.id,
+            ordinal=grant.cycle_ordinal,
+            total_attempts=cycle_two.total_attempts,
+            grant_id=grant.id,
+            status="active",
+        )
+        db.add(foreign)
+        db.commit()
+        other_claim = _claim_lane(db, other)
+        with pytest.raises(TaskStateError) as refused:
+            record_attempt_result(
+                db,
+                other_claim,
+                step_id="inspect",
+                attempt=(grant.cycle_ordinal - 1) * foreign.total_attempts + 1,
+                operation_id=uuid.uuid4(),
+                context=current_task_context(db, run_id=other.run_id),
+            )
+        assert refused.value.code == "cycle_grant_unavailable"
+        assert GRANT_UNMATCHED_PROSE in str(refused.value)
+        assert grant.state == "open"
