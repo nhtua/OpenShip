@@ -5,58 +5,43 @@ the schema-2 ``TaskDecisionRecord`` row with its ``resuming_run_id``, the
 ``TaskRunBinding`` lineage row, the queued v6 ``Run`` with its job and its
 single command outbox intent - and admits that unique successor to one
 dispatch claim. It creates nothing and mutates nothing except one
-idempotent configuration pin: the lane's current ``model_configuration``/
-``execution_configuration`` payloads, already carried by the decision's
-origin run, are written once into the successor's NULL
-``Run.execution_configuration`` ("not recorded" until pinned). Re-admission
-with the same lane configuration is a no-op; a lane configuration that
-moved against an already-pinned successor refuses with
-``policy_change_before_claim`` and dispatches nothing, so both crash orders
-- decision committed but origin finalization lost, checkpoint written but
-cursor swap lost before commit - converge to the SAME recorded Run with
-grants, runs and outbox intents unmoved. Prior runs' recorded snapshots are
-never touched. Refusals reuse the maintained code-bearing family of the
-decision surface (``TaskDecisionError`` from v6_decisions.py, the same
-TaskStateError-style shape) with the handoff codes the spec pins:
-``successor_missing``, ``scope_mismatch``, ``successor_started``,
-``successor_unbound``, ``successor_outbox_lost`` and
+idempotent configuration pin: the lane's CURRENT pinned execution
+configuration - the decision's origin run's own
+``Run.execution_configuration``, decoded through the maintained contract
+(``decode_execution_config``, the same decode the worker re-runs on claim)
+- is copied FLAT into the successor's NULL
+``Run.execution_configuration`` ("not recorded" until pinned), re-serialized
+exactly as the maintained writers do, so the successor's recorded policy
+round-trips through the maintained decode. When the lane fixture carries
+no recorded configuration there is nothing to pin and the successor stays
+NULL - the honest NULL choice. Re-admission with the same lane
+configuration is a no-op; a lane configuration that moved against an
+already-pinned successor - or a recorded policy the maintained decode
+cannot read (superseded or unreadable: claim would decode a policy nobody
+can support) - refuses with ``policy_change_before_claim`` and dispatches
+nothing. Both crash orders - decision committed but origin finalization
+lost, checkpoint written but cursor swap lost before commit - converge to
+the SAME recorded Run with grants, runs and outbox intents unmoved. Prior
+runs' recorded snapshots are never touched. Refusals reuse the maintained
+code-bearing family of the decision surface (``TaskDecisionError`` from
+v6_decisions.py, the same TaskStateError-style shape) with the handoff
+codes the spec pins: ``successor_missing``, ``scope_mismatch``,
+``successor_started``, ``successor_unbound``, ``successor_outbox_lost`` and
 ``policy_change_before_claim``. The caller owns the commit boundary; the
 session-resume reconciler arrives with Task 16C.
 """
 
 from __future__ import annotations
 
-import json
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from ...capabilities.contracts import decode_execution_config
 from ..models import Outbox, Run
 from ..sessions.models import ConversationSession
 from .models import TaskDecisionRecord, TaskRecord, TaskRunBinding
 from .v6_decisions import TaskDecisionError
-
-#: The lane configuration payloads one pin records, in the order the durable
-#: ``Run`` carries them. NULL inside the record stays "not recorded", never a
-#: guess.
-LANE_CONFIG_COLUMNS = ("model_configuration", "execution_configuration")
-
-
-def _config_record(run: Run) -> dict:
-    """The run's lane configuration payloads, parsed for exact comparison."""
-    record: dict = {}
-    for column in LANE_CONFIG_COLUMNS:
-        text = getattr(run, column)
-        if text is None:
-            record[column] = None
-            continue
-        try:
-            record[column] = json.loads(text)
-        except (TypeError, ValueError) as corrupt:
-            # The ledger's corrupt-data family, as in v6_decisions.py: a
-            # persisted payload that is not JSON fails closed, not unclassified.
-            raise ValueError("persisted lane configuration is corrupt") from corrupt
-    return record
 
 
 def admit_task_successor(
@@ -76,9 +61,12 @@ def admit_task_successor(
     the decision belongs to. A broken successor shape refuses with its pinned
     code and mutates nothing. Admission is non-mutating EXCEPT the one
     idempotent pin: with the successor's configuration unrecorded, the lane's
-    current configuration is written into it; with it already pinned, an
-    equal lane configuration is a no-op and a moved one refuses with
-    ``policy_change_before_claim`` - the successor keeps the policy it was
+    current pinned execution configuration (the decision origin's own
+    ``execution_configuration``, FLAT through the maintained decode - or NULL,
+    "not recorded", when the lane carries none) is written into it; with it
+    already pinned, an equal lane configuration is a no-op and a moved one -
+    or a recorded policy the maintained decode cannot read - refuses with
+    ``policy_change_before_claim``: the successor keeps the policy it was
     recorded under, and no prior run's snapshot is touched. Re-admission
     revalidates and returns the same Run: grants, runs and outbox intents
     never move, so crash replays of either crash order converge here.
@@ -156,18 +144,40 @@ def admit_task_successor(
             "the successor's command outbox intent is absent or consumed away",
         )
 
-    current = _config_record(origin)
+    current = (
+        decode_execution_config(origin.execution_configuration)
+        if origin.execution_configuration is not None
+        else None
+    )
     if successor.execution_configuration is None:
-        # The one pin write, landing with the caller's commit like 15D's
-        # successor transaction: the lane's CURRENT configuration, recorded
-        # exactly once for this queued generation.
-        successor.execution_configuration = json.dumps(
-            current, sort_keys=True, separators=(",", ":")
-        )
-        db.flush()
-    elif json.loads(successor.execution_configuration) != current:
-        raise TaskDecisionError(
-            "policy_change_before_claim",
-            "the lane configuration moved against the successor's pinned one",
-        )
+        if current is not None:
+            # The one pin write, FLAT and contract-shaped: the lane's
+            # current pinned execution configuration copied through the
+            # maintained decode and re-serialized as the maintained writers
+            # do, so decode_execution_config - the worker's claim decode -
+            # round-trips this payload exactly.
+            successor.execution_configuration = current.model_dump_json()
+            db.flush()
+        # else: the lane fixture carries no recorded configuration - nothing
+        # to pin, the successor stays NULL ("not recorded"), the honest NULL
+        # choice; the comparison below still refuses if the successor ever
+        # held a pinned policy this lane no longer records.
+    else:
+        try:
+            recorded = decode_execution_config(successor.execution_configuration)
+        except ValueError as unreadable:
+            # Honest mapping: an unreadable or unsupported recorded policy is
+            # indistinguishable, for the claim, from a superseded one - both
+            # must block and dispatch nothing - so the maintained decode
+            # failure carries the pinned policy code rather than an invented
+            # seventh code.
+            raise TaskDecisionError(
+                "policy_change_before_claim",
+                "the successor configuration is unreadable or unsupported",
+            ) from unreadable
+        if current is None or recorded.model_dump() != current.model_dump():
+            raise TaskDecisionError(
+                "policy_change_before_claim",
+                "the lane configuration moved against the successor's pinned one",
+            )
     return successor

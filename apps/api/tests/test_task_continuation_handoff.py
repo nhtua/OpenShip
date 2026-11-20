@@ -10,15 +10,21 @@ crash replay after the decision committed but before the origin
 finalization ran, and the one after a checkpoint written but a cursor swap
 lost before commit - returns the SAME single Run with grants, runs and
 outbox intents unmoved. Admission mutates only the one idempotent
-configuration pin: the lane's current ``model_configuration``/
-``execution_configuration`` payloads are written once into the successor's
-NULL ``Run.execution_configuration``; the same lane configuration re-admits
-as a no-op, and a lane configuration that moved against an already-pinned
-successor refuses with ``policy_change_before_claim`` and dispatches
-nothing - the successor keeps its recorded policy and its queued place.
-The refusal table below pins the handoff codes the maintained decision
-family carries: missing, foreign, started, unbound and outbox-lost each
-refuse with its own code.
+configuration pin: the lane's current pinned execution configuration - the
+decision's own origin-run ``execution_configuration`` payload, flat through
+the maintained contract - is copied once into the successor's NULL
+``Run.execution_configuration`` when the lane records one (a lane fixture
+without a configuration leaves the successor NULL, "not recorded"); the
+same lane configuration re-admits as a no-op, and a lane configuration
+that moved against an already-pinned successor - or a recorded policy the
+maintained decode cannot read - refuses with
+``policy_change_before_claim`` and dispatches nothing: the successor keeps
+its recorded policy and its queued place, and the pin round-trips
+through ``decode_execution_config``, the decode the worker re-runs on
+claim. The refusal table below pins the handoff codes the maintained
+decision family carries: missing (null and unknown-id), foreign
+(principal/task/decision/recorded-actor), started, unbound and outbox-lost
+each refuse with their own code.
 """
 
 from __future__ import annotations
@@ -30,6 +36,8 @@ from uuid import UUID
 
 import pytest
 
+from src.openship.auth.models import User
+from src.openship.capabilities.contracts import decode_execution_config
 from src.openship.runs.models import Outbox, Run
 from src.openship.runs.tasks.continuation import admit_task_successor
 from src.openship.runs.tasks.models import (
@@ -47,26 +55,6 @@ from tests.conftest import TestSessionLocal
 from tests.test_task_decisions_v6 import _displayed_command, _seed_v6_lane
 
 LANE_NOW = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
-
-
-def _lane_configuration(origin: Run) -> dict:
-    """The lane's current configuration payloads as one comparable record.
-
-    NULL stays NULL: "not recorded" is a value the pin compares, never a
-    guess, and a prior run's snapshot is read here - never rewritten.
-    """
-    return {
-        "model_configuration": (
-            json.loads(origin.model_configuration)
-            if origin.model_configuration is not None
-            else None
-        ),
-        "execution_configuration": (
-            json.loads(origin.execution_configuration)
-            if origin.execution_configuration is not None
-            else None
-        ),
-    }
 
 
 def _seed_recorded_successor(db) -> tuple[TaskRecord, UUID]:
@@ -154,12 +142,14 @@ def test_duplicate_commands_and_crash_create_one_successor():
         )
         successor = db.get(Run, admitted.id)
         assert successor.status == "queued"
-        # The one pin write landed with the caller's commit and carries the
-        # lane's current configuration payloads; the origin's snapshot is the
-        # lane fixture itself, never touched by admission.
-        origin = db.get(Run, task.run_id)
-        assert json.loads(successor.execution_configuration) == _lane_configuration(
-            origin
+        # The pin round-trips through the MAINTAINED decode - the same
+        # decode the worker re-runs on claim - and names exactly the lane's
+        # current pinned execution configuration, flat and contract-shaped.
+        assert (
+            decode_execution_config(successor.execution_configuration).model_dump()
+            == decode_execution_config(
+                db.get(Run, task.run_id).execution_configuration
+            ).model_dump()
         )
 
 
@@ -175,7 +165,9 @@ def test_policy_change_before_claim_dispatches_nothing():
         )
         db.commit()
         assert db.get(Run, admitted.id).execution_configuration is not None
-        pinned = _lane_configuration(db.get(Run, task.run_id))
+        pinned = decode_execution_config(
+            db.get(Run, task.run_id).execution_configuration
+        ).model_dump()
         # The lane fixture's configuration moved before the claim: a narrower
         # output ceiling is a different policy for the successor's next work.
         origin = db.get(Run, task.run_id)
@@ -208,7 +200,106 @@ def test_policy_change_before_claim_dispatches_nothing():
         )
         successor = db.get(Run, admitted.id)
         assert successor.status == "queued"
-        assert json.loads(successor.execution_configuration) == pinned
+        assert (
+            decode_execution_config(successor.execution_configuration).model_dump()
+            == pinned
+        )
+
+
+def test_admission_refuses_an_unknown_decision_record():
+    """A decision id the ledger never recorded names no successor at all."""
+    with TestSessionLocal() as db:
+        task, _decision_id = _seed_recorded_successor(db)
+        with pytest.raises(TaskDecisionError) as refused:
+            admit_task_successor(
+                db,
+                decision_id=uuid.uuid4(),
+                task_id=task.id,
+                principal_id=task.initiator_id,
+            )
+        assert refused.value.code == "successor_missing"
+
+
+def test_admission_refuses_a_principal_the_decision_did_not_record():
+    """The decision recorded a different principal than the claim names.
+
+    Honest seed: a real second user row through the maintained model and the
+    committed decision row re-recorded with that actor - a decision consumed
+    under one principal admitted under the task's own initiator must still
+    refuse with the ``scope_mismatch`` vocabulary, exercising the recorded-
+    actor leg of the admission principal check.
+    """
+    with TestSessionLocal() as db:
+        task, decision_id = _seed_recorded_successor(db)
+        other = User(
+            username=f"handoff-actor-{uuid.uuid4().hex[:12]}",
+            email=f"handoff-actor-{uuid.uuid4().hex[:12]}@example.test",
+            password_hash="hash",
+        )
+        db.add(other)
+        db.flush()
+        (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .one()
+        ).actor_id = other.id
+        db.commit()
+        with pytest.raises(TaskDecisionError) as refused:
+            admit_task_successor(
+                db,
+                decision_id=decision_id,
+                task_id=task.id,
+                principal_id=task.initiator_id,
+            )
+        assert refused.value.code == "scope_mismatch"
+
+
+def test_admission_refuses_an_unreadable_pinned_configuration():
+    """A recorded policy the maintained decode cannot read blocks the claim.
+
+    Review Focus 5's shape: the successor carries a payload that is neither
+    a supported execution configuration (no schema version at all) - the
+    worker's claim decode would fail exactly here - so admission refuses
+    with the pinned ``policy_change_before_claim`` code, dispatches nothing
+    and keeps the successor queued.
+    """
+    with TestSessionLocal() as db:
+        task, decision_id = _seed_recorded_successor(db)
+        admitted = admit_task_successor(
+            db,
+            decision_id=decision_id,
+            task_id=task.id,
+            principal_id=task.initiator_id,
+        )
+        db.commit()
+        successor = db.get(Run, admitted.id)
+        successor.execution_configuration = json.dumps(
+            {"policy": "carried-forward-superseded"}
+        )
+        db.commit()
+        with pytest.raises(TaskDecisionError) as refused:
+            admit_task_successor(
+                db,
+                decision_id=decision_id,
+                task_id=task.id,
+                principal_id=task.initiator_id,
+            )
+        assert refused.value.code == "policy_change_before_claim"
+        assert (
+            db.query(Run).filter(Run.conversation_id == task.conversation_id).count()
+            == 2
+        )
+        assert (
+            db.query(Outbox)
+            .filter(
+                Outbox.conversation_id == task.conversation_id,
+                Outbox.destination == "command",
+            )
+            .count()
+            == 1
+        )
+        assert db.get(Run, admitted.id).status == "queued"
 
 
 def _refusal_missing_successor(db) -> tuple[UUID, UUID, UUID]:
