@@ -17,9 +17,11 @@ The honesty floors pinned here:
   blocker-1 chain - cannot contribute verified evidence to a dependent
   criterion: the dependent outcome stays ``needs_input``/``failed``, never
   ``passed``.
-* A semantic criterion with an explicit question and cited evidence has no
-  reviewed judge method, so its honest stage is ``needs_input``; passing one
-  requires Blocker 5's reviewed inference work, not a verdict here.
+* A ``semantic`` criterion keeps the honesty floors: with an explicit question
+  but NO reviewed predicate method its honest stage stays ``needs_input`` (citing
+  its evidence, never a pass). The reviewed judge decides only its closed
+  predicate set over the CITED published rows - uncited, oversized or
+  undecidable input still abstains - and a cited contradiction ``fails``.
 """
 
 import hashlib
@@ -149,13 +151,27 @@ def _publish(db, store, run, operation, *, name, media_type, data):
     return row
 
 
-def _criterion(kind_cls, criterion_id, binding, artifact_key, collection_override=None):
-    """One criterion of ``kind_cls`` bound to the named lane artifact identity."""
+def _criterion(
+    kind_cls,
+    criterion_id,
+    binding,
+    artifact_key,
+    collection_override=None,
+    semantic=None,
+):
+    """One criterion of ``kind_cls`` bound to the named lane artifact identity.
+
+    ``semantic`` replaces the argument set ONLY for the semantic arm - a
+    prewritten dict carrying the reviewed predicate parameters - so a lane
+    tuple can pin a ``semantic`` criterion that the reviewed judge carries.
+    """
     kind, collection = _CRITERION_KIND[kind_cls]
     if kind == "semantic":
-        argument = {
-            "question": "Does the published chart depict the supplied observations?"
-        }
+        argument = (
+            semantic
+            if semantic is not None
+            else {"question": "Does the published chart depict the supplied observations?"}
+        )
     elif collection_override is not None:
         argument = {collection: collection_override}
     elif artifact_key == "dependency" or artifact_key == "fabricated":
@@ -295,6 +311,7 @@ def _lane(
                 if isinstance(entry, tuple):
                     kind_cls, artifact_key = entry[0], entry[1]
                     override = entry[2] if len(entry) > 2 else None
+                    semantic = entry[3] if len(entry) > 3 else None
                     binding = EvidenceBinding(
                         kind="artifact",
                         ref=identities[artifact_key],
@@ -307,6 +324,7 @@ def _lane(
                             binding,
                             artifact_key,
                             override,
+                            semantic,
                         )
                     )
                 else:
@@ -1120,3 +1138,361 @@ def test_v6_wrong_mean_journey_refuses_completion_and_keeps_repair_admissible(
         "model_turns": 1,
         "tool_calls": 1,
     }, "admitting the repair consumes nothing extra"
+
+
+def test_semantic_criterion_needs_input_without_reviewed_method(monkeypatch, tmp_path):
+    """Review Focus 5: cited evidence alone never turns an unjudged criterion
+    into a pass - method-less and unsupported-variant semantics abstain.
+
+    The reviewed judge carries a closed predicate set: a semantic criterion
+    with cited published evidence but NO predicate method abstains to
+    ``needs_input`` naming its cited evidence, and a criterion whose variant
+    the judge cannot carry (``field_match`` naming fewer artifacts than it
+    compares) abstains too - neither can ever be ``passed``, and the report
+    never claims coverage.
+    """
+    store = _store(monkeypatch, tmp_path)
+    lane = _lane(
+        monkeypatch,
+        tmp_path,
+        store=store,
+        criteria=[
+            (SemanticCriterion, "chart"),
+            (
+                SemanticCriterion,
+                "chart",
+                None,
+                {
+                    "question": "Do the model's rows name exactly the observed countries?",
+                    "predicate": "field_match",
+                    "left_path": ("rows",),
+                    "right_column": "name",
+                },
+            ),
+            (JsonShapeCriterion, "own"),
+        ],
+    )
+    chart = lane["identities"]["chart"]
+    own = lane["identities"]["own"]
+
+    with TestSessionLocal() as db:
+        report = verify_step_v6(
+            db, claim=lane["claim"], task_id=lane["task_id"], step_id="render"
+        )
+
+    assert [outcome.criterion_id for outcome in report.outcomes] == [
+        "criterion-0",
+        "criterion-1",
+        "criterion-2",
+    ]
+    assert [outcome.status for outcome in report.outcomes] == [
+        "needs_input",
+        "needs_input",
+        "passed",
+    ]
+    abstained, unsupported, deterministic = report.outcomes
+    assert abstained.evidence_refs == (chart,), "the cited evidence stays named"
+    assert unsupported.evidence_refs == (chart,)
+    assert deterministic.evidence_refs == (own,)
+    assert "no reviewed predicate method" in abstained.explanation
+    assert "field_match compares exactly two cited artifacts" in unsupported.explanation
+    assert report.status == "needs_input"
+    assert report.status != "passed", "a criterion without a judge can never pass"
+    assert all(
+        outcome.status != "passed"
+        for outcome in report.outcomes
+        if outcome.criterion_id in {"criterion-0", "criterion-1"}
+    )
+
+
+def test_reviewed_semantic_judge_cites_evidence_only(monkeypatch, tmp_path):
+    """The reviewed judge: closed predicates over CITED rows decide, all else
+    abstains - never a guess.
+
+    Lane legs first (real published rows through the blocker-1 chain): a
+    supported predicate over the cited published inputs decides ``passed``
+    and its contradicting twin decides ``failed``, each citing exactly the
+    artifact the criterion cited. A criterion citing an identity nothing
+    published abstains even though other pool rows could answer it - the
+    judge consults ONLY what was cited and cites nothing else. Oversized
+    evidence abstains too. Unit legs then pin the rest of the closed
+    predicate set (``equal_normalized``, ``set_inclusion``, ``field_match``,
+    ``numeric_agree``) over evidence mappings - the same pure-evaluator
+    discipline ``test_task_goal_checks`` pins for the other arms.
+    """
+    from src.openship.runs.tasks.checks import evaluate_criterion
+
+    store = _store(monkeypatch, tmp_path)
+
+    lane = _lane(
+        monkeypatch,
+        tmp_path,
+        store=store,
+        criteria=[
+            (
+                SemanticCriterion,
+                "dependency",
+                None,
+                {
+                    "question": "Is observation 2 among the published inputs?",
+                    "predicate": "contains",
+                    "left_path": ("observations",),
+                    "expected_values": ("2",),
+                },
+            ),
+            (
+                SemanticCriterion,
+                "dependency",
+                None,
+                {
+                    "question": "Is observation 7 among the published inputs?",
+                    "predicate": "contains",
+                    "left_path": ("observations",),
+                    "expected_values": ("7",),
+                },
+            ),
+            (RequiredKeysCriterion, "own", ("mean",)),
+        ],
+    )
+    dependency = lane["identities"]["dependency"]
+    own = lane["identities"]["own"]
+    with TestSessionLocal() as db:
+        report = verify_step_v6(
+            db, claim=lane["claim"], task_id=lane["task_id"], step_id="render"
+        )
+    assert [outcome.status for outcome in report.outcomes] == [
+        "passed",
+        "failed",
+        "passed",
+    ]
+    assert report.outcomes[0].evidence_refs == (dependency,)
+    assert report.outcomes[1].evidence_refs == (dependency,)
+    assert report.outcomes[2].evidence_refs == (own,)
+    assert set(report.evidence_refs) == {dependency, own}
+    assert report.status == "failed", "a cited-row contradiction fails, never abstains"
+
+    uncited = _lane(
+        monkeypatch,
+        tmp_path,
+        store=store,
+        criteria=[
+            (
+                SemanticCriterion,
+                "fabricated",
+                None,
+                {
+                    "question": "Does the cited averages name the value 3.5?",
+                    "predicate": "contains",
+                    "left_path": ("mean",),
+                    "expected_values": ("3.5",),
+                },
+            ),
+        ],
+    )
+    with TestSessionLocal() as db:
+        uncited_report = verify_step_v6(
+            db,
+            claim=uncited["claim"],
+            task_id=uncited["task_id"],
+            step_id="render",
+        )
+    assert uncited_report.status == "needs_input"
+    assert uncited_report.outcomes[0].status == "needs_input"
+    assert uncited_report.outcomes[0].evidence_refs == ()
+    assert uncited_report.evidence_refs == (), (
+        "the judge cites only what the criterion cited - the published rows "
+        "that could have answered it stay unconsulted"
+    )
+
+    oversized = _lane(
+        monkeypatch,
+        tmp_path,
+        store=store,
+        criteria=[
+            (
+                SemanticCriterion,
+                "own",
+                None,
+                {
+                    "question": "Does the published averages name the value 3.5?",
+                    "predicate": "contains",
+                    "left_path": ("mean",),
+                    "expected_values": ("3.5",),
+                },
+            ),
+        ],
+    )
+    default_upload_bytes = settings.artifact_upload_max_bytes
+    monkeypatch.setattr(settings, "artifact_upload_max_bytes", 8)
+    with TestSessionLocal() as db:
+        oversized_report = verify_step_v6(
+            db,
+            claim=oversized["claim"],
+            task_id=oversized["task_id"],
+            step_id="render",
+        )
+    assert [outcome.status for outcome in oversized_report.outcomes] == ["needs_input"]
+    assert "exceeds the admitted artifact byte limit" in oversized_report.outcomes[0].explanation
+    assert oversized_report.status == "needs_input"
+    monkeypatch.setattr(settings, "artifact_upload_max_bytes", default_upload_bytes)
+
+    left_ref, right_ref = uuid.uuid4(), uuid.uuid4()
+    left, right = b'{"country": " NORTH  America "}', b'{"country": "north america"}'
+    check = SemanticCriterion(
+        criterion_id="name-agreement",
+        kind="semantic",
+        required=True,
+        question="Do the two published rows name the same country?",
+        predicate="equal_normalized",
+        left_path=("country",),
+        right_path=("country",),
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="artifact",
+                ref=left_ref,
+                expected_sha256=hashlib.sha256(left).hexdigest(),
+            ),
+            EvidenceBinding(
+                kind="artifact",
+                ref=right_ref,
+                expected_sha256=hashlib.sha256(right).hexdigest(),
+            ),
+        ),
+    )
+    result = evaluate_criterion(check, evidence={left_ref: left, right_ref: right})
+    assert result.status == "passed", "normalized text agreement decides"
+    assert set(result.evidence_refs) == {left_ref, right_ref}
+
+    table_ref = uuid.uuid4()
+    table = b"country\nAlger\nBenin\n"
+    check = SemanticCriterion(
+        criterion_id="name-set",
+        kind="semantic",
+        required=True,
+        question="Does the cited column contain exactly the listed names?",
+        predicate="set_inclusion",
+        column="country",
+        expected_values=("ALGER", "benin", "Benin"),
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="artifact",
+                ref=table_ref,
+                expected_sha256=hashlib.sha256(table).hexdigest(),
+            ),
+        ),
+    )
+    result = evaluate_criterion(check, evidence={table_ref: table})
+    assert result.status == "passed", "normalized inclusion decides"
+    assert result.evidence_refs == (table_ref,)
+
+    claimed_ref, observed_ref = uuid.uuid4(), uuid.uuid4()
+    claimed = b'{"rows": ["Alger", "Benin", " Chad"]}'
+    observed = b"name\nalgeria\nbenin\n"
+    check = SemanticCriterion(
+        criterion_id="row-agreement",
+        kind="semantic",
+        required=True,
+        question="Do the model's rows name exactly the observed countries?",
+        predicate="field_match",
+        left_path=("rows",),
+        right_column="name",
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="artifact",
+                ref=claimed_ref,
+                expected_sha256=hashlib.sha256(claimed).hexdigest(),
+            ),
+            EvidenceBinding(
+                kind="artifact",
+                ref=observed_ref,
+                expected_sha256=hashlib.sha256(observed).hexdigest(),
+            ),
+        ),
+    )
+    result = evaluate_criterion(check, evidence={claimed_ref: claimed, observed_ref: observed})
+    assert result.status == "failed", "a cited row disagreement fails, never abstains"
+    assert set(result.evidence_refs) == {claimed_ref, observed_ref}
+
+    numeric_ref = uuid.uuid4()
+    numeric = b'{"mean": 3.4996}'
+    check = SemanticCriterion(
+        criterion_id="mean-agreement",
+        kind="semantic",
+        required=True,
+        question="Do the two published means agree within the reviewed tolerance?",
+        predicate="numeric_agree",
+        left_path=("mean",),
+        right_path=("mean",),
+        absolute_tolerance=0.0005,
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="artifact",
+                ref=left_ref,
+                expected_sha256=hashlib.sha256(left).hexdigest(),
+            ),
+            EvidenceBinding(
+                kind="artifact",
+                ref=numeric_ref,
+                expected_sha256=hashlib.sha256(numeric).hexdigest(),
+            ),
+        ),
+    )
+    result = evaluate_criterion(check, evidence={left_ref: left, numeric_ref: numeric})
+    assert result.status == "needs_input", "the cited field is not a number to agree on"
+    assert "does not contain the reviewed path" in result.explanation
+    assert result.evidence_refs == (left_ref,)
+
+    near_ref, far_ref = uuid.uuid4(), uuid.uuid4()
+    near, far = b'{"mean": 3.4996}', b'{"mean": 3.5011}'
+    evidence = {left_ref: b'{"mean": 3.5}', near_ref: near, far_ref: far}
+    check = SemanticCriterion(
+        criterion_id="mean-agreement",
+        kind="semantic",
+        required=True,
+        question="Do the two published means agree within the reviewed tolerance?",
+        predicate="numeric_agree",
+        left_path=("mean",),
+        right_path=("mean",),
+        absolute_tolerance=0.0005,
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="artifact",
+                ref=left_ref,
+                expected_sha256=hashlib.sha256(evidence[left_ref]).hexdigest(),
+            ),
+            EvidenceBinding(
+                kind="artifact",
+                ref=near_ref,
+                expected_sha256=hashlib.sha256(near).hexdigest(),
+            ),
+        ),
+    )
+    result = evaluate_criterion(check, evidence=evidence)
+    assert result.status == "passed", "agreement within the reviewed tolerance decides"
+    assert set(result.evidence_refs) == {left_ref, near_ref}
+
+    check = SemanticCriterion(
+        criterion_id="mean-disagreement",
+        kind="semantic",
+        required=True,
+        question="Do the two published means agree within the reviewed tolerance?",
+        predicate="numeric_agree",
+        left_path=("mean",),
+        right_path=("mean",),
+        absolute_tolerance=0.0005,
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="artifact",
+                ref=left_ref,
+                expected_sha256=hashlib.sha256(evidence[left_ref]).hexdigest(),
+            ),
+            EvidenceBinding(
+                kind="artifact",
+                ref=far_ref,
+                expected_sha256=hashlib.sha256(far).hexdigest(),
+            ),
+        ),
+    )
+    result = evaluate_criterion(check, evidence=evidence)
+    assert result.status == "failed", "beyond the tolerance the cited numbers disagree"
+    assert set(result.evidence_refs) == {left_ref, far_ref}

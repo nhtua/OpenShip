@@ -31,6 +31,7 @@ from .v6_contracts import (
     NumericValueCriterion,
     RequiredKeysCriterion,
     RowCountCriterion,
+    SemanticCriterion,
 )
 
 MAX_CSV_ROWS = 1_000_000
@@ -294,10 +295,266 @@ def _strict_png_dimensions(data: bytes) -> tuple[int, int] | None:
     return dimensions
 
 
+_SEMANTIC_PREDICATES = (
+    "equal_normalized",
+    "contains",
+    "set_inclusion",
+    "field_match",
+    "numeric_agree",
+)
+_SEMANTIC_ARITY = {
+    "contains": (1, 1),
+    "set_inclusion": (1, 1),
+    "equal_normalized": (1, 2),
+    "field_match": (2, 2),
+    "numeric_agree": (1, 2),
+}
+
+
+def _normalized_text(value: object) -> str | None:
+    if isinstance(value, (bool, bytes, bytearray)):
+        return None
+    if isinstance(value, str):
+        return " ".join(value.casefold().split())
+    if isinstance(value, (int, float)):
+        return str(value)
+    return None
+
+
+def _json_field(data: bytes, path: tuple[str, ...]) -> tuple[object, str]:
+    """Resolve a reviewed JSON path to a scalar or a flat, finite row set."""
+    value = _json(data)
+    for key in path:
+        if not isinstance(value, dict) or key not in value:
+            return None, "the JSON evidence does not contain the reviewed path"
+        value = value[key]
+    if isinstance(value, (dict, bool)):
+        return None, "the reviewed JSON path does not resolve to a scalar or row set"
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, (int, float, str)):
+                return None, "the reviewed JSON path resolves to a nested value"
+    elif not isinstance(value, (int, float, str)):
+        return None, "the reviewed JSON path does not resolve to a comparable value"
+    return value, ""
+
+
+def _csv_column(data: bytes, column: str) -> tuple[list[str], str]:
+    """One cited CSV column; header ambiguity is honest, never a guess."""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return [], "the cited CSV evidence is not utf-8 text"
+    rows: list[list[str]] = []
+    for row in csv.reader(io.StringIO(text, newline=""), strict=True):
+        rows.append(row)
+        if len(rows) > MAX_CSV_ROWS:
+            return [], "the cited CSV exceeds the admitted row limit"
+    if not rows:
+        return [], "the cited CSV has no header row"
+    header, data_rows = rows[0], rows[1:]
+    if any(not row or len(row) != len(header) for row in data_rows):
+        return [], "the cited CSV contains an ambiguous or malformed row"
+    columns: dict[str, int] = {}
+    for index, name in enumerate(header):
+        if name in columns:
+            return [], "the cited CSV header repeats a column name"
+        columns[name] = index
+    if column not in columns:
+        return [], f"the cited CSV does not contain the column {column}"
+    return [row[columns[column]] for row in data_rows], ""
+
+
+def _semantic_rows(values: object) -> tuple[str, ...] | None:
+    items = values if isinstance(values, list) else [values]
+    texts: list[str] = []
+    for item in items:
+        text = _normalized_text(item)
+        if text is None:
+            return None
+        texts.append(text)
+    return tuple(texts)
+
+
+def _semantic_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _judge_semantic(check: SemanticCriterion, evidence: Mapping[UUID, bytes]) -> CriterionResult:
+    """The reviewed semantic judge: closed predicates over cited evidence only.
+
+    Deterministic and credential-free - no model, no inference, no transport.
+    The judge decides ONLY what its closed predicate set can compute from the
+    bytes bound to the criterion (digest-verified, inside the admitted size
+    limit); any gap - no method, a predicate outside the reviewed set, an
+    unsupported binding shape, a binding that resolves to nothing, oversized
+    bytes, an unresolvable path - abstains to ``needs_input`` naming the cited
+    evidence rather than guessing, so an unjudged criterion can never pass.
+    """
+    def _abstain(problem: str) -> CriterionResult:
+        return CriterionResult(
+            criterion_id=check.criterion_id,
+            status="needs_input",
+            explanation=problem,
+            evidence_refs=tuple(
+                dict.fromkeys(
+                    binding.ref
+                    for binding in check.evidence_bindings
+                    if isinstance(evidence.get(binding.ref), bytes)
+                )
+            ),
+        )
+
+    try:
+        if check.predicate not in _SEMANTIC_PREDICATES:
+            return _abstain(
+                "no reviewed predicate method is attached to the criterion"
+                if check.predicate is None
+                else "the predicate is outside the reviewed closed set"
+            )
+        low, high = _SEMANTIC_ARITY[check.predicate]
+        if not low <= len(check.evidence_bindings) <= high:
+            shape = {
+                (1, 1): "exactly one cited artifact",
+                (2, 2): "exactly two cited artifacts",
+                (1, 2): "one or two cited artifacts",
+            }[(low, high)]
+            return _abstain(f"{check.predicate} compares {shape}")
+        bounded: list[bytes] = []
+        for binding in check.evidence_bindings:
+            data = evidence.get(binding.ref)
+            if not isinstance(data, bytes):
+                return _abstain("bound evidence for this criterion is missing")
+            if len(data) > settings.artifact_upload_max_bytes:
+                return _abstain("evidence exceeds the admitted artifact byte limit")
+            if binding.expected_sha256 is None:
+                return _abstain("evidence binding has no expected digest")
+            if hashlib.sha256(data).hexdigest() != binding.expected_sha256:
+                return _abstain("evidence digest does not match its binding")
+            bounded.append(data)
+
+        def _resolve(index: int, path: tuple[str, ...], column: str | None):
+            if column is not None:
+                return _csv_column(bounded[index], column)
+            return _json_field(bounded[index], path)
+
+        def _decide(status: str, explanation: str) -> CriterionResult:
+            return CriterionResult(
+                criterion_id=check.criterion_id,
+                status=status,
+                explanation=explanation,
+                evidence_refs=tuple(dict.fromkeys(b.ref for b in check.evidence_bindings)),
+            )
+
+        def _needs(
+            problem: str, binding_index: int | None = None
+        ) -> CriterionResult:
+            ref = (
+                check.evidence_bindings[binding_index].ref
+                if binding_index is not None
+                else None
+            )
+            return _result(check, "needs_input", problem, ref)
+
+        if check.predicate == "contains":
+            value, problem = _resolve(0, check.left_path, None)
+            if problem:
+                return _needs(problem, 0)
+            cited = _semantic_rows(value)
+            if cited is None:
+                return _needs("the cited rows do not have comparable shapes")
+            expected = {_normalized_text(value) for value in check.expected_values}
+            missing = sorted(expected - set(cited))
+            if not missing:
+                return _decide(
+                    "passed",
+                    "the cited text/row set contains every listed value",
+                )
+            return _decide(
+                "failed",
+                f"the cited set does not contain: {', '.join(missing)}",
+            )
+
+        if check.predicate == "set_inclusion":
+            values, problem = _resolve(0, (), check.column)
+            if problem:
+                return _needs(problem, 0)
+            observed = {_normalized_text(value) for value in values}
+            expected = {_normalized_text(value) for value in check.expected_values}
+            if observed == expected:
+                return _decide(
+                    "passed",
+                    "the cited column values agree exactly with the listed names",
+                )
+            missing = sorted(expected - observed)
+            if missing:
+                return _decide(
+                    "failed",
+                    f"not every listed name is present in the cited column: {', '.join(missing)}",
+                )
+            return _decide(
+                "failed",
+                "the cited column names values outside the listed set",
+            )
+
+        right_index = 1 if len(check.evidence_bindings) == 2 else 0
+        left, problem = _resolve(0, check.left_path, None)
+        if problem:
+            return _needs(problem, 0)
+        right, problem = _resolve(right_index, check.right_path, check.right_column)
+        if problem:
+            return _needs(problem, right_index)
+
+        if check.predicate == "field_match":
+            left_rows, right_rows = _semantic_rows(left), _semantic_rows(right)
+            if left_rows is None or right_rows is None:
+                return _needs("the cited fields do not have comparable shapes")
+            if left_rows == right_rows:
+                return _decide("passed", "the cited fields agree row by row")
+            return _decide("failed", "the cited fields disagree on at least one row")
+
+        if check.predicate == "equal_normalized":
+            left_rows, right_rows = _semantic_rows(left), _semantic_rows(right)
+            if left_rows is None or right_rows is None:
+                return _needs("the cited fields do not have comparable shapes")
+            if left_rows == right_rows:
+                return _decide("passed", "the cited fields match once normalized")
+            return _decide("failed", "the cited fields disagree once normalized")
+
+        left_number = _semantic_number(left)
+        right_number = _semantic_number(right)
+        if left_number is None or right_number is None:
+            return _needs("the cited fields do not resolve to finite numbers")
+        if abs(left_number - right_number) <= check.absolute_tolerance:
+            return _decide("passed", "the cited numeric paths agree within the reviewed tolerance")
+        return _decide(
+            "failed", "the cited numeric paths disagree beyond the reviewed tolerance"
+        )
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        OverflowError,
+        csv.Error,
+        OSError,
+        RecursionError,
+    ) as exc:
+        return _result(
+            check,
+            "needs_input",
+            f"evidence could not be safely parsed ({type(exc).__name__})",
+        )
+
+
 def evaluate_criterion(
     check: CompletionCriterion, *, evidence: Mapping[UUID, bytes]
 ) -> CriterionResult:
     """Evaluate deterministic evidence checks; ambiguity and unsupported checks fail closed."""
+    if isinstance(check, SemanticCriterion):
+        return _judge_semantic(check, evidence)
     csv_ref = check.csv_artifact_ref if isinstance(check, NumericValueCriterion) else None
     data, ref, error, csv_data = _bound_bytes(check, evidence, csv_ref)
     if error:
@@ -462,8 +719,10 @@ def evaluate_criterion(
                 ref,
             )
 
-        # Semantic and future criterion variants are intentionally not delegated
-        # to a model or interpreted as executable expressions.
+        # Criterion kinds outside the six reviewed arms - and future variants -
+        # are intentionally not delegated to a model or interpreted as
+        # executable expressions; only the reviewed semantic judge above decides
+        # the semantic arm.
         return _result(
             check,
             "needs_input",

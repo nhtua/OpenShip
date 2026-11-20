@@ -136,6 +136,50 @@ class ImageStructureCriterion(_CriterionBase):
 class SemanticCriterion(_CriterionBase):
     kind: Literal["semantic"]
     question: str = Field(min_length=1, max_length=512)
+    predicate: Literal[
+        "equal_normalized",
+        "contains",
+        "set_inclusion",
+        "field_match",
+        "numeric_agree",
+    ] | None = None
+    left_path: tuple[str, ...] = Field(default=(), max_length=8)
+    right_path: tuple[str, ...] = Field(default=(), max_length=8)
+    right_column: str | None = Field(default=None, min_length=1, max_length=128)
+    column: str | None = Field(default=None, min_length=1, max_length=128)
+    expected_values: tuple[str, ...] = Field(default=(), max_length=64)
+    absolute_tolerance: float = Field(default=0.0, ge=0, le=1e15)
+
+    @model_validator(mode="after")
+    def _bounded_reviewed_predicate(self) -> SemanticCriterion:
+        if len({binding.ref for binding in self.evidence_bindings}) != len(
+            self.evidence_bindings
+        ):
+            raise ValueError("evidence bindings must be distinct")
+        for path in (self.left_path, self.right_path):
+            if any(not key or len(key) > 128 for key in path):
+                raise ValueError("reviewed JSON paths must name bounded non-empty keys")
+        if len(set(self.expected_values)) != len(self.expected_values):
+            raise ValueError("expected values must be distinct")
+        if self.predicate is None:
+            return self
+        if self.predicate == "contains":
+            if not self.expected_values or not self.left_path:
+                raise ValueError("contains needs cited paths and listed values")
+        elif self.predicate == "set_inclusion":
+            if not self.expected_values or self.column is None:
+                raise ValueError("set_inclusion needs a cited CSV column and listed names")
+        elif self.predicate == "equal_normalized":
+            if not self.left_path or not self.right_path:
+                raise ValueError("equal_normalized needs one reviewed path per side")
+        elif self.predicate == "field_match":
+            if not self.left_path or (not self.right_path and self.right_column is None):
+                raise ValueError(
+                    "field_match needs a reviewed path or column on each cited artifact"
+                )
+        elif not self.left_path or not self.right_path:
+            raise ValueError("numeric_agree needs one reviewed path per side")
+        return self
 
 
 CompletionCriterion = Annotated[

@@ -15,8 +15,10 @@ What it deliberately cannot do:
 * Supply evidence through a dependency that was skipped or whose latest
   attempt failed: such a step contributes nothing to a dependent criterion,
   so the dependent outcome stays ``needs_input``/``failed``, never ``passed``.
-* Judge a semantic criterion: with no reviewed judge method its honest stage
-  is ``needs_input`` (Blocker 5 owns the reviewed semantic evaluator).
+* Go beyond the cited published rows for a semantic criterion: the reviewed
+  judge in ``evaluate_criterion`` decides only its closed predicate set over
+  cited, digest-verified evidence, and anything outside it honestly stages
+  ``needs_input`` - a missing or unsupported method can never pass.
 * Charge or dispatch anything: verification reads evidence only, and the
   attempt's own accounting (blocker 2) is never re-opened here.
 * Fabricate coverage: an unsupported, oversized or unresolvable criterion
