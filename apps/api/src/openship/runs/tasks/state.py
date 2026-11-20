@@ -45,6 +45,7 @@ from .contracts import (
 )
 from .models import (
     TaskDecisionRecord,
+    TaskGrantRecord,
     TaskPlanRecord,
     TaskRecord,
     TaskRepairCycle,
@@ -54,6 +55,7 @@ from .models import (
 from .projections import TaskProgressProjection, TaskStepProgress, read_task_summary
 from .task_context import TaskExecutionContext
 from .v6_contracts import ExecutionConfigV6, TaskPlanV2
+from .v6_decisions import TaskDecisionError, consume_repair_cycle_grant
 from .v6_state import TaskCycleError, task_for_run, validate_attempt_cycle
 
 TERMINAL_RUN_STATUSES = frozenset(
@@ -226,16 +228,54 @@ def _validated_attempt_cycle(
         raise TaskStateError(
             "cycle_authority", "the admitted task repair cycle is stale or invalid"
         )
-    if cycle.ordinal > 1:
-        raise TaskStateError(
-            "cycle_grant_unavailable",
-            "repair-cycle grant authority is not implemented; non-initial cycles are refused",
-        )
-    if cycle.grant_id is not None:
+    # Grant authority arrives with the ledger (D2b Option A): a fabricated
+    # reference on the initial cycle still refuses FIRST, before any grant
+    # row is read, and a non-initial cycle opens only when this task's own
+    # durable grant names it. That grant is spent exactly once - at the
+    # cycle's first admitted attempt - through the maintained ledger
+    # authority; later attempts of the same active cycle revalidate through
+    # the active-cycle authority row above instead of re-consuming it. The
+    # door mints and widens nothing.
+    if cycle.grant_id is not None and cycle.ordinal == 1:
         raise TaskStateError(
             "cycle_grant_invalid",
             "the initial repair cycle cannot use a fabricated grant reference",
         )
+    if cycle.ordinal > 1:
+        if cycle.grant_id is None:
+            raise TaskStateError(
+                "cycle_grant_unavailable",
+                "no unconsumed repair-cycle grant names that cycle for this task",
+            )
+        first_attempt = (cycle.ordinal - 1) * cycle.total_attempts + 1
+        if attempt == first_attempt:
+            try:
+                consume_repair_cycle_grant(
+                    db,
+                    task_id=task.id,
+                    cycle_ordinal=cycle.ordinal,
+                    grant_id=cycle.grant_id,
+                    now=_now(),
+                )
+            except TaskDecisionError as spent:
+                raise TaskStateError(spent.code, str(spent)) from spent
+        else:
+            spent_row = (
+                db.query(TaskGrantRecord)
+                .filter_by(
+                    task_id=task.id,
+                    kind="repair_cycle",
+                    cycle_ordinal=cycle.ordinal,
+                )
+                .filter(TaskGrantRecord.id == cycle.grant_id)
+                .filter(TaskGrantRecord.state == "consumed")
+                .one_or_none()
+            )
+            if spent_row is None:
+                raise TaskStateError(
+                    "cycle_grant_unavailable",
+                    "no unconsumed repair-cycle grant names that cycle for this task",
+                )
     if cycle.total_attempts > settings.planning_v2_total_attempts_per_cycle:
         raise TaskStateError(
             "cycle_budget_exceeded",

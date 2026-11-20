@@ -31,26 +31,44 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
 
 from src.openship.auth.models import User
-from src.openship.capabilities.contracts import decode_execution_config
-from src.openship.runs.models import Outbox, Run
+from src.openship.capabilities.contracts import CapabilityRef, decode_execution_config
+from src.openship.execution.models import ToolOperation
+from src.openship.runs.models import Outbox, Run, RunJob
+from src.openship.runs.queue import Claim
+from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.continuation import admit_task_successor
+from src.openship.runs.tasks.contracts import TaskProgress
+from src.openship.runs.tasks.inference import _plan_of
 from src.openship.runs.tasks.models import (
     TaskDecisionRecord,
     TaskGrantRecord,
     TaskRecord,
+    TaskRepairCycle,
     TaskRunBinding,
+    TaskStepAttempt,
+)
+from src.openship.runs.tasks.state import (
+    TaskStateError,
+    record_attempt_result,
+    save_plan,
+)
+from src.openship.runs.tasks.task_context import (
+    TaskExecutionContext,
+    current_task_context,
 )
 from src.openship.runs.tasks.v6_decisions import (
     TaskDecisionError,
     apply_task_decision_v2,
+    consume_repair_cycle_grant,
     prepare_continuation_request,
 )
+from src.openship.runs.tasks.v6_state import create_initial_repair_cycle
 from tests.conftest import TestSessionLocal
 from tests.test_task_decisions_v6 import _displayed_command, _seed_v6_lane
 
@@ -403,3 +421,359 @@ def test_admission_refusals_carry_the_pinned_codes():
                     principal_id=principal_id,
                 )
             assert refused.value.code == expected_code
+
+
+# --- Task 16B: the grant-aware dispatch door (state.py's cycle legs) -------
+
+GRANT_UNMATCHED_PROSE = (
+    "no unconsumed repair-cycle grant names that cycle for this task"
+)
+
+
+def _granted_cycle_two_lane(
+    db,
+) -> tuple[
+    TaskRecord,
+    TaskGrantRecord,
+    TaskRepairCycle,
+    Claim,
+    TaskExecutionContext,
+    ToolOperation,
+]:
+    """The honest 15C seed: the next cycle is AUTHORIZED through the ledger
+    door - ``prepare_continuation_request`` plus ``apply_task_decision_v2``
+    with ``authorize_repair_cycle`` mint one open ``repair_cycle`` grant for
+    the ordinal after the task's initial cycle, hand-building no ledger row.
+    16A's admission then pins that recorded successor's configuration, the
+    successor is the run the lane claims, and its resume state - the session
+    owner naming it at its fence, 16C's reconciler's job - is set up here so
+    the door has a live claim to validate. The cycle row the grant names is
+    the durable shape the ledger already carries: the dispatch door mints
+    neither cycles nor grants. One saved plan step and one committed
+    operation give the door the attempt shape it admits.
+    """
+    task = _seed_v6_lane(db)
+    request = prepare_continuation_request(
+        db,
+        task_id=task.id,
+        originating_run_id=task.run_id,
+        kind="repair_cycle",
+        now=LANE_NOW,
+    )
+    db.commit()
+    apply_task_decision_v2(
+        db,
+        principal_id=task.initiator_id,
+        task_id=task.id,
+        command=_displayed_command(
+            db,
+            task,
+            request,
+            "authorize_repair_cycle",
+            allowance_revision=1,
+        ),
+        now=LANE_NOW,
+    )
+    db.commit()
+    grant = (
+        db.query(TaskGrantRecord).filter_by(task_id=task.id, kind="repair_cycle").one()
+    )
+    assert grant.state == "open"
+    decision_id = (
+        db.query(TaskDecisionRecord)
+        .filter_by(task_id=task.id)
+        .filter(TaskDecisionRecord.schema_version == 2)
+        .one()
+        .id
+    )
+    successor = admit_task_successor(
+        db,
+        decision_id=decision_id,
+        task_id=task.id,
+        principal_id=task.initiator_id,
+    )
+    db.commit()
+    session = db.get(ConversationSession, successor.session_id)
+    session.owner_run_id = successor.id
+    session.owner_fence = successor.fence
+    db.query(RunJob).filter_by(run_id=successor.id).one().owner_id = "handoff-worker"
+    db.commit()
+    claim = Claim(
+        run_id=successor.id,
+        fence=successor.fence,
+        lease_until=LANE_NOW + timedelta(minutes=5),
+        worker_id="handoff-worker",
+        user_id=task.initiator_id,
+    )
+    _plan_saved_for(db, task, claim)
+    cycle_one = db.query(TaskRepairCycle).filter_by(task_id=task.id, ordinal=1).one()
+    assert grant.cycle_ordinal == cycle_one.ordinal + 1
+    cycle_two = TaskRepairCycle(
+        task_id=task.id,
+        ordinal=grant.cycle_ordinal,
+        total_attempts=cycle_one.total_attempts,
+        grant_id=grant.id,
+        status="active",
+    )
+    db.add(cycle_two)
+    db.commit()
+    context = current_task_context(db, run_id=successor.id)
+    operation = _operation(db, successor, task.initiator_id, "first")
+    db.commit()
+    return task, grant, cycle_two, claim, context, operation
+
+
+def _claim_lane(db, task: TaskRecord) -> Claim:
+    """The seed's origin run put under a live worker claim: it already owns
+    the session at fence 1, so it only has to leave its completed place and
+    carry a job this claim owns. The refusal legs never reach the plan or an
+    operation: the cycle legs of the dispatch door refuse before them.
+    """
+    run = db.get(Run, task.run_id)
+    run.status = "running"
+    run.fence = 1
+    lease_until = LANE_NOW + timedelta(minutes=5)
+    db.add(
+        RunJob(
+            run_id=task.run_id,
+            fence=1,
+            owner_id="handoff-worker",
+            lease_until=lease_until,
+        )
+    )
+    db.commit()
+    return Claim(
+        run_id=run.id,
+        fence=1,
+        lease_until=lease_until,
+        worker_id="handoff-worker",
+        user_id=task.initiator_id,
+    )
+
+
+def _plan_saved_for(db, task: TaskRecord, claim: Claim) -> None:
+    """One validated single-step plan saved through the maintained door."""
+    execution = decode_execution_config(
+        db.get(Run, claim.run_id).execution_configuration
+    )
+    capability = CapabilityRef(
+        id="python_execute",
+        version="1.0.0",
+        manifest_digest="b" * 64,
+    )
+    execution = execution.model_copy(update={"allowed_capabilities": (capability,)})
+    db.get(Run, claim.run_id).execution_configuration = execution.model_dump_json()
+    db.commit()
+    plan = _plan_of(
+        {
+            "plan": {
+                "intent": "Inspect the supplied data.",
+                "steps": [
+                    {
+                        "id": "inspect",
+                        "intent": "Inspect the supplied data.",
+                        "depends_on": [],
+                        "capability": "python_execute",
+                        "profile_id": None,
+                        "expected_outputs": [],
+                        "completion_checks": ["the result is correct"],
+                    }
+                ],
+            }
+        },
+        execution,
+        TaskProgress(current_revision=task.current_revision),
+    )
+    save_plan(
+        db,
+        claim,
+        plan,
+        expected_revision=task.current_revision,
+        context=current_task_context(db, run_id=claim.run_id),
+    )
+
+
+def _operation(
+    db,
+    run: Run,
+    principal_id: UUID,
+    call: str,
+) -> ToolOperation:
+    """One committed operation for the lane's run, the source of an attempt."""
+    operation = ToolOperation(
+        run_id=run.id,
+        project_id=run.project_id,
+        conversation_id=run.conversation_id,
+        principal_id=principal_id,
+        logical_call_id="handoff-cycle:" + call,
+        capability_id="python_execute",
+        capability_version="1.0.0",
+        manifest_digest="b" * 64,
+        arguments_json="{}",
+        arguments_digest="a" * 64,
+        request_digest="c" * 64,
+        input_artifact_refs="[]",
+        configuration_revision="1",
+        execution_bundle_digest="d" * 64,
+        status="succeeded",
+        result_json='{"ok":true}',
+        result_digest="e" * 64,
+        output_artifact_ids="[]",
+    )
+    db.add(operation)
+    db.flush()
+    return operation
+
+
+def test_grant_admits_cycle_two_once_and_consumes():
+    """The door admits a granted cycle two and spends its grant exactly once."""
+    with TestSessionLocal() as db:
+        task, grant, cycle_two, claim, context, operation = _granted_cycle_two_lane(db)
+        first_attempt = (cycle_two.ordinal - 1) * cycle_two.total_attempts + 1
+        # The cycle's FIRST attempt opens it: the door admits the attempt and
+        # the maintained ledger authority spends the grant in the same
+        # transaction, so the attempt row lands on the granted cycle.
+        record_attempt_result(
+            db,
+            claim,
+            step_id="inspect",
+            attempt=first_attempt,
+            operation_id=operation.id,
+            context=context,
+        )
+        db.commit()
+        recorded = db.query(TaskStepAttempt).filter_by(operation_id=operation.id).one()
+        assert recorded.cycle_ordinal == cycle_two.ordinal
+        assert recorded.cycle_id == cycle_two.id
+        assert grant.state == "consumed"
+        assert grant.consumed_at is not None
+        # A LATER attempt of that same active cycle stays admitted WITHOUT
+        # re-consuming the grant: the active-cycle authority row governs it.
+        second = _operation(
+            db,
+            db.get(Run, claim.run_id),
+            task.initiator_id,
+            "second",
+        )
+        db.commit()
+        record_attempt_result(
+            db,
+            claim,
+            step_id="inspect",
+            attempt=first_attempt + 1,
+            operation_id=second.id,
+            context=context,
+        )
+        db.commit()
+        assert (
+            db.query(TaskStepAttempt)
+            .filter_by(operation_id=second.id)
+            .one()
+            .cycle_ordinal
+            == cycle_two.ordinal
+        )
+        assert grant.consumed_at is not None
+        # The grant never opens a second cycle: the ledger authority refuses a
+        # second claim of the consumed grant for another attempt of that cycle.
+        with pytest.raises(TaskDecisionError) as spent:
+            consume_repair_cycle_grant(
+                db,
+                task_id=task.id,
+                cycle_ordinal=cycle_two.ordinal,
+                grant_id=grant.id,
+                attempt_ordinal=first_attempt + 1,
+                now=LANE_NOW,
+            )
+        assert spent.value.code == "cycle_grant_unavailable"
+        assert grant.state == "consumed"
+
+
+def test_second_task_cannot_share_a_spent_repair_grant():
+    """Another task's cycle two naming that grant names no grant of ITS own."""
+    with TestSessionLocal() as db:
+        _task, grant, cycle_two, claim, context, first_operation = (
+            _granted_cycle_two_lane(db)
+        )
+        record_attempt_result(
+            db,
+            claim,
+            step_id="inspect",
+            attempt=(cycle_two.ordinal - 1) * cycle_two.total_attempts + 1,
+            operation_id=first_operation.id,
+            context=context,
+        )
+        db.commit()
+        assert grant.state == "consumed"
+        other = _seed_v6_lane(db)
+        other_cycle_one = create_initial_repair_cycle(db, task=other)
+        db.commit()
+        foreign = TaskRepairCycle(
+            task_id=other.id,
+            ordinal=grant.cycle_ordinal,
+            total_attempts=other_cycle_one.total_attempts,
+            grant_id=grant.id,
+            status="active",
+        )
+        db.add(foreign)
+        db.commit()
+        other_claim = _claim_lane(db, other)
+        with pytest.raises(TaskStateError) as refused:
+            record_attempt_result(
+                db,
+                other_claim,
+                step_id="inspect",
+                attempt=(grant.cycle_ordinal - 1) * foreign.total_attempts + 1,
+                operation_id=uuid.uuid4(),
+                context=current_task_context(db, run_id=other.run_id),
+            )
+        assert refused.value.code == "cycle_grant_unavailable"
+        assert GRANT_UNMATCHED_PROSE in str(refused.value)
+        assert grant.state == "consumed"
+
+
+def test_door_refuses_a_fabricated_initial_cycle_grant():
+    """The initial cycle's fabricated reference still refuses FIRST, at the door."""
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        cycle = create_initial_repair_cycle(db, task=task)
+        db.commit()
+        cycle.grant_id = uuid.uuid4()
+        db.commit()
+        claim = _claim_lane(db, task)
+        with pytest.raises(TaskStateError) as refused:
+            record_attempt_result(
+                db,
+                claim,
+                step_id="inspect",
+                attempt=1,
+                operation_id=uuid.uuid4(),
+                context=current_task_context(db, run_id=task.run_id),
+            )
+        assert refused.value.code == "cycle_grant_invalid"
+
+
+def test_door_refuses_an_unmatched_cycle_two_with_truthful_prose():
+    """A cycle two no grant of the task names refuses with the truthful prose.
+
+    The door's legacy "not implemented" prose moved to the grant-family reason
+    (D2b Option A); the refusal CODE stays pinned.
+    """
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        cycle = create_initial_repair_cycle(db, task=task)
+        db.commit()
+        cycle.grant_id = uuid.uuid4()
+        cycle.ordinal = 2
+        db.commit()
+        claim = _claim_lane(db, task)
+        with pytest.raises(TaskStateError) as refused:
+            record_attempt_result(
+                db,
+                claim,
+                step_id="inspect",
+                attempt=4,
+                operation_id=uuid.uuid4(),
+                context=current_task_context(db, run_id=task.run_id),
+            )
+        assert refused.value.code == "cycle_grant_unavailable"
+        assert GRANT_UNMATCHED_PROSE in str(refused.value)

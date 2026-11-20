@@ -63,6 +63,10 @@ from src.openship.runs.tasks.v6_contracts import (
     TaskPlanV2,
     TaskStepV2,
 )
+from src.openship.runs.tasks.v6_decisions import (
+    TaskDecisionError,
+    consume_repair_cycle_grant,
+)
 from src.openship.runs.tasks.v6_state import TaskCycleError, validate_attempt_cycle
 from src.openship.runs.tasks.v6_verification import verify_step_v6
 from src.openship.runs.tasks.verification import _stored_bytes
@@ -1097,7 +1101,8 @@ def test_no_inference_escalation_without_authorization(monkeypatch, tmp_path):
             grant_id=None,
         )
         # The second cycle would need grant authority: OPEN door, pinned
-        # as refused, never stubbed.
+        # as refused, never stubbed - the cycle authority refuses grant-
+        # absence with its pinned code.
         with pytest.raises(TaskCycleError) as open_door:
             validate_attempt_cycle(
                 attempt_ordinal=1,
@@ -1106,7 +1111,24 @@ def test_no_inference_escalation_without_authorization(monkeypatch, tmp_path):
                 grant_id=None,
             )
         assert open_door.value.code == "cycle_grant_unavailable"
-        assert "grant authority is not implemented" in str(open_door.value)
+        # D2b Option A (Task 16B): the dispatch door's legacy "grant authority
+        # is not implemented" prose is not a truth this lane can pin any more,
+        # so its prose-match moves to the truthful grant-family reason at the
+        # durable ledger door the state.py cycle leg now delegates to - the
+        # 15C relocated-BASE-pin precedent. The refusal CODE stays pinned.
+        with pytest.raises(TaskDecisionError) as ledger_door:
+            consume_repair_cycle_grant(
+                db,
+                task_id=lane["task_id"],
+                cycle_ordinal=2,
+                grant_id=uuid.uuid4(),
+                now=datetime(2026, 11, 20, 12, 0, tzinfo=UTC),
+            )
+        assert ledger_door.value.code == "cycle_grant_unavailable"
+        assert (
+            "no unconsumed repair-cycle grant names that cycle for this task"
+            in str(ledger_door.value)
+        )
         rows = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
     assert sorted(row.ordinal for row in rows) == [1, 2]
     assert cycle.grant_id is None
