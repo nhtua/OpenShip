@@ -39,6 +39,11 @@ class OperationSummary(BaseModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     finished_at: datetime | None = None
+    # Planning v2 adds the evidence a reader asked for to the operation
+    # read (parent spec): the durable python report lane through the
+    # shared projection, NULL for every other lane. A new nullable key
+    # only - every key above it keeps its legacy bytes (P5).
+    python_report: PythonReportSummaryV1 | None = None
 
 
 class ToolAttemptSummary(BaseModel):
@@ -170,7 +175,15 @@ def project_operation(db: Session, operation) -> OperationSummary:
     )
     return OperationSummary(
         **operation_summary(operation).model_dump(
-            exclude={"error", "result", "artifacts", "attempts", "status", "error_code"}
+            exclude={
+                "error",
+                "result",
+                "artifacts",
+                "attempts",
+                "status",
+                "error_code",
+                "python_report",
+            }
         ),
         error=error,
         result=result,
@@ -178,6 +191,7 @@ def project_operation(db: Session, operation) -> OperationSummary:
         attempts=attempts,
         status=status,
         error_code=error_code,
+        python_report=project_python_report(db, operation),
     )
 
 
@@ -226,6 +240,12 @@ class PythonReportSummaryV1(BaseModel):
     source_links: tuple[str, ...] = ()
     report_links: tuple[str, ...] = ()
     verified: bool = False
+
+
+#: ``OperationSummary`` names this contract forward (legacy operation reads
+#: keep their field order), so its model is rebuilt once the reference
+#: resolves - import-time only, no other model touches it unrebuilt.
+OperationSummary.model_rebuild()
 
 
 def project_python_report(db: Session, operation) -> PythonReportSummaryV1 | None:

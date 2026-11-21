@@ -1,4 +1,4 @@
-"""Credential-free pins for the shared durable→public projections layer (17A1/17A2).
+"""Credential-free pins for the shared durable→public projections layer (17A1-17A3).
 
 Every seeded row is durable 046 state; the public shapes are projected, never
 stored. Private ledger state (accepted checkpoint identity, owner run/fence,
@@ -10,6 +10,12 @@ lanes precisely to prove it stays out of the public payloads.
 reload reads produce, schema-1 decode stays byte-identical, and a persisted
 envelope from an unserved schema refuses on the read path with the maintained
 coded family, naming nothing private.
+
+17A3 adds the reload half of the read side: snapshots carry the nullable
+session summary and task summaries keyed by task ID, run reads carry the
+shared task summary for v6 members, operation reads carry the nullable
+python-report summary, and the event-vs-snapshot and origin-vs-successor
+identity pins complete across emit and reload.
 """
 
 from __future__ import annotations
@@ -39,8 +45,10 @@ from src.openship.execution.projections import (
     project_python_report,
 )
 from src.openship.execution.python_publication import FailedPythonReportV1
+from src.openship.execution.reads import read_operation_page
 from src.openship.resources.models import ConnectorBlocker
 from src.openship.runs.models import Event, Run
+from src.openship.runs.schemas import project_run_response
 from src.openship.runs.sessions.models import (
     ConversationSession,
     SessionCheckpointReceipt,
@@ -66,6 +74,7 @@ from src.openship.runs.tasks.models import (
 from src.openship.runs.tasks.v6_contracts import TaskPlanV2, TaskStepV2
 from src.openship.runs.tasks.v6_decisions import TaskDecisionError
 from src.openship.runs.tasks.v6_projections import project_task_summary_v2
+from src.openship.runs.tasks.v6_state import task_for_run
 from src.openship.workspace.models import Project
 from tests.conftest import TestSessionLocal
 
@@ -827,6 +836,45 @@ def test_event_and_snapshot_report_match():
             "session": project_session_summary(db, session).model_dump(mode="json"),
         }
 
+        # P2 reload half: one snapshot of the SAME durable state taken after
+        # the emission (events written at t0, read at t1, nothing mutated
+        # between) replays every emitted field verbatim, and the operation's
+        # report summary - error code, source and report links - is equal on
+        # both the operations-page read and the reloaded snapshot. The public
+        # report shape carries no exit word: exit codes stay durable-envelope
+        # state until an operation-event emitter names them (Task 18 side).
+        snapshot = read_snapshot(
+            db, lane["user"].id, str(lane["conversation"].id)
+        )
+        assert snapshot.session is not None
+        assert snapshot.session.model_dump(mode="json") == read_back[
+            "session.updated"
+        ].payload["session"]
+        assert set(snapshot.task_summaries) == {lane["task"].id}
+        for event_type in envelopes:
+            assert snapshot.task_summaries[lane["task"].id].model_dump(
+                mode="json"
+            ) == read_back[event_type].payload["task"]
+        page = read_operation_page(db, lane["origin"].id, limit=50)
+        assert page.items == tuple(snapshot.runs[0].operations)
+        by_operation_id = {item.id: item for item in page.items}
+        for key in ("failed_operation", "succeeded_operation"):
+            projected = project_python_report(db, lane[key])
+            assert projected is not None
+            on_the_page = by_operation_id[lane[key].id].python_report
+            assert on_the_page is not None
+            assert on_the_page.model_dump(mode="json") == projected.model_dump(
+                mode="json"
+            )
+        failed_read = by_operation_id[lane["failed_operation"].id].python_report
+        assert failed_read.error_code == "python_exception"
+        assert failed_read.source_links == snapshot.task_summaries[
+            lane["task"].id
+        ].source_links
+        assert failed_read.report_links == snapshot.task_summaries[
+            lane["task"].id
+        ].report_links
+
 
 def test_legacy_schema1_event_bytes_decode_unchanged():
     """P5 pin: schema-1 event payloads still read back as written, and the
@@ -947,3 +995,123 @@ def test_schema2_event_types_validate_their_envelope_on_write():
                 envelope={"schema_version": 2},
             )
         assert out_of_scope.value.code == "scope_mismatch"
+
+
+def test_task_identity_survives_the_handoff_on_public_reads():
+    """P9 pin: origin-run and successor-run reads carry the same task identity
+    and the same shared summary; the queued successor binding is the handoff.
+    v5 run reads keep their legacy schema-1 view - the v6 projection only ever
+    contributes NULL there, and the projection itself decides that."""
+    from src.openship.runs.tasks.projections import read_task_summary
+
+    def public_task_view(run):
+        """The same choice the run read makes: v6 members take the shared
+        schema-2 projection, everything else keeps the maintained legacy read."""
+        task_row = task_for_run(db, run.id)
+        if task_row is not None and task_row.graph_version == 6:
+            return project_task_summary_v2(db, task_id=task_row.id)
+        return read_task_summary(db, run.id)
+
+    with TestSessionLocal() as db:
+        lane = _ledger_lane(db)
+
+        origin_read = project_run_response(
+            lane["origin"], task=public_task_view(lane["origin"])
+        )
+        successor_read = project_run_response(
+            lane["successor"], task=public_task_view(lane["successor"])
+        )
+        assert origin_read.task is not None and successor_read.task is not None
+        assert origin_read.task.task_id == lane["task"].id
+        assert successor_read.task.task_id == lane["task"].id
+        assert origin_read.task.model_dump(mode="json") == successor_read.task.model_dump(
+            mode="json"
+        )
+        assert origin_read.task.origin_run_id == lane["origin"].id
+        assert origin_read.task.current_run_id == lane["successor"].id
+
+    with TestSessionLocal() as db:
+        user, project, conversation, _origin, _task = _identity(
+            db, task_status="planned", run_status="running"
+        )
+        legacy_run = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            status="completed",
+            kind="chat",
+            graph_version=5,
+        )
+        db.add(legacy_run)
+        db.flush()
+        legacy = TaskRecord(
+            run_id=legacy_run.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            initiator_id=user.id,
+            graph_version=5,
+        )
+        db.add(legacy)
+        db.commit()
+        legacy_read = project_run_response(
+            db.get(Run, legacy_run.id),
+            task=public_task_view(db.get(Run, legacy_run.id)),
+        )
+        assert legacy_read.task is not None
+        assert legacy_read.task.schema_version == 1
+        assert project_task_summary_v2(db, task_id=legacy.id) is None
+
+
+def test_session_status_words_survive_the_reload():
+    """P10 reload pin (the ``idle|blocked`` legs O3 left, closed here): every
+    public status word comes from the durable session row alone - a running
+    run never dresses ``idle`` as ``executing`` - and the archived-then-read
+    snapshot keeps ``archived``, all five words read end-to-end."""
+    with TestSessionLocal() as db:
+        user, project, conversation, origin, task = _identity(
+            db, task_status="waiting", run_status="running"
+        )
+        session = ConversationSession(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="idle",
+        )
+        db.add(session)
+        db.flush()
+        origin.session_id = session.id
+        db.commit()
+        snapshot = read_snapshot(db, user.id, str(conversation.id))
+        assert snapshot.session is not None
+        assert snapshot.session.status == "idle"
+        assert snapshot.session.run_id == origin.id
+        assert snapshot.session.task_id == task.id
+        assert set(snapshot.task_summaries) == {task.id}
+
+        session.status = "blocked"
+        db.commit()
+        snapshot = read_snapshot(db, user.id, str(conversation.id))
+        assert snapshot.session.status == "blocked"
+
+    with TestSessionLocal() as db:
+        user, project, conversation, origin, task = _identity(
+            db, task_status="completed", run_status="completed"
+        )
+        session = ConversationSession(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            epoch=2,
+            graph_version=6,
+            state_version=1,
+            status="archived",
+        )
+        db.add(session)
+        db.flush()
+        origin.session_id = session.id
+        db.commit()
+        snapshot = read_snapshot(db, user.id, str(conversation.id))
+        assert snapshot.session.status == "archived"
+        assert snapshot.session.run_id is None
+        assert snapshot.session.epoch == 2
+        assert snapshot.task_summaries[task.id].disposition == "verified"

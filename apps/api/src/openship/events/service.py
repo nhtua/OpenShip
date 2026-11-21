@@ -24,8 +24,15 @@ from ..runs.schemas import (
     _model_projection,
     _usage_projection,
 )
+from ..runs.sessions.models import ConversationSession
+from ..runs.sessions.projections import project_session_summary
+from ..runs.tasks.models import TaskRecord
 from ..runs.tasks.projections import read_task_summary
 from ..runs.tasks.v6_decisions import TaskDecisionError
+from ..runs.tasks.v6_projections import (
+    TaskSummaryV2,
+    project_task_summary_v2,
+)
 from ..workspace.lifecycle import format_archive_timestamp
 from .schemas import (
     TASK_EVENT_SCHEMAS,
@@ -354,6 +361,41 @@ def append_schema2_event(
     return append_event(db, conversation_id, run_id, event_type, payload, actor_id)
 
 
+def _reload_summaries(db: Session, conversation_id: uuid.UUID):
+    """The shared reload summaries one conversation read carries (spec D3).
+
+    The session summary is the conversation's current session row (its
+    highest epoch) through the maintained ``project_session_summary``, and
+    the task summaries are the conversation's v6 task rows keyed by task
+    ID - not only run ID - through the one ``project_task_summary_v2``.
+    Nothing is hand-assembled here, and conversations without planning v2
+    rows keep both new keys fully NULL/empty, so legacy reads stay
+    byte-identical (P5).
+    """
+    current = (
+        db.query(ConversationSession)
+        .filter(ConversationSession.conversation_id == conversation_id)
+        .order_by(ConversationSession.epoch.desc())
+        .first()
+    )
+    summaries: dict[uuid.UUID, TaskSummaryV2] = {}
+    for row in (
+        db.query(TaskRecord)
+        .filter(
+            TaskRecord.conversation_id == conversation_id,
+            TaskRecord.graph_version == 6,
+        )
+        .all()
+    ):
+        summary = project_task_summary_v2(db, task_id=row.id)
+        if summary is not None:
+            summaries[row.id] = summary
+    return (
+        project_session_summary(db, current) if current is not None else None,
+        summaries,
+    )
+
+
 def read_snapshot(
     db: Session,
     user_id: uuid.UUID,
@@ -536,11 +578,21 @@ def read_snapshot(
         )
 
     # A reload shows the same plan and progress the events already showed.
+    # The schema-1 view belongs to legacy lanes; planning v6 members carry
+    # their summary below in ``task_summaries``, keyed by task ID, through
+    # the schema-2 projection (the plan JSON a v6 task stores is not the
+    # schema-1 shape this view reads).
     task_summaries = []
     for run in runs:
+        if run.graph_version == 6:
+            continue
         summary = read_task_summary(db, run.id)
         if summary is not None:
             task_summaries.append(summary)
+
+    # Planning v2 reload surfaces (spec D3): the shared session and task
+    # projections, one shape for both read paths.
+    session_summary, v6_task_summaries = _reload_summaries(db, conv_id)
 
     return SnapshotResponse(
         conversation_id=str(conv_id),
@@ -559,6 +611,8 @@ def read_snapshot(
             if artifacts_have_more and artifact_rows
             else None
         ),
+        session=session_summary,
+        task_summaries=v6_task_summaries,
     )
 
 
@@ -634,8 +688,15 @@ def stream_events(
         .all()
     )
 
+    # The same shared summaries the snapshot carries, keyed by ID so a
+    # reconnecting reader binds task and session state without replaying
+    # the whole stream.
+    session_summary, v6_task_summaries = _reload_summaries(db, conv_id)
+
     return StreamResponse(
         conversation_id=str(conv_id),
         after_sequence=after_sequence,
         events=[_event_to_read(ev) for ev in events],
+        session=session_summary,
+        task_summaries=v6_task_summaries,
     )

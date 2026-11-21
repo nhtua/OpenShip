@@ -327,6 +327,12 @@ class SnapshotResponse(BaseModel):
     inbox: list[InboxMessageSummary] = Field(default_factory=list)
     artifacts: list[ArtifactSummary] = Field(default_factory=list)
     artifacts_next_cursor: str | None = None
+    # Planning v2 reload surfaces (spec D3): the conversation's current
+    # session projected by the shared projection, and task summaries keyed
+    # by task ID - a reload shows both, not only through run IDs. Both are
+    # new nullable keys; every legacy key above stays byte-unchanged.
+    session: SessionSummaryV1 | None = None
+    task_summaries: dict[UUID, TaskSummaryV2] = Field(default_factory=dict)
 
 
 class StreamResponse(BaseModel):
@@ -335,3 +341,8 @@ class StreamResponse(BaseModel):
     conversation_id: str
     after_sequence: int
     events: list[EventRead]
+    # The same shared summaries the snapshot carries, so a reconnecting
+    # reader binds task and session state by ID without replaying the
+    # whole stream; both are new nullable keys over the legacy shape.
+    session: SessionSummaryV1 | None = None
+    task_summaries: dict[UUID, TaskSummaryV2] = Field(default_factory=dict)

@@ -17,6 +17,7 @@ from ..execution.projections import OperationSummary
 from ..providers.configuration import destination_label
 from ..providers.errors import SAFE_MESSAGES
 from ..runs.tasks.projections import TaskSummary
+from ..runs.tasks.v6_projections import TaskSummaryV2
 from .models import ProviderAttempt, Run
 
 
@@ -159,7 +160,11 @@ class RunResponse(BaseModel):
     operations_next_cursor: str | None = None
     connector_blocker: ConnectorBlockerSummary | None = None
     # A run read shows the same plan and progress the task events showed.
-    task: TaskSummary | None = None
+    # Planning v2 member reads carry the shared schema-2 summary through
+    # the one projection; legacy reads keep their schema-1 view unchanged.
+    # The schema_version literal discriminates the union, and the v6
+    # projection contributes NULL to non-v6 lanes (spec D3, P5).
+    task: TaskSummary | TaskSummaryV2 | None = None
 
     @field_serializer("id")
     def serialize_id(self, value: uuid.UUID) -> str:
