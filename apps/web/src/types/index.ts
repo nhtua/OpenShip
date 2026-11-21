@@ -441,6 +441,116 @@ export interface TaskDecisionCommand {
   answer?: string | null
 }
 
+// One dimension of the task's allowance ledger as the projection reports it:
+// what's spent, what's promised, and the two limits the durable door enforces.
+export interface AllowanceLine {
+  dimension: string
+  consumed: number
+  reserved: number
+  effective_limit: number
+  hard_cap: number
+}
+
+// The browser's view of a v6 task, mirrored field-for-field from the ONE
+// durable projection: identity, the plan revision under review, the
+// disposition WORD the records hold, ledger counts, already-public links, and
+// the one open decision. Nothing here names an operation, a fence or a grant
+// ledger — those stay in the ledgers the task indexes.
+export interface TaskSummaryV2 {
+  schema_version: 2
+  task_id: string
+  origin_run_id: string
+  current_run_id: string
+  plan_revision: number
+  // Read, never inferred: a succeeded run never makes a task `verified`.
+  disposition: 'pending' | 'verified' | 'partial' | 'blocked' | 'stopped'
+  step_count: number
+  attempt_count: number
+  cycle_count: number
+  source_links: string[]
+  report_links: string[]
+  verified_outputs: ArtifactRef[]
+  allowance_lines: AllowanceLine[]
+  // The open schema-2 request's public request_id; absent when nothing waits.
+  pending_decision_id?: string | null
+}
+
+// One v6 task-level decision command, mirrored as the HTTP boundary body
+// (`TaskDecisionCommandV2Body` carries these same fields). It re-states the
+// exact request, session, plan revision and digest the card showed, so a
+// retry of a lost response re-sends the SAME ids rather than a new identity.
+// The twelve actions are the maintained vocabulary; bounded text crosses only
+// on `answer` and `provide_guidance`, the two actions the design admits text
+// on — every other action carries none.
+export interface TaskDecisionCommandV2 {
+  schema_version: 2
+  client_request_id: string
+  request_id: string
+  session_id: string
+  epoch: number
+  task_id: string
+  originating_run_id: string
+  plan_revision: number
+  expected_digest: string
+  allowance_revision: number
+  action:
+    | 'confirm'
+    | 'reject'
+    | 'answer'
+    | 'resume_configuration'
+    | 'abort'
+    | 'repeat_step'
+    | 'continue_next'
+    | 'continue_execution'
+    | 'authorize_repair_cycle'
+    | 'continue_and_repair'
+    | 'stop_task'
+    | 'provide_guidance'
+  answer?: string | null
+}
+
+// Applying one v6 command, read back from the ledger: the ids the command
+// carried, the successor run and grant the action authorized when it granted
+// one, the ledger revision after grant minting (never a client number), and
+// the task summary as the shared projection read it after the commit.
+export interface TaskDecisionResultV2 {
+  schema_version: 2
+  request_id: string
+  task_id: string
+  originating_run_id: string
+  resuming_run_id?: string | null
+  grant_id?: string | null
+  allowance_revision: number
+  task: TaskSummaryV2
+}
+
+// One connector blocker in exactly the already-public blocker words — the same
+// public shape the run card's connector blocker already carries.
+export interface SessionBlockerSummary {
+  id: string
+  request_id: string
+  reason: string
+  configuration_digest: string
+  expires_at: string
+  connector_kind: string
+  connector_visibility: string
+  connector_revision: number
+  connector_id: string
+}
+
+// The public session snapshot: identity, the status WORD, lineage, and the
+// blocker when one waits. Words are read from the records — an `idle` session
+// is not a completed conversation and nothing here guesses a status.
+export interface SessionSummaryV1 {
+  schema_version: 1
+  session_id: string
+  epoch: number
+  status: 'idle' | 'executing' | 'waiting' | 'blocked' | 'archived'
+  run_id?: string | null
+  task_id?: string | null
+  blocker?: SessionBlockerSummary | null
+}
+
 export interface Snapshot {
   conversation_id: string
   project_id?: string
@@ -616,6 +726,15 @@ export interface ResourceObservationPage {
   next_cursor: string | null
 }
 
+// One artifact reference as the wire carries it: identity, digest, size, kind.
+// The maintained contract the task summaries name their links by.
+export interface ArtifactRef {
+  id: string
+  sha256: string
+  size_bytes: number
+  media_type: string
+}
+
 export interface ArtifactSummary {
   id: string
   sha256: string
@@ -651,6 +770,19 @@ export interface ToolAttemptSummary {
   finished_at: string | null
   outcome: string
   error_code: string | null
+}
+
+// One durable Python report lane as the projection reports it — never stored,
+// and `verified: false` means its links stay inert, never a download.
+export interface PythonReportSummaryV1 {
+  schema_version: 1
+  report_id?: string | null
+  operation_id: string
+  status: string
+  error_code?: string | null
+  source_links: string[]
+  report_links: string[]
+  verified: boolean
 }
 
 export interface ToolOperationSummary {
