@@ -12,7 +12,7 @@
 
 **Parent:** [Task 17B §523](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md:523) (binding files/tests/interfaces; parent commit subject `feat: present durable repairs and continuation controls` lands on 17B3). Closed sibling: [Task 17A sub-plan](2026-11-20-task-17a-public-projections.md) (CLOSED; payload authority `v6_projections.py` / `runs/sessions/projections.py` / `execution/projections.py` / `v6_contracts.py` — 17B mirrors, never redefines).
 
-**Status:** **PROPOSED — awaiting explicit user approval.** BASE will be `d80cc68` (17B spec approval commit); credential-free api lane floor **2,799 / 2 / 0** must stay untouched and be re-measured at unit heads.
+**Status:** **CLOSED 2026-11-20** — units 17B1 `27ea168`, 17B2 `0ad93bc`, 17B3 `4cc3d1a` (parent-mandated `feat: present durable repairs and continuation controls`), 17B4 `6adb3d8` (TEST-ONLY strengthening). Unit reviews all **Approved (with observations)** — 0 Critical/Important across units, 0 fix rounds. Whole-subplan merge grade **READY WITH MINORS** (0 Critical/Important; 4 Minors carried with owners: 17B-1 attempt/grant-label fixture dimensions → Task 18 carrier + spec re-pin, 17B-2 repair-grant headroom naming → Task 18, 17B-3 runtime wiring of folded v6 props into ChatStream/ChatView → integration follow-up (Task 19/activation), 17B-4 ledger accept-count accuracy → coordinator, corrected). api lane floor **2,799 / 2 / 0** held UNCHANGED (web-only: 0 `apps/api` files touched subplan-wide, re-measured at close head, credential grep 0). Web lane: BASE 43/443 → 44/452 (17B2) → 45/463 (17B3) → **45/466 at `6adb3d8`** + `pnpm typecheck` + `pnpm build` GREEN at close head. BASE was docs head `08a7fa2`. Spec + plan user-approved 2026-11-20.
 
 ## Global Constraints
 

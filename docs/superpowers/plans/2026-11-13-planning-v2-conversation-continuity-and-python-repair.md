@@ -524,7 +524,9 @@ composed journey. Parent Task 8 stays open until 8F passes.
 - [ ] **4. Verify GREEN:** repeat tests; cover 404/409/410/422, unknown schema refusal, initial event versus snapshot equality and reload without old SSE history.
 - [ ] **5. Commit:** `feat: expose durable planning v2 public projections`.
 
-### Task 17B: Present repairs and bound continuation controls in chat
+### ~~Task 17B: Present repairs and bound continuation controls in chat~~ — **CLOSED 2026-11-20 (Task 17B of 6)**
+
+*Coordinator close 2026-11-20: landed via [task-17b sub-plan](2026-11-20-task-17b-chat-presentation.md) — 17B1 `27ea168` (wire mirror 8/8 types field-for-field vs authority incl. exact ordered 12-action literal + `taskDecisionV2Api`/`submitTaskDecisionV2` on the maintained door, retry-identity thin wrapper, additive-only), 17B2 `0ad93bc` (schema_version-ONLY fold: schema-2 event payloads + task-id-keyed snapshot → `TaskCardStateV2` with snapshot authority, `chat.ts` task-grouped linkage from NAMED ids only, retry-identity FIFO legs, 17A3 wire fields added additively to `Snapshot`), 17B3 `4cc3d1a` (parent-mandated subject; ALL SIX parent RED names landed: "attempt 2 of 3", failed source/report downloads refused while unverified, both displayed grant types, hard-cap triple-disable with record words, retained `Partial` after successor delivery, hostile `<img onerror=...>` literal with ZERO generated elements — six components grep-zero `v-html`, idle≠completed, unknown-word fail-closed), 17B4 `6adb3d8` (TEST-ONLY strengthening: hostile bytes THROUGH the fold, FIFO distinct-ids, dormant-name chat-path — the three carried 17B2 Minors closed). Web-only: api lane UNCHANGED 2,799/2/0 re-measured at close head, 0 `apps/api` files touched; web lane 43/443 → 45/466 + typecheck + build GREEN. Whole-subplan merge grade READY WITH MINORS (0 Critical/Important; carried 17B-1…17B-4 → Task 18 carrier seam + wiring follow-up). Next: Task 18.*
 
 **Dependencies:** 17A. **Deliverable:** safe live/reloaded cards and task-grouped history.
 
