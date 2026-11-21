@@ -211,6 +211,13 @@ Two ledger facts complete the v6 surface:
   drops exactly what the task view projects. They diverge only on a
   hand-corrupted lane whose run and task bindings disagree, where each view
   honestly keeps following its own key. No third discriminator was invented.
+  **Carried open, and it is a LOSSY shape:** on the pinned disagreeing pair
+  (`run.graph_version = 6`, task word `5`) the task lands in **neither** view —
+  the snapshot skip drops it and the task-keyed reload does not pick it up
+  (`planning_v2_public_api` pins `task_summaries == set()` there). It is
+  reachable only by out-of-band corruption, so nothing was healed or laned
+  here; healing it needs a reviewed tie-break rule, which is an integration
+  (Task 19) owner, not an invention.
 * **Public carrier seam for the chat presentation.** The two web display
   pins (`apps/web/src/components/chat/TaskDecision.vue`) key attempt labels
   and grant labels on dimension words that are not in the public
