@@ -2,12 +2,24 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { generateRequestId } from '@/lib/requestId'
 import { taskDecisionApi } from '@/services/api'
+// The v6 sibling door is reached through the api MODULE, never a module-level
+// destructure of its name: vitest 2.1.9 refuses any access to an export the
+// test mocks of '@/services/api' do not declare (ChatStore, ChatView, TaskPlan
+// …), and a top-level binding of `submitTaskDecisionV2` would crash every one
+// of those lanes at link time. Resolving the door from the module object at
+// CALL time keeps the legacy lanes loading untouched — the door only
+// resolves when a v6 submission actually runs, and services/api.ts:200 owns
+// the door itself (same POST, retry identity stays the caller's).
+import * as apiServices from '@/services/api'
 import type {
   RecoveryAction,
   TaskCardState,
+  TaskCardStateV2,
   TaskDecisionCommand,
+  TaskDecisionCommandV2,
   TaskPendingDecision,
   TaskSummary,
+  TaskSummaryV2,
   TaskPlanView,
   TaskDisposition,
   TaskStatus,
@@ -57,6 +69,12 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
   const cards = ref<Map<string, TaskCardState>>(new Map())
   const seenEvents = ref<Set<string>>(new Set())
   const commandIds = ref<Map<string, string>>(new Map())
+  // The v6 sibling lane, keyed by TASK id — v6's durable identity (the
+  // schema-1 lane above keys by run and stays byte-untouched). Schema-2
+  // envelopes and the reload snapshot fold into TaskCardStateV2 here;
+  // nothing in this map feeds the legacy cards.
+  const cardsV2 = ref<Map<string, TaskCardStateV2>>(new Map())
+  const v6SeenEvents = ref<Set<string>>(new Set())
 
   function writeCard(runId: string, next: TaskCardState): void {
     const map = new Map(cards.value)
@@ -85,6 +103,14 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
   }
 
   function handleEvent(event: DurableEvent): void {
+    // The schema_version discriminant on the incoming payload alone picks the
+    // branch: schema-2 envelopes (maintained names in events/schemas.py V6_EVENT_SCHEMAS)
+    // fold into the v6 sibling lane, and the schema-1 handling below stays
+    // exactly as it was, byte-for-byte.
+    if (event.payload.schema_version === 2) {
+      handleSchema2TaskEvent(event)
+      return
+    }
     if (!TASK_EVENT_TYPES.has(event.type) || !event.run_id) return
     const runId = event.run_id
     if (seenEvents.value.has(`${runId}|${event.id}`)) return
@@ -217,6 +243,125 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
     // A resolved request never leaves an answer pending, and a stale request
     // (a newer plan revision) stays visible but unactionable.
     writeCard(runId, next)
+  }
+
+  // The schema-2 task names the maintained emitters mint (runs/tasks/
+  // continuation.py:240 and :450-466): these are the ONLY names with
+  // maintained fold semantics. session.updated belongs to the session card
+  // (chat.ts folds it); task.repair_exhausted is a NAME in the maintained
+  // mapping with NO emitter — tolerated as a claim-nothing no-op below,
+  // never folded with invented semantics.
+  const V6_FOLDED_TASK_EVENTS = new Set(['task.continuation_requested', 'task.continued'])
+
+  // The v6 sibling fold, keyed by TASK id. The schema-2 task envelopes
+  // (events/schemas.py:240-245 V6_EVENT_SCHEMAS; the maintained emitters
+  // live in runs/tasks/continuation.py:240 and :450-466) carry the SAME
+  // shared projection the reload reads produce, so an event payload and a
+  // snapshot summary land the SAME card field-for-field (spec P1/P7): the
+  // fold copies the projection as-is and NEVER rewrites the durable WORD —
+  // disposition is read, a SUCCESSFUL successor-delivery moment never
+  // touches a `partial` display (17A's "run success ≠ verified task", P5
+  // store side), counts come from the ledger rows, and unknown status-
+  // shaped input stays absent — the store never infers. Strings are carried
+  // byte-for-byte: hostile blocker/diagnostic literals (`<img onerror=…>`
+  // words) stay as-is — inertness is 17B3's render contract, and the store
+  // never sanitizes or interprets. Identity is the TASK the projection
+  // names (chat.ts:838-842 keys the schema-1 lane by run; this lane must
+  // not inherit that identity rule), and the retry door below never mints
+  // request ids — the caller's command carries them (D2).
+  function handleSchema2TaskEvent(event: DurableEvent): void {
+    // The payload's schema_version discriminant alone picks the branch (the
+    // schema-1 handling above stays byte-untouched). Within it, only the
+    // task NAMES the maintained emitters mint carry fold semantics; every
+    // other schema-2 name — task.repair_exhausted, a NAME in the mapping
+    // (schemas.py:244) with NO emitter (events/service.py:352-357 refuses
+    // its emission at the durable door), or an unmapped shape — is TOLER-
+    // ATED: never a throw, the fold claims nothing.
+    if (event.payload.schema_version !== 2 || !V6_FOLDED_TASK_EVENTS.has(event.type)) return
+    // The lane is keyed by the TASK the projection names — never run-
+    // guesswork (chat.ts:838-842 keys the schema-1 lane by run; this lane
+    // must not inherit that identity rule).
+    const envelope = event.payload
+    const summary = envelope.task as TaskSummaryV2 | undefined
+    if (!summary || !summary.task_id) return
+    const taskId = summary.task_id
+
+    const seen = `${taskId}|${event.id}`
+    if (v6SeenEvents.value.has(seen)) return
+    v6SeenEvents.value = new Set([...v6SeenEvents.value, seen])
+
+    const current = cardsV2.value.get(taskId)
+    // Older or equal sequences never rewind the card: reconnects replay a
+    // stream that already landed (same fold rule as the legacy lane).
+    if (current && event.sequence <= current.sequence) return
+
+    const next: TaskCardStateV2 = {
+      ...(current ?? {
+        task_id: taskId,
+        sequence: -1,
+        currentRevision: 0,
+        progress: summary,
+        pendingDecision: null,
+        decisionError: null,
+        submitting: false,
+        readOnly: false,
+      }),
+      sequence: event.sequence,
+      // The projection's plan revision is the durable current revision.
+      currentRevision: summary.plan_revision,
+      // Run lineage exactly as the summary names it.
+      origin_run_id: summary.origin_run_id,
+      current_run_id: summary.current_run_id,
+      progress: summary,
+    }
+    writeV6Card(taskId, next)
+  }
+
+  function writeV6Card(taskId: string, next: TaskCardStateV2): void {
+    const map = new Map(cardsV2.value)
+    map.set(taskId, next)
+    cardsV2.value = map
+  }
+
+  // The snapshot stays authoritative over the v6 fold: a reload lands what
+  // the records say NOW, mirroring the legacy handleSnapshot cursor rule —
+  // the committed sequence cursor raises the card's bound, so an older
+  // replayed delivery event cannot overwrite the durable word afterwards
+  // (P5: `partial` survives even after a SUCCESSFUL successor-delivery
+  // event was folded earlier; the store never rewrites the word it read).
+  function handleSnapshotTaskV2(summary: TaskSummaryV2, cursor?: number): void {
+    const taskId = summary.task_id
+    const known = cardsV2.value.get(taskId)
+    // A read that names no sequence claims no bound: locking one here would
+    // swallow the moments the stream has not replayed yet.
+    const card = known ?? {
+      task_id: taskId,
+      sequence: cursor ?? -1,
+      currentRevision: 0,
+      progress: summary,
+      pendingDecision: null,
+      decisionError: null,
+      submitting: false,
+      readOnly: false,
+    }
+    // Absent/unknown keys leave the rest of the fold alone: only the task
+    // THIS read names is replaced, field-for-field by the shared projection.
+    writeV6Card(
+      taskId,
+      {
+        ...card,
+        sequence: cursor === undefined ? card.sequence : Math.max(card.sequence, cursor),
+        currentRevision: summary.plan_revision,
+        origin_run_id: summary.origin_run_id,
+        current_run_id: summary.current_run_id,
+        progress: summary,
+        // The waiting linkage lives on the durable read: pending_decision_id
+        // present ⇒ the card shows waiting. The display slot stays as it was
+        // (never a fabricated pending-decision record).
+        pendingDecision: known?.pendingDecision ?? null,
+        decisionError: null,
+      },
+    )
   }
 
   // The snapshot is authoritative over the fold: a reload lands what the
@@ -419,10 +564,75 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
     }
   }
 
+  async function submitTaskDecisionV2(taskId: string, command: TaskDecisionCommandV2): Promise<void> {
+    // The v6 sibling of the door above — same discipline, new lane: the card
+    // must still name THIS open request on its durable read (pending_decision_id
+    // is the projection's own words of what waits), and the store NEVER mints
+    // request_id/client_request_id — the caller's command carries them, so a
+    // network RETRY of the same logical decision re-posts the SAME ids and the
+    // composer's FIFO order stays exactly what the caller issued (D2). The
+    // door itself (submitTaskDecisionV2, services/api.ts:200) is resolved
+    // from the api MODULE at call time: test mocks of '@/services/api'
+    // declare the names their lanes observe, and vitest 2.1.9 refuses access
+    // to anything a factory omits — resolving it here keeps the legacy lanes
+    // loading byte-untouched while the v6 submission goes through the
+    // maintained POST /api/tasks/{task_id}/decisions door unchanged.
+    const card = cardsV2.value.get(taskId)
+    if (!card || card.submitting) return
+    if (command.task_id !== taskId || card.readOnly) return
+    if (card.progress.pending_decision_id !== command.request_id) {
+      writeV6Card(
+        taskId,
+        {
+          ...card,
+          decisionError: `This task is no longer waiting on request ${command.request_id}; the card shows the recorded state.`,
+        },
+      )
+      return
+    }
+
+    writeV6Card(taskId, { ...card, submitting: true, decisionError: null })
+    try {
+      const result = await apiServices.submitTaskDecisionV2(taskId, command)
+      const current = cardsV2.value.get(taskId)
+      if (!current) return
+      // The result is the server's OWN read-back of the shared projection
+      // (v6_contracts.py:296): adopt what it states, leave the rest alone.
+      writeV6Card(
+        taskId,
+        {
+          ...current,
+          currentRevision: result.task.plan_revision,
+          origin_run_id: result.task.origin_run_id,
+          current_run_id: result.task.current_run_id,
+          progress: result.task,
+          pendingDecision: current.pendingDecision,
+          decisionError: null,
+          submitting: current.submitting,
+        },
+      )
+    } catch (failure: unknown) {
+      const current = cardsV2.value.get(taskId)
+      if (!current) return
+      // The choice is the same request again: completed work stays exactly
+      // where it was, and the caller retries the SAME ids (see above).
+      writeV6Card(
+        taskId,
+        {
+          ...current,
+          submitting: false,
+          decisionError: 'The choice could not be sent. The same request will be asked again.',
+        },
+      )
+    }
+  }
+
   function reset(): void {
     cards.value = new Map()
     seenEvents.value = new Set()
     commandIds.value = new Map()
+    cardsV2.value = new Map()
+    v6SeenEvents.value = new Set()
   }
 
   const hasTask = computed(() => cards.value.size > 0)
@@ -430,6 +640,11 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
   return {
     cards,
     hasTask,
+    // The v6 sibling lane (schema-2 fold, keyed by task_id): 17B3's
+    // presentation consumes these; the legacy exports above stay as they
+    // are, byte-untouched.
+    cardsV2,
+    handleSnapshotTaskV2,
     handleEvent,
     handleSnapshot,
     markReadOnly,
@@ -439,6 +654,9 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
     buildCommand,
     commandFor: buildCommand,
     submitTaskDecision,
+    // The v6 submission sibling of the door above (retry identity stays the
+    // caller's, D2 — this method's name shadows nothing legacy).
+    submitTaskDecisionV2,
     reset,
   }
 })

@@ -16,8 +16,10 @@ import type {
   ModelProfileCatalog,
   Run,
   RunCard,
+  SessionSummaryV1,
   Snapshot,
   SnapshotRun,
+  TaskSummaryV2,
   ToolCommandRequest,
   ToolOperationSummary,
   TurnSubmitRequest,
@@ -64,6 +66,20 @@ export const useChatStore = defineStore('chat', () => {
   // The last event sequence folded per message, so a replay never regresses a
   // promoted or failed state back to queued.
   const inboxEventSequences = ref<Map<string, Map<string, number>>>(new Map())
+  // Planning v2 surfaces (the conversation snapshot response's own session
+  // and v6 task reads — see Snapshot.session/task_summaries in @/types, the
+  // two nullable keys events/schemas.py:334-335 gained): the session card
+  // entry per conversation keeps the folded SessionSummaryV1 with the
+  // sequence the timeline can order it at — its status WORD travels whole
+  // and is NEVER implied from delivery (idle ≠ completed, P8 store leg), and
+  // the NEW SessionStatus.vue render stays 17B3's.
+  const sessionCards = ref<Map<string, { session: SessionSummaryV1 | null; sequence: number }>>(new Map())
+  // Task-grouped history LINKAGE (metadata for 17B3 to render — the audit-
+  // card pipeline stays exactly as it is): every timeline entry that names
+  // a run in a v6 lane carries the task_id linkage, derived ONLY from the
+  // durable ids the event payloads and summary keys state — never run-
+  // guesswork, never inferred from lineage order.
+  const laneTaskIds = ref<Map<string, Map<string, string>>>(new Map())
 
   // What this installation offers, and what the next turn will use. A browser
   // names a profile only: never an endpoint, adapter, or credential.
@@ -338,6 +354,12 @@ export const useChatStore = defineStore('chat', () => {
         for (const task of snapshot.tasks ?? []) {
           useTaskProgressStore().handleSnapshot(task, snapshot.sequence)
         }
+        // Planning v2 surfaces fold right after the schema-1 task fold: the
+        // snapshot's own session and v6 task reads are authoritative over
+        // the events replayed above (reload lands without old SSE history,
+        // P7), and the linkage stays metadata — constituent run audit cards
+        // above keep their own entries and run identity.
+        foldSnapshotV2Surfaces(conversationId, snapshot)
         // The snapshot's inbox is authoritative over the admission events
         // replayed above: it states what is queued now, not what was queued.
         applySnapshotInbox(conversationId, snapshot.inbox, snapshot.sequence)
@@ -567,6 +589,77 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
+  // --- Planning v2 surfaces (store-level fold, 17B2) -----------------------
+  //
+  // The conversation snapshot response carries the session card and the v6
+  // task summaries keyed by TASK id (the two nullable keys
+  // events/schemas.py:334-335 gained — no new HTTP surface). They fold into
+  // store state the task-grouped timeline can order and label, and NEVER
+  // into the audit-card pipeline: constituent run cards (runSummaryCard
+  // sites) stay their own entries with their own run identity; the task-
+  // lane linkage is metadata 17B3 renders grouping from.
+
+  function sessionCardFor(conversationId: string): SessionSummaryV1 | null {
+    return sessionCards.value.get(conversationId)?.session ?? null
+  }
+
+  function writeLaneLinkage(conversationId: string, runId: string, taskId: string): void {
+    // Linkage only when both durable ids are NAMED — an absent id claims
+    // nothing, and nothing here guesses an association.
+    if (!runId || !taskId) return
+    const lanes = new Map(laneTaskIds.value)
+    const next = new Map(lanes.get(conversationId) ?? [])
+    next.set(runId, taskId)
+    lanes.set(conversationId, next)
+    laneTaskIds.value = lanes
+  }
+
+  function taskLaneFor(conversationId: string, runId: string | null): string | null {
+    if (!runId) return null
+    return laneTaskIds.value.get(conversationId)?.get(runId) ?? null
+  }
+
+  // The snapshot's own v6 reads, folded AFTER the events replayed above —
+  // exactly how the schema-1 task fold lands after the events (chat.ts
+  // :336-340), so a pruned history still reconstructs the cards (P7) and
+  // the snapshot stays authoritative over the fold.
+  function foldSnapshotV2Surfaces(conversationId: string, snapshot: Snapshot): void {
+    for (const [taskId, summary] of Object.entries(snapshot.task_summaries ?? {})) {
+      useTaskProgressStore().handleSnapshotTaskV2(summary, snapshot.sequence)
+      // Summary-key derivation: the read names its task; the summary names
+      // its own run lineage — durable ids, never run-guesswork.
+      writeLaneLinkage(conversationId, summary.current_run_id, taskId)
+      writeLaneLinkage(conversationId, summary.origin_run_id, taskId)
+    }
+    // session: null ⇒ NO session card: the entry stays absent (a legacy
+    // conversation reads both new keys NULL/empty, P5).
+    applySessionCard(conversationId, snapshot.session ?? null, snapshot.sequence)
+  }
+
+  function applySessionCard(conversationId: string, session: SessionSummaryV1 | null, sequence: number): void {
+    const next = new Map(sessionCards.value)
+    const current = next.get(conversationId)
+    // Older or duplicate sequences never rewind the card (same fold rule
+    // as the rest of the lane): a reconnect replaying an old session row
+    // must not roll the status WORD back.
+    if (current && sequence <= current.sequence) return
+    next.set(conversationId, { session, sequence })
+    sessionCards.value = next
+    // The session names the run and task it holds — the timeline entry for
+    // that run gets the task linkage from those NAMED ids.
+    if (session) writeLaneLinkage(conversationId, session.run_id ?? '', session.task_id ?? '')
+  }
+
+  function linkTaskLaneFromPayload(conversationId: string, event: DurableEvent): void {
+    // Derivation from the payload's NAMED ids only: the envelope's
+    // projection and the event row carry the durable identities.
+    const task = event.payload.task as TaskSummaryV2 | undefined
+    if (!task || !task.task_id) return
+    writeLaneLinkage(conversationId, event.run_id ?? '', task.task_id)
+    writeLaneLinkage(conversationId, task.current_run_id, task.task_id)
+    writeLaneLinkage(conversationId, task.origin_run_id, task.task_id)
+  }
+
   function hasQueuedInbox(conversationId: string): boolean {
     return inboxFor(conversationId).some(
       (entry) => entry.status === 'awaiting' || entry.status === 'queued',
@@ -596,6 +689,23 @@ export const useChatStore = defineStore('chat', () => {
     // Task events fold into the task card, which owns plan, progress and the
     // open decision. They never become messages, and the card is a fold of
     // the same records the snapshot reports - not a second authority.
+    // Schema-2 envelopes (payload discriminant ONLY, the legacy schema-1
+    // branch below stays byte-untouched): session.updated folds into the
+    // session card entry, task.* envelopes fold through the taskProgress
+    // store's v6 sibling, and both gain their task_id LINKAGE from the ids
+    // the payloads name.
+    if (event.payload.schema_version === 2) {
+      if (event.type === 'session.updated') {
+        applySessionCard(convId, event.payload.session as SessionSummaryV1 | undefined ?? null, event.sequence)
+        return
+      }
+      if (event.type.startsWith('task.')) {
+        linkTaskLaneFromPayload(convId, event)
+        useTaskProgressStore().handleEvent(event)
+        return
+      }
+      return
+    }
     if (event.type.startsWith('task.')) {
       useTaskProgressStore().handleEvent(event)
       return
@@ -1465,6 +1575,8 @@ export const useChatStore = defineStore('chat', () => {
     cursors.value.clear()
     inboxMessages.value.clear()
     inboxEventSequences.value.clear()
+    sessionCards.value.clear()
+    laneTaskIds.value.clear()
   }
 
   return {
@@ -1485,6 +1597,16 @@ export const useChatStore = defineStore('chat', () => {
     hasQueuedInbox,
     hasOpenClarification,
     applySnapshotInbox,
+    // Planning v2 store state for the task-grouped timeline: the folded
+    // session card (with the sequence the timeline can order it at) and the
+    // run→task linkage 17B3's TaskTimelineEntry/RunCard render as groups —
+    // constituent run audit cards stay separate entries inside the group.
+    sessionCards,
+    sessionCardFor,
+    laneTaskIds,
+    taskLaneFor,
+    applySessionCard,
+    foldSnapshotV2Surfaces,
     sendMessage,
     submitMessage,
     modelProfiles,

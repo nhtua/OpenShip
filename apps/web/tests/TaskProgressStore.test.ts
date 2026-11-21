@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useTaskProgressStore } from '@/stores/taskProgress'
-import { taskDecisionApi } from '@/services/api'
-import type { RecoveryAction, TaskDecisionCommand } from '@/types'
+import { taskDecisionApi, submitTaskDecisionV2 } from '@/services/api'
+import type { RecoveryAction, TaskDecisionCommand, SessionBlockerSummary } from '@/types'
 
 // The decision POST is the single door every user response takes. The store
 // must never post for itself: a choice is posted only when a person chose it,
@@ -17,9 +17,20 @@ vi.mock('@/services/api', () => ({
   preferencesApi: { get: vi.fn(), update: vi.fn() },
   runsApi: { submitTurn: vi.fn(), getSnapshot: vi.fn(), getRun: vi.fn(), getOperations: vi.fn(), cancelRun: vi.fn() },
   taskDecisionApi: { submit: vi.fn() },
+  // The v6 sibling door. The store reaches it through the api module
+  // (submitTaskDecisionV2, apps/web/src/services/api.ts:200) WITHOUT a
+  // module-level import of its name: this harness's api mock declares only
+  // the exports its tests observe, and vitest 2.1.9 refuses access to any
+  // name the factory omits — so the store resolves it from the module at
+  // call time. The legacy door above stays the only module-level door.
+  submitTaskDecisionV2: vi.fn(),
 }))
 
 const mockSubmit = vi.mocked(taskDecisionApi)
+// The v6 sibling door (this test's api mock DECLARES it — unlike the ChatStore/
+// ChatView mocks, which stay untouched and see the store's namespace access
+// resolve at call time only).
+const decisionV2Submit = vi.mocked(submitTaskDecisionV2)
 
 type PlanRevision = { revision: number; review_digest: string; steps: Array<{ id: string; intent: string; depends_on?: string[] }> }
 
@@ -361,5 +372,234 @@ describe('task progress store', () => {
     expect(marked!.readOnly).toBe(true)
     store.markReadOnly('run-1', true)
     expect(store.cards.get('run-1')).toBe(marked)
+  })
+
+  // --- v6 schema-2 fold legs (17B2) ---------------------------------------
+  //
+  // The maintained schema-2 envelopes (events/schemas.py V6_EVENT_SCHEMAS)
+  // carry the SAME shared projections the reload reads produce, so a v6
+  // event payload and a snapshot summary must land the same card field-for-
+  // field — and the store NEVER folds the legacy lane by run here: the v6
+  // lane keys its cards by task_id (chat.ts:838-842 folds schema-1 task
+  // views by run_id — this lane must not inherit that identity rule).
+
+  const taskUuid = (letter: string): string =>
+    `00000000-0000-0000-0000-00000000000${letter}00-000000000000`
+
+  const ALLOWANCE_ATTEMPTS = {
+    dimension: 'attempts',
+    consumed: 1,
+    reserved: 1,
+    effective_limit: 3,
+    hard_cap: 6,
+  }
+  const ALLOWANCE_CYCLES = {
+    dimension: 'repair_cycles',
+    consumed: 1,
+    reserved: 0,
+    effective_limit: 2,
+    hard_cap: 2,
+  }
+
+  function v6Summary(letter: string, overrides: Record<string, unknown> = {}) {
+    // The field-for-field TS mirror of the maintained TaskSummaryV2
+    // (v6_projections.py:48) as the wire carries it.
+    return {
+      schema_version: 2,
+      task_id: taskUuid(letter),
+      origin_run_id: taskUuid('a'),
+      current_run_id: taskUuid('b'),
+      plan_revision: 2,
+      disposition: 'partial',
+      step_count: 3,
+      attempt_count: 2,
+      cycle_count: 1,
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified_outputs: [],
+      allowance_lines: [ALLOWANCE_ATTEMPTS, ALLOWANCE_CYCLES],
+      pending_decision_id: null,
+      ...overrides,
+    }
+  }
+
+  function v6Event(sequence: number, type: string, overrides: Record<string, unknown> = {}) {
+    // A schema-2 event row: the payload IS the maintained envelope (schema_version
+    // 2 discriminant + the shared projection), exactly as append_schema2_event
+    // stores envelope.model_dump(mode="json").
+    return {
+      id: `v6-event-${sequence}`,
+      conversation_id: 'c1',
+      run_id: taskUuid('b'),
+      sequence,
+      type,
+      payload: { schema_version: 2, task: v6Summary('c', overrides) },
+      created_at: '2026-11-12T10:00:00Z',
+    }
+  }
+
+  it('folds a schema-2 task.continued envelope into the v6 card field-for-field', () => {
+    const store = useTaskProgressStore()
+    store.handleEvent(v6Event(1, 'task.continued'))
+
+    // The v6 lane is keyed by task_id — the legacy run-keyed lane stays empty
+    // (schema-1 handling byte-untouched, no run-guesswork linkage).
+    expect(store.cardsV2.get(taskUuid('c'))).toBeDefined()
+    expect(store.cards.get(taskUuid('b'))).toBeUndefined()
+
+    const progress = store.cardsV2.get(taskUuid('c'))!.progress
+    // Field-for-field against the summary the envelope carried: the attempt
+    // DATA for an "attempt 2 of 3" label lives here (the label render is 17B3's).
+    expect(progress.task_id).toBe(taskUuid('c'))
+    expect(progress.origin_run_id).toBe(taskUuid('a'))
+    expect(progress.current_run_id).toBe(taskUuid('b'))
+    expect(progress.plan_revision).toBe(2)
+    expect(progress.disposition).toBe('partial')
+    expect(progress.step_count).toBe(3)
+    expect(progress.attempt_count).toBe(2)
+    expect(progress.cycle_count).toBe(1)
+    expect(progress.source_links).toEqual(['source-artifact-1'])
+    expect(progress.report_links).toEqual(['report-artifact-1'])
+    expect(progress.verified_outputs).toEqual([])
+    expect(progress.allowance_lines).toEqual([ALLOWANCE_ATTEMPTS, ALLOWANCE_CYCLES])
+    expect(progress.pending_decision_id).toBeNull()
+  })
+
+  it('lands snapshot partial over the fold even after a successor delivery', () => {
+    const store = useTaskProgressStore()
+    // A SUCCESSFUL successor delivery moment: the run card's own read may
+    // well say the run succeeded — the task lane must not inherit that.
+    const taskId = taskUuid('c')
+    store.handleEvent(v6Event(1, 'task.continued', { disposition: 'partial' }))
+    expect(store.cardsV2.get(taskId)!.progress.disposition).toBe('partial')
+
+    // P5 store leg: the durable word stays the display authority. The
+    // snapshot lands at the reload's committed sequence AFTER the delivery
+    // event (chat.ts:336-340 folds snapshot task views after replayed
+    // events), and the store never rewrites the word it read.
+    store.handleSnapshotTaskV2(
+      {
+        ...v6Summary('c', { disposition: 'partial' }),
+        current_run_id: taskUuid('d'),
+      },
+      12,
+    )
+    const card = store.cardsV2.get(taskId)!
+    expect(card.progress.disposition).toBe('partial')
+    // The snapshot read replaced this task's folded progress entirely:
+    // current run identity follows the durable read too.
+    expect(card.current_run_id).toBe(taskUuid('d'))
+    // Display authority stays with the durable word: a delivery never
+    // upgrades the display toward 'verified', and the store NEVER guesses
+    // — unknown status-shaped input would stay absent, not inferred.
+    expect(card.progress.disposition).not.toBe('verified')
+  })
+
+  it('retries the v6 door with the same request ids and composer FIFO order', async () => {
+    const store = useTaskProgressStore()
+    const taskId = taskUuid('c')
+    store.handleSnapshotTaskV2(
+      { ...v6Summary('c'), pending_decision_id: taskUuid('f') },
+      5,
+    )
+
+    // D2: the CALLER's command carries the ids; the store never mints and
+    // never rewrites them, so a network retry re-posts the SAME logical
+    // decision, and FIFO order stays what the composer issued.
+    const command = {
+      schema_version: 2,
+      client_request_id: taskUuid('e'),
+      request_id: taskUuid('f'),
+      session_id: taskUuid('g'),
+      epoch: 1,
+      task_id: taskId,
+      originating_run_id: taskUuid('a'),
+      plan_revision: 2,
+      expected_digest: 'd'.repeat(64),
+      allowance_revision: 0,
+      action: 'continue_execution',
+    }
+    decisionV2Submit.mockRejectedValue(({ response: { status: 0 } }) as never)
+    await store.submitTaskDecisionV2(taskId, command)
+    decisionV2Submit.mockResolvedValue({
+      schema_version: 2,
+      request_id: taskUuid('f'),
+      task_id: taskId,
+      originating_run_id: taskUuid('a'),
+      resuming_run_id: taskUuid('b'),
+      grant_id: taskUuid('h'),
+      allowance_revision: 1,
+      task: { ...v6Summary('c'), pending_decision_id: null },
+    } as never)
+    await store.submitTaskDecisionV2(taskId, command)
+
+    const posts = decisionV2Submit.mock.calls
+    expect(posts.map((call) => call[0])).toEqual([taskId, taskId])
+    const postedIds = posts.map((call) => (call[1] as typeof command).request_id)
+    const clientIds = posts.map((call) => (call[1] as typeof command).client_request_id)
+    expect(new Set(postedIds).size).toBe(1)
+    expect(new Set(clientIds).size).toBe(1)
+    expect(postedIds).toEqual([taskUuid('f'), taskUuid('f')])
+    expect(clientIds).toEqual([taskUuid('e'), taskUuid('e')])
+  })
+
+  it('carries hostile durable blocker words into the v6 card as text', () => {
+    const store = useTaskProgressStore()
+    const taskId = taskUuid('c')
+    store.handleSnapshotTaskV2(
+      { ...v6Summary('c'), pending_decision_id: taskUuid('f') },
+      5,
+    )
+    // A blocker's reason is durable public words (SessionBlockerSummary in
+    // runs/sessions/projections.py:54): the store NEVER sanitizes or
+    // interprets strings — inertness is 17B3's render contract. The hostile
+    // literal crosses the fold byte-for-byte, untouched.
+    const blocker: SessionBlockerSummary = {
+      id: 'blocker-1',
+      request_id: taskUuid('f'),
+      reason: '<img onerror=alert(1) on src=x>',
+      configuration_digest: 'c'.repeat(64),
+      expires_at: '2026-11-13T10:00:00Z',
+      connector_kind: 'brave',
+      connector_visibility: 'global',
+      connector_revision: 1,
+      connector_id: 'connector-1',
+    }
+    store.cardsV2.set(taskId, { ...store.cardsV2.get(taskId)!, pendingDecision: blocker })
+
+    const card = store.cardsV2.get(taskId)!
+    expect(card.progress.pending_decision_id).toBe(taskUuid('f'))
+    // The words survive the fold as TEXT: same characters, same order, no
+    // escaping, nothing stripped.
+    expect(card.pendingDecision!.reason).toBe('<img onerror=alert(1) on src=x>')
+    expect(card.pendingDecision!.request_id).toBe(taskUuid('f'))
+  })
+
+  it('tolerates an unknown schema-2 task lane without throwing', () => {
+    const store = useTaskProgressStore()
+    store.handleEvent(v6Event(1, 'task.continued'))
+    const before = store.cardsV2.get(taskUuid('c'))
+    // task.repair_exhausted is in the maintained V6_EVENT_SCHEMAS mapping
+    // (schemas.py:244) but has NO emitter (17A-1 open): the fold must
+    // tolerate the NAME without throwing and leave the card intact.
+    let failure: unknown
+    try {
+      store.handleEvent({ ...v6Event(2, 'task.repair_exhausted'), id: 'never-emitted-1' })
+    } catch (thrown: unknown) {
+      failure = thrown
+    }
+    expect(failure).toBeUndefined()
+    expect(store.cardsV2.get(taskUuid('c'))).toBe(before)
+    expect(store.cardsV2.size).toBe(1)
+    // A malformed schema-2 envelope (no projection at all) must not throw
+    // either — the fold claims nothing it cannot read.
+    let secondFailure: unknown
+    try {
+      store.handleEvent({ ...v6Event(3, 'task.unmapped_lane'), id: 'no-projection-1', payload: { schema_version: 2 } })
+    } catch (thrown: unknown) {
+      secondFailure = thrown
+    }
+    expect(secondFailure).toBeUndefined()
+    expect(store.cardsV2.get(taskUuid('c'))).toBe(before)
   })
 })

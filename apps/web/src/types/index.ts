@@ -430,6 +430,30 @@ export interface TaskCardState {
   submitting?: boolean
 }
 
+// The v6 sibling card, keyed by the TASK id the durable lane names — the
+// schema-1 lane above keys by run (chat.ts:838-842 folds schema-1 task
+// views from run reads), but v6's identity is the task: origin and current
+// run lineage stay exactly as the shared projection names them, never a
+// run-guesswork linkage. progress IS the maintained TaskSummaryV2 the event
+// envelopes and reload snapshots agree on field-for-field; the snapshot
+// stays authoritative over the fold. pendingDecision keeps a pending-decision
+// DISPLAY slot for presentation (17B3's): no maintained surface delivers a
+// schema-2 pending-decision record yet, so the fold never fabricates one —
+// waiting linkage reads progress.pending_decision_id, and a waiting session's
+// blocker attaches here in the already-public SessionBlockerSummary words.
+export interface TaskCardStateV2 {
+  task_id: string
+  origin_run_id: string
+  current_run_id: string
+  sequence: number
+  currentRevision: number
+  progress: TaskSummaryV2
+  pendingDecision: TaskPendingDecision | SessionBlockerSummary | null
+  decisionError: string | null
+  readOnly: boolean
+  submitting?: boolean
+}
+
 // Every user response to a parked decision: bound to the exact request, the
 // plan revision under review and the digest that review or diagnosis made.
 export interface TaskDecisionCommand {
@@ -563,6 +587,15 @@ export interface Snapshot {
   inbox?: InboxMessageSummary[]
   artifacts?: ArtifactSummary[]
   artifacts_next_cursor?: string | null
+  // Planning v2 reload surfaces: the API `SnapshotResponse` gained these two
+  // nullable keys (events/schemas.py:334-335 — session is the conversation's
+  // current session projected by the shared projection, task_summaries are
+  // the v6 task reads keyed by TASK id, FastAPI serializing dict[UUID, …] as
+  // a JSON object keyed by the UUID string). Every legacy key above stays
+  // byte-identical; conversations without planning v2 rows read both NULL/
+  // empty, so a legacy reload stays byte-identical (P5).
+  session?: SessionSummaryV1 | null
+  task_summaries?: Record<string, TaskSummaryV2>
 }
 
 // One durable message admission: which run or clarification owns it and what
