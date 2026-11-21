@@ -582,6 +582,15 @@ def read_snapshot(
     # their summary below in ``task_summaries``, keyed by task ID, through
     # the schema-2 projection (the plan JSON a v6 task stores is not the
     # schema-1 shape this view reads).
+    # 17A-2 (α seam, closed with this note plus a pin - no new lane and no
+    # third discriminator invented): the two views key DIFFERENT records.
+    # This skip reads the RUN's ``graph_version`` word, while the task-based
+    # ``_reload_summaries`` projection below keys the TASK's. 046 pairs every
+    # v6 member run with a v6 task, so on durable lanes the words AGREE and
+    # the skip drops exactly what the task view projects; the words diverge
+    # only on a hand-corrupted lane whose run/task bindings disagree, and
+    # each view honestly keeps following its own key there (pinned by
+    # tests/test_planning_v2_public_api.py).
     task_summaries = []
     for run in runs:
         if run.graph_version == 6:

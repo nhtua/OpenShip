@@ -591,3 +591,45 @@ def test_sse_stream_connection():
         assert event["sequence"] == 0
         assert event["type"] == "run_submitted"
         assert "payload" in event
+
+
+def test_corrupt_schema_version_row_refuses_coded_at_the_http_face():
+    """17A-5: a hand-crafted persisted row naming an unserved schema version
+    already refuses on the read path with the maintained coded family
+    (events/service.py) - the route hunks at :128 and the stream read map it
+    so the HTTP face carries a coded, LEAK-FREE 409, not a generic 500: a
+    fixed body with the maintained code word and ZERO stored payload
+    content, on both the snapshot read and the non-streaming events read."""
+    user_id, project_id, conv_id = setup_user_project_conv()
+    poison = "private-18e-corrupt-row-marker"
+
+    db = SessionLocal()
+    try:
+        run = Run(
+            conversation_id=conv_id, project_id=project_id, status="queued", fence=0
+        )
+        db.add(run)
+        db.flush()
+        db.add(
+            Event(
+                conversation_id=conv_id,
+                run_id=run.id,
+                sequence=0,
+                type="run_submitted",
+                payload=json.dumps({"schema_version": 3, "detail": poison}),
+            )
+        )
+        conv = db.query(Conversation).filter(Conversation.id == conv_id).first()
+        conv.next_event_sequence = 1
+        db.commit()
+    finally:
+        db.close()
+
+    token = get_user_token(user_id)
+    with TestClient(app_test) as client:
+        for path in (f"/api/conversations/{conv_id}/snapshot", f"/api/conversations/{conv_id}/events"):
+            resp = client.get(path, headers={"Authorization": f"Bearer {token}"})
+            assert resp.status_code == 409
+            data = resp.json()
+            assert data["error"]["code"] == "scope_mismatch"
+            assert poison not in json.dumps(data, default=str)

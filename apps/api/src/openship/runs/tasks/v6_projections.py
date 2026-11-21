@@ -180,12 +180,31 @@ def project_task_summary_v2(db: Session, *, task_id: UUID) -> TaskSummaryV2 | No
             for dimension in DIMENSIONS
         )
 
-    open_request = (
+    # 17A-3 (O5 carried seam): the pending-decision read tolerates the
+    # ledger's multiplicity instead of trusting singularity - a singular
+    # ``.one_or_none()`` here would surface SQLAlchemy's leaky
+    # ``MultipleResultsFound`` as a 500 if a corrupt lane ever persisted
+    # two OPEN schema-2 rows. ``uq_task_decisions_open_task`` refuses that
+    # seed today, so this guard is defensive hardening on the same pattern
+    # the delivery hook already carries (MIN-1's ``.all()`` + coded
+    # multiplicity refusal): the read renders NO id rather than an
+    # arbitrary one, reusing the maintained code family with no seventh
+    # code. The function-local import keeps this read-only module's top
+    # level free of the decision family.
+    from .v6_decisions import TaskDecisionError
+
+    open_rows = (
         db.query(TaskDecisionRecord)
         .filter_by(task_id=task.id, state="open")
         .filter(TaskDecisionRecord.schema_version == 2)
-        .one_or_none()
+        .all()
     )
+    if len(open_rows) > 1:
+        raise TaskDecisionError(
+            "policy_change_before_claim",
+            "the ledger records several open decisions for this task",
+        )
+    open_request = open_rows[0] if open_rows else None
 
     return TaskSummaryV2(
         schema_version=2,

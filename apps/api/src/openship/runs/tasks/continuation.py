@@ -174,11 +174,23 @@ def admit_task_successor(
             "the successor's command outbox intent is absent or consumed away",
         )
 
-    current = (
-        decode_execution_config(origin.execution_configuration)
-        if origin.execution_configuration is not None
-        else None
-    )
+    try:
+        current = (
+            decode_execution_config(origin.execution_configuration)
+            if origin.execution_configuration is not None
+            else None
+        )
+    except (ValueError, TypeError) as unreadable:
+        # MIN-3 carried seam (the ORIGIN twin of the successor mapping below):
+        # an unreadable lane configuration is indistinguishable, for the
+        # claim, from a superseded one - the worker's claim decode cannot
+        # support it either - so the maintained decode failure carries the
+        # pinned policy code rather than an invented seventh code, and the
+        # admission writes nothing.
+        raise TaskDecisionError(
+            "policy_change_before_claim",
+            "the lane configuration is unreadable or unsupported",
+        ) from unreadable
     if successor.execution_configuration is None:
         if current is not None:
             # The one pin write, FLAT and contract-shaped: the lane's

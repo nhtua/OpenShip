@@ -68,7 +68,7 @@ import pytest
 from src.openship.auth.models import User
 from src.openship.capabilities.contracts import CapabilityRef, decode_execution_config
 from src.openship.execution.models import ToolOperation
-from src.openship.runs.models import Outbox, Run, RunJob
+from src.openship.runs.models import Event, Outbox, Run, RunJob
 from src.openship.runs.queue import Claim
 from src.openship.runs.sessions.models import (
     ConversationSession,
@@ -361,6 +361,107 @@ def test_admission_refuses_an_unreadable_pinned_configuration():
             == 1
         )
         assert db.get(Run, admitted.id).status == "queued"
+
+
+def test_admission_refuses_an_unreadable_lane_configuration():
+    """MIN-3 carried seam (the ORIGIN twin of the leg above): an unreadable
+    origin ``execution_configuration`` maps to the coded fail-closed
+    ``policy_change_before_claim`` - mirroring the successor read's
+    ``(ValueError, TypeError)`` mapping, no seventh code - and dispatches
+    nothing: the successor keeps its NULL pin, the corrupt lane word stays
+    exactly as seeded, and ZERO event rows mint. Unreadable here is
+    unreadable for the worker's claim decode - nobody can support that
+    policy - so the maintained decode failure carries the pinned code."""
+    with TestSessionLocal() as db:
+        task, decision_id = _seed_recorded_successor(db)
+        successor = db.get(
+            Run,
+            db.query(TaskRunBinding).filter_by(task_id=task.id).one().run_id,
+        )
+        assert successor.execution_configuration is None
+        for unreadable in ("{ not json", '["not-an-object"]'):
+            origin = db.get(Run, task.run_id)
+            origin.execution_configuration = unreadable
+            db.commit()
+            with pytest.raises(TaskDecisionError) as refused:
+                admit_task_successor(
+                    db,
+                    decision_id=decision_id,
+                    task_id=task.id,
+                    principal_id=task.initiator_id,
+                )
+            assert refused.value.code == "policy_change_before_claim"
+            db.commit()
+            # ZERO writes: no pin landed on the successor, the corrupt lane
+            # word stays byte-untouched, and the emission minted nothing.
+            assert successor.execution_configuration is None
+            assert db.get(Run, task.run_id).execution_configuration == unreadable
+            assert (
+                db.query(Event)
+                .filter(
+                    Event.conversation_id == task.conversation_id,
+                    Event.type == "task.continuation_requested",
+                )
+                .count()
+                == 0
+            )
+            assert (
+                db.query(Outbox)
+                .filter(
+                    Outbox.run_id == successor.id,
+                    Outbox.destination == "command",
+                )
+                .count()
+                == 1
+            )
+
+
+def test_readmission_skips_the_landed_emission_branch():
+    """17A-4 hardening leg (source untouched, branch correct): the admit
+    emitter's ``landed > 0`` SKIP branch at the emission block gets an
+    explicit leg - with the lane's own ``task.continuation_requested`` row
+    already committed under the successor run, a post-persist re-admission
+    revalidates, returns the SAME recorded Run, and takes the skip: the
+    event count stays one and the idempotent pin stays byte-equal."""
+    with TestSessionLocal() as db:
+        task, decision_id = _seed_recorded_successor(db)
+        admitted = admit_task_successor(
+            db,
+            decision_id=decision_id,
+            task_id=task.id,
+            principal_id=task.initiator_id,
+        )
+        db.commit()
+        landed = (
+            db.query(Event)
+            .filter(
+                Event.conversation_id == task.conversation_id,
+                Event.type == "task.continuation_requested",
+                Event.run_id == admitted.id,
+            )
+            .count()
+        )
+        assert landed == 1
+        pinned = db.get(Run, admitted.id).execution_configuration
+        replayed = admit_task_successor(
+            db,
+            decision_id=decision_id,
+            task_id=task.id,
+            principal_id=task.initiator_id,
+        )
+        db.commit()
+        assert replayed.id == admitted.id
+        assert (
+            db.query(Event)
+            .filter(
+                Event.conversation_id == task.conversation_id,
+                Event.type == "task.continuation_requested",
+                Event.run_id == admitted.id,
+            )
+            .count()
+            == 1
+        )
+        assert db.get(Run, admitted.id).execution_configuration == pinned
 
 
 def _refusal_missing_successor(db) -> tuple[UUID, UUID, UUID]:
@@ -1862,6 +1963,67 @@ def test_granted_handoff_dispatches_remaining_work_on_the_same_task():
             db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one().consumed_json
             == allowance_before
         )
+
+
+def test_p7_successor_dispatches_remaining_work_uncharged():
+    """MIN-4 BEHAVIORAL leg beside 16D's structural pin: the handoff
+    successor ACTUALLY dispatches the remaining SAME-task work - a real
+    cycle-one attempt LANDS on the successor run through the maintained
+    record door, on the same plan step and the same task - while the
+    allowance ``consumed`` row stays byte-uncharged at dispatch and no
+    second grant, lineage row, or task block lands behind the handoff."""
+    from src.openship.runs.tasks.allowances import TaskAllowanceRecord
+
+    with TestSessionLocal() as db:
+        task, _decision_id, successor = _seed_reconciled_handoff(db)
+        allowance_before = (
+            db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one().consumed_json
+        )
+        lineage_before = sorted(
+            row.run_id for row in db.query(TaskRunBinding).filter_by(task_id=task.id).all()
+        )
+        grants_before = db.query(TaskGrantRecord).filter_by(task_id=task.id).count()
+        claim = Claim(
+            run_id=successor.id,
+            fence=successor.fence,
+            lease_until=LANE_NOW + timedelta(minutes=5),
+            worker_id="handoff-worker",
+            user_id=task.initiator_id,
+        )
+        _plan_saved_for(db, task, claim)
+        context = current_task_context(db, run_id=successor.id)
+        assert context.task_id == task.id
+        operation = _operation(db, successor, task.initiator_id, "dispatched")
+        db.commit()
+        record_attempt_result(
+            db,
+            claim,
+            step_id="inspect",
+            attempt=1,
+            operation_id=operation.id,
+            context=context,
+        )
+        db.commit()
+        # The dispatch LANDED: the one committed attempt row names the
+        # successor run and the SAME task - the remaining work moved on the
+        # handoff's own thread, not a re-allocated one.
+        assert [
+            (row.run_id, row.step_id, row.ordinal)
+            for row in db.query(TaskStepAttempt).filter_by(task_id=task.id).all()
+        ] == [(successor.id, "inspect", 1)]
+        # Dispatch charged nothing: the allowance ledger's ``consumed`` word
+        # is byte-for-byte what the handoff left it at.
+        assert (
+            db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one().consumed_json
+            == allowance_before
+        )
+        # And allocated nothing new: no second grant, no extra lineage row,
+        # no second task block in the conversation.
+        assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == grants_before
+        assert sorted(
+            row.run_id for row in db.query(TaskRunBinding).filter_by(task_id=task.id).all()
+        ) == lineage_before
+        assert db.query(TaskRecord).filter_by(conversation_id=task.conversation_id).count() == 1
 
 
 def _quiescence_lane(db) -> tuple[TaskRecord, Claim, TaskExecutionContext, ToolOperation]:

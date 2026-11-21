@@ -26,6 +26,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 
 from src.openship.artifacts.models import Artifact
 from src.openship.auth.models import User
@@ -1608,3 +1609,121 @@ def test_v6_moments_emit_schema2_events_on_production_paths():
                 db.query(Event).filter_by(conversation_id=task.conversation_id).count()
                 == 0
             )
+
+
+def test_alpha_seam_run_and_task_views_stay_task_consistent():
+    """17A-2 (α seam at events/service.py:587, closed with a pin, not an
+    invented lane): the schema-1 ``tasks`` view skips by the RUN's graph
+    word while the task-based ``task_summaries`` view keys the TASK's.
+    Where both views exist for durable lanes the discriminators AGREE -
+    046 pairs every v6 member run with a v6 task - so the run view skips
+    exactly what the task view projects; a hand-corrupted lane whose
+    words disagree diverges in this seam's key only and is pinned AS-IS:
+    each view keeps following its own word, and no third discriminator
+    is invented to harmonize it."""
+    with TestSessionLocal() as db:
+        user, _project, conversation, origin, task = _identity(
+            db, task_status="completed", run_status="completed"
+        )
+        snapshot = read_snapshot(db, user.id, str(conversation.id))
+        # Durable v6 lane: the views agree - the run-based skip matches
+        # the task-based projection, one task in exactly one view.
+        assert snapshot.tasks == []
+        assert set(snapshot.task_summaries) == {task.id}
+
+        # Corrupt word one: the RUN reads v5 while its TASK stays v6.
+        # The seam follows its own word (the legacy view now carries the
+        # run's summary) and the task-based view stays UNMOVED.
+        origin.graph_version = 5
+        db.commit()
+        snapshot = read_snapshot(db, user.id, str(conversation.id))
+        assert [row.run_id for row in snapshot.tasks] == [origin.id]
+        assert set(snapshot.task_summaries) == {task.id}
+
+        # Corrupt word two: the RUN reads v6 while its TASK moved to v5 -
+        # the run-based skip drops the legacy view and the task-based
+        # view projects nothing. The corrupt pair surfaces in NEITHER
+        # view; both sides kept following their own key, honestly.
+        origin.graph_version = 6
+        task.graph_version = 5
+        db.commit()
+        snapshot = read_snapshot(db, user.id, str(conversation.id))
+        assert snapshot.tasks == []
+        assert set(snapshot.task_summaries) == set()
+
+
+def test_pending_decision_surfaces_the_open_row_never_a_wrong_id():
+    """17A-3 (O5 seam, multiplicity-tolerant ``.all()`` read with the MIN-1
+    guard): the pending-decision read never RENDERS a wrong id when the
+    ledger's OPEN set is not singular. The ledger's own conditional unique
+    (``uq_task_decisions_open_task``) closes the duplicate-OPEN corrupt
+    seed at the door today - the second OPEN row cannot land - so this
+    pin: the one OPEN row's EXACT request_id crosses the boundary; the
+    duplicate OPEN seed refuses with the ledger's IntegrityError and
+    ZERO effect on the read; and settled multiplicity renders NULL -
+    never a fabricated or arbitrary id."""
+    with TestSessionLocal() as db:
+        _user, _project, _conversation, origin, task = _identity(
+            db, task_status="waiting", run_status="waiting_input"
+        )
+        future = datetime.now(UTC) + timedelta(hours=1)
+
+        def _open_row():
+            return TaskDecisionRecord(
+                task_id=task.id,
+                run_id=origin.id,
+                request_id=uuid.uuid4(),
+                kind="execution_continuation",
+                plan_revision=1,
+                expected_digest="e" * 64,
+                state="open",
+                schema_version=2,
+                expires_at=future,
+            )
+
+        open_row = _open_row()
+        db.add(open_row)
+        db.commit()
+        summary = project_task_summary_v2(db, task_id=task.id)
+        assert summary is not None
+        assert summary.pending_decision_id == open_row.request_id
+
+        with pytest.raises(IntegrityError):
+            db.add(_open_row())
+            db.flush()
+        db.rollback()
+        # The corrupt duplicate never lands and the read is unmoved: the
+        # same, exact id still surfaces - never a wrong one.
+        assert (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id, state="open")
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .count()
+            == 1
+        )
+        assert project_task_summary_v2(
+            db, task_id=task.id
+        ).pending_decision_id == open_row.request_id
+
+        # Settled multiplicity renders no id at all: with no OPEN row
+        # behind it, the read fabricates nothing.
+        open_row.state = "confirmed"
+        db.commit()
+        for _settled in range(2):
+            db.add(
+                TaskDecisionRecord(
+                    task_id=task.id,
+                    run_id=origin.id,
+                    request_id=uuid.uuid4(),
+                    kind="execution_continuation",
+                    plan_revision=1,
+                    expected_digest="e" * 64,
+                    state="confirmed",
+                    schema_version=2,
+                    expires_at=future,
+                )
+            )
+        db.commit()
+        assert project_task_summary_v2(
+            db, task_id=task.id
+        ).pending_decision_id is None
