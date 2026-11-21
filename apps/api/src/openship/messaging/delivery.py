@@ -21,7 +21,7 @@ from ..runs.sessions.models import ConversationSession
 from ..runs.sessions.ownership import SessionOwner
 from ..runs.tasks.continuation import reconcile_wait_to_end
 from ..runs.tasks.models import TaskDecisionRecord, TaskRecord
-from ..runs.tasks.v6_decisions import CONSUMED_STATE
+from ..runs.tasks.v6_decisions import CONSUMED_STATE, TaskDecisionError
 from .command import (
     InvalidCommandEnvelope,
     RunCommand,
@@ -94,12 +94,28 @@ def resolved_wait_reconciliation(db: Session, run: Run) -> bool:
     task = db.query(TaskRecord).filter_by(run_id=run.id).one_or_none()
     if task is None or task.graph_version != 6:
         return False
-    decision = (
+    rows = (
         db.query(TaskDecisionRecord)
         .filter_by(task_id=task.id)
         .filter(TaskDecisionRecord.schema_version == 2)
-        .one_or_none()
+        .all()
     )
+    resumed = [row for row in rows if row.resuming_run_id is not None]
+    if resumed:
+        if len(resumed) > 1:
+            raise TaskDecisionError(
+                "policy_change_before_claim",
+                "the ledger already records several successors for this task",
+            )
+        # Composition with 16C: a recorded successor's pair is reconciled by
+        # the session-resume reconciler, not through this hook.
+        return False
+    if len(rows) > 1:
+        raise TaskDecisionError(
+            "policy_change_before_claim",
+            "the ledger already records several schema-2 decision rows for this task",
+        )
+    decision = rows[0] if rows else None
     if decision is None:
         return False
     resolved = decision.state == "expired" or (

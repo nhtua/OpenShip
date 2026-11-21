@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
@@ -53,6 +53,7 @@ from src.openship.runs.sessions.models import (
     ConversationSession,
     SessionCheckpointReceipt,
 )
+from src.openship.runs.sessions.ownership import SessionOwner
 from src.openship.runs.sessions.projections import (
     project_session_summary,
 )
@@ -60,6 +61,11 @@ from src.openship.runs.tasks.allowances import (
     DIMENSIONS,
     TaskAllowanceRecord,
     TaskBaseAllowance,
+)
+from src.openship.runs.tasks.continuation import (
+    admit_task_successor,
+    reconcile_session_resume,
+    reconcile_wait_to_end,
 )
 from src.openship.runs.tasks.models import (
     TaskDecisionRecord,
@@ -72,9 +78,11 @@ from src.openship.runs.tasks.models import (
     TaskStepAttempt,
 )
 from src.openship.runs.tasks.v6_contracts import TaskPlanV2, TaskStepV2
-from src.openship.runs.tasks.v6_decisions import TaskDecisionError
+from src.openship.runs.tasks.v6_decisions import (
+    TaskDecisionError,
+    prepare_continuation_request,
+)
 from src.openship.runs.tasks.v6_projections import project_task_summary_v2
-from src.openship.runs.tasks.v6_state import task_for_run
 from src.openship.workspace.models import Project
 from tests.conftest import TestSessionLocal
 
@@ -1001,25 +1009,23 @@ def test_task_identity_survives_the_handoff_on_public_reads():
     """P9 pin: origin-run and successor-run reads carry the same task identity
     and the same shared summary; the queued successor binding is the handoff.
     v5 run reads keep their legacy schema-1 view - the v6 projection only ever
-    contributes NULL there, and the projection itself decides that."""
-    from src.openship.runs.tasks.projections import read_task_summary
+    contributes NULL there, and the projection itself decides that.
 
-    def public_task_view(run):
-        """The same choice the run read makes: v6 members take the shared
-        schema-2 projection, everything else keeps the maintained legacy read."""
-        task_row = task_for_run(db, run.id)
-        if task_row is not None and task_row.graph_version == 6:
-            return project_task_summary_v2(db, task_id=task_row.id)
-        return read_task_summary(db, run.id)
+    17A4 closes 17A3's observation β: the pin now drives the ACTUAL
+    ``public_task_projection`` the run read route calls (imported from
+    ``runs/routes.py``, no source edit) so the origin≡successor identity is
+    pinned through the real route-level function, not a restatement.
+    """
+    from src.openship.runs.routes import public_task_projection
 
     with TestSessionLocal() as db:
         lane = _ledger_lane(db)
 
         origin_read = project_run_response(
-            lane["origin"], task=public_task_view(lane["origin"])
+            lane["origin"], task=public_task_projection(db, lane["origin"])
         )
         successor_read = project_run_response(
-            lane["successor"], task=public_task_view(lane["successor"])
+            lane["successor"], task=public_task_projection(db, lane["successor"])
         )
         assert origin_read.task is not None and successor_read.task is not None
         assert origin_read.task.task_id == lane["task"].id
@@ -1054,7 +1060,7 @@ def test_task_identity_survives_the_handoff_on_public_reads():
         db.commit()
         legacy_read = project_run_response(
             db.get(Run, legacy_run.id),
-            task=public_task_view(db.get(Run, legacy_run.id)),
+            task=public_task_projection(db, db.get(Run, legacy_run.id)),
         )
         assert legacy_read.task is not None
         assert legacy_read.task.schema_version == 1
@@ -1115,3 +1121,483 @@ def test_session_status_words_survive_the_reload():
         assert snapshot.session.run_id is None
         assert snapshot.session.epoch == 2
         assert snapshot.task_summaries[task.id].disposition == "verified"
+
+
+def test_delivery_hook_survives_two_schema_two_rows():
+    """P7/MIN-1 pin: a parked v6 wait whose task ledger carries TWO schema-2
+    decision rows - a consumed successor row plus an OPEN row - survives the
+    delivery hook: the decision read is the task-scoped ``.all()`` read with
+    the multiplicity guard the wait-to-END disposition uses (continuation.py's
+    shape), so no ``MultipleResultsFound`` crosses and a recorded successor
+    composes through 16C (the hook reconciles nothing). A genuinely ambiguous
+    ledger - two recorded successors, or several settled rows with no
+    recorded successor - refuses with the reused ``policy_change_before_claim``
+    code and writes NOTHING. (The ledger's own uniqueness
+    - uq_task_decisions_open_task - forbids two OPEN rows per task, so the
+    ambiguous shapes are built from settled rows.)"""
+    from src.openship.messaging.delivery import resolved_wait_reconciliation
+
+    def _two_row_lane(
+        db, *, resumed_rows: int, open_rows: int, settled_rows: int
+    ):
+        """The hook's lane shape with a schema-2 ledger of the named shape."""
+        user, project, conversation, origin, task = _identity(
+            db, task_status="waiting", run_status="waiting_input"
+        )
+        session = ConversationSession(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            owner_run_id=origin.id,
+            owner_fence=1,
+            status="active",
+        )
+        db.add(session)
+        db.flush()
+        origin.session_id = session.id
+        future = datetime.now(UTC) + timedelta(hours=1)
+        for _row in range(resumed_rows):
+            # Production shape: every run owns a distinct conversation.
+            successor_conversation = Conversation(
+                user_id=user.id, project_id=project.id, title="successor lane"
+            )
+            db.add(successor_conversation)
+            db.flush()
+            successor = Run(
+                conversation_id=successor_conversation.id,
+                project_id=project.id,
+                status="queued",
+                kind="chat",
+                graph_version=6,
+            )
+            db.add(successor)
+            db.flush()
+            db.add(
+                TaskDecisionRecord(
+                    task_id=task.id,
+                    run_id=origin.id,
+                    request_id=uuid.uuid4(),
+                    kind="execution_continuation",
+                    plan_revision=1,
+                    expected_digest="e" * 64,
+                    state="confirmed",
+                    resuming_run_id=successor.id,
+                    schema_version=2,
+                    expires_at=future,
+                )
+            )
+            db.flush()
+        for _row in range(open_rows):
+            db.add(
+                TaskDecisionRecord(
+                    task_id=task.id,
+                    run_id=origin.id,
+                    request_id=uuid.uuid4(),
+                    kind="execution_continuation",
+                    plan_revision=1,
+                    expected_digest="e" * 64,
+                    state="open",
+                    schema_version=2,
+                    expires_at=future,
+                )
+            )
+            db.flush()
+        for _row in range(settled_rows):
+            # Settled rows record no successor and keep the lane's shape
+            # legal: the ledger's conditional uniques bound OPEN rows only,
+            # so several confirmed rows for one task are durable state.
+            db.add(
+                TaskDecisionRecord(
+                    task_id=task.id,
+                    run_id=origin.id,
+                    request_id=uuid.uuid4(),
+                    kind="execution_continuation",
+                    plan_revision=1,
+                    expected_digest="e" * 64,
+                    state="confirmed",
+                    schema_version=2,
+                    expires_at=future,
+                )
+            )
+            db.flush()
+        db.commit()
+        return conversation, session, task
+
+    with TestSessionLocal() as db:
+        conversation, seeded, task = _two_row_lane(
+            db, resumed_rows=1, open_rows=1, settled_rows=0
+        )
+        run = db.get(Run, task.run_id)
+        assert resolved_wait_reconciliation(db, run) is False
+        # Nothing was written on the composition: the hook neither reconciles
+        # a recorded successor's pair nor touches the session head or ledger.
+        session = db.get(ConversationSession, seeded.id)
+        assert session.accepted_head_id is None
+        assert session.accepted_checkpoint_id is None
+        assert (
+            db.query(SessionCheckpointReceipt)
+            .filter(SessionCheckpointReceipt.session_id == session.id)
+            .count()
+            == 0
+        )
+        states = sorted(
+            row.state
+            for row in db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .all()
+        )
+        assert states == ["confirmed", "open"]
+        assert (
+            db.query(Event).filter_by(conversation_id=conversation.id).count()
+            == 0
+        )
+
+    for resumed_rows, open_rows, settled_rows in ((2, 0, 0), (0, 0, 2)):
+        with TestSessionLocal() as db:
+            conversation, seeded, task = _two_row_lane(
+                db,
+                resumed_rows=resumed_rows,
+                open_rows=open_rows,
+                settled_rows=settled_rows,
+            )
+            run = db.get(Run, task.run_id)
+            with pytest.raises(TaskDecisionError) as refused:
+                resolved_wait_reconciliation(db, run)
+            assert refused.value.code == "policy_change_before_claim"
+            session = db.get(ConversationSession, seeded.id)
+            assert session.accepted_head_id is None
+            assert session.accepted_checkpoint_id is None
+            assert (
+                db.query(SessionCheckpointReceipt)
+                .filter(SessionCheckpointReceipt.session_id == session.id)
+                .count()
+                == 0
+            )
+            assert (
+                db.query(Event).filter_by(conversation_id=conversation.id).count()
+                == 0
+            )
+
+
+def test_wait_to_end_refuses_a_null_owner_authority():
+    """P8/MIN-2 pin: a session carrying no live execution authority
+    (``owner_run_id`` NULL) refuses the wait-to-END disposition with
+    ``scope_mismatch`` even when the injected token mirrors the NULL - the
+    16C symmetry guard mirrored from the session-resume reconciler keeps
+    authority BEFORE any write, so config, head and receipts stay exactly
+    where the settled stop left them and ZERO event rows land."""
+    from tests.test_task_continuation_handoff import _seed_resolved_stop_lane
+
+    with TestSessionLocal() as db:
+        task, _decision_id = _seed_resolved_stop_lane(db)
+        origin = db.get(Run, task.run_id)
+        seeded = db.get(ConversationSession, origin.session_id)
+        seeded.owner_run_id = None
+        db.commit()
+        mirrored = SessionOwner(
+            seeded.id, seeded.epoch, None, seeded.owner_fence
+        )
+        with pytest.raises(TaskDecisionError) as refused:
+            reconcile_wait_to_end(db, owner=mirrored, task_id=task.id)
+        assert refused.value.code == "scope_mismatch"
+        db.commit()
+        # The refusal wrote NOTHING: no receipt, no head trio, no event row,
+        # and the settled stop's ledger stays where the apply door left it.
+        session = db.get(ConversationSession, origin.session_id)
+        assert session.accepted_head_id is None
+        assert session.accepted_checkpoint_id is None
+        assert session.accepted_checkpoint_digest is None
+        assert (
+            db.query(SessionCheckpointReceipt)
+            .filter(SessionCheckpointReceipt.session_id == session.id)
+            .count()
+            == 0
+        )
+        assert (
+            db.query(Event)
+            .filter_by(conversation_id=task.conversation_id)
+            .count()
+            == 0
+        )
+        decision = (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .one()
+        )
+        assert decision.state == "confirmed"
+        assert decision.resuming_run_id is None
+        assert db.get(Run, task.run_id).status == "completed"
+        assert task.status == "cancelled"
+
+
+def test_decision_result_task_summary_matches_reload(client):
+    """P6 pin (Task 15's matrix, regression-pinned not re-implemented): the
+    v6 decision route replays ``task`` through the ONE shared projection -
+    the result's task summary is field-for-field equal to the
+    ``project_task_summary_v2`` reload taken after the commit - while the
+    refusal matrix (422 malformed body, 404 foreign scope, 409 conflict,
+    410 expired) and the replay-before/after-expiry legs keep granting
+    exactly one grant per request."""
+    from types import SimpleNamespace
+
+    from src.openship.auth.routes import require_jwt
+    from tests.test_task_decisions_v6 import _seed_v6_lane
+
+    def _open_request_payload(db) -> tuple[uuid.UUID, uuid.UUID, dict]:
+        task = _seed_v6_lane(db)
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="execution_continuation",
+            now=datetime(2026, 11, 20, 12, 0, tzinfo=UTC),
+        )
+        origin = db.get(Run, task.run_id)
+        payload = {
+            "schema_version": 2,
+            "client_request_id": str(uuid.uuid4()),
+            "request_id": str(request.request_id),
+            "session_id": str(origin.session_id),
+            "epoch": 1,
+            "task_id": str(task.id),
+            "originating_run_id": str(task.run_id),
+            "plan_revision": int(task.current_revision),
+            "expected_digest": request.expected_digest,
+            "allowance_revision": 1,
+            "action": "continue_execution",
+            "answer": None,
+        }
+        return task.id, task.initiator_id, payload
+
+    try:
+        with TestSessionLocal() as db:
+            task_id, initiator, payload = _open_request_payload(db)
+            db.commit()
+        route = f"/api/tasks/{task_id}/decisions"
+        client.app.dependency_overrides[require_jwt] = lambda: SimpleNamespace(
+            id=initiator
+        )
+        first = client.post(route, json=payload)
+        assert first.status_code == 200
+        committed = first.json()
+        assert committed["schema_version"] == 2
+        assert committed["resuming_run_id"] is not None
+        # The result's task IS the shared projection: a reload of the same
+        # durable state replays the summary field-for-field (the local
+        # apply-side assembly is replaced at this surface).
+        with TestSessionLocal() as fresh:
+            summary = project_task_summary_v2(fresh, task_id=task_id)
+            assert summary is not None
+            assert committed["task"] == summary.model_dump(mode="json")
+        # Replay-before-expiry: the same committed command returns the one
+        # committed result and grants nothing new.
+        replay = client.post(route, json=payload)
+        assert replay.status_code == 200
+        assert replay.json()["grant_id"] == committed["grant_id"]
+        # Replay-after-expiry cannot grant twice: moving the wall clock past
+        # the consumed request keeps the replay a 200 with the SAME grant.
+        with TestSessionLocal() as db:
+            (
+                db.query(TaskDecisionRecord)
+                .filter_by(task_id=task_id)
+                .filter(TaskDecisionRecord.schema_version == 2)
+                .one()
+            ).expires_at = datetime(2026, 11, 20, 11, 0, tzinfo=UTC)
+            db.commit()
+        after_expiry = client.post(route, json=payload)
+        assert after_expiry.status_code == 200
+        assert after_expiry.json()["grant_id"] == committed["grant_id"]
+        with TestSessionLocal() as fresh:
+            assert fresh.query(TaskGrantRecord).filter_by(task_id=task_id).count() == 1
+            # Hygiene (the decisions_v6 pattern): retire the past-expiry row.
+            (
+                fresh.query(TaskDecisionRecord)
+                .filter_by(task_id=task_id)
+                .filter(TaskDecisionRecord.schema_version == 2)
+                .one()
+            ).expires_at = datetime(2027, 12, 31, 0, 0, tzinfo=UTC)
+            fresh.commit()
+        # The refusal matrix stays: malformed body 422, foreign scope 404,
+        # allowance-revision conflict 409, expired request 410.
+        assert (
+            client.post(route, json=dict(payload, action="raise_alarm")).status_code
+            == 422
+        )
+        client.app.dependency_overrides[require_jwt] = lambda: SimpleNamespace(
+            id=uuid.uuid4()
+        )
+        assert client.post(route, json=payload).status_code == 404
+        client.app.dependency_overrides[require_jwt] = lambda: SimpleNamespace(
+            id=initiator
+        )
+        assert (
+            client.post(route, json=dict(payload, allowance_revision=3)).status_code
+            == 409
+        )
+        with TestSessionLocal() as db:
+            expired_id, expired_initiator, expired_payload = _open_request_payload(db)
+            (
+                db.query(TaskDecisionRecord)
+                .filter_by(task_id=expired_id)
+                .filter(TaskDecisionRecord.schema_version == 2)
+                .one()
+            ).expires_at = datetime(2026, 11, 20, 11, 0, tzinfo=UTC)
+            db.commit()
+        client.app.dependency_overrides[require_jwt] = lambda: SimpleNamespace(
+            id=expired_initiator
+        )
+        assert (
+            client.post(
+                f"/api/tasks/{expired_id}/decisions", json=expired_payload
+            ).status_code
+            == 410
+        )
+        with TestSessionLocal() as fresh:
+            assert (
+                fresh.query(TaskGrantRecord).filter_by(task_id=expired_id).count()
+                == 0
+            )
+            # Hygiene: retire the past-expiry fixture row for shared lanes.
+            (
+                fresh.query(TaskDecisionRecord)
+                .filter_by(task_id=expired_id)
+                .filter(TaskDecisionRecord.schema_version == 2)
+                .one()
+            ).expires_at = datetime(2027, 12, 31, 0, 0, tzinfo=UTC)
+            fresh.commit()
+    finally:
+        client.app.dependency_overrides.pop(require_jwt, None)
+
+
+def test_v6_moments_emit_schema2_events_on_production_paths():
+    """Parent §208 + amendment 9ec1655 pin: the MAINTAINED doors emit - not a
+    test helper calling ``append_schema2_event``. A real ``admit_task_successor``
+    success mints one ``task.continuation_requested`` row in its own transaction;
+    a real ``reconcile_session_resume`` cursor-swap success mints
+    ``task.continued`` + ``session.updated`` after the receipt and head move,
+    with payloads field-equal to ``project_*`` reloads. A crash replay lands
+    each real moment EXACTLY once (the replay-equal early return emits nothing
+    again) and the stale/forged-authority lanes persist ZERO event rows."""
+    from tests.test_task_continuation_handoff import _seed_recorded_successor
+
+    def _live_lane(db):
+        """The committed recorded-successor lane with live session authority."""
+        task, decision_id = _seed_recorded_successor(db)
+        row = (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .filter(TaskDecisionRecord.resuming_run_id.is_not(None))
+            .one()
+        )
+        successor = db.get(Run, row.resuming_run_id)
+        session = db.get(ConversationSession, db.get(Run, task.run_id).session_id)
+        session.owner_run_id = successor.id
+        session.owner_fence = successor.fence
+        db.commit()
+        return task, decision_id, successor, session
+
+    # Admission success alone: the crash order that lost the whole transaction
+    # keeps the durable lane event-free, and the replay lands the moment once.
+    with TestSessionLocal() as db:
+        task, decision_id, successor, _seeded = _live_lane(db)
+        admit_task_successor(
+            db,
+            decision_id=decision_id,
+            task_id=task.id,
+            principal_id=task.initiator_id,
+        )
+        db.rollback()
+        assert (
+            db.query(Event).filter_by(conversation_id=task.conversation_id).count()
+            == 0
+        )
+        admit_task_successor(
+            db,
+            decision_id=decision_id,
+            task_id=task.id,
+            principal_id=task.initiator_id,
+        )
+        db.commit()
+        rows = db.query(Event).filter_by(conversation_id=task.conversation_id).all()
+        assert [row.type for row in rows] == ["task.continuation_requested"]
+        summary = project_task_summary_v2(db, task_id=task.id)
+        assert summary is not None
+        assert json.loads(rows[0].payload) == {
+            "schema_version": 2,
+            "task": summary.model_dump(mode="json"),
+        }
+
+    # The reconciler's own transaction: the internal 16A admission plus the
+    # cursor swap land their moments; a crash before commit loses them all and
+    # the replay converges to EXACTLY one row per real moment, then the
+    # replay-equal re-entry emits NOTHING again.
+    with TestSessionLocal() as db:
+        task, decision_id, successor, seeded = _live_lane(db)
+        live_owner = SessionOwner(
+            seeded.id, seeded.epoch, seeded.owner_run_id, seeded.owner_fence
+        )
+        reconcile_session_resume(
+            db, owner=live_owner, decision_id=decision_id
+        )
+        db.rollback()
+        assert (
+            db.query(Event).filter_by(conversation_id=task.conversation_id).count()
+            == 0
+        )
+        cursor = reconcile_session_resume(
+            db, owner=live_owner, decision_id=decision_id
+        )
+        db.commit()
+        assert cursor.run_id == successor.id
+        rows = db.query(Event).filter_by(conversation_id=task.conversation_id).all()
+        assert sorted(row.type for row in rows) == [
+            "session.updated",
+            "task.continuation_requested",
+            "task.continued",
+        ]
+        by_type = {row.type: row for row in rows}
+        summary = project_task_summary_v2(db, task_id=task.id)
+        session = db.get(ConversationSession, seeded.id)
+        for event_type in ("task.continuation_requested", "task.continued"):
+            assert json.loads(by_type[event_type].payload) == {
+                "schema_version": 2,
+                "task": summary.model_dump(mode="json"),
+            }
+        assert json.loads(by_type["session.updated"].payload) == {
+            "schema_version": 2,
+            "session": project_session_summary(db, session).model_dump(mode="json"),
+        }
+        replay = reconcile_session_resume(
+            db, owner=live_owner, decision_id=decision_id
+        )
+        db.commit()
+        assert replay.model_dump() == cursor.model_dump()
+        assert (
+            db.query(Event).filter_by(conversation_id=task.conversation_id).count()
+            == 3
+        )
+
+    # Refusal lanes mint nothing: a stale token from the pre-handoff owner and
+    # a forged tuple both refuse under authority-before-write - ZERO event
+    # rows survive their rollback.
+    for owner_shape in ("stale", "forged"):
+        with TestSessionLocal() as db:
+            task, decision_id, successor, seeded = _live_lane(db)
+            origin = db.get(Run, task.run_id)
+            if owner_shape == "stale":
+                stale = SessionOwner(seeded.id, seeded.epoch, origin.id, 1)
+            else:
+                stale = SessionOwner(seeded.id, seeded.epoch, uuid.uuid4(), 7)
+            with pytest.raises(TaskDecisionError) as refused:
+                reconcile_session_resume(db, owner=stale, decision_id=decision_id)
+            assert refused.value.code == "scope_mismatch"
+            db.commit()
+            assert (
+                db.query(Event).filter_by(conversation_id=task.conversation_id).count()
+                == 0
+            )

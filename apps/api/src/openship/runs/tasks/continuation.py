@@ -50,13 +50,21 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from ...capabilities.contracts import canonical_digest, decode_execution_config
-from ..models import Outbox, Run
+from ...events.schemas import (
+    SessionUpdatedEvent,
+    TaskContinuationRequestedEvent,
+    TaskContinuedEvent,
+)
+from ...events.service import append_schema2_event
+from ..models import Event, Outbox, Run
 from ..sessions.models import ConversationSession, SessionCheckpointReceipt
 from ..sessions.ownership import SessionOwner
+from ..sessions.projections import project_session_summary
 from ..sessions.state import ExecutionCursor
 from .models import TaskDecisionRecord, TaskRecord, TaskRunBinding
 from .state import TERMINAL_RUN_STATUSES
 from .v6_decisions import CONSUMED_STATE, TaskDecisionError
+from .v6_projections import project_task_summary_v2
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -205,6 +213,37 @@ def admit_task_successor(
                 "policy_change_before_claim",
                 "the lane configuration moved against the successor's pinned one",
             )
+    # Parent §208 emission (spec D2, amendment 9ec1655): an admission SUCCESS
+    # mints the lane's ``task.continuation_requested`` moment in this same
+    # transaction, its payload being the ONE shared projection of the durable
+    # state the admission just settled. Refusal paths raised above mint
+    # nothing - authority-before-write extends to event rows. The emission is
+    # idempotent against the ledger, matching 16A's own contract ("re-admission
+    # revalidates and returns the same Run ... crash replays converge here"):
+    # a post-persist re-admission is not a second REAL moment - the lane's
+    # event rows already carry it - while a crash replay that rolled the whole
+    # transaction back (its event row with it) lands EXACTLY one row.
+    landed = (
+        db.query(Event)
+        .filter(
+            Event.conversation_id == task.conversation_id,
+            Event.type == "task.continuation_requested",
+            Event.run_id == successor.id,
+        )
+        .count()
+    )
+    if landed == 0:
+        append_schema2_event(
+            db,
+            conversation_id=task.conversation_id,
+            run_id=successor.id,
+            event_type="task.continuation_requested",
+            envelope=TaskContinuationRequestedEvent(
+                schema_version=2,
+                task=project_task_summary_v2(db, task_id=task.id),
+            ),
+            actor_id=decision.actor_id or task.initiator_id,
+        )
     return successor
 
 
@@ -397,6 +436,35 @@ def reconcile_session_resume(
     session.accepted_checkpoint_digest = checkpoint_digest
     session.updated_at = datetime.now(UTC)
     db.flush()
+    # Parent §208 emission (spec D2, amendment 9ec1655): the REAL swap leg -
+    # the receipt persisted and the head advanced moments above, inside this
+    # same transaction and under the same live authority. The payloads are the
+    # ONE shared projections of the post-swap state, so an emitted row and a
+    # reload agree field-for-field. The replay-equal return far above (the
+    # swap already landed) never reaches this leg: crash replays mint nothing
+    # a second time, and every refusal path raised before any of this.
+    append_schema2_event(
+        db,
+        conversation_id=session.conversation_id,
+        run_id=successor.id,
+        event_type="task.continued",
+        envelope=TaskContinuedEvent(
+            schema_version=2,
+            task=project_task_summary_v2(db, task_id=task.id),
+        ),
+        actor_id=decision.actor_id or task.initiator_id,
+    )
+    append_schema2_event(
+        db,
+        conversation_id=session.conversation_id,
+        run_id=successor.id,
+        event_type="session.updated",
+        envelope=SessionUpdatedEvent(
+            schema_version=2,
+            session=project_session_summary(db, session),
+        ),
+        actor_id=decision.actor_id or task.initiator_id,
+    )
     return cursor
 
 
@@ -479,6 +547,10 @@ def reconcile_wait_to_end(
     if session is None:
         raise TaskDecisionError(
             "successor_unbound", "the wait cursor carries no session identity"
+        )
+    if session.owner_run_id is None:
+        raise TaskDecisionError(
+            "scope_mismatch", "the session carries no live execution authority"
         )
     live = SessionOwner(session.id, session.epoch, session.owner_run_id, session.owner_fence)
     if owner != live:

@@ -20,6 +20,7 @@ from .projections import TaskProgressProjection
 from .task_context import current_task_context
 from .v6_contracts import TaskDecisionCommandV2, TaskDecisionResultV2
 from .v6_decisions import TaskDecisionError, apply_task_decision_v2
+from .v6_projections import project_task_summary_v2
 
 router = APIRouter()
 
@@ -159,7 +160,23 @@ def decide_task_v2(
             now=datetime.now(UTC),
         )
         db.commit()
-        return result
+        # Spec D3/P6: the result's task summary crosses the wire as the ONE
+        # shared projection read after the commit - field-for-field equal to
+        # the reload of the same durable state (the durable door's local
+        # assembly is restated here, never on the wire). The v6 door has
+        # already refused every non-v6 task with its 404-mapped scope codes,
+        # so this projection is a summary, never NULL, and the refusal matrix
+        # and replay-before-expiry legs above stay byte-unchanged.
+        return TaskDecisionResultV2(
+            schema_version=result.schema_version,
+            request_id=result.request_id,
+            task_id=result.task_id,
+            originating_run_id=result.originating_run_id,
+            resuming_run_id=result.resuming_run_id,
+            grant_id=result.grant_id,
+            allowance_revision=result.allowance_revision,
+            task=project_task_summary_v2(db, task_id=task_id),
+        )
     except TaskDecisionError as refusal:
         db.rollback()
         raise HTTPException(
