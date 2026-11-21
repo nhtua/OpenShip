@@ -506,6 +506,8 @@ composed journey. Parent Task 8 stays open until 8F passes.
 
 ### Task 17A: Expose consistent public session, task and Python evidence
 
+*(Carried from the Task 16 merge grade — REQUIRED work in this task's scope, not optional: **MIN-1** harden the delivery hook's decision read at `messaging/delivery.py:97-102` (`.one_or_none()` without a `state` filter vs the disposition's multiplicity guard at `continuation.py:445-449` — a second schema-2 decision row would raise `MultipleResultsFound`; make the read task-scoped/coded). **MIN-2** add the defensive `owner_run_id is None → scope_mismatch` symmetry guard to `reconcile_wait_to_end` (`continuation.py:483-488`), matching `reconcile_session_resume` at :273-276.)*
+
 **Dependencies:** 11–16. **Deliverable:** public API events and reload use the same versioned projections.
 
 **Files:** Create `runs/sessions/projections.py`; extend `runs/tasks/v6_projections.py`; modify `events/schemas.py`, `events/service.py`, `runs/schemas.py`, `runs/routes.py`, `runs/tasks/routes.py`, `main.py`, `execution/projections.py`.
@@ -539,6 +541,8 @@ composed journey. Parent Task 8 stays open until 8F passes.
 **Checkpoint E:** API schema/reload parity, task decision races and cross-run handoff pass. Review public payloads for authority leakage and secret/HTML injection. Do not infer backend completion from browser delivery.
 
 ### Task 18: Bootstrap, retain and restore sessions safely
+
+*(Carried from the Task 16 merge grade — REQUIRED work in this task's scope: **MIN-3** map the origin's unreadable `execution_configuration` decode at `continuation.py:169-173` to the coded fail-closed `policy_change_before_claim`, mirroring the successor read's `(ValueError, TypeError)` mapping at :188-202. **MIN-4** strengthen the P7 episode pin BEHAVIORALLY — the 16D structural pin (no second task block/grant/lineage, `consumed` byte-uncharged) stands, but remaining SAME-task work being actually dispatched through the successor should get a behavioral leg here — or in Task 19's journey lane.)*
 
 **Dependencies:** 1–17. **Deliverable:** additive rollout/rollback and lifecycle safety with no legacy reinterpretation.
 
