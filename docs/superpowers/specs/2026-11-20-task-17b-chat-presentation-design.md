@@ -1,4 +1,4 @@
-Type: design spec · Date: 2026-11-20 · Status: PROPOSED — decisions 17B-D1…D6 need explicit user approval
+Type: design spec · Date: 2026-11-20 · Status: APPROVED 2026-11-20 — 17B-D1…D6 approved by user as proposed
 Summary: Task 17B design — browser mirror of Task 17A's exact public payloads: safe live/reloaded task cards, session-status card, task-grouped timeline, and bound continuation controls, with hostile diagnostic text rendered as text.
 
 # Task 17B — present durable repairs and bound continuation controls in chat
