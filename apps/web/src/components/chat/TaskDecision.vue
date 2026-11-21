@@ -1,13 +1,27 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { TaskCardState, TaskPendingDecision, RecoveryAction } from '@/types'
+import type {
+  TaskCardState,
+  TaskPendingDecision,
+  RecoveryAction,
+  AllowanceLine,
+  TaskCardStateV2,
+  TaskSummaryV2,
+  TaskDecisionResultV2,
+} from '@/types'
 
 interface Props {
   card?: TaskCardState | null
   readOnly?: boolean
+  // The v6 card is the 17B2 fold's TaskCardStateV2; `lastResult` is the applied
+  // TaskDecisionResultV2 — the ONLY place the continuation grant's grant_id is
+  // ever NAMED (v6_contracts.py:TaskDecisionResultV2). Both are optional: the
+  // legacy decision card stays byte-identical when neither is given.
+  v6?: TaskCardStateV2 | null
+  lastResult?: TaskDecisionResultV2 | null
 }
 
-const props = withDefaults(defineProps<Props>(), { card: null, readOnly: false })
+const props = withDefaults(defineProps<Props>(), { card: null, readOnly: false, v6: null, lastResult: null })
 
 const emit = defineEmits<{
   respond: [action: string, answer: string | null]
@@ -70,6 +84,92 @@ function choose(action: string, answer: string | null = null) {
   // The guard is the whole point: a control the records say is unavailable
   // cannot become a submission, and a superseded request never posts.
   if (blockedFor(action)) return
+  emit('respond', action, answer)
+}
+
+// --- v6 decision surface (the 17B2 fold's TaskCardStateV2) -----------------
+
+// The five v6 continuation actions, as labels a reader may act on — a label
+// never preselects or auto-submits a choice.
+const V6_ORDER = ['continue_execution', 'authorize_repair_cycle', 'continue_and_repair', 'provide_guidance', 'stop_task']
+const V6_LABEL: Record<string, string> = {
+  continue_execution: 'Continue execution',
+  authorize_repair_cycle: 'Authorize repair cycle',
+  continue_and_repair: 'Continue and repair',
+  provide_guidance: 'Provide guidance',
+  stop_task: 'Stop task',
+}
+const V6_CONTINUATION = ['continue_execution', 'authorize_repair_cycle', 'continue_and_repair']
+
+// Display words over the disposition field — the WORD is read from the
+// record, and an unknown word renders its raw value (vocabulary stays open).
+const V6_DISPOSITION_WORD: Record<string, string> = {
+  pending: 'Pending',
+  verified: 'Verified',
+  partial: 'Partial',
+  blocked: 'Blocked',
+  stopped: 'Stopped',
+}
+
+const v6Progress = computed<TaskSummaryV2 | null>(() => props.v6?.progress ?? null)
+// P5: the DURABLE disposition word owns the heading. A successor run that
+// delivered successfully never flips the task's recorded 'partial' into a
+// verdict — the fold above keeps the word, and the card shows only it.
+const v6DispositionWord = computed(() => {
+  const word = v6Progress.value?.disposition ?? ''
+  return V6_DISPOSITION_WORD[word] ?? word
+})
+const v6Heading = computed(() => {
+  const summary = v6Progress.value
+  if (!summary) return ''
+  return `Task · ${v6DispositionWord.value} · plan revision ${summary.plan_revision}`
+})
+// P1: "attempt N of M" — N is the summary's own attempt_count, M the
+// attempts allowance line's effective_limit; both read from the records.
+const v6AttemptLabel = computed(() => {
+  const summary = v6Progress.value
+  if (!summary) return ''
+  const attempts = summary.allowance_lines.find((line) => line.dimension === 'attempts')
+  return attempts
+    ? `attempt ${summary.attempt_count} of ${attempts.effective_limit}`
+    : `attempt ${summary.attempt_count}`
+})
+const v6Waiting = computed(() => v6Progress.value?.pending_decision_id ?? null)
+// P3: grants are DATA, never client bookkeeping. A continuation grant is
+// displayed only when the applied result NAMES grant_id; a repair grant only
+// when the repair-cycle allowance line still carries granted headroom.
+// Each label quotes the allowance `dimension` string the record carries.
+const continuationGrantLabel = computed(() => {
+  if (!props.lastResult?.grant_id) return null
+  const attempts = v6Progress.value?.allowance_lines.find((line) => line.dimension === 'attempts')
+  return attempts ? `Continuation grant · ${attempts.dimension}` : 'Continuation grant'
+})
+const repairGrantLabel = computed(() => {
+  const line = v6Progress.value?.allowance_lines.find((entry) => entry.dimension === 'repair_cycles')
+  if (!line || line.effective_limit <= line.consumed + line.reserved) return null
+  return `Repair grant · ${line.dimension}`
+})
+// P4: the durable door's hard cap. When ANY allowance line is spent-to-cap
+// (consumed + reserved >= hard_cap), the three continuation actions lose
+// their CLICK — never their visibility — and the reason quotes the records:
+// the capped dimension, and spent of hard cap.
+function v6CappedLine(): AllowanceLine | null {
+  const lines = props.v6?.progress?.allowance_lines ?? []
+  return lines.find((line) => line.consumed + line.reserved >= line.hard_cap) ?? null
+}
+const v6Capped = computed(() => v6CappedLine() !== null)
+function v6Reason(action: string): string {
+  if (!V6_CONTINUATION.includes(action)) return ''
+  const line = v6CappedLine()
+  if (!line) return ''
+  return `${line.dimension} at hard cap · ${line.consumed + line.reserved} of ${line.hard_cap}`
+}
+function v6BlockedFor(action: string): boolean {
+  if (!props.v6 || props.v6.readOnly || props.readOnly) return true
+  return V6_CONTINUATION.includes(action) && v6Capped.value
+}
+function chooseV6(action: string, answer: string | null = null) {
+  if (v6BlockedFor(action)) return
   emit('respond', action, answer)
 }
 </script>
@@ -216,6 +316,51 @@ function choose(action: string, answer: string | null = null) {
       <span v-for="entry in card.resolvedDecisions" :key="entry.request_id" data-testid="task-decision-resolved">
         {{ entry.kind ?? 'Decision' }} · {{ entry.state }}
       </span>
+    </div>
+  </section>
+
+  <!-- The v6 card is a SIBLING surface: the legacy section above renders
+       untouched when only `card` is given. Everything here reads the durable
+       fold — disposition WORD, attempt data, allowance lines, the applied
+       result — and every word is text interpolation, never markup. -->
+  <section
+    v-if="v6"
+    data-testid="task-decision-v6"
+    aria-label="Task decision"
+    aria-live="polite"
+    class="gap-2 rounded-lg border border-border px-3 py-2"
+  >
+    <p data-testid="task-decision-v6-heading" class="text-sm font-medium">{{ v6Heading }}</p>
+    <p data-testid="task-decision-v6-attempt" class="text-xs text-muted-foreground">{{ v6AttemptLabel }}</p>
+    <p v-if="v6Waiting" data-testid="task-decision-v6-waiting" class="text-xs text-muted-foreground">Waiting for you · open request {{ v6Waiting }}</p>
+
+    <div v-if="continuationGrantLabel || repairGrantLabel" data-testid="task-decision-v6-grants" class="flex flex-wrap gap-2 text-xs">
+      <span v-if="continuationGrantLabel" data-testid="task-decision-grant-continuation">{{ continuationGrantLabel }}</span>
+      <span v-if="repairGrantLabel" data-testid="task-decision-grant-repair">{{ repairGrantLabel }}</span>
+    </div>
+
+    <!-- All five actions stay on the card; the hard cap removes only the
+         CLICK of the three continuation choices, with the reason beside
+         each so the reader knows why. -->
+    <div data-testid="task-decision-v6-choices" class="flex flex-wrap gap-2">
+      <button
+        v-for="action in V6_ORDER"
+        :key="action"
+        type="button"
+        :data-testid="`task-decision-v6-choice-${action}`"
+        :aria-disabled="v6BlockedFor(action) ? 'true' : undefined"
+        :disabled="v6BlockedFor(action)"
+        @click="chooseV6(action)"
+        class="rounded-md px-2 py-1 text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        <span :data-testid="`task-decision-v6-label-${action}`">{{ V6_LABEL[action] }}</span>
+        <span
+          v-if="v6Reason(action)"
+          :data-testid="`task-decision-v6-reason-${action}`"
+          aria-live="polite"
+          class="text-xs text-muted-foreground"
+        >{{ v6Reason(action) }}</span>
+      </button>
     </div>
   </section>
 </template>

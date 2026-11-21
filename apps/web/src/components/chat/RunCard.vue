@@ -20,6 +20,10 @@ interface Props {
   connectorActionBusy?: boolean
   task?: TaskCardState | null
   readOnly?: boolean
+  // Group metadata ONLY (the chat store's taskLaneFor linkage): the audit
+  // card itself, its identity and its status pipeline stay byte-untouched —
+  // this only says which task group the timeline filed this run card under.
+  laneTaskId?: string | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -28,6 +32,7 @@ const props = withDefaults(defineProps<Props>(), {
   connectorActionBusy: false,
   task: null,
   readOnly: false,
+  laneTaskId: null,
 })
 const emit = defineEmits<{
   'analysis-resumed': [run: Run]
@@ -222,6 +227,9 @@ onBeforeUnmount(() => {
         <span v-if="task && stepCount" data-testid="run-task-progress" class="shrink-0 font-medium">
           {{ verifiedCount }} of {{ stepCount }} verified
         </span>
+        <!-- Timeline grouping: the chat store's taskLaneFor names which task
+             lane this run card's audit entry belongs to — metadata only. -->
+        <span v-if="laneTaskId" data-testid="run-lane-task" class="text-xs text-muted-foreground">Task group {{ laneTaskId }}</span>
         <span v-if="currentStep" data-testid="run-current-step" class="min-w-0 truncate text-muted-foreground">Now: {{ currentStep }}</span>
         <span v-if="needsAttention" class="shrink-0 font-medium text-destructive">Action needed</span>
         <span class="ml-auto flex shrink-0 items-center gap-2">

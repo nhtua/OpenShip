@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { TaskCardState } from '@/types'
+import type { TaskCardState, TaskCardStateV2 } from '@/types'
 import TaskDecision from './TaskDecision.vue'
 
-const props = defineProps<{ card: TaskCardState; readOnly?: boolean }>()
+const props = defineProps<{ card: TaskCardState; readOnly?: boolean; v6?: TaskCardStateV2 | null }>()
 const emit = defineEmits<{ respond: [action: string, answer: string | null] }>()
 const plan = computed(() => props.card.planRevisions.find((item) => item.revision === props.card.currentRevision))
 const outcome = computed(() => props.card.resolvedDecisions.at(-1))
@@ -23,6 +23,18 @@ const confirmationNote = computed(() =>
     ? 'No confirmation was asked'
     : null,
 )
+
+// The v6 lane word — from the DURABLE fields alone, no status invented from
+// run state: an open request waits; the disposition WORD the records hold
+// wins when it is terminal; a live lane says repairing once its cycle count
+// is non-zero and running while it does not.
+const v6LaneWord = computed(() => {
+  const summary = props.v6?.progress
+  if (!summary) return null
+  if (summary.pending_decision_id) return 'waiting'
+  if (summary.disposition !== 'pending') return summary.disposition
+  return summary.cycle_count > 0 ? 'repairing' : 'running'
+})
 </script>
 
 <template>
@@ -31,6 +43,7 @@ const confirmationNote = computed(() =>
     <section class="min-w-0 max-w-full flex-1 rounded-lg border border-border bg-card px-4 py-3 md:max-w-2xl" aria-label="Task interaction">
       <p class="text-xs font-semibold text-muted-foreground">{{ heading }}</p>
       <p v-if="confirmationNote" data-testid="task-confirmation-note" class="mt-1 text-xs text-muted-foreground">{{ confirmationNote }}</p>
+      <p v-if="v6" data-testid="task-lane-v6" class="mt-1 text-xs text-muted-foreground">Task {{ v6.progress.task_id }} · {{ v6LaneWord }}</p>
       <ol v-if="plan && (!outcomeLabel || card.pendingDecision)" class="mt-2 list-decimal space-y-1 pl-5 text-sm">
         <li v-for="step in plan.steps" :key="step.id">{{ step.intent }}</li>
       </ol>

@@ -5,6 +5,8 @@ import { useTaskProgressStore } from '@/stores/taskProgress'
 import { taskDecisionApi } from '@/services/api'
 import TaskDecision from '@/components/chat/TaskDecision.vue'
 import type { RecoveryAction, TaskCardState, TaskSummary } from '@/types'
+// v6 mirror types (additive import line — 17B3's v6 decision surface).
+import type { TaskCardStateV2, TaskSummaryV2, TaskDecisionResultV2 } from '@/types'
 
 // A decision card only ever offers what the records say is offerable, and a
 // click sends a command bound to the exact request, revision and digest the
@@ -284,6 +286,155 @@ describe('TaskDecision', () => {
     expect(store.replyToDecision('run-unavailable', 'yes')).toBe(null)
     const automaticRecoverySubmissions = mockSubmit.submit.mock.calls
     expect(automaticRecoverySubmissions).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  // --- 17B3 v6 decision-surface legs (TaskCardStateV2, the 17B2 fold) -----
+  //
+  // The v6 card carries the maintained TaskSummaryV2 projection field-for-
+  // field (attempt data for the "attempt 2 of 3" label P1, allowance lines
+  // for both grant types P3, the hard cap P4, the durable disposition word
+  // P5). The card renders ONLY what these records carry — labels are display
+  // words over vocabulary fields that stay strings, and a capped dimension
+  // removes the three continuation controls' clicks without removing the
+  // controls themselves.
+  const taskUuidV6 = (letter: string): string =>
+    `00000000-0000-0000-0000-00000000000${letter}00-000000000000`
+
+  const ALLOWANCE_ATTEMPTS = {
+    dimension: 'attempts',
+    consumed: 1,
+    reserved: 1,
+    effective_limit: 3,
+    hard_cap: 6,
+  }
+  const ALLOWANCE_CYCLES = {
+    dimension: 'repair_cycles',
+    consumed: 1,
+    reserved: 0,
+    effective_limit: 2,
+    hard_cap: 2,
+  }
+  const ALLOWANCE_CYCLES_CAPPED = {
+    dimension: 'repair_cycles',
+    consumed: 1,
+    reserved: 1,
+    effective_limit: 2,
+    hard_cap: 2,
+  }
+
+  function v6Summary(overrides: Record<string, unknown> = {}): TaskSummaryV2 {
+    return {
+      schema_version: 2,
+      task_id: taskUuidV6('c'),
+      origin_run_id: taskUuidV6('a'),
+      current_run_id: taskUuidV6('b'),
+      plan_revision: 2,
+      disposition: 'partial',
+      step_count: 3,
+      attempt_count: 2,
+      cycle_count: 1,
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified_outputs: [],
+      allowance_lines: [ALLOWANCE_ATTEMPTS, ALLOWANCE_CYCLES],
+      pending_decision_id: null,
+      ...overrides,
+    } as TaskSummaryV2
+  }
+
+  function v6Card(overrides: Record<string, unknown> = {}): TaskCardStateV2 {
+    const progress = v6Summary(overrides)
+    return {
+      task_id: progress.task_id,
+      origin_run_id: progress.origin_run_id,
+      current_run_id: progress.current_run_id,
+      sequence: 5,
+      currentRevision: progress.plan_revision,
+      progress,
+      pendingDecision: null,
+      decisionError: null,
+      readOnly: false,
+    }
+  }
+
+  it('labels the v6 card "attempt 2 of 3" from its attempt count and allowance limit', () => {
+    const wrapper = mount(TaskDecision, { props: { v6: v6Card() } })
+    expect(wrapper.get('[data-testid="task-decision-v6-heading"]').text()).toContain('Partial')
+    expect(wrapper.get('[data-testid="task-decision-v6-attempt"]').text()).toBe('attempt 2 of 3')
+    wrapper.unmount()
+  })
+
+  it('displays both displayed grant types with their allowance dimensions', () => {
+    const applied: TaskDecisionResultV2 = {
+      schema_version: 2,
+      request_id: taskUuidV6('f'),
+      task_id: taskUuidV6('c'),
+      originating_run_id: taskUuidV6('a'),
+      resuming_run_id: taskUuidV6('b'),
+      grant_id: taskUuidV6('h'),
+      allowance_revision: 1,
+      task: v6Summary(),
+    }
+    const wrapper = mount(TaskDecision, { props: { v6: v6Card(), lastResult: applied } })
+    // Continuation grant: the applied result names grant_id; repair grant:
+    // the repair allowance line carries granted headroom. Both are data the
+    // payload carries — never client bookkeeping.
+    expect(wrapper.get('[data-testid="task-decision-grant-continuation"]').text()).toBe('Continuation grant · attempts')
+    expect(wrapper.get('[data-testid="task-decision-grant-repair"]').text()).toBe('Repair grant · repair_cycles')
+    wrapper.unmount()
+  })
+
+  it('disables the disabled hard-cap continuation controls with reason words', async () => {
+    const capped = v6Card({ allowance_lines: [ALLOWANCE_ATTEMPTS, ALLOWANCE_CYCLES_CAPPED] })
+    const wrapper = mount(TaskDecision, { props: { v6: capped } })
+    // All five v6 actions stay on the card as their labels.
+    const buttons = wrapper.findAll('button')
+    expect(buttons).toHaveLength(5)
+    for (const [action, label] of [
+      ['continue_execution', 'Continue execution'],
+      ['authorize_repair_cycle', 'Authorize repair cycle'],
+      ['continue_and_repair', 'Continue and repair'],
+      ['provide_guidance', 'Provide guidance'],
+      ['stop_task', 'Stop task'],
+    ]) {
+      expect(wrapper.get(`[data-testid="task-decision-v6-label-${action}"]`).text()).toBe(label)
+    }
+    // The capped dimension disables all three continuation actions with the
+    // reason words the records carry (dimension words + spent of hard cap).
+    for (const action of ['continue_execution', 'authorize_repair_cycle', 'continue_and_repair']) {
+      const button = wrapper.get(`[data-testid="task-decision-v6-choice-${action}"]`)
+      expect(button.attributes('aria-disabled')).toBe('true')
+      expect(button.attributes('disabled')).toBeDefined()
+      await button.trigger('click')
+      expect(wrapper.emitted('respond')).toBe(undefined)
+      expect(wrapper.get(`[data-testid="task-decision-v6-reason-${action}"]`).text()).toContain('at hard cap')
+      expect(wrapper.get(`[data-testid="task-decision-v6-reason-${action}"]`).text()).toContain('repair_cycles')
+      expect(wrapper.get(`[data-testid="task-decision-v6-reason-${action}"]`).text()).toContain('2 of 2')
+    }
+
+    // An uncapped sibling keeps exactly those controls live.
+    const uncapped = mount(TaskDecision, { props: { v6: v6Card() } })
+    for (const action of ['continue_execution', 'authorize_repair_cycle', 'continue_and_repair']) {
+      expect(uncapped.find(`[data-testid="task-decision-v6-reason-${action}"]`).exists()).toBe(false)
+      await uncapped.get(`[data-testid="task-decision-v6-choice-${action}"]`).trigger('click')
+    }
+    expect(uncapped.emitted('respond')).toEqual([
+      ['continue_execution', null],
+      ['authorize_repair_cycle', null],
+      ['continue_and_repair', null],
+    ])
+    wrapper.unmount()
+    uncapped.unmount()
+  })
+
+  it('keeps the retained partial status after run delivery success', () => {
+    // A SUCCESSFUL successor delivery was folded (the 17B2 fold above keeps
+    // the durable WORD): the display shows "Partial", never a flipped verdict.
+    const partial = v6Card({ disposition: 'partial', cycle_count: 1, current_run_id: taskUuidV6('d') })
+    const wrapper = mount(TaskDecision, { props: { v6: partial } })
+    expect(wrapper.get('[data-testid="task-decision-v6-heading"]').text()).toContain('Partial')
+    expect(wrapper.text().includes('Verified')).toBe(false)
     wrapper.unmount()
   })
 })

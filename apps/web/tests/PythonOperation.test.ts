@@ -241,4 +241,67 @@ describe('PythonOperation', () => {
     const searchCard = mount(ToolOperationCard, { props: { operation: search } })
     expect(searchCard.findComponent(PythonOperation).exists()).toBe(false)
   })
+
+  // --- 17B3 report-lane legs: Task 17A's PythonReportSummaryV1 on the wire
+  // (execution/reads.py:194 sets python_report=project_python_report(…) on the
+  // operation summary). A failed report is EVIDENCE, never a deliverable: its
+  // links stay text and its error words explain instead (P2/17B-D6).
+
+  it('refuses failed source/report downloads while the report lane is unverified', async () => {
+    vi.mocked(artifactsApi.download).mockReset().mockReturnValue({ data: new Blob([Uint8Array.from([7])]) })
+    const failedReport = operation({
+      status: 'failed',
+      error_code: 'python_exception',
+      result: null,
+      artifacts: [],
+      python_report: {
+        schema_version: 1,
+        report_id: 'report-lane-1',
+        operation_id: 'operation-1',
+        status: 'failed',
+        error_code: 'python_exception',
+        source_links: ['source-artifact-1'],
+        report_links: ['report-lane-1'],
+        verified: false,
+      },
+    })
+    const wrapper = mount(PythonOperation, { props: { operation: failedReport } })
+    await flushPromises()
+    // The lane states its own status word and error words, from the record.
+    expect(wrapper.get('[data-testid="python-report-status"]').text()).toBe('failed')
+    expect(wrapper.get('[data-testid="python-report-error"]').text()).toContain('python_exception')
+    // The links stay TEXT — display only.
+    const linkWords = wrapper.findAll('[data-testid="python-report-link"]')
+    expect(linkWords.map((node) => node.text())).toEqual(['source-artifact-1', 'report-lane-1'])
+    // No affordance ever reaches those failed links.
+    expect(wrapper.findAll('button', (node) => String(node.attributes('aria-label') ?? '').startsWith('Download '))).toHaveLength(0)
+    expect(wrapper.emitted('download')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('renders hostile report diagnostics as inert literal hostile <img onerror=...> text with no generated element', async () => {
+    const HOSTILE = '<img onerror=alert(1) on src=x>'
+    const hostileReport = operation({
+      status: 'failed',
+      python_report: {
+        schema_version: 1,
+        operation_id: 'operation-1',
+        status: 'failed',
+        error_code: HOSTILE,
+        source_links: [HOSTILE],
+        report_links: [],
+        verified: false,
+      },
+    })
+    const wrapper = mount(PythonOperation, { props: { operation: hostileReport } })
+    await flushPromises()
+    // The durable literal survives the fold as words — and stays words on the
+    // page: display text, never markup.
+    expect(wrapper.get('[data-testid="python-report-error"]').text()).toContain(HOSTILE)
+    expect(wrapper.findAll('[data-testid="python-report-link"]').map((node) => node.text())).toEqual([HOSTILE])
+    expect(wrapper.html().includes('<img')).toBe(false)
+    expect(wrapper.findAll('img')).toHaveLength(0)
+    expect(wrapper.element.querySelectorAll('[onerror]').length).toBe(0)
+    wrapper.unmount()
+  })
 })

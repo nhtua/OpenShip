@@ -881,6 +881,10 @@ export interface ToolOperationSummary {
     bucket_verified?: boolean
     checked_at?: string
   } | null
+  // The python report lane for this operation, when the read carries one
+  // (execution/reads.py:194 `python_report=project_python_report(…)` on the
+  // operation summary); absent on legacy snapshots and unreported operations.
+  python_report?: PythonReportSummaryV1 | null
   artifacts: ArtifactSummary[]
   attempts: ToolAttemptSummary[]
   created_at: string | null
