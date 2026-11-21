@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useTaskProgressStore } from '@/stores/taskProgress'
+// The chat fold for the dormant-name leg: schema-2 task.* envelopes cross
+// the conversation fold here (linkTaskLaneFromPayload + the taskProgress
+// v6 sibling); this file's api mock already declares every name chat.ts
+// links at module level, so the lane loads like PlanningV2Reload's.
+import { useChatStore } from '@/stores/chat'
 import { taskDecisionApi, submitTaskDecisionV2 } from '@/services/api'
 import type { RecoveryAction, TaskDecisionCommand, SessionBlockerSummary } from '@/types'
 
@@ -543,7 +548,112 @@ describe('task progress store', () => {
     expect(clientIds).toEqual([taskUuid('e'), taskUuid('e')])
   })
 
-  it('carries hostile durable blocker words into the v6 card as text', () => {
+  // O-2.4 (17B4): the FIFO pin above posted ONE logical decision twice, so
+  // its first args were identical and a swap could not be caught. This leg
+  // posts TWO DISTINCT decisions (different task ids, different request
+  // ids) interleaved with a network retry of the first: call order must
+  // equal submission order, and each retry repeats its own ids exactly —
+  // never another decision's (D2).
+  it('keeps two distinct v6 decisions in composer FIFO order and repeats a retry ids exactly', async () => {
+    const store = useTaskProgressStore()
+    const firstTask = taskUuid('c')
+    const secondTask = taskUuid('i')
+    const firstRequest = taskUuid('f')
+    const secondRequest = taskUuid('j')
+    const firstClient = taskUuid('e')
+    const secondClient = taskUuid('k')
+    // Each card's durable read names its OWN open request: the door admits
+    // a command only for the request the card shows.
+    store.handleSnapshotTaskV2(
+      { ...v6Summary('c'), pending_decision_id: firstRequest },
+      5,
+    )
+    store.handleSnapshotTaskV2(
+      { ...v6Summary('i'), pending_decision_id: secondRequest },
+      7,
+    )
+
+    // The CALLER's commands carry the ids; the store never mints them.
+    const firstCommand = {
+      schema_version: 2,
+      client_request_id: firstClient,
+      request_id: firstRequest,
+      session_id: taskUuid('g'),
+      epoch: 1,
+      task_id: firstTask,
+      originating_run_id: taskUuid('a'),
+      plan_revision: 2,
+      expected_digest: 'd'.repeat(64),
+      allowance_revision: 0,
+      action: 'continue_execution',
+    }
+    const secondCommand = {
+      ...firstCommand,
+      client_request_id: secondClient,
+      request_id: secondRequest,
+      task_id: secondTask,
+    }
+
+    // Composer order: decision 1, then decision 2 — and decision 1's post
+    // is REFUSED by the network, so its retry lands last. The response
+    // mocks are set per post: the first attempt fails, the two posts that
+    // land carry their own decision's read-back.
+    decisionV2Submit.mockRejectedValue(({ response: { status: 0 } }) as never)
+    await store.submitTaskDecisionV2(firstTask, firstCommand)
+    decisionV2Submit.mockResolvedValue(
+      {
+        schema_version: 2,
+        request_id: secondRequest,
+        task_id: secondTask,
+        originating_run_id: taskUuid('a'),
+        resuming_run_id: taskUuid('b'),
+        grant_id: taskUuid('h'),
+        allowance_revision: 1,
+        task: { ...v6Summary('i'), pending_decision_id: null },
+      } as never,
+    )
+    await store.submitTaskDecisionV2(secondTask, secondCommand)
+    decisionV2Submit.mockResolvedValue(
+      {
+        schema_version: 2,
+        request_id: firstRequest,
+        task_id: firstTask,
+        originating_run_id: taskUuid('a'),
+        resuming_run_id: taskUuid('b'),
+        grant_id: taskUuid('h'),
+        allowance_revision: 1,
+        task: { ...v6Summary('c'), pending_decision_id: null },
+      } as never,
+    )
+    await store.submitTaskDecisionV2(firstTask, firstCommand)
+
+    const posts = decisionV2Submit.mock.calls
+    expect(posts).toHaveLength(3)
+    // FIFO: distinct first args ⇒ a swap or a dropped post is detectable.
+    expect(posts.map((call) => call[0])).toEqual([firstTask, secondTask, firstTask])
+    const requestIds = posts.map((call) => (call[1] as typeof firstCommand).request_id)
+    const clientIds = posts.map((call) => (call[1] as typeof firstCommand).client_request_id)
+    // Retry identity stays the caller's: the retry of decision 1 repeats
+    // ITS ids — never decision 2's — and the two decisions stay distinct.
+    expect(requestIds).toEqual([firstRequest, secondRequest, firstRequest])
+    expect(clientIds).toEqual([firstClient, secondClient, firstClient])
+    expect(new Set(requestIds).size).toBe(2)
+    expect(new Set(clientIds).size).toBe(2)
+    // Both decisions recovered their recorded state: the retry of the
+    // refused post left no error on either card.
+    expect(store.cardsV2.get(firstTask)!.decisionError).toBeNull()
+    expect(store.cardsV2.get(secondTask)!.decisionError).toBeNull()
+  })
+
+  // RETITLED (17B4, O-2.2): this leg is the STORE-SURFACE companion — the
+  // blocker record is hand-placed on the display slot (no maintained surface
+  // delivers a schema-2 pending-decision record yet, 17B2 deviation 6), so
+  // what it honestly pins is that a record already ON the slot keeps its
+  // words and ids byte-identical through the store, plus the waiting
+  // linkage from the snapshot read. The hostile bytes THROUGH THE FOLD —
+  // hostile input entering inside a schema-2 envelope, not a hand-placed
+  // card — is the fold-through leg below.
+  it('keeps a hand-placed blocker display slot byte-for-byte at the store surface', () => {
     const store = useTaskProgressStore()
     const taskId = taskUuid('c')
     store.handleSnapshotTaskV2(
@@ -552,8 +662,9 @@ describe('task progress store', () => {
     )
     // A blocker's reason is durable public words (SessionBlockerSummary in
     // runs/sessions/projections.py:54): the store NEVER sanitizes or
-    // interprets strings — inertness is 17B3's render contract. The hostile
-    // literal crosses the fold byte-for-byte, untouched.
+    // interprets strings — inertness is 17B3's render contract. Once a
+    // record sits on the display slot its words stay byte-for-byte at the
+    // store surface: no escaping, no stripping, no reinterpretation.
     const blocker: SessionBlockerSummary = {
       id: 'blocker-1',
       request_id: taskUuid('f'),
@@ -573,6 +684,37 @@ describe('task progress store', () => {
     // escaping, nothing stripped.
     expect(card.pendingDecision!.reason).toBe('<img onerror=alert(1) on src=x>')
     expect(card.pendingDecision!.request_id).toBe(taskUuid('f'))
+  })
+
+  it('carries hostile source-link bytes THROUGH THE FOLD into the v6 card as text', () => {
+    const store = useTaskProgressStore()
+    const taskId = taskUuid('c')
+    // O-2.2 (17B4): the hostile literal enters INSIDE a schema-2
+    // `task.continued` envelope — the projection's real string field
+    // `source_links` (string[], v6_projections.py:48) — never hand-placed
+    // on a card. The fold copies the projection as-is, so the card must
+    // carry the bytes exactly.
+    const hostile = '<img onerror=alert(1) on src=x>'
+    const sourceLinks = [hostile, 'source-artifact-1']
+    store.handleEvent(v6Event(1, 'task.continued', { source_links: sourceLinks }))
+
+    const progress = store.cardsV2.get(taskId)!.progress
+    // Byte-for-byte: the hostile ENTRY itself crossed the fold untouched —
+    // identity pinned as the raw runtime === (read outside the expect
+    // chain), so it is not expect()'s object semantics; same characters,
+    // same order, no escape, nothing stripped, nothing split. The array
+    // CONTAINER copy by the shallow projection fold is deliberately NOT
+    // claimed — the bytes are the contract (17A payload authority), and
+    // the entry-level pin below is the strongest byte claim.
+    const sameHostileEntry = progress.source_links[0] === hostile
+    expect(sameHostileEntry).toBe(true)
+    expect(progress.source_links).toEqual([hostile, 'source-artifact-1'])
+    expect(progress.source_links[0].includes('<img')).toBe(true)
+    expect(progress.source_links[0].includes('&lt;')).toBe(false)
+    // Adjacent projection fields stay exactly what the envelope said: the
+    // hostile entry never disturbed the sibling links or the durable read.
+    expect(progress.report_links).toEqual(['report-artifact-1'])
+    expect(progress.pending_decision_id).toBeNull()
   })
 
   it('tolerates an unknown schema-2 task lane without throwing', () => {
@@ -601,5 +743,49 @@ describe('task progress store', () => {
     }
     expect(secondFailure).toBeUndefined()
     expect(store.cardsV2.get(taskUuid('c'))).toBe(before)
+  })
+
+  // O-2.3 (17B4), end-to-end honesty for the dormant name: through the
+  // CHAT fold (processDurableEvent — the entry that writes laneTaskIds),
+  // a schema-2 `task.repair_exhausted` envelope still runs the linkage
+  // step before the store's claim-nothing branch. The honest claim: no
+  // throw, the taskProgress side claims NOTHING (the folded card keeps
+  // its Map identity/size — no mutation), and any linkage metadata
+  // written comes ONLY from the ids the envelope NAMES (row run_id,
+  // summary current/origin run ids → summary task_id), never
+  // guesswork.
+  it('routes a dormant schema-2 name through the chat fold: linkage from named ids, card claims nothing', () => {
+    const chat = useChatStore()
+    const store = useTaskProgressStore()
+    const taskId = taskUuid('c')
+    // Seed the card through the store's own live name so everything the
+    // chat path below claims comes from the dormant envelope alone.
+    store.handleEvent(v6Event(1, 'task.continued'))
+    const before = store.cardsV2.get(taskId)
+    expect(before).toBeDefined()
+
+    let failure: unknown
+    try {
+      chat.processDurableEvent({ ...v6Event(2, 'task.repair_exhausted'), id: 'never-emitted-1' })
+    } catch (thrown: unknown) {
+      failure = thrown
+    }
+    expect(failure).toBeUndefined()
+
+    // The taskProgress side stays untouched: same lane size, and the
+    // card is the SAME object — the fold did not even rewrite it.
+    expect(store.cardsV2.get(taskId)).toBe(before)
+    expect(store.cardsV2.size).toBe(1)
+
+    // Linkage metadata written by the dormant envelope, derived from its
+    // NAMED ids only: v6Event names row run and current run (both
+    // taskUuid('b')) and origin taskUuid('a'), all → taskUuid('c').
+    // The inner map holds EXACTLY those two run keys, and a run the
+    // envelope never names stays unlinked — no association is guessed.
+    const lanes = chat.laneTaskIds.get('c1')
+    expect(lanes?.size ?? 0).toBe(2)
+    expect(chat.taskLaneFor('c1', taskUuid('b'))).toBe(taskId)
+    expect(chat.taskLaneFor('c1', taskUuid('a'))).toBe(taskId)
+    expect(chat.taskLaneFor('c1', taskUuid('d'))).toBeNull()
   })
 })
