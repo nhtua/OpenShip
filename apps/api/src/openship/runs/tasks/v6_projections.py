@@ -1,11 +1,37 @@
-"""Read-only task summary contracts; projection logic lives elsewhere."""
+"""Read-only task summary contracts and the shared durable projection.
+
+The frozen contracts stay byte-stable; ``project_task_summary_v2`` is the ONE
+DB→contract function every public surface must call (spec D3): it composes the
+existing ``TaskSummaryV2`` only from durable 046 records (task row, plan+attempt
+counts, run-lineage bindings, decision ledger, allowance ledger) through
+maintained accessors. It never reads client-supplied payload fields and never
+adds an error family: an unknown or non-v6 ``task_id`` simply projects ``None``.
+
+Projection decisions, pinned by ``tests/test_planning_v2_public_api.py``:
+
+* ``disposition`` reuses the maintained ``TASK_DISPOSITION`` vocabulary - run
+  status is never consulted (a succeeded run over a partially verified task
+  stays ``partial``; verification lands only via the durable step record).
+* ``pending_decision_id`` is the task's OPEN schema-2 decision request's PUBLIC
+  ``request_id`` (no ``request_json`` payload ever crosses the boundary).
+* ``source_links`` are the current revision's ``TaskInputBinding`` artifact ids;
+  ``report_links`` are the current revision's attempt diagnostic artifact ids -
+  both already-public link references.
+* ``verified_outputs`` come only from the durable ``verified_outputs_json``
+  written by the maintained verification writers.
+* ``hard_cap`` reports the effective limit while no durable hard-cap carrier
+  exists (the pinned M4 carrier is Task 18 material); grants raise the
+  effective limit per the maintained grant-aware rule.
+"""
 
 from __future__ import annotations
 
+import json
 from typing import Literal
 from uuid import UUID
 
 from pydantic import Field
+from sqlalchemy.orm import Session
 
 from ...artifacts.contracts import ArtifactRef
 from ...capabilities.contracts import FrozenModel
@@ -34,3 +60,176 @@ class TaskSummaryV2(FrozenModel):
     verified_outputs: tuple[ArtifactRef, ...] = ()
     allowance_lines: tuple[AllowanceLine, ...] = ()
     pending_decision_id: UUID | None = None
+
+
+def project_task_summary_v2(db: Session, *, task_id: UUID) -> TaskSummaryV2 | None:
+    """The ONE durable read for the public task surface (spec D3, P3 pins here).
+
+    Returns ``None`` for an unknown or non-v6 ``task_id`` - the plain call-site
+    handling, no new error family. Disposition is the durable task status mapped
+    through the maintained ``TASK_DISPOSITION`` vocabulary, so a succeeded run
+    never implies a verified task, and counts come from the committed ledger
+    rows only (plan current revision, step attempts, repair cycles).
+    """
+    from .allowances import DIMENSIONS, TaskAllowanceRecord
+    from .models import (
+        TaskDecisionRecord,
+        TaskGrantRecord,
+        TaskInputBinding,
+        TaskPlanRecord,
+        TaskRecord,
+        TaskRepairCycle,
+        TaskRunBinding,
+        TaskStepAttempt,
+    )
+    from .v6_contracts import TaskPlanV2
+    from .v6_decisions import TASK_DISPOSITION
+
+    task = db.get(TaskRecord, task_id)
+    if task is None or task.graph_version != 6:
+        return None
+    current_revision = int(task.current_revision)
+
+    plan_row = (
+        db.query(TaskPlanRecord)
+        .filter_by(task_id=task.id, revision=current_revision)
+        .one_or_none()
+    )
+    step_count = (
+        len(TaskPlanV2.model_validate_json(plan_row.plan_json).steps)
+        if plan_row is not None
+        else 0
+    )
+    bound = (
+        db.query(TaskRunBinding.created_at, TaskRunBinding.run_id)
+        .filter_by(task_id=task.id)
+        .all()
+    )
+    current_run_id = max(bound, key=lambda entry: entry[0])[1] if bound else task.run_id
+
+    source_links = tuple(
+        str(artifact_id)
+        for (artifact_id,) in db.query(TaskInputBinding.artifact_id)
+        .filter_by(task_id=task.id, plan_revision=current_revision)
+        .order_by(TaskInputBinding.created_at, TaskInputBinding.artifact_id)
+        .all()
+    )
+    report_links = tuple(
+        str(diagnostic_artifact_id)
+        for (diagnostic_artifact_id,) in db.query(
+            TaskStepAttempt.diagnostic_artifact_id
+        )
+        .filter_by(
+            task_id=task.id,
+            plan_revision=current_revision,
+        )
+        .filter(TaskStepAttempt.diagnostic_artifact_id.is_not(None))
+        .order_by(
+            TaskStepAttempt.created_at,
+            TaskStepAttempt.diagnostic_artifact_id,
+        )
+        .all()
+    )
+
+    verified_outputs = []
+    for item in _decoded_list(task.verified_outputs_json):
+        if (
+            not isinstance(item, dict)
+            or item.get("sha256") is None
+            or item.get("size_bytes") is None
+            or item.get("media_type") is None
+        ):
+            continue
+        try:
+            verified_outputs.append(
+                ArtifactRef(
+                    id=_as_uuid(item.get("id")),
+                    sha256=item["sha256"],
+                    size_bytes=item["size_bytes"],
+                    media_type=item["media_type"],
+                )
+            )
+        except ValueError:
+            continue
+
+    allowance_row = (
+        db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one_or_none()
+    )
+    allowance_lines = ()
+    if allowance_row is not None:
+        base = _decoded_map(allowance_row.base_json)
+        consumed = _decoded_map(allowance_row.consumed_json)
+        reserved = _decoded_map(allowance_row.reserved_json)
+        granted: dict[str, int] = {}
+        for (increments_json,) in (
+            db.query(TaskGrantRecord.increments_json).filter_by(task_id=task.id).all()
+        ):
+            increments = _decoded_map(increments_json)
+            for dimension, amount in increments.items():
+                granted[dimension] = granted.get(dimension, 0) + amount
+        count = int(allowance_row.count)
+        allowance_lines = tuple(
+            AllowanceLine(
+                dimension=dimension,
+                consumed=consumed.get(dimension, 0),
+                reserved=reserved.get(dimension, 0),
+                effective_limit=base.get(dimension, 0) * count
+                + granted.get(dimension, 0),
+                hard_cap=base.get(dimension, 0) * count + granted.get(dimension, 0),
+            )
+            for dimension in DIMENSIONS
+        )
+
+    open_request = (
+        db.query(TaskDecisionRecord)
+        .filter_by(task_id=task.id, state="open")
+        .filter(TaskDecisionRecord.schema_version == 2)
+        .one_or_none()
+    )
+
+    return TaskSummaryV2(
+        schema_version=2,
+        task_id=task.id,
+        origin_run_id=task.run_id,
+        current_run_id=current_run_id,
+        plan_revision=current_revision,
+        disposition=TASK_DISPOSITION[str(task.status)],
+        step_count=step_count,
+        attempt_count=db.query(TaskStepAttempt).filter_by(task_id=task.id).count(),
+        cycle_count=db.query(TaskRepairCycle).filter_by(task_id=task.id).count(),
+        source_links=source_links,
+        report_links=report_links,
+        verified_outputs=tuple(verified_outputs),
+        allowance_lines=allowance_lines,
+        pending_decision_id=(
+            open_request.request_id if open_request is not None else None
+        ),
+    )
+
+
+def _decoded_list(value: str | None) -> list:
+    try:
+        decoded = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return []
+    return decoded if isinstance(decoded, list) else []
+
+
+def _decoded_map(value: str | None) -> dict[str, int]:
+    try:
+        decoded = json.loads(value or "{}")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(decoded, dict):
+        return {}
+    return {
+        key: amount
+        for key, amount in decoded.items()
+        if type(amount) is int and amount >= 0
+    }
+
+
+def _as_uuid(value) -> UUID:
+    if isinstance(value, UUID):
+        return value
+    return UUID(str(value))

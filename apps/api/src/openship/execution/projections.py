@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -211,3 +211,137 @@ def tool_attempt_summary(attempt) -> ToolAttemptSummary:
         outcome=attempt.outcome,
         error_code=attempt.error_code,
     )
+
+
+class PythonReportSummaryV1(BaseModel):
+    """One durable Python report lane, projected - never stored (spec D5)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal[1] = 1
+    report_id: UUID | None = None
+    operation_id: UUID
+    status: str = Field(max_length=24)
+    error_code: str | None = Field(default=None, max_length=64)
+    source_links: tuple[str, ...] = ()
+    report_links: tuple[str, ...] = ()
+    verified: bool = False
+
+
+def project_python_report(db: Session, operation) -> PythonReportSummaryV1 | None:
+    """Project the durable python report lane; anything else is NULL.
+
+    A lane is a succeeded ``python_execute`` operation or a failed one whose
+    published result still decodes as the versioned failure envelope the
+    maintained publication door writes (``FailedPythonReportV1``). Links are
+    the already-public artifact references the durable lane publishes -
+    the envelope's source/diagnostic artifacts, the operation's input refs
+    and the committed attempt's evidence refs - never argument bodies.
+    ``verified`` is TRUE only when the durable verification record (the
+    committed step attempt plus the task's verified-step ledger, written
+    solely by the passing-verdict gate) names this succeeded operation's
+    step, so a failed operation NEVER projects ``verified=true``: failed
+    reports are evidence, not successful deliverables.
+    """
+    from ..runs.tasks.models import TaskStepAttempt
+    from ..runs.tasks.v6_state import task_for_run
+    from .python_publication import FailedPythonReportV1
+
+    if operation.capability_id != "python_execute":
+        return None
+    envelope = None
+    if operation.status == "failed":
+        try:
+            envelope = FailedPythonReportV1.model_validate_json(
+                operation.result_json or ""
+            )
+        except ValueError:
+            return None
+        if envelope.error_code != operation.error_code:
+            return None
+    elif operation.status != "succeeded":
+        return None
+
+    attempt = (
+        db.query(TaskStepAttempt)
+        .filter(TaskStepAttempt.operation_id == operation.id)
+        .first()
+    )
+    if envelope is not None:
+        report_id = envelope.diagnostic_artifact_id
+    else:
+        report_id = attempt.diagnostic_artifact_id if attempt is not None else None
+
+    source_links: list[str] = []
+    if envelope is not None:
+        source_links.append(str(envelope.source_artifact_id))
+    for tokens in (
+        _artifact_link_tokens(operation.input_artifact_refs),
+        _artifact_link_tokens(attempt.evidence_json) if attempt is not None else (),
+    ):
+        for token in tokens:
+            if token not in source_links:
+                source_links.append(token)
+
+    report_links: list[str] = []
+    if report_id is not None:
+        report_links.append(str(report_id))
+    for value in _decoded_list(operation.output_artifact_ids):
+        token = _uuid_token(value)
+        if token is not None and token not in report_links:
+            report_links.append(token)
+
+    verified = False
+    if operation.status == "succeeded":
+        task = task_for_run(db, operation.run_id)
+        if task is not None and attempt is not None:
+            verified = attempt.step_id in _decoded_list(task.verified_steps_json)
+
+    return PythonReportSummaryV1(
+        schema_version=1,
+        report_id=report_id,
+        operation_id=operation.id,
+        status=operation.status,
+        error_code=operation.error_code,
+        source_links=tuple(source_links),
+        report_links=tuple(report_links),
+        verified=verified,
+    )
+
+
+def _decoded_list(value: str | None) -> list:
+    try:
+        decoded = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return []
+    return decoded if isinstance(decoded, list) else []
+
+
+def _uuid_token(value) -> str | None:
+    if isinstance(value, UUID):
+        return str(value)
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(UUID(value))
+    except ValueError:
+        return None
+
+
+def _artifact_link_tokens(value: str | None) -> list[str]:
+    """Artifact ids from published refs: ``artifact:<id>:<sha>`` words or refs."""
+    tokens: list[str] = []
+    for item in _decoded_list(value):
+        candidate = None
+        if isinstance(item, str):
+            parts = item.split(":")
+            if len(parts) >= 2 and parts[0] == "artifact":
+                candidate = parts[1]
+        elif isinstance(item, dict):
+            inner = item.get("artifact", item)
+            if isinstance(inner, dict):
+                candidate = inner.get("id")
+        token = _uuid_token(candidate)
+        if token is not None and token not in tokens:
+            tokens.append(token)
+    return tokens
