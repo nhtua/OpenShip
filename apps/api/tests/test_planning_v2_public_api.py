@@ -60,8 +60,15 @@ from src.openship.runs.sessions.projections import (
 )
 from src.openship.runs.tasks.allowances import (
     DIMENSIONS,
+    HARD_CAP_CARRIER_KEY,
     TaskAllowanceRecord,
     TaskBaseAllowance,
+    WorkCharge,
+    allowance_row,
+    allowance_snapshot,
+    assess_work_admission,
+    carried_hard_caps,
+    evaluate_allowance,
 )
 from src.openship.runs.tasks.continuation import (
     admit_task_successor,
@@ -299,7 +306,14 @@ def _ledger_lane(db):
     db.add(
         TaskAllowanceRecord(
             task_id=task.id,
-            base_json=json.dumps(BASE_ALLOWANCE, sort_keys=True),
+            # 18F (M4 carrier): the pinned hard caps ride INSIDE this column as
+            # ONE versioned key - no new column, no new Alembic revision. The
+            # lane pins the caps at the same values its base pins, so the
+            # grant-aware pins below read the DURABLE key, not a recompute.
+            base_json=json.dumps(
+                {**BASE_ALLOWANCE, HARD_CAP_CARRIER_KEY: dict(BASE_ALLOWANCE)},
+                sort_keys=True,
+            ),
             consumed_json=json.dumps({"steps": 5}, sort_keys=True),
             reserved_json=json.dumps({"model_turns": 2}, sort_keys=True),
             count=1,
@@ -658,7 +672,17 @@ def test_task_summary_projection_matches_durable_ledger():
         assert lines["generation_attempts"].effective_limit == (
             BASE_ALLOWANCE["generation_attempts"] + 256
         )
+        # 18F (M4 hard-cap carrier, landed WITH this flip in one commit): the
+        # equality below used to be the projection's STAND-IN for a hard cap
+        # that had no durable carrier. The lane now pins the caps in the
+        # versioned key inside ``base_json``, so the projection reports the
+        # carried cap and a granted dimension shows the grant raising the
+        # EFFECTIVE limit only - the carried cap never moves.
         for dimension in DIMENSIONS:
+            assert lines[dimension].hard_cap == BASE_ALLOWANCE[dimension]
+        for dimension in ("model_turns", "generation_attempts"):
+            assert lines[dimension].effective_limit > lines[dimension].hard_cap
+        for dimension in set(DIMENSIONS) - {"model_turns", "generation_attempts"}:
             assert lines[dimension].hard_cap == lines[dimension].effective_limit
 
         assert [ref.model_dump(mode="json") for ref in summary.verified_outputs] == [
@@ -852,18 +876,18 @@ def test_event_and_snapshot_report_match():
         # both the operations-page read and the reloaded snapshot. The public
         # report shape carries no exit word: exit codes stay durable-envelope
         # state until an operation-event emitter names them (Task 18 side).
-        snapshot = read_snapshot(
-            db, lane["user"].id, str(lane["conversation"].id)
-        )
+        snapshot = read_snapshot(db, lane["user"].id, str(lane["conversation"].id))
         assert snapshot.session is not None
-        assert snapshot.session.model_dump(mode="json") == read_back[
-            "session.updated"
-        ].payload["session"]
+        assert (
+            snapshot.session.model_dump(mode="json")
+            == read_back["session.updated"].payload["session"]
+        )
         assert set(snapshot.task_summaries) == {lane["task"].id}
         for event_type in envelopes:
-            assert snapshot.task_summaries[lane["task"].id].model_dump(
-                mode="json"
-            ) == read_back[event_type].payload["task"]
+            assert (
+                snapshot.task_summaries[lane["task"].id].model_dump(mode="json")
+                == read_back[event_type].payload["task"]
+            )
         page = read_operation_page(db, lane["origin"].id, limit=50)
         assert page.items == tuple(snapshot.runs[0].operations)
         by_operation_id = {item.id: item for item in page.items}
@@ -877,12 +901,14 @@ def test_event_and_snapshot_report_match():
             )
         failed_read = by_operation_id[lane["failed_operation"].id].python_report
         assert failed_read.error_code == "python_exception"
-        assert failed_read.source_links == snapshot.task_summaries[
-            lane["task"].id
-        ].source_links
-        assert failed_read.report_links == snapshot.task_summaries[
-            lane["task"].id
-        ].report_links
+        assert (
+            failed_read.source_links
+            == snapshot.task_summaries[lane["task"].id].source_links
+        )
+        assert (
+            failed_read.report_links
+            == snapshot.task_summaries[lane["task"].id].report_links
+        )
 
 
 def test_legacy_schema1_event_bytes_decode_unchanged():
@@ -1031,9 +1057,9 @@ def test_task_identity_survives_the_handoff_on_public_reads():
         assert origin_read.task is not None and successor_read.task is not None
         assert origin_read.task.task_id == lane["task"].id
         assert successor_read.task.task_id == lane["task"].id
-        assert origin_read.task.model_dump(mode="json") == successor_read.task.model_dump(
+        assert origin_read.task.model_dump(
             mode="json"
-        )
+        ) == successor_read.task.model_dump(mode="json")
         assert origin_read.task.origin_run_id == lane["origin"].id
         assert origin_read.task.current_run_id == lane["successor"].id
 
@@ -1138,9 +1164,7 @@ def test_delivery_hook_survives_two_schema_two_rows():
     ambiguous shapes are built from settled rows.)"""
     from src.openship.messaging.delivery import resolved_wait_reconciliation
 
-    def _two_row_lane(
-        db, *, resumed_rows: int, open_rows: int, settled_rows: int
-    ):
+    def _two_row_lane(db, *, resumed_rows: int, open_rows: int, settled_rows: int):
         """The hook's lane shape with a schema-2 ledger of the named shape."""
         user, project, conversation, origin, task = _identity(
             db, task_status="waiting", run_status="waiting_input"
@@ -1251,10 +1275,7 @@ def test_delivery_hook_survives_two_schema_two_rows():
             .all()
         )
         assert states == ["confirmed", "open"]
-        assert (
-            db.query(Event).filter_by(conversation_id=conversation.id).count()
-            == 0
-        )
+        assert db.query(Event).filter_by(conversation_id=conversation.id).count() == 0
 
     for resumed_rows, open_rows, settled_rows in ((2, 0, 0), (0, 0, 2)):
         with TestSessionLocal() as db:
@@ -1278,8 +1299,7 @@ def test_delivery_hook_survives_two_schema_two_rows():
                 == 0
             )
             assert (
-                db.query(Event).filter_by(conversation_id=conversation.id).count()
-                == 0
+                db.query(Event).filter_by(conversation_id=conversation.id).count() == 0
             )
 
 
@@ -1298,9 +1318,7 @@ def test_wait_to_end_refuses_a_null_owner_authority():
         seeded = db.get(ConversationSession, origin.session_id)
         seeded.owner_run_id = None
         db.commit()
-        mirrored = SessionOwner(
-            seeded.id, seeded.epoch, None, seeded.owner_fence
-        )
+        mirrored = SessionOwner(seeded.id, seeded.epoch, None, seeded.owner_fence)
         with pytest.raises(TaskDecisionError) as refused:
             reconcile_wait_to_end(db, owner=mirrored, task_id=task.id)
         assert refused.value.code == "scope_mismatch"
@@ -1318,10 +1336,7 @@ def test_wait_to_end_refuses_a_null_owner_authority():
             == 0
         )
         assert (
-            db.query(Event)
-            .filter_by(conversation_id=task.conversation_id)
-            .count()
-            == 0
+            db.query(Event).filter_by(conversation_id=task.conversation_id).count() == 0
         )
         decision = (
             db.query(TaskDecisionRecord)
@@ -1466,8 +1481,7 @@ def test_decision_result_task_summary_matches_reload(client, monkeypatch):
         )
         with TestSessionLocal() as fresh:
             assert (
-                fresh.query(TaskGrantRecord).filter_by(task_id=expired_id).count()
-                == 0
+                fresh.query(TaskGrantRecord).filter_by(task_id=expired_id).count() == 0
             )
             # Hygiene: retire the past-expiry fixture row for shared lanes.
             (
@@ -1521,8 +1535,7 @@ def test_v6_moments_emit_schema2_events_on_production_paths():
         )
         db.rollback()
         assert (
-            db.query(Event).filter_by(conversation_id=task.conversation_id).count()
-            == 0
+            db.query(Event).filter_by(conversation_id=task.conversation_id).count() == 0
         )
         admit_task_successor(
             db,
@@ -1549,17 +1562,12 @@ def test_v6_moments_emit_schema2_events_on_production_paths():
         live_owner = SessionOwner(
             seeded.id, seeded.epoch, seeded.owner_run_id, seeded.owner_fence
         )
-        reconcile_session_resume(
-            db, owner=live_owner, decision_id=decision_id
-        )
+        reconcile_session_resume(db, owner=live_owner, decision_id=decision_id)
         db.rollback()
         assert (
-            db.query(Event).filter_by(conversation_id=task.conversation_id).count()
-            == 0
+            db.query(Event).filter_by(conversation_id=task.conversation_id).count() == 0
         )
-        cursor = reconcile_session_resume(
-            db, owner=live_owner, decision_id=decision_id
-        )
+        cursor = reconcile_session_resume(db, owner=live_owner, decision_id=decision_id)
         db.commit()
         assert cursor.run_id == successor.id
         rows = db.query(Event).filter_by(conversation_id=task.conversation_id).all()
@@ -1580,14 +1588,11 @@ def test_v6_moments_emit_schema2_events_on_production_paths():
             "schema_version": 2,
             "session": project_session_summary(db, session).model_dump(mode="json"),
         }
-        replay = reconcile_session_resume(
-            db, owner=live_owner, decision_id=decision_id
-        )
+        replay = reconcile_session_resume(db, owner=live_owner, decision_id=decision_id)
         db.commit()
         assert replay.model_dump() == cursor.model_dump()
         assert (
-            db.query(Event).filter_by(conversation_id=task.conversation_id).count()
-            == 3
+            db.query(Event).filter_by(conversation_id=task.conversation_id).count() == 3
         )
 
     # Refusal lanes mint nothing: a stale token from the pre-handoff owner and
@@ -1701,9 +1706,10 @@ def test_pending_decision_surfaces_the_open_row_never_a_wrong_id():
             .count()
             == 1
         )
-        assert project_task_summary_v2(
-            db, task_id=task.id
-        ).pending_decision_id == open_row.request_id
+        assert (
+            project_task_summary_v2(db, task_id=task.id).pending_decision_id
+            == open_row.request_id
+        )
 
         # Settled multiplicity renders no id at all: with no OPEN row
         # behind it, the read fabricates nothing.
@@ -1724,6 +1730,794 @@ def test_pending_decision_surfaces_the_open_row_never_a_wrong_id():
                 )
             )
         db.commit()
-        assert project_task_summary_v2(
-            db, task_id=task.id
-        ).pending_decision_id is None
+        assert project_task_summary_v2(db, task_id=task.id).pending_decision_id is None
+
+
+_NO_CARRIER = object()
+
+
+# ---------------------------------------------------------------------------
+# 18F (Task 18 close): the durable hard-cap carrier (M4) plus the cycle-
+# terminal ``task.repair_exhausted`` emitter (17A-1). Two durable facts pin
+# here, both carried by records that already exist at head:
+#
+# * the public allowance line's ``hard_cap`` is the DURABLE carried cap: ONE
+#   versioned key inside ``task_allowances.base_json`` (Alembic head stays
+#   ``planning046`` - no new column, no new Alembic revision), written by the
+#   maintained first-use door and read back dimension by dimension. Grants
+#   raise ``effective_limit`` only, and a dimension the carrier does not pin
+#   keeps the documented equality stand-in, so pre-carrier rows stay
+#   byte-compatible (P8).
+# * the moment one repair cycle's pinned ``total_attempts`` no longer admits
+#   another attempt mints exactly ONE ``task.repair_exhausted`` schema-2 event
+#   through the maintained emission door, keyed by (conversation, run); every
+#   refusal path mints none, and the envelope carries only the public task
+#   summary the shared projection produces (P9/P10).
+# ---------------------------------------------------------------------------
+
+_RECEIPT_WRITE_DIGEST = "8" * 64
+_RECEIPT_CHECKPOINT_DIGEST = "7" * 64
+_ATTEMPT_RESULT_DIGEST = "3" * 64
+
+
+def _carrier_lane(db, *, carried=_NO_CARRIER, base=None, grants=()):
+    """One v6 task lane whose allowance row carries (or does not) the key.
+
+    ``carried`` is written into the ledger column as asked: the sentinel seeds
+    a pre-carrier row, ``{}`` pins nothing, a partial map pins only the
+    dimensions it names. The door-written form is pinned separately by the
+    first-use leg, so the projection pins below read exactly the bytes this
+    lane asks for and nothing else.
+    """
+    user, project, conversation, origin, task = _identity(db, task_status="planned")
+    db.add(
+        TaskPlanRecord(
+            task_id=task.id,
+            run_id=origin.id,
+            revision=1,
+            digest="a" * 64,
+            plan_json=_plan_json(1, ("s1",)),
+        )
+    )
+    db.flush()
+    payload = dict(base if base is not None else BASE_ALLOWANCE)
+    if carried is not _NO_CARRIER:
+        payload[HARD_CAP_CARRIER_KEY] = carried
+    db.add(
+        TaskAllowanceRecord(
+            task_id=task.id,
+            base_json=json.dumps(payload, sort_keys=True),
+            count=1,
+            revision=1,
+        )
+    )
+    db.flush()
+    decision = None
+    if grants:
+        decision = TaskDecisionRecord(
+            task_id=task.id,
+            run_id=origin.id,
+            request_id=uuid.uuid4(),
+            kind="execution_continuation",
+            plan_revision=1,
+            expected_digest="e" * 64,
+            state="confirmed",
+            schema_version=2,
+            expires_at=datetime(2026, 12, 20, tzinfo=UTC),
+        )
+        db.add(decision)
+        db.flush()
+        for kind, increments in grants:
+            db.add(
+                TaskGrantRecord(
+                    task_id=task.id,
+                    origin_run_id=origin.id,
+                    decision_id=decision.id,
+                    kind=kind,
+                    increments_json=json.dumps(increments, sort_keys=True),
+                    allowance_revision=1,
+                    state="consumed",
+                )
+            )
+        db.flush()
+    db.commit()
+    return {
+        "user": user,
+        "project": project,
+        "conversation": conversation,
+        "run": origin,
+        "task": task,
+        "decision": decision,
+    }
+
+
+def test_hard_cap_carrier_is_pinned_by_the_first_use_door():
+    """P8: the maintained first-use door pins the caps DURABLY beside the base
+    - one versioned key inside ``base_json``, equal to the pinned base, and
+    nothing else in the column moves (no new column, no new Alembic revision).
+    With no grants the public line reads one equality per dimension."""
+    with TestSessionLocal() as db:
+        _user, _project, _conversation, origin, task = _identity(
+            db, task_status="planned"
+        )
+        db.add(
+            TaskPlanRecord(
+                task_id=task.id,
+                run_id=origin.id,
+                revision=1,
+                digest="a" * 64,
+                plan_json=_plan_json(1, ("s1",)),
+            )
+        )
+        db.flush()
+        row = allowance_row(db, task.id)
+        persisted = json.loads(row.base_json)
+        assert persisted[HARD_CAP_CARRIER_KEY] == BASE_ALLOWANCE
+        assert {
+            key: amount
+            for key, amount in persisted.items()
+            if key != HARD_CAP_CARRIER_KEY
+        } == BASE_ALLOWANCE
+        assert carried_hard_caps(row) == BASE_ALLOWANCE
+        db.commit()
+        lines = {
+            line.dimension: line
+            for line in project_task_summary_v2(db, task_id=task.id).allowance_lines
+        }
+        assert set(lines) == set(DIMENSIONS)
+        for dimension in DIMENSIONS:
+            assert (
+                lines[dimension].hard_cap
+                == lines[dimension].effective_limit
+                == BASE_ALLOWANCE[dimension]
+            )
+
+
+def test_carried_hard_cap_is_the_durable_source_not_a_recomputed_projection():
+    """P8: the public line reports the CARRIED value even where the ledger's
+    arithmetic disagrees with it - a carry pinned below the base is never
+    raised toward the base, and a grant raises ``effective_limit`` only."""
+    carried = {**BASE_ALLOWANCE, "model_turns": 96, "output_tokens": 1_000}
+    with TestSessionLocal() as db:
+        lane = _carrier_lane(
+            db,
+            carried=carried,
+            grants=(("execution_continuation", {"model_turns": 128}),),
+        )
+        summary = project_task_summary_v2(db, task_id=lane["task"].id)
+        lines = {line.dimension: line for line in summary.allowance_lines}
+        assert set(lines) == set(DIMENSIONS)
+        assert lines["model_turns"].hard_cap == 96
+        assert (
+            lines["model_turns"].effective_limit == BASE_ALLOWANCE["model_turns"] + 128
+        )
+        assert lines["output_tokens"].hard_cap == 1_000
+        assert lines["output_tokens"].effective_limit == BASE_ALLOWANCE["output_tokens"]
+        for dimension in ("steps", "tool_calls", "generation_attempts", "active_ms"):
+            assert (
+                lines[dimension].hard_cap
+                == BASE_ALLOWANCE[dimension]
+                == lines[dimension].effective_limit
+            )
+        row = db.get(TaskAllowanceRecord, lane["task"].id)
+        assert json.loads(row.base_json)[HARD_CAP_CARRIER_KEY] == carried
+        assert carried_hard_caps(row) == carried
+
+
+def test_dimension_the_carrier_does_not_pin_keeps_the_documented_stand_in():
+    """P8 tolerance: a dimension the carried map does not name has no durable
+    cap to report, so it keeps the equality stand-in; the named ones keep
+    their carried value."""
+    carried = {
+        dimension: amount
+        for dimension, amount in BASE_ALLOWANCE.items()
+        if dimension != "model_turns"
+    }
+    with TestSessionLocal() as db:
+        lane = _carrier_lane(
+            db,
+            carried=carried,
+            grants=(("execution_continuation", {"model_turns": 128}),),
+        )
+        lines = {
+            line.dimension: line
+            for line in project_task_summary_v2(
+                db, task_id=lane["task"].id
+            ).allowance_lines
+        }
+        assert lines["model_turns"].hard_cap == lines["model_turns"].effective_limit
+        assert (
+            lines["model_turns"].effective_limit == BASE_ALLOWANCE["model_turns"] + 128
+        )
+        for dimension, amount in carried.items():
+            assert lines[dimension].hard_cap == amount
+
+
+def test_pre_carrier_row_keeps_its_byte_compatible_equality_read():
+    """P8 tolerance: a row written before the carrier existed (no versioned key
+    anywhere) still decodes its base and still reports one equality per
+    dimension - the documented stand-in, honestly not durable."""
+    with TestSessionLocal() as db:
+        lane = _carrier_lane(
+            db,
+            carried=_NO_CARRIER,
+            grants=(("execution_continuation", {"model_turns": 128}),),
+        )
+        row = db.get(TaskAllowanceRecord, lane["task"].id)
+        assert HARD_CAP_CARRIER_KEY not in json.loads(row.base_json)
+        assert json.loads(row.base_json) == BASE_ALLOWANCE
+        lines = {
+            line.dimension: line
+            for line in project_task_summary_v2(
+                db, task_id=lane["task"].id
+            ).allowance_lines
+        }
+        for dimension in DIMENSIONS:
+            assert lines[dimension].hard_cap == lines[dimension].effective_limit
+        assert (
+            lines["model_turns"].effective_limit == BASE_ALLOWANCE["model_turns"] + 128
+        )
+
+
+def test_carrier_key_never_poisons_the_ledger_snapshot():
+    """P8: the maintained snapshot still reads the six-dimension base with the
+    versioned key present - the charge-before-dispatch evaluation is
+    unchanged - and the caps read through their own accessor."""
+    from tests.test_task_decisions_v6 import _seed_v6_lane
+
+    carried = {**BASE_ALLOWANCE, "model_turns": 96}
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db, base_allowance={HARD_CAP_CARRIER_KEY: carried})
+        run = db.get(Run, task.run_id)
+        snapshot = allowance_snapshot(db, task_id=task.id, run=run)
+        assert snapshot.base == TaskBaseAllowance()
+        assert evaluate_allowance(snapshot, WorkCharge(tool_calls=1)).allowed
+        row = db.get(TaskAllowanceRecord, task.id)
+        assert carried_hard_caps(row) == carried
+
+
+@pytest.mark.parametrize(
+    "carrier",
+    ["not-a-map", {"steps": "many"}, {"steps": -1}, {"not_a_dimension": 4}],
+)
+def test_corrupt_hard_cap_carrier_fails_closed_without_writing(carrier):
+    """The ledger's corrupt-data family is ValueError, so a carried map that is
+    not a dimension-to-non-negative-integer map fails closed at both the
+    snapshot door and the cap accessor - nothing is written and nothing is
+    reported as a cap."""
+    with TestSessionLocal() as db:
+        lane = _carrier_lane(db, carried=carrier)
+        row = db.get(TaskAllowanceRecord, lane["task"].id)
+        before = (row.base_json, row.consumed_json, row.revision, row.count)
+        with pytest.raises(ValueError, match="hard-cap carrier"):
+            allowance_snapshot(db, task_id=lane["task"].id, run=lane["run"])
+        with pytest.raises(ValueError, match="hard-cap carrier"):
+            carried_hard_caps(row)
+        after = (row.base_json, row.consumed_json, row.revision, row.count)
+        assert before == after
+
+
+def _repair_exhaustion_lane(
+    db, *, total_attempts, consumed=None, private=True, plan="v6"
+):
+    """One settled v6 failure lane, seeded only as the durable 046 records.
+
+    The lane is what the repair route reads back: a live claim (run, fence,
+    worker, unexpired lease), the plan for the current revision, the pinned
+    allowance row, ONE ACTIVE repair cycle carrying the pinned
+    ``total_attempts``, and one settled failed step attempt whose published
+    report row cross-checks the attempt's settled digests - so the freshness
+    rule is current and the only bounded decision left is the cycle's attempt
+    bound. ``consumed`` seeds an exhausted task allowance instead, for the
+    refusal legs. ``private`` seeds the private session state (accepted
+    checkpoint identity, owner fence, a checkpoint receipt, a grant whose
+    request envelope carries a marker) whose absence from the public envelope
+    the P10 leg pins. ``plan="v5"`` seeds the plan row the bounded-repair
+    lanes seed - a shape the public v6 projection cannot read - for the leg
+    that pins what the emitter does then.
+    """
+    from types import SimpleNamespace
+
+    from src.openship.capabilities.catalog import list_capability_manifests
+    from src.openship.capabilities.contracts import (
+        CapabilityRef,
+        PublishedToolResult,
+        ToolFailure,
+    )
+    from src.openship.runs.models import RunJob
+    from src.openship.runs.queue import Claim
+    from src.openship.runs.tasks.contracts import TaskContext
+    from src.openship.runs.tasks.v6_contracts import (
+        ConversationEpisodeLimits,
+        ExecutionConfigV6,
+    )
+    from src.openship.sandboxes.profile_schema import ProfileCatalog, catalog_digest
+
+    manifest = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    python_ref = CapabilityRef(
+        id=manifest.id,
+        version=manifest.version,
+        manifest_digest=manifest.manifest_digest,
+    )
+    catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
+    user, project, conversation, origin, task = _identity(db, task_status="planned")
+    origin.fence = 1
+    db.flush()
+    if plan == "v6":
+        plan_json = _plan_json(1, ("s1",))
+    else:
+        from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
+
+        plan_json = TaskPlan(
+            revision=1,
+            intent="Chart the supplied observations and report their averages.",
+            steps=(
+                TaskStep(
+                    id="s1",
+                    intent="Chart the observations and report their averages.",
+                    capability=python_ref,
+                    completion_checks=("The chart and averages both exist.",),
+                ),
+            ),
+            available_capabilities=(python_ref,),
+            status="validated",
+        ).model_dump_json()
+    db.add(
+        TaskPlanRecord(
+            task_id=task.id,
+            run_id=origin.id,
+            revision=1,
+            digest="a" * 64,
+            plan_json=plan_json,
+        )
+    )
+    db.flush()
+    accepted_head = uuid.uuid4()
+    session = ConversationSession(
+        conversation_id=conversation.id,
+        project_id=project.id,
+        epoch=1,
+        graph_version=6,
+        state_version=1,
+        accepted_head_id=accepted_head,
+        accepted_checkpoint_id=CHECKPOINT_MARK,
+        accepted_checkpoint_digest="9" * 64,
+        input_frontier=7,
+        owner_run_id=origin.id,
+        owner_fence=9,
+        status="active",
+    )
+    db.add(session)
+    db.flush()
+    origin.session_id = session.id
+    origin.execution_configuration = ExecutionConfigV6(
+        session_id=session.id,
+        session_epoch=session.epoch,
+        input_frontier=0,
+        allowed_capabilities=(python_ref,),
+        aws_read_catalog_digest="a" * 64,
+        task_context=TaskContext(
+            root_run_id=origin.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            initiator_id=user.id,
+            scope="conversation",
+            mode="auto",
+            graph_version=6,
+            original_intent="Repair the failed step until its cycle runs out.",
+        ),
+        profile_catalog=catalog,
+        profile_catalog_digest=catalog_digest(catalog),
+        episode_limits=ConversationEpisodeLimits(
+            max_plan_steps=32,
+            max_tool_calls=64,
+            max_model_turns=128,
+            max_generation_attempts=256,
+            max_output_tokens=48_000,
+        ),
+    ).model_dump_json()
+    db.flush()
+    lease = datetime.now(UTC) + timedelta(minutes=5)
+    worker = "exhaustion-worker"
+    db.add(
+        RunJob(
+            run_id=origin.id,
+            fence=1,
+            owner_id=worker,
+            lease_until=lease,
+        )
+    )
+    db.flush()
+    db.add(
+        TaskAllowanceRecord(
+            task_id=task.id,
+            base_json=json.dumps(
+                {**BASE_ALLOWANCE, HARD_CAP_CARRIER_KEY: dict(BASE_ALLOWANCE)},
+                sort_keys=True,
+            ),
+            consumed_json=json.dumps(consumed or {}, sort_keys=True),
+            count=1,
+            revision=1,
+        )
+    )
+    db.flush()
+    cycle = TaskRepairCycle(
+        task_id=task.id,
+        ordinal=1,
+        total_attempts=total_attempts,
+        grant_id=None,
+        status="active",
+    )
+    db.add(cycle)
+    db.flush()
+    source_id = uuid.uuid4()
+    diagnostic_id = uuid.uuid4()
+    db.add_all(
+        [
+            Artifact(
+                id=source_id,
+                project_id=project.id,
+                conversation_id=conversation.id,
+                kind="upload",
+                media_type="application/json",
+                display_name="repair-source.json",
+                size_bytes=12,
+                sha256=_SOURCE_DIGEST,
+                relative_storage_key=f"repair/{source_id}.json",
+                source="generated",
+            ),
+            Artifact(
+                id=diagnostic_id,
+                project_id=project.id,
+                conversation_id=conversation.id,
+                kind="upload",
+                media_type="application/json",
+                display_name=f"python-report-{origin.id}.json",
+                size_bytes=24,
+                sha256=_DIAGNOSTIC_DIGEST,
+                relative_storage_key=f"repair/{diagnostic_id}.json",
+                source="generated",
+                status="ready",
+            ),
+        ]
+    )
+    db.flush()
+    finished = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    operation = ToolOperation(
+        run_id=origin.id,
+        project_id=project.id,
+        conversation_id=conversation.id,
+        principal_id=user.id,
+        logical_call_id="call-settled",
+        capability_id="python_execute",
+        capability_version="1.0.0",
+        manifest_digest="a" * 64,
+        arguments_json="{}",
+        arguments_digest="b" * 64,
+        request_digest="c" * 64,
+        configuration_revision="d" * 64,
+        execution_bundle_digest="e" * 64,
+        status="failed",
+        input_artifact_refs=json.dumps(
+            [
+                {
+                    "id": str(source_id),
+                    "sha256": _SOURCE_DIGEST,
+                    "size_bytes": 12,
+                    "media_type": "application/json",
+                }
+            ]
+        ),
+        output_artifact_ids="[]",
+    )
+    db.add(operation)
+    db.flush()
+    report = FailedPythonReportV1(
+        schema_version=1,
+        operation_id=operation.id,
+        run_id=origin.id,
+        task_id=task.id,
+        step_id="s1",
+        attempt=1,
+        outcome="python_exception",
+        error_code="python_exception",
+        completion_observed=True,
+        exit_code=2,
+        source_artifact_id=source_id,
+        source_digest=_SOURCE_DIGEST,
+        exception_type="ValueError",
+        exception_message="bad value",
+        diagnostic_artifact_id=diagnostic_id,
+        diagnostic_digest=_DIAGNOSTIC_DIGEST,
+        report_digest=_DIAGNOSTIC_DIGEST,
+        evidence_refs=(f"artifact:{diagnostic_id}:{_DIAGNOSTIC_DIGEST}",),
+    )
+    operation.error_code = "python_exception"
+    operation.result_json = report.model_dump_json()
+    db.add(
+        TaskStepAttempt(
+            task_id=task.id,
+            run_id=origin.id,
+            plan_revision=1,
+            step_id="s1",
+            ordinal=1,
+            graph_version=6,
+            cycle_id=cycle.id,
+            cycle_ordinal=cycle.ordinal,
+            status="failed",
+            operation_id=operation.id,
+            diagnostic_artifact_id=diagnostic_id,
+            diagnostic_digest=_DIAGNOSTIC_DIGEST,
+            input_digest=_SOURCE_DIGEST,
+            result_digest=_ATTEMPT_RESULT_DIGEST,
+            evidence_json=json.dumps(
+                [f"artifact:{diagnostic_id}:{_DIAGNOSTIC_DIGEST}"]
+            ),
+            created_at=finished - timedelta(seconds=30),
+            finished_at=finished,
+        )
+    )
+    db.flush()
+    if private:
+        db.add(
+            SessionCheckpointReceipt(
+                session_id=session.id,
+                checkpoint_id=RECEIPT_MARK,
+                write_digest=_RECEIPT_WRITE_DIGEST,
+                checkpoint_digest=_RECEIPT_CHECKPOINT_DIGEST,
+            )
+        )
+        db.flush()
+        decision = TaskDecisionRecord(
+            task_id=task.id,
+            run_id=origin.id,
+            request_id=uuid.uuid4(),
+            kind="execution_continuation",
+            plan_revision=1,
+            expected_digest="e" * 64,
+            state="confirmed",
+            schema_version=2,
+            expires_at=datetime(2026, 12, 20, tzinfo=UTC),
+            request_json=json.dumps(
+                {"schema_version": 2, "marker": REQUEST_MARK, "envelope": ENVELOPE_MARK}
+            ),
+        )
+        db.add(decision)
+        db.flush()
+        db.add(
+            TaskGrantRecord(
+                task_id=task.id,
+                origin_run_id=origin.id,
+                decision_id=decision.id,
+                kind="execution_continuation",
+                increments_json=json.dumps({"model_turns": 128}, sort_keys=True),
+                allowance_revision=1,
+                state="consumed",
+            )
+        )
+        db.flush()
+    claim = Claim(
+        run_id=origin.id,
+        fence=1,
+        lease_until=lease,
+        worker_id=worker,
+        user_id=user.id,
+    )
+    invocation = SimpleNamespace(
+        claim=claim,
+        session_factory=TestSessionLocal,
+        task_context=SimpleNamespace(task_id=task.id),
+    )
+    published = PublishedToolResult(
+        operation_id=operation.id,
+        status="failed",
+        result=report.model_dump(mode="json"),
+        error=ToolFailure(
+            code="python_exception",
+            message="the step's python run raised",
+        ),
+    )
+    db.commit()
+    return {
+        "task": task,
+        "conversation": conversation,
+        "session": session,
+        "claim": claim,
+        "invocation": invocation,
+        "published": published,
+        "worker_id": worker,
+        "accepted_head_id": str(accepted_head),
+        "receipt_write_digest": _RECEIPT_WRITE_DIGEST,
+        "receipt_checkpoint_digest": _RECEIPT_CHECKPOINT_DIGEST,
+    }
+
+
+def test_exhausted_repair_cycle_emits_exactly_one_public_event():
+    """P9: the graph's OWN exhaustion determination - a settled failure whose
+    ACTIVE cycle already carries its pinned ``total_attempts`` - stops the
+    lane AND mints one public moment, through the maintained emission door."""
+    from src.openship.runs.task_graph import _settled_failure_repair
+
+    with TestSessionLocal() as db:
+        seeded = _repair_exhaustion_lane(db, total_attempts=1)
+        route = _settled_failure_repair(seeded["invocation"], seeded["published"])
+        assert route is not None
+        assert route["stopped"] == "allowance_exhausted"
+        assert route["next_action"] == "stop"
+        events = (
+            db.query(Event)
+            .filter_by(conversation_id=seeded["conversation"].id)
+            .filter(Event.type == "task.repair_exhausted")
+            .all()
+        )
+        assert len(events) == 1
+
+
+def test_crash_replay_of_the_exhaustion_route_lands_one_event():
+    """P9 exactly-once: replaying the route for the same settled failure (the
+    worker crashed and the graph re-ran it) converges on exactly one row for
+    that (conversation, run) - never a second public moment."""
+    from src.openship.runs.task_graph import _settled_failure_repair
+
+    with TestSessionLocal() as db:
+        seeded = _repair_exhaustion_lane(db, total_attempts=1)
+        for _replay in range(3):
+            route = _settled_failure_repair(seeded["invocation"], seeded["published"])
+            assert route is not None
+            assert route["stopped"] == "allowance_exhausted"
+        events = (
+            db.query(Event)
+            .filter_by(
+                conversation_id=seeded["conversation"].id,
+                run_id=seeded["claim"].run_id,
+            )
+            .filter(Event.type == "task.repair_exhausted")
+            .all()
+        )
+        assert len(events) == 1
+
+
+@pytest.mark.parametrize("total_attempts", [2, 3])
+def test_repair_still_admissible_mints_no_exhaustion_event(total_attempts):
+    """P9 zero: a settled failure inside a cycle that can still run another
+    attempt routes to that repair and mints nothing - the exhaustion moment
+    belongs to the cycle bound, not to every settled failure."""
+    from src.openship.runs.task_graph import _settled_failure_repair
+
+    with TestSessionLocal() as db:
+        seeded = _repair_exhaustion_lane(db, total_attempts=total_attempts)
+        route = _settled_failure_repair(seeded["invocation"], seeded["published"])
+        assert route is not None
+        assert route["next_action"] == "repair"
+        assert (
+            db.query(Event)
+            .filter_by(
+                conversation_id=seeded["conversation"].id,
+                type="task.repair_exhausted",
+            )
+            .count()
+            == 0
+        )
+
+
+def test_allowance_refusal_routes_mint_no_exhaustion_event():
+    """P9 zero on the refusal paths that report the SAME stop word as the
+    cycle bound: the read-only admission ask and the ``select_repair``
+    disposition refusal mint nothing at all, and the ledger stays untouched
+    (reading an allowance charges nothing)."""
+    from src.openship.runs.task_graph import _settled_failure_repair
+
+    with TestSessionLocal() as db:
+        seeded = _repair_exhaustion_lane(
+            db,
+            total_attempts=2,
+            consumed={"tool_calls": BASE_ALLOWANCE["tool_calls"]},
+        )
+        admission = assess_work_admission(
+            db,
+            claim=seeded["claim"],
+            task_id=seeded["task"].id,
+            charge=WorkCharge(model_turns=1, tool_calls=1),
+        )
+        # The read reached the ledger's first-use door, so the lane ends the
+        # transaction it opened before any further session reads it - the same
+        # lane discipline the v6 allowance tests keep after a ledger read.
+        db.commit()
+        assert not admission.allowed
+        assert admission.blocker == "task"
+        assert admission.dimension == "tool_calls"
+        route = _settled_failure_repair(seeded["invocation"], seeded["published"])
+        assert route is not None
+        assert route["stopped"] == "allowance_exhausted"
+        assert (
+            db.query(Event)
+            .filter_by(
+                conversation_id=seeded["conversation"].id,
+                type="task.repair_exhausted",
+            )
+            .count()
+            == 0
+        )
+        row = db.get(TaskAllowanceRecord, seeded["task"].id)
+        assert json.loads(row.consumed_json) == {
+            "tool_calls": BASE_ALLOWANCE["tool_calls"]
+        }
+        assert row.revision == 1
+
+
+def test_lane_without_a_projectable_summary_mints_no_payload():
+    """The emitter's boundary, pinned honestly: durable rows the public v6
+    projection cannot read (the bounded-repair lanes' v5-shaped plan row)
+    mint NO event - the stop still owns its words, but no payload is invented
+    and the graph never crashes over this read."""
+    from src.openship.runs.task_graph import _settled_failure_repair
+
+    with TestSessionLocal() as db:
+        seeded = _repair_exhaustion_lane(db, total_attempts=1, plan="v5")
+        route = _settled_failure_repair(seeded["invocation"], seeded["published"])
+        assert route is not None
+        assert route["stopped"] == "allowance_exhausted"
+        assert (
+            db.query(Event)
+            .filter_by(
+                conversation_id=seeded["conversation"].id,
+                type="task.repair_exhausted",
+            )
+            .count()
+            == 0
+        )
+
+
+def test_exhaustion_envelope_carries_only_the_public_projection():
+    """P10: the emitted envelope is exactly the shared public task summary -
+    emit-time and reload agree - and none of the private session state seeded
+    beside it (accepted checkpoint identity, owner fence, checkpoint receipts,
+    grant request envelopes) crosses into it.
+    """
+    from src.openship.runs.task_graph import _settled_failure_repair
+
+    with TestSessionLocal() as db:
+        seeded = _repair_exhaustion_lane(db, total_attempts=1)
+        _settled_failure_repair(seeded["invocation"], seeded["published"])
+        row = (
+            db.query(Event)
+            .filter_by(
+                conversation_id=seeded["conversation"].id,
+                type="task.repair_exhausted",
+            )
+            .one()
+        )
+        summary = project_task_summary_v2(db, task_id=seeded["task"].id)
+        assert json.loads(row.payload) == {
+            "schema_version": 2,
+            "task": json.loads(summary.model_dump_json()),
+        }
+        payload = row.payload
+        for marker in (
+            ENVELOPE_MARK,
+            REQUEST_MARK,
+            CHECKPOINT_MARK,
+            RECEIPT_MARK,
+            POISON_MARK,
+            seeded["accepted_head_id"],
+            seeded["receipt_write_digest"],
+            seeded["receipt_checkpoint_digest"],
+            seeded["worker_id"],
+        ):
+            assert marker not in payload
+        for field in (
+            "accepted_head_id",
+            "accepted_checkpoint_id",
+            "accepted_checkpoint_digest",
+            "owner_fence",
+            "owner_run_id",
+            "checkpoint_receipt",
+            "increments",
+            "request_json",
+            "continuation",
+            "secret",
+            "credential",
+        ):
+            assert f'"{field}' not in payload

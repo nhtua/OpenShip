@@ -19,9 +19,13 @@ Projection decisions, pinned by ``tests/test_planning_v2_public_api.py``:
   both already-public link references.
 * ``verified_outputs`` come only from the durable ``verified_outputs_json``
   written by the maintained verification writers.
-* ``hard_cap`` reports the effective limit while no durable hard-cap carrier
-  exists (the pinned M4 carrier is Task 18 material); grants raise the
-  effective limit per the maintained grant-aware rule.
+* ``hard_cap`` reports the DURABLE carried cap: the versioned key inside
+  ``task_allowances.base_json`` written by the maintained first-use door
+  (M4 landed by Task 18F - no new column, Alembic head stays ``planning046``),
+  read through the ledger's own accessor. A dimension the carrier does not
+  name keeps the documented equality stand-in, so pre-carrier rows stay
+  byte-compatible; grants raise ``effective_limit`` only, never the carried
+  cap.
 """
 
 from __future__ import annotations
@@ -71,7 +75,7 @@ def project_task_summary_v2(db: Session, *, task_id: UUID) -> TaskSummaryV2 | No
     never implies a verified task, and counts come from the committed ledger
     rows only (plan current revision, step attempts, repair cycles).
     """
-    from .allowances import DIMENSIONS, TaskAllowanceRecord
+    from .allowances import DIMENSIONS, TaskAllowanceRecord, carried_hard_caps
     from .models import (
         TaskDecisionRecord,
         TaskGrantRecord,
@@ -168,17 +172,28 @@ def project_task_summary_v2(db: Session, *, task_id: UUID) -> TaskSummaryV2 | No
             for dimension, amount in increments.items():
                 granted[dimension] = granted.get(dimension, 0) + amount
         count = int(allowance_row.count)
-        allowance_lines = tuple(
-            AllowanceLine(
-                dimension=dimension,
-                consumed=consumed.get(dimension, 0),
-                reserved=reserved.get(dimension, 0),
-                effective_limit=base.get(dimension, 0) * count
-                + granted.get(dimension, 0),
-                hard_cap=base.get(dimension, 0) * count + granted.get(dimension, 0),
+        # M4 (Task 18F, landed with the pin flip in ``tests/``): ``hard_cap`` is
+        # the DURABLE carried cap - the versioned key inside this same column,
+        # read through the ledger's own accessor, so a grant can only ever raise
+        # ``effective_limit``. A dimension the carrier does not name (a row
+        # written before the carrier existed, or a partial carry) has no durable
+        # cap to report and keeps the documented equality stand-in: this read is
+        # read-only and byte-compatible, so the stand-in stays honestly labelled
+        # rather than dressed up as a pinned ceiling.
+        carried = carried_hard_caps(allowance_row)
+        lines: list[AllowanceLine] = []
+        for dimension in DIMENSIONS:
+            effective = base.get(dimension, 0) * count + granted.get(dimension, 0)
+            lines.append(
+                AllowanceLine(
+                    dimension=dimension,
+                    consumed=consumed.get(dimension, 0),
+                    reserved=reserved.get(dimension, 0),
+                    effective_limit=effective,
+                    hard_cap=carried.get(dimension, effective),
+                )
             )
-            for dimension in DIMENSIONS
-        )
+        allowance_lines = tuple(lines)
 
     # 17A-3 (O5 carried seam): the pending-decision read tolerates the
     # ledger's multiplicity instead of trusting singularity - a singular

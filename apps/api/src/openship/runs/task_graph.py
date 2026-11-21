@@ -49,10 +49,13 @@ from ..capabilities.policy import (
     read_effective_tool_policy,
 )
 from ..chat.models import Message
+from ..events.schemas import TaskRepairExhaustedEvent
+from ..events.service import append_schema2_event
 from ..execution.python_publication import decode_python_report
 from ..providers.contracts import ChatMessage, ModelRequest
 from ..providers.errors import SAFE_MESSAGES, ProviderError
 from ..providers.runner import run_model_turn
+from ..runs.models import Event
 from ..runs.service import parse_run_model_config
 from ..runs.tasks.allowances import (
     WorkCharge,
@@ -119,6 +122,7 @@ from ..runs.tasks.v6_contracts import (
     TaskProgressV2,
     completion_stop_v6,
 )
+from ..runs.tasks.v6_projections import project_task_summary_v2
 from ..runs.tasks.v6_state import record_v6_step_verification
 from ..runs.tasks.v6_verification import verify_step_v6
 from ..runs.tasks.verification import _stored_bytes, verify_step
@@ -606,6 +610,64 @@ def _bound_step(
     return None
 
 
+def _emit_repair_exhausted(invocation, task_id: uuid.UUID) -> None:
+    """Mint ONE public ``task.repair_exhausted`` moment in its own transaction.
+
+    M4's emitter (the 17A-1 gap closed at Task 18's close): the moment it
+    describes is the cycle-terminal exhaustion determination in the route below
+    - the repair cycle ran out under the ``total_attempts`` pinned on its own
+    row - and nothing else. It owns a short transaction because the route's
+    read pass never commits: an event written there would roll back with the
+    read-only session.
+
+    Exactly-once is the ledger's, not an in-memory flag: the row is keyed by
+    (conversation, run), so a route that crashed after the write and replayed
+    lands ONE row, and a later exhaustion for the SAME (conversation, run) adds
+    none - its payload is the same public summary and any work after the
+    decision happens in a successor run that carries its own run_id. The
+    envelope is the ONE shared public projection of the durable state at emit
+    time (17A's authority: accepted checkpoint identity, owner fences,
+    checkpoint receipts and grant envelopes never cross into it), and a task
+    whose durable rows project no public v6 summary emits nothing rather than
+    inventing a payload or crashing the graph.
+    """
+    with invocation.session_factory() as db:
+        task = db.get(TaskRecord, task_id)
+        if task is None:
+            return
+        landed = (
+            db.query(Event)
+            .filter(
+                Event.conversation_id == task.conversation_id,
+                Event.type == "task.repair_exhausted",
+                Event.run_id == invocation.claim.run_id,
+            )
+            .count()
+        )
+        if landed == 0:
+            try:
+                summary = project_task_summary_v2(db, task_id=task_id)
+            except (TypeError, ValueError, ValidationError):
+                # The durable rows behind this lane cannot project a public v6
+                # summary (a foreign or v5-shaped plan row, as the bounded-repair
+                # lanes seed). The moment still stops the lane, but no payload is
+                # invented for it and the graph never crashes over this read.
+                summary = None
+            if summary is not None:
+                append_schema2_event(
+                    db,
+                    conversation_id=task.conversation_id,
+                    run_id=invocation.claim.run_id,
+                    event_type="task.repair_exhausted",
+                    envelope=TaskRepairExhaustedEvent(
+                        schema_version=2,
+                        task=summary,
+                    ),
+                    actor_id=task.initiator_id,
+                )
+        db.commit()
+
+
 def _settled_failure_repair(invocation, published) -> dict | None:
     """Route one settled v6 failure through 14A's decision machinery.
 
@@ -804,6 +866,13 @@ def _settled_failure_repair(invocation, published) -> dict | None:
             total_attempts=active_cycle.total_attempts,
         )
         if exhausted is not None:
+            # The cycle-terminal stop is a moment the lane's reader must see, so
+            # it mints exactly one public event here - in its own transaction,
+            # keyed by (conversation, run) - and only here: the repeated-
+            # fingerprint stop above and the ``select_repair`` disposition
+            # refusal below share the ``allowance_exhausted`` stop word but are
+            # ledger and refusal paths that own no such moment.
+            _emit_repair_exhausted(invocation, task.id)
             return {
                 "stopped": "allowance_exhausted",
                 "next_action": "stop",

@@ -48,6 +48,13 @@ DIMENSIONS = (
     "output_tokens",
     "active_ms",
 )
+#: M4's durable hard-cap carrier: ONE versioned key inside the allowance
+#: record's ``base_json`` (the pinned caps need no new column and no new
+#: Alembic revision - head stays ``planning046``). The name can never collide
+#: with a dimension, so a consumer that only reads dimension-keyed totals
+#: never mistakes it for work, and the readers below validate it as ledger
+#: data. The version suffix is the carrier's own contract version.
+HARD_CAP_CARRIER_KEY = "_hard_cap_v1"
 
 
 @dataclass(frozen=True)
@@ -106,7 +113,11 @@ class WorkReservation:
 
 class TaskAllowanceRecord(Base):
     __tablename__ = "task_allowances"
-    task_id = Column(UUID(as_uuid=True), ForeignKey("task_records.id", ondelete="CASCADE"), primary_key=True)
+    task_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("task_records.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
     base_json = Column(Text, nullable=False)
     consumed_json = Column(Text, nullable=False, server_default="{}")
     reserved_json = Column(Text, nullable=False, server_default="{}")
@@ -142,22 +153,37 @@ class TaskAllowanceRecord(Base):
 class TaskWorkReservation(Base):
     __tablename__ = "task_work_reservations"
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    task_id = Column(UUID(as_uuid=True), ForeignKey("task_allowances.task_id", ondelete="CASCADE"), nullable=False)
-    run_id = Column(UUID(as_uuid=True), ForeignKey("runs.id", ondelete="CASCADE"), nullable=False)
+    task_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("task_allowances.task_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id = Column(
+        UUID(as_uuid=True), ForeignKey("runs.id", ondelete="CASCADE"), nullable=False
+    )
     reservation_key = Column(String(192), nullable=False)
     charge_json = Column(Text, nullable=False)
-    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
     __table_args__ = (
         UniqueConstraint(
-            "task_id", "run_id", "reservation_key",
+            "task_id",
+            "run_id",
+            "reservation_key",
             name="uq_task_work_reservation_run_key",
         ),
     )
 
 
-def evaluate_allowance(snapshot: AllowanceSnapshot, charge: WorkCharge) -> AllowanceAdmission:
+def evaluate_allowance(
+    snapshot: AllowanceSnapshot, charge: WorkCharge
+) -> AllowanceAdmission:
     values = charge.values()
-    if type(snapshot.count) is not int or not 1 <= snapshot.count <= MAX_ALLOWANCE_COUNT:
+    if (
+        type(snapshot.count) is not int
+        or not 1 <= snapshot.count <= MAX_ALLOWANCE_COUNT
+    ):
         raise ValueError("allowance count is outside database bounds")
     if (
         type(snapshot.revision) is not int
@@ -197,9 +223,8 @@ def evaluate_allowance(snapshot: AllowanceSnapshot, charge: WorkCharge) -> Allow
             return AllowanceAdmission(False, "hard", dimension)
     for dimension, amount in values.items():
         task_limit = base_values[dimension] * snapshot.count
-        task_used = (
-            snapshot.consumed.get(dimension, 0)
-            + snapshot.reserved.get(dimension, 0)
+        task_used = snapshot.consumed.get(dimension, 0) + snapshot.reserved.get(
+            dimension, 0
         )
         if task_used + amount > task_limit:
             return AllowanceAdmission(False, "task", dimension)
@@ -207,10 +232,9 @@ def evaluate_allowance(snapshot: AllowanceSnapshot, charge: WorkCharge) -> Allow
         episode_limit = snapshot.episode_limits.get(dimension)
         if episode_limit is None:
             continue
-        episode_used = (
-            snapshot.episode_used.get(dimension, 0)
-            + snapshot.episode_reserved.get(dimension, 0)
-        )
+        episode_used = snapshot.episode_used.get(
+            dimension, 0
+        ) + snapshot.episode_reserved.get(dimension, 0)
         if episode_used + amount > episode_limit:
             return AllowanceAdmission(False, "episode", dimension)
     return AllowanceAdmission(True)
@@ -223,8 +247,56 @@ def _json(value: str | None) -> dict:
     return result
 
 
+def _hard_cap_carrier(payload: dict) -> dict[str, int]:
+    """Validate and return the versioned hard-cap key one base column carries.
+
+    M4 (Task 18F): the durable hard caps ride INSIDE ``task_allowances.base_json``
+    as ONE versioned key, so Alembic head stays ``planning046`` - no new column
+    and no new revision carries them. The carrier is ledger data, so a value
+    that is not a dimension-to-non-negative-integer map fails closed with the
+    ledger's own :exc:`ValueError` family rather than being ignored, and an
+    absent key honestly means "no durable cap pinned for any dimension" (the
+    projection keeps its documented equality stand-in for those rows).
+    """
+    carried = payload.get(HARD_CAP_CARRIER_KEY, {})
+    if not isinstance(carried, dict):
+        raise ValueError("persisted hard-cap carrier is corrupt")  # noqa: TRY004
+    caps: dict[str, int] = {}
+    for dimension, amount in carried.items():
+        if (
+            dimension not in DIMENSIONS
+            or type(amount) is not int
+            or not 0 <= amount <= MAX_DB_INTEGER
+        ):
+            raise ValueError(f"persisted hard-cap carrier for {dimension} is invalid")
+        caps[dimension] = amount
+    return caps
+
+
+def carried_hard_caps(row: TaskAllowanceRecord) -> dict[str, int]:
+    """The durable hard caps one ledger row pins, dimension by dimension.
+
+    Only pinned dimensions appear: a row that predates the carrier, or a
+    dimension the carrier does not name, has NO durable cap, and callers say
+    so instead of inventing one. Grants are never part of this map - they raise
+    the effective allowance through their own rows, never the pinned cap.
+    """
+    return _hard_cap_carrier(_json(row.base_json))
+
+
 def _base_from_json(value: str) -> TaskBaseAllowance:
-    data = _json(value)
+    """The pinned base, with the versioned hard-cap carrier validated beside it.
+
+    The carrier shares this column, so it is validated here (corrupt ledger
+    data refuses with the ledger's own family) and left OUT of the base map:
+    the six-dimension base - the value the next charge is evaluated against -
+    stays exactly as it was before the carrier landed.
+    """
+    payload = _json(value)
+    _hard_cap_carrier(payload)
+    data = {
+        key: amount for key, amount in payload.items() if key != HARD_CAP_CARRIER_KEY
+    }
     if set(data) != set(DIMENSIONS):
         raise ValueError("persisted base allowance is incomplete")
     for dimension, amount in data.items():
@@ -285,7 +357,14 @@ def allowance_row(db: Session, task_id: uuid.UUID) -> TaskAllowanceRecord:
     base = TaskBaseAllowance()
     values = {
         "task_id": task_id,
-        "base_json": json.dumps(base.__dict__, sort_keys=True),
+        # M4's durable carrier: the caps are pinned at first use BESIDE the
+        # base, inside this one column, so the ledger can never lose them to
+        # an installation's current configuration. Grants move only the
+        # effective allowance, so nothing rewrites this key afterwards.
+        "base_json": json.dumps(
+            {**base.__dict__, HARD_CAP_CARRIER_KEY: dict(base.__dict__)},
+            sort_keys=True,
+        ),
     }
     dialect = db.get_bind().dialect.name
     if dialect == "postgresql":
@@ -352,7 +431,9 @@ def _episode_reservations(
     return used
 
 
-def allowance_snapshot(db: Session, *, task_id: uuid.UUID, run: Run) -> AllowanceSnapshot:
+def allowance_snapshot(
+    db: Session, *, task_id: uuid.UUID, run: Run
+) -> AllowanceSnapshot:
     """The durable ledger as one read-back snapshot: settled, reserved, limits."""
     row = allowance_row(db, task_id)
     return AllowanceSnapshot(
@@ -362,9 +443,7 @@ def allowance_snapshot(db: Session, *, task_id: uuid.UUID, run: Run) -> Allowanc
         count=int(row.count),
         episode_limits=_episode_limits(run),
         episode_used=run_consumed(_json(row.usage_json), run.id),
-        episode_reserved=_episode_reservations(
-            db, task_id=task_id, run_id=run.id
-        ),
+        episode_reserved=_episode_reservations(db, task_id=task_id, run_id=run.id),
     )
 
 
@@ -385,9 +464,7 @@ def assess_work_admission(
     task = task_for_run(db, run.id)
     if run.graph_version != 6 or task is None or task.id != task_id:
         raise ValueError("task allowance is unavailable for this run")
-    return evaluate_allowance(
-        allowance_snapshot(db, task_id=task_id, run=run), charge
-    )
+    return evaluate_allowance(allowance_snapshot(db, task_id=task_id, run=run), charge)
 
 
 def reserve_task_work(
@@ -411,9 +488,11 @@ def reserve_task_work(
         raise ValueError(
             "continuation grant authority is not integrated; allowance count must remain one"
         )
-    existing = db.query(TaskWorkReservation).filter_by(
-        task_id=task_id, run_id=run.id, reservation_key=reservation_key
-    ).one_or_none()
+    existing = (
+        db.query(TaskWorkReservation)
+        .filter_by(task_id=task_id, run_id=run.id, reservation_key=reservation_key)
+        .one_or_none()
+    )
     if existing is not None:
         if _json(existing.charge_json) != values:
             raise ValueError("reservation key was reused with a different charge")
@@ -425,13 +504,13 @@ def reserve_task_work(
         count=int(row.count),
         episode_limits=_episode_limits(run),
         episode_used=run_consumed(_json(row.usage_json), run.id),
-        episode_reserved=_episode_reservations(
-            db, task_id=task_id, run_id=run.id
-        ),
+        episode_reserved=_episode_reservations(db, task_id=task_id, run_id=run.id),
     )
     admission = evaluate_allowance(snapshot, charge)
     if not admission.allowed:
-        raise ValueError(f"{admission.blocker}_allowance_exhausted:{admission.dimension}")
+        raise ValueError(
+            f"{admission.blocker}_allowance_exhausted:{admission.dimension}"
+        )
     reserved = _json(row.reserved_json)
     for dimension, amount in values.items():
         reserved[dimension] = reserved.get(dimension, 0) + amount
@@ -575,7 +654,9 @@ def settle_dispatch_reservations(
     return released
 
 
-def active_deadline(now: datetime, *, active_ms: int, base_active_ms: int = 24 * 60 * 60 * 1000) -> datetime:
+def active_deadline(
+    now: datetime, *, active_ms: int, base_active_ms: int = 24 * 60 * 60 * 1000
+) -> datetime:
     """Return a fresh interval deadline from remaining active allowance."""
     if (
         type(active_ms) is not int

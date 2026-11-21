@@ -1,0 +1,229 @@
+---
+type: runbook
+summary: Roll out and roll back planning v2 sessions safely, retain session data, audit restores, and respect the bootstrap idle boundary.
+date: 2026-11-21
+status: current
+---
+
+# Planning v2 conversation sessions
+
+Planning v2 keeps a conversation's task work in durable session state: the
+conversation session rows (`conversation_sessions`, `session_entries`,
+`session_checkpoint_receipts`, `session_stage_records`), the LangGraph
+checkpoint thread, the artifact backup, and the v6 task ledger
+(`task_records`, `task_plans`, `task_step_attempts`, `task_allowances`,
+`task_grants`, `task_decisions`, `task_input_bindings`, `task_repair_cycles`,
+`task_run_bindings`). This runbook covers moving an installation onto that
+state, moving it back, keeping the state alive, and what to do when a restore
+does not line up.
+
+## Rollout
+
+The durable schema and readers are already at Alembic head `planning046`;
+enabling planning v2 is a separate decision from having the state.
+
+1. **Upgrade the data.** Run the migration chain through head
+   `inbox038 → planning046`. The chain is safe to re-run on a populated
+   deployment: the revision files are byte-untouched and the rollout adds no
+   new revision (the whole v6 surface already exists at head, including the
+   hard-cap carrier below). Nothing in the chain rewrites an existing v6 row.
+2. **Leave the gate off until you want v6 work.** The source gate is
+   `planning_v2_enabled: bool = False` in `src/openship/config.py`. It is
+   never flipped in the source tree; tests monkeypatch it only. With the gate
+   off the end-to-end refusal chain holds on both dialects:
+   * `resolve_graph("chat", 6, None)` raises
+     `UnsupportedGraphVersion("planning v2 is disabled")` at
+     `runs/dispatch.py` before any dispatch, so a pinned v6 run can never run.
+   * `promote_next_message` (`runs/inbox/promotion.py`) takes the ELSE legacy
+     branch: a promoted queued turn lands as a legacy run
+     (`graph_version 1`, `submit_turn` default), never the v6
+     `admit_session_input` branch, and no v6-era table moves.
+   * The remaining doors (`execution/admission.py`, `runs/tasks/inputs.py`,
+     `sandboxes/tool.py`) refuse the same way while the source gate is off.
+
+   Read side stays open: existing v6 rows remain readable with the gate off,
+   so a rollout is not a rewrite of what you already have.
+3. **Only then consider the gate.** Enabling v6 work is an operator
+   decision; nothing in this branch does it, and no code path infers it from
+   configuration or data shape.
+
+## Rollback
+
+Rollback means: stop planning v2 work while keeping the conversation usable.
+
+* **Gate off first.** With the gate off, existing v6 sessions stay readable,
+  new promotion takes the legacy branch, and any pinned v6 run is refused
+  before dispatch (see the rollout chain above). This is the reversible move.
+* **A downgrade that would drop v6 rows refuses.** Do not "roll back" by
+  running an Alembic downgrade while v6 rows exist: the downgrade path
+  refuses in that state rather than deleting the session lineage, and the
+  head stays `planning046`. Verify the head and the revision count
+  (46 revisions) after any migration work.
+* **Never hand-delete the session lineage** to roll back. Use the retention
+  semantics below: archive suspends, explicit delete removes, and routine
+  cleanup never touches the protected set.
+
+## Retention: archive suspends, delete removes, cleanup never touches
+
+* **Archiving suspends.** `archive_conversation` (`chat/lifecycle.py`) flips
+  each of the conversation's durable sessions to the maintained status word
+  `archived` (`_suspend_sessions`) and touches nothing else: the head trio
+  (`accepted_head_id`/`accepted_checkpoint_id`/`state_version`), the frontier,
+  the receipts, the entries and every other durable byte stay untouched.
+  Restoring resumes them (`archived` → `idle`, identity untouched).
+* **Explicit delete removes.** `delete_conversation` is the explicit delete
+  policy and removes the lineage in statement order, children before parent:
+  the **RESTRICT** class first — `TaskInputBinding.session_id` is declared
+  `ondelete="RESTRICT"`, so the FK itself refuses a session delete that still
+  has a live input binding (PostgreSQL and SQLite with foreign-key
+  enforcement both raise; without that guard a binding would survive as an
+  orphan pointing at a removed session) — then the **CASCADE** trio
+  (`session_checkpoint_receipts`, `session_entries`,
+  `session_stage_records`) and finally the session rows. The ORM does not run
+  a portable cascade for this door, so the delete is explicit by policy.
+* **Routine cleanup never touches the protected set.** Event and checkpoint
+  retention (`events/retention.py`) prunes terminal runs older than the
+  configured window, but a live durable session keeps its origin run's events
+  forever, and its checkpoint thread is protected too: the two maintained
+  proof lines are the session binding (`Run.session_id`) and the v6 task
+  origin (`TaskRecord.graph_version == 6`). Runs with neither proof line stay
+  prunable. Messages and run summaries are kept until an explicit delete
+  policy says otherwise.
+
+## Restore audit: report, block, rebuild explicitly
+
+A restore is a coordinated copy across three surfaces at once — the
+application rows, the checkpoint thread and the artifact backup — so "it
+worked" is not observable from any one of them. Audit the result instead of
+trusting it (`runs/sessions/restore.py`):
+
+1. **Validate (read-only).** `validate_restored_session(db, *, session_id,
+   artifact_store, checkpointer)` re-reads the head trio, checks the accepted
+   head against `session_checkpoint_receipts`, checks that the claimed
+   checkpoint really exists in the thread, and verifies every ready
+   artifact's bytes in the restore backup. It writes nothing, repairs nothing
+   and never fabricates bytes or thread rows. It returns a frozen
+   `SessionConsistencyReport` whose findings are **four separate report
+   classes**, never collapsed into one another:
+   `missing_artifact_refs` (the backup lost bytes — it names the exact public
+   `ArtifactRef`), `missing_checkpoint_refs` (the thread does not carry the
+   claimed head), `head_receipt_mismatch` (the accepted head names a receipt
+   that disagrees with it), and `frontier_mismatch` (the session frontier
+   drifted from the inbox `input_frontier` authority).
+2. **Then block execution — this is the two-step rule.** Validation only
+   reports; it does not block. The caller must run both blocking steps
+   explicitly, in its own transaction:
+   * `ensure_execution_allowed(report)` raises a coded
+     `RestoreExecutionRefusal` naming the finding class, so the graph runs
+     only past this gate — in particular never on the empty thread a failed
+     restore left.
+   * `block_inconsistent_session(db, *, session_id, report)` suspends the
+     session by setting the maintained `blocked` disposition word plus one
+     `session_stage_records` audit row naming the exact findings, so the
+     maintained admission door (`admit_session_input`, unmodified) refuses
+     the session at its own scope door
+     ("session scope is foreign or archived").
+   A session with receipts but **no** accepted-head claim is not a mismatch:
+   bootstrap legitimately creates headless sessions. A store whose own
+   identity marker fails (`store.verify()` raising) is a coded
+   `RestoreAuditError`, not a missing-bytes report.
+3. **Rebuild is explicit and audited, never automatic.**
+   `rebuild_restored_session(...)` takes an explicit operator authorization,
+   refuses an unauthorized caller with a coded refusal that wrote nothing,
+   and records provenance (who authorized it, why, and exactly what the audit
+   found) as a `restore:reimport` stage row. Nothing in this module ever
+   rebuilds on its own.
+
+The report and both audit payloads carry only public references: no owner run
+or fence token, no receipt digests beyond the public refs, no private
+continuation content.
+
+## Bootstrap: import a legacy conversation only at a provably idle boundary
+
+The bootstrap importer (`runs/sessions/bootstrap.py`) moves a legacy
+conversation's retained messages, compatible complete transcripts and refs
+into the existing `conversation_sessions` surface — revision
+`039_conversation_sessions` shape, no new columns and no new Alembic
+revision — and records provenance plus the input frontier explicitly. It never
+reinterprets history, and it imports exactly once at an idle boundary.
+
+The boundary vocabulary is read from the maintained status words, never
+inferred from liveness or timestamps. Each disqualifier returns its own coded
+refusal (`BootstrapRefusal`) and writes **zero** partial-import rows:
+
+* any legacy run holding the maintained execution slot
+  (`ACTIVE_RUN_STATUSES` from `runs/models.py`) → `legacy_run_active`;
+* `TaskRecord.status == "waiting"` — the maintained projection of a durable
+  wait (approval, configuration, input) on a terminal legacy run;
+* an uncertain state, an open decision, an unpublished outbox row or a pending
+  write — each keys on its maintained word;
+* a conversation that is not an idle legacy boundary stays refused, so import
+  never races an in-flight run.
+
+The import marker is a `bootstrap:legacy-import` stage record, which is also
+the shape the restore audit reads.
+
+## The durable hard cap and the exhaustion moment
+
+Two ledger facts complete the v6 surface:
+
+* **Hard caps are durable.** `task_allowances.base_json` carries ONE
+  versioned key, `_hard_cap_v1`, written by the maintained first-use door
+  (`allowance_row` in `runs/tasks/allowances.py`) beside the six-dimension
+  base. There is no new column and no new Alembic revision: the caps cannot
+  drift into whatever the installation is configured to today. Grants never
+  rewrite that key — a `TaskGrantRecord` raises the **effective** allowance
+  (`effective_limit`), never the carried cap, so the public allowance line can
+  show `effective_limit > hard_cap` on a granted dimension. A row written
+  before the carrier existed, or a dimension the carried map does not name,
+  has no durable cap; the projection reports its documented equality stand-in
+  for those, honestly labelled as not durable. The ledger's authority doors
+  (`allowance_snapshot`, `carried_hard_caps`) fail closed on a carried map
+  that is not a dimension-to-non-negative-integer map, with the ledger's own
+  `ValueError` family.
+* **The exhausted repair cycle announces itself once.** When a repair cycle's
+  pinned `total_attempts` no longer admits another attempt — the
+  cycle-terminal determination inside the settled-failure route in
+  `runs/task_graph.py` — the lane mints exactly one public
+  `task.repair_exhausted` event through the maintained emission door
+  (`append_schema2_event`), keyed by (conversation, run) and written in its
+  own short transaction. A crashed-and-resumed worker lands one row, not two;
+  a later exhaustion for the same (conversation, run) adds none. Refusal
+  paths mint **none**, including the two that share the
+  `allowance_exhausted` stop word — the read-only allowance-admission ask and
+  the `select_repair` disposition refusal — and the repeated-fingerprint
+  bounded stop is reached before the exhaustion determination, so it never
+  emits. The envelope is the single public task summary the shared
+  projection produces at emit time; a lane whose durable rows cannot project
+  a public v6 summary mints no payload rather than inventing one.
+
+## Still open, recorded not invented
+
+* **The `exit` word has no maintained emission door.** The schema-2 event set
+  in `events/schemas.py` carries no operation-event type, and the exit word
+  lives only in the durable envelope at `execution/python_publication.py`. It
+  is recorded explicitly OPEN for the authorization/Task 19 owner; no emitter
+  was invented.
+* **α corrupt-lane divergence.** The event/snapshot read views key
+  *different* records: the skip reads the **run's** `graph_version` word, the
+  task-based reload projects the **task's**. `planning046` pairs every v6
+  member run with a v6 task, so on durable lanes the words agree and the skip
+  drops exactly what the task view projects. They diverge only on a
+  hand-corrupted lane whose run and task bindings disagree, where each view
+  honestly keeps following its own key. No third discriminator was invented.
+* **Public carrier seam for the chat presentation.** The two web display
+  pins (`apps/web/src/components/chat/TaskDecision.vue`) key attempt labels
+  and grant labels on dimension words that are not in the public
+  `DIMENSIONS` set, and the repair-grant label reads granted capacity rather
+  than grant existence. The web fixture re-pin and presentation mount stay
+  OPEN as an integration follow-up; no web file is part of this branch's
+  change.
+* **Corrupt-row read faces.** A corrupt hard-cap carrier is impossible through
+  the maintained doors; if one is persisted out of band, the ledger's
+  `ValueError` family refuses it at the ledger doors and at the projection.
+  The public read faces map the ledger's decision-coded families
+  (`TaskDecisionError` → coded 409), and mapping that corrupt-row
+  `ValueError` at the HTTP faces stays an integration follow-up — no route
+  was invented here.
+* **MIN-5** is documentation only: a duplicated comment and report wording in
+  the graph leg of the stop/expiry test, with no owner.
