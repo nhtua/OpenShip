@@ -92,20 +92,26 @@ Input classes this surface implies that no task names directly — each pinned b
 - [ ] **4. Verify GREEN** credential-free + guards: `test_task_current_lifecycle.py` 15/0, `test_task_decisions_v6.py` 17/0, `test_task_run_bindings.py` 9/0.
 - [ ] **5. Commit** — subject exactly `feat: read session and task summaries on reload surfaces`.
 
-### Task 17A4: MIN-1 + MIN-2 + decision-route regression matrix — close
+### Task 17A4: MIN-1 + MIN-2 + production schema-2 emitters + decision-route regression matrix — close
+
+*(Amended 2026-11-20 per 17A2 Hy4 review Finding 5 — sub-plan-level escalation: the four schema-2
+event TYPES exist as contracts after 17A2, but no production emitter existed; parent §208
+"Add versioned `session.updated`, `task.continuation_requested`, `task.continued`,
+`task.repair_exhausted` events" would go unmet at close. 17A4's owned files contain the maintained
+v6 moments, so emitters land there.)*
 
 **Files:**
 - Modify: `apps/api/src/openship/messaging/delivery.py` (MIN-1 ONLY: task-scoped, coded decision read at :97-102 per D6; rest byte-identical)
-- Modify: `apps/api/src/openship/runs/tasks/continuation.py` (MIN-2 ONLY: `owner_run_id is None → scope_mismatch` guard in `reconcile_wait_to_end`, before ANY write; rest byte-identical — 16C reconciler semantics stay)
+- Modify: `apps/api/src/openship/runs/tasks/continuation.py` (MIN-2 owner guard + REQUIRED emission wiring: `task.continued` + `session.updated` appended via `append_schema2_event` on reconciler cursor-swap SUCCESS inside the swap's own transaction under the SAME authority; `task.continuation_requested` on 16A admission SUCCESS; hunks stay hunk-scoped, 16A/16C/16D semantics byte-conserved, refusal paths stay write-free — no event on refused authority)
 - Modify: `apps/api/src/openship/runs/tasks/routes.py` (decision result replay uses `project_task_summary_v2`; refusal matrix 404/409/410/422 + replay-before-expiry behavior UNCHANGED — regression pins, not re-implementing)
 - Modify: `apps/api/tests/test_planning_v2_public_api.py`
 
-**Interfaces (consumes 17A1–17A3 + Task 16 surfaces):** MIN-1 shape mirrors `continuation.py:445-449` (`.all()` + multiplicity guard → `policy_change_before_claim`; no 7th code). MIN-2 mirrors `continuation.py:273-276`. P6: the v6 decision route pinned matrix (Task 15) + `TaskDecisionResultV2.task` byte-equal to the reload projection.
+**Interfaces (consumes 17A1–17A3 + Task 16 surfaces):** MIN-1 shape mirrors `continuation.py:445-449` (`.all()` + multiplicity guard → `policy_change_before_claim`; no 7th code). MIN-2 mirrors `continuation.py:273-276`. P6: the v6 decision route pinned matrix (Task 15) + `TaskDecisionResultV2.task` byte-equal to the reload projection. **Emitters (parent §208):** three of the four types get production emitters at maintained sites in 17A4-owned files (above); `task.repair_exhausted` has NO maintained site in the touched files (exhaustion lives at the 16B door/allowance ledger) → recorded EXPLICITLY OPEN at close (owner: Task 18 or authorization lanes), never silently dropped. Event rows on refusal paths: ZERO (authority-before-write ordering extends to events).
 
-- [ ] **1. RED** — credential-free: `test_delivery_hook_survives_two_schema_two_rows` (seed a task with a consumed successor decision row + an open row; delivery-hook path no longer raises `MultipleResultsFound`; genuinely ambiguous shape → `policy_change_before_claim` with NOTHING written); `test_wait_to_end_refuses_a_null_owner_authority` (owner_run_id NULL → `scope_mismatch`, zero writes — pin config/head/receipts unchanged); `test_decision_result_task_summary_matches_reload` (route replay result `task` field-equal to `project_task_summary_v2` read later) + refusal-matrix regression legs (404/409/410/422, replay-after-expiry cannot grant twice).
+- [ ] **1. RED** — credential-free: `test_delivery_hook_survives_two_schema_two_rows` (seed a task with a consumed successor decision row + an open row; delivery-hook path no longer raises `MultipleResultsFound`; genuinely ambiguous shape → `policy_change_before_claim` with NOTHING written); `test_wait_to_end_refuses_a_null_owner_authority` (owner_run_id NULL → `scope_mismatch`, zero writes — pin config/head/receipts unchanged); `test_decision_result_task_summary_matches_reload` (route replay result `task` field-equal to `project_task_summary_v2` read later) + refusal-matrix regression legs (404/409/410/422, replay-after-expiry cannot grant twice); `test_v6_moments_emit_schema2_events_on_production_paths` (drive the REAL admission/reconciler functions on a seeded lane: persisted `Event` rows for `task.continuation_requested`/`task.continued`/`session.updated` exist with `schema_version: 2` payload field-equal to `project_*` output; stale/forged-authority lanes persist ZERO event rows).
 - [ ] **2. Verify RED** credential-free (module above).
-- [ ] **3. Implement** MIN-1/MIN-2 + shared-projection call-site swap per interfaces block.
-- [ ] **4. Verify GREEN (full)** credential-free: `test_planning_v2_public_api.py` + guard set (`test_task_decisions_v6.py` 17/0, `test_task_decisions.py` v5 46/0, `test_task_continuation_decisions_models_v6.py`, `test_task_current_lifecycle.py` 15/0, `test_task_run_bindings.py` 9/0, `test_python_repair_loop_v6.py` 14/0, `test_task_allowances_v6.py` 32/0, `test_task_wait_delivery.py` 17/0, journeys 13/0) + `ruff check`/`format --check` on touched files; coordinator re-measures the canonical lane — expect 2,784 + Σ(new credential-free tests) / 2 / 0, floor recorded.
+- [ ] **3. Implement** MIN-1/MIN-2 + shared-projection call-site swap + emitter wiring per interfaces block.
+- [ ] **4. Verify GREEN (full)** credential-free: `test_planning_v2_public_api.py` + guard set (`test_task_decisions_v6.py` 17/0, `test_task_decisions.py` v5 46/0, `test_task_continuation_decisions_models_v6.py`, `test_task_current_lifecycle.py` 15/0, `test_task_run_bindings.py` 9/0, `test_python_repair_loop_v6.py` 14/0, `test_task_allowances_v6.py` 32/0, `test_task_wait_delivery.py` 17/0, journeys 13/0) + `ruff check`/`format --check` on touched files; coordinator re-measures the canonical lane — expect 2,793 + Σ(new credential-free tests) / 2 / 0, floor recorded.
 - [ ] **5. Commit** — subject exactly the parent-mandated `feat: expose durable planning v2 public projections`.
 
 ---
