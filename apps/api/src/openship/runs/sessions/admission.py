@@ -27,33 +27,17 @@ class SessionAdmissionError(RuntimeError):
     """Admission or ownership changed before its transaction could commit."""
 
 
-#: Coded reason the rollout gate read raises while planning v2 is disabled.
-#: The name mirrors the maintained gate semantics: ``execution/admission.py``
-#: refuses v6 tool admission with ``planning_v2_disabled`` and ``dispatch.py``
-#: refuses to resolve a graph-6 chat run. The gate VALUE is only ever READ
-#: here - ``config.py`` keeps ``planning_v2_enabled = False`` in source, and a
-#: test may only ever enable it in memory (18-D1, P6).
-ROLLOUT_GATE_OFF_REASON = "planning v2 rollout gate is off: planning_v2_disabled"
 #: Coded reason for a session the restore audit suspended (18-C's
 #: ``blocked`` disposition word). It keeps the refusal honest: the maintained
 #: scope/archived door below still reports its own reason for every other
 #: disposition word, so a blocked session never borrows the "foreign or
 #: archived" attribution for a decision its restore audit, not scope, made.
+#: The rollout gate itself stays OUTSIDE this module (18-D review, N1):
+#: ``runs/inbox/promotion.py`` already gates before admission, and the
+#: maintained v6 entry points (``execution/admission.py``, ``runs/tasks/inputs.py``,
+#: ``sandboxes/tool.py``, ``dispatch.py``) refuse end-to-end while the source
+#: gate is off, so a gate READ of our own here would be unwired surface.
 RESTORE_BLOCKED_REASON = "session restore audit suspended execution"
-
-
-def _require_planning_v2_rollout() -> None:
-    """GATE READ: refuse v6 session admission while the rollout gate is off.
-
-    The gate value is read, never written (18-D1). While it is off, a v6
-    lineage cannot be opened through the rollout door even by direct call, and
-    nothing is written before the refusal, so a rollback keeps the durable v6
-    rows exactly as they were.
-    """
-    from ...config import settings
-
-    if not settings.planning_v2_enabled:
-        raise SessionAdmissionError(ROLLOUT_GATE_OFF_REASON)
 
 
 def _admitted_v6_loop_limits(effective, resolved, *, deadline_seconds):
@@ -555,33 +539,6 @@ def admit_session_input(
     transport = db.query(MessageTransportState).filter_by(id=1).one()
     enqueue_run(db, run.id, job.dispatch_generation, epoch=transport.transport_epoch)
     return run
-
-
-def admit_v6_session_input(
-    db: Session,
-    *,
-    user_id: UUID,
-    conversation_id: UUID,
-    message_id: UUID,
-    through_sequence: int,
-) -> Run:
-    """Rollout-gated entry to v6 session admission (18-D1, P6).
-
-    The rollout gate is READ here and decides: with ``planning_v2_enabled``
-    off - the source value - v6 admission refuses with its own coded reason
-    BEFORE any row is touched, so a gate-off rollback leaves the durable v6
-    data intact and blocked. With the gate enabled the maintained admission
-    door runs unchanged, so a rolled-out deployment admits through the same
-    transaction, frontiers and fences as before.
-    """
-    _require_planning_v2_rollout()
-    return admit_session_input(
-        db,
-        user_id=user_id,
-        conversation_id=conversation_id,
-        message_id=message_id,
-        through_sequence=through_sequence,
-    )
 
 
 def acquire_session_owner(db: Session, *, claim: Claim) -> SessionOwner:

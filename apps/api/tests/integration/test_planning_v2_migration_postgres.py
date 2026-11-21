@@ -25,9 +25,12 @@ property is proven, not assumed:
   coded path in ``planning046``'s own preflight and no v6 row is lost.
 * gate-off rollback (``planning_v2_enabled`` stays False in source, never
   flipped): the durable v6 rows stay READABLE through the maintained
-  projection (``project_task_summary_v2``) while v6 admission refuses with its
-  own coded reason and writes nothing, and the maintained execution door
-  (``resolve_graph``) refuses to run a graph-6 chat run.
+  projection while the MAINTAINED v6 entry points refuse with their own
+  coded paths - ``resolve_graph`` refuses to resolve a graph-6 chat run
+  (``dispatch.py:66``, 18D review N1) and the inbox promotion door
+  (``runs/inbox/promotion.py:65``) takes the legacy ``submit_turn`` branch,
+  so a promoted queued turn lands as a legacy run (never the v6 admission
+  branch) and no v6 row moves.
 
 Credentials are never written: the PostgreSQL endpoint comes from
 ``TEST_POSTGRES_URL`` in the process environment only, and every lane database
@@ -55,13 +58,13 @@ from src.openship.auth.models import User
 from src.openship.chat.models import Conversation, Message
 from src.openship.config import settings
 from src.openship.runs.dispatch import UnsupportedGraphVersion, resolve_graph
+from src.openship.runs.inbox.models import ConversationInboxEntry
+from src.openship.runs.inbox.promotion import promote_next_message
 from src.openship.runs.models import Run
 from src.openship.runs.sessions.admission import (
     RESTORE_BLOCKED_REASON,
-    ROLLOUT_GATE_OFF_REASON,
     SessionAdmissionError,
     admit_session_input,
-    admit_v6_session_input,
 )
 from src.openship.runs.sessions.models import (
     ConversationSession,
@@ -226,10 +229,11 @@ def pg_fresh_lane(tmp_path_factory):
     finally:
         admin.dispose()
     work = tmp_path_factory.mktemp("planning-v2-migration-fresh")
+    engine = create_engine(lane_url, pool_size=6, max_overflow=2)
     try:
-        yield bounded_lane, lane_url, work
+        yield bounded_lane, lane_url, work, engine
     finally:
-        create_engine(lane_url).dispose()
+        engine.dispose()
         admin = create_engine(service_url).execution_options(
             isolation_level="AUTOCOMMIT"
         )
@@ -259,10 +263,11 @@ def pg_populated_lane(tmp_path_factory):
     finally:
         admin.dispose()
     work = tmp_path_factory.mktemp("planning-v2-migration-populated")
+    engine = create_engine(lane_url, pool_size=6, max_overflow=2)
     try:
-        yield bounded_lane, lane_url, work
+        yield bounded_lane, lane_url, work, engine
     finally:
-        create_engine(lane_url).dispose()
+        engine.dispose()
         admin = create_engine(service_url).execution_options(
             isolation_level="AUTOCOMMIT"
         )
@@ -583,26 +588,75 @@ def _seed_v6_population(db: Session) -> dict:
     return seeded
 
 
+def _promote_queued_turn(db: Session, seeded: dict) -> Run:
+    """Queue one durable turn and let the MAINTAINED promotion door promote it.
+
+    With ``planning_v2_enabled`` False the door at ``runs/inbox/promotion.py:65``
+    (``if settings.planning_v2_enabled:``) must take the ``else`` branch -
+    legacy ``submit_turn`` - so the promoted run is a legacy run (graph_version
+    1, the submit_turn default without a pinned ExecutionConfigV5 snapshot,
+    runs/service.py:1216), never the v6 ``admit_session_input`` branch, and
+    nothing in the v6 surface moves. Calling the real door, not a wrapper, is
+    the pin (18-D review N1: the gate-off half is carried by maintained doors).
+    """
+    client_request_id = uuid_module.uuid4()
+    late = Message(
+        conversation_id=seeded["conversation"],
+        role="user",
+        content="queued turn promoted while the gate is off",
+    )
+    db.add(late)
+    db.flush()
+    db.add(
+        ConversationInboxEntry(
+            conversation_id=seeded["conversation"],
+            message_id=late.id,
+            client_request_id=str(client_request_id),
+            request_digest="f" * 64,
+            sequence=1,
+            disposition="queued",
+            status="queued",
+            request_json=json.dumps(
+                {
+                    "content": "queued turn promoted while the gate is off",
+                    "client_request_id": str(client_request_id),
+                    "provider_profile_id": "primary-fixture",
+                }
+            ),
+        )
+    )
+    db.flush()
+    db.commit()
+    promoted = promote_next_message(db, conversation_id=seeded["conversation"])
+    db.commit()
+    assert promoted is not None, "the queued turn must promote through the door"
+    return promoted
+
+
 def _assert_durable_rows_survive(url: str, rows: dict) -> None:
     """The seeded durable rows are STILL the same rows on the head schema."""
-    with Session(create_engine(url)) as db:
-        legacy_task = db.get(TaskRecord, rows["legacy_task"])
-        assert legacy_task is not None, "the legacy task row was lost"
-        assert (legacy_task.graph_version, legacy_task.status) == (5, "completed")
-        decision = db.get(TaskDecisionRecord, rows["legacy_decision"])
-        assert decision is not None, "the legacy decision row was lost"
-        assert (
-            decision.schema_version,
-            decision.resuming_run_id,
-            decision.kind,
-            decision.expected_digest,
-            decision.plan_revision,
-        ) == (1, None, "plan_confirmation", "a" * 64, 1)
+    engine = create_engine(url)
+    try:
+        with Session(engine) as db:
+            legacy_task = db.get(TaskRecord, rows["legacy_task"])
+            assert legacy_task is not None, "the legacy task row was lost"
+            assert (legacy_task.graph_version, legacy_task.status) == (5, "completed")
+            decision = db.get(TaskDecisionRecord, rows["legacy_decision"])
+            assert decision is not None, "the legacy decision row was lost"
+            assert (
+                decision.schema_version,
+                decision.resuming_run_id,
+                decision.kind,
+                decision.expected_digest,
+                decision.plan_revision,
+            ) == (1, None, "plan_confirmation", "a" * 64, 1)
+    finally:
+        engine.dispose()
 
 
 def test_chain_rerun_fresh_on_postgres(pg_fresh_lane):
     """``inbox038 -> planning046`` applies GREEN on an empty PostgreSQL DB."""
-    bounded_lane, lane_url, work = pg_fresh_lane
+    bounded_lane, lane_url, work, engine = pg_fresh_lane
     seeded = _alembic(work, bounded_lane, "upgrade", SEGMENT_START)
     assert seeded.returncode == 0, seeded.stderr
     assert _stamped(lane_url) == SEGMENT_START
@@ -610,7 +664,7 @@ def test_chain_rerun_fresh_on_postgres(pg_fresh_lane):
     segment = _alembic(work, bounded_lane, "upgrade", "head")
     assert segment.returncode == 0, segment.stderr
     assert _stamped(lane_url) == HEAD_REVISION
-    with create_engine(lane_url).connect() as connection:
+    with engine.connect() as connection:
         for table in V6_TABLES:
             assert connection.execute(
                 text(f"SELECT COUNT(*) FROM {table}")
@@ -619,12 +673,12 @@ def test_chain_rerun_fresh_on_postgres(pg_fresh_lane):
 
 def test_chain_rerun_populated_on_postgres(pg_populated_lane):
     """The segment applies GREEN with v6 rows accumulating on PostgreSQL."""
-    bounded_lane, lane_url, work = pg_populated_lane
+    bounded_lane, lane_url, work, engine = pg_populated_lane
     seeded = _alembic(work, bounded_lane, "upgrade", SEGMENT_START)
     assert seeded.returncode == 0, seeded.stderr
     assert _stamped(lane_url) == SEGMENT_START
     rows: dict = {}
-    with Session(create_engine(lane_url)) as db:
+    with Session(engine) as db:
         _seed_legacy_durable_rows(db, rows)
         db.commit()
     for revision in SEGMENT_STEPS:
@@ -634,7 +688,7 @@ def test_chain_rerun_populated_on_postgres(pg_populated_lane):
         stage = SEED_AFTER.get(revision)
         if stage is None:
             continue
-        with Session(create_engine(lane_url)) as db:
+        with Session(engine) as db:
             {"session": _seed_session_rows, "task": _seed_task_rows,
              "allowance": _seed_allowance_rows, "binding": _seed_binding_rows,
              "decision": _seed_decision_rows}[stage](db, rows)
@@ -744,7 +798,7 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
     status = _git("status", "--porcelain", "--", "apps/api/alembic")
     assert status.returncode == 0 and status.stdout == "", status.stdout
 
-    _, lane_url, work = pg_populated_lane
+    _, lane_url, work, _engine = pg_populated_lane
     heads = _alembic(work, lane_url, "heads")
     assert heads.returncode == 0, heads.stderr
     assert heads.stdout.strip() == "planning046 (head)", heads.stdout
@@ -755,8 +809,8 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
 
 def test_downgrade_with_v6_rows_refuses_on_postgres(pg_populated_lane):
     """``downgrade planning045`` with v6 rows refuses and loses nothing."""
-    bounded_lane, lane_url, work = pg_populated_lane
-    _seed_v6_population_on_pg(bounded_lane, lane_url, work)
+    bounded_lane, lane_url, work, engine = pg_populated_lane
+    _seed_v6_population_on_pg(bounded_lane, lane_url, work, engine)
     before = _row_counts(lane_url)
     refused = _alembic(work, bounded_lane, "downgrade", "planning045")
     assert refused.returncode != 0
@@ -765,14 +819,13 @@ def test_downgrade_with_v6_rows_refuses_on_postgres(pg_populated_lane):
     assert _row_counts(lane_url) == before
 
 
-def _seed_v6_population_on_pg(bounded_lane: str, lane_url: str, work: Path) -> dict:
+def _seed_v6_population_on_pg(bounded_lane: str, lane_url: str, work: Path, engine) -> dict:
     """Bring the PostgreSQL lane to head and seed the v6 durable population."""
     built = _alembic(work, bounded_lane, "upgrade", "head")
     assert built.returncode == 0, built.stderr
     assert _stamped(lane_url) == HEAD_REVISION
-    with Session(create_engine(lane_url)) as db:
-        seeded = _seed_v6_population(db)
-    return seeded
+    with Session(engine) as db:
+        return _seed_v6_population(db)
 
 
 def test_downgrade_with_v6_rows_refuses_on_sqlite(tmp_path):
@@ -790,8 +843,8 @@ def test_downgrade_with_v6_rows_refuses_on_sqlite(tmp_path):
     assert _row_counts(url) == before
 
 
-def test_gate_off_rollout_reads_v6_and_refuses_admission_on_sqlite(tmp_path):
-    """Gate-off rollback: the durable read works, v6 admission refuses."""
+def test_gate_off_rollout_reads_v6_and_pins_maintained_doors_on_sqlite(tmp_path):
+    """Gate-off rollback: durable read works, maintained doors refuse/branch."""
     url = f"sqlite:///{tmp_path / 'rollback.db'}"
     built = _alembic(tmp_path, url, "upgrade", "head")
     assert built.returncode == 0, built.stderr
@@ -823,42 +876,47 @@ def test_gate_off_rollout_reads_v6_and_refuses_admission_on_sqlite(tmp_path):
             == 2
         )
 
-        # REFUSAL HALF: the rollout-gated v6 admission door refuses with its
-        # own coded reason and writes nothing.
-        later = Message(
-            conversation_id=seeded["conversation"],
-            role="user",
-            content="input after a rollback",
-        )
-        db.add(later)
-        db.flush()
-        with pytest.raises(SessionAdmissionError) as refused:
-            admit_v6_session_input(
-                db,
-                user_id=seeded["user"],
-                conversation_id=seeded["conversation"],
-                message_id=later.id,
-                through_sequence=1,
-            )
-        assert refused.value.args == (ROLLOUT_GATE_OFF_REASON,)
-        db.rollback()
-        assert _row_counts(url) == _row_counts(url)
-        with Session(create_engine(url)) as fresh:
-            again = project_task_summary_v2(fresh, task_id=seeded["v6_task"])
-        assert again == summary
+        # REFUSAL HALF: the MAINTAINED v6 entry points refuse end-to-end
+        # while the source gate is off - no wrapper, no invented door.
+        before = _row_counts(url)
+
+        # Door 1: the execution resolver (dispatch.py:66) refuses even to
+        # resolve a graph-6 chat run while the gate is off.
         with pytest.raises(UnsupportedGraphVersion) as blocked:
             resolve_graph("chat", 6, None)
         assert blocked.value.args == ("planning v2 is disabled",)
+        assert _row_counts(url) == before
+
+        # Door 2: inbox promotion (promotion.py:65 `if settings.planning_v2_enabled`)
+        # takes the ELSE branch - legacy submit_turn - never v6 admission,
+        # so the promoted turn lands as a legacy run (graph_version 1: the
+        # submit_turn default without a pinned ExecutionConfigV5 snapshot,
+        # runs/service.py:1216), and no v6 row moves.
+        promoted = _promote_queued_turn(db, seeded)
+        assert promoted.graph_version == 1, "promotion must take the legacy branch"
+        assert promoted.graph_version < 6, "the v6 admission branch never ran"
+        assert _row_counts(url) == before, "the legacy branch moved a v6 row"
+        assert (
+            db.query(ConversationSession)
+            .filter_by(conversation_id=seeded["conversation"])
+            .count()
+            == 1
+        )
+
+        # The durable read survives the gate-off rollout unchanged.
+        with Session(create_engine(url)) as fresh:
+            again = project_task_summary_v2(fresh, task_id=seeded["v6_task"])
+        assert again == summary
 
 
-def test_gate_off_rollout_reads_v6_and_refuses_admission_on_postgres(
+def test_gate_off_rollout_reads_v6_and_pins_maintained_doors_on_postgres(
     pg_populated_lane,
 ):
-    """The same gate-off rollback proof on PostgreSQL."""
-    bounded_lane, lane_url, work = pg_populated_lane
-    _seed_v6_population_on_pg(bounded_lane, lane_url, work)
+    """The same gate-off rollback proof through the same maintained doors on PG."""
+    bounded_lane, lane_url, work, engine = pg_populated_lane
+    seeded = _seed_v6_population_on_pg(bounded_lane, lane_url, work, engine)
     before = _row_counts(lane_url)
-    with Session(create_engine(lane_url)) as db:
+    with Session(engine) as db:
         assert settings.planning_v2_enabled is False
         task_rows = (
             db.query(TaskRecord.id, TaskRecord.status, TaskRecord.graph_version)
@@ -866,91 +924,27 @@ def test_gate_off_rollout_reads_v6_and_refuses_admission_on_postgres(
             .all()
         )
         assert task_rows, "the durable v6 population must stay readable"
-        summary = project_task_summary_v2(db, task_id=task_rows[0][0])
+        summary = project_task_summary_v2(db, task_id=seeded["v6_task"])
         assert summary is not None
         assert summary.disposition == "partial"
         assert summary.allowance_lines
-        session_id = (
-            db.query(ConversationSession.id)
-            .filter(ConversationSession.graph_version == 6)
-            .first()
-        )[0]
         assert (
             db.query(SessionCheckpointReceipt)
-            .filter(SessionCheckpointReceipt.session_id == session_id)
+            .filter(SessionCheckpointReceipt.session_id == seeded["session"])
             .count()
             == 2
         )
-        conversation_id = (
-            db.query(ConversationSession.conversation_id)
-            .filter(ConversationSession.id == session_id)
-            .first()
-        )[0]
-        user_id = (
-            db.query(Conversation.user_id).filter(Conversation.id == conversation_id).first()
-        )[0]
-        late = Message(
-            conversation_id=conversation_id,
-            role="user",
-            content="input while the gate is off",
-        )
-        db.add(late)
-        db.flush()
-        with pytest.raises(SessionAdmissionError) as refused:
-            admit_v6_session_input(
-                db,
-                user_id=user_id,
-                conversation_id=conversation_id,
-                message_id=late.id,
-                through_sequence=1,
-            )
-        assert refused.value.args == (ROLLOUT_GATE_OFF_REASON,)
-        db.rollback()
-    assert _row_counts(lane_url) == before
+
+        # Door 2 on PG: inbox promotion (promotion.py:65) takes the legacy
+        # submit_turn branch while the gate is off; no v6 row moves.
+        promoted = _promote_queued_turn(db, seeded)
+        assert promoted.graph_version == 1, "promotion must take the legacy branch"
+        assert promoted.graph_version < 6, "the v6 admission branch never ran"
+    assert _row_counts(lane_url) == before, "the legacy branch moved a v6 row"
+    # Door 1: the execution resolver refuses graph 6 before dispatch.
     with pytest.raises(UnsupportedGraphVersion) as blocked:
         resolve_graph("chat", 6, None)
     assert blocked.value.args == ("planning v2 is disabled",)
-
-
-def test_rollout_gate_read_admits_when_enabled(monkeypatch, tmp_path):
-    """The gate is a READ: the same door admits once the test enables it."""
-    monkeypatch.setattr(settings, "planning_v2_enabled", True)
-    url = f"sqlite:///{tmp_path / 'rollout.db'}"
-    built = _alembic(tmp_path, url, "upgrade", "head")
-    assert built.returncode == 0, built.stderr
-    with Session(create_engine(url)) as db:
-        user = User(
-            username=f"rollout-{uuid_module.uuid4().hex[:8]}",
-            email=f"rollout-{uuid_module.uuid4().hex[:8]}@example.test",
-            password_hash="seeded",
-        )
-        db.add(user)
-        db.flush()
-        project = Project(owner_user_id=user.id, name="rollout lane")
-        db.add(project)
-        db.flush()
-        conversation = Conversation(user_id=user.id, project_id=project.id, title="rollout")
-        db.add(conversation)
-        db.flush()
-        message = Message(conversation_id=conversation.id, role="user", content="rollout input")
-        db.add(message)
-        db.flush()
-        db.commit()
-        admitted = admit_v6_session_input(
-            db,
-            user_id=user.id,
-            conversation_id=conversation.id,
-            message_id=message.id,
-            through_sequence=1,
-        )
-        db.commit()
-        assert admitted.graph_version == 6
-        assert (
-            db.query(ConversationSession)
-            .filter(ConversationSession.conversation_id == conversation.id)
-            .count()
-            == 1
-        )
 
 
 def test_restore_blocked_disposition_refuses_with_its_own_reason(tmp_path):
