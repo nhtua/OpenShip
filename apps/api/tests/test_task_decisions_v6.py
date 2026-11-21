@@ -1288,11 +1288,19 @@ def test_uncertain_lane_blocks_grants():
         )
 
 
-def test_v6_decision_route_matches_schema_two_and_legacy_stays(client):
+def test_v6_decision_route_matches_schema_two_and_legacy_stays(client, monkeypatch):
     """The v6 route maps refusal codes onto HTTP; the legacy v5 route stays schema-1."""
     from types import SimpleNamespace
 
     from src.openship.auth.routes import require_jwt
+
+    # The route compares the seeded request against the clock it reads, so the
+    # lane pins that clock to the instant the seed names (15B's hygiene class:
+    # a seeded freshness claim has to be true against the code's clock).
+    lane_now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    from tests.conftest import pin_lane_clock
+
+    pin_lane_clock(monkeypatch, lane_now)
 
     def _lane_payload(db, task, request) -> dict:
         origin = db.get(Run, task.run_id)
@@ -1318,7 +1326,7 @@ def test_v6_decision_route_matches_schema_two_and_legacy_stays(client):
             task_id=task.id,
             originating_run_id=task.run_id,
             kind="execution_continuation",
-            now=datetime(2026, 11, 20, 12, 0, tzinfo=UTC),
+            now=lane_now,
         )
         if expired:
             (

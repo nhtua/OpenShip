@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -357,6 +358,33 @@ def declare_two_profiles(monkeypatch) -> None:
 def configured_model_profiles(monkeypatch):
     """Tests declare a synthetic installation instead of relying on host settings."""
     declare_two_profiles(monkeypatch)
+
+
+_LANE_CLOCK_MODULES = ("src.openship.runs.tasks.routes", "src.openship.runs.tasks.continuation")
+
+
+def pin_lane_clock(monkeypatch, instant: datetime) -> None:
+    """Pin the wall clock the v6 decision doors read, for one test.
+
+    Request expiry is wall-clock by design - ``routes.py`` and ``continuation.py``
+    re-read ``datetime.now(UTC)`` when they compare a request against its
+    ``expires_at`` - so a fixture that parks an OPEN request and means "still
+    before its expiry" has to state freshness against the clock the CODE reads.
+    Freezing that clock (rather than seeding with the host's real time) keeps
+    every timestamp in the test fixed, so the fixture means the same thing on
+    whatever day the lane runs, and a leg that restates ``expires_at`` into the
+    past still reads as expired.
+    """
+
+    class _FrozenClock(datetime):
+        """The module ``datetime`` binding with ``now`` pinned to ``instant``."""
+
+        @classmethod
+        def now(cls, tz=None):
+            return instant if tz is None else instant.astimezone(tz)
+
+    for module in _LANE_CLOCK_MODULES:
+        monkeypatch.setattr(f"{module}.datetime", _FrozenClock)
 
 
 def execute_test_run(run_id: str) -> None:

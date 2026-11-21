@@ -1334,7 +1334,7 @@ def test_wait_to_end_refuses_a_null_owner_authority():
         assert task.status == "cancelled"
 
 
-def test_decision_result_task_summary_matches_reload(client):
+def test_decision_result_task_summary_matches_reload(client, monkeypatch):
     """P6 pin (Task 15's matrix, regression-pinned not re-implemented): the
     v6 decision route replays ``task`` through the ONE shared projection -
     the result's task summary is field-for-field equal to the
@@ -1345,7 +1345,14 @@ def test_decision_result_task_summary_matches_reload(client):
     from types import SimpleNamespace
 
     from src.openship.auth.routes import require_jwt
+    from tests.conftest import pin_lane_clock
     from tests.test_task_decisions_v6 import _seed_v6_lane
+
+    # The route compares the seeded request against the clock it reads, so the
+    # lane pins that clock to the seed's own instant; the expiry legs below
+    # restate ``expires_at`` around it and keep meaning the same thing.
+    lane_now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    pin_lane_clock(monkeypatch, lane_now)
 
     def _open_request_payload(db) -> tuple[uuid.UUID, uuid.UUID, dict]:
         task = _seed_v6_lane(db)
@@ -1354,7 +1361,7 @@ def test_decision_result_task_summary_matches_reload(client):
             task_id=task.id,
             originating_run_id=task.run_id,
             kind="execution_continuation",
-            now=datetime(2026, 11, 20, 12, 0, tzinfo=UTC),
+            now=lane_now,
         )
         origin = db.get(Run, task.run_id)
         payload = {

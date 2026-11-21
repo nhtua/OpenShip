@@ -1756,10 +1756,15 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work():
         )
 
 
-def test_open_request_refuses_the_disposition_and_writes_nothing():
+def test_open_request_refuses_the_disposition_and_writes_nothing(monkeypatch):
     """A request still OPEN BEFORE its expiry refuses the wait-to-END
     disposition - reconciliation resolves NOTHING (no auto-resolve) and the
     lane stays exactly where it waits."""
+    # The maintained entry reads the wall clock to decide "before expiry", so
+    # the lane pins that clock to the seed's own instant (LANE_NOW hygiene).
+    from tests.conftest import pin_lane_clock
+
+    pin_lane_clock(monkeypatch, LANE_NOW)
     with TestSessionLocal() as db:
         task = _seed_open_request_lane(db, past_expiry=False)
         origin = db.get(Run, task.run_id)
