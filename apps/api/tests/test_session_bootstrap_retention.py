@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine, or_
+from sqlalchemy import create_engine, event, or_
 from sqlalchemy.orm import sessionmaker
 
 from src.openship.artifacts.contracts import ArtifactRef
@@ -686,9 +686,24 @@ def test_incomplete_legacy_calls_become_history_not_open_calls():
 
 
 @contextmanager
-def _isolated_session():
-    """Fresh sqlite schema per leg so the global retention sweeps stay honest."""
+def _isolated_session(*, foreign_keys_on: bool = False):
+    """Fresh sqlite schema per leg so the global retention sweeps stay honest.
+
+    ``foreign_keys_on`` opts a leg into SQLite's real foreign-key checking
+    (the repo's established ``PRAGMA foreign_keys=ON`` pattern, emitted on
+    every connection before ``create_all``). The delete-coherence legs turn it
+    on so the declared FK semantics - the CASCADE session-lineage trio and the
+    RESTRICT task-input authority - are enforced, not silently skipped; the
+    retention-sweep legs keep the default because FK enforcement moves which
+    door a CASCADE FK delete happens in, and those legs pin what is left over.
+    """
     engine = create_engine("sqlite://")
+    if foreign_keys_on:
+        event.listen(
+            engine,
+            "connect",
+            lambda connection, _record: connection.execute("PRAGMA foreign_keys=ON"),
+        )
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine)
     try:
@@ -1183,6 +1198,58 @@ def test_retention_metrics_only_count_legacy_terminal_data(tmp_path):
         assert db.get(Run, seeded["ids"]["legacy_run"]) is not None
 
 
+def test_retention_checkpoint_sweep_skips_session_owned_v6_origin(tmp_path):
+    """Checkpoint eligibility agrees with the event filter: a terminal, old v6
+    task-origin run whose session link is gone - the shape an explicitly removed
+    session leaves behind, and the one the task row keeps proving - is NOT a
+    checkpoint candidate, so its session-owned thread can never be swept while
+    its events stay protected. A legacy terminal run still counts.
+
+    Credential-free note: the checkpointer itself is PostgreSQL-only
+    (``get_checkpointer()`` needs PostgresSaver), so this lane pins the
+    eligibility metric; the deletion site in ``run_retention`` applies the same
+    predicate (same hunk) and PostgreSQL thread enforcement belongs to the
+    PG-marked 18C/18D lanes.
+    """
+    with _isolated_session() as db:
+        seeded = _seed_live_v6_session(db, tmp_path)
+        orphan_run = Run(
+            conversation_id=seeded["ids"]["conversation"],
+            project_id=seeded["ids"]["project"],
+            graph_thread_id=f"thread-{uuid_module.uuid4()}",
+            status="completed",
+            kind="chat",
+            graph_version=6,
+            ended_at=BASE,
+        )
+        db.add(orphan_run)
+        db.flush()
+        orphan_task = TaskRecord(
+            run_id=orphan_run.id,
+            project_id=seeded["ids"]["project"],
+            conversation_id=seeded["ids"]["conversation"],
+            initiator_id=seeded["ids"]["user"],
+            graph_version=6,
+            status="completed",
+        )
+        db.add(orphan_task)
+        db.commit()
+
+        sweeps = _run_routine_sweeps(db, seeded)
+        assert sweeps["dry"]["eligible_checkpoints"] == 1
+        assert sweeps["ran"]["pruned_checkpoints"] == 0
+        assert db.get(Run, orphan_run.id) is not None
+        assert (
+            db.query(TaskRecord)
+            .filter(
+                TaskRecord.run_id == orphan_run.id,
+                TaskRecord.graph_version == 6,
+            )
+            .count()
+            == 1
+        )
+
+
 def test_legacy_terminal_run_cleanup_still_allowed(tmp_path):
     """Positive control: the whole legacy terminal chain still gets swept."""
     with _isolated_session() as db:
@@ -1353,11 +1420,12 @@ def test_restore_resumes_suspended_session_status_word(tmp_path):
 def test_explicit_delete_removes_session_coherently(tmp_path):
     """P4: explicit DELETE acts through policy and removes the session's
     durable rows coherently - no orphan receipts, entries or stage records
-    survive, while the conversation scope and its legacy data stay.
+    survive, while the conversation scope and its legacy data stay. FK checks
+    are enforced in this leg (see ``_isolated_session(foreign_keys_on=True)``).
     """
     from src.openship.chat.lifecycle import delete_conversation
 
-    with _isolated_session() as db:
+    with _isolated_session(foreign_keys_on=True) as db:
         seeded = _seed_live_v6_session(db, tmp_path)
         db.add(
             SessionStageRecord(
@@ -1398,10 +1466,52 @@ def test_explicit_delete_removes_session_coherently(tmp_path):
         assert db.get(Project, seeded["ids"]["project"]) is not None
 
 
+def test_explicit_delete_releases_session_input_authority_rows(tmp_path):
+    """The RESTRICT referrer class is released before the session rows.
+
+    ``TaskInputBinding.session_id`` is declared ``ondelete="RESTRICT"``, so a
+    bulk session delete beside a live input binding is refused by the FK -
+    enforced here on SQLite with ``PRAGMA foreign_keys=ON`` (the probe without
+    the ordering raises ``FOREIGN KEY constraint failed``; the same declaration
+    is what PostgreSQL refuses). The policy door removes the authority rows
+    first, so the lane deletes coherently and no binding keeps pointing at a
+    removed session, while the task rows and the artifact bytes stay.
+    """
+    from src.openship.chat.lifecycle import delete_conversation
+
+    with _isolated_session(foreign_keys_on=True) as db:
+        seeded = _seed_live_v6_session(db, tmp_path)
+        delete_conversation(
+            db, owner_id=seeded["ids"]["user"], conversation_id=seeded["ids"]["conversation"]
+        )
+        db.commit()
+        assert (
+            db.query(TaskInputBinding)
+            .filter(TaskInputBinding.session_id == seeded["ids"]["session"])
+            .count()
+            == 0
+        )
+        assert db.query(TaskInputBinding).count() == 0
+        assert (
+            db.query(TaskRecord)
+            .filter(TaskRecord.run_id == seeded["ids"]["origin_run"])
+            .count()
+            == 1
+        )
+        assert db.get(Artifact, seeded["ids"]["diagnostic"]).status == "ready"
+        assert (
+            db.query(SessionCheckpointReceipt)
+            .filter_by(session_id=seeded["ids"]["session"])
+            .count()
+            == 0
+        )
+
+
 def test_conversation_delete_route_acts_through_policy(tmp_path):
     """The HTTP DELETE door acts through policy: the owner's conversation
     loses its session lineage; a foreign owner gets the coded 404 and the
-    rows stay untouched (positive control).
+    rows stay untouched (positive control). The FK-enforced lane is used here
+    too, so the HTTP door is held to the same foreign-key contract.
     """
     import asyncio
 
@@ -1409,7 +1519,7 @@ def test_conversation_delete_route_acts_through_policy(tmp_path):
 
     from src.openship.chat.routes import delete_conversation_route
 
-    with _isolated_session() as db:
+    with _isolated_session(foreign_keys_on=True) as db:
         seeded = _seed_live_v6_session(db, tmp_path)
         db.add(
             SessionStageRecord(

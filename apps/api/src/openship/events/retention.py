@@ -68,7 +68,6 @@ def _session_durable_event(event_column):
     """Protection filter for Event queries: session-bound run or v6 origin.
 
     Uses the correlated EXISTS form; call sites that already JOIN ``Run``
-    Uses the correlated EXISTS form; call sites that already JOIN ``Run``
     inline ``Run.session_id`` directly instead (a correlated EXISTS would
     collapse there).
     """
@@ -240,13 +239,17 @@ def dry_run_retention(
     )
 
     # Eligible checkpoints: from terminal runs older than checkpoint_cutoff
-    # (count runs; actual checkpoint deletion uses checkpointer API)
+    # (count runs; actual checkpoint deletion uses checkpointer API). A v6 task
+    # origin run keeps its session-owned checkpoint thread even when the session
+    # link is gone - the task row is the second proof line, and the metric must
+    # agree with the deletion site below.
     eligible_checkpoints = (
         db.query(Run)
         .filter(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < checkpoint_cutoff,
             Run.session_id.is_(None),
+            not_(_v6_task_origin_exists(Run.id)),
         )
         .count()
     )
@@ -452,6 +455,10 @@ def run_retention(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < checkpoint_cutoff,
             Run.session_id.is_(None),
+            # Same predicate as the eligible_checkpoints metric: a v6 task
+            # origin run's session thread is never deleted, even once the
+            # session link is gone.
+            not_(_v6_task_origin_exists(Run.id)),
         )
         .order_by(Run.ended_at.asc(), Run.id.asc())
     )

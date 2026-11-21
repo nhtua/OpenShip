@@ -15,6 +15,7 @@ from ..runs.sessions.models import (
     SessionEntry,
     SessionStageRecord,
 )
+from ..runs.tasks.models import TaskInputBinding
 from ..workspace.lifecycle import assert_active_project
 from ..workspace.models import Project
 from .models import Conversation
@@ -175,12 +176,19 @@ def delete_conversation(
 ) -> tuple[Conversation, Project]:
     """Explicit DELETE policy: remove the conversation's durable session.
 
-    The session lineage (checkpoint receipts, entries, stage records, then
-    the session rows themselves) is removed coherently - never an orphan
-    receipt behind a deleted session - while the conversation scope and its
-    other history stay, mirroring the archive door. Statement-order deletes
-    are used because the session FK cascade is not portable (RESTRICT on
-    PostgreSQL, no cascade at all on SQLite).
+    The session lineage is removed in statement order, children before parent.
+    The task-input authority rows go first: ``TaskInputBinding.session_id`` is
+    declared ``ondelete="RESTRICT"`` (runs/tasks/models.py), so the FK itself
+    refuses a session delete that still has a live input binding - PostgreSQL
+    and SQLite with foreign-key enforcement both raise, and without them the
+    binding would survive as an orphan pointing at a removed session. Then the
+    CASCADE trio (checkpoint receipts, entries and stage records, declared
+    ``ondelete="CASCADE"`` in runs/sessions/models.py) and finally the session
+    rows. Statement-order deletes are used because the ORM does not run a
+    portable cascade for this door: the RESTRICT class must be released
+    explicitly by policy, and naming the CASCADE trio keeps the delete
+    identical on both backends. Conversation scope and its other history stay,
+    mirroring the archive door.
     """
     conversation, project = get_owned_conversation_scope(
         db,
@@ -196,6 +204,9 @@ def delete_conversation(
         .all()
     ]
     if session_ids:
+        db.query(TaskInputBinding).filter(
+            TaskInputBinding.session_id.in_(session_ids)
+        ).delete(synchronize_session=False)
         for model in (SessionCheckpointReceipt, SessionEntry, SessionStageRecord):
             db.query(model).filter(
                 model.session_id.in_(session_ids)
