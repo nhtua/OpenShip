@@ -76,6 +76,7 @@ def setup_db(request):
         or "test_phase7a_task_state_postgres" in test_path
         or "test_task_decisions_postgres" in test_path
         or "test_session_restore_postgres" in test_path
+        or "test_planning_v2_migration_postgres" in test_path
     ):
         yield
         return
