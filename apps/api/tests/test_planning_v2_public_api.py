@@ -1,9 +1,15 @@
-"""Credential-free pins for the shared durable→public projections layer (17A1).
+"""Credential-free pins for the shared durable→public projections layer (17A1/17A2).
 
 Every seeded row is durable 046 state; the public shapes are projected, never
 stored. Private ledger state (accepted checkpoint identity, owner run/fence,
 checkpoint receipts, grant internals, planning envelopes) is seeded on the
 lanes precisely to prove it stays out of the public payloads.
+
+17A2 adds the event-envelope pins: schema-2 envelopes ride the persisted
+``Event(type, payload-JSON)`` rows carrying the same shared contracts the
+reload reads produce, schema-1 decode stays byte-identical, and a persisted
+envelope from an unserved schema refuses on the read path with the maintained
+coded family, naming nothing private.
 """
 
 from __future__ import annotations
@@ -11,6 +17,9 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import UTC, datetime
+
+import pytest
+from pydantic import ValidationError
 
 from src.openship.artifacts.models import Artifact
 from src.openship.auth.models import User
@@ -20,13 +29,18 @@ from src.openship.connectors.models import (
     ConnectorRevision,
     CredentialVersion,
 )
+from src.openship.events.service import (
+    append_event,
+    read_snapshot,
+    stream_events,
+)
 from src.openship.execution.models import ToolOperation
 from src.openship.execution.projections import (
     project_python_report,
 )
 from src.openship.execution.python_publication import FailedPythonReportV1
 from src.openship.resources.models import ConnectorBlocker
-from src.openship.runs.models import Run
+from src.openship.runs.models import Event, Run
 from src.openship.runs.sessions.models import (
     ConversationSession,
     SessionCheckpointReceipt,
@@ -50,6 +64,7 @@ from src.openship.runs.tasks.models import (
     TaskStepAttempt,
 )
 from src.openship.runs.tasks.v6_contracts import TaskPlanV2, TaskStepV2
+from src.openship.runs.tasks.v6_decisions import TaskDecisionError
 from src.openship.runs.tasks.v6_projections import project_task_summary_v2
 from src.openship.workspace.models import Project
 from tests.conftest import TestSessionLocal
@@ -61,6 +76,7 @@ ENVELOPE_MARK = "PRIVATE-ENVELOPE-MARKER"  # rayloc:ignore
 REQUEST_MARK = "PRIVATE-REQUEST-JSON-MARKER"  # rayloc:ignore
 CHECKPOINT_MARK = "private-accepted-checkpoint"  # rayloc:ignore
 RECEIPT_MARK = "private-checkpoint-receipt"  # rayloc:ignore
+POISON_MARK = "private-poison-envelope"  # rayloc:ignore
 _SOURCE_DIGEST = "1" * 64
 _DIAGNOSTIC_DIGEST = "2" * 64
 _PLAN_GOAL = "Project the durable ledger to public summaries"
@@ -729,3 +745,205 @@ def test_python_report_projection_needs_a_durable_lane():
         assert succeeded_report.source_links == (str(lane["source_id"]),)
         assert succeeded_report.verified is True
         assert succeeded_report.status == "succeeded"
+
+
+def test_event_and_snapshot_report_match():
+    """Parent-verbatim pin (event side, part 1): an emitted schema-2 event and
+    the reload read agree field-for-field on the shared contract — the stored
+    envelope is exactly the ``project_*`` JSON the durable state replays."""
+    from src.openship.events.schemas import (
+        SessionUpdatedEvent,
+        TaskContinuationRequestedEvent,
+        TaskContinuedEvent,
+        TaskRepairExhaustedEvent,
+    )
+    from src.openship.events.service import append_schema2_event
+
+    with TestSessionLocal() as db:
+        lane = _ledger_lane(db)
+        summary = project_task_summary_v2(db, task_id=lane["task"].id)
+        assert summary is not None
+        envelopes = {
+            "task.continuation_requested": TaskContinuationRequestedEvent(
+                schema_version=2,
+                task=summary,
+            ),
+            "task.continued": TaskContinuedEvent(schema_version=2, task=summary),
+            "task.repair_exhausted": TaskRepairExhaustedEvent(
+                schema_version=2,
+                task=summary,
+            ),
+        }
+        for event_type, envelope in envelopes.items():
+            append_schema2_event(
+                db,
+                conversation_id=lane["conversation"].id,
+                run_id=lane["successor"].id,
+                event_type=event_type,
+                envelope=envelope,
+                actor_id=lane["user"].id,
+            )
+        session = ConversationSession(
+            conversation_id=lane["conversation"].id,
+            project_id=lane["project"].id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="active",
+        )
+        db.add(session)
+        db.flush()
+        lane["successor"].session_id = session.id
+        db.flush()
+        append_schema2_event(
+            db,
+            conversation_id=lane["conversation"].id,
+            run_id=lane["successor"].id,
+            event_type="session.updated",
+            envelope=SessionUpdatedEvent(
+                schema_version=2,
+                session=project_session_summary(db, session),
+            ),
+            actor_id=lane["user"].id,
+        )
+        db.commit()
+
+        stream = stream_events(
+            db,
+            lane["user"].id,
+            str(lane["conversation"].id),
+            after_sequence=-1,
+        )
+        read_back = {event.type: event for event in stream.events}
+        assert set(read_back) == set(envelopes) | {"session.updated"}
+        reloaded = project_task_summary_v2(db, task_id=lane["task"].id)
+        for event_type in envelopes:
+            assert read_back[event_type].payload == {
+                "schema_version": 2,
+                "task": reloaded.model_dump(mode="json"),
+            }
+        assert read_back["session.updated"].payload == {
+            "schema_version": 2,
+            "session": project_session_summary(db, session).model_dump(mode="json"),
+        }
+
+
+def test_legacy_schema1_event_bytes_decode_unchanged():
+    """P5 pin: schema-1 event payloads still read back as written, and the
+    maintained raw fallback for legacy non-JSON payloads stays intact."""
+    written = {
+        "schema_version": 1,
+        "run_id": None,
+        "revision": 0,
+        "request_id": str(uuid.uuid4()),
+        "kind": "clarification",
+        "prompt": "Which revision?",
+        "expires_at": datetime(2026, 12, 20, tzinfo=UTC).isoformat(),
+    }
+
+    with TestSessionLocal() as db:
+        user, project, conversation, origin, _task = _identity(
+            db, task_status="planned", run_status="running"
+        )
+        written["run_id"] = str(origin.id)
+        append_event(
+            db,
+            conversation.id,
+            origin.id,
+            "task.decision_requested",
+            written,
+        )
+        db.add(
+            Event(
+                project_id=project.id,
+                conversation_id=conversation.id,
+                run_id=None,
+                sequence=1,
+                type="test.legacy_unparseable",
+                payload="{not json",
+            )
+        )
+        conversation.next_event_sequence = 2
+        db.commit()
+
+        stream = stream_events(
+            db,
+            user.id,
+            str(conversation.id),
+            after_sequence=-1,
+        )
+        assert [event.type for event in stream.events] == [
+            "task.decision_requested",
+            "test.legacy_unparseable",
+        ]
+        assert stream.events[0].payload == written
+        assert stream.events[1].payload == {"raw": "{not json"}
+
+
+def test_unknown_event_schema_version_refuses_without_leak():
+    """A hand-crafted persisted envelope from an unserved schema refuses on
+    both read paths with the maintained coded family and a private-free body."""
+    with TestSessionLocal() as db:
+        user, project, conversation, _origin, _task = _identity(
+            db, task_status="planned", run_status="running"
+        )
+        db.add(
+            Event(
+                project_id=project.id,
+                conversation_id=conversation.id,
+                run_id=None,
+                sequence=0,
+                type="task.continued",
+                payload=json.dumps({"schema_version": 3, "marker": POISON_MARK}),
+            )
+        )
+        conversation.next_event_sequence = 1
+        db.commit()
+
+        with pytest.raises(TaskDecisionError) as refused:
+            stream_events(
+                db,
+                user.id,
+                str(conversation.id),
+                after_sequence=-1,
+            )
+        assert refused.value.code == "scope_mismatch"
+        assert POISON_MARK not in str(refused.value)
+        with pytest.raises(TaskDecisionError):
+            read_snapshot(db, user.id, str(conversation.id))
+
+
+def test_schema2_event_types_validate_their_envelope_on_write():
+    """No hand-crafted payload can smuggle a foreign schema_version onto a
+    row: the emission door checks the envelope against its mapped schema."""
+    from src.openship.events.service import append_schema2_event
+
+    with TestSessionLocal() as db:
+        _user, _project, conversation, origin, _task = _identity(
+            db, task_status="planned", run_status="running"
+        )
+        with pytest.raises(ValidationError):
+            append_schema2_event(
+                db,
+                conversation_id=conversation.id,
+                run_id=origin.id,
+                event_type="task.continued",
+                envelope={"schema_version": 3, "marker": POISON_MARK},
+            )
+        with pytest.raises(ValidationError):
+            append_schema2_event(
+                db,
+                conversation_id=conversation.id,
+                run_id=origin.id,
+                event_type="session.updated",
+                envelope={"schema_version": 2},
+            )
+        with pytest.raises(TaskDecisionError) as out_of_scope:
+            append_schema2_event(
+                db,
+                conversation_id=conversation.id,
+                run_id=origin.id,
+                event_type="task.progress",
+                envelope={"schema_version": 2},
+            )
+        assert out_of_scope.value.code == "scope_mismatch"

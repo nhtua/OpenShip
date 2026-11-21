@@ -25,9 +25,11 @@ from ..runs.schemas import (
     _usage_projection,
 )
 from ..runs.tasks.projections import read_task_summary
+from ..runs.tasks.v6_decisions import TaskDecisionError
 from ..workspace.lifecycle import format_archive_timestamp
 from .schemas import (
     TASK_EVENT_SCHEMAS,
+    V6_EVENT_SCHEMAS,
     EventRead,
     MessageSummary,
     RunSummary,
@@ -135,13 +137,49 @@ def resolve_event_cursor(
     return decision(query)
 
 
+#: Event envelope schema versions this service can decode (spec D2): schema-1
+#: payloads are legacy bytes read exactly as stored, schema-2 envelopes carry
+#: the shared public contracts. A persisted row naming any other version is
+#: corrupt and refuses on the read path with the maintained coded family.
+_EVENT_SCHEMA_VERSIONS_SERVED = (1, 2)
+
+
+def _refuse_unreadable_envelope(payload) -> None:
+    """Refuse a persisted payload envelope this read cannot serve (spec D2).
+
+    Absent or served schema words keep the maintained pass-through byte-for-
+    byte, including the raw fallback for legacy non-JSON payloads (P5). An
+    envelope naming any other version raises the maintained decision-refusal
+    family with a private-free body: the stored payload never crosses into
+    the refusal, so a hand-crafted row cannot smuggle state out.
+    """
+    if not isinstance(payload, dict):
+        return
+    version = payload.get("schema_version")
+    if version is None or (
+        type(version) is int and version in _EVENT_SCHEMA_VERSIONS_SERVED
+    ):
+        return
+    raise TaskDecisionError(
+        "scope_mismatch",
+        "the stored event envelope is outside the schema versions this read can serve",
+    )
+
+
 def _event_to_read(ev: Event) -> EventRead:
-    """Convert Event model to EventRead schema."""
+    """Convert Event model to EventRead schema.
+
+    Schema-1 payload bytes and legacy non-JSON payloads decode exactly as
+    before (P5 byte-identical, raw fallback intact); schema-2 envelopes
+    decode the shared contracts unchanged; an envelope from an unserved
+    schema refuses before any read shape is built.
+    """
     payload = {}
     try:
         payload = json.loads(ev.payload) if ev.payload else {}
     except (json.JSONDecodeError, TypeError):
         payload = {"raw": ev.payload}
+    _refuse_unreadable_envelope(payload)
 
     return EventRead(
         id=str(ev.id),
@@ -278,6 +316,42 @@ def append_event(
 
     enqueue_event(db, event)
     return event
+
+
+def append_schema2_event(
+    db: Session,
+    conversation_id: uuid.UUID,
+    run_id: uuid.UUID | None,
+    event_type: str,
+    envelope,
+    actor_id: uuid.UUID | None = None,
+) -> Event:
+    """Append one server-minted schema-2 event from a typed envelope (spec D2).
+
+    The envelope is a schema-2 class from ``.schemas`` built by a server
+    caller from the shared ``project_*`` projections AT emit time, so the
+    stored payload is the same contract JSON the reload reads produce. The
+    envelope is checked against the mapped schema here - typed instances
+    pass as built, a raw payload presenting foreign schema versions or
+    values the strict contracts would not admit refuses at this door - and
+    ``append_event`` then mints the row with its schema-1 write door
+    unchanged. No write API accepts event payloads anywhere, so a client
+    never supplies a schema_version; the maintained v6 decision/
+    continuation doors in ``runs/tasks`` are the emission sites that call
+    this helper once those moments write events, and until they do, the
+    durable schema-2 rows are written only through here - which is also
+    what the test lanes seed through.
+    """
+    schema = V6_EVENT_SCHEMAS.get(event_type)
+    if schema is None:
+        raise TaskDecisionError(
+            "scope_mismatch",
+            "schema-2 emission is scoped to the declared v6 event types",
+        )
+    if not isinstance(envelope, schema):
+        envelope = schema.model_validate(envelope)
+    payload = envelope.model_dump(mode="json")
+    return append_event(db, conversation_id, run_id, event_type, payload, actor_id)
 
 
 def read_snapshot(

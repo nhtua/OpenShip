@@ -16,6 +16,7 @@ from ..runs.schemas import (
     ModelSummary,
     UsageSummary,
 )
+from ..runs.sessions.projections import SessionSummaryV1
 from ..runs.tasks.projections import (
     TaskArtifactLink,
     TaskPlanStepSummary,
@@ -23,6 +24,7 @@ from ..runs.tasks.projections import (
     TaskStepSummary,
     TaskSummary,
 )
+from ..runs.tasks.v6_projections import TaskSummaryV2
 
 
 class TaskDecisionRequestedEvent(BaseModel):
@@ -141,6 +143,52 @@ class TaskDispositionEvent(BaseModel):
     ]
 
 
+# --- v6 schema-2 envelopes (spec D2) -----------------------------------------
+#
+# These ride the same persisted ``Event(type, payload-JSON)`` rows as schema 1
+# (zero storage change): the payload JSON names schema_version 2 and carries
+# the SAME shared public contract the reload reads produce, so an emitted
+# event and a reloaded snapshot agree field-for-field. Events are server-minted
+# - no write API accepts an event payload - and like the schema-1 classes
+# above they stay frozen-vocabulary and extra-forbid.
+
+
+class SessionUpdatedEvent(BaseModel):
+    """The durable session row re-read as the public session summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[2]
+    session: SessionSummaryV1
+
+
+class TaskContinuationRequestedEvent(BaseModel):
+    """The v6 lane opened a continuation decision on this task's ledger."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[2]
+    task: TaskSummaryV2
+
+
+class TaskContinuedEvent(BaseModel):
+    """A consumed continuation decision resumed this task's lane."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[2]
+    task: TaskSummaryV2
+
+
+class TaskRepairExhaustedEvent(BaseModel):
+    """This task's repair cycle ran out under its pinned total."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[2]
+    task: TaskSummaryV2
+
+
 class MessageAdmittedEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -183,6 +231,17 @@ TASK_EVENT_SCHEMAS = {
     "task.plan_proposed": TaskPlanProposedEvent,
     "task.progress": TaskProgressEvent,
     "task.disposition": TaskDispositionEvent,
+}
+
+#: The schema-2 v6 envelopes the emission helper owns (spec D2). Kept beside
+#: the classes - not inside the schema-1 door above - because the shared
+#: contracts are strict frozen models their JSON cannot re-enter, so the
+#: envelope is validated once, typed, at the emission door instead.
+V6_EVENT_SCHEMAS = {
+    "session.updated": SessionUpdatedEvent,
+    "task.continuation_requested": TaskContinuationRequestedEvent,
+    "task.continued": TaskContinuedEvent,
+    "task.repair_exhausted": TaskRepairExhaustedEvent,
 }
 
 
