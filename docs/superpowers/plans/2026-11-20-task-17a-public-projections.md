@@ -12,7 +12,7 @@
 
 **Parent:** [Task 17A §507](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md:507) + the "Public v6 payloads" section §197-208 (binding shared public-payload contract). Closed sibling: [Task 16 sub-plan](2026-11-20-task-16-successor-handoff.md) (CLOSED, docs `099a43a`; its MIN-1/MIN-2 are this plan's material, MIN-3/MIN-4 stay with Task 18).
 
-**Status:** Proposed 2026-11-20 — **awaiting explicit user approval before execution.** BASE code head `099a43a` (credential-free lane floor **2,784 / 2 / 0**; Alembic head `planning046`; spec approval pending commit).
+**Status:** **CLOSED 2026-11-20** — units 17A1 `63e432e`, 17A2 `c0d40c4`, 17A3 `188b21f`, 17A4 `25e673a` (parent-mandated `feat: expose durable planning v2 public projections`), plus the plan amendment `9ec1655` (Hy4 17A2 Finding 5 — no production emitter anywhere at 17A2 close → amendment assigns REQUIRED emitters to 17A4, landed). Unit reviews all **Approved with observations** (0 fix rounds needed). Whole-subplan merge grade **READY WITH MINORS** (0 Critical/Important; 8 Minors recorded with owners in the master ledger). Credential-free lane floor **2,799 / 2 / 0**; Alembic head `planning046` (D1 honored — zero new revisions through Task 17A). BASE was code head `099a43a` (credential-free lane floor 2,784/2/0).
 
 ## Global Constraints
 
