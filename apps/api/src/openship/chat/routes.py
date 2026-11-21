@@ -11,6 +11,7 @@ from ..auth.routes import require_jwt
 from ..chat.lifecycle import (
     ConversationLifecycleError,
     archive_conversation,
+    delete_conversation,
     get_owned_conversation_scope,
     list_owned_conversations,
     restore_conversation,
@@ -170,6 +171,35 @@ async def restore_conversation_route(
             db.rollback()
             logger.exception("inbox promotion after restore failed")
         return conversation_response(conversation, project)
+    except ArchiveStateError as exc:
+        db.rollback()
+        raise archive_http_error(exc) from None
+    except ConversationLifecycleError:
+        db.rollback()
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "code": "conversation_not_found",
+                    "message": "Conversation not found",
+                }
+            },
+        ) from None
+
+
+@router.delete("/conversations/{conversation_id}", status_code=204)
+async def delete_conversation_route(
+    conversation_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_jwt),
+):
+    try:
+        delete_conversation(
+            db,
+            owner_id=user.id,
+            conversation_id=conversation_id,
+        )
+        db.commit()
     except ArchiveStateError as exc:
         db.rollback()
         raise archive_http_error(exc) from None

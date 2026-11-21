@@ -1501,6 +1501,27 @@ def _seed_resolved_stop_lane(db) -> tuple[TaskRecord, UUID]:
     return task, decision_id
 
 
+_OPEN_REQUEST_LANE_DECISIONS: list = []
+
+
+@pytest.fixture(autouse=True)
+def _release_open_request_lane_decisions():
+    """Lane hygiene: the maintained allocation door legitimately parks an
+    OPEN request with its own recorded expiry; a module later in a shared
+    selected-lane process runs the global expiry sweep and must not count
+    requests this module parked. Release exactly those, after each test.
+    """
+    yield
+    if not _OPEN_REQUEST_LANE_DECISIONS:
+        return
+    with TestSessionLocal() as db:
+        db.query(TaskDecisionRecord).filter(
+            TaskDecisionRecord.id.in_(_OPEN_REQUEST_LANE_DECISIONS)
+        ).delete(synchronize_session=False)
+        db.commit()
+    _OPEN_REQUEST_LANE_DECISIONS.clear()
+
+
 def _seed_open_request_lane(db, *, past_expiry: bool) -> TaskRecord:
     """The maintained allocation door parks an OPEN schema-2 request on the
     lane. ``past_expiry`` restates only the row's own recorded timestamp -
@@ -1515,10 +1536,11 @@ def _seed_open_request_lane(db, *, past_expiry: bool) -> TaskRecord:
         now=LANE_NOW,
     )
     db.commit()
+    row = _open_request_row(db, task)
     if past_expiry:
-        row = _open_request_row(db, task)
         row.expires_at = datetime.now(UTC) - timedelta(days=1)
         db.commit()
+    _OPEN_REQUEST_LANE_DECISIONS.append(row.id)
     return task
 
 

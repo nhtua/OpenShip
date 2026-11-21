@@ -8,13 +8,14 @@ Handles durable workspace data retention policies:
 - 30-day terminal checkpoint retention
 - Messages and run summaries kept until explicit delete policy
 - Retention as a worker maintenance command with dry-run metrics
+- Session-durable events (live session lineage, v6 task origin runs) protected
 """
 
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.orm import Session
 
 from ..chat.models import Conversation
@@ -27,9 +28,54 @@ from ..messaging.models import (
     RetentionTask,
 )
 from ..runs.models import Event, Outbox, Run
+from ..runs.tasks.models import TaskRecord
 
 logger = logging.getLogger(__name__)
 _TERMINAL_RUN_STATES = ("completed", "failed", "cancelled", "timed_out")
+
+# A live durable session keeps its origin run's events forever: the session's
+# checkpoint thread and transcript reference them, so routine retention must
+# never prune them even when the run itself is terminal and old. The session
+# binding (``Run.session_id``) and the v6 task origin (``TaskRecord.graph_version
+# == 6``) are the two maintained proof lines; runs without either stay prunable.
+_SESSION_DURABLE_TASK_GRAPH_VERSION = 6
+
+
+def _v6_task_origin_exists(run_column):
+    """EXISTS predicate: ``run_column`` names a v6 task's origin run."""
+    return (
+        select(TaskRecord.run_id)
+        .where(
+            TaskRecord.run_id == run_column,
+            TaskRecord.graph_version == _SESSION_DURABLE_TASK_GRAPH_VERSION,
+        )
+        .exists()
+    )
+
+
+def _session_bound_run_exists(run_column):
+    """EXISTS predicate (queries without a joined ``Run``): the named run is
+    session-bound.
+    """
+    return (
+        select(Run.id)
+        .where(Run.id == run_column, Run.session_id.is_not(None))
+        .exists()
+    )
+
+
+def _session_durable_event(event_column):
+    """Protection filter for Event queries: session-bound run or v6 origin.
+
+    Uses the correlated EXISTS form; call sites that already JOIN ``Run``
+    Uses the correlated EXISTS form; call sites that already JOIN ``Run``
+    inline ``Run.session_id`` directly instead (a correlated EXISTS would
+    collapse there).
+    """
+    return or_(
+        _session_bound_run_exists(event_column),
+        _v6_task_origin_exists(event_column),
+    )
 
 
 def _event_has_unpublished_outbox(event_id):
@@ -118,12 +164,15 @@ def prune_events(db: Session, conversation_id: str | uuid.UUID, keep_count: int 
     if prune_count <= 0:
         return 0
 
-    # Delete events before the cutoff
+    # Delete events before the cutoff; session-durable events (the live
+    # session's lineage) are never prune candidates, even outside the keep
+    # window.
     result = (
         db.query(Event)
         .filter(
             Event.conversation_id == conversation_id,
             Event.sequence < prune_count,
+            ~_session_durable_event(Event.run_id),
         )
         .delete(synchronize_session=False)
     )
@@ -180,6 +229,12 @@ def dry_run_retention(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < cutoff,
             ~_event_has_unpublished_outbox(Event.id),
+            not_(
+                or_(
+                    Run.session_id.is_not(None),
+                    _v6_task_origin_exists(Event.run_id),
+                )
+            ),
         )
         .count()
     )
@@ -202,6 +257,8 @@ def dry_run_retention(
         .filter(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < cutoff,
+            Run.session_id.is_(None),
+            ~_v6_task_origin_exists(Run.id),
         )
         .count()
     )
@@ -371,6 +428,12 @@ def run_retention(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < cutoff,
             ~_event_has_unpublished_outbox(Event.id),
+            not_(
+                or_(
+                    Run.session_id.is_not(None),
+                    _v6_task_origin_exists(Event.run_id),
+                )
+            ),
         )
         .order_by(Event.created_at.asc(), Event.id.asc())
     )
