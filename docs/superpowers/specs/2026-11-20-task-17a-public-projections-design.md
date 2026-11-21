@@ -1,4 +1,4 @@
-Type: design spec · Date: 2026-11-20 · Status: Proposed — awaiting explicit user approval before execution
+Type: design spec · Date: 2026-11-20 · Status: APPROVED 2026-11-20 — D1–D6 approved by user as proposed
 Summary: Task 17A design — one shared versioned projection surface for public API events and reloads (task/session/Python-report), plus the two Task-16 merge-grade MIN pointers now required in this scope.
 
 # Task 17A — durable planning v2 public projections
