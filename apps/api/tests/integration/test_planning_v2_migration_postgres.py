@@ -43,14 +43,18 @@ property is proven, not assumed:
   ``planning047 -> planning046`` first, then stopping - and no v6 row is lost.
 * two SEPARATE PROCESSES calling the maintained emitter door for one
   (conversation, run) pair land exactly ONE exhaustion event and ONE outbox
-  notice: each child reports only DB-side counts read through the maintained
-  ``Event``/``Outbox`` rows (per-child after-door ``(1, 1)``, one shared event
-  id, one DB-clock ``created_at``) and no second moment was minted; the durable
-  ``uq_events_repair_exhausted_run`` index refuses a violating row outright.
-  NOT claimed here: that the two door transactions OVERLAPPED at the emitter's
-  ``for_update`` lock / landed-recheck boundary - a sequential schedule yields
-  the same readings, so that contention gate is OPEN and owned by Task 19F's
-  real PG race harness (the concurrent exhaustion notice test, plan line 336).
+  notice, with the two observation kinds kept apart: each CHILD reports only
+  its own ``Event``-side readings - the landed Event count before the door and
+  after it (both children read 1 after) plus the ids and DB-clock ``created_at``
+  of the landed Event rows - and only the PARENT reads the final Event AND
+  Outbox counts, ``(exhaustion_events, exhaustion_notices) == (1, 1)``, through
+  the maintained ``Event``/``Outbox`` rows; no second moment was minted. The
+  durable ``uq_events_repair_exhausted_run`` index refuses a violating row
+  outright. NOT claimed here: that the two door transactions OVERLAPPED at the
+  emitter's ``for_update`` lock / landed-recheck boundary - a sequential
+  schedule yields the same readings, so that contention gate is OPEN and owned
+  by Task 19F's real PG race harness (Task 19F item 3 names
+  ``test_concurrent_exhaustion_mints_one_notice``).
 * gate-off rollback (``planning_v2_enabled`` stays False in source, never
   flipped): the durable v6 rows stay READABLE through the maintained
   projection while the MAINTAINED v6 entry points refuse with their own
@@ -1316,19 +1320,25 @@ def test_two_emitter_processes_land_one_event_lock_boundary_gate_open(
     * Two separate processes each drive the MAINTAINED emitter door
       (``_emit_repair_exhausted`` over its own engine/session - no fixture
       authors an Event or Outbox row) for one (conversation, run) pair, and
-      the ledger resolves the pair to exactly one moment and one notice:
-      per-child after-door counts ``== (1, 1)``, ONE shared landed event id,
-      ONE shared DB-clock ``created_at`` (the DB's own server clock - never a
-      Python clock), and the final ``(exhaustion_events, exhaustion_notices)
-      == (1, 1)`` read through the maintained Event/Outbox rows. No duplicate
-      moment was minted by the second door.
+      the ledger resolves the pair to exactly one moment and one notice, with
+      the two observation kinds kept apart:
+      - each CHILD reports only its own ``Event``-side readings (the landed
+        Event count before the door and after it, so each child's own after-door
+        count is 1, hence ``(first.after, second.after) == (1, 1)``, plus the
+        ids and DB-clock ``created_at`` (the DB's own server clock - never a
+        Python clock) of the landed Event rows), and the two
+        children agree: ONE shared event id and ONE shared ``created_at``.
+      - only the PARENT reads the final ``(exhaustion_events, exhaustion_notices)
+        == (1, 1)`` through the maintained ``Event``/``Outbox`` rows - no child
+        ever reads an Outbox row. No duplicate moment was minted by the second
+        door.
     * The durable backstop behind that dedup is proven by the sibling narrow-
       index test: a second violating row for the constrained pair is refused
       BY the ``uq_events_repair_exhausted_run`` index itself.
 
     What this test deliberately does NOT claim, and stays an OPEN qualification
-    gate OWNED BY TASK 19F - whose real PG race harness owns the concurrent
-    exhaustion notice test at plan line 336: that the two door
+    gate OWNED BY TASK 19F - whose item 3 names
+    ``test_concurrent_exhaustion_mints_one_notice``: that the two door
     TRANSACTIONS overlapped AT the emitter's maintained ``for_update`` lock /
     landed-recheck boundary. That observation is NOT IMPLEMENTED IN THIS UNIT,
     and this says nothing about the property being out of reach: the candidate
