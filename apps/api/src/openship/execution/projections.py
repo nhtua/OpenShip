@@ -234,10 +234,11 @@ class PythonReportSummaryV2(BaseModel):
     both name ONLY evidence the durable publication envelopes carry, and the
     validator below makes the certainty word agree with the exit word, so a
     lane without decodable envelope bytes keeps the exit UNKNOWN instead of
-    inventing one.
+    inventing one. ``strict=True`` rejects coercions (string booleans, numeric
+    strings) BEFORE that validator can be satisfied through coercion.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     schema_version: Literal[2] = 2
     report_id: UUID | None = None
@@ -272,10 +273,14 @@ def project_python_report(db: Session, operation) -> PythonReportSummaryV2 | Non
     the already-public artifact references the durable lane publishes -
     the envelope's source/diagnostic artifacts, the operation's input refs
     and the committed attempt's evidence refs - never argument bodies.
-    ``verified`` is TRUE only when the durable verification record (the
-    committed step attempt plus the task's verified-step ledger, written
-    solely by the passing-verdict gate) names this succeeded operation's
-    step, so a failed operation NEVER projects ``verified=true``: failed
+    ``verified`` reads only maintained validated evidence, and the choice for
+    an absent record is explicit: a succeeded lane with NO result bytes at all
+    keeps the durable verification record's claim (absence never contradicts
+    it), but result bytes that ARE present and do not decode as the
+    maintained ``PythonResult`` contract contradict it - such a lane projects
+    honest unknown (``completion_observed=False``/``exit_code=None``) AND
+    ``verified=False``, never a verified public report from corrupt typed
+    results. A failed operation NEVER projects ``verified=true``: failed
     reports are evidence, not successful deliverables.
 
     The V2 exit words name only envelope evidence: a failed lane re-reads
@@ -283,6 +288,11 @@ def project_python_report(db: Session, operation) -> PythonReportSummaryV2 | Non
     envelope, a succeeded lane re-reads them from the maintained
     ``PythonResult`` published by the success door, and a lane whose bytes
     do not decode keeps the exit UNKNOWN - never an invented ``exit 0``.
+    Corrupt SUCCEED bytes additionally demote ``verified``: present-but-
+    contract-invalid result bytes on a succeeded operation project honest
+    unknown AND ``verified=False`` (see the rule above), while a lane with
+    no result bytes at all keeps the ledger's claim, because honest absence
+    contradicts nothing.
     """
     from src.openship.sandboxes.python_tool import PythonResult
 
@@ -307,32 +317,19 @@ def project_python_report(db: Session, operation) -> PythonReportSummaryV2 | Non
 
     completion_observed = False
     exit_code: int | None = None
+    success_bytes_valid = False
     if envelope is not None:
         completion_observed = envelope.completion_observed
         exit_code = envelope.exit_code
     else:
         try:
-            result = PythonResult.model_validate_json(operation.result_json or "")
+            validated = PythonResult.model_validate_json(operation.result_json or "")
         except ValueError:
-            result = None
-        if result is not None:
-            exit_code = result.exit_code
+            validated = None
+        if validated is not None:
+            success_bytes_valid = True
+            exit_code = validated.exit_code
             completion_observed = exit_code is not None
-
-    if operation.capability_id != "python_execute":
-        return None
-    envelope = None
-    if operation.status == "failed":
-        try:
-            envelope = FailedPythonReportV1.model_validate_json(
-                operation.result_json or ""
-            )
-        except ValueError:
-            return None
-        if envelope.error_code != operation.error_code:
-            return None
-    elif operation.status != "succeeded":
-        return None
 
     attempt = (
         db.query(TaskStepAttempt)
@@ -368,6 +365,11 @@ def project_python_report(db: Session, operation) -> PythonReportSummaryV2 | Non
         task = task_for_run(db, operation.run_id)
         if task is not None and attempt is not None:
             verified = attempt.step_id in _decoded_list(task.verified_steps_json)
+        if operation.result_json and not success_bytes_valid:
+            # Present result bytes that fail the maintained success contract
+            # contradict the ledger's claim about this very operation: corrupt
+            # evidence never yields a verified public report.
+            verified = False
 
     return PythonReportSummaryV2(
         schema_version=2,
@@ -391,13 +393,26 @@ def append_python_operation_outcome(db: Session, *, operation) -> None:
     vocabulary at the event door. The event lands (with its outbox notice)
     only when the caller transaction commits: replay legs return before any
     publication write, refusals raise before it, and rollback unwinds it.
-    The event service and schema classes are imported here, not at the
-    module top: ``events.service`` reads operation projections, so a top
-    level import would close an import cycle.
+
+    Only the v6 Planning graph mints (Important 1): this single door reads
+    the current-revision ``Run`` row for ``operation.run_id`` and returns
+    ZERO events when its maintained ``graph_version`` (``runs/models.py``,
+    ``server_default="1"``; the v6 Planning graph carries 6 - the authority
+    every maintained v6 gate already checks, e.g. ``runs/worker.py``) is not
+    that value. Legacy graph runs publish the same durable Python state with
+    their schema-1 events and NO schema-2 outcome. The production
+    ``planning_v2_enabled`` flag never decides here - the durable per-run
+    version is the gate. The event service and schema classes are imported
+    here, not at the module top: ``events.service`` reads operation
+    projections, so a top level import would close an import cycle.
     """
     from ..events.schemas import PythonOperationOutcomeEvent
     from ..events.service import append_schema2_event
+    from ..runs.models import Run
 
+    run = db.query(Run).filter(Run.id == operation.run_id).first()
+    if run is None or run.graph_version != 6:
+        return
     projected = project_python_report(db, operation)
     if projected is None:
         return

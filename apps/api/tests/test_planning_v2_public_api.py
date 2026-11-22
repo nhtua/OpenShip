@@ -43,6 +43,7 @@ from src.openship.events.service import (
 )
 from src.openship.execution.models import ToolOperation
 from src.openship.execution.projections import (
+    PythonReportSummaryV2,
     project_python_report,
 )
 from src.openship.execution.python_publication import FailedPythonReportV1
@@ -785,8 +786,13 @@ def test_python_report_projection_needs_a_durable_lane():
         assert succeeded_report.report_id is None
         assert succeeded_report.report_links == ()
         assert succeeded_report.source_links == (str(lane["source_id"]),)
-        assert succeeded_report.verified is True
         assert succeeded_report.status == "succeeded"
+        # The documented choice (19C fix round 1): this ledger lane has NO
+        # result bytes at all, so the durable verification record's claim
+        # stands - honest absence contradicts nothing - while the exit words
+        # stay UNKNOWN. Corrupt BYTES (below) are different: they contradict
+        # the ledger and demote ``verified`` to False.
+        assert succeeded_report.verified is True
 
         # V2 exit words are envelope evidence only: the failed lane re-reads
         # the committed envelope's certainty and exit, and a succeeded lane
@@ -798,6 +804,118 @@ def test_python_report_projection_needs_a_durable_lane():
         assert succeeded_report.schema_version == 2
         assert succeeded_report.completion_observed is False
         assert succeeded_report.exit_code is None
+
+    with TestSessionLocal() as db:
+        lane = _ledger_lane(db)
+        from src.openship.artifacts.contracts import ArtifactRef
+        from src.openship.sandboxes.python_tool import PythonResult
+
+        def _seed_succeeded_with_bytes(result_json: str, ordinal: int) -> ToolOperation:
+            operation = ToolOperation(
+                run_id=lane["origin"].id,
+                project_id=lane["project"].id,
+                conversation_id=lane["conversation"].id,
+                principal_id=lane["user"].id,
+                logical_call_id=f"call-bytes-{ordinal}",
+                capability_id="python_execute",
+                capability_version="1.0.0",
+                manifest_digest="a" * 64,
+                arguments_json="{}",
+                arguments_digest="b" * 64,
+                request_digest="c" * 64,
+                configuration_revision="d" * 64,
+                execution_bundle_digest="e" * 64,
+                status="succeeded",
+                result_json=result_json,
+                output_artifact_ids="[]",
+            )
+            db.add(operation)
+            db.flush()
+            db.add(
+                TaskStepAttempt(
+                    task_id=lane["task"].id,
+                    run_id=lane["origin"].id,
+                    plan_revision=int(lane["task"].current_revision),
+                    step_id="s1",
+                    ordinal=ordinal,
+                    graph_version=6,
+                    status="succeeded",
+                    operation_id=operation.id,
+                )
+            )
+            db.flush()
+            return operation
+
+        # The same ledger claim (step ``s1`` is verified) now names a lane
+        # with VALID typed success bytes: the exit word is evidence and the
+        # verified word may be True together.
+        valid_bytes = PythonResult(
+            source=ArtifactRef(
+                id=lane["source_id"],
+                sha256=_SOURCE_DIGEST,
+                size_bytes=12,
+                media_type="application/json",
+            ),
+            outputs={},
+            exit_code=0,
+            stdout="ok\n",
+            stderr="",
+        ).model_dump_json()
+        valid_lane = _seed_succeeded_with_bytes(valid_bytes, ordinal=3)
+        db.commit()
+
+        # A lane whose result bytes are PRESENT but contract-invalid: corrupt
+        # evidence, never a verified public report.
+        corrupt_lane = _seed_succeeded_with_bytes("{not-json", ordinal=4)
+        db.commit()
+
+        valid_report = project_python_report(db, valid_lane)
+        corrupt_report = project_python_report(db, corrupt_lane)
+        assert valid_report is not None
+        assert valid_report.verified is True, "valid bytes plus the ledger claim verify"
+        assert valid_report.completion_observed is True
+        assert valid_report.exit_code == 0
+        assert corrupt_report is not None
+        assert corrupt_report.status == "succeeded"
+        assert corrupt_report.completion_observed is False, "corrupt bytes never claim completion"
+        assert corrupt_report.exit_code is None, "corrupt bytes never invent an exit"
+        assert corrupt_report.verified is False, "corrupt bytes contradict the ledger claim"
+
+        # Strict contract: coercions are rejected BEFORE the certainty/exit
+        # validator can be satisfied, and mismatches refuse outright.
+        for coercions in (
+            {"completion_observed": False, "exit_code": "0"},
+            {"completion_observed": "false", "exit_code": None},
+            {"completion_observed": True, "exit_code": 1.0},
+        ):
+            with pytest.raises(ValidationError):
+                PythonReportSummaryV2(
+                    schema_version=2,
+                    report_id=None,
+                    operation_id=uuid.uuid4(),
+                    status="succeeded",
+                    error_code=None,
+                    source_links=(),
+                    report_links=(),
+                    verified=False,
+                    **coercions,
+                )
+        for mismatches in (
+            {"completion_observed": True, "exit_code": None},
+            {"completion_observed": False, "exit_code": 3},
+        ):
+            with pytest.raises(ValidationError):
+                PythonReportSummaryV2(
+                    schema_version=2,
+                    report_id=None,
+                    operation_id=uuid.uuid4(),
+                    status="succeeded",
+                    error_code=None,
+                    source_links=(),
+                    report_links=(),
+                    verified=False,
+                    **mismatches,
+                )
 
 
 def test_event_and_snapshot_report_match():
