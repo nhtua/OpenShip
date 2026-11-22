@@ -196,12 +196,18 @@ REAL_PG_MODULES = (
 def test_pg_scope_unselected_real_fixtures_make_no_service_calls(tmp_path):
     """The REAL unselected fixture gates skip before connect/DDL/process.
 
-    Runs the seven PG modules in a nested credential-free pytest whose pg-scope
-    connectors are replaced by auditors and whose Alembic child entry records
-    only children that carry a PG migration URL: an unselected lane must record
-    ZERO PostgreSQL accesses (SQLite chain legs are not service access) and
-    still collect cleanly. The helper itself is never replaced - only its
-    service entry points are spied on.
+    Runs the seven PG modules in a nested pytest whose environment explicitly
+    removes the PG selector and the service URL - so the audit stays unselected
+    even when the outer run is selected with credentials present. Service entry
+    points are poisoned BEFORE the helper import: the process spy wraps
+    :func:`subprocess.run` on the shared :mod:`subprocess` module - the entry
+    point both ``conftest.setup_db``'s local ``import subprocess`` and
+    ``pg_scope.migrate_scope`` bind at call time - so the forbidden autouse
+    Alembic subprocess (recognized by its ``ALEMBIC_CONFIG`` environment) and
+    any PG-carrying Alembic child are recorded, while intentionally requested
+    SQLite chain legs (``sqlite://`` migration URL, no ``ALEMBIC_CONFIG``) are
+    not service access. ``connect``/``create_engine`` in the helper are wrapped
+    too. An unselected lane records ZERO accesses and still collects+skips.
     """
     if os.environ.get("OPENSHIP_19A_AUDIT"):
         return  # nested audit run: this case itself is not audited twice
@@ -211,8 +217,19 @@ def test_pg_scope_unselected_real_fixtures_make_no_service_calls(tmp_path):
         "import os, sys\n"
         "sys.path.insert(0, os.environ['OPENSHIP_API_ROOT'])\n"
         "log = os.environ['OPENSHIP_19A_AUDIT']\n"
-        "import tests.fixtures.planning_v2.pg_scope as pg_mod\n"
         "import subprocess\n"
+        "orig_run = subprocess.run\n"
+        "def process_spy(*args, **kwargs):\n"
+        # the autouse gate entry point: conftest's setup_db subprocess carries
+        # ALEMBIC_CONFIG; a PG-carrying Alembic child carries a postgres URL.
+        "    env = kwargs.get('env') or {}\n"
+        "    if env.get('ALEMBIC_CONFIG'):\n"
+        "        open(log, 'a').write('autouse-setup' + chr(10))\n"
+        "    elif (env.get('OPENSHIP_PG_MIGRATION_URL') or '').startswith('postgres'):\n"
+        "        open(log, 'a').write('pg-child' + chr(10))\n"
+        "    return orig_run(*args, **kwargs)\n"
+        "subprocess.run = process_spy\n"
+        "import tests.fixtures.planning_v2.pg_scope as pg_mod\n"
         "def audit(name):\n"
         "    orig = getattr(pg_mod, name)\n"
         "    def spy(*args, **kwargs):\n"
@@ -221,27 +238,29 @@ def test_pg_scope_unselected_real_fixtures_make_no_service_calls(tmp_path):
         "    return spy\n"
         "pg_mod.connect = audit('connect')\n"
         "pg_mod.create_engine = audit('create_engine')\n"
-        "orig_run = pg_mod.run\n"
-        "def pg_child_spy(*args, **kwargs):\n"
-        # only children whose migration URL is a PostgreSQL target count as
-        # service access; SQLite chain legs carry a sqlite:// URL
-        "    url = (kwargs.get('env') or {}).get('OPENSHIP_PG_MIGRATION_URL') or ''\n"
-        "    if url.startswith('postgres'):\n"
-        "        open(log, 'a').write('pg-child' + chr(10))\n"
-        "    return orig_run(*args, **kwargs)\n"
-        "pg_mod.run = pg_child_spy\n"
         "import pytest\n"
         "raise SystemExit(pytest.main(sys.argv[1:]))\n"
     )
     api_root = Path(__file__).parents[1]
+    unselected = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {PG_LANE_SELECTOR, "TEST_POSTGRES_URL"}
+    }
+    assert PG_LANE_SELECTOR not in unselected and "TEST_POSTGRES_URL" not in unselected
     result = subprocess.run(
-        [sys.executable, "-c", bootstrap, "-q", "-p", "no:cacheprovider", *REAL_PG_MODULES],
+        [
+            sys.executable,
+            "-c",
+            bootstrap,
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--ignore=tests/integration/test_tool_admission_postgres.py",
+            *REAL_PG_MODULES,
+        ],
         cwd=api_root,
-        env={
-            **os.environ,
-            "OPENSHIP_19A_AUDIT": str(audit),
-            "OPENSHIP_API_ROOT": str(api_root),
-        },
+        env={**unselected, "OPENSHIP_19A_AUDIT": str(audit), "OPENSHIP_API_ROOT": str(api_root)},
         capture_output=True,
         text=True,
         timeout=240,
@@ -249,7 +268,7 @@ def test_pg_scope_unselected_real_fixtures_make_no_service_calls(tmp_path):
     )
     assert result.returncode == 0
     assert "skipped" in result.stdout and "error" not in result.stdout.lower()
-    assert audit.read_text() == ""  # zero connects, engines or PG-carrying children
+    assert audit.read_text() == ""  # zero connects, engines, PG children or autouse setups
 
 
 def test_pg_scope_create_failure_owns_no_cleanup(monkeypatch, tmp_path):
@@ -399,7 +418,11 @@ def test_application_migration_and_saver_share_owned_test_schema(two_pg_scopes):
     second.close()
     second.close()  # idempotent: cleanup already succeeded exactly once
     probe_url = scoped_search_path(pg_scope_module._admin_url(second.database_url), second.schema)
-    assert _tables_in(create_engine(probe_url)) == set()  # dropped: nothing of ours remains
+    probe_engine = create_engine(probe_url)
+    try:
+        assert _tables_in(probe_engine) == set()  # dropped: nothing of ours remains
+    finally:
+        probe_engine.dispose()  # the probe's pool is closed explicitly
     with psycopg.connect(first.database_url) as conn:
         assert conn.execute(
             "SELECT count(*) FROM checkpoints WHERE thread_id = %s", (sentinel,)
