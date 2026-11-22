@@ -11,16 +11,12 @@ process environment only.
 from __future__ import annotations
 
 import os
-import re
-import subprocess
-import sys
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, insert, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from src.openship.auth.models import User
@@ -33,66 +29,28 @@ from src.openship.runs.tasks.models import (
     TaskRecord,
 )
 from src.openship.workspace.models import Project
-from tests.integration.postgres import bounded_postgres_url
+from tests.fixtures.planning_v2.pg_scope import (
+    PG_LANE_SELECTOR,
+    migrate_scope,
+    open_pg_scope,
+    require_lane,
+)
 
 pytestmark = pytest.mark.postgres
 
 
 def _run_alembic(api_root: Path, tmp_path: Path, url: str, *args: str):
-    config_path = tmp_path / f"alembic-{uuid.uuid4().hex}.ini"
-    config_path.write_text(
-        f"[alembic]\nscript_location = {api_root / 'alembic'}\n"
-        f"sqlalchemy.url = {url.replace('%', '%%')}\n"
-        "[loggers]\nkeys = root,sqlalchemy,alembic\n"
-        "[handlers]\nkeys = console\n"
-        "[formatters]\nkeys = generic\n"
-        "[logger_root]\nlevel = WARN\nhandlers =\n"
-        "[logger_sqlalchemy]\nlevel = WARN\nhandlers =\nqualname = sqlalchemy.engine\n"
-        "[logger_alembic]\nlevel = WARN\nhandlers =\nqualname = alembic\n"
-        "[handler_console]\nclass = StreamHandler\nargs = (sys.stderr,)\n"
-        "[formatter_generic]\nformat = %(levelname)-5.5s [%(name)s] %(message)s\n"
-    )
-    return subprocess.run(
-        [sys.executable, "-m", "alembic", "-c", str(config_path), *args],
-        cwd=api_root,
-        env={**os.environ, "PYTHONPATH": f"{api_root / 'src'}:{api_root}"},
-        capture_output=True,
-        text=True,
-        timeout=240,
-        check=False,
-    )
+    """One maintained Alembic leg; the scoped URL stays in the child env."""
+    return migrate_scope(url, workdir=tmp_path, revision=args[-1], command=args[0])
 
 
 @pytest.fixture
 def owned_schema(tmp_path):
-    endpoint = os.environ.get("TEST_POSTGRES_URL")
-    if not endpoint:
-        pytest.skip(
-            "TEST_POSTGRES_URL is required for PostgreSQL migration qualification"
-        )
-    base_url = bounded_postgres_url(endpoint)
-    parsed = make_url(base_url)
-    schema = f"openship_continuation_{uuid.uuid4().hex}"
-    created = False
-    admin = create_engine(base_url)
-    engine = None
-    try:
-        with admin.begin() as connection:
-            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-        created = True
-        options = parsed.query.get("options", "")
-        url = parsed.update_query_dict(
-            {"options": f"{options} -c search_path={schema}".strip()}, append=False
-        ).render_as_string(hide_password=False)
-        engine = create_engine(url)
-        yield schema, url, engine
-    finally:
-        if engine is not None:
-            engine.dispose()
-        if created and re.fullmatch(r"openship_continuation_[0-9a-f]{32}", schema):
-            with admin.begin() as connection:
-                connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-        admin.dispose()
+    """One owned schema inside ``openship_test`` for the decision-record legs."""
+    if not require_lane(os.environ, PG_LANE_SELECTOR):
+        pytest.skip("the PostgreSQL planning-v2 lane is not selected")
+    with open_pg_scope(os.environ.get("TEST_POSTGRES_URL", ""), workdir=tmp_path) as scope:
+        yield scope.schema, scope.sql_url, scope.engine
 
 
 def _seed_inbox038_schema(api_root: Path, tmp_path: Path, url: str) -> None:

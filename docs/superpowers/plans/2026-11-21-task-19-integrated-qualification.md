@@ -10,7 +10,7 @@
 
 **Spec:** [Task 19 integrated qualification design](../specs/2026-11-21-task-19-integrated-qualification-design.md), approved with the user's `openship_test` amendment. Read it with [parent Task 19](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md) and the scope addendum linked from the spec.
 
-**Status:** PROPOSED — awaiting user review before implementation. Starting docs head `71a0052`; Task 18 code baseline `4a4e3d1`. Spec approval does not approve this unwritten-until-now execution plan. Review especially 19D's necessary public decision-binding read projection: the current UI has the pending request ID but cannot yet obtain every command binding through public reads.
+**Status:** APPROVED — implementation authorized; Task 19A in progress. Execution baseline `77ae128`; Task 18 code baseline `4a4e3d1`. The approved 19D scope includes the necessary public decision-binding read projection: the current UI has the pending request ID but cannot yet obtain every command binding through public reads. No unit is complete until its acceptance evidence and independent review are recorded.
 
 ## Global Constraints
 
@@ -119,14 +119,24 @@ assert "public" not in effective_search_path
 assert survivor_sentinel == original_sentinel  # after closing the other scope
 ```
 
-- [ ] **1. RED:** add `test_pg_scope_rejects_manual_qa_database_before_connect`, `test_pg_scope_rejects_public_or_foreign_schema_cleanup`, and `test_unselected_lanes_have_no_service_side_effects`. Use connector/process spies; bad target `"openship"` must produce zero connects, DDL or process calls. Assert credential sentinels absent from error text/repr.
-- [ ] **2. Run RED:** `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_planning_v2_lane_selection.py`. Missing helper/guards must fail for the intended reason.
-- [ ] **3. Implement selection and URL/ownership guards** in `pg_scope.py`. Derive `TEST_POSTGRES_URL` privately at execution time from the main-worktree configuration, changing only the database component to `openship_test` in ignored/process configuration; leave the source `.env` and its `DATABASE_URL` untouched. A supplied unsafe test URL is rejected, not silently retargeted.
+- [x] **1. RED:** add `test_pg_scope_rejects_manual_qa_database_before_connect`, `test_pg_scope_rejects_public_or_foreign_schema_cleanup`, and `test_unselected_lanes_have_no_service_side_effects`. Use connector/process spies; bad target `"openship"` must produce zero connects, DDL or process calls. Assert credential sentinels absent from error text/repr.
+  - Done 2026-11-21: three credential-free cases in `apps/api/tests/test_planning_v2_lane_selection.py` with poison spies inside the helper module; `PgTestScope.__repr__` hides the scoped URL.
+- [x] **2. Run RED:** `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_planning_v2_lane_selection.py`. Missing helper/guards must fail for the intended reason.
+  - Done 2026-11-21: RED captured with the helper withheld — `ImportError: cannot import name 'pg_scope' from 'tests.fixtures.planning_v2'` (collection error, the intended reason). Credential-free GREEN after implementing: `3 passed, 1 skipped` (the postgres-marked case skips when unselected).
+- [x] **3. Implement selection and URL/ownership guards** in `pg_scope.py`. Derive `TEST_POSTGRES_URL` privately at execution time from the main-worktree configuration, changing only the database component to `openship_test` in ignored/process configuration; leave the source `.env` and its `DATABASE_URL` untouched. A supplied unsafe test URL is rejected, not silently retargeted.
+  - Done 2026-11-21: `apps/api/tests/fixtures/planning_v2/pg_scope.py` implements `require_lane`/`test_database_url`/`PgTestScope`/`open_pg_scope`/`migrate_scope`; guard fires before any connect (spied zero calls); the main `.env` was read in-process only, never modified; process-environment derivation changes only the database component to `openship_test`.
 - [ ] **4. RED real isolation:** add a `postgres`-marked case in the selection-test file, `test_application_migration_and_saver_share_owned_test_schema`. Create two owned scopes; assert `current_database() == "openship_test"` and `current_schema() == scope.schema` for application and saver connections; `alembic_version`, checkpoint tables and session tables reside in that schema. Close one scope; assert the other scope and its sentinel survive. No canary is written to QA/public tables.
-- [ ] **5. Implement scoped migration/saver setup**, before application transactions. Keep `search_path` and timeout options when converting driver URLs. Assertions inspect `current_schemas(false)` as well as database identity, and missing owned schema is a failure, not a fallback.
+  - Written 2026-11-21 (case collects; guard + scope path exercised). Live half BLOCKED: the configured PostgreSQL server is not running (`pg_isready localhost:5432`: no response; no `openship-dev` compose project on this machine) so the selected run errors at scope creation with `Connection refused`. Remaining: run this case once the service is authorized to start.
+- [x] **5. Implement scoped migration/saver setup**, before application transactions. Keep `search_path` and timeout options when converting driver URLs. Assertions inspect `current_schemas(false)` as well as database identity, and missing owned schema is a failure, not a fallback.
+  - Done 2026-11-21: `open_pg_scope` migrates via the in-memory Config child before yielding, then verifies `current_database()`/`current_schemas(false)`; driver suffix is the only psycopg translation. Independently verified on the SQLite legs of `test_planning_v2_migration_postgres.py`: the same `migrate_scope` path ran the full 46-revision chain incl. `heads`, `history` (46 lines) and the coded downgrade refusal.
 - [ ] **6. Retrofit the seven selected PG fixtures**, preserving seeds/assertions/yield signatures. Remove their CREATE/DROP DATABASE paths, fixed global database names, stripped URL queries and `public` fallbacks; add the real selector behavior. Migration fresh/populated cases use separate schemas; restore helpers use the same scope URL. Tests that select head currently but assert an older head must get an explicit current-head pin with the observed mismatch recorded.
+  - Retrofit done 2026-11-21 for all seven modules: no CREATE/DROP DATABASE, no fixed database names, no stripped queries, no `public` search path; yield shapes preserved (`(url, engine)`, `(sessions, engine)`, `(schema, url, engine)`, `(bounded, lane, work, engine)`, `factory`). Observed mismatch recorded: `test_session_checkpoints_postgres.py` selected `head` while asserting stamp `planning040`; head is now `planning046`, so the fixture pins `revision="planning040"` explicitly.
+  - Remaining: live-PG verification of all seven (blocked by missing service, see item 7).
 - [ ] **7. GREEN:** run the selection file credential-free and its marked case with `OPENSHIP_TEST_PLANNING_V2_POSTGRES=1 ... -m postgres`; run PG-REGRESSION, API-LINT and API-LANE. All selected prerequisites must pass or be reported as blockers—do not execute unsafe fallbacks.
-- [ ] **8. Commit:** `test: isolate planning qualification in openship_test schemas`, using explicit touched paths and scanned message file. Update unit evidence locally; no `.env` or private generated configuration is staged.
+  - Credential-free GREEN 2026-11-21: selection file `3 passed, 1 skipped`; API-LINT `ruff check .` clean; API-LANE `2,847 passed / 2 skipped / 0 failed` across 8 shards (215.8 s), above the 2,844/2/0 floor.
+  - BLOCKER (no fallback taken): the PostgreSQL service is unavailable on this machine — the selected PG-REGRESSION run produced `5 passed, 38 errors`, every error `connection refused` at scope creation (5 passed = the module's SQLite legs). `pg_isready -h localhost -p 5432`: no response. The dev stack was NOT started from this unit: starting it would recreate the shared `openship-dev` compose project and shared credentials here (ownership/config drift). Actionable: authorize/start the configured server (e.g. `scripts/openship-stack -e dev`) in the owning worktree, or grant that permission, then rerun the PG-REGRESSION command.
+- [x] **8. Commit:** `test: isolate planning qualification in openship_test schemas`, using explicit touched paths and scanned message file. Update unit evidence locally; no `.env` or private generated configuration is staged.
+  - Staged exactly: the two new paths, the seven retrofit modules, and this plan document; no `.env`, no generated ini, no credentials in the message or staged diffs. Not yet independently reviewed.
 
 ## Task 19B — Exhaustion event correctness and planning047
 
@@ -397,5 +407,5 @@ verification and close/handoff. Five review-focus risks each have named tests.
 Service adapters preserve original fixture return shapes; all new shared helper
 interfaces are defined at their owning unit. No live-model lane is introduced.
 
-Implementation is still gated on user review of this plan. Preserve the already
-selected execution method; do not ask the user to choose it again.
+The user approved execution of this plan using the selected subagent-driven
+method. Preserve the per-unit review gates and record verified progress above.

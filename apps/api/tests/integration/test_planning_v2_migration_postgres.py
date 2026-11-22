@@ -43,14 +43,12 @@ import hashlib
 import json
 import os
 import subprocess
-import sys
 import uuid as uuid_module
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, insert, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from src.openship.artifacts.models import Artifact
@@ -83,7 +81,12 @@ from src.openship.runs.tasks.models import (
 from src.openship.runs.tasks.v6_contracts import TaskPlanV2, TaskStepV2
 from src.openship.runs.tasks.v6_projections import project_task_summary_v2
 from src.openship.workspace.models import Project
-from tests.integration.postgres import bounded_postgres_url
+from tests.fixtures.planning_v2.pg_scope import (
+    PG_LANE_SELECTOR,
+    migrate_scope,
+    open_pg_scope,
+    require_lane,
+)
 
 pytestmark = pytest.mark.postgres
 
@@ -133,35 +136,15 @@ V6_TABLES = (
 BASE = datetime(2026, 10, 1, tzinfo=UTC)
 
 
-def _alembic_ini(work: Path, url: str) -> Path:
-    ini = work / f"alembic-{uuid_module.uuid4().hex}.ini"
-    ini.write_text(
-        f"[alembic]\nscript_location = {API_ROOT / 'alembic'}\n"
-        f"sqlalchemy.url = {url.replace('%', '%%')}\n"
-        "[loggers]\nkeys = root,sqlalchemy,alembic\n"
-        "[handlers]\nkeys = console\n"
-        "[formatters]\nkeys = generic\n"
-        "[logger_root]\nlevel = WARN\nhandlers = console\n"
-        "[logger_sqlalchemy]\nlevel = WARN\nhandlers =\nqualname = sqlalchemy.engine\n"
-        "[logger_alembic]\nlevel = WARN\nhandlers =\nqualname = alembic\n"
-        "[handler_console]\nclass = StreamHandler\nargs = (sys.stderr,)\n"
-        "level = NOTSET\nformatter = generic\n"
-        "[formatter_generic]\nformat = %(levelname)-5.5s [%(name)s] %(message)s\n"
-        "datefmt = %H:%M:%S\n"
-    )
-    return ini
-
-
 def _alembic(work: Path, url: str, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [sys.executable, "-m", "alembic", "-c", str(_alembic_ini(work, url)), *args],
-        cwd=API_ROOT,
-        env={**os.environ, "PYTHONPATH": f"{API_ROOT / 'src'}:{API_ROOT}"},
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
-    )
+    """One maintained Alembic leg; the scoped URL stays in the child env only.
+
+    No ini file is written anywhere: the child keeps its Alembic ``Config`` in
+    memory, and refusal output stays assertable with the URL scrubbed out.
+    """
+    command = args[0]
+    revision = args[1] if len(args) > 1 else None
+    return migrate_scope(url, workdir=work, revision=revision, command=command)
 
 
 def _git(*args: str) -> subprocess.CompletedProcess:
@@ -212,70 +195,26 @@ def _row_counts(url: str) -> dict[str, int]:
 
 @pytest.fixture(scope="module")
 def pg_fresh_lane(tmp_path_factory):
-    """One disposable PostgreSQL database, empty, for the fresh re-run legs."""
-    service_url = os.environ.get("TEST_POSTGRES_URL")
-    if not service_url:
-        pytest.skip(
-            "TEST_POSTGRES_URL is required for the PostgreSQL migration re-run"
-        )
-    database = f"openship_migration_{uuid_module.uuid4().hex[:12]}"
-    parsed = make_url(bounded_postgres_url(service_url))
-    bounded_lane = parsed.set(database=database).render_as_string(hide_password=False)
-    lane_url = make_url(bounded_lane).set(query={}).render_as_string(hide_password=False)
-    admin = create_engine(service_url).execution_options(isolation_level="AUTOCOMMIT")
-    try:
-        with admin.connect() as connection:
-            connection.execute(text(f'CREATE DATABASE "{database}"'))
-    finally:
-        admin.dispose()
+    """Fresh semantics: one owned schema in ``openship_test``, empty of rows."""
+    if not require_lane(os.environ, PG_LANE_SELECTOR):
+        pytest.skip("the PostgreSQL planning-v2 lane is not selected")
     work = tmp_path_factory.mktemp("planning-v2-migration-fresh")
-    engine = create_engine(lane_url, pool_size=6, max_overflow=2)
-    try:
-        yield bounded_lane, lane_url, work, engine
-    finally:
-        engine.dispose()
-        admin = create_engine(service_url).execution_options(
-            isolation_level="AUTOCOMMIT"
-        )
-        try:
-            with admin.connect() as connection:
-                connection.execute(text(f'DROP DATABASE IF EXISTS "{database}"'))
-        finally:
-            admin.dispose()
+    with open_pg_scope(
+        os.environ.get("TEST_POSTGRES_URL", ""), workdir=work, revision=SEGMENT_START
+    ) as scope:
+        yield scope.sql_url, scope.sql_url, work, scope.engine
 
 
 @pytest.fixture(scope="module")
 def pg_populated_lane(tmp_path_factory):
-    """A second disposable database for the populated/downgrade/gate legs."""
-    service_url = os.environ.get("TEST_POSTGRES_URL")
-    if not service_url:
-        pytest.skip(
-            "TEST_POSTGRES_URL is required for the PostgreSQL migration safety legs"
-        )
-    database = f"openship_migration_{uuid_module.uuid4().hex[:12]}"
-    parsed = make_url(bounded_postgres_url(service_url))
-    bounded_lane = parsed.set(database=database).render_as_string(hide_password=False)
-    lane_url = make_url(bounded_lane).set(query={}).render_as_string(hide_password=False)
-    admin = create_engine(service_url).execution_options(isolation_level="AUTOCOMMIT")
-    try:
-        with admin.connect() as connection:
-            connection.execute(text(f'CREATE DATABASE "{database}"'))
-    finally:
-        admin.dispose()
+    """A second owned schema for the populated/downgrade/gate legs."""
+    if not require_lane(os.environ, PG_LANE_SELECTOR):
+        pytest.skip("the PostgreSQL planning-v2 lane is not selected")
     work = tmp_path_factory.mktemp("planning-v2-migration-populated")
-    engine = create_engine(lane_url, pool_size=6, max_overflow=2)
-    try:
-        yield bounded_lane, lane_url, work, engine
-    finally:
-        engine.dispose()
-        admin = create_engine(service_url).execution_options(
-            isolation_level="AUTOCOMMIT"
-        )
-        try:
-            with admin.connect() as connection:
-                connection.execute(text(f'DROP DATABASE IF EXISTS "{database}"'))
-        finally:
-            admin.dispose()
+    with open_pg_scope(
+        os.environ.get("TEST_POSTGRES_URL", ""), workdir=work, revision=SEGMENT_START
+    ) as scope:
+        yield scope.sql_url, scope.sql_url, work, scope.engine
 
 
 def _plan_json() -> str:

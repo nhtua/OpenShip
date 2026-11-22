@@ -1,21 +1,14 @@
-"""Composed v6 worker lifecycle on an owned disposable PostgreSQL schema."""
+"""Composed v6 worker lifecycle on a test-owned schema inside ``openship_test``."""
 
 from __future__ import annotations
 
 import json
 import os
-import re
-import subprocess
-import sys
 import uuid
 from datetime import UTC, datetime
-from pathlib import Path
 
 import httpx
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import make_url
-from sqlalchemy.orm import sessionmaker
 
 from src.openship.artifacts.filesystem import LocalArtifactStore
 from src.openship.auth.models import User
@@ -42,7 +35,11 @@ from src.openship.runs.tasks.verification import verify_step
 from src.openship.runs.worker import Worker
 from src.openship.workspace.models import Project
 from tests.conftest import configure_profiles, profile_spec
-from tests.integration.postgres import bounded_postgres_url
+from tests.fixtures.planning_v2.pg_scope import (
+    PG_LANE_SELECTOR,
+    open_pg_scope,
+    require_lane,
+)
 from tests.providers.conftest import (
     make_adapter,
     provider_stream,
@@ -51,87 +48,14 @@ from tests.providers.conftest import (
 
 pytestmark = pytest.mark.postgres
 
-_SCHEMA_PREFIX = "openship_v6_worker_"
-
-
-def _schema_name() -> str:
-    return f"{_SCHEMA_PREFIX}{uuid.uuid4().hex}"
-
-
-def _drop_owned_schema(engine, schema: str, *, created: bool) -> None:
-    if not created:
-        return
-    if re.fullmatch(r"openship_v6_worker_[0-9a-f]{32}", schema) is None:
-        raise ValueError("refusing to drop a schema outside this test's namespace")
-    with engine.begin() as connection:
-        connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-
-
 @pytest.fixture
 def v6_pg(tmp_path, monkeypatch):
-    service_url = os.environ.get("TEST_POSTGRES_URL")
-    if not service_url:
-        pytest.skip("TEST_POSTGRES_URL is required for the v6 worker integration")
-    parsed = make_url(bounded_postgres_url(service_url))
-    schema = _schema_name()
-    admin = create_engine(parsed)
-    created = False
-    lane_engine = None
-    old_database_url = settings.database_url
-    try:
-        with admin.begin() as connection:
-            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-        created = True
-        options = parsed.query.get("options", "")
-        lane_url = parsed.update_query_dict(
-            {"options": f"{options} -c search_path={schema},public".strip()},
-            append=False,
-        ).render_as_string(hide_password=False)
-        lane_engine = create_engine(lane_url)
-        with lane_engine.begin() as connection:
-            assert (
-                connection.execute(text("SELECT current_schema()")).scalar_one()
-                == schema
-            )
-            connection.execute(
-                text(
-                    f'CREATE TABLE "{schema}".alembic_version '
-                    "(version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
-                )
-            )
-        api_root = Path(__file__).parents[2]
-        ini = tmp_path / "alembic.ini"
-        ini.write_text(
-            f"[alembic]\nscript_location = {api_root / 'alembic'}\n"
-            f"sqlalchemy.url = {lane_url.replace('%', '%%')}\n"
-            "[loggers]\nkeys = root,sqlalchemy,alembic\n"
-            "[handlers]\nkeys = console\n"
-            "[formatters]\nkeys = generic\n"
-            "[logger_root]\nlevel = WARN\nhandlers = console\n"
-            "[logger_sqlalchemy]\nlevel = WARN\nhandlers =\nqualname = sqlalchemy.engine\n"
-            "[logger_alembic]\nlevel = WARN\nhandlers =\nqualname = alembic\n"
-            "[handler_console]\nclass = StreamHandler\nargs = (sys.stderr,)\n"
-            "[formatter_generic]\nformat = %(levelname)-5.5s [%(name)s] %(message)s\n"
-        )
-        migrated = subprocess.run(
-            [sys.executable, "-m", "alembic", "-c", str(ini), "upgrade", "head"],
-            cwd=api_root,
-            env={**os.environ, "PYTHONPATH": f"{api_root / 'src'}:{api_root}"},
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
-        assert migrated.returncode == 0, migrated.stderr
-        monkeypatch.setattr(settings, "database_url", lane_url)
-        factory = sessionmaker(bind=lane_engine, expire_on_commit=False)
-        yield factory
-    finally:
-        settings.database_url = old_database_url
-        if lane_engine is not None:
-            lane_engine.dispose()
-        _drop_owned_schema(admin, schema, created=created)
-        admin.dispose()
+    """One owned schema in ``openship_test``; the factory is scope-owned."""
+    if not require_lane(os.environ, PG_LANE_SELECTOR):
+        pytest.skip("the PostgreSQL planning-v2 lane is not selected")
+    with open_pg_scope(os.environ.get("TEST_POSTGRES_URL", ""), workdir=tmp_path) as scope:
+        monkeypatch.setattr(settings, "database_url", scope.sql_url)
+        yield scope.sessions
 
 
 def test_v6_inbox_admission_pins_worker_execution(v6_pg, monkeypatch, tmp_path):

@@ -3,18 +3,13 @@
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from threading import Barrier
 
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import make_url
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import text
 
 from src.openship.auth.models import User
 from src.openship.chat.models import Conversation, Message
@@ -22,92 +17,22 @@ from src.openship.runs.models import Outbox, Run, RunJob
 from src.openship.runs.queue import Claim
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.workspace.models import Project
-from tests.integration.postgres import bounded_postgres_url
+from tests.fixtures.planning_v2.pg_scope import (
+    PG_LANE_SELECTOR,
+    open_pg_scope,
+    require_lane,
+)
 
 pytestmark = pytest.mark.postgres
-LANE_DATABASE = "session_ownership_lane"
-
-
-def _alembic_ini(path: Path, url: str) -> Path:
-    api_root = Path(__file__).parents[2]
-    ini = path / "alembic.ini"
-    ini.write_text(
-        f"""[alembic]
-script_location = {api_root / 'alembic'}
-sqlalchemy.url = {url.replace('%', '%%')}
-[loggers]
-keys = root,sqlalchemy,alembic
-[handlers]
-keys = console
-[formatters]
-keys = generic
-[logger_root]
-level = WARN
-handlers = console
-[logger_sqlalchemy]
-level = WARN
-handlers =
-qualname = sqlalchemy.engine
-[logger_alembic]
-level = INFO
-handlers = console
-qualname = alembic
-[handler_console]
-class = StreamHandler
-args = (sys.stderr,)
-level = NOTSET
-formatter = generic
-[formatter_generic]
-format = %(levelname)-5.5s [%(name)s] %(message)s
-datefmt = %H:%M:%S
-"""
-    )
-    return ini
-
-
-def _run_alembic(ini: Path, *args: str) -> subprocess.CompletedProcess:
-    api_root = Path(__file__).parents[2]
-    return subprocess.run(
-        [sys.executable, "-m", "alembic", "-c", str(ini), *args],
-        cwd=api_root,
-        env={"PYTHONPATH": str(api_root / "src"), "ALEMBIC_CONFIG": str(ini)},
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
-
-
 @pytest.fixture(scope="module")
 def pg_lane(tmp_path_factory):
-    service_url = os.environ.get("TEST_POSTGRES_URL")
-    if not service_url:
-        pytest.skip("TEST_POSTGRES_URL is required for session ownership evidence")
-    bounded = bounded_postgres_url(service_url)
-    parsed = make_url(bounded)
-    lane_url = parsed.set(database=LANE_DATABASE).render_as_string(hide_password=False)
-    admin = create_engine(service_url).execution_options(isolation_level="AUTOCOMMIT")
-    try:
-        with admin.connect() as connection:
-            connection.execute(text(f'DROP DATABASE IF EXISTS "{LANE_DATABASE}"'))
-            connection.execute(text(f'CREATE DATABASE "{LANE_DATABASE}"'))
-    finally:
-        admin.dispose()
-    ini = _alembic_ini(tmp_path_factory.mktemp("session-ownership"), lane_url)
-    upgraded = _run_alembic(ini, "upgrade", "head")
-    assert upgraded.returncode == 0, upgraded.stderr
-    engine = create_engine(lane_url, pool_size=6, max_overflow=2)
-    sessions = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
-    try:
-        yield sessions, engine
-    finally:
-        engine.dispose()
-        admin = create_engine(service_url).execution_options(isolation_level="AUTOCOMMIT")
-        try:
-            with admin.connect() as connection:
-                connection.execute(text(f'DROP DATABASE IF EXISTS "{LANE_DATABASE}"'))
-        finally:
-            admin.dispose()
+    """One owned schema in ``openship_test``; the session factory is scope-owned."""
+    if not require_lane(os.environ, PG_LANE_SELECTOR):
+        pytest.skip("the PostgreSQL planning-v2 lane is not selected")
+    work = tmp_path_factory.mktemp("session-ownership")
+    with open_pg_scope(os.environ.get("TEST_POSTGRES_URL", ""), workdir=work) as scope:
+        yield scope.sessions, scope.engine
+
 
 
 def _identity(db, *, suffix=None, with_session=True):

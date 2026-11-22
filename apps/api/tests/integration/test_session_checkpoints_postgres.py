@@ -10,7 +10,7 @@ from threading import Event, Thread
 import psycopg
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -19,10 +19,10 @@ from src.openship.chat.models import Conversation
 from src.openship.runs.models import Run, RunJob
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.workspace.models import Project
-from tests.integration.postgres import bounded_postgres_url
-from tests.integration.test_phase7a_task_state_postgres import (
-    _alembic_ini,
-    _run_alembic,
+from tests.fixtures.planning_v2.pg_scope import (
+    PG_LANE_SELECTOR,
+    open_pg_scope,
+    require_lane,
 )
 
 pytestmark = pytest.mark.postgres
@@ -66,41 +66,22 @@ def remove_test_triggers(pg_lane):
 
 @pytest.fixture(scope="module")
 def pg_lane(tmp_path_factory):
-    service_url = os.environ.get("TEST_POSTGRES_URL")
-    if not service_url:
-        pytest.skip("TEST_POSTGRES_URL is required for disposable PostgreSQL proof")
-    parsed = make_url(bounded_postgres_url(service_url))
-    database = f"guarded_checkpoints_{uuid.uuid4().hex[:12]}"
-    bounded_lane_url = parsed.set(database=database).render_as_string(hide_password=False)
-    lane_url = make_url(bounded_lane_url).set(query={}).render_as_string(
-        hide_password=False
-    )
-    admin = create_engine(service_url).execution_options(isolation_level="AUTOCOMMIT")
-    try:
-        with admin.connect() as connection:
-            connection.execute(text(f'CREATE DATABASE "{database}"'))
-    finally:
-        admin.dispose()
-    ini = _alembic_ini(
-        tmp_path_factory.mktemp("guarded-checkpoints"), bounded_lane_url
-    )
-    built = _run_alembic(ini, "upgrade", "head")
-    assert built.returncode == 0, built.stderr
-    engine = create_engine(lane_url, pool_size=8, max_overflow=4)
-    with engine.connect() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "planning040"
-    try:
-        yield lane_url, engine
-    finally:
-        engine.dispose()
-        admin = create_engine(service_url).execution_options(
-            isolation_level="AUTOCOMMIT"
-        )
-        try:
-            with admin.connect() as connection:
-                connection.execute(text(f'DROP DATABASE IF EXISTS "{database}"'))
-        finally:
-            admin.dispose()
+    """One owned schema inside ``openship_test`` for the checkpoint proofs.
+
+    Observed mismatch (recorded 2026-11-21): this module used to select Alembic
+    ``head`` while asserting the stamp ``planning040``; head has since moved to
+    planning046, so the revision is now pinned explicitly instead.
+    """
+    if not require_lane(os.environ, PG_LANE_SELECTOR):
+        pytest.skip("the PostgreSQL planning-v2 lane is not selected")
+    work = tmp_path_factory.mktemp("guarded-checkpoints")
+    with open_pg_scope(
+        os.environ.get("TEST_POSTGRES_URL", ""), workdir=work, revision="planning040"
+    ) as scope:
+        engine = scope.engine
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "planning040"
+        yield scope.database_url, engine
 
 
 @pytest.fixture
@@ -637,8 +618,15 @@ def test_readiness_fails_without_tables(pg_lane):
     lane_url, _ = pg_lane
     schema = f"empty_{uuid.uuid4().hex[:12]}"
     with psycopg.connect(lane_url, autocommit=True) as conn:
-        conn.execute(f'CREATE SCHEMA "{schema}"')
-    empty_schema_url = f"{lane_url}?options=-c%20search_path%3D{schema}"
+        conn.execute("CREATE SCHEMA %%(name)s", {"name": schema})
+    empty_schema_url = make_url(lane_url).set(
+        query=[
+            (key, value)
+            for key, value in make_url(lane_url).query
+            if key != "options"
+        ]
+        + [("options", f"-c search_path={schema}")]
+    ).render_as_string(hide_password=False)
     try:
         with pytest.raises(RuntimeError, match="required tables"), get_checkpointer(
             empty_schema_url, require_tables=True

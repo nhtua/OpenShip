@@ -1,7 +1,7 @@
 """PostgreSQL qualification of audited session restore (Task 18C, spec 18-D4).
 
-Every leg runs against a disposable PostgreSQL database this module creates
-and drops: the coordinated restore across application rows + the checkpoint
+Every leg runs against one test-owned schema inside ``openship_test``: the
+coordinated restore across application rows + the checkpoint
 thread + an artifact backup must keep the SAME session identity (parent name
 verbatim), missing restore bytes must name the EXACT missing public ref and
 block admission so nothing runs on an empty thread (parent name verbatim),
@@ -25,8 +25,7 @@ import psycopg
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres import PostgresSaver
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from src.openship.artifacts.contracts import ArtifactRef
@@ -58,10 +57,10 @@ from src.openship.runs.sessions.restore import (
 )
 from src.openship.runs.tasks.models import TaskRecord
 from src.openship.workspace.models import Project
-from tests.integration.postgres import bounded_postgres_url
-from tests.integration.test_phase7a_task_state_postgres import (
-    _alembic_ini,
-    _run_alembic,
+from tests.fixtures.planning_v2.pg_scope import (
+    PG_LANE_SELECTOR,
+    open_pg_scope,
+    require_lane,
 )
 
 pytestmark = pytest.mark.postgres
@@ -80,49 +79,18 @@ SEEDED_ACCEPTED_DIGEST = "2" * 64
 
 @pytest.fixture(scope="module")
 def pg_lane(tmp_path_factory):
-    service_url = os.environ.get("TEST_POSTGRES_URL")
-    if not service_url:
-        pytest.skip(
-            "TEST_POSTGRES_URL is required for the disposable PostgreSQL restore proof"
-        )
-    database = f"openship_restore_{uuid_module.uuid4().hex[:12]}"
-    parsed = make_url(bounded_postgres_url(service_url))
-    bounded_lane_url = parsed.set(database=database).render_as_string(
-        hide_password=False
-    )
-    lane_url = make_url(bounded_lane_url).set(query={}).render_as_string(
-        hide_password=False
-    )
-    admin = create_engine(service_url).execution_options(isolation_level="AUTOCOMMIT")
-    try:
-        with admin.connect() as connection:
-            connection.execute(text(f'CREATE DATABASE "{database}"'))
-    finally:
-        admin.dispose()
-    built = _run_alembic(
-        _alembic_ini(tmp_path_factory.mktemp("session-restore"), bounded_lane_url),
-        "upgrade",
-        "head",
-    )
-    assert built.returncode == 0, built.stderr
-    engine = create_engine(lane_url, pool_size=6, max_overflow=2)
-    try:
-        with engine.connect() as connection:
+    """One owned schema in ``openship_test`` for the restore proofs."""
+    if not require_lane(os.environ, PG_LANE_SELECTOR):
+        pytest.skip("the PostgreSQL planning-v2 lane is not selected")
+    work = tmp_path_factory.mktemp("session-restore")
+    with open_pg_scope(os.environ.get("TEST_POSTGRES_URL", ""), workdir=work) as scope:
+        with scope.engine.connect() as connection:
             stamped = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
         assert stamped == HEAD_REVISION, stamped
-        yield lane_url, engine
-    finally:
-        engine.dispose()
-        admin = create_engine(service_url).execution_options(
-            isolation_level="AUTOCOMMIT"
-        )
-        try:
-            with admin.connect() as connection:
-                connection.execute(text(f'DROP DATABASE IF EXISTS "{database}"'))
-        finally:
-            admin.dispose()
+        yield scope.database_url, scope.engine
+
 
 
 def _checkpoint_state(thread_id: str, value: str, checkpoint_id: str) -> dict:
