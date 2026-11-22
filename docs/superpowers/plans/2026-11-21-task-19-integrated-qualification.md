@@ -145,6 +145,10 @@ assert survivor_sentinel == original_sentinel  # after closing the other scope
 - [x] **8. Commit:** `test: isolate planning qualification in openship_test schemas`, using explicit touched paths and scanned message file. Update unit evidence locally; no `.env` or private generated configuration is staged.
   - Staged exactly: the two new paths, the seven retrofit modules, and this plan document; no `.env`, no generated ini, no credentials in the message or staged diffs. Not yet independently reviewed.
 
+### Task 19A gate split (2026-11-21, controller ruling; fix round 2)
+- FIXTURE FOUNDATION (this unit's scope): credential-free guards/focused cases, the marked real-PG isolation proof, the seven-module retrofit mechanics, Ruff and the credential-free API-LANE are green and pending scoped re-review (`11e4a8a..6b9f7af`).
+- PG-REGRESSION QUALIFICATION remains OPEN for 19A overall: the selected seven-module run keeps reporting the pre-existing product failures — `plan_invalid` in `test_v6_inbox_admission_pins_worker_execution` (owned by the already-approved Task 19E current-planner/runtime integration) and the intermittent pending-write `OwnershipError` in `test_actual_graph_pending_write_ordering` (owned by Task 19F). Product code was not patched, the cases were not weakened/xfailed/deselected, and the runs were not repeated to call a flake resolved. 19A can be accepted for the fixture foundation only; its PG regression step stays OPEN until those owners land.
+
 ## Task 19B — Exhaustion event correctness and planning047
 
 **Files**
