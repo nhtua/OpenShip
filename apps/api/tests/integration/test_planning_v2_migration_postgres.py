@@ -200,8 +200,8 @@ def pg_fresh_lane(tmp_path_factory):
         pytest.skip("the PostgreSQL planning-v2 lane is not selected")
     work = tmp_path_factory.mktemp("planning-v2-migration-fresh")
     with open_pg_scope(
-        os.environ.get("TEST_POSTGRES_URL", ""), workdir=work, revision=SEGMENT_START
-    ) as scope:
+        os.environ.get("TEST_POSTGRES_URL", ""), workdir=work, revision=None
+    ) as scope:  # owned but UNMIGRATED: the fresh legs replay the chain themselves
         yield scope.sql_url, scope.sql_url, work, scope.engine
 
 
@@ -212,8 +212,8 @@ def pg_populated_lane(tmp_path_factory):
         pytest.skip("the PostgreSQL planning-v2 lane is not selected")
     work = tmp_path_factory.mktemp("planning-v2-migration-populated")
     with open_pg_scope(
-        os.environ.get("TEST_POSTGRES_URL", ""), workdir=work, revision=SEGMENT_START
-    ) as scope:
+        os.environ.get("TEST_POSTGRES_URL", ""), workdir=work, revision=None
+    ) as scope:  # owned but UNMIGRATED: the fresh legs replay the chain themselves
         yield scope.sql_url, scope.sql_url, work, scope.engine
 
 

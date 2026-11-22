@@ -52,8 +52,14 @@ def setup_db(request):
     Skipped for migration integration tests that manage their own schema.
     """
     test_path = request.node.fspath.strpath
-    if "integration" in test_path and (
-        "test_phase2_migration" in test_path
+    if (
+        # Planning-v2 lane selection file: its PG modules manage their own
+        # scopes, so the autouse Alembic subprocess must never run for it.
+        "test_planning_v2_lane_selection" in test_path
+        or (
+            "integration" in test_path
+            and (
+                "test_phase2_migration" in test_path
         or "test_run_commands_pg" in test_path
         or "test_retention_pg" in test_path
         or "test_provider_pinning" in test_path
@@ -77,6 +83,15 @@ def setup_db(request):
         or "test_task_decisions_postgres" in test_path
         or "test_session_restore_postgres" in test_path
         or "test_planning_v2_migration_postgres" in test_path
+        # Task 19A: the remaining planning-v2 PG modules manage their own
+        # owned schemas; the autouse Alembic subprocess must not run for them.
+        or "test_session_checkpoints_postgres" in test_path
+        or "test_session_ownership_postgres" in test_path
+        or "test_task_continuation_postgres" in test_path
+        or "test_task_continuation_decisions_postgres" in test_path
+        or "test_v6_composed_worker_postgres" in test_path
+            )
+        )
     ):
         yield
         return

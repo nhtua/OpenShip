@@ -9,15 +9,19 @@ Safety contract (P17/P18 of the Task 19 spec):
   ``planning_v2_test_<32 lowercase hex>``; teardown drops only a schema whose
   creation THIS context recorded - a name collision or a rolled-back create
   never hands cleanup ownership to this context, and cleanup is never keyed
-  by name prefix alone,
+  by name prefix alone. The owned identifier is captured privately and is
+  immutable through normal construction, so mutating the public ``schema``
+  name cannot redirect cleanup to a foreign schema;
 * credentials travel through the process environment only: they never appear
-  in argv, generated ini files, exception messages or object reprs,
+  in argv, generated ini files, exception messages or object reprs;
 * the Alembic child keeps its ``Config`` in memory (no credential-bearing ini
   exists at all, ignored or otherwise), and the scoped search path carries
   only the owned schema - ``public`` is omitted, so migrations and savers
   cannot fall through to shared tables.
 
-Fixtures use :func:`open_pg_scope` for the whole scope lifecycle and
+Fixtures use :func:`open_pg_scope` for the whole scope lifecycle (with
+``revision=None`` for an owned-but-unmigrated scope, so a test can reproduce
+its original historical migration sequence) and
 :func:`migrate_scope` for extra legs (historical revisions, downgrades).
 ``get_checkpointer`` and ``setup_checkpointer`` consume
 :attr:`PgTestScope.database_url` (the psycopg form) unchanged.
@@ -28,13 +32,13 @@ from __future__ import annotations
 import secrets
 import subprocess
 import sys
+import warnings
 from contextlib import contextmanager
 from pathlib import Path
 from subprocess import run
-from typing import Literal
 
 import psycopg
-from psycopg import connect
+from psycopg import connect, sql
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
@@ -46,7 +50,8 @@ ACCEPTED_DRIVERS = ("postgres", "postgresql", "postgres+psycopg", "postgresql+ps
 SQL_DRIVER = "postgresql+psycopg"
 #: Query parameters that cannot reroute a connection. Everything else - a
 #: ``database``/``dbname`` override, a host re-point, an unknown keyword - is
-#: refused. SSL/driver parameters and bounded waits stay available.
+#: refused. SSL/driver parameters and bounded waits stay available: libpq
+#: SSL settings (``sslmode``, ``sslrootcert``) are preserved on request.
 SAFE_QUERY_KEYS = frozenset(
     {
         "connect_timeout",
@@ -54,6 +59,8 @@ SAFE_QUERY_KEYS = frozenset(
         "prepare_threshold",
         "row_buffering_size",
         "ssl",
+        "sslmode",
+        "sslrootcert",
         "options",
     }
 )
@@ -110,16 +117,39 @@ def test_database_url(raw_url: str) -> str:
         raise ValueError("test lanes use the supported PostgreSQL psycopg driver only")
     if parsed.database != TEST_DATABASE:
         raise ValueError("automated lanes may only target the dedicated test database")
-    for key, _value in parsed.query:
+    for key in parsed.query:
         if key not in SAFE_QUERY_KEYS:
             raise ValueError("test lanes reject connection-rerouting query parameters")
-    _validate_options(dict(parsed.query).get("options", ""))
+    _validate_options(dict(parsed.query.items()).get("options", ""))
     return parsed.set(drivername=SQL_DRIVER).render_as_string(hide_password=False)
+
+
+def _render_psycopg_url(parsed) -> str:
+    """psycopg-compatible rendering of a parsed SQLAlchemy URL.
+
+    psycopg decodes URI query values with percent escapes only: an options
+    string whose spaces were rendered as ``+`` (SQLAlchemy's form encoding)
+    would become a bogus ``+name`` connection option. Spaces are re-encoded as
+    ``%20`` so the session-level SET directives survive.
+    """
+    rendered = parsed.render_as_string(hide_password=False)
+    head, sep, tail = rendered.partition("?")
+    if not sep:
+        return rendered
+    return head + "?" + tail.replace("+", "%20")
 
 
 def _translate_for_psycopg(sql_url: str) -> str:
     """Same URL with only the SQLAlchemy driver suffix translated away."""
-    return make_url(sql_url).set(drivername="postgresql").render_as_string(hide_password=False)
+    return _render_psycopg_url(make_url(sql_url).set(drivername="postgresql"))
+
+
+def _query_without_options(url: str) -> list:
+    return [
+        (key, value)
+        for key, value in make_url(url).query.items()
+        if key != "options"
+    ]
 
 
 def _admin_url(url: str) -> str:
@@ -129,8 +159,22 @@ def _admin_url(url: str) -> str:
     cleanup never relies on the search path or a name-prefix sweep.
     """
     parsed = make_url(url)
-    pairs = [(key, value) for key, value in parsed.query if key != "options"]
-    return parsed.set(query=pairs or None).render_as_string(hide_password=False)
+    return _render_psycopg_url(parsed.set(query=_query_without_options(url) or []))
+
+
+def scoped_search_path(sql_url: str, schema: str) -> str:
+    """Return the scoped SQLAlchemy URL whose search path is only ``schema``.
+
+    Prior SET options are preserved and the session-level ``search_path`` is
+    (re-)set to the owned schema alone; because :func:`test_database_url`
+    refuses any supplied ``public`` entry, the scoped path can never fall
+    through to shared tables.
+    """
+    parsed = make_url(sql_url)
+    prior = dict(parsed.query.items()).get("options", "")
+    query = _query_without_options(sql_url)
+    query.append(("options", f"{prior} -c search_path={schema}".strip()))
+    return _render_psycopg_url(parsed.set(query=query))
 
 
 class PgTestScope:
@@ -138,26 +182,20 @@ class PgTestScope:
 
     ``schema`` and the scoped psycopg connection URL (:attr:`database_url`,
     consumed unchanged by ``get_checkpointer``/``setup_checkpointer``) are
-    public; the engine and session factory are this scope's; creation
-    ownership is private and only set once this context has successfully
-    created its schema.
+    public; the engine and session factory are this scope's. Creation
+    ownership is private: normal construction can NOT claim it, only
+    :func:`open_pg_scope` records the exact identifier once its own ``CREATE
+    SCHEMA`` has succeeded, and cleanup uses that recorded identifier - never
+    a public (and mutable) name.
     """
 
-    def __init__(
-        self,
-        schema: str,
-        *,
-        database_url: str = "",
-        engine=None,
-        sessions=None,
-        created: bool = False,
-    ) -> None:
+    def __init__(self, schema: str) -> None:
         self.schema = schema
-        self.database_url = database_url
-        self.engine = engine
-        self.sessions = sessions
+        self.database_url = ""
         self.sql_url = ""
-        self._owned_schema = created
+        self.engine = None
+        self.sessions = None
+        self._owned_schema: str | None = None
         self._dropped = False
 
     def __repr__(self) -> str:
@@ -183,17 +221,19 @@ class PgTestScope:
 
     def close(self) -> None:
         """Dispose this scope and drop ONLY the schema it recorded as owned."""
-        if self.engine is not None:
-            self.engine.dispose()
         if self._dropped:
             return
-        if not self._owned_schema:
+        if self._owned_schema is None:
             raise ValueError(
                 f"refusing to drop schema {self.schema!r}: this context never created it"
             )
-        self._dropped = True
+        if self.engine is not None:
+            self.engine.dispose()
         with connect(_admin_url(self.database_url)) as connection:
-            connection.execute("DROP SCHEMA %%(name)s CASCADE", {"name": self.schema})
+            connection.execute(
+                sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(self._owned_schema))
+            )
+        self._dropped = True  # only after the cleanup actually succeeded
 
     def __enter__(self):
         raise TypeError("PgTestScope is not a context manager; use open_pg_scope")
@@ -207,7 +247,7 @@ def migrate_scope(
     *,
     workdir: Path,
     revision: str | None = "head",
-    command: Literal["upgrade", "downgrade"] = "upgrade",
+    command: str = "upgrade",
     timeout: int = 300,
 ) -> subprocess.CompletedProcess:
     """Run one maintained Alembic leg; the secret URL stays in the child env.
@@ -218,6 +258,8 @@ def migrate_scope(
     available for refusal tests; the URL and its password are scrubbed from
     both streams.
     """
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
     api_root = Path(__file__).resolve().parents[3]
     script = (
         "import os, sys\n"
@@ -245,7 +287,7 @@ def migrate_scope(
         check=False,
     )
     return subprocess.CompletedProcess(
-        ["alembic", command, revision],
+        ["alembic", command] + ([revision] if revision is not None else []),
         result.returncode,
         _sanitize(result.stdout, scoped_url),
         _sanitize(result.stderr, scoped_url),
@@ -256,77 +298,79 @@ def _sanitize(stream: str, secret_url: str) -> str:
     if secret_url and secret_url in stream:
         stream = stream.replace(secret_url, "[redacted-url]")
     parsed = make_url(secret_url) if secret_url else None
-    credential = parsed.password if parsed else None
     user_and_password = (
         parsed.render_as_string(hide_password=False).partition("://")[2].partition("@")[0]
         if parsed
         else None
     )
+    credential = parsed.password if parsed else None
     for token in (user_and_password, credential):
         if token and token in stream:
             stream = stream.replace(token, "[redacted]")
     return stream
 
 
+def _drop_owned(scope: PgTestScope, admin) -> None:
+    """Drop the schema THIS context recorded creating - exactly once per leg."""
+    if scope._owned_schema is None:
+        return
+    admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(scope._owned_schema)))
+
+
 @contextmanager
-def open_pg_scope(raw_url: str, *, workdir: Path, revision: str = "head"):
+def open_pg_scope(raw_url: str, *, workdir: Path, revision: str | None = "head"):
     """Open one owned scope: validate, create, migrate and verify, then yield.
 
     Validation happens BEFORE any service access. The schema is created with a
     plain ``CREATE SCHEMA`` (no ``IF NOT EXISTS``): a name collision never
     hands cleanup ownership to this context. The scoped search path carries
     only the owned schema; the migration child sees the URL in its process
-    environment only.
+    environment only. ``revision=None`` keeps the scope owned but UNMIGRATED,
+    so a test reproduces its original historical migration sequence itself.
     """
     sql_url = test_database_url(raw_url)  # before any connection
-    parsed = make_url(sql_url)
     schema = SCHEMA_PREFIX + secrets.token_hex(16)
-    prior_options = dict(parsed.query).get("options", "")
-    scoped_options = f"{prior_options} -c search_path={schema}".strip()
-    query = [(key, value) for key, value in parsed.query if key != "options"]
-    query.append(("options", scoped_options))
-    scoped_sql = parsed.set(drivername=SQL_DRIVER).set(query=query).render_as_string(
-        hide_password=False
-    )
-    admin = connect(
-        _translate_for_psycopg(
-            parsed.set(
-                query=[(key, value) for key, value in parsed.query if key != "options"] or None
-            ).render_as_string(hide_password=False)
-        ),
-        autocommit=True,
-    )
+    scoped_sql = scoped_search_path(sql_url, schema)
+    admin = connect(_translate_for_psycopg(_admin_url(sql_url)), autocommit=True)
     scope = PgTestScope(schema=schema)
     try:
-        admin.execute("CREATE SCHEMA %%(name)s", {"name": schema})
-        scope._owned_schema = True
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        scope._owned_schema = schema  # ownership recorded only after a successful create
         scope.database_url = _translate_for_psycopg(scoped_sql)
         scope.sql_url = scoped_sql
         scope.engine = create_engine(scoped_sql, pool_size=8, max_overflow=4)
         scope.sessions = sessionmaker(
             bind=scope.engine, autocommit=False, autoflush=False, expire_on_commit=False
         )
-        migrated = migrate_scope(scoped_sql, workdir=workdir, revision=revision)
-        assert migrated.returncode == 0, migrated.stderr
+        if revision is not None:
+            migrated = migrate_scope(scoped_sql, workdir=workdir, revision=revision)
+            assert migrated.returncode == 0, migrated.stderr
         with scope.engine.connect() as connection:
             database = connection.execute(text("SELECT current_database()")).scalar_one()
             schemas = connection.execute(text("SELECT current_schemas(false)")).scalar_one()
-            connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            if revision is not None:
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
         if database != TEST_DATABASE:
             raise AssertionError(f"migration landed outside the test database: {database}")
         if list(schemas) != [schema] or "public" in schemas:
             raise AssertionError(f"migration schema identity broken: {schemas}")
     except BaseException:
-        if scope._owned_schema:
+        if scope.engine is not None:
+            scope.engine.dispose()  # a created engine never leaks past failed setup
+        if scope._owned_schema is not None:
             try:  # the create succeeded and this leg failed: drop our own schema
-                admin.execute("DROP SCHEMA %%(name)s CASCADE", {"name": schema})
+                _drop_owned(scope, admin)
             except psycopg.Error as exc:
-                print(f"cleanup of this scope's own create failed: {exc}")
+                warnings.warn(
+                    f"cleanup of this scope's own create failed: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         admin.close()
         raise
     admin.close()
     try:
         yield scope
     finally:
-        if scope._dropped or scope._owned_schema:
+        if scope._owned_schema is not None:
             scope.close()  # cleanup is owned exactly by this context

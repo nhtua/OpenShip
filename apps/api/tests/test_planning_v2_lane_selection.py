@@ -3,21 +3,29 @@
 Credential-free cases run in every default lane and prove:
 
 * an unselected selector means no service access at all: even a bad target
-  ``openship`` URL and poison connections/process spies stay untouched,
-* a supplied unsafe URL is rejected before any connect/DDL/process call,
-* cleanup never drops a schema this context did not create, and ``public``
-  is never a usable search path for a test lane.
+  ``openship`` URL and poison connections/process spies stay untouched, and
+  the real unselected fixture gates of the PG modules skip BEFORE any connect,
+  engine construction or child process,
+* a supplied unsafe URL is rejected before any connect/DDL/process call, and
+  the specific guard refuses each rerouting shape - while legitimate options
+  (bounded waits, prepare thresholds, libpq SSL settings) are preserved,
+* cleanup never drops a schema this context did not create: a rolled-back or
+  colliding create owns no cleanup, while a scope that did create its schema
+  cleans exactly that schema (and disposes its engine) when setup fails,
+* credentials are hidden from :meth:`PgTestScope.__repr__`.
 
-The ``postgres`` marked case runs only when the lane is explicitly
-selected and proves real isolation: application (SQLAlchemy), Alembic and
-saver (psycopg) connections all share one owned schema inside
-``openship_test``, and closing one scope cannot disturb the other's
-survivors.
+The ``postgres`` marked case runs only when the lane is explicitly selected
+and proves real isolation: application (SQLAlchemy), Alembic and saver
+(psycopg) connections all share one owned schema inside
+``openship_test`` - verified through PostgreSQL's own ``tablename``
+introspection - and closing one scope cannot disturb the other's survivors.
 """
 
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
@@ -25,15 +33,19 @@ from pathlib import Path
 import psycopg
 import pytest
 from langgraph.checkpoint.postgres import PostgresSaver
-from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy import create_engine, text
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.engine import make_url
 
+from src.openship.runs.checkpoints import setup_checkpointer
 from tests.fixtures.planning_v2 import pg_scope as pg_scope_module
 from tests.fixtures.planning_v2.pg_scope import (
     PG_LANE_SELECTOR,
+    TEST_DATABASE,
     PgTestScope,
     open_pg_scope,
     require_lane,
+    scoped_search_path,
 )
 from tests.fixtures.planning_v2.pg_scope import (
     # the helper's name starts with ``test_``: alias it so pytest does not
@@ -47,6 +59,18 @@ QA_DATABASE = "openship"  # the manual-QA database an automated lane must never 
 #: An unsafe target URL used only to prove the guard fires first. The path is
 #: a credential-free sentinel: no real endpoint appears in this file.
 BAD_TARGET = "postgresql://sentinel-no-secret@127.0.0.1:1/openship"
+
+#: Table names that must be visible inside a migrated + saver-installed scope:
+#: the alembic head surface and the maintained saver contract tables.
+SHARED_TABLES = (
+    "alembic_version",
+    "conversation_sessions",
+    "session_entries",
+    "session_checkpoint_receipts",
+    "checkpoints",
+    "checkpoint_blobs",
+    "checkpoint_writes",
+)
 
 
 class _ServiceSpy:
@@ -68,6 +92,15 @@ def _poison(monkeypatch, calls: list) -> None:
     monkeypatch.setattr(pg_scope_module, "run", _ServiceSpy("run", calls))
 
 
+def _tables_in(engine) -> set[str]:
+    """Actual schema introspection: tables visible to this scoped engine.
+
+    The engine's search path carries only the scope's owned schema, so the
+    dialect's object-scope introspection returns exactly that schema's tables.
+    """
+    return set(sa_inspect(engine).get_table_names())
+
+
 def test_pg_scope_rejects_manual_qa_database_before_connect(monkeypatch):
     calls: list = []
     _poison(monkeypatch, calls)
@@ -78,6 +111,7 @@ def test_pg_scope_rejects_manual_qa_database_before_connect(monkeypatch):
         pass
     assert calls == []  # rejected openship target, before any connection
     message = str(refused.value)
+    assert message == "automated lanes may only target the dedicated test database"
     for secret in (QA_DATABASE, "sentinel-no-secret", BAD_TARGET):
         assert secret not in message
 
@@ -86,17 +120,21 @@ def test_pg_scope_rejects_public_or_foreign_schema_cleanup(monkeypatch):
     calls: list = []
     _poison(monkeypatch, calls)
     # 1. public-fallback search paths, database-routing query overrides and
-    #    unsafe connection options are refused at validation time.
-    for unsafe in (
-        "postgresql://x@127.0.0.1:1/openship_test?options=-c%20search_path%3Dpublic",
-        "postgresql://x@127.0.0.1:1/openship_test?options=-c%20search_path%3Dother%2Cpublic",
-        "postgresql://x@127.0.0.1:1/openship_test?database=openship",
-        "postgresql://x@127.0.0.1:1/openship_test?dbname=openship",
-        "postgresql://x@127.0.0.1:1/openship_test?options=-s%20DROP%20TABLE%20x",
-        "postgresql://x@127.0.0.1:1/openship_test?options=-c%20target%3Delsewhere",
-    ):
-        with pytest.raises(ValueError):
+    #    unsafe connection options are refused by the SPECIFIC guard: each
+    #    case asserts the refusal reason, so an incidental error (e.g. a
+    #    broken query iteration) can never pass in place of the guard.
+    refusals = {
+        "postgresql://x@127.0.0.1:1/openship_test?options=-c%20search_path%3Dpublic": "public may not be part of a test-lane search path",
+        "postgresql://x@127.0.0.1:1/openship_test?options=-c%20search_path%3Dother%2Cpublic": "public may not be part of a test-lane search path",
+        "postgresql://x@127.0.0.1:1/openship_test?database=openship": "test lanes reject connection-rerouting query parameters",
+        "postgresql://x@127.0.0.1:1/openship_test?dbname=openship": "test lanes reject connection-rerouting query parameters",
+        "postgresql://x@127.0.0.1:1/openship_test?options=-s%20DROP%20TABLE%20x": "rejected unsafe connection option",
+        "postgresql://x@127.0.0.1:1/openship_test?options=-c%20target%3Delsewhere": "rejected unsafe connection option",
+    }
+    for unsafe, reason in refusals.items():
+        with pytest.raises(ValueError) as refused:
             reject_database_url(unsafe)
+        assert str(refused.value) == reason
     assert calls == []
     # 2. a scope whose schema it never created refuses cleanup.
     unowned = PgTestScope(schema="planning_v2_test_deadbeefdeadbeefdeadbeefdeadbeef")
@@ -107,9 +145,29 @@ def test_pg_scope_rejects_public_or_foreign_schema_cleanup(monkeypatch):
     assert "public" not in str(refused.value)
 
 
-def test_unselected_lanes_have_no_service_side_effects(monkeypatch):
+def test_pg_scope_preserves_legitimate_query_options(monkeypatch):
+    """Bounded waits, psycopg tuning and libpq SSL settings survive validation."""
     calls: list = []
     _poison(monkeypatch, calls)
+    good = (
+        "postgresql://x@127.0.0.1:1/openship_test?connect_timeout=5"
+        "&request_timeout=30&prepare_threshold=64&row_buffering_size=64"
+        "&sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem"
+        "&options=-c%20lock_timeout%3D2000%20-c%20statement_timeout%3D5000"
+    )
+    kept = make_url(reject_database_url(good))
+    query = dict(kept.query.items())
+    assert query["connect_timeout"] == "5"
+    assert query["request_timeout"] == "30"
+    assert query["prepare_threshold"] == "64"
+    assert query["row_buffering_size"] == "64"
+    assert query["sslmode"] == "verify-full"
+    assert query["sslrootcert"] == "/etc/ca.pem"
+    assert query["options"] == "-c lock_timeout=2000 -c statement_timeout=5000"
+    assert calls == []
+
+
+def test_pg_scope_unselected_lanes_have_no_service_side_effects():
     environ_without_selector = {"TEST_POSTGRES_URL": BAD_TARGET}
     for environ in (
         environ_without_selector,  # a URL alone selects nothing
@@ -119,10 +177,147 @@ def test_unselected_lanes_have_no_service_side_effects(monkeypatch):
         {},
     ):
         assert require_lane(environ, SELECTED) is False
-    assert pg_scope_module.require_lane(os.environ, SELECTED) is (
+    assert require_lane(os.environ, SELECTED) is (
         os.environ.get(SELECTED, "") == "1"
+    )  # credential-free default lane: unselected
+
+
+REAL_PG_MODULES = (
+    "tests/integration/test_session_checkpoints_postgres.py",
+    "tests/integration/test_session_ownership_postgres.py",
+    "tests/integration/test_task_continuation_postgres.py",
+    "tests/integration/test_task_continuation_decisions_postgres.py",
+    "tests/integration/test_planning_v2_migration_postgres.py",
+    "tests/integration/test_session_restore_postgres.py",
+    "tests/integration/test_v6_composed_worker_postgres.py",
+)
+
+
+def test_pg_scope_unselected_real_fixtures_make_no_service_calls(tmp_path):
+    """The REAL unselected fixture gates skip before connect/DDL/process.
+
+    Runs the seven PG modules in a nested credential-free pytest whose pg-scope
+    connectors are replaced by auditors and whose Alembic child entry records
+    only children that carry a PG migration URL: an unselected lane must record
+    ZERO PostgreSQL accesses (SQLite chain legs are not service access) and
+    still collect cleanly. The helper itself is never replaced - only its
+    service entry points are spied on.
+    """
+    if os.environ.get("OPENSHIP_19A_AUDIT"):
+        return  # nested audit run: this case itself is not audited twice
+    audit = tmp_path / "service-access.log"
+    audit.write_text("")
+    bootstrap = (
+        "import os, sys\n"
+        "sys.path.insert(0, os.environ['OPENSHIP_API_ROOT'])\n"
+        "log = os.environ['OPENSHIP_19A_AUDIT']\n"
+        "import tests.fixtures.planning_v2.pg_scope as pg_mod\n"
+        "import subprocess\n"
+        "def audit(name):\n"
+        "    orig = getattr(pg_mod, name)\n"
+        "    def spy(*args, **kwargs):\n"
+        "        open(log, 'a').write(name + chr(10))\n"
+        "        return orig(*args, **kwargs)\n"
+        "    return spy\n"
+        "pg_mod.connect = audit('connect')\n"
+        "pg_mod.create_engine = audit('create_engine')\n"
+        "orig_run = pg_mod.run\n"
+        "def pg_child_spy(*args, **kwargs):\n"
+        # only children whose migration URL is a PostgreSQL target count as
+        # service access; SQLite chain legs carry a sqlite:// URL
+        "    url = (kwargs.get('env') or {}).get('OPENSHIP_PG_MIGRATION_URL') or ''\n"
+        "    if url.startswith('postgres'):\n"
+        "        open(log, 'a').write('pg-child' + chr(10))\n"
+        "    return orig_run(*args, **kwargs)\n"
+        "pg_mod.run = pg_child_spy\n"
+        "import pytest\n"
+        "raise SystemExit(pytest.main(sys.argv[1:]))\n"
     )
-    assert calls == []
+    api_root = Path(__file__).parents[1]
+    result = subprocess.run(
+        [sys.executable, "-c", bootstrap, "-q", "-p", "no:cacheprovider", *REAL_PG_MODULES],
+        cwd=api_root,
+        env={
+            **os.environ,
+            "OPENSHIP_19A_AUDIT": str(audit),
+            "OPENSHIP_API_ROOT": str(api_root),
+        },
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "skipped" in result.stdout and "error" not in result.stdout.lower()
+    assert audit.read_text() == ""  # zero connects, engines or PG-carrying children
+
+
+def test_pg_scope_create_failure_owns_no_cleanup(monkeypatch, tmp_path):
+    """A rolled-back/colliding create never hands cleanup to this context."""
+    statements: list = []
+
+    class _RollbackConnection:
+        def execute(self, statement, *parameters):
+            statements.append(str(statement))
+            raise psycopg.Error("simulated create collision: schema already exists")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(pg_scope_module, "connect", lambda *a, **k: _RollbackConnection())
+    calls: list = []
+    monkeypatch.setattr(pg_scope_module, "create_engine", _ServiceSpy("create_engine", calls))
+    monkeypatch.setattr(pg_scope_module, "run", _ServiceSpy("run", calls))
+    with pytest.raises(psycopg.Error), open_pg_scope(
+        "postgresql://x@127.0.0.1:1/openship_test", workdir=tmp_path
+    ):
+        pass
+    assert any("CREATE SCHEMA" in stmt for stmt in statements)
+    assert not any("DROP" in stmt for stmt in statements)  # owns no cleanup
+    assert calls == []  # no engine, no migration child
+
+
+def test_pg_scope_setup_failure_cleans_its_own_schema(monkeypatch, tmp_path):
+    """A created schema is dropped (once) when a later setup leg fails."""
+    statements: list = []
+    disposed: list = []
+
+    class _EngineSpy:
+        def dispose(self) -> None:
+            disposed.append("disposed")
+
+    class _ConnectionSpy:
+        def execute(self, statement, *parameters):
+            statements.append(str(statement))
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(pg_scope_module, "connect", lambda *a, **k: _ConnectionSpy())
+    monkeypatch.setattr(pg_scope_module, "create_engine", lambda *a, **k: _EngineSpy())
+    monkeypatch.setattr(
+        pg_scope_module, "run", _ServiceSpy("run", statements)
+    )  # the migration child access raises: setup fails after the create
+    with pytest.raises(AssertionError), open_pg_scope(
+        "postgresql://x@127.0.0.1:1/openship_test", workdir=tmp_path
+    ):
+        pass
+    creates = [stmt for stmt in statements if "CREATE SCHEMA" in stmt]
+    drops = [stmt for stmt in statements if "DROP" in stmt]
+    assert len(creates) == 1
+    assert len(drops) == 1  # this context cleaned the schema it created
+    assert disposed == ["disposed"]  # the created engine was disposed on failure
+
+
+def test_pg_scope_repr_hides_credentials():
+    scope = PgTestScope(schema="planning_v2_test_" + "0" * 32)
+    scope.database_url = (
+        "postgresql://SENTINEL-USER:SENTINEL-PASS@127.0.0.1:1"
+        "/openship_test?options=-c+search_path%3Dplanning_v2_test_" + "0" * 32
+    )
+    shown = repr(scope)
+    for secret in ("SENTINEL-USER", "SENTINEL-PASS", "postgresql://", "@"):
+        assert secret not in shown
 
 
 @pytest.fixture
@@ -135,7 +330,9 @@ def two_pg_scopes(tmp_path):
     scopes = []
     try:
         for index in range(2):
-            scopes.append(stack.enter_context(open_pg_scope(url, workdir=tmp_path / f"scope-{index}")))
+            work = tmp_path / f"scope-{index}"
+            work.mkdir()
+            scopes.append(stack.enter_context(open_pg_scope(url, workdir=work)))
     except BaseException:
         stack.close()
         raise
@@ -151,22 +348,26 @@ def test_application_migration_and_saver_share_owned_test_schema(two_pg_scopes):
     second.verify_connections()
     assert first.schema != second.schema
     for scope in (first, second):
+        setup_checkpointer(scope.database_url)  # maintained saver install
+    for scope in (first, second):
         with scope.engine.connect() as connection:
-            assert connection.execute(text("SELECT current_database()")).scalar_one() == "openship_test"
-            observed = connection.execute(text("SELECT current_schemas(false)")).scalar_one()
-            assert observed == (scope.schema,)
+            assert (
+                connection.execute(text("SELECT current_database()")).scalar_one()
+                == TEST_DATABASE
+            )
+            observed = list(
+                connection.execute(text("SELECT current_schemas(false)")).scalar_one()
+            )
+            assert observed == [scope.schema]  # psycopg arrays normalize like lists
             assert "public" not in observed
-            stamp = connection.execute(
-                text(f'SELECT version_num FROM "{scope.schema}".alembic_version')
-            ).scalar_one()
-            assert stamp == "planning046"  # current head: 46 revisions applied
-            for table in ("conversation_sessions", "session_entries", "checkpoints"):
-                assert connection.execute(
-                    text(f'SELECT to_regclass("{scope.schema}".{table})')
-                ).scalar_one() is not None
-                assert connection.execute(
-                    text(f'SELECT to_regclass("public".{table})')
-                ).scalar_one() is None  # no canary in shared/public tables
+            assert (
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "planning046"  # current head: 46 revisions applied
+            )
+        # Actual schema introspection: the engine's search path is the owned
+        # schema alone, so these names exist in THAT schema.
+        tables = _tables_in(scope.engine)
+        assert set(SHARED_TABLES) <= tables
     # application rows and saver tables both live in the owned schema
     sentinel = "sentinel-thread-for-19a"
     with psycopg.connect(first.database_url, autocommit=True) as conn:
@@ -191,16 +392,21 @@ def test_application_migration_and_saver_share_owned_test_schema(two_pg_scopes):
         ).fetchone()[0] == 0  # the other scope never sees this canary
     with PostgresSaver.from_conn_string(first.database_url) as saver:
         with saver.conn.cursor() as cur:
-            cur.execute("SELECT current_database(), current_schema()")
-            seen_database, seen_schema = cur.fetchone()
-        assert (seen_database, seen_schema) == ("openship_test", first.schema)
+            cur.execute("SELECT current_database() || '|' || current_schema() AS seen")
+            row = cur.fetchone()
+            seen = next(iter(row.values())) if hasattr(row, "values") else row[0]
+        assert tuple(seen.split("|")) == (TEST_DATABASE, first.schema)
     second.close()
+    second.close()  # idempotent: cleanup already succeeded exactly once
+    probe_url = scoped_search_path(pg_scope_module._admin_url(second.database_url), second.schema)
+    assert _tables_in(create_engine(probe_url)) == set()  # dropped: nothing of ours remains
     with psycopg.connect(first.database_url) as conn:
         assert conn.execute(
             "SELECT count(*) FROM checkpoints WHERE thread_id = %s", (sentinel,)
         ).fetchone()[0] == 1  # survivor_sentinel == original_sentinel
-    with Session(first.sessions) as db:
-        assert db.execute(
-            text("SELECT count(*) FROM conversation_sessions")
-        ).scalar_one() == 0  # the application session factory shares the schema
+    with first.sessions() as db:
+        assert (
+            db.execute(text("SELECT count(*) FROM conversation_sessions")).scalar_one()
+            == 0
+        )  # the application session factory shares the schema
     first.close()

@@ -49,7 +49,9 @@ def owned_schema(tmp_path):
     """One owned schema inside ``openship_test`` for the decision-record legs."""
     if not require_lane(os.environ, PG_LANE_SELECTOR):
         pytest.skip("the PostgreSQL planning-v2 lane is not selected")
-    with open_pg_scope(os.environ.get("TEST_POSTGRES_URL", ""), workdir=tmp_path) as scope:
+    with open_pg_scope(
+        os.environ.get("TEST_POSTGRES_URL", ""), workdir=tmp_path, revision=None
+    ) as scope:  # owned but UNMIGRATED: each leg replays its own chain
         yield scope.schema, scope.sql_url, scope.engine
 
 

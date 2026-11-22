@@ -10,8 +10,8 @@ from threading import Event, Thread
 import psycopg
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
+from psycopg import sql
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from src.openship.auth.models import User
@@ -23,6 +23,7 @@ from tests.fixtures.planning_v2.pg_scope import (
     PG_LANE_SELECTOR,
     open_pg_scope,
     require_lane,
+    scoped_search_path,
 )
 
 pytestmark = pytest.mark.postgres
@@ -68,19 +69,19 @@ def remove_test_triggers(pg_lane):
 def pg_lane(tmp_path_factory):
     """One owned schema inside ``openship_test`` for the checkpoint proofs.
 
-    Observed mismatch (recorded 2026-11-21): this module used to select Alembic
-    ``head`` while asserting the stamp ``planning040``; head has since moved to
-    planning046, so the revision is now pinned explicitly instead.
+    Observed mismatch (recorded 2026-11-21): this module used to run ``upgrade
+    head`` while asserting the stamp ``planning040``; head has since moved to
+    planning046. The fixture now migrates to the CURRENT head and asserts that
+    stamp, keeping the head-regression coverage instead of pinning the old
+    revision.
     """
     if not require_lane(os.environ, PG_LANE_SELECTOR):
         pytest.skip("the PostgreSQL planning-v2 lane is not selected")
     work = tmp_path_factory.mktemp("guarded-checkpoints")
-    with open_pg_scope(
-        os.environ.get("TEST_POSTGRES_URL", ""), workdir=work, revision="planning040"
-    ) as scope:
+    with open_pg_scope(os.environ.get("TEST_POSTGRES_URL", ""), workdir=work) as scope:
         engine = scope.engine
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "planning040"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "planning046"
         yield scope.database_url, engine
 
 
@@ -618,15 +619,8 @@ def test_readiness_fails_without_tables(pg_lane):
     lane_url, _ = pg_lane
     schema = f"empty_{uuid.uuid4().hex[:12]}"
     with psycopg.connect(lane_url, autocommit=True) as conn:
-        conn.execute("CREATE SCHEMA %%(name)s", {"name": schema})
-    empty_schema_url = make_url(lane_url).set(
-        query=[
-            (key, value)
-            for key, value in make_url(lane_url).query
-            if key != "options"
-        ]
-        + [("options", f"-c search_path={schema}")]
-    ).render_as_string(hide_password=False)
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+    empty_schema_url = scoped_search_path(lane_url, schema)
     try:
         with pytest.raises(RuntimeError, match="required tables"), get_checkpointer(
             empty_schema_url, require_tables=True
@@ -634,4 +628,4 @@ def test_readiness_fails_without_tables(pg_lane):
             pass
     finally:
         with psycopg.connect(lane_url, autocommit=True) as conn:
-            conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
