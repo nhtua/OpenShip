@@ -1,7 +1,9 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest'
+import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { mountWithRouter } from './helpers/mountWithRouter'
 import ChatView from '@/views/ChatView.vue'
+import TaskDecision from '@/components/chat/TaskDecision.vue'
 import { useChatStore } from '@/stores/chat'
 import { useTaskProgressStore } from '@/stores/taskProgress'
 import api, { conversationsApi, projectsApi, runsApi, submitTaskDecisionV2 } from '@/services/api'
@@ -1244,15 +1246,36 @@ describe('PlanningV2Mount', () => {
     const laneMid = chat.toolOperationsByConversation
       .get('flight-1')!.get('operation-flight-1')!
     expect(laneMid.python_report).toEqual(envelopeReport)
-    // …the DELAYED read lands now — the OLD projection is NOT installed over
-    // the newer envelope authority (reconciled by durable sequence).
+    // …the settling read starts at/after the envelope, so the SERVER answers
+    // what the winner is. (Mocked authenticated response in the shape the
+    // maintained projection produces; the real ledger advance is 19C's API
+    // evidence, apps/api/tests/test_planning_v2_operation_outcomes.py.)
+    const serverSettled: PythonReportSummaryV2 = {
+      ...envelopeReport,
+      report_id: 'a1a1a1a1-a1a1-4a1a-a1a1-a1a1a1a1a1a1',
+      verified: true,
+    }
+    const opsCallsAtLanding = opsRead.mock.calls.length
+    opsRead.mockResolvedValue({
+      data: { items: [{ ...baseOperation, python_report: serverSettled }], next_cursor: null },
+    } as never)
+    // …the DELAYED read lands: the OLD projection is NOT installed over the
+    // envelope authority (reconciled by durable sequence) and the ambiguous
+    // collision reaches the BOUNDED settling re-read — exactly ONE.
     await delayedRead
-    const laneAfter = chat.toolOperationsByConversation
-      .get('flight-1')!.get('operation-flight-1')!
-    expect(laneAfter.python_report).toEqual(envelopeReport)
-    expect(laneAfter.updated_at).toBe('2026-11-12T09:00:00Z')
-    // The reconciled authority still accepts genuinely newer envelopes — the
-    // fold's own sequence bound (25 > 22) and the timestamp belt say yes.
+    await vi.waitFor(
+      () => {
+        const lane = chat.toolOperationsByConversation.get('flight-1')!.get('operation-flight-1')!
+        expect(lane.python_report).toEqual(serverSettled)
+      },
+      { timeout: wait },
+    )
+    expect(opsRead.mock.calls.length).toBe(opsCallsAtLanding + 1)
+    // A genuinely newer envelope (25 > 22) still cannot be settled by LOCAL
+    // arithmetic over a non-attested read — it reaches ONE bounded settling
+    // re-read too, and the server's answer settles the lane (never the
+    // envelope installed by inference, nothing rewound).
+    const callsBeforeLateEnvelope = opsRead.mock.calls.length
     chat.processDurableEvent({
       id: 'outcome-flight-25',
       conversation_id: 'flight-1',
@@ -1262,9 +1285,15 @@ describe('PlanningV2Mount', () => {
       payload: { schema_version: 2, operation: laterEnvelopeReport },
       created_at: '2026-11-12T10:45:00Z',
     })
-    const laneFinal = chat.toolOperationsByConversation
-      .get('flight-1')!.get('operation-flight-1')!
-    expect(laneFinal.python_report).toEqual(laterEnvelopeReport)
+    await vi.waitFor(
+      () => {
+        const laneFinal = chat.toolOperationsByConversation
+          .get('flight-1')!.get('operation-flight-1')!
+        expect(laneFinal.python_report).toEqual(serverSettled)
+      },
+      { timeout: wait },
+    )
+    expect(opsRead.mock.calls.length).toBe(callsBeforeLateEnvelope + 1)
   })
 
   it('a bounded burst that cannot cover the request re-arms and surfaces a retryable state', async () => {
@@ -1374,23 +1403,36 @@ describe('PlanningV2Mount', () => {
     expect(cardMid.decisionBinding).toBeNull()
     expect(cardMid.sequence).toBe(23)
     expect(cardMid.progress.pending_decision_id).toBe(eNew)
-    // RE-ARM: a replayed qualifying event BELOW the last attested cursor
-    // (21 <= 22) — without the pending retry it would never re-fire —
-    // triggers the authenticated read again.
+    // REAL re-arm evidence (fix 5 Minor): NOT an artificial new-id event. A
+    // SAME durable-event replay — the store's own id dedupe, stable id,
+    // already-used sequence, exactly as a reconnect delivers it — is a NO-OP:
+    // no extra fetch, nothing fabricated or covered.
     chat.processDurableEvent({
-      id: 'exhaust-21b',
+      id: 'exhaust-21',
       conversation_id: 'exhaust-1',
       run_id: eRun,
       sequence: 21,
       type: 'task.continuation_requested',
-      payload: { schema_version: 2, task: eSummary(eNew) },
-      created_at: '2026-11-12T10:02:00Z',
+      payload: { schema_version: 2, task: eSummary(eOld) },
+      created_at: '2026-11-12T10:00:30Z',
     })
+    expect(exhaustFetches).toBe(3)
+    expect(store.cardsV2.get(eTask)!.decisionBinding).toBeNull()
+    // The BOUNDED RETRY CONTROL is what re-arms: mounted from the card's own
+    // state, the control exists only while pending-refresh, and one click
+    // performs at most ONE authenticated re-fetch through the MAINTAINED door.
+    const eCardMounted = store.cardsV2.get(eTask)!
+    const eWrapper = mount(TaskDecision, { props: { v6: eCardMounted } })
+    const eRetry = eWrapper.element.querySelector('[data-testid="task-decision-v6-retry"]')
+    if (eRetry === null) throw new Error('retry control must be mounted while pending-refresh')
+    eRetry.click()
     await vi.waitFor(
       () => {
         expect(store.cardsV2.get(eTask)!.decisionBinding).toEqual(eBinding(eNew))
       },
-      { timeout: wait },
+      {
+        timeout: wait,
+      },
     )
     // Bounded still: exactly ONE fetch for the retry burst — four total.
     expect(exhaustFetches).toBe(4)
@@ -1406,6 +1448,518 @@ describe('PlanningV2Mount', () => {
       task_id: eTask,
       session_id: eSession,
     }))
+    eWrapper.unmount()
+  })
+
+  it('an envelope the operation timestamp would belt out still reaches the server re-read', async () => {
+    // 19D fix 5 (R1/Imp 1): the operation's own `updated_at` NEVER decides an
+    // ambiguous case — verification projects from the TASK record, so a lane
+    // whose report came from a NON-ATTESTED read must route an envelope ABOVE
+    // the belt to the bounded settling re-read, not a silent return.
+    const chat = useChatStore()
+    chat.toolOperationsByConversation.clear()
+    const opsRead = vi.mocked(runsApi).getOperations
+    const baseOperation: import('@/types').ToolOperationSummary = {
+      id: 'operation-belt-1',
+      run_id: SUCCESSOR_RUN,
+      conversation_id: 'belt-1',
+      logical_call_id: 'call-1',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'a'.repeat(64),
+      status: 'succeeded',
+      error_code: null,
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-12T09:00:00Z',
+      updated_at: '2026-11-12T12:00:00Z',
+      finished_at: '2026-11-12T12:00:00Z',
+    }
+    const verifiedReport: PythonReportSummaryV2 = {
+      schema_version: 2,
+      report_id: '70707070-7070-4707-7070-707070707070',
+      operation_id: 'operation-belt-1',
+      status: 'succeeded',
+      error_code: null,
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified: true,
+      completion_observed: true,
+      exit_code: 0,
+    }
+    const envelopeReport: PythonReportSummaryV2 = {
+      ...verifiedReport,
+      report_id: '71717171-7171-4717-7171-717171717171',
+      verified: false,
+      exit_code: 2,
+    }
+    const refreshSettled: PythonReportSummaryV2 = {
+      ...verifiedReport,
+      report_id: '72727272-7272-4727-7272-727272727272',
+      verified: true,
+    }
+    // The authenticated read lands a verified report whose OPERATION
+    // timestamp (12:00) already postdates the envelope below (10:00) — the
+    // belt alone would silently return; the reconciliation runs FIRST.
+    opsRead.mockResolvedValue({
+      data: { items: [{ ...baseOperation, python_report: verifiedReport }], next_cursor: null },
+    } as never)
+    await chat.hydrateRunOperations('belt-1', SUCCESSOR_RUN)
+    const opsCallsBefore = opsRead.mock.calls.length
+    // The settling projection the server now holds (mock representing the
+    // maintained projection; 19C's API evidence proves the real ledger advance).
+    opsRead.mockResolvedValue({
+      data: { items: [{ ...baseOperation, python_report: refreshSettled }], next_cursor: null },
+    } as never)
+    chat.processDurableEvent({
+      id: 'outcome-belt-13',
+      conversation_id: 'belt-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 13,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: envelopeReport },
+      created_at: '2026-11-12T10:00:00Z',
+    })
+    // NOT a silent drop: the read is PRESERVED at once (never the envelope's
+    // older projection applied)…
+    const laneAfterEvent = chat.toolOperationsByConversation
+      .get('belt-1')!.get('operation-belt-1')!
+    expect(laneAfterEvent.python_report).toEqual(verifiedReport)
+    // …and the ambiguous case REACHES the bounded server re-read.
+    expect(opsRead.mock.calls.length).toBe(opsCallsBefore + 1)
+    await vi.waitFor(
+      () => {
+        const lane = chat.toolOperationsByConversation.get('belt-1')!.get('operation-belt-1')!
+        expect(lane.python_report).toEqual(refreshSettled)
+      },
+      { timeout: wait },
+    )
+  })
+
+  it('the settling server read pages to a later-page lane and retries retained work', async () => {
+    // 19D fix 5 (R2/Imp 2): the settling read follows the MAINTAINED
+    // pagination path (first page + `data.next_cursor` → `{ cursor }`),
+    // BOUNDED at 3 pages per settling read, until it reaches the affected
+    // lane; a FAILED settling read RETAINS the work and a later burst retries.
+    const chat = useChatStore()
+    chat.toolOperationsByConversation.clear()
+    const opsRead = vi.mocked(runsApi).getOperations
+    const targetOp: import('@/types').ToolOperationSummary = {
+      id: 'operation-paged-1',
+      run_id: SUCCESSOR_RUN,
+      conversation_id: 'paged-1',
+      logical_call_id: 'call-1',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'a'.repeat(64),
+      status: 'succeeded',
+      error_code: null,
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-12T09:00:00Z',
+      updated_at: '2026-11-12T09:00:00Z',
+      finished_at: '2026-11-12T10:00:00Z',
+    }
+    const fillerOp: import('@/types').ToolOperationSummary = {
+      ...targetOp,
+      id: 'operation-paged-filler',
+      logical_call_id: 'call-2',
+    }
+    const oldReport: PythonReportSummaryV2 = {
+      schema_version: 2,
+      report_id: '73737373-7373-4737-7373-737373737373',
+      operation_id: 'operation-paged-1',
+      status: 'succeeded',
+      error_code: null,
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified: false,
+      completion_observed: true,
+      exit_code: 0,
+    }
+    const envelopeReport: PythonReportSummaryV2 = {
+      ...oldReport,
+      report_id: '74747474-7474-4747-7474-747474747474',
+      exit_code: 3,
+    }
+    const page2Settled: PythonReportSummaryV2 = {
+      ...oldReport,
+      report_id: '75757575-7575-4757-7575-757575757575',
+      verified: true,
+    }
+    const retrySettled: PythonReportSummaryV2 = {
+      ...oldReport,
+      report_id: '76767676-7676-4767-7676-767676767676',
+      verified: true,
+      exit_code: 0,
+    }
+    let pagedReads = 0
+    opsRead.mockImplementation((async (runId: string, options: { cursor?: string | null } = {}) => {
+      pagedReads += 1
+      // Phase 1: the hydrating read lands the target with the OLD report.
+      if (pagedReads === 1) {
+        return {
+          data: { items: [{ ...targetOp, python_report: oldReport }], next_cursor: null },
+        } as never
+      }
+      // Phase 2 (the settling read): page 1 does NOT contain the lane; the
+      // MAINTAINED cursor leads to it on page 2 — bounded paging reaches it.
+      if (pagedReads === 2) {
+        return {
+          data: { items: [fillerOp], next_cursor: 'page-2' },
+        } as never
+      }
+      if (pagedReads === 3) {
+        expect(options).toEqual({ cursor: 'page-2' })
+        return {
+          data: { items: [{ ...targetOp, python_report: page2Settled }], next_cursor: null },
+        } as never
+      }
+      // Phase 3: the SECOND settling read FAILS — the work must be RETAINED.
+      if (pagedReads === 4) throw new Error('settling read failed')
+      // Phase 4: the RETRY burst reaches the lane again.
+      return {
+        data: { items: [{ ...targetOp, python_report: retrySettled }], next_cursor: null },
+      } as never
+    }) as never)
+    await chat.hydrateRunOperations('paged-1', SUCCESSOR_RUN)
+    // An ambiguous envelope over the non-attested read: preserved at once…
+    chat.processDurableEvent({
+      id: 'outcome-paged-17',
+      conversation_id: 'paged-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 17,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: envelopeReport },
+      created_at: '2026-11-12T14:00:00Z',
+    })
+    const laneAfterEvent = chat.toolOperationsByConversation
+      .get('paged-1')!.get('operation-paged-1')!
+    expect(laneAfterEvent.python_report).toEqual(oldReport)
+    // …and the settling read PAGINATES to the lane: exactly 3 bounded pages.
+    await vi.waitFor(
+      () => {
+        const lane = chat.toolOperationsByConversation.get('paged-1')!.get('operation-paged-1')!
+        expect(lane.python_report).toEqual(page2Settled)
+      },
+      { timeout: wait },
+    )
+    expect(pagedReads).toBe(3)
+    // A FAILED settling read advances nothing but RETAINS the work…
+    chat.processDurableEvent({
+      id: 'outcome-paged-21',
+      conversation_id: 'paged-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 21,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: envelopeReport },
+      created_at: '2026-11-12T15:00:00Z',
+    })
+    await vi.waitFor(
+      () => {
+        expect(pagedReads).toBe(4)
+      },
+      { timeout: wait },
+    )
+    const laneAfterFailure = chat.toolOperationsByConversation
+      .get('paged-1')!.get('operation-paged-1')!
+    expect(laneAfterFailure.python_report).toEqual(page2Settled)
+    // …and the NEXT burst retries it — the settled report lands.
+    chat.processDurableEvent({
+      id: 'outcome-paged-25',
+      conversation_id: 'paged-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 25,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: envelopeReport },
+      created_at: '2026-11-12T15:30:00Z',
+    })
+    await vi.waitFor(
+      () => {
+        const lane = chat.toolOperationsByConversation.get('paged-1')!.get('operation-paged-1')!
+        expect(lane.python_report).toEqual(retrySettled)
+      },
+      { timeout: wait },
+    )
+    expect(pagedReads).toBe(5)
+  })
+
+  it('a read that may include the envelope settles at the server, not either local side', async () => {
+    // 19D fix 5 (R3/Imp 3): the read-start boundary is only browser-seen, so
+    // an envelope ABOVE it does not outrank the response — the collision is
+    // AMBIGUOUS. Neither the envelope nor the possibly-newer read may silently
+    // win: the bounded settling re-read (starting at/after BOTH) decides.
+    const chat = useChatStore()
+    chat.toolOperationsByConversation.clear()
+    const opsRead = vi.mocked(runsApi).getOperations
+    const baseOperation: import('@/types').ToolOperationSummary = {
+      id: 'operation-incl-1',
+      run_id: SUCCESSOR_RUN,
+      conversation_id: 'incl-1',
+      logical_call_id: 'call-1',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'a'.repeat(64),
+      status: 'succeeded',
+      error_code: null,
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-12T09:00:00Z',
+      updated_at: '2026-11-12T09:00:00Z',
+      finished_at: '2026-11-12T10:00:00Z',
+    }
+    const envelopeReport: PythonReportSummaryV2 = {
+      schema_version: 2,
+      report_id: '77777777-7777-4777-7777-777777777777',
+      operation_id: 'operation-incl-1',
+      status: 'succeeded',
+      error_code: null,
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified: false,
+      completion_observed: true,
+      exit_code: 0,
+    }
+    const newerEnvelope: PythonReportSummaryV2 = {
+      ...envelopeReport,
+      report_id: '78787878-7878-4787-7878-787878787878',
+    }
+    const delayedReadReport: PythonReportSummaryV2 = {
+      ...envelopeReport,
+      report_id: '79797979-7979-4797-7979-797979797979',
+      verified: true,
+    }
+    const serverFinal: PythonReportSummaryV2 = {
+      ...envelopeReport,
+      report_id: '80808080-8080-4808-8080-808080808080',
+      verified: true,
+    }
+    opsRead.mockResolvedValue({
+      data: { items: [baseOperation], next_cursor: null },
+    } as never)
+    await chat.hydrateRunOperations('incl-1', SUCCESSOR_RUN)
+    // The delayed read (its start boundary is BEFORE the envelope below)…
+    const delayedRead = chat.hydrateRunOperations('incl-1', SUCCESSOR_RUN)
+    // …and an outcome envelope folds WHILE it is in flight (applied: no
+    // report to protect — envelope authority so far).
+    chat.processDurableEvent({
+      id: 'outcome-incl-22',
+      conversation_id: 'incl-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 22,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: envelopeReport },
+      created_at: '2026-11-12T10:30:00Z',
+    })
+    // The read MAY have included the envelope (its commit could precede the
+    // server executing it) — the COLLISION is ambiguous: the delayed read is
+    // NOT auto-installed over the envelope, nor does the envelope silently
+    // defeat the read. NEITHER side wins; a bounded settling read decides.
+    opsRead.mockResolvedValue({
+      data: { items: [{ ...baseOperation, python_report: delayedReadReport }], next_cursor: null },
+    } as never)
+    await delayedRead
+    const laneAfterCollision = chat.toolOperationsByConversation
+      .get('incl-1')!.get('operation-incl-1')!
+    // The delayed read is NOT trusted over the envelope by local arithmetic: the
+    // collision reaches the bounded settling re-read (one, started at/after
+    // BOTH), and the lane settles at the SERVER's answer — here the server
+    // confirms the read's own projection. Neither side silently wins, and the
+    // envelope is never installed by inference.
+    expect(laneAfterCollision.python_report).toEqual(delayedReadReport)
+    // A NEWER verification envelope arrives (later task-side verification) —
+    // the lane keeps the FRESHEST envelope authority while the server settles,
+    // and the final state is the SERVER's read: never the stale envelope,
+    // never a local-arithmetic winner.
+    opsRead.mockResolvedValue({
+      data: { items: [{ ...baseOperation, python_report: serverFinal }], next_cursor: null },
+    } as never)
+    chat.processDurableEvent({
+      id: 'outcome-incl-27',
+      conversation_id: 'incl-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 27,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: newerEnvelope },
+      created_at: '2026-11-12T10:45:00Z',
+    })
+    await vi.waitFor(
+      () => {
+        const lane = chat.toolOperationsByConversation.get('incl-1')!.get('operation-incl-1')!
+        expect(lane.python_report).toEqual(serverFinal)
+      },
+      { timeout: wait },
+    )
+    const laneFinal = chat.toolOperationsByConversation
+      .get('incl-1')!.get('operation-incl-1')!
+    expect(laneFinal.python_report).toEqual(serverFinal)
+    expect((laneFinal.python_report as PythonReportSummaryV2).verified).toBe(true)
+  })
+
+  it('every task of a wide burst gets its own retry state and the retry control re-arms once', async () => {
+    // 19D fix 5 (R4/Imp 4): rehydration coalesces per CONVERSATION but the
+    // pending state is PER AFFECTED TASK; and a waiting user has a BOUNDED
+    // retry control (enabled only while THAT task is pending-refresh, one
+    // authenticated re-fetch per click, MAINTAINED snapshot door — no new
+    // authority, no new payload field). A SAME-durable-event replay (the
+    // store's own id dedupe) is a NO-OP that fabricates nothing.
+    const chat = useChatStore()
+    const store = useTaskProgressStore()
+    const snap = vi.mocked(runsApi).getSnapshot
+    snap.mockReset()
+    let retryFetches = 0
+    const taskA = 'a9a9a9a9-a9a9-4a9a-a9a9-a9a9a9a9a9a9'
+    const taskB = 'bababbbb-baba-4bab-baba-babababababb'
+    const originA = 'c1c1c1c1-c1c1-4c1c-c1c1-c1c1c1c1c1c1'
+    const originB = 'd2d2d2d2-d2d2-4d2d-d2d2-d2d2d2d2d2d2'
+    const reqOld = 'e3e3e3e3-e3e3-4e3e-e3e3-e3e3e3e3e3e3'
+    const reqNew = 'f4f4f4f4-f4f4-4f4f-f4f4-f4f4f4f4f4f4'
+    const sessionR = '0a0b0c0d-0a0b-40a0-0a0b-0a0b0a0b0a0b'
+    const summaryFor = (task: string, origin: string, pending: string | null) => ({
+      ...v6Summary(),
+      task_id: task,
+      origin_run_id: origin,
+      current_run_id: origin,
+      pending_decision_id: pending,
+    })
+    const bindingFor = (task: string, origin: string, requestId: string) => ({
+      ...decisionBinding(),
+      request: {
+        ...decisionBinding().request,
+        request_id: requestId,
+        task_id: task,
+        origin_run_id: origin,
+      },
+      session_id: sessionR,
+    })
+    snap.mockImplementation((async (conversation: string) => {
+      retryFetches += 1
+      // THREE successive LAGGING responses (20, 21, 22) then the covering 23.
+      const captured = retryFetches <= 3 ? 19 + retryFetches : 23
+      const wide = captured >= 23
+      return {
+        data: {
+          conversation_id: conversation,
+          sequence: captured,
+          events: [],
+          session: null,
+          inbox: [],
+          task_summaries: {
+            [taskA]: summaryFor(taskA, originA, wide ? reqNew : reqOld),
+            [taskB]: summaryFor(taskB, originB, wide ? reqNew : reqOld),
+          },
+          task_decisions: wide
+            ? {
+              [taskA]: bindingFor(taskA, originA, reqNew),
+              [taskB]: bindingFor(taskB, originB, reqNew),
+            }
+            : {},
+        } as never,
+      } as never
+    }) as never)
+    // A conversation-wide burst across TWO tasks; the burst owner is taskA.
+    chat.processDurableEvent({
+      id: 'retry-20a',
+      conversation_id: 'retry-1',
+      run_id: originA,
+      sequence: 20,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: summaryFor(taskA, originA, reqOld) },
+      created_at: '2026-11-12T10:00:00Z',
+    })
+    chat.processDurableEvent({
+      id: 'retry-21a',
+      conversation_id: 'retry-1',
+      run_id: originA,
+      sequence: 21,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: summaryFor(taskA, originA, reqOld) },
+      created_at: '2026-11-12T10:00:30Z',
+    })
+    chat.processDurableEvent({
+      id: 'retry-22b',
+      conversation_id: 'retry-1',
+      run_id: originB,
+      sequence: 22,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: summaryFor(taskB, originB, reqOld) },
+      created_at: '2026-11-12T10:01:00Z',
+    })
+    chat.processDurableEvent({
+      id: 'retry-23b',
+      conversation_id: 'retry-1',
+      run_id: originB,
+      sequence: 23,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: summaryFor(taskB, originB, reqNew) },
+      created_at: '2026-11-12T10:01:30Z',
+    })
+    // Exhaustion marks EVERY affected task — not just the burst's first
+    // caller — each with its own retryable state, nothing bound or invented.
+    await vi.waitFor(
+      () => {
+        expect(store.cardsV2.get(taskA)!.decisionPendingRefresh).toBe(true)
+        expect(store.cardsV2.get(taskB)!.decisionPendingRefresh).toBe(true)
+      },
+      {
+        timeout: wait,
+      },
+    )
+    expect(retryFetches).toBe(3)
+    expect(store.cardsV2.get(taskA)!.decisionBinding).toBeNull()
+    expect(store.cardsV2.get(taskB)!.decisionBinding).toBeNull()
+    // The SAME durable event replayed (same id, ordinary unique sequence): a
+    // NO-OP — no extra fetch, no fabricated coverage.
+    chat.processDurableEvent({
+      id: 'retry-20a',
+      conversation_id: 'retry-1',
+      run_id: originA,
+      sequence: 20,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: summaryFor(taskA, originA, reqOld) },
+      created_at: '2026-11-12T10:00:00Z',
+    })
+    expect(retryFetches).toBe(3)
+    // The covering fold of the burst itself never REWOUND either card.
+    expect(store.cardsV2.get(taskA)!.sequence).toBe(22)
+    expect(store.cardsV2.get(taskB)!.sequence).toBe(23)
+    // THE RETRY CONTROL: mounted on the real card, the retry button exists
+    // ONLY while that task is pending-refresh; one click = at most ONE
+    // authenticated re-fetch burst through the MAINTAINED door.
+    const cardMounted = store.cardsV2.get(taskA)!
+    const wrapper = mount(TaskDecision, { props: { v6: cardMounted } })
+    const retryButton = wrapper.element.querySelector('[data-testid="task-decision-v6-retry"]')
+    if (retryButton === null) throw new Error('retry control must be mounted while pending-refresh')
+    retryButton.click()
+    await vi.waitFor(
+      () => {
+        expect(store.cardsV2.get(taskA)!.decisionBinding).toEqual(bindingFor(taskA, originA, reqNew))
+      },
+      {
+        timeout: wait,
+      },
+    )
+    // ONE burst for the click (fetch #4); the covering fold binds EVERY
+    // affected task and clears every indicator — nothing invented.
+    expect(retryFetches).toBe(4)
+    expect(store.cardsV2.get(taskB)!.decisionBinding).toEqual(bindingFor(taskB, originB, reqNew))
+    expect(store.cardsV2.get(taskA)!.decisionPendingRefresh).toBe(false)
+    expect(store.cardsV2.get(taskB)!.decisionPendingRefresh).toBe(false)
+    expect(store.cardsV2.get(taskA)!.sequence).toBe(23)
+    expect(store.cardsV2.get(taskB)!.sequence).toBe(23)
+    const command = store.v6CommandFor(taskA, 'continue_execution', null)
+    expect(command).toEqual(expect.objectContaining({
+      request_id: reqNew,
+      task_id: taskA,
+      session_id: sessionR,
+    }))
+    wrapper.unmount()
   })
 
   it('the actual ChatView tree mounts the RunCard subtree with the resolved v6 result after a submission read-back', async () => {

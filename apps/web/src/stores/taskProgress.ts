@@ -329,6 +329,13 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
     cardsV2.value = map
   }
 
+  // 19D fix 5 (Important 4): the retry CONTROL's gate — the control exists on
+  // the card only while the card itself carries the pending-refresh display
+  // state (a UI state, never an authority the fold consults).
+  function v6RetryRequestedFor(taskId: string): boolean {
+    return cardsV2.value.get(taskId)?.decisionPendingRefresh === true
+  }
+
   // 19D fix 4 (Important 3): retryable UI state for the v6 card — chat.ts's
   // bounded rehydration flags it when a burst ends with the requested moment
   // beyond the attested cursor, and clears it once a later burst covers the
@@ -800,6 +807,9 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
     // 19D fix 4: the retryable UI-state marker for the bounded v6 refresh
     // (display state only — never payload, never authority).
     markV6PendingRefresh,
+    // 19D fix 5: the retry-control's gate (only while pending-refresh — a UI
+    // state, the card itself is the authority it reads).
+    v6RetryRequestedFor,
     reset,
   }
 })

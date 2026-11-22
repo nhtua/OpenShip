@@ -484,6 +484,21 @@ export const useChatStore = defineStore('chat', () => {
   // Bounded re-reads already scheduled: at most ONE per lane while in flight
   // (per burst), so a hostile envelope stream can never storm the door.
   const laneRefreshPending = ref<Set<string>>(new Set())
+  // 19D fix 5 (Important 2): ambiguous lane work COUNTED per lane (every
+  // envelope that needed a settling server read — even while one is pending)
+  // and the lanes whose settling read never REACHED the lane, failed, or
+  // received another ambiguous envelope DURING its flight. RETAINED, never
+  // discarded: a later burst retries the work.
+  const laneRefreshDebt = ref<Map<string, number>>(new Map())
+  const laneWorkUnresolved = ref<Set<string>>(new Set())
+  // 19D fix 5 (Important 4): the AFFECTED task ids per conversation — rehydration
+  // coalesces per CONVERSATION, but pending-refresh/coverage state is PER TASK:
+  // every task whose qualifying event joined the burst gets its own indicator
+  // on exhaustion, not just the burst's first caller.
+  const v6AffectedTasks = ref<Map<string, Set<string>>>(new Map())
+  // Retry identity: the retry CONTROL names a task; the door needs its
+  // conversation (recorded where the task events fold).
+  const v6TaskConversation = ref<Map<string, string>>(new Map())
   // 19D fix 4 (Important 3): conversations whose bounded coalescing burst ended
   // with the highest REQUESTED moment still beyond the attested cursor. Those
   // moments are NEVER marked covered: a pending retry re-arms the authenticated
@@ -526,13 +541,17 @@ export const useChatStore = defineStore('chat', () => {
   // watermark at the read's START — used ONLY as the reconciliation boundary
   // for envelopes folded DURING this read's flight (never as a coverage
   // claim).
+  // Returns the operation ids THIS call actually installed (the settling
+  // refresh uses that to prove it reached the affected lane; other callers
+  // ignore it).
   function mergeToolOperations(
     conversationId: string,
     operations: ToolOperationSummary[],
     attestedCursor: number | null = null,
     readStartBoundary: number | null = null,
-  ): void {
-    if (!operations.length) return
+  ): string[] {
+    const installed: string[] = []
+    if (!operations.length) return installed
     const nextById = toolOperationsByConversation.value.get(conversationId) ?? new Map()
     for (const operation of operations) {
       const current = nextById.get(operation.id)
@@ -545,18 +564,29 @@ export const useChatStore = defineStore('chat', () => {
         Number.isFinite(currentTime) &&
         (!Number.isFinite(incomingTime) || incomingTime < currentTime)
       ) continue
-      // 19D fix 4 (Important 2): reconcile a DELAYED read against envelopes
-      // folded while it was in flight. An outcome envelope whose durable
-      // sequence is newer than the read's START outranks the read: with the
-      // operation's own timestamp unchanged, installing this older response
-      // would silently roll the fresher envelope authority back. Skip the
-      // install — the envelope state stays the authority.
+      // 19D fix 5 (Important 3): the read-start boundary is only what the
+      // BROWSER had seen — an envelope ABOVE it does NOT prove the envelope
+      // outranks the response (its commit may precede the server executing
+      // the read while its delivery lagged): it is AMBIGUOUS, not authority.
+      // Install the read when it is SERVER-ATTESTED (a snapshot fold, whose
+      // own sequence states coverage) or when nothing folded during its
+      // flight sits above the boundary. An UNATTESTED page read colliding
+      // with such an envelope RESOLVES AT THE SERVER: neither side wins
+      // silently — the bounded settling re-read (starting at/after BOTH)
+      // decides, and the current lane authority stays until it lands.
       const foldedDuringFlight = reconciledLaneEnvelopes.value.get(conversationId)?.get(operation.id)
-      if (
+      const ambiguousCollision =
         readStartBoundary !== null &&
         foldedDuringFlight !== undefined &&
         foldedDuringFlight > readStartBoundary
-      ) continue
+      if (ambiguousCollision && attestedCursor === null) {
+        laneRefreshDebt.value.set(
+          `${conversationId}|${operation.id}`,
+          (laneRefreshDebt.value.get(`${conversationId}|${operation.id}`) ?? 0) + 1,
+        )
+        scheduleLaneRefresh(conversationId, operation.id, operation.run_id)
+        continue
+      }
       nextById.set(operation.id, operation)
       const laneKey = `${conversationId}|${operation.id}`
       if (operation.python_report) {
@@ -572,8 +602,10 @@ export const useChatStore = defineStore('chat', () => {
       if (operation.python_report && attestedCursor !== null) {
         noteOperationReadLane(conversationId, operation.id, attestedCursor)
       }
+      installed.push(operation.id)
     }
     toolOperationsByConversation.value.set(conversationId, nextById)
+    return installed
   }
 
   // 19D fix 4 (Important 1): an outcome envelope that would overwrite a report
@@ -589,17 +621,45 @@ export const useChatStore = defineStore('chat', () => {
   ): void {
     if (!runId) return
     const laneKey = `${conversationId}|${operationId}`
+    // A second ambiguous event while a settling read is IN FLIGHT: its work is
+    // RETAINED by the caller's debt count (never discarded) — this read will
+    // not be asked to settle it, a later one will.
     if (laneRefreshPending.value.has(laneKey)) return
     laneRefreshPending.value.add(laneKey)
     const boundary = seenV6Sequence.value.get(conversationId) ?? -1
+    const debtAtStart = laneRefreshDebt.value.get(laneKey) ?? 0
     void (async () => {
+      let settled = false
       try {
-        const response = await runsApi.getOperations(runId)
-        mergeToolOperations(conversationId, response.data.items, null, boundary)
+        // 19D fix 5 (Important 2): follow the MAINTAINED pagination path
+        // (`getOperations(runId)` + `data.next_cursor`, then `{ cursor }`)
+        // so the settling read actually REACHES a lane on a later page.
+        // BOUNDED: at most 3 pages per settling read (stated in test evidence).
+        let response = await runsApi.getOperations(runId)
+        if (mergeToolOperations(conversationId, response.data.items, null, boundary).includes(operationId)) {
+          settled = true
+        }
+        let pages = 1
+        let nextCursor = response.data.next_cursor
+        while (nextCursor && pages < 3) {
+          response = await runsApi.getOperations(runId, { cursor: nextCursor })
+          if (mergeToolOperations(conversationId, response.data.items, null, boundary).includes(operationId)) {
+            settled = true
+          }
+          nextCursor = response.data.next_cursor
+          pages += 1
+        }
       } catch (err: unknown) {
         console.warn('Bounded lane refresh read failed', err)
       } finally {
         laneRefreshPending.value.delete(laneKey)
+        // RETAIN, never discard: the lane was never reached, the read failed,
+        // or ANOTHER ambiguous envelope arrived DURING this flight (its commit
+        // may postdate this read's capture — only a read starting at/after
+        // ITS delivery settles it). A later burst retries the retained work.
+        const debtNow = laneRefreshDebt.value.get(laneKey) ?? 0
+        if (!settled || debtNow > debtAtStart) laneWorkUnresolved.value.add(laneKey)
+        else laneWorkUnresolved.value.delete(laneKey)
       }
     })()
   }
@@ -645,21 +705,25 @@ export const useChatStore = defineStore('chat', () => {
     // operation timestamp stayed unchanged while the TASK verification grew.
     const readMarker = outcomeReadSequence.value.get(conversationId)?.get(lane.operation_id) ?? -1
     if (event.sequence <= readMarker) return
-    const eventAt = Date.parse(event.created_at)
-    const readAt = known.updated_at ? Date.parse(known.updated_at) : Number.NaN
-    if (known.python_report && Number.isFinite(eventAt) && Number.isFinite(readAt) && readAt >= eventAt) return
-    // (c) 19D fix 4 (Important 1): the current report came from a read stating
-    // NO coverage cursor. "Above the read's lower bound" does NOT prove the
-    // read excluded this envelope — its commit may precede the read while its
-    // delivery lagged — so this is NOT a licence to apply by sequence
-    // inference. PRESERVE the read, and resolve at the server: ONE bounded
-    // authenticated re-read per lane per burst, whose response (starting at
-    // or after this envelope's delivery) settles the winner.
+    // (c) 19D fix 5 (Important 1): reconciliation runs BEFORE the operation-
+    // `updated_at` belt. An operation timestamp NEVER attests task-derived
+    // state (verification projects from the TASK record, projections.py:364-
+    // 368), so it must not decide an ambiguous case: an envelope that could
+    // settle a NON-ATTESTED read (or one whose settling read never finished)
+    // always reaches the bounded server re-read / RETAINED work — never a
+    // silent return. PRESERVE the read, resolve AT THE SERVER; the settling
+    // read pages to the lane (R2) and its debt count retains mid-flight work.
     const laneKey = `${conversationId}|${lane.operation_id}`
-    if (known.python_report && unattestedReadReports.value.has(laneKey)) {
+    if (known.python_report && (
+      unattestedReadReports.value.has(laneKey) || laneWorkUnresolved.value.has(laneKey)
+    )) {
+      laneRefreshDebt.value.set(laneKey, (laneRefreshDebt.value.get(laneKey) ?? 0) + 1)
       scheduleLaneRefresh(conversationId, lane.operation_id, known.run_id)
       return
     }
+    const eventAt = Date.parse(event.created_at)
+    const readAt = known.updated_at ? Date.parse(known.updated_at) : Number.NaN
+    if (known.python_report && Number.isFinite(eventAt) && Number.isFinite(readAt) && readAt >= eventAt) return
     byId.set(lane.operation_id, { ...known, python_report: lane })
     unattestedReadReports.value.delete(laneKey)
     bySequence.set(lane.operation_id, event.sequence)
@@ -932,8 +996,19 @@ export const useChatStore = defineStore('chat', () => {
     taskId: string,
   ): Promise<void> {
     // The REQUEST is recorded before the coalescing guard: a coalesced
-    // sibling still states what the eventual fold must cover.
+    // sibling still states what the eventual fold must cover. 19D fix 5
+    // (Important 4): so does its TASK — rehydration coalesces per conversation
+    // but pending-refresh/coverage state is PER AFFECTED TASK, so every task
+    // whose qualifying event joined the burst gets its own indicator, not
+    // just the burst's first caller.
     noteV6RequestedThrough(conversationId, eventSequence)
+    if (taskId) {
+      const affectedById = new Map(v6AffectedTasks.value)
+      const affected = new Set(affectedById.get(conversationId) ?? new Set<string>())
+      affected.add(taskId)
+      affectedById.set(conversationId, affected)
+      v6AffectedTasks.value = affectedById
+    }
     // Coalescing guard (runs synchronously up to the fetch await): while a
     // rehydration for this conversation is in flight, qualifying siblings
     // start no further fetch — the ONE in-flight read plus the bounded
@@ -970,26 +1045,55 @@ export const useChatStore = defineStore('chat', () => {
       // the v6 card (card-state display ONLY — no new authority field, no
       // payload) so the UI is never silently stuck. Fetches stay bounded.
       const requested = v6RequestedThrough.value.get(conversationId) ?? -1
+      // 19D fix 5 (Important 4): PER AFFECTED TASK. Exhaustion marks EVERY
+      // task whose event joined this burst (each gets its own retryable
+      // indicator), and coverage clears every one of them.
+      const affectedTasks = v6AffectedTasks.value.get(conversationId) ?? new Set<string>()
       if (attested < requested) {
         v6RetryPending.value.add(conversationId)
-        useTaskProgressStore().markV6PendingRefresh(taskId, true)
+        for (const affectedTask of affectedTasks) {
+          useTaskProgressStore().markV6PendingRefresh(affectedTask, true)
+        }
       } else {
         v6RetryPending.value.delete(conversationId)
-        useTaskProgressStore().markV6PendingRefresh(taskId, false)
+        for (const affectedTask of affectedTasks) {
+          useTaskProgressStore().markV6PendingRefresh(affectedTask, false)
+        }
       }
     } catch (err: unknown) {
       // A failed read advances NO watermark (the fold stays as it was); a
       // later qualifying event gets its own shot. 19D fix 4: the failed burst
       // ALSO leaves its requested moment uncovered — re-arm a pending retry
-      // (bounded: still one attempt per burst) and surface the retry state.
+      // (bounded: still one attempt per burst) and surface the retry state
+      // for EVERY affected task (fix 5).
       v6RetryPending.value.add(conversationId)
-      useTaskProgressStore().markV6PendingRefresh(taskId, true)
+      for (const affectedTask of (v6AffectedTasks.value.get(conversationId) ?? new Set<string>())) {
+        useTaskProgressStore().markV6PendingRefresh(affectedTask, true)
+      }
       console.warn(`Authenticated v6 rehydration for ${conversationId} failed`, err)
     }
     // The marker clears once the response(s) are consumed (folded or failed):
     // a later burst may try again; only attested folds advance the bounded
     // watermark.
     v6RehydrateInFlight.value.delete(conversationId)
+  }
+
+  // 19D fix 5 (Important 4): the bounded retry CONTROL's door. Enabled ONLY
+  // while the named task carries the pending-refresh card state (display state,
+  // not authority) — a user waiting on an uncovered request has a reliable
+  // re-arm that does NOT depend on another durable event arriving. BOUNDED: at
+  // most ONE authenticated re-fetch burst per click (the flag is cleared on
+  // coverage; while a burst is in flight the coalescing guard no-ops further
+  // clicks), through the MAINTAINED authenticated snapshot door.
+  async function retryV6Refresh(taskId: string): Promise<void> {
+    const convId = v6TaskConversation.value.get(taskId)
+    if (!convId) return
+    const card = useTaskProgressStore().cardsV2.get(taskId)
+    if (!card || card.decisionPendingRefresh !== true) return
+    // RE-ARM: the task's latest durable moment is part of what the retry must
+    // cover; then the maintained rehydration (fetches stay bounded per burst).
+    noteV6RequestedThrough(convId, card.sequence)
+    void rehydrateV6FromSnapshot(convId, card.sequence, taskId)
   }
 
   // Which schema-2 task events are "card-affecting": the two maintained names
@@ -1046,14 +1150,18 @@ export const useChatStore = defineStore('chat', () => {
         // 19D fix 1: an event that NAMES an open decision (or is one of the
         // maintained card-affecting v6 names) triggers the authenticated
         // rehydration above — never a binding invented from the envelope.
+        // Retry identity: name the task's conversation where its events fold,
+        // so the bounded retry CONTROL (which names a task) can reach the
+        // conversation-keyed authenticated door.
+        const v6TaskEvent = event.payload.task as TaskSummaryV2 | undefined
+        if (v6TaskEvent?.task_id) v6TaskConversation.value.set(v6TaskEvent.task_id, convId)
         const last = v6RehydratedAt.value.get(convId)
         // 19D fix 4 (Important 3): a PENDING RETRY re-arms the authenticated
         // read for ANY qualifying event — even one at or below the last
         // attested cursor — so bounded exhaustion never strands the request.
         const retrying = v6RetryPending.value.has(convId)
         if (v6EventNeedsRehydration(event) && (retrying || last === undefined || event.sequence > last)) {
-          const v6Task = event.payload.task as TaskSummaryV2 | undefined
-          void rehydrateV6FromSnapshot(convId, event.sequence, v6Task?.task_id ?? '')
+          void rehydrateV6FromSnapshot(convId, event.sequence, v6TaskEvent?.task_id ?? '')
         }
         return
       }
@@ -1960,6 +2068,10 @@ export const useChatStore = defineStore('chat', () => {
     reconciledLaneEnvelopes.value.clear()
     unattestedReadReports.value.clear()
     laneRefreshPending.value.clear()
+    laneRefreshDebt.value.clear()
+    laneWorkUnresolved.value.clear()
+    v6AffectedTasks.value.clear()
+    v6TaskConversation.value.clear()
     v6RetryPending.value.clear()
   }
 
@@ -2015,6 +2127,10 @@ export const useChatStore = defineStore('chat', () => {
     pendingRequests,
     pendingToolRequests,
     hydrateRunOperations,
+    // 19D fix 5 (Important 4): the bounded retry-control door for a task whose
+    // authenticated refresh ended uncovered (one re-fetch burst per click,
+    // MAINTAINED snapshot door only — no new authority, no new payload).
+    retryV6Refresh,
     cancelRun,
     subscribeToEvents,
     processDurableEvent,

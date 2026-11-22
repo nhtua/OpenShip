@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useChatStore } from '@/stores/chat'
+import { useTaskProgressStore } from '@/stores/taskProgress'
 import type {
   TaskCardState,
   TaskPendingDecision,
@@ -144,6 +146,14 @@ const v6Waiting = computed(() => v6Progress.value?.pending_decision_id ?? null)
 // the requested moment — an EXPLICIT retryable state, so the reader never
 // faces a silently stuck card. Display of card state only; no authority.
 const v6RefreshPending = computed(() => props.v6?.decisionPendingRefresh === true)
+// 19D fix 5 (Important 4): the bounded retry CONTROL exists ONLY while the
+// card itself carries the pending-refresh state — the door the card's own
+// task names, no second authority and no new payload field; one
+// authenticated re-fetch burst per click (the card flips once covered).
+const v6Retryable = computed(() =>
+  props.v6?.decisionPendingRefresh === true &&
+  useTaskProgressStore().v6RetryRequestedFor(props.v6?.task_id ?? ''),
+)
 // P3 (19D fix 1, ruling 6a — neutral): a result's `grant_id` confirms ONLY
 // that THIS applied result carried a grant. The public result field does not
 // distinguish a continuation grant from a repair-cycle grant (the backend mints
@@ -212,6 +222,15 @@ function v6BlockedFor(action: string): boolean {
 function chooseV6(action: string, answer: string | null = null) {
   if (v6BlockedFor(action)) return
   emit('respond', action, answer)
+}
+// 19D fix 5 (Important 4): the retry control reaches the MAINTAINED
+// authenticated door via the chat store — BOUNDED: enabled only while the
+// card itself says pending-refresh (checked again at the door: the card's
+// CURRENT state, not the mounted snapshot), one burst per click.
+function retryV6Refresh(): void {
+  const card = props.v6
+  if (!card || card.decisionPendingRefresh !== true) return
+  useChatStore().retryV6Refresh(card.task_id)
 }
 </script>
 
@@ -375,7 +394,15 @@ function chooseV6(action: string, answer: string | null = null) {
     <p data-testid="task-decision-v6-attempt" class="text-xs text-muted-foreground">{{ v6AttemptLabel }}</p>
     <p data-testid="task-decision-v6-cycle" class="text-xs text-muted-foreground">{{ v6CycleLabel }}</p>
     <p v-if="v6Waiting" data-testid="task-decision-v6-waiting" class="text-xs text-muted-foreground">Waiting for you · open request {{ v6Waiting }}</p>
-    <p v-if="v6RefreshPending" data-testid="task-decision-v6-refresh" role="status" class="text-xs text-muted-foreground">Refresh pending · the next durable event retries the authenticated read</p>
+    <p v-if="v6RefreshPending" data-testid="task-decision-v6-refresh" role="status" class="text-xs text-muted-foreground">Refresh pending · retry below · the next durable event retries the authenticated read</p>
+    <button
+      v-if="v6Retryable"
+      type="button"
+      data-testid="task-decision-v6-retry"
+      aria-label="Retry the authenticated refresh now"
+      @click="retryV6Refresh()"
+      class="rounded-md px-2 py-1 text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >Retry refresh</button>
 
     <!-- 19D fix 1 (6a): the grant claim is the applied result's own — the
          wording names NO kind, because the public result field does not
