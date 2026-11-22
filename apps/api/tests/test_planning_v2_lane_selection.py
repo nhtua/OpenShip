@@ -17,8 +17,8 @@ Credential-free cases run in every default lane and prove:
 The ``postgres`` marked case runs only when the lane is explicitly selected
 and proves real isolation: application (SQLAlchemy), Alembic and saver
 (psycopg) connections all share one owned schema inside
-``openship_test`` - verified through PostgreSQL's own ``tablename``
-introspection - and closing one scope cannot disturb the other's survivors.
+``openship_test`` - verified through SQLAlchemy schema inspection - and closing
+one scope cannot disturb the other's survivors.
 """
 
 from __future__ import annotations
