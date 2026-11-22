@@ -1,0 +1,401 @@
+# Task 19 — Integrated Continuity and Recovery Qualification Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Qualify one persistent planning/repair conversation through bounded runs, exact artifact reuse, PostgreSQL ownership, JetStream recovery and mounted browser reload, using static model responses only.
+
+**Architecture:** Reuse the application inbox, worker, compiled graphs, gateway, publication, guarded saver, outbox and web client. Add isolated test scopes in the configured server's `openship_test` database and strict fixture-backed model transport; land the approved public-outcome and exhaustion fixes before composing the service journeys. Test-owned processes and broker resources never use the manual-QA database or infer authority from fixture state.
+
+**Tech Stack:** Python/pytest, SQLAlchemy, Alembic, psycopg/PostgresSaver, authenticated NATS JetStream, existing OpenSandbox client, Vue/TypeScript/Vitest/Playwright.
+
+**Spec:** [Task 19 integrated qualification design](../specs/2026-11-21-task-19-integrated-qualification-design.md), approved with the user's `openship_test` amendment. Read it with [parent Task 19](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md) and the scope addendum linked from the spec.
+
+**Status:** PROPOSED — awaiting user review before implementation. Starting docs head `71a0052`; Task 18 code baseline `4a4e3d1`. Spec approval does not approve this unwritten-until-now execution plan. Review especially 19D's necessary public decision-binding read projection: the current UI has the pending request ID but cannot yet obtain every command binding through public reads.
+
+## Global Constraints
+
+- **No real models in Task 19.** Every lane uses static pre-generated responses at the external model transport boundary. No remote fixture generation, credential-bearing model profiles, real-provider fallback or contact with the user-owned model server at `127.0.0.1:1212`. Task 20 owns real-model interaction and human acceptance.
+- **Database target:** derive local/process `TEST_POSTGRES_URL` from the PostgreSQL server configured in the main worktree's ignored `.env`, explicitly targeting **`openship_test`**. Do not modify the main worktree's `DATABASE_URL`. Reject automated connections targeting **`openship`** before connecting. Never create/drop a database, migrate/seed/truncate manual-QA tables, or use `public` as a fallback schema.
+- **Schema ownership:** use `planning_v2_test_<32 lowercase hex>` inside `openship_test`. Each fixture records only the schema it successfully created. All SQLAlchemy, Alembic, worker, relay and psycopg/saver connections use that same schema; teardown stops owned processes, closes connections and drops only that owned schema.
+- **Real service boundaries:** PostgreSQL/JetStream assertions use those actual services; full-stack uses the actual sandbox. Markers classify service tests and explicit selectors authorize them. Unselected skips/deselections occur before service access; selected missing prerequisites fail, never skip.
+- **API baseline:** at least **2,844 passed / 2 skipped / 0 failed**, eight successful shards; new credential-free tests raise the floor. Every pytest invocation includes `--ignore=tests/integration/test_tool_admission_postgres.py`. Never run two full sweeps concurrently.
+- **Web baseline:** at least **45 files / 466 tests**, typecheck and build green; do not preserve counts by weakening or deleting assertions. Source production gate `planning_v2_enabled = False` remains unchanged; test processes enable only their own v6 configuration.
+- **Clock hygiene:** reuse `tests/conftest.py::pin_lane_clock` for expiry-sensitive credential-free fixtures. PG ownership tests control lease timestamps/barriers in the database; never turn request expiry into a live-date-dependent fixture or replace the DB ownership clock with a fake Python clock.
+- **Schema head:** start at `planning046` / 46 revisions. Unit 19B adds exactly `planning047`, with zero edits to applied revisions. Current-head tests move with the new revision; historical Task 18 evidence remains 046-qualified.
+- **Secrets/resources:** only ignored local configuration and process environment carry credentials. No URLs/passwords in tracked files, command arguments, evidence or messages. Use the existing stack wrapper; detect fixed `openship-dev` project ownership before startup. Never recreate QA resources or rotate shared credentials implicitly.
+- **Execution:** preserve the already selected sequential subagent-driven method and locally recorded dispatch policy. Implementer → independent reviewer → fix/re-review on Critical/Important → next unit. Whole-subplan review after 19H. Keep execution assignments/progress in the ignored ledger, not this document.
+- **Commits:** one coherent commit per unit, additional commits for required fix rounds; explicit `git add`/commit paths, fresh scanned message files under `/tmp/opencode`, staged Rayloc pass. No amend, broad staging, push or merge. Parent final-code subject on 19H: `test: qualify persistent planning and repair journeys`; coordinator docs close separately.
+- Record the command, test head, lane counts, synthetic boundaries and remaining gates under each unit. A selected failure, fabricated prerequisite or required unrun lane prevents full qualification.
+
+## Review Focus
+
+1. A misconfigured URL/schema or old fixture sends migrations/deletion to manual-QA data. Refuse before connecting and prove application, saver and migration connections resolve only owned `openship_test` objects — 19A tests.
+2. A copied `.env`, unexpected stage or exhausted response script activates remote inference. Fail locally on every route, including restarted child processes; do not repeat the last response — 19E tests.
+3. Two Python operations in one run collide under run-scoped dedup, or a failed projection quietly drops an event. Operation identity, cause-preserving faults and narrow exhaustion uniqueness must hold under real contention — 19B/19C tests.
+4. A subject prefix looks isolated but fixed JetStream stream names still target QA streams. An account/server ownership preflight must refuse mutation, and cleanup must leave foreign resources intact — 19G tests.
+5. A restore audit becomes advisory or artifact reconciliation hides missing bytes before audit; browser retry/reload fabricates consent or grants. Exercise the maintained restore CLI and real bound decision paths — 19F/19H tests.
+
+---
+
+## File structure and unit dependencies
+
+Paths prefixed `api/` below mean `apps/api/`; `web/` means `apps/web/`. Unit file lists use full repository paths.
+
+| Unit | Responsibility | New focused files | Depends on |
+| --- | --- | --- | --- |
+| 19A | Selected-lane gating and owned-schema PG fixture; adapt required PG regressions | `api/tests/fixtures/planning_v2/pg_scope.py`; `api/tests/test_planning_v2_lane_selection.py` | Baseline |
+| 19B | Exhaustion cause handling, zero-event tests and narrow 047 index | `api/alembic/versions/047_repair_exhausted_event_uniqueness.py`; `api/tests/test_planning_v2_exhaustion.py` | 19A |
+| 19C | One current Python report V2 and atomic operation outcome event | `api/tests/test_planning_v2_operation_outcomes.py` | 19A/19B |
+| 19D | Contract mirror, truthful labels and mounted v6 presentation | `web/tests/PlanningV2Mount.test.ts` | 19C |
+| 19E | Strict static SDK transport and connected credential-free journeys | `api/tests/fixtures/planning_v2/model_transport.py`, `journey.py`; `api/tests/test_planning_v2_journeys.py` | 19C |
+| 19F | Real PG crash/ownership/restore workflow and shared operation-race evidence | `api/tests/integration/test_planning_v2_qualification_postgres.py`; `api/tests/fixtures/planning_v2/faults.py` | 19A–19E |
+| 19G | Actual broker recovery with owned topology | `api/tests/fixtures/planning_v2/broker.py`; `api/tests/integration/test_planning_v2_jetstream.py` | 19E/19F |
+| 19H | Actual-sandbox process harness, browser restart/continuation and final code qualification | `api/tests/full_stack/planning_v2_harness.py`, `planning_v2_process.py`, `test_planning_v2.py`; `web/tests/full-stack/planning-v2.spec.ts` | 19D/19G |
+
+Do not create all files as empty scaffolding first. Each helper is introduced with its first executable test. New fixture modules contain no top-level configuration/connection side effects. A unit's source edits stay at the named integration points; discoveries outside them are reproduced and reviewed before ownership expands.
+
+### Common verification commands
+
+All API commands run from `apps/api`. A unit cites these labels rather than changing the canonical selectors.
+
+**API-LANE** — required once per final unit head, never overlapping another sweep:
+
+```bash
+env -u TEST_POSTGRES_URL \
+  PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' \
+  uv run python scripts/run_selected_tests.py --full-lane
+```
+
+**API-LINT:** `uv run ruff check .`
+
+**WEB-GATE**, separate commands from `apps/web`:
+
+```bash
+pnpm typecheck
+pnpm test:run
+pnpm build
+```
+
+**PG-REGRESSION**, after 19A has removed database-creation/unsafe schema behavior from these exact selected fixtures:
+
+```bash
+OPENSHIP_TEST_PLANNING_V2_POSTGRES=1 uv run pytest -q -m postgres \
+  --ignore=tests/integration/test_tool_admission_postgres.py \
+  tests/integration/test_session_checkpoints_postgres.py \
+  tests/integration/test_session_ownership_postgres.py \
+  tests/integration/test_task_continuation_postgres.py \
+  tests/integration/test_task_continuation_decisions_postgres.py \
+  tests/integration/test_planning_v2_migration_postgres.py \
+  tests/integration/test_session_restore_postgres.py \
+  tests/integration/test_v6_composed_worker_postgres.py
+```
+
+Provision credentials privately; the commands must not embed them. Do not run these legacy fixtures before the safety retrofit. Any exposed stale-head assertion is reproduced and corrected to the actual current revision, not suppressed.
+
+## Task 19A — Lane selection and owned test schemas
+
+**Files**
+- Create `apps/api/tests/fixtures/planning_v2/pg_scope.py`.
+- Create `apps/api/tests/test_planning_v2_lane_selection.py`.
+- Modify fixture/connection hunks in the seven PG-REGRESSION modules above.
+- Modify only necessary schema-managed-module entries in `apps/api/tests/conftest.py`.
+- Read `tests/integration/postgres.py`, `runs/checkpoints.py`, `alembic/env.py`, `scripts/openship-stack`; do not edit applied migrations or the shared database settings.
+
+**Interfaces**
+- `require_lane(environ: Mapping[str, str], selector: str) -> bool`: absent/non-`"1"` means unselected; no service access. Required inputs are checked only after selection.
+- `test_database_url(raw_url: str) -> str`: validate database is exactly `openship_test`; reject database-routing query overrides and unsafe connection options; preserve necessary SSL/driver options and bounded waits. Never include the input URL in exceptions.
+- `PgTestScope`: context-managed fixture value with `schema: str`, `database_url: str` (hidden from repr), `engine: Engine`, `sessions: sessionmaker`; stores creation ownership privately.
+- `open_pg_scope(raw_url: str, *, workdir: Path, revision: str = "head") -> ContextManager[PgTestScope]`: validate before connection; create unique owned schema, construct in-memory scoped migration config in the migration child, migrate and verify actual database/schema. Omit `public` from search path; do not explicitly put a writable system schema first.
+- `migrate_scope(scoped_url: str, *, revision: str, workdir: Path, command: Literal["upgrade", "downgrade"] = "upgrade") -> subprocess.CompletedProcess[str]`: child receives the secret URL only in process environment, builds Alembic `Config` in memory and calls the maintained migration command; return code and sanitized output remain available for refusal tests. No URL in argv, generated ini files or failure output. Old fixture adapters use this instead of credential-writing ini helpers.
+- `PgTestScope.verify_connections() -> None` and `close() -> None`: verify SQLAlchemy/psycopg schema identity and dispose/drop only its own schema. Use `CREATE SCHEMA` without `IF NOT EXISTS`; a name collision or rolled-back create never gives this context cleanup ownership. `get_checkpointer` and `setup_checkpointer` consume the same scoped URL unchanged.
+- Each old `pg_lane` fixture keeps its existing yield shape, using this helper underneath. Explicit historical revision tests pass `revision=`; tests that request `head` assert the current head.
+
+Core assertions for the negative and real-isolation tests:
+```python
+assert connector_calls == []  # rejected openship target, before any connection
+assert actual_database == "openship_test"
+assert actual_schema == scope.schema
+assert "public" not in effective_search_path
+assert survivor_sentinel == original_sentinel  # after closing the other scope
+```
+
+- [ ] **1. RED:** add `test_pg_scope_rejects_manual_qa_database_before_connect`, `test_pg_scope_rejects_public_or_foreign_schema_cleanup`, and `test_unselected_lanes_have_no_service_side_effects`. Use connector/process spies; bad target `"openship"` must produce zero connects, DDL or process calls. Assert credential sentinels absent from error text/repr.
+- [ ] **2. Run RED:** `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_planning_v2_lane_selection.py`. Missing helper/guards must fail for the intended reason.
+- [ ] **3. Implement selection and URL/ownership guards** in `pg_scope.py`. Derive `TEST_POSTGRES_URL` privately at execution time from the main-worktree configuration, changing only the database component to `openship_test` in ignored/process configuration; leave the source `.env` and its `DATABASE_URL` untouched. A supplied unsafe test URL is rejected, not silently retargeted.
+- [ ] **4. RED real isolation:** add a `postgres`-marked case in the selection-test file, `test_application_migration_and_saver_share_owned_test_schema`. Create two owned scopes; assert `current_database() == "openship_test"` and `current_schema() == scope.schema` for application and saver connections; `alembic_version`, checkpoint tables and session tables reside in that schema. Close one scope; assert the other scope and its sentinel survive. No canary is written to QA/public tables.
+- [ ] **5. Implement scoped migration/saver setup**, before application transactions. Keep `search_path` and timeout options when converting driver URLs. Assertions inspect `current_schemas(false)` as well as database identity, and missing owned schema is a failure, not a fallback.
+- [ ] **6. Retrofit the seven selected PG fixtures**, preserving seeds/assertions/yield signatures. Remove their CREATE/DROP DATABASE paths, fixed global database names, stripped URL queries and `public` fallbacks; add the real selector behavior. Migration fresh/populated cases use separate schemas; restore helpers use the same scope URL. Tests that select head currently but assert an older head must get an explicit current-head pin with the observed mismatch recorded.
+- [ ] **7. GREEN:** run the selection file credential-free and its marked case with `OPENSHIP_TEST_PLANNING_V2_POSTGRES=1 ... -m postgres`; run PG-REGRESSION, API-LINT and API-LANE. All selected prerequisites must pass or be reported as blockers—do not execute unsafe fallbacks.
+- [ ] **8. Commit:** `test: isolate planning qualification in openship_test schemas`, using explicit touched paths and scanned message file. Update unit evidence locally; no `.env` or private generated configuration is staged.
+
+## Task 19B — Exhaustion event correctness and planning047
+
+**Files**
+- Create `apps/api/alembic/versions/047_repair_exhausted_event_uniqueness.py`.
+- Create `apps/api/tests/test_planning_v2_exhaustion.py`.
+- Modify `apps/api/src/openship/runs/task_graph.py::_emit_repair_exhausted`.
+- Modify `apps/api/src/openship/runs/models.py::Event.__table_args__`.
+- Extend `apps/api/tests/integration/test_planning_v2_migration_postgres.py`.
+- Update current-head pins in the 19A-adapted modules and current runbook head references in `docs/operations/planning-v2.md`; historical records/revisions remain unchanged.
+
+**Interfaces**
+- Keep `_emit_repair_exhausted(invocation, task_id: UUID) -> None`.
+- Revision ID `planning047`, parent `planning046`; index name `uq_events_repair_exhausted_run`, key `(conversation_id, run_id, type)`, predicate `type = 'task.repair_exhausted' AND run_id IS NOT NULL` for SQLite/PG.
+- Upgrade duplicates refuse with stable reason `planning047_duplicate_repair_exhausted_events`; no row deletion/merge and no advanced stamp.
+- Genuine malformed v6 projections propagate a bounded projection-fault reason through the maintained task stop/error path; expected explicitly foreign/unprojectable plan shape alone can omit a payload. Do not catch all ledger `ValueError` as a foreign plan.
+
+Core assertions, with counts measured through the maintained event/outbox reads:
+```python
+assert (exhaustion_events, exhaustion_notices) == (1, 1)  # concurrent replay
+assert zero_mint_counts_after == zero_mint_counts_before
+assert duplicate_upgrade_stamp == "planning046"  # failed preflight
+assert duplicate_rows_after == duplicate_rows_before
+```
+
+- [ ] **1. RED tests:** `test_exhaustion_rejects_corrupt_v6_carrier_without_silent_success`, `test_exhaustion_rejects_invalid_v6_plan`, `test_foreign_plan_does_not_invent_public_payload`, `test_repeated_fingerprint_stop_mints_no_exhaustion_event`, `test_stale_assessment_mints_no_exhaustion_event`. Assert reached branch, event/outbox counts and unchanged dispatch/charges, not merely any early refusal. Reuse maintained capture/evidence fixtures; a new source-reuse authority is outside scope.
+- [ ] **2. Run RED:** `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_planning_v2_exhaustion.py`. If a named branch cannot be reached through existing authority, retain the reproducible blocker; do not fake a second outcome or claim that property passes.
+- [ ] **3. Implement cause classification and locking** at the emitter: read validated plan version/identity, distinguish genuine v6 faults, hold the maintained conversation lock before rechecking the landed event and minting its event/outbox transaction. Keep authority/stop ordering; do not broaden automatic repair.
+- [ ] **4. RED migration/race tests:** `test_planning047_fresh_and_populated_upgrade` on SQLite and PG; `test_planning047_duplicate_preflight_preserves_rows_and_stamp`; `test_planning047_index_is_narrow`; `test_concurrent_exhaustion_determinations_land_one_event`. Seed duplicates at 046, then upgrade; assert refusal, exact row preservation and unchanged stamp. Unrelated `session.updated` and two Python operations are not constrained by this index.
+- [ ] **5. Implement revision + ORM index** and current-head assertions together. Test successful 047→046 downgrade separately (index removed, all rows preserved), then refused 046→045 downgrade with v6 rows (stamp remains 046). Do not assume an entire multi-revision downgrade is atomic on SQLite. Extend the existing migration byte check to require the original 46 files byte-identical plus exactly the new 047 file, not replace it with a count-only assertion.
+- [ ] **6. GREEN:** run the exhaustion file; selected migration module and PG-REGRESSION; API-LINT/API-LANE. Verify one Alembic head `planning047`, 47 revisions, zero applied-revision diffs.
+- [ ] **7. Commit:** `fix: enforce repair exhaustion event identity and fault causes`.
+
+## Task 19C — Shared Python outcome projection and atomic event
+
+**Files**
+- Create `apps/api/tests/test_planning_v2_operation_outcomes.py`.
+- Modify `apps/api/src/openship/execution/projections.py`, `reads.py`, `publication.py`, `python_publication.py`.
+- Modify `apps/api/src/openship/events/schemas.py`, `service.py`.
+- Extend only Python-report contract assertions in `apps/api/tests/test_planning_v2_public_api.py` and `test_python_failed_publication.py`.
+
+**Interfaces**
+- Replace the current public Python report type with strict/frozen `PythonReportSummaryV2`: existing fields/semantics plus `schema_version: Literal[2]`, `completion_observed: bool`, `exit_code: int | None`; boolean certainty equals exit-known. Keep `project_python_report(db: Session, operation) -> PythonReportSummaryV2 | None`.
+- `PythonOperationOutcomeEvent(schema_version: Literal[2], operation: PythonReportSummaryV2)` registered as `"python.operation_outcome"`.
+- A focused private helper in `execution/projections.py`, `append_python_operation_outcome(db: Session, *, operation) -> None`, uses the single shared projection and typed `append_schema2_event`; caller must already own the operation publication locks. Import event service locally to avoid a projection/service import cycle.
+- Call from both existing terminal publication paths: success `publish_python_result` and typed failure `publish_python_report`, after durable state is flushable and before the caller transaction commits. Existing terminal replay returns must not re-emit. Generic failures without valid typed evidence retain honest unknown/read behavior; no invented completion.
+
+Core assertions:
+```python
+assert event_payload["operation"] == operation_read["python_report"]
+assert operation_event_ids == {first_operation_id, second_operation_id}
+assert replay_event_count == initial_event_count
+assert rolled_back_event_count == 0
+```
+
+- [ ] **1. RED:** `test_failed_and_successful_reports_retain_observed_exit_on_reload`, `test_operation_event_matches_shared_projection`, `test_two_operations_in_one_run_emit_two_outcomes`, `test_replay_and_rollback_do_not_duplicate_outcomes`, `test_outcome_payload_excludes_private_state`. Use observed typed envelopes/results, not run status as proof of exit; test null/unknown completion and malformed report fail-closed behavior.
+- [ ] **2. Run RED:** `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_planning_v2_operation_outcomes.py`.
+- [ ] **3. Implement V2 projection and current reader annotations**; decode maintained success/failure result contracts, no independent field assembler. Replace current V1 report usages together; do not rewrite durable event history or add a legacy adapter solely for compatibility.
+- [ ] **4. Register and emit the typed event** in each locked publication transaction. Keep event, operation, required artifact transitions and outbox atomic. Existing `tool.failed` already carries an exit code; do not mistake that for reload parity or remove its maintained delivery behavior incidentally.
+- [ ] **5. Pin error boundaries:** stale claim/refused/rolled-back publication produces zero new outcome events; no owner/fence/receipt digests/private provider content or unsanitized diagnostics. Corrupt envelope must not become “exit 0” or a verified result.
+- [ ] **6. GREEN:** run the new file, affected public API/failed-publication tests, API-LINT/API-LANE. Real PG publication contention is added in 19F; do not claim SQLite locks prove it.
+- [ ] **7. Commit:** `feat: project and publish consistent Python operation outcomes`.
+
+## Task 19D — Mounted v6 cards and truthful presentation
+
+**Files**
+- Create `apps/web/tests/PlanningV2Mount.test.ts`.
+- Modify `apps/api/src/openship/runs/tasks/{v6_contracts,v6_projections}.py` and `apps/api/src/openship/events/{schemas,service}.py` only for the authenticated snapshot decision-binding projection described below.
+- Extend `apps/api/tests/test_planning_v2_public_api.py` for its read-scope/private-field tests.
+- Modify `apps/web/src/types/index.ts`, `stores/chat.ts`, `stores/taskProgress.ts`.
+- Modify `apps/web/src/views/ChatView.vue`, `components/chat/ChatStream.vue`, `RunCard.vue`, `TaskTimelineEntry.vue`, `TaskDecision.vue`, `PythonOperation.vue`.
+- Modify `components/chat/SessionStatus.vue` only if prop wiring requires it.
+- Extend `apps/web/tests/{TaskDecision,TaskProgressStore,PythonOperation,PlanningV2Reload,ChatView}.test.ts`.
+
+**Interfaces**
+- TS `PythonReportSummaryV2` mirrors 19C field-for-field; `ToolOperationSummary.python_report` uses that type.
+- **Proposed prerequisite scope clarification:** `TaskDecisionBindingV2(FrozenModel)` wraps the existing `request: TaskDecisionRequestV2` plus `session_id: UUID`, `epoch: int`, `allowance_revision: int`. `project_task_decision_binding_v2(db: Session, *, task_id: UUID) -> TaskDecisionBindingV2 | None` reads only the persisted request's validated allowlist (`request_json.session_id`, `session_epoch`, `allowance_revision`); no fresh allocation or authority recomputation on read. Add `task_decisions: dict[UUID, TaskDecisionBindingV2]` to the existing authenticated conversation snapshot, scoped by its already-authorized task rows. No new decision-write API or raw request JSON is exposed. The request's public `expected_digest` is a command binding, never a checkpoint/receipt digest.
+- TS mirrors that binding. `TaskCardStateV2` gains `decisionBinding?: TaskDecisionBindingV2 | null` and `lastResult?: TaskDecisionResultV2 | null`; read hydration populates bindings and actual response consumption populates results, never infers a grant. Relevant task events trigger authenticated rehydration so an event-only pending ID does not strand the UI.
+- `ChatStream` accepts `tasksV2: TaskCardStateV2[]` and emits `respond-v6: [taskId: string, action: TaskDecisionCommandV2['action'], answer: string | null]`; v6 cards key by durable task ID, not a guessed run.
+- `TaskTimelineEntry` accepts a v6 card without requiring a fabricated schema-1 `TaskCardState`; make its existing `card` optional only when a real `v6` is supplied. Pass v6 data and result to `TaskDecision`, preserving current schema-1 behavior where still used.
+- `RunCard` accepts `cardV2?: TaskCardStateV2 | null`, derives `lastResult` from that card and passes `laneTaskId` from the store's named linkage. `ChatView` mounts `SessionStatus` from `sessionCards` and routes `respond-v6` to the existing `submitTaskDecisionV2(taskId, command): Promise<void>` store action.
+- `v6CommandFor(taskId: string, action: TaskDecisionCommandV2['action'], answer: string | null): TaskDecisionCommandV2 | null` builds only from the hydrated binding, mapping `request.origin_run_id` to command `originating_run_id`, and caching one client request ID per logical request/action for network retries. Missing/stale bindings disable submission; never guess `expected_digest`, session epoch or allowance revision.
+
+Core assertions:
+```typescript
+expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(true)
+expect(retriedCommand).toEqual(firstCommand)
+expect(commandWithoutBinding).toBeNull()
+expect(reloadedOutcome).toEqual(hydratedOutcome)
+```
+
+- [ ] **1. RED read/mount tests:** `test_pending_decision_binding_is_scoped_and_allowlisted` pins owner-visible binding, foreign-task absence and zero raw request JSON/owner/fence leakage in the real snapshot. Web tests require session visible in actual `ChatView` tree; v6 decision reachable from actual stream/run-card child call sites; origin/successor share one task group without changing audit run identity; new outcome event hydration and reload show equal completion/exit/error/source/report fields. Missing binding cannot submit.
+- [ ] **2. Run RED:** from `apps/web`, `pnpm test:run -- tests/PlanningV2Mount.test.ts tests/TaskDecision.test.ts tests/PythonOperation.test.ts tests/PlanningV2Reload.test.ts`.
+- [ ] **3. Implement the allowlisted read, current type mirrors and mounted prop/event chain**; fold/refresh shared operation and decision reads rather than caching independent authority. A historical event may precede a later verification verdict; never overwrite a newer snapshot with old event state. Obtain all browser command fields through the authenticated snapshot, not full-stack fixture injection.
+- [ ] **4. Replace fictional dimension pins:** test fixtures use only the public six dimensions. Display `attempt N` without a denominator when no truthful public cycle total exists, show cycle count separately, and label allowance capacity neutrally. A result's `grant_id` confirms only its actual result, not an inferred repair authorization. No new public denominator/grant field is authorized here.
+- [ ] **5. Pin hostile diagnostics and authority:** display bounded sanitized diagnostic text and authorized evidence links; unverified evidence is not a verified deliverable. No generated HTML, automatic downloads or grant inference from headroom; request IDs survive retry and a typed “yes” does not consume a bound continuation.
+- [ ] **6. GREEN:** targeted web tests and WEB-GATE; API public-read tests, API-LINT and API-LANE without overlap. Existing API types keep their current authoritative field meanings; the new binding projection contains exactly the reviewed fields needed by the maintained decision command.
+- [ ] **7. Commit:** `feat: mount persistent planning cards with truthful outcome labels`.
+
+## Task 19E — Strict model transport and connected credential-free journeys
+
+**Files**
+- Create `apps/api/tests/fixtures/planning_v2/model_transport.py`, `journey.py`.
+- Extend existing `apps/api/tests/fixtures/planning_v2/{sources,stages}.py`; add scenario response JSON under `responses/`.
+- Create `apps/api/tests/test_planning_v2_journeys.py`.
+- Extend `apps/api/tests/test_planning_v2_lane_selection.py`.
+- Product integration hunks only if a RED composed test exposes an actual missing connection: `runs/{worker,conversation_graph,task_graph}.py`, `runs/sessions/runtime.py`, existing `runs/tasks/{inference,state,v6_state}.py`. No new planner/validator or fabricated validated plan row.
+
+**Interfaces**
+- `StrictScriptTransport(responses: tuple[dict, ...], *, record_path: Path | None = None)` exposes `async create(**kwargs) -> object` for the existing provider SDK-shaped fixture clients, plus read-only `requests: int` and `seen: list[dict]`. Return SDK-shaped stream chunks via existing fixture builders; inspect expected stage/message/tool facts before consuming a response.
+- `load_script(scenario: str) -> tuple[dict, ...]` reads only local response files; missing/extra/wrong-stage requests raise bounded `AssertionError`. Unlike existing `SequenceTransport`, exhaustion NEVER repeats the last response.
+- `install_static_model(monkeypatch, transport: StrictScriptTransport) -> None` supplies the real maintained adapter with a synthetic SDK client factory using `tests/providers/conftest.py::make_adapter`; do not replace model runner or graph nodes.
+- `PlanningJourney` in `journey.py` holds the test session factory, artifact store, static transport and real worker/client entry points. Methods `submit(text: str) -> UUID`, `answer(command: dict) -> dict`, `run_until_parked() -> None`, `restart_worker() -> None`, `effect_counts() -> dict[str, int]`. Setup creates accounts/input bytes only; methods call maintained submission/decision/worker doors.
+
+Core assertions:
+```python
+assert real_provider_calls == 0
+assert followup_input_ref == original_output_ref  # exact identity and digest
+assert new_task_id != original_task_id
+assert followup_thread_id == original_thread_id
+assert wrong_mean_verification.status != "passed"
+```
+
+- [ ] **1. RED transport tests:** `test_static_transport_refuses_unexpected_or_exhausted_script`, `test_selected_service_model_cannot_fall_back_to_real_provider`. Inject a real-looking credential/endpoint sentinel but a poison real SDK factory; assert zero real-factory calls on normal, missing-response, retry and restart paths.
+- [ ] **2. Run RED:** `uv run pytest -q --ignore=tests/integration/test_tool_admission_postgres.py tests/test_planning_v2_lane_selection.py tests/test_planning_v2_journeys.py`.
+- [ ] **3. Implement strict static transport and pure response data**, preserving real adapters and model-runner limits/accounting. Correlation substitutions may bind actual request IDs/refs, never materialize the success or verdict being asserted. Append bounded call/effect metadata to test logs; no raw private request dumps.
+- [ ] **4. RED main journey:** `test_discuss_repair_restart_and_exact_artifact_followup`. Submit discussion, clarify in FIFO order, review/confirm the exact plan, observe a real maintained KeyError publication, fresh diagnosis and immutable corrected source, independent output verification/satisfaction, END, new worker, and blue-bars follow-up with the exact old artifact ID/digest. Assert two tasks, one session/thread, no authority transfer and no stale cursor reopening.
+- [ ] **5. RED refusal/recovery matrix:** `test_two_tasks_share_context_not_authority`, `test_wrong_mean_is_not_verified`, `test_context_overflow_preserves_input_without_dispatch`, `test_typed_yes_cannot_authorize_bound_continuation`, `test_manual_tool_import_serializes_once`, `test_no_inference_escalation_after_bounded_repair`, `test_task_usage_and_grants_survive_two_episodes`, `test_default_loop_ceiling_is_reported_honestly`. Assert model/tool counts, exact refused dimensions and preserved usage, not just messages.
+- [ ] **6. Connect only demonstrated missing runtime edges** and keep the existing planner/executor/backend verifier. Default attempts 1–3, no automatic fourth; do not widen `LoopLimits` silently. Any source-reuse/no-progress prerequisite that cannot be reached safely is recorded as a blocking parent requirement, not “covered” by a different early refusal.
+- [ ] **7. GREEN:** selection/journey files, relevant existing integration-journey and repair-loop tests, API-LINT/API-LANE. Confirm fixtures never write operation results, checkpoint receipts, grants or verified statuses as setup. In-memory checkpoints do not claim PG evidence.
+- [ ] **8. Commit:** `test: compose persistent planning journeys with strict static models`.
+
+## Task 19F — PostgreSQL faults, publication races and enforced restore
+
+**Files**
+- Create `apps/api/tests/integration/test_planning_v2_qualification_postgres.py`.
+- Create `apps/api/tests/fixtures/planning_v2/faults.py`.
+- Modify `apps/api/src/openship/artifacts/maintenance.py` at the existing `verify-restored` command.
+- Extend `apps/api/src/openship/runs/sessions/restore.py` with the audit composition below; existing validators remain read-only.
+- Extend `apps/api/tests/test_session_bootstrap_retention.py`, `apps/api/tests/artifacts/test_maintenance_cli.py` and `apps/api/tests/artifacts/test_workspace_maintenance.py` at the existing restore/CLI assertions.
+- Add the new integration module's schema-managed entry to `tests/conftest.py`.
+
+**Interfaces**
+- `FaultBarrier`: test-only process barrier identified by a named boundary, exposes `reached: multiprocessing.Event`, `release: multiprocessing.Event`. Hooks pause just before/after a real durable commit; the parent kills only the child it started. No new production fault API.
+- `audit_restored_sessions(db: Session, *, artifact_store, checkpointer) -> tuple[SessionConsistencyReport, ...]` in `sessions/restore.py`: enumerate existing v6 sessions, invoke `validate_restored_session`, persist `block_inconsistent_session` for inconsistent reports and commit the suspensions before returning. Do not fabricate or automatically rebuild missing state.
+- Existing CLI `python -m src.openship.artifacts.maintenance verify-restored` calls that function with maintained `get_checkpointer(settings.database_url)` BEFORE artifact reconciliation can change `ready` rows. Add a frozen dataclass aggregate with `report` (existing artifact `RestoreReport`), `sessions` (JSON-safe public report dumps), `blocked_sessions: int`; `_run_database_command` can keep its dataclass-to-dict behavior. CLI exits 2 for blocked sessions as well as existing artifact failure conditions; public IDs serialize as strings, not raw UUID objects.
+- Test schema URLs and scoped artifact roots come from 19A/19E; no source config flips. Ordinary archive/unhide is not redefined as a disaster-recovery audit.
+
+Core assertions:
+```python
+assert maintenance_exit_code == 2  # inconsistent coordinated restore
+assert "missing_artifact_refs" in persisted_report.report_classes
+assert blocked_session.status == "blocked"
+assert dispatch_count_after_refused_resume == dispatch_count_before_resume
+assert process_database == "openship_test"
+```
+
+- [ ] **1. RED real PG tests:** `test_two_process_owners_accept_one_lineage`, parametrized `test_expiry_cancellation_and_archive_fence_both_saver_paths` (`put`, `put_writes`), `test_process_death_preserves_commit_boundary` (checkpoint, pending write, accepted head, publication, outbox, decision; before/after). Use scoped real savers and independent processes; barriers prove the intended boundary was reached.
+- [ ] **2. Run RED:** `OPENSHIP_TEST_PLANNING_V2_POSTGRES=1 uv run pytest -q -m postgres --ignore=tests/integration/test_tool_admission_postgres.py tests/integration/test_planning_v2_qualification_postgres.py`.
+- [ ] **3. Add publication race evidence:** `test_concurrent_python_publication_mints_one_outcome_per_operation` and `test_concurrent_exhaustion_mints_one_notice`. Assert terminal operations, events, outbox counts, charge settlement and accepted checkpoint lineage after recovery. Two distinct operations in one run remain distinct.
+- [ ] **4. RED operational restore:** invoke the actual maintenance command in a child configured for the owned schema after coordinated restore. Missing artifact/checkpoint/head/frontier must exit 2, name the exact public ref/class, persist an audit/block, and cause subsequent real admission/worker execution to refuse with zero dispatch. A consistent restore retains exact identity and remains runnable.
+- [ ] **5. Implement the maintained CLI composition** and its aggregate result; audit sessions before mutable artifact reconciliation. Test partial failure commits blocks already discovered and never reports a successful audit of an unavailable checkpointer. Maintenance is run with test writers stopped; do not create a globally callable unprotected restore endpoint.
+- [ ] **6. Add workload lifecycle cases:** `test_retention_and_archive_preserve_running_session_evidence`, `test_long_wait_and_expiry_preserve_context_without_active_charge`, `test_restart_bound_continuation_preserves_authority`. Exercise actual retained bytes, session head and both saver paths; preserve explicit-delete FK behavior.
+- [ ] **7. GREEN:** selected qualification file + PG-REGRESSION, targeted CLI tests, API-LINT/API-LANE. Observe `current_database()=="openship_test"` in each child and no shared-schema fallback; selected privilege/service failures are blockers, never SQLite substitutes.
+- [ ] **8. Commit:** `test: qualify PostgreSQL recovery and enforce restored session audits`.
+
+## Task 19G — Authenticated JetStream recovery without QA interference
+
+**Files**
+- Create `apps/api/tests/fixtures/planning_v2/broker.py`.
+- Create `apps/api/tests/integration/test_planning_v2_jetstream.py`.
+- Extend `apps/api/tests/test_planning_v2_lane_selection.py` for broker preflight/ownership tests.
+- Read and use `messaging/{topology,consumer,relay,command}.py` and `runs/worker.py`; source edits only for a reproduced integration defect, reviewed before expanding the unit.
+- Add the integration module's schema-managed entry to `tests/conftest.py`.
+
+**Interfaces**
+- `BrokerScope`: context-managed test value with the actual client/JetStream handle, lane installation UUID, role credential paths (hidden repr) and a list of resources successfully created by this context.
+- `open_broker_scope(*, server_url: str, auth_file: Path, installation_id: UUID) -> AsyncContextManager[BrokerScope]`: validate mode 0600 and account/server isolation BEFORE topology mutation. Use `stream_configs`, `consumer_configs`, `ensure_topology` unchanged.
+- Stream names `OS_RUNS`, `OS_EVENTS`, etc. are fixed within an account. Different installation subjects are NOT enough. A test-only broker/account with no foreign resources is required; a dev broker can be reused only if this is positively established. If QA streams already occupy that account, fail and request a separately supplied test broker/account—never update/delete them or invent production stream-name prefixes.
+- `BrokerScope.close()` deletes only recorded owned resources and closes its connections. It never deletes an existing stream merely because a name matches.
+
+Core assertions:
+```python
+assert foreign_topology_mutations == []
+assert foreign_resources_after == foreign_resources_before
+assert broker_delivery_count > committed_effect_count  # deliberate redelivery
+assert committed_effect_count == expected_unique_effect_count
+```
+
+- [ ] **1. RED isolation tests:** `test_foreign_broker_topology_refuses_before_mutation`, `test_broker_cleanup_keeps_unowned_resources`, `test_selected_broker_missing_or_insecure_auth_fails`. Fake API call spies can prove the preflight refusals; actual broker effects remain real tests.
+- [ ] **2. Implement safe broker scope** and run readiness through the maintained topology contract. Copy/extract only required role credentials into private lane files without logging values; do not overwrite dev credential files or alter shared broker accounts.
+- [ ] **3. RED real transport cases:** `test_duplicate_and_out_of_order_delivery_do_not_duplicate_effects`, `test_stale_generation_cannot_claim_current_run`, `test_publish_commit_and_ack_crashes_converge`, `test_lost_final_answer_notice_is_recovered`, `test_wait_ack_and_successor_command_survive_restart`.
+- [ ] **4. Run RED:** `OPENSHIP_TEST_PLANNING_V2_JETSTREAM=1 uv run pytest -q -m jetstream --ignore=tests/integration/test_tool_admission_postgres.py tests/integration/test_planning_v2_jetstream.py`.
+- [ ] **5. Compose actual `RunConsumer`, worker and outbox relay** against 19A's PG schema and the real broker. Route model calls through 19E transport. Fault injection may lose an ack/kill an owned process at a barrier, but may not replace command claim, event publication or worker execution with successful fake results.
+- [ ] **6. Assert durable and external effects:** broker redelivery is observed while committed model/tool effects remain unique; origin terminal status, bound successor/grant, task charges and final-answer identity remain correct. An unknown possibly dispatched sandbox action stays uncertain, with no automatic replay.
+- [ ] **7. GREEN:** selected broker file, selection tests, applicable 19F tests, API-LINT/API-LANE. Check foreign broker state untouched and test schema cleanup repeatable. Unsupported broker version/topology remains an explicit selected failure.
+- [ ] **8. Commit:** `test: qualify planning recovery over authenticated JetStream`.
+
+## Task 19H — Actual sandbox, child processes and browser qualification
+
+**Files**
+- Create `apps/api/tests/full_stack/planning_v2_harness.py`, `planning_v2_process.py`, `test_planning_v2.py`.
+- Create `apps/web/tests/full-stack/planning-v2.spec.ts`.
+- Extend `apps/api/tests/test_planning_v2_lane_selection.py` for child-environment/browser prerequisites.
+- Update `docs/operations/planning-v2.md` with executable setup/selection/cleanup commands and deterministic boundaries.
+- Read/reuse safe process/port/profile helpers from existing full-stack harnesses; do not import their database CREATE/DROP helpers or scripts that replace the model runner.
+
+**Interfaces**
+- `PlanningStack`: context-managed process harness with `api_url: str`, `web_url: str`, `scope: PgTestScope`, `broker: BrokerScope`, `artifact_root: Path`, `call_log: Path`; `start()`, `restart_worker()`, `stop()` affect only its children.
+- `planning_v2_process.py` has explicit `--role api|worker|relay` arguments. Builds a sanitized environment with scoped `DATABASE_URL`, test-only role auth, synthetic model profile/script, artifact root, selected immutable sandbox profile and v6 flag for this process only. It uses real API/worker/relay entry points; the only model replacement is the SDK transport.
+- `PlanningStack.run_browser() -> CompletedProcess` invokes the existing dedicated Playwright full-stack command with ephemeral account/conversation/base-URL configuration. Missing selected configuration fails before browser actions, never quiet-skips.
+
+Core browser/service assertions:
+```typescript
+expect(afterReload).toEqual(beforeReload) // compare normalized public state
+expect(submittedRetry.client_request_id).toBe(submittedFirst.client_request_id)
+expect(committedSuccessors).toHaveLength(1)
+expect(committedGrants).toHaveLength(1) // single-grant action in this scenario
+expect(remoteModelRequests).toBe(0)
+```
+
+- [ ] **1. Prepare infrastructure safely:** verify existing stack/project ownership; derive/update only ignored/process `TEST_POSTGRES_URL` to `openship_test`; confirm the manual-QA `DATABASE_URL` is unchanged. Use `scripts/openship-stack -e dev --sandbox start` only after preview confirms no conflicting recreation/migration. Reuse existing ready services; do not run reset/purge/credential rotation or a build implicitly.
+- [ ] **2. RED child-preflight tests:** `test_full_stack_child_environment_cannot_use_manual_qa_or_real_model`, `test_selected_full_stack_missing_profile_or_image_fails`, `test_selected_browser_missing_configuration_fails`. Assert DB/schema/broker ownership and that no real provider factory or QA process is invoked.
+- [ ] **3. Implement process harness**, initializing migrations and saver before workers. The actual OpenSandbox client/gateway and selected managed image stay real; static model/source transport is explicit. Stop/detach only children this harness owns and drop only its schema after pools/processes close.
+- [ ] **4. RED full-stack scenario:** `test_actual_sandbox_repair_restart_and_exact_prior_artifact` enters application HTTP submission, confirms the exact plan, retains an actual KeyError traceback, obtains fixture-driven diagnosis/corrected source, executes it in the actual sandbox and independently verifies numeric output/image. Restart worker; follow-up stages the exact earlier artifact into a new task. No prewritten operation/verdict/image counts as this outcome.
+- [ ] **5. RED browser scenarios:** `streaming and reload preserve session and Python evidence`, `a bound continuation after restart creates one successor`, `hostile diagnostic text stays inert and typed yes grants nothing`. Exercise the mounted UI from 19D, not a component fixture or API-only read. Capture request IDs across lost acknowledgement/retry and compare resulting durable successor/grant counts.
+- [ ] **6. Run selected full-stack/browser:** `OPENSHIP_FULL_STACK_PLANNING_V2=1 uv run pytest -q -m full_stack --ignore=tests/integration/test_tool_admission_postgres.py tests/full_stack/test_planning_v2.py`; the harness invokes `OPENSHIP_FULL_STACK_PLANNING_V2=1 pnpm test:e2e:full-stack -- tests/full-stack/planning-v2.spec.ts` against its own processes. Do not point Playwright at manual-QA accounts/conversations.
+- [ ] **7. Add exhausted/wrong-result full-stack variants**, preserving independent verification and no-inference escalation. Record actual loop/profile ceilings; if default settings stop before the claimed third attempt, fix the demonstrated current behavior or report the acceptance gap, never widen only the fixture.
+- [ ] **8. GREEN final code gates:** run API-LINT, API-LANE, WEB-GATE, PG-REGRESSION, the new qualification PG file, JetStream selector and full-stack/browser selector sequentially. Record versions and synthetic boundaries for every lane; no provider-live command exists for Task 19.
+- [ ] **9. Commit:** exactly `test: qualify persistent planning and repair journeys`, with explicit files and scanned message. Unit review then whole-subplan merge-grade review; Critical/Important findings require fix/re-review before docs close.
+
+## Spec-to-unit acceptance map
+
+| Spec property | Implemented/evidenced by | Evidence must not be replaced by |
+| --- | --- | --- |
+| P1 connected journey | 19E; actual sandbox/browser in 19H | Independent seeded success fragments |
+| P2 exact input authority | 19E/19F | Filename inventory or context visibility |
+| P3 guarded ownership | 19A/19F | In-memory saver or thread-only process claims |
+| P4 commit-boundary recovery | 19F/19G | Sleeps without a reached barrier |
+| P5 broker recovery | 19G | Fake broker or direct ledger insertion |
+| P6 successor authority | 19E/19F/19H | Client-side grant state |
+| P7 accounting/limits | 19E/19F | Reset usage or widened test-only limits |
+| P8 verification/satisfaction | 19E/19H | Model claim, zero exit or image presence alone |
+| P9 bounded/no-progress repair | 19B/19E/19H | An earlier unrelated refusal |
+| P10 waits/manual/typed yes | 19E/19F/19H | Consent inferred from conversation text |
+| P11 context/private state | 19C/19E/19F | Windowing/clipping or public private-continuation fields |
+| P12 mounted public parity | 19C/19D/19H | Event-only exit fields or unmounted component tests |
+| P13 enforced restore | 19F | Validator flag without operational suspension/refusal |
+| P14 retention/lifecycle | 19F | Rows surviving without the checkpoint/artifact bytes |
+| P15 operation event identity | 19C/19F | One event per run for multiple operations |
+| P16 exhaustion/migration | 19B/19F | Broad swallowed exceptions or changed old revisions |
+| P17 default-off/static isolation | 19A/19E/19G/19H | Existing credentials as permission or hidden live fallback |
+| P18 QA/resource isolation | 19A/19G/19H | Database drops or fixed-name shared broker cleanup |
+
+## Coordinator close and Task 20 handoff
+
+- [ ] Review every property result and each authorization boundary. Any required missing no-progress, default-limit, service or browser proof remains a blocking open gate; document partial implementation separately instead of marking full Task 19 qualification.
+- [ ] Re-measure final-head API/web/service gates and confirm one head `planning047`, 47 revisions, old revision bytes intact, source v6 gate disabled, no model-service access, no QA database connections and no foreign-resource cleanup.
+- [ ] In one separate `docs:` commit, update this plan's checked status/evidence, parent §Task 19/database amendment, master ledger and `docs/validations.md`; retain explicit deferred alpha/source-reuse/cosmetic owners. Update runbook commands and the test-database/safe broker isolation requirements, not historical Task 18 claims.
+- [ ] Handoff to Task 20: exact tested head, versions, static fixture boundaries, passed/blocked matrix and reusable actual-sandbox/browser harness. Task 20 owns real-provider/source qualification, human acceptance and any separately authorized live execution. No automatic production activation, roadmap unpause, push or merge.
+
+## Plan self-review
+
+Spec sections 1–3 map to constraints/dependencies; section 4 to 19A/19E/19H;
+section 5 and the database amendment to 19A/19G/19H; section 6 to 19C/19D;
+section 7 to 19B; P1–P18 are mapped above; sections 9–11 map to ownership,
+verification and close/handoff. Five review-focus risks each have named tests.
+Service adapters preserve original fixture return shapes; all new shared helper
+interfaces are defined at their owning unit. No live-model lane is introduced.
+
+Implementation is still gated on user review of this plan. Preserve the already
+selected execution method; do not ask the user to choose it again.

@@ -2,7 +2,7 @@
 type: spec
 summary: Qualify persistent planning and repair through real PostgreSQL and JetStream, static model-transport fixtures and mounted browser journeys, without remote model dependencies.
 date: 2026-11-21
-status: proposed-awaiting-user-review
+status: approved-with-test-database-amendment
 ---
 
 # Task 19 — integrated continuity, crash recovery and browser qualification
@@ -39,14 +39,15 @@ Baseline: code `4a4e3d1`, docs `70e255c`; credential-free API floor
 Alembic head `planning046` with 46 revisions; production v6 gate disabled.
 These are historical baseline measurements, not evidence for Task 19.
 
-This is a proposed written specification. Approval permits implementation-plan
-preparation, not automatic implementation, service startup or provider calls.
+The user approved this specification with the test-database amendment below.
+That approval permits implementation-plan preparation, not automatic
+implementation or service startup. Task 19 never makes real-model calls.
 
 ## 2. User decisions and explicit scope amendments
 
 | Decision | Binding direction |
 | --- | --- |
-| 19-D1 — Service infrastructure | Set up and start the dev stack with `scripts/openship-stack -e dev --sandbox start`; copying the ignored `.env` from the main worktree is authorized. Use the stack as service infrastructure, not as a disposable application database. |
+| 19-D1 — Service infrastructure | Set up and start the dev stack with `scripts/openship-stack -e dev --sandbox start`; copying the ignored `.env` from the main worktree is authorized. Use the configured PostgreSQL server's existing `openship_test` database, updating local/process `TEST_POSTGRES_URL` for that database. Create isolated test-owned schemas inside it; never connect automated tests to, migrate, seed, truncate or drop the manual-QA `openship` database. This user amendment replaces the earlier dedicated-container/disposable-database prescription for Task 19 only. |
 | 19-D2 — Test model boundaries | Use static, pre-generated, request-checked model-transport responses in every Task 19 lane. No real-model lane, provider credentials requirement, remote response generation or fallback. This supersedes the earlier authorization for a local live-model test. |
 | 19-D3 — Presentation | Wire the v6 runtime mount and correct 17B-1/17B-2 fixture and label semantics together. Extend Task 19's parent file scope to the necessary existing web types, stores and call sites. |
 | 19-D4 — Public operation outcomes | The user authorized the operation-event emitter carried as 17A-6. Extend the shared projection and event/read/UI path together; an event without reload parity does not satisfy this decision. |
@@ -54,8 +55,8 @@ preparation, not automatic implementation, service startup or provider calls.
 | 19-D6 — Deferred work | Do not implement the corrupt-lane alpha tie-break, a new authorized-source-reuse mechanism, or cosmetic MIN-5 work. However, unselected carries cannot waive master-plan acceptance requirements: an unmet no-progress or grant requirement remains a blocking qualification gate. |
 | 19-D7 — Acceptance boundary | Task 19 retains the parent's non-live integration scope. Task 20 exclusively owns live-model interaction, its live acceptance journey, evidence review and explicit human acceptance. Production activation and Phase 7B unpause are not authorized. Task 21 is excluded. |
 
-The public-contract and migration changes below are proposed details for review,
-not claims that the user approved their exact implementation already.
+The approved public-contract and migration design below is implemented through
+a separately reviewed plan; this approval is not evidence that it already works.
 
 ## 3. Architecture and dependency rules
 
@@ -176,13 +177,26 @@ Use the authorized `scripts/openship-stack` wrapper. Before startup:
    A missing image requires explicit build selection, never hidden downloads
    or dependency installation by a test.
 
-PostgreSQL qualification uses the existing lane-owned service and runtime-only
-`TEST_POSTGRES_URL`, with a uniquely named disposable database per lane.
-Do not target the dev-stack application database or production. If full-stack
-processes run in containers, choose a reachable service address without changing
-that database-ownership rule. Bound connection, lock, statement and subprocess
-timeouts; dispose connections before dropping only the database created by the
-lane. Never retain credential-bearing generated configuration in evidence.
+PostgreSQL qualification uses the server configured in the main worktree's
+ignored `.env` and its existing **`openship_test`** database. Derive the test URL
+without printing credentials and supply it as `TEST_POSTGRES_URL` through the
+ignored local configuration or process environment. Do not modify the main
+worktree's `DATABASE_URL`, and do not silently fall back to `openship`.
+
+Each lane creates a randomly named, test-owned schema in `openship_test`.
+Scope application connections, Alembic version/tables and both saver connection
+paths to that same schema, with no `public` fallback. Verify the actual
+`current_database()` and schema before migrations or writes. Reject a URL for
+`openship`, another database or an unowned schema before any destructive action.
+The harness never creates or drops either database; teardown disposes connections
+and drops only a schema whose ownership it recorded during creation.
+
+If full-stack processes run in containers, choose a reachable address for that
+same test database and preserve schema scoping. Bound connection, lock, statement
+and subprocess timeouts. Retrofit the explicitly selected older PG regression
+fixtures that currently create/drop databases to this owned-schema contract;
+do not bypass their assertions or run them against manual-QA data. Never retain
+credential-bearing generated configuration in evidence.
 
 JetStream may reuse the dev broker, using authenticated `TEST_NATS_URL` and
 `TEST_NATS_AUTH_FILE` with mode 0600. Allocate an isolated installation/stream,
@@ -249,6 +263,11 @@ Wire `SessionStatus.vue` and the v6 props through the existing
 session identity and decision retry IDs use existing stores/API doors.
 The new event must refresh/fold the same authoritative operation projection,
 not leave a second card cache with different semantics.
+The browser must obtain the server-issued command bindings through authenticated
+public reads, never from private fixture/DB access or inferred digest/revision
+values. If a needed binding has no public read yet, the implementation plan
+must identify the minimal missing read projection for user review before it is
+implemented; this is a prerequisite for the bound-continuation browser gate.
 
 Fix 17B-1/17B-2 without inventing allowance dimensions:
 
@@ -343,7 +362,7 @@ properties, not claims that the current implementation already satisfies them.
 | P15 | Two Python operations in one run emit two operation outcomes; duplicate/concurrent terminal publication emits one per operation. Event and read share the V2 projection; rollback/refusal emits none. | Credential-free; PG |
 | P16 | Exhaustion fault causes are not swallowed; narrow uniqueness holds under real contention; zero-event paths are genuinely reached. Migration fresh/populated/duplicate-refusal and old-byte checks pass. | Credential-free; PG |
 | P17 | Default discovery/regression cannot contact services/providers. Selected missing service credentials, sandbox profile/image, model fixtures or browser configuration fails before dispatch. Every Task 19 lane rejects real model transport and fallback even with provider credentials present. Each selector authorizes only its service lane. | Credential-free selection tests; service harness guards |
-| P18 | Repeated test runs clean only their own databases, streams, consumers, processes, accounts and artifacts; ordinary stack configuration and production gate remain unchanged. | Service preflight/teardown tests |
+| P18 | All automated PostgreSQL connections target `openship_test` and owned schemas, never manual-QA `openship`; migrations/savers cannot fall through to shared tables. Repeated runs clean only their own schemas, streams, consumers, processes, accounts and artifacts; ordinary stack configuration and production gate remain unchanged. | Service preflight/teardown tests |
 
 For crash evidence, specify the exact commit boundary and expected durable
 before/after state. Use barriers/fault injection at real boundaries and process
