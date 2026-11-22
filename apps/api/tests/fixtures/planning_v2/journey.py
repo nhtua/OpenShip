@@ -64,6 +64,38 @@ class _SandboxLegsExhausted(Exception):
     """the scenario's sandbox leg table has no leg for this dispatch"""
 
 
+#: The bounded refusals the lane raises BEFORE the plan-approval door is reached
+#: (the door itself validates the human authority: ``apply_decision`` reads the
+#: owner scope for ``principal_id`` and refuses unless the decision row's actor
+#: and the task's initiator are that same user). A model-shaped answer is never
+#: a human authority, and only an exact typed word maps onto an action.
+class _ModelAnswerNotHumanAuthority(Exception):
+    """a model-shaped answer was offered as the human authority behind a decision"""
+
+
+class _HumanAnswerUnavailable(Exception):
+    """a user turn whose text is not one of the exact decision words was offered"""
+
+
+def _human_decision_action(typed: str) -> str:
+    """EXACT-match map of a human turn's typed text onto the door's vocabulary.
+
+    Nothing is defaulted: only the exact words ``yes`` and ``no`` carry the
+    ``confirm``/``reject`` action the maintained plan-confirmation door accepts
+    (``runs/tasks/decisions.py:250`` whitelists exactly those two), every other
+    text is refused with its own bounded error.
+    """
+    text = typed.strip()
+    if text == "yes":
+        return "confirm"
+    if text == "no":
+        return "reject"
+    raise _HumanAnswerUnavailable(
+        f"only an exact typed yes or no carries human authority: {text!r} is "
+        "not in the decision vocabulary and is never defaulted to confirm"
+    )
+
+
 class _ScenarioWire(Provider):
     """The sandbox wire under the maintained gateway: the HTTP edge only.
 
@@ -199,7 +231,6 @@ class PlanningJourney:
         tmp_path,
         *,
         scenario: str,
-        cycle_total_attempts: int = 2,
         widen_loop_limits: bool = False,
         episode_limits: dict | None = None,
         cycle_budget: int | None = None,
@@ -207,8 +238,15 @@ class PlanningJourney:
             "Chart the supplied observations and report their averages."
         ),
     ):
+        self.cycle_budget = cycle_budget
         if cycle_budget is not None:
-            #: an explicitly labeled scenario budget, never the default proof
+            #: an explicitly labeled scenario allowance, never the default proof:
+            #: the deployment's own attempt allowance is raised BEFORE the
+            #: maintained cycle door creates the repair cycle, so the row that
+            #: door writes carries this scenario's allowance, and the loop
+            #: ceilings the machinery reads back admit it. Every default-ceiling
+            #: proof runs with this setting untouched at its deployment default
+            #: (3, ``config.py:34``) and never cites a labeled scenario.
             monkeypatch.setattr(
                 settings, "planning_v2_total_attempts_per_cycle", cycle_budget
             )
@@ -241,10 +279,10 @@ class PlanningJourney:
         # frontier entry and the queued command; the claim comes back from the
         # maintained v6 command door (``claim_run``), so the lease the walk
         # runs under is the queue's own write, not a hand-made one. Only the
-        # durable TASK authority (task row, initial plan row, initial cycle)
-        # is seeded here - the v6 planner/verify edge that would produce those
-        # rows credential-free stays OPEN (owner 19E-PG), and this fixture
-        # never claims otherwise.
+        # durable TASK authority (task row, initial plan row) only is seeded here
+        # - even the initial repair cycle comes from the MAINTAINED cycle door;
+        # the v6 planner/verify edge that would produce those rows credential-free
+        # stays OPEN (owner 19E-PG), and this fixture never claims otherwise.
         # the deployment ceiling this installation runs under: the read
         # capability the plan's first step names is enabled alongside python
         # here, before the run pinned its policy revision, so the read step
@@ -252,11 +290,12 @@ class PlanningJourney:
         monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute,workspace_read_file")
         # deployment sizing stays the deployment's OWN default here: the
         # attempt ceiling every ceiling test below pins is the settings row
-        # unread (planning_v2_total_attempts_per_cycle = 3), and the loop
-        # ceilings are the admission door's own writes. Only an explicitly
-        # labeled scenario passes ``cycle_budget`` - a scenario that needs
-        # more reservations admitted declares it, and no default-ceiling
-        # proof ever cites one.
+        # unread (planning_v2_total_attempts_per_cycle = 3, ``config.py:34``),
+        # and the cycle row's value is whatever the MAINTAINED cycle door
+        # writes from that setting - the fixture never inserts it. Only an
+        # explicitly labeled scenario passes ``cycle_budget``: a scenario that
+        # needs more reservations admitted raises the allowance itself, and no
+        # default-ceiling proof ever cites one.
         # this installation's sandbox mount is the catalog the lane seed
         # installed; a fresh Worker re-reads the mount through the loader, so
         # pin that same mount to stay mounted instead of a second load of a
@@ -278,14 +317,11 @@ class PlanningJourney:
         # frontier entry and the queued command; the claim comes back from the
         # maintained v6 command door (``claim_run``), so the lease the walk
         # runs under is the queue's own write, not a hand-made one. Only the
-        # durable TASK authority (task row, initial plan row, initial cycle)
-        # is seeded here - the v6 planner/verify edge that would produce those
-        # rows credential-free stays OPEN (owner 19E-PG), and this fixture
-        # never claims otherwise.
-        self.lane = self._admitted_lane(
-            cycle_total_attempts=cycle_total_attempts,
-            episode_limits=episode_limits,
-        )
+        # durable TASK authority (task row, initial plan row) only is seeded here
+        # - even the initial repair cycle comes from the MAINTAINED cycle door;
+        # the v6 planner/verify edge that would produce those rows credential-free
+        # stays OPEN (owner 19E-PG), and this fixture never claims otherwise.
+        self.lane = self._admitted_lane(episode_limits=episode_limits)
         # a v6 Python dispatch only runs on bytes the durable task binding
         # pins: the observations input lands through the store door, the run
         # re-pins its own snapshot with that selection and with the read
@@ -361,17 +397,20 @@ class PlanningJourney:
             claim=self.lane["claim"],
         )
 
-    def _admitted_lane(self, *, cycle_total_attempts: int, episode_limits: dict | None):
+    def _admitted_lane(self, *, episode_limits: dict | None):
         """The lane's discussion admitted through the MAINTAINED session door.
 
         ``admit_session_input`` owns the run, the session, the frontier
         ``SessionEntry`` and the queued command; ``claim_run`` hands back the
         lease the walk runs under, so the claim is the queue's own write. What
         this fixture still seeds is the durable TASK authority only (task row,
-        the initial plan row, the initial repair cycle) - the v6 planner edge
-        that would write those rows from a real assessment is an OPEN gate
-        (owner 19E-PG), and the approval leg below proves that the seeded row
-        is the row the human's decision actually approved.
+        the initial plan row) - and even the initial repair cycle comes from
+        the MAINTAINED cycle door (``create_initial_repair_cycle``, which reads
+        the deployment's ``planning_v2_total_attempts_per_cycle``), never from a
+        fixture-inserted count. The v6 planner edge that would write the task
+        rows from a real assessment is an OPEN gate (owner 19E-PG), and the
+        approval leg below proves that the seeded row is the row a human
+        decision actually approved.
         """
         import json
         import uuid
@@ -393,9 +432,9 @@ class PlanningJourney:
         from src.openship.runs.tasks.models import (
             TaskPlanRecord,
             TaskRecord,
-            TaskRepairCycle,
         )
         from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+        from src.openship.runs.tasks.v6_state import create_initial_repair_cycle
         from src.openship.workspace.models import Project
 
         manifest = next(item for item in list_capability_manifests() if item.id == "python_execute")
@@ -536,15 +575,11 @@ class PlanningJourney:
                 )
             )
             db.flush()
-            db.add(
-                TaskRepairCycle(
-                    task_id=task_row.id,
-                    ordinal=1,
-                    total_attempts=cycle_total_attempts,
-                    grant_id=None,
-                    status="active",
-                )
-            )
+            # the initial repair cycle is the MAINTAINED cycle door's own write:
+            # it reads the deployment's planning_v2_total_attempts_per_cycle, so
+            # the ceiling the ceiling tests pin is that row, never a count this
+            # fixture inserted.
+            create_initial_repair_cycle(db, task=task_row)
             db.commit()
             return {
                 "run_id": run_row.id,
@@ -797,40 +832,65 @@ class PlanningJourney:
         )
         return str(turn.text)
 
-    def confirm_plan_through_decision(self, typed_reply: str) -> None:
-        """Consume the parked plan confirmation through ``apply_decision``.
+    def confirm_plan_through_decision(self, message_id) -> None:
+        """Consume the parked plan confirmation with the authority of a USER turn.
 
-        The action is the word the lane's own model leg actually typed - the
-        maintained door (``runs/tasks/decisions.py``) enforces the plan-
-        confirmation action vocabulary and binds the command to the durable
-        decision row's own revision and digest, refusing every other shape.
-        The run comes back from the maintained v6 acquisition door (``claim_run``)
-        because consuming the confirmation re-queues it under a new command
-        generation; the lane's claim is replaced by that door's write.
+        The command is built from a real ``Message(role="user")`` the durable
+        conversation holds, end to end: its typed text maps by EXACT match onto
+        the door's action vocabulary (``yes``→``confirm``, ``no``→``reject``,
+        anything else refused - never defaulted), and the command's
+        ``client_request_id`` is that turn's OWN inbox request, so the durable
+        decision command cites the request the user's turn carries - never a
+        model leg's. ``apply_decision`` validates the human authority itself
+        (``get_owned_conversation_scope`` for ``principal_id``, and the decision
+        row's ``actor_id`` plus the task's ``initiator_id`` must be that same
+        user) before it writes anything. A model-shaped answer never reaches the
+        door: the lane refuses it before the door is even opened.
         """
-        import uuid
         from datetime import UTC, datetime
 
+        from src.openship.chat.models import Message
+        from src.openship.runs.inbox.models import ConversationInboxEntry
         from src.openship.runs.models import RunJob
         from src.openship.runs.queue import claim_run
         from src.openship.runs.tasks.contracts import TaskDecisionCommand
         from src.openship.runs.tasks.decisions import apply_decision
         from src.openship.runs.tasks.models import TaskDecisionRecord
 
-        typed = typed_reply.strip().lower()
-        action = "reject" if typed.startswith("reject") else "confirm"
         with TestSessionLocal() as db:
             open_rows = db.query(TaskDecisionRecord).filter_by(
                 run_id=self.lane["run_id"], state="open"
             ).all()
             assert len(open_rows) == 1, "the park wrote exactly one open request"
             parked_request = open_rows[0]
+            turn = db.get(Message, message_id)
+            if turn is None:
+                raise _ModelAnswerNotHumanAuthority(
+                    f"no conversation turn {message_id} exists: a model answer "
+                    "is not a turn a human authored"
+                )
+            if turn.role != "user":
+                raise _ModelAnswerNotHumanAuthority(
+                    f"the turn behind this decision is {turn.role!r}, not a user "
+                    "turn: a model-shaped answer carries no human authority and "
+                    "has no client request of its own to cite"
+                )
+            requests = db.query(ConversationInboxEntry).filter_by(
+                message_id=message_id
+            ).all()
+            if len(requests) != 1:
+                raise _ModelAnswerNotHumanAuthority(
+                    "that user turn has no inbox request of its own: the "
+                    "decision command must cite the request the turn was made "
+                    "under"
+                )
+            action = _human_decision_action(turn.content)
             apply_decision(
                 db,
                 principal_id=self.lane["user_id"],
                 run_id=self.lane["run_id"],
                 command=TaskDecisionCommand(
-                    client_request_id=uuid.uuid4(),
+                    client_request_id=uuid.UUID(str(requests[0].client_request_id)),
                     request_id=parked_request.request_id,
                     plan_revision=parked_request.plan_revision,
                     expected_digest=parked_request.expected_digest,

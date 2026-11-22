@@ -51,6 +51,7 @@ from src.openship.capabilities.contracts import (
     ToolInvocationContext,
 )
 from src.openship.chat.models import Message
+from src.openship.config import settings
 from src.openship.execution.gateway import ToolGateway
 from src.openship.execution.models import ToolOperation
 from src.openship.providers.control import InvocationControl
@@ -74,6 +75,7 @@ from src.openship.runs.tasks.allowances import TaskAllowanceRecord
 from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
 from src.openship.runs.tasks.inputs import bind_task_input
 from src.openship.runs.tasks.models import (
+    TaskDecisionCommandRecord,
     TaskDecisionRecord,
     TaskInputBinding,
     TaskPlanRecord,
@@ -95,6 +97,10 @@ from tests.conftest import TestSessionLocal
 from tests.fixtures.planning_v2 import sources as fixture_sources
 from tests.fixtures.planning_v2 import stages as fixture_stages
 from tests.fixtures.planning_v2.journey import PlanningJourney
+from tests.fixtures.planning_v2.model_transport import (
+    StrictScriptTransport,
+    load_script,
+)
 from tests.test_conversation_graph import FakeClients, _runtime_factory
 from tests.test_conversation_graph import _input as _conversation_input
 from tests.test_planning_v2_integration_journeys import _v6_identity
@@ -114,32 +120,38 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
     """One connected credential-free journey: discuss -> FIFO clarify refusal
     while the execution owns the session (observed before/after, never a
     self-comparison) -> the MAINTAINED gate node parks the plan (park_task_wait
-    writes the durable request) -> the lane's OWN model leg types the yes and
-    ``apply_decision`` consumes it bound to that request row -> the APPROVED
-    plan row is the executed row (decision-row digest/revision pinned at the
-    durable level) -> a real maintained KeyError publication whose attempt cites
-    its own published report row -> fresh diagnosis and an immutable corrected
-    source -> the corrected leg publishes its declared outputs through the
-    maintained publication door, read back from the durable rows -> the v6
-    verify edge refuses HONESTLY with the stored-plan gap (the 19E ``plan_invalid``
-    gate stays OPEN with owner 19E-PG; no hand-inserted plan row dresses it up)
-    -> durable ledger -> a FRESH maintained worker over the durable job shows
-    the refusal boundary (product rows record it; the committed-effects REPLAY
-    stays OPEN with the same owner) -> zero real SDK client-factory calls on
-    every path. Two model legs plus the typed-yes chat leg, one session thread,
-    no authority transfer."""
-    # EXPLICITLY LABELED budget scenario: this journey's repair chain needs
-    # five generation reservations admitted (the typed-yes chat leg plus the
-    # three tool-carrying model legs each stay admitted while one further
-    # request can still be reserved), so the scenario declares that ceiling
-    # itself. The repair-CYCLE row it runs under still grants three step
-    # attempts - pinned read-back below - and every default-ceiling proof
-    # lives in the ceiling tests, which never relabel this.
+    writes the durable request) -> the plan approval carries HUMAN authority end
+    to end: a model-shaped answer offered as authorization is REFUSED (no user
+    turn, no client request of its own) and a user turn whose text is not one of
+    the two exact decision words is refused too (never defaulted) -> the
+    approved row travels from a USER-authored ``Message(role=\"user\")`` whose
+    typed ``yes`` maps by exact match onto the door's confirm action, whose own
+    inbox ``client_request_id`` the command carries and the durable command row
+    cites -> ``apply_decision`` (the maintained plan-approval door) validates
+    that user authority itself (``get_owned_conversation_scope`` for
+    ``principal_id``, the decision row's actor) -> the APPROVED plan row is the
+    executed row (decision-row kind/revision/digest/actor plus the executed
+    attempt's ``plan_revision``) -> a real maintained KeyError publication whose
+    attempt cites its own published report row -> fresh diagnosis and an
+    immutable corrected source -> the corrected leg publishes its declared
+    outputs through the maintained publication door, read back from the durable
+    rows -> the v6 verify edge refuses HONESTLY with the stored-plan gap (the
+    19E ``plan_invalid`` gate stays OPEN with owner 19E-PG; no hand-inserted
+    plan row dresses it up) -> durable ledger -> a FRESH maintained worker over
+    the durable job shows the refusal boundary (product rows record it; the
+    committed-effects REPLAY stays OPEN with the same owner) -> zero real SDK
+    client-factory calls on every path. Two model legs plus one user approval
+    turn, one session thread, no authority transfer."""
+    # EXPLICITLY LABELED budget scenario: this journey's repair chain runs more
+    # generation legs than the deployment default admits, so the scenario raises
+    # ITS OWN allowance (``cycle_budget=5``): the maintained cycle door then
+    # writes a five-grant repair cycle and the loop admits five generations.
+    # Nothing here is a default-ceiling proof - those live in the ceiling tests,
+    # which never relabel this scenario.
     journey = PlanningJourney(
         monkeypatch,
         tmp_path,
         scenario="discuss-repair-restart",
-        cycle_total_attempts=3,
         cycle_budget=5,
     )
     # the static script is the only model source; the real SDK factory is
@@ -178,12 +190,15 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
         assert session_after.owner_run_id == journey.run_id
 
     # --- review/confirm the exact plan: the product's own gate parks it ------
-    # (``park_task_wait`` writes the durable plan-confirmation request; the
-    # lane only observes it). The typed yes travels from the lane's OWN model
-    # leg into the decision command, and ``apply_decision`` - the maintained
-    # plan-approval door - binds that command to the request row: revision,
-    # digest and action vocabulary are the door's own checks.
-    typed_reply = journey.chat_turn("Review the plan and reply with a typed decision.")
+    # (``park_task_wait`` writes the durable plan-confirmation request; the lane
+    # only observes it). The MODEL leg is asked FIRST - and its answer is
+    # offered as authorization below and refused.
+    model_reply = journey.chat_turn("Review the plan and reply with a typed decision.")
+    from tests.fixtures.planning_v2.journey import (
+        _HumanAnswerUnavailable,
+        _ModelAnswerNotHumanAuthority,
+    )
+
     gate_out = _task_node(journey.graph, "gate", journey.state)
     assert gate_out["cursor"]["parked"] == "plan_confirmation", (
         "the maintained gate node parked the plan through park_task_wait"
@@ -194,6 +209,7 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
         ).all()
         assert len(open_rows) == 1, "the park wrote exactly one open request"
         parked_row = open_rows[0]
+        parked_row_id = parked_row.id
         parked_binding = (
             parked_row.request_id,
             parked_row.plan_revision,
@@ -201,26 +217,148 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
             parked_row.kind,
         )
     assert parked_binding[3] == "plan_confirmation"
-    journey.confirm_plan_through_decision(typed_reply)
-    assert typed_reply.strip().lower().startswith("confirm"), (
-        "the typed yes really came from the lane's model leg: it is what the "
-        "decision command below was built from"
+
+    with TestSessionLocal() as db:
+        model_row = Message(
+            conversation_id=journey.conversation_id,
+            run_id=None,
+            role="assistant",
+            content=model_reply,
+        )
+        db.add(model_row)
+        db.flush()
+        model_turn_id = model_row.id
+        db.commit()
+    with pytest.raises(_ModelAnswerNotHumanAuthority) as model_as_authority:
+        journey.confirm_plan_through_decision(model_turn_id)
+    assert "assistant" in str(model_as_authority.value), (
+        "the refusal names the shape it refused: a model answer is not human "
+        "authority"
     )
+    assert "no client request of its own" in str(model_as_authority.value), (
+        "and the refusal names why: the model leg carries no user request the "
+        "command could cite"
+    )
+    with TestSessionLocal() as db:
+        assert db.get(TaskDecisionRecord, parked_row_id).state == "open", (
+            "the refused model answer confirmed nothing: the parked request is "
+            "still open at the durable row"
+        )
+        vague = Message(
+            conversation_id=journey.conversation_id,
+            run_id=None,
+            role="user",
+            content="sounds good",
+        )
+        db.add(vague)
+        db.flush()
+        vague_turn_id = vague.id
+        db.add(
+            ConversationInboxEntry(
+                conversation_id=journey.conversation_id,
+                message_id=vague_turn_id,
+                client_request_id=str(uuid.uuid4()),
+                request_digest="d" * 64,
+                sequence=2,
+                disposition="queued",
+                status="queued",
+                request_json=json.dumps(
+                    {
+                        "enable_tools": True,
+                        "provider_profile_id": "fixture-profile",
+                        "agent_mode": "auto",
+                    }
+                ),
+            )
+        )
+        db.commit()
+    # A user turn that is NOT one of the two exact words is refused too: the
+    # map is exact, nothing is defaulted to ``confirm``.
+    with pytest.raises(_HumanAnswerUnavailable) as off_vocabulary:
+        journey.confirm_plan_through_decision(vague_turn_id)
+    assert "never defaulted" in str(off_vocabulary.value), (
+        "the lane states the rule it refused: only an exact typed word carries "
+        "human authority"
+    )
+    with TestSessionLocal() as db:
+        assert db.get(TaskDecisionRecord, parked_row_id).state == "open", (
+            "the off-vocabulary turn confirmed nothing"
+        )
+
+    # The approval the task actually runs under: a USER-authored turn whose
+    # typed text maps by EXACT match onto the door's action vocabulary, and
+    # whose OWN inbox ``client_request_id`` the command carries - so the
+    # durable decision command cites the user's request, not any model leg.
+    approval_request = uuid.uuid4()
+    with TestSessionLocal() as db:
+        approval_turn = Message(
+            conversation_id=journey.conversation_id,
+            run_id=None,
+            role="user",
+            content="yes",
+        )
+        db.add(approval_turn)
+        db.flush()
+        approval_turn_id = approval_turn.id
+        db.add(
+            ConversationInboxEntry(
+                conversation_id=journey.conversation_id,
+                message_id=approval_turn.id,
+                client_request_id=str(approval_request),
+                request_digest="e" * 64,
+                sequence=3,
+                disposition="queued",
+                status="queued",
+                request_json=json.dumps(
+                    {
+                        "enable_tools": True,
+                        "provider_profile_id": "fixture-profile",
+                        "agent_mode": "auto",
+                    }
+                ),
+            )
+        )
+        db.commit()
+    journey.confirm_plan_through_decision(approval_turn_id)
     with TestSessionLocal() as db:
         decision_row = (
             db.query(TaskDecisionRecord)
             .filter_by(request_id=parked_binding[0])
             .one()
         )
-        assert decision_row.state == "confirmed"
-        assert (
-            decision_row.request_id,
-            decision_row.plan_revision,
-            decision_row.expected_digest,
-            decision_row.kind,
-        ) == parked_binding
-        assert decision_row.actor_id == journey.user_id
-        assert decision_row.task_id == journey.task_id
+        command_row = (
+            db.query(TaskDecisionCommandRecord)
+            .filter_by(run_id=journey.run_id, decision_id=decision_row.id)
+            .one()
+        )
+    assert (
+        command_row.client_request_id,
+        command_row.action,
+        command_row.plan_revision,
+        command_row.expected_digest,
+    ) == (
+        approval_request,
+        "confirm",
+        parked_binding[1],
+        parked_binding[2],
+    ), (
+        "the decision command the door recorded cites the USER turn's own "
+        "client request and the exact mapped action: the model leg is nowhere "
+        "in this identity"
+    )
+    assert command_row.task_id == journey.task_id
+    assert decision_row.state == "confirmed"
+    assert (
+        decision_row.request_id,
+        decision_row.plan_revision,
+        decision_row.expected_digest,
+        decision_row.kind,
+    ) == parked_binding
+    assert decision_row.actor_id == journey.user_id, (
+        "the door validated the human authority itself: the actor is the "
+        "session user the owner scope was read for"
+    )
+    assert decision_row.task_id == journey.task_id
     with TestSessionLocal() as db:
         plan_row = db.query(TaskPlanRecord).filter_by(
             task_id=journey.task_id, revision=2
@@ -367,7 +505,12 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
         "tool_calls": 3,
     }, "the read step, the failed attempt and the corrected attempt each pay once"
     assert cycle.grant_id is None, "no continuation granted for one cycle"
-    assert cycle.total_attempts == 3
+    assert cycle.total_attempts == journey.cycle_budget, (
+        "the maintained cycle door wrote this EXPLICITLY LABELED scenario's own "
+        "allowance into the row it created (v6_state.create_initial_repair_cycle "
+        "reads the deployment setting); the default-3 ceiling is pinned in the "
+        "ceiling tests, which never relabel this scenario"
+    )
     assert allowance.count == 1, "no continuation allowance for one cycle"
     corrected_digests = {row.source_sha256 for row in source_rows}
     assert len(source_rows) == 2 and len(corrected_digests) == 2, (
@@ -434,15 +577,18 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
 
 
 def _companion_legs(journey, claim_tag: str, artifact_ids: tuple[str, ...] = ()):
-    """Run A ends at the maintained finalization door; B is admitted and takes
-    its lease through the maintained v6 acquisition door (``claim_run``) on the
-    queued command the admission door wrote. No fixture writes a run status,
-    lease, fence or execution snapshot: B's pinned snapshot is the admission
-    door's own write for this installation (both declared tools enabled), and
-    the published-artifact selection travels in B's inbox REQUEST as data the
-    door pins into that snapshot.
+    """Door COMPOSITION for the follow-up half, not a connected continuation.
+
+    The prior task never reached its own END (the v6 verify gate stays OPEN on
+    this lane), so the prior run is closed through the finalization door with
+    the refusal the lane actually observed - never a fabricated success. The
+    follow-up is then admitted through the maintained session door, whose own
+    inbox-request selection pins the published chart into the follow-up run's
+    snapshot, and takes its lease from the maintained v6 acquisition door
+    (``claim_run``). No fixture writes a run status, lease, fence or execution
+    snapshot. The product driving run A to its own END, and the grant-bearing
+    post-END continuation, stay OPEN with owner 19E-PG.
     """
-    from src.openship.runs.models import RunJob
     from src.openship.runs.queue import claim_run, finalize
 
     with TestSessionLocal() as db:
@@ -450,8 +596,18 @@ def _companion_legs(journey, claim_tag: str, artifact_ids: tuple[str, ...] = ())
         db.commit()
     with TestSessionLocal() as db:
         assert (
-            finalize(db, journey.run_id, journey.claim.fence, {"status": "success"})
-        ), "the maintained finalization door closes the finished run"
+            finalize(
+                db,
+                journey.run_id,
+                journey.claim.fence,
+                {"status": "failed", "error_code": "plan_invalid"},
+            )
+        ), "the maintained finalization door closes the run the lane left"
+        closed_a = db.get(Run, journey.run_id)
+        assert closed_a.status == "failed" and closed_a.error_code == "plan_invalid", (
+            "the composition closes under the lane's own verify refusal: an "
+            "unfinished task is never finalized as a success"
+        )
         release_session_owner(db, owner=owner_a, disposition="idle")
         db.commit()
     with TestSessionLocal() as db:
@@ -516,9 +672,7 @@ def test_two_tasks_share_context_not_authority(monkeypatch, tmp_path):
     ledger stays its own - asserted at the ledger, not the narration. The
     companion's task record, plan row and initial cycle are written by the
     MAINTAINED ``save_plan`` door, not hand-seeded."""
-    journey = PlanningJourney(
-        monkeypatch, tmp_path, scenario="refusal-two-tasks", cycle_total_attempts=3
-    )
+    journey = PlanningJourney(monkeypatch, tmp_path, scenario="refusal-two-tasks")
     step_out = _task_node(journey.graph, "step", journey.state)
     dispatch_out = _task_node(journey.graph, "dispatch", journey.state, step_out["cursor"])
     assert "stopped" not in dispatch_out["cursor"]
@@ -588,19 +742,30 @@ def test_two_tasks_share_context_not_authority(monkeypatch, tmp_path):
         )
         companion_cycle = db.query(TaskRepairCycle).filter_by(task_id=task_b.id).one()
         assert companion_cycle.grant_id is None
+        assert companion_cycle.total_attempts == settings.planning_v2_total_attempts_per_cycle, (
+            "the companion's cycle row is the maintained cycle door's own write "
+            "from the deployment setting, not a seeded value"
+        )
 
     assert journey.transport.requests == 1
     assert journey.poison_factory_calls == []
 
 
 def test_followup_consumes_exact_chart_artifact(monkeypatch, tmp_path):
-    """Tasks 3/11: the follow-up consumes the EXACT published artifact - the
-    maintained binding door pins its id/digest and the maintained gateway
-    dispatch hands its bytes to the sandbox wire (observable upload), so
-    consumption is a real effect, not a bound-and-idle assertion."""
-    journey = PlanningJourney(
-        monkeypatch, tmp_path, scenario="refusal-two-tasks", cycle_total_attempts=3
-    )
+    """Tasks 3/11 split (exact-artifact half): the follow-up's binding door pins
+    the EXACT published chart's id/digest, and a maintained gateway dispatch
+    hands its bytes to the sandbox wire (observable upload), so consumption is
+    a real effect, not a bound-and-idle assertion.
+
+    STATED AS DOOR COMPOSITION, NOT A CONNECTED CONTINUATION: the lane composes
+    the doors it needs - it closes the prior run through the finalization door
+    with the outcome the lane observed (the prior task never reached its own
+    END: the v6 verify gate stays OPEN), builds an authorization context for the
+    follow-up run, and calls the gateway with a supplied plan/source. That proves
+    the doors compose under a constructed authority context. What stays OPEN with
+    owner 19E-PG is the product driving run A to its own END and the grant-bearing
+    post-END continuation; the blue-bars/consumption UI evidence belongs to 19H."""
+    journey = PlanningJourney(monkeypatch, tmp_path, scenario="refusal-two-tasks")
     step_out_read = _task_node(journey.graph, "step", journey.state)
     dispatch_out_read = _task_node(
         journey.graph, "dispatch", journey.state, step_out_read["cursor"]
@@ -699,6 +864,11 @@ def test_followup_consumes_exact_chart_artifact(monkeypatch, tmp_path):
         "the admission door pinned the published chart as the follow-up's "
         "committed input selection"
     )
+    # door composition under a constructed authority context: the lane builds
+    # the authorization context the gateway's dispatch door needs and hands it
+    # the plan step's own source, then the maintained chain publishes. This
+    # proves the doors compose - it is NOT a product-driven post-END
+    # continuation (that stays OPEN with owner 19E-PG).
     context_b = ToolInvocationContext(
         authorization=AuthorizationContext(
             principal_id=journey.user_id,
@@ -775,12 +945,12 @@ def test_wrong_mean_attempt_stays_eligible_never_verified(monkeypatch, tmp_path)
     that gate: only this refusal is reachable honestly, and this file pins
     that refusal, not a dressed ``needs_input`` resolution."""
     # EXPLICITLY LABELED budget scenario: the read leg plus the two analyze
-    # legs need four generation reservations admitted (a tool-carrying request
-    # only stays admitted while one further request can still be reserved), so
-    # this scenario declares that ceiling; the repair-cycle row below still
-    # grants three step attempts, which is what bounds the repair loop.
+    # legs run more generation legs than the deployment default admits, so the
+    # scenario raises ITS OWN allowance to four - the maintained cycle door then
+    # writes a four-grant repair cycle for it. Nothing here is a default-ceiling
+    # proof: those live in the ceiling tests, which never relabel this.
     journey = PlanningJourney(
-        monkeypatch, tmp_path, scenario="refusal-wrong-mean", cycle_total_attempts=3, cycle_budget=4
+        monkeypatch, tmp_path, scenario="refusal-wrong-mean", cycle_budget=4
     )
     step_out_read = _task_node(journey.graph, "step", journey.state)
     dispatch_out_read = _task_node(
@@ -1018,15 +1188,14 @@ def test_no_inference_escalation_after_bounded_repair(monkeypatch, tmp_path):
     the non-initial cycle stays an OPEN door - validate refuses with grant-
     absence, proving no inference escalated beyond authorization."""
     # EXPLICITLY LABELED budget scenario: the read leg plus the two analyze
-    # legs need four generation reservations admitted (a tool-carrying request
-    # only stays admitted while one further request can still be reserved), so
-    # this scenario declares that ceiling; the cycle row it runs under still
-    # grants three step attempts, pinned read-back below.
+    # legs run more generation legs than the deployment default admits, so the
+    # scenario raises ITS OWN allowance to four, and the maintained cycle door
+    # writes the cycle row it runs under from that allowance. The DEFAULT-ceiling
+    # proof lives in the ceiling tests, which never relabel this scenario.
     journey = PlanningJourney(
         monkeypatch,
         tmp_path,
         scenario="refusal-no-escalation",
-        cycle_total_attempts=3,
         cycle_budget=4,
     )
     step_out_read = _task_node(journey.graph, "step", journey.state)
@@ -1052,9 +1221,9 @@ def test_no_inference_escalation_after_bounded_repair(monkeypatch, tmp_path):
         # Within the pinned initial cycle: admitted, no grant fabricated.
         validate_attempt_cycle(
             attempt_ordinal=2,
-            cycle_ordinal=1,
-            total_attempts=3,
-            grant_id=None,
+            cycle_ordinal=cycle.ordinal,
+            total_attempts=cycle.total_attempts,
+            grant_id=cycle.grant_id,
         )
         # The second cycle would need grant authority: OPEN door, pinned
         # as refused, never stubbed - the cycle authority refuses grant-
@@ -1062,9 +1231,9 @@ def test_no_inference_escalation_after_bounded_repair(monkeypatch, tmp_path):
         with pytest.raises(TaskCycleError) as open_door:
             validate_attempt_cycle(
                 attempt_ordinal=1,
-                cycle_ordinal=2,
-                total_attempts=3,
-                grant_id=None,
+                cycle_ordinal=cycle.ordinal + 1,
+                total_attempts=cycle.total_attempts,
+                grant_id=cycle.grant_id,
             )
         assert open_door.value.code == "cycle_grant_unavailable"
         # D2b Option A (Task 16B): the dispatch door's legacy "grant authority
@@ -1104,7 +1273,6 @@ def test_task_usage_and_grants_survive_two_episodes(monkeypatch, tmp_path):
         monkeypatch,
         tmp_path,
         scenario="refusal-two-episodes",
-        cycle_total_attempts=3,
     )
     step_out = _task_node(journey.graph, "step", journey.state)
     dispatch_out = _task_node(journey.graph, "dispatch", journey.state, step_out["cursor"])
@@ -1152,28 +1320,32 @@ def test_task_usage_and_grants_survive_two_episodes(monkeypatch, tmp_path):
 
 
 def test_default_ceilings_are_reported_honestly(monkeypatch, tmp_path):
-    """Gate 1 (blocker-4 carry), observed first then pinned under the DEFAULT
-    ceiling: the fixture never touches ``planning_v2_total_attempts_per_cycle``
-    - the deployment runs at its OWN default 3, read back from the cycle row
-    below - and never widens a loop limit (the declared rows stay at the
+    """Gate 1 (blocker-4 carry), observed first then pinned at the DEFAULT
+    ceiling - and the ceiling row is the MAINTAINED cycle door's own write, not
+    a fixture insert: the fixture never touches ``planning_v2_total_attempts_per_cycle``
+    (deployment default 3, ``config.py:34``), and ``create_initial_repair_cycle``
+    (``runs/tasks/v6_state.py:42``) reads that setting into the cycle row it
+    creates; ``runs/tasks/state.py:283`` refuses a cycle above that setting. The
+    lane never widens a loop limit either (the declared rows stay at the
     admission door's writes). A tool-carrying model request is only admitted
-    while one further request can still be reserved, so the third generation
-    - the repair attempt - is admitted by the maintained budget WITH ITS TOOL
+    while one further request can still be reserved, so the third generation -
+    the repair attempt - is admitted by the maintained budget WITH ITS TOOL
     LIST TAKEN OFF: the transport's recorded evidence pins the request the
     budget admitted asked ``tool_choice='none'``, so the ceiling - never the
     script - is what refuses that tool call. The prose answer leaves no new
     call, and the maintained machinery refuses the stale re-dispatch at its
     own ``invalid_request`` door with nothing new minted: one sandbox command
-    ran, three model legs were asked, two attempt rows are durable. 'No
-    automatic fourth attempt' is pinned at those rows AND at the cycle
-    authority itself, which refuses attempt ordinal 4 of a three-grant cycle
-    with ``cycle_attempt_limit`` - the refusal is reported, never papered
-    over by a canned ceiling copy."""
+    ran, three model legs were asked, two attempt rows are durable. The claim
+    this lane states is exactly the CYCLE AUTHORITY'S refusal: attempt ordinal
+    4 of a three-grant cycle is refused by the door itself with
+    ``cycle_attempt_limit``. What it does NOT claim is an observed run of three
+    automatic attempts followed by no fourth - that execution stays OPEN with
+    owner 19E-PG. The refusal is reported, never papered over by a canned
+    ceiling copy."""
     journey = PlanningJourney(
         monkeypatch,
         tmp_path,
         scenario="refusal-loop-ceiling",
-        cycle_total_attempts=3,
         widen_loop_limits=False,
     )
     step_out_read = _task_node(journey.graph, "step", journey.state)
@@ -1221,12 +1393,16 @@ def test_default_ceilings_are_reported_honestly(monkeypatch, tmp_path):
                 grant_id=cycle.grant_id,
             )
     assert fourth_attempt.value.code == "cycle_attempt_limit", (
-        "the cycle authority refuses an automatic attempt beyond its pinned "
-        "grant: the fourth attempt never exists, at the door itself"
+        "the claim this lane states is exactly the cycle authority's refusal: "
+        "attempt ordinal 4 of this three-grant cycle is refused at the door "
+        "itself - an observed run of three automatic attempts followed by no "
+        "fourth is NOT demonstrated here and stays OPEN with owner 19E-PG"
     )
-    assert cycle.total_attempts == 3, (
-        "the cycle row carries the deployment default ceiling "
-        "(planning_v2_total_attempts_per_cycle = 3, untouched by this fixture)"
+    assert cycle.total_attempts == settings.planning_v2_total_attempts_per_cycle == 3, (
+        "the cycle row carries the ceiling the MAINTAINED cycle door wrote from "
+        "the deployment setting (v6_state.create_initial_repair_cycle reads "
+        "planning_v2_total_attempts_per_cycle, config.py:34): this installation "
+        "never touched that setting and never inserted the row's value"
     )
     assert sorted((row.step_id, row.ordinal, row.status) for row in rows) == [
         ("analyze", 1, "failed"),
@@ -1262,9 +1438,7 @@ def test_transport_surface_is_read_only(monkeypatch, tmp_path):
     """R5: the journey's transport exposes read-only accessors - counts,
     lengths and bounded identity only - and refuses mutation, so no test can
     restage the recorded evidence; message bodies never stay retained."""
-    journey = PlanningJourney(
-        monkeypatch, tmp_path, scenario="refusal-two-tasks", cycle_total_attempts=3
-    )
+    journey = PlanningJourney(monkeypatch, tmp_path, scenario="refusal-two-tasks")
     step_out = _task_node(journey.graph, "step", journey.state)
     dispatch_out = _task_node(journey.graph, "dispatch", journey.state, step_out["cursor"])
     assert "stopped" not in dispatch_out["cursor"]
@@ -1297,6 +1471,45 @@ def test_transport_surface_is_read_only(monkeypatch, tmp_path):
     assert len(log_lines) == 1
     assert len(log_lines[0]) < 400, "bounded call metadata, never raw bodies"
     assert journey.poison_factory_calls == []
+
+    # deep immutability: a DICT-valued tool_choice is the shape a caller could
+    # hand the transport, and the recorded evidence must not alias it. The
+    # guard's own scripted transport answers it, then the request's dict is
+    # mutated twice - the recorded evidence stayed exactly as recorded, and
+    # every nested mutation through the view the transport handed out is
+    # refused.
+    guard = StrictScriptTransport(load_script("transport-guards"))
+    asked = {"type": "function", "function": {"name": "python_execute"}}
+    asyncio.run(
+        guard.create(
+            messages=[{"role": "user", "content": "guard answer"}],
+            tools=[{"function": {"name": "python_execute"}}],
+            tool_choice=asked,
+        )
+    )
+    assert guard.requests == 1 and guard.script_consumed == 1
+    recorded = guard.seen[0]["tool_choice"]
+    assert recorded == {
+        "type": "function",
+        "function": {"name": "python_execute"},
+    }, "the recorded view carries exactly what the request asked"
+    asked["function"]["name"] = "restaged"
+    asked["type"] = "restaged"
+    assert guard.seen[0]["tool_choice"] == recorded, (
+        "mutating the caller's own request dict after the fact restaged nothing: "
+        "no recorded value aliases the request kwargs"
+    )
+    with pytest.raises(TypeError):
+        recorded["mode"] = "auto"
+    with pytest.raises(TypeError):
+        recorded["function"]["name"] = "restaged"
+    with pytest.raises(TypeError):
+        del recorded["type"]
+    with pytest.raises(AttributeError):
+        recorded["function"].pop("name", None)
+    assert guard.seen[0]["tool_choice"] == recorded, (
+        "the evidence stayed as recorded after every refused nested mutation"
+    )
 
 
 def test_sandbox_leg_table_refuses_a_dispatch_it_does_not_declare(monkeypatch, tmp_path):

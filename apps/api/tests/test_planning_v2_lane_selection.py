@@ -628,9 +628,10 @@ def test_selected_service_model_cannot_fall_back_to_real_provider(monkeypatch):
         "the transport's own bounded exhaustion refusal is the cause"
     )
 
-    # The restart path is another scripted boundary: the exhausted script
-    # refuses again, and the poison factory never ran on any path.
-    with pytest.raises(ProviderError) as restart_refused:
+    # A SECOND exhausted runner call: the exhausted script refuses again - this
+    # is another local runner leg, not a restarted worker - and the poison
+    # factory never ran on any path.
+    with pytest.raises(ProviderError) as exhausted_again:
         asyncio.run(
             run_model_turn(
                 _sentinel_model_request(),
@@ -639,7 +640,7 @@ def test_selected_service_model_cannot_fall_back_to_real_provider(monkeypatch):
                 recorder,
             )
         )
-    assert "exhausted" in str(restart_refused.value.cause)
+    assert "exhausted" in str(exhausted_again.value.cause)
     assert real_sdk_calls == []  # zero real-SDK factory calls, every local path
 
     # the same guard with the maintained adapter's OWN client-factory door

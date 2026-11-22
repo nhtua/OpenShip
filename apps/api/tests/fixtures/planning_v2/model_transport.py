@@ -26,6 +26,25 @@ _FACT_CHARS = 512
 from types import MappingProxyType as _MappingView
 
 
+def _frozen(value: object):
+    """Deep-normalize a recorded fact into immutable structures.
+
+    A request's own dict (a dict-valued ``tool_choice``, the only structured
+    fact the adapter hands the transport) must never stay aliased inside the
+    recorded evidence: a caller could otherwise restage what the transport saw
+    by mutating the object it passed in. Dicts become read-only proxies over
+    recursively frozen values, sequences become tuples, scalars stay as they
+    are; nothing here returns the caller's object.
+    """
+    if isinstance(value, dict):
+        return _MappingView({str(key): _frozen(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return tuple(_frozen(item) for item in value)
+    if isinstance(value, (str, bytes, int, float, bool, type(None))):
+        return value
+    return str(value)
+
+
 def _request_facts(kwargs: dict) -> dict:
     messages = kwargs.get("messages") or []
     contents = [
@@ -48,14 +67,19 @@ def _request_facts(kwargs: dict) -> dict:
 
 
 def _seen_facts(request: int, facts: dict) -> dict:
-    """Bounded identity only - counts, lengths and ids; never a body."""
+    """Bounded identity only - counts, lengths and ids; never a body.
+
+    Every value is deep-frozen, so nothing in a recorded entry aliases the
+    request the transport was handed: the evidence cannot be restaged through
+    either the entry or the caller's own objects.
+    """
     return {
         "request": request,
         "model": facts["model"],
         "roles": facts["roles"],
         "content_lengths": tuple(len(content) for content in facts["contents"]),
         "tools": facts["tools"],
-        "tool_choice": facts["tool_choice"],
+        "tool_choice": _frozen(facts["tool_choice"]),
     }
 
 
