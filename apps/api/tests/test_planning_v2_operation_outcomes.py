@@ -476,9 +476,11 @@ async def test_replay_and_rollback_do_not_duplicate_outcomes(monkeypatch, tmp_pa
     The success leg drives the MAINTAINED success publication transaction
     (``publish_tool_result`` routing to ``publish_python_result``) over a
     RUNNING operation and rolls THAT transaction back whole - operation
-    transition, artifact readiness, completion delivery, outcome event and
-    outbox notice all unwound; the direct emission-door append on an
-    already-published operation is kept and labelled helper-level only.
+    transition, completion delivery, outcome event and notices unwound whole,
+    and the READY source artifact count unchanged (this lane declares no
+    outputs, so no staging→ready transition exists here); the direct
+    emission-door append on an already-published operation is kept and
+    labelled helper-level only.
     """
     lane, provider, task, python_ref, input_ref, failure, failure_arguments, success = await _drive_v6_lane(
         monkeypatch, tmp_path
@@ -542,10 +544,12 @@ async def test_replay_and_rollback_do_not_duplicate_outcomes(monkeypatch, tmp_pa
         # Success-path rollback through the MAINTAINED success publication
         # transaction: publish_tool_result routes a RUNNING python_execute
         # operation to publish_python_result, which stages the operation
-        # transition, artifact readiness, the schema-1 completion delivery, the
-        # python.operation_outcome event and its outbox notice in ONE transaction
-        # before the caller commits. Rolling that transaction back must leave the
-        # operation running and every durable count net-zero.
+        # transition, the schema-1 completion delivery, the
+        # python.operation_outcome event and its notices in ONE transaction
+        # before the caller commits. Rolling that transaction back must leave
+        # the operation running and every durable count net-zero; the READY
+        # source artifact COUNT stays unchanged because this lane declares no
+        # outputs - no staging→ready transition exists here.
         success_op_id, success_attempt_id, source_artifact = _manual_running_success_leg(
             lane, task, python_ref, input_ref, "model:1:call:4", _SUCCESS_SOURCE
         )
