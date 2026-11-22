@@ -24,6 +24,7 @@ from ..runs.tasks.projections import (
     TaskStepSummary,
     TaskSummary,
 )
+from ..runs.tasks.v6_contracts import TaskDecisionBindingV2
 from ..runs.tasks.v6_projections import TaskSummaryV2
 
 
@@ -351,6 +352,12 @@ class SnapshotResponse(BaseModel):
     # new nullable keys; every legacy key above stays byte-unchanged.
     session: SessionSummaryV1 | None = None
     task_summaries: dict[UUID, TaskSummaryV2] = Field(default_factory=dict)
+    # 19D: the conversation's own OPEN v6 decision bindings, keyed by task
+    # ID and scoped by the task rows this snapshot already authorized -
+    # each is the persisted request row read through its validated allowlist
+    # (never raw ``request_json``). Absent tasks claim nothing; the key
+    # defaults empty, so legacy snapshot reads stay byte-identical (P5).
+    task_decisions: dict[UUID, TaskDecisionBindingV2] = Field(default_factory=dict)
 
 
 class StreamResponse(BaseModel):

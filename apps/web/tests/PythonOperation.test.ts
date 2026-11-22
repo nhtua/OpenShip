@@ -254,8 +254,11 @@ describe('PythonOperation', () => {
       error_code: 'python_exception',
       result: null,
       artifacts: [],
+      // 19D: the wire lane is the maintained PythonReportSummaryV2
+      // (execution/projections.py:230) — exit word + completion certainty
+      // travel together, and the projection keeps them in agreement.
       python_report: {
-        schema_version: 1,
+        schema_version: 2,
         report_id: 'report-lane-1',
         operation_id: 'operation-1',
         status: 'failed',
@@ -263,6 +266,8 @@ describe('PythonOperation', () => {
         source_links: ['source-artifact-1'],
         report_links: ['report-lane-1'],
         verified: false,
+        completion_observed: true,
+        exit_code: 2,
       },
     })
     const wrapper = mount(PythonOperation, { props: { operation: failedReport } })
@@ -270,6 +275,8 @@ describe('PythonOperation', () => {
     // The lane states its own status word and error words, from the record.
     expect(wrapper.get('[data-testid="python-report-status"]').text()).toBe('failed')
     expect(wrapper.get('[data-testid="python-report-error"]').text()).toContain('python_exception')
+    // The exit word is the envelope's own — a FAILED lane can observe one.
+    expect(wrapper.get('[data-testid="python-report-exit"]').text()).toBe('exit 2')
     // The links stay TEXT — display only.
     const linkWords = wrapper.findAll('[data-testid="python-report-link"]')
     expect(linkWords.map((node) => node.text())).toEqual(['source-artifact-1', 'report-lane-1'])
@@ -284,13 +291,15 @@ describe('PythonOperation', () => {
     const hostileReport = operation({
       status: 'failed',
       python_report: {
-        schema_version: 1,
+        schema_version: 2,
         operation_id: 'operation-1',
         status: 'failed',
         error_code: HOSTILE,
         source_links: [HOSTILE],
         report_links: [],
         verified: false,
+        completion_observed: false,
+        exit_code: null,
       },
     })
     const wrapper = mount(PythonOperation, { props: { operation: hostileReport } })
@@ -302,6 +311,53 @@ describe('PythonOperation', () => {
     expect(wrapper.html().includes('<img')).toBe(false)
     expect(wrapper.findAll('img')).toHaveLength(0)
     expect(wrapper.element.querySelectorAll('[onerror]').length).toBe(0)
+    // No exit word is invented for a lane that never decoded one.
+    expect(wrapper.find('[data-testid="python-report-exit"]').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it('shows the exit word and completion certainty only what the lane observed', async () => {
+    // 19D (P15 parity): the PythonReportSummaryV2 exit words render exactly
+    // what the durable envelope carried — a succeeded verified lane states
+    // its `exit 0`, and a lane whose bytes never decoded stays UNKNOWN.
+    const succeededReport = operation({
+      status: 'succeeded',
+      python_report: {
+        schema_version: 2,
+        report_id: 'report-lane-2',
+        operation_id: 'operation-1',
+        status: 'succeeded',
+        error_code: null,
+        source_links: ['source-artifact-1'],
+        report_links: ['report-lane-2'],
+        verified: true,
+        completion_observed: true,
+        exit_code: 0,
+      },
+    })
+    const wrapper = mount(PythonOperation, { props: { operation: succeededReport } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="python-report-status"]').text()).toBe('succeeded')
+    expect(wrapper.get('[data-testid="python-report-exit"]').text()).toBe('exit 0')
+    wrapper.unmount()
+
+    const unknownExit = operation({
+      status: 'failed',
+      python_report: {
+        schema_version: 2,
+        operation_id: 'operation-1',
+        status: 'failed',
+        error_code: null,
+        source_links: [],
+        report_links: [],
+        verified: false,
+        completion_observed: false,
+        exit_code: null,
+      },
+    })
+    const unknown = mount(PythonOperation, { props: { operation: unknownExit } })
+    await flushPromises()
+    expect(unknown.find('[data-testid="python-report-exit"]').exists()).toBe(false)
+    unknown.unmount()
   })
 })

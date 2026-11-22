@@ -452,6 +452,13 @@ export interface TaskCardStateV2 {
   decisionError: string | null
   readOnly: boolean
   submitting?: boolean
+  // 19D: the card's OPEN decision binding — hydrates ONLY from the
+  // authenticated snapshot read (task_decisions), never from an event's
+  // pending id alone; a read naming nothing open re-binds to null.
+  decisionBinding?: TaskDecisionBindingV2 | null
+  // The applied v6 RESULT the door read back (TaskDecisionResultV2): the ONLY
+  // place a grant_id is ever NAMED, so grant claims quote this record.
+  lastResult?: TaskDecisionResultV2 | null
 }
 
 // Every user response to a parked decision: bound to the exact request, the
@@ -533,6 +540,38 @@ export interface TaskDecisionCommandV2 {
   answer?: string | null
 }
 
+// One persisted OPEN decision request, as the authenticated snapshot read
+// reports it (events/schemas.py: `SnapshotResponse.task_decisions` values of
+// `TaskDecisionBindingV2.request`, mirrored from v6_contracts.py:253).
+// `expected_digest` is THIS command's binding — the digest the review or
+// diagnosis made — never a checkpoint or receipt digest.
+export interface TaskDecisionRequestV2 {
+  schema_version: 2
+  request_id: string
+  task_id: string
+  origin_run_id: string
+  kind: string
+  state: string
+  plan_revision: number
+  expected_digest: string
+  expires_at: string
+}
+
+// The authenticated snapshot's decision BINDING for one v6 task (19D): the
+// persisted OPEN request row read through the row's validated allowlist.
+// `session_id`, `epoch` and `allowance_revision` cross ONLY from those three
+// allowlist keys inside the row's payload (v6_projections.py's read whitelists
+// `session_id`/`session_epoch`/`allowance_revision` and nothing else) — raw
+// payloads, private allocation bodies and owner columns never cross. This is a
+// READ: it mints no request and recomputes no authority.
+export interface TaskDecisionBindingV2 {
+  schema_version: 2
+  request: TaskDecisionRequestV2
+  session_id: string
+  epoch: number
+  allowance_revision: number
+}
+
 // Applying one v6 command, read back from the ledger: the ids the command
 // carried, the successor run and grant the action authorized when it granted
 // one, the ledger revision after grant minting (never a client number), and
@@ -596,6 +635,11 @@ export interface Snapshot {
   // empty, so a legacy reload stays byte-identical (P5).
   session?: SessionSummaryV1 | null
   task_summaries?: Record<string, TaskSummaryV2>
+  // 19D: the conversation's own OPEN v6 decision bindings, keyed by TASK id
+  // (events/schemas.py: SnapshotResponse defaults the key empty, so legacy
+  // snapshot reads stay byte-identical, P5). Each value is the persisted
+  // request row read through its validated allowlist — never raw payload.
+  task_decisions?: Record<string, TaskDecisionBindingV2>
 }
 
 // One durable message admission: which run or clarification owns it and what
@@ -818,6 +862,27 @@ export interface PythonReportSummaryV1 {
   verified: boolean
 }
 
+// The SAME lane as the maintained projection now reports it
+// (execution/projections.py:230 `PythonReportSummaryV2`): V2 adds the exit
+// WORD and its completion CERTAINTY, and the projection's own validator keeps
+// them in agreement — a lane whose envelope bytes never decoded keeps
+// `exit_code: null` / `completion_observed: false` rather than inventing an
+// exit. The event envelope (events/schemas.py:207) carries this exact shape,
+// so an emitted outcome and a reloaded operation read agree field-for-field
+// (spec P15).
+export interface PythonReportSummaryV2 {
+  schema_version: 2
+  report_id?: string | null
+  operation_id: string
+  status: string
+  error_code?: string | null
+  source_links: string[]
+  report_links: string[]
+  verified: boolean
+  completion_observed: boolean
+  exit_code?: number | null
+}
+
 export interface ToolOperationSummary {
   id: string
   run_id: string
@@ -882,9 +947,13 @@ export interface ToolOperationSummary {
     checked_at?: string
   } | null
   // The python report lane for this operation, when the read carries one
-  // (execution/reads.py:194 `python_report=project_python_report(…)` on the
-  // operation summary); absent on legacy snapshots and unreported operations.
-  python_report?: PythonReportSummaryV1 | null
+  // (execution/reads.py sets python_report=project_python_report(…) on the
+  // operation summary — the maintained projection is PythonReportSummaryV2,
+  // execution/projections.py:230); absent on legacy snapshots and unreported
+  // operations. The schema-2 outcome EVENT envelope (events/schemas.py:207)
+  // carries this same shape, so the event fold and the operation read agree
+  // field-for-field (spec P15).
+  python_report?: PythonReportSummaryV2 | null
   artifacts: ArtifactSummary[]
   attempts: ToolAttemptSummary[]
   created_at: string | null

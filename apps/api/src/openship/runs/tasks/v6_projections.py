@@ -31,7 +31,7 @@ Projection decisions, pinned by ``tests/test_planning_v2_public_api.py``:
 from __future__ import annotations
 
 import json
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from pydantic import Field
@@ -39,6 +39,13 @@ from sqlalchemy.orm import Session
 
 from ...artifacts.contracts import ArtifactRef
 from ...capabilities.contracts import FrozenModel
+
+if TYPE_CHECKING:
+    # Annotation-only: the binding contract lives in ``v6_contracts``, which
+    # imports THIS module at its top level - a runtime import here would
+    # close the cycle, so the read keeps its function-local import and the
+    # signature just names the shape.
+    from .v6_contracts import TaskDecisionBindingV2
 
 
 class AllowanceLine(FrozenModel):
@@ -239,6 +246,80 @@ def project_task_summary_v2(db: Session, *, task_id: UUID) -> TaskSummaryV2 | No
             open_request.request_id if open_request is not None else None
         ),
     )
+
+
+def project_task_decision_binding_v2(db: Session, *, task_id: UUID) -> TaskDecisionBindingV2 | None:
+    """The ONE durable read of a task's OPEN v6 decision binding (19D).
+
+    Returns ``None`` for an unknown or non-v6 ``task_id`` and for a task
+    without an OPEN schema-2 request row - the same plain call-site
+    handling as ``project_task_summary_v2``, no new error family. The
+    OPEN read tolerates the ledger's multiplicity exactly like the
+    pending-decision field above: the conditional unique
+    (``uq_task_decisions_open_task``) keeps the set singular, and the
+    maintained coded refusal stands as defensive hardening.
+
+    The request is composed ONLY from the row's own columns; the session
+    identity fields come ONLY from the validated allowlist keys inside
+    ``request_json`` (``session_id``/``session_epoch``/``allowance_revision``
+    written by the maintained allocation door). Nothing is re-allocated or
+    recomputed on read, no other payload field crosses, and a row whose
+    allowlist is absent, partial or un-decodable - or whose public columns
+    fail the contracts - projects NO binding at all: fail closed, never a
+    partial render and never a leak of the raw payload.
+    """
+    from pydantic import ValidationError
+
+    from .models import TaskDecisionRecord, TaskRecord
+    from .v6_contracts import TaskDecisionBindingV2, TaskDecisionRequestV2
+    from .v6_decisions import TaskDecisionError
+
+    task = db.get(TaskRecord, task_id)
+    if task is None or task.graph_version != 6:
+        return None
+    open_rows = (
+        db.query(TaskDecisionRecord)
+        .filter_by(task_id=task.id, state="open")
+        .filter(TaskDecisionRecord.schema_version == 2)
+        .all()
+    )
+    if len(open_rows) > 1:
+        raise TaskDecisionError(
+            "policy_change_before_claim",
+            "the ledger records several open decisions for this task",
+        )
+    if not open_rows:
+        return None
+    row = open_rows[0]
+    try:
+        payload = json.loads(row.request_json or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    epoch = payload.get("session_epoch")
+    allowance_revision = payload.get("allowance_revision")
+    if type(epoch) is not int or type(allowance_revision) is not int:
+        return None
+    try:
+        return TaskDecisionBindingV2(
+            request=TaskDecisionRequestV2(
+                schema_version=row.schema_version,
+                request_id=row.request_id,
+                task_id=task.id,
+                origin_run_id=row.run_id,
+                kind=row.kind,
+                state=row.state,
+                plan_revision=row.plan_revision,
+                expected_digest=row.expected_digest,
+                expires_at=row.expires_at,
+            ),
+            session_id=_as_uuid(payload.get("session_id")),
+            epoch=epoch,
+            allowance_revision=allowance_revision,
+        )
+    except (ValidationError, TypeError, ValueError):
+        return None
 
 
 def _decoded_list(value: str | None) -> list:

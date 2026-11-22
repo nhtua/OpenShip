@@ -28,9 +28,11 @@ from ..runs.sessions.models import ConversationSession
 from ..runs.sessions.projections import project_session_summary
 from ..runs.tasks.models import TaskRecord
 from ..runs.tasks.projections import read_task_summary
+from ..runs.tasks.v6_contracts import TaskDecisionBindingV2
 from ..runs.tasks.v6_decisions import TaskDecisionError
 from ..runs.tasks.v6_projections import (
     TaskSummaryV2,
+    project_task_decision_binding_v2,
     project_task_summary_v2,
 )
 from ..workspace.lifecycle import format_archive_timestamp
@@ -379,6 +381,7 @@ def _reload_summaries(db: Session, conversation_id: uuid.UUID):
         .first()
     )
     summaries: dict[uuid.UUID, TaskSummaryV2] = {}
+    bindings: dict[uuid.UUID, TaskDecisionBindingV2] = {}
     for row in (
         db.query(TaskRecord)
         .filter(
@@ -390,9 +393,16 @@ def _reload_summaries(db: Session, conversation_id: uuid.UUID):
         summary = project_task_summary_v2(db, task_id=row.id)
         if summary is not None:
             summaries[row.id] = summary
+        # 19D: the decision binding is the SAME shared scoped read over
+        # the SAME authorized v6 task rows - one projection, no
+        # independent authority a surface could cache or guess.
+        binding = project_task_decision_binding_v2(db, task_id=row.id)
+        if binding is not None:
+            bindings[row.id] = binding
     return (
         project_session_summary(db, current) if current is not None else None,
         summaries,
+        bindings,
     )
 
 
@@ -600,8 +610,9 @@ def read_snapshot(
             task_summaries.append(summary)
 
     # Planning v2 reload surfaces (spec D3): the shared session and task
-    # projections, one shape for both read paths.
-    session_summary, v6_task_summaries = _reload_summaries(db, conv_id)
+    # projections, one shape for both read paths, plus 19D's decision
+    # bindings over the same authorized task rows.
+    session_summary, v6_task_summaries, v6_decision_bindings = _reload_summaries(db, conv_id)
 
     return SnapshotResponse(
         conversation_id=str(conv_id),
@@ -622,6 +633,7 @@ def read_snapshot(
         ),
         session=session_summary,
         task_summaries=v6_task_summaries,
+        task_decisions=v6_decision_bindings,
     )
 
 
@@ -699,8 +711,10 @@ def stream_events(
 
     # The same shared summaries the snapshot carries, keyed by ID so a
     # reconnecting reader binds task and session state without replaying
-    # the whole stream.
-    session_summary, v6_task_summaries = _reload_summaries(db, conv_id)
+    # the whole stream. The decision bindings come from the authenticated
+    # snapshot read (19D) - the stream stays byte-identical over the
+    # legacy shape, so this read path simply does not render them.
+    session_summary, v6_task_summaries, _stream_decision_bindings = _reload_summaries(db, conv_id)
 
     return StreamResponse(
         conversation_id=str(conv_id),

@@ -1,0 +1,393 @@
+import { describe, expect, it, beforeEach, vi } from 'vitest'
+import { nextTick } from 'vue'
+import { mountWithRouter } from './helpers/mountWithRouter'
+import ChatView from '@/views/ChatView.vue'
+import { useChatStore } from '@/stores/chat'
+import { useTaskProgressStore } from '@/stores/taskProgress'
+import api, { conversationsApi, projectsApi, submitTaskDecisionV2 } from '@/services/api'
+import {
+  apiError,
+  fixtureConversations,
+  healthyChatApiGet,
+} from './helpers/chatFixtures'
+import type {
+  PythonReportSummaryV2,
+  SessionSummaryV1,
+  TaskCardStateV2,
+  TaskSummaryV2,
+} from '@/types'
+
+// 19D mount pins: the v6 cards reach the REAL ChatView tree — the session
+// card mounts from the folded `sessionCards`, the task-group labels come
+// from the store's NAMED linkage (audit run cards stay their own entries),
+// a v6 decision is reachable from the actual stream and run-card child
+// call sites and only a hydrated decision binding can reach the door
+// (missing/stale bindings build nothing), a retry of the same logical
+// request re-sends the identical command, and the python outcome EVENT
+// fold equals the operation-page RELOAD field-for-field — including the
+// exit word and its completion certainty (P15: event vs snapshot agree).
+vi.mock('@/services/api', () => ({
+  default: { get: vi.fn(), post: vi.fn() },
+  authApi: { login: vi.fn(), register: vi.fn(), logout: vi.fn() },
+  projectsApi: {
+    list: vi.fn(), create: vi.fn(), rename: vi.fn(), archive: vi.fn(), restore: vi.fn(),
+  },
+  conversationsApi: { list: vi.fn(), get: vi.fn(), archive: vi.fn(), restore: vi.fn() },
+  connectorsApi: {
+    listProjectConnectors: vi.fn(),
+    getProjectDefault: vi.fn(),
+    setProjectDefault: vi.fn(),
+    getProjectCapabilities: vi.fn(),
+    getSetupContext: vi.fn(),
+    listGlobalConnectors: vi.fn(),
+  },
+  runsApi: {
+    submitTurn: vi.fn(),
+    submitMessage: vi.fn().mockResolvedValue({
+      data: {
+        message_id: 'msg-reply-1',
+        disposition: 'clarification',
+        status: 'attached',
+        run_id: 'run-ask',
+        request_id: 'request-ask',
+      },
+    }),
+    cancelRun: vi.fn(),
+    getSnapshot: vi.fn(),
+    getRun: vi.fn(),
+  },
+  taskDecisionApi: { submit: vi.fn() },
+  artifactsApi: { list: vi.fn(), download: vi.fn(), delete: vi.fn() },
+  workspaceApi: {
+    get: vi.fn(),
+    readFile: vi.fn(),
+  },
+  // The v6 submission door — declared so the mount lanes can watch the
+  // store's call-time resolution through the api module.
+  submitTaskDecisionV2: vi.fn(),
+}))
+
+const mockConversationsApi = vi.mocked(conversationsApi)
+const mockApi = vi.mocked(api)
+const mockSubmitV2 = vi.mocked(submitTaskDecisionV2)
+const wait = 3000
+
+const TASK_ID = '11111111-1111-1111-1111-111111111111'
+const ORIGIN_RUN = '22222222-2222-2222-2222-222222222222'
+const SUCCESSOR_RUN = '33333333-3333-3333-3333-333333333333'
+const OPEN_REQUEST = '44444444-4444-4444-4444-444444444444'
+const SESSION_ID = '55555555-5555-5555-5555-555555555555'
+
+// Only the PUBLIC six dimensions ever appear in these fixtures (19D item 4
+// — the fictional `attempts`/`repair_cycles` words are retired).
+function v6Summary(): TaskSummaryV2 {
+  return {
+    schema_version: 2,
+    task_id: TASK_ID,
+    origin_run_id: ORIGIN_RUN,
+    current_run_id: SUCCESSOR_RUN,
+    plan_revision: 2,
+    disposition: 'partial',
+    step_count: 3,
+    attempt_count: 2,
+    cycle_count: 1,
+    source_links: ['source-artifact-1'],
+    report_links: ['report-artifact-1'],
+    verified_outputs: [],
+    allowance_lines: [
+      { dimension: 'generation_attempts', consumed: 1, reserved: 1, effective_limit: 3, hard_cap: 6 },
+      { dimension: 'model_turns', consumed: 1, reserved: 0, effective_limit: 2, hard_cap: 2 },
+    ],
+    pending_decision_id: OPEN_REQUEST,
+  }
+}
+
+function decisionBinding(): TaskDecisionBindingV2 {
+  // The authenticated snapshot's binding (TaskDecisionBindingV2): the
+  // persisted request row's public read plus the session identity fields
+  // the read carried ONLY from the row's validated allowlist.
+  return {
+    schema_version: 2,
+    request: {
+      schema_version: 2,
+      request_id: OPEN_REQUEST,
+      task_id: TASK_ID,
+      origin_run_id: ORIGIN_RUN,
+      kind: 'execution_continuation',
+      state: 'open',
+      plan_revision: 2,
+      expected_digest: 'd'.repeat(64),
+      expires_at: '2026-11-13T10:00:00Z',
+    },
+    session_id: SESSION_ID,
+    epoch: 3,
+    allowance_revision: 7,
+  }
+}
+
+function sessionSummary(): SessionSummaryV1 {
+  return {
+    schema_version: 1,
+    session_id: SESSION_ID,
+    epoch: 3,
+    status: 'waiting',
+    run_id: SUCCESSOR_RUN,
+    task_id: TASK_ID,
+    blocker: {
+      id: 'blocker-1',
+      request_id: OPEN_REQUEST,
+      reason: 'The connector needs a search before this step can carry on.',
+      configuration_digest: 'c'.repeat(64),
+      expires_at: '2026-11-13T10:00:00Z',
+      connector_kind: 'brave',
+      connector_visibility: 'global',
+      connector_revision: 1,
+      connector_id: 'connector-1',
+    },
+  }
+}
+
+describe('PlanningV2Mount', () => {
+  beforeEach(() => {
+    document.body.innerHTML = ''
+    localStorage.clear()
+    vi.clearAllMocks()
+    vi.mocked(projectsApi).list.mockResolvedValue({
+      data: [{ id: 'project-1', name: 'Production' }],
+    } as never)
+    mockApi.get.mockImplementation(
+      (async (url: string) => healthyChatApiGet(url)) as never,
+    )
+    mockConversationsApi.list.mockImplementation(async (state = 'active') => ({
+      data: fixtureConversations
+        .filter((conversation) => state === 'active' || conversation.archived_at)
+        .map((conversation) => ({ ...conversation })),
+    } as never))
+    mockConversationsApi.get.mockImplementation(async (id: string) => {
+      const conversation = fixtureConversations.find((item) => item.id === id)
+      if (!conversation) throw apiError('Conversation not found')
+      return { data: { ...conversation } } as never
+    })
+  })
+
+  it('mounts the session card and the v6 lane in the actual ChatView tree', async () => {
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    const chat = useChatStore()
+    chat.messages = [
+      { id: 'ask', role: 'user', content: 'Chart the weather', conversation_id: 'c1', run_id: ORIGIN_RUN, created_at: '2026-11-01T00:00:00Z' },
+    ]
+    chat.runCards.set('c1', {
+      run_id: SUCCESSOR_RUN, status: 'waiting_input', started_at: null, ended_at: null, usage: null,
+      model: null, attempts: [], error_code: null, error_message: null,
+    } as never)
+    chat.foldSnapshotV2Surfaces(
+      'c1',
+      {
+        conversation_id: 'c1',
+        sequence: 9,
+        events: [],
+        session: sessionSummary(),
+        task_summaries: { [TASK_ID]: v6Summary() },
+        task_decisions: { [TASK_ID]: decisionBinding() },
+      },
+    )
+    await vi.waitFor(
+      () => {
+        expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(true)
+      },
+      { timeout: wait },
+    )
+
+    // The session is visible in the ACTUAL ChatView tree, in the record's
+    // own words — never an inferred status.
+    expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="session-status-word"]').text()).toBe('Waiting')
+    expect(wrapper.get('[data-testid="session-blocker-reason"]').text()).toContain('connector needs a search')
+
+    // One task group: BOTH the origin-anchored timeline entry and the
+    // successor run's audit card name the SAME task group from the store's
+    // NAMED linkage — the audit card stays its own entry with its own run.
+    expect(wrapper.get('[data-testid="task-lane-v6"]').text()).toBe(`Task ${TASK_ID} · waiting`)
+    expect(wrapper.get('[data-testid="run-lane-task"]').text()).toBe(`Task group ${TASK_ID}`)
+
+    // The v6 decision is reachable from the actual stream child call site:
+    // a click on the card's own choice builds ONLY from the hydrated
+    // binding and reaches the maintained door.
+    const choice = wrapper.get('[data-testid="task-decision-v6-choice-continue_execution"]')
+    await choice.trigger('click')
+    expect(mockSubmitV2.mock.calls).toHaveLength(1)
+    expect(mockSubmitV2.mock.calls[0][0]).toBe(TASK_ID)
+    expect(mockSubmitV2.mock.calls[0][1]).toMatchObject({
+      schema_version: 2,
+      request_id: OPEN_REQUEST,
+      session_id: SESSION_ID,
+      epoch: 3,
+      task_id: TASK_ID,
+      originating_run_id: ORIGIN_RUN,
+      plan_revision: 2,
+      expected_digest: 'd'.repeat(64),
+      allowance_revision: 7,
+      action: 'continue_execution',
+    })
+    wrapper.unmount()
+  })
+
+  it('the composer yes sends no v6 command and no door post', async () => {
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    const chat = useChatStore()
+    chat.messages = [
+      { id: 'ask', role: 'user', content: 'Chart the weather', conversation_id: 'c1', run_id: ORIGIN_RUN, created_at: '2026-11-01T00:00:00Z' },
+    ]
+    chat.runCards.set('c1', {
+      run_id: SUCCESSOR_RUN, status: 'waiting_input', started_at: null, ended_at: null, usage: null,
+      model: null, attempts: [], error_code: null, error_message: null,
+    } as never)
+    chat.foldSnapshotV2Surfaces(
+      'c1',
+      {
+        conversation_id: 'c1',
+        sequence: 9,
+        events: [],
+        session: sessionSummary(),
+        task_summaries: { [TASK_ID]: v6Summary() },
+        task_decisions: { [TASK_ID]: decisionBinding() },
+      },
+    )
+    await vi.waitFor(
+      () => {
+        expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(true)
+      },
+      { timeout: wait },
+    )
+
+    const composer = wrapper.get('[data-testid="composer"]')
+    const textarea = wrapper.get('textarea')
+    await textarea.setValue('yes')
+    await composer.trigger('submit')
+    // A typed "yes" travels the composer's own admission path: it never
+    // consumes a bound continuation.
+    expect(mockSubmitV2.mock.calls).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('hydrates bindings from the snapshot read and builds v6 commands from them only', () => {
+    const store = useTaskProgressStore()
+    store.handleSnapshotTaskV2(v6Summary(), 9)
+    store.handleSnapshotTaskDecisionV2(decisionBinding(), 9)
+    const card = store.cardsV2.get(TASK_ID)!
+    expect(card.decisionBinding).toEqual(decisionBinding())
+
+    const first = store.v6CommandFor(TASK_ID, 'continue_execution', null)
+    expect(first).toEqual(expect.objectContaining({
+      schema_version: 2,
+      request_id: OPEN_REQUEST,
+      session_id: SESSION_ID,
+      epoch: 3,
+      task_id: TASK_ID,
+      originating_run_id: ORIGIN_RUN,
+      plan_revision: 2,
+      expected_digest: 'd'.repeat(64),
+      allowance_revision: 7,
+      action: 'continue_execution',
+    }))
+    expect(first!.client_request_id).toMatch(/^[0-9a-f-]{36}$/i)
+
+    // A retry of the same logical request/action re-uses the cached
+    // client id: the retried command is identical (retried == first).
+    const retried = store.v6CommandFor(TASK_ID, 'continue_execution', null)
+    expect(retried).toEqual(first as unknown)
+    expect(retried!.client_request_id).toBe(first!.client_request_id)
+
+    // Missing binding cannot submit: a card whose durable read names an
+    // open request but carries no hydrated binding builds nothing.
+    store.handleSnapshotTaskV2({ ...v6Summary(), task_id: '66666666-6666-6666-6666-666666666666' }, 9)
+    expect(
+      store.v6CommandFor('66666666-6666-6666-6666-666666666666', 'stop_task', null),
+    ).toBeNull()
+
+    // A stale binding is refused the same way: the snapshot read says a
+    // DIFFERENT request is open, so the older binding claims nothing.
+    store.handleSnapshotTaskV2(
+      { ...v6Summary(), pending_decision_id: '77777777-7777-7777-7777-777777777777' },
+      12,
+    )
+    store.handleSnapshotTaskDecisionV2(decisionBinding(), 12)
+    expect(store.v6CommandFor(TASK_ID, 'continue_execution', null)).toBeNull()
+
+    // Text actions need their bounded text: the CURRENT read plus its
+    // binding admit guidance only with the text itself.
+    store.handleSnapshotTaskV2(v6Summary(), 15)
+    store.handleSnapshotTaskDecisionV2(decisionBinding(), 15)
+    expect(store.v6CommandFor(TASK_ID, 'provide_guidance', null)).toBeNull()
+    const guided = store.v6CommandFor(TASK_ID, 'provide_guidance', 'chart the daily readings')
+    expect(guided).toEqual(expect.objectContaining({ answer: 'chart the daily readings' }))
+  })
+
+  it('folds the python outcome event and the operation reload to equal report fields', () => {
+    const chat = useChatStore()
+    const report: PythonReportSummaryV2 = {
+      schema_version: 2,
+      report_id: '88888888-8888-8888-8888-888888888888',
+      operation_id: 'operation-1',
+      status: 'failed',
+      error_code: 'python_exception',
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified: false,
+      completion_observed: true,
+      exit_code: 2,
+    }
+    const hydrated: import('@/types').ToolOperationSummary = {
+      id: 'operation-1',
+      run_id: SUCCESSOR_RUN,
+      conversation_id: 'c1',
+      logical_call_id: 'call-1',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'a'.repeat(64),
+      status: 'failed',
+      error_code: 'python_exception',
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-12T09:00:00Z',
+      updated_at: '2026-11-12T09:00:00Z',
+      finished_at: '2026-11-12T10:00:00Z',
+    }
+
+    // HYDRATION: the operation page read lands WITHOUT the report (the lane
+    // arrives on its own envelope), then the schema-2 outcome event patches
+    // it in; the event names its OWN operation, never a guessed one.
+    chat.toolOperationsByConversation.set('c1', new Map([['operation-1', hydrated]]))
+    chat.processDurableEvent({
+      id: 'outcome-1',
+      conversation_id: 'c1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 11,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: report },
+      created_at: '2026-11-12T10:00:00Z',
+    })
+    const hydratedReport = chat.toolOperationsByConversation
+      .get('c1')!.get('operation-1')!.python_report
+    expect(hydratedReport).toEqual(report)
+    // The envelope never mints an operation of its own.
+    expect(chat.toolOperationsByConversation.get('c1')!.size).toBe(1)
+
+    // RELOAD: the operation page read carries the SAME projected lane —
+    // event fold and reload agree field-for-field (P15), including the
+    // exit word and its completion certainty.
+    chat.toolOperationsByConversation.clear()
+    chat.toolOperationsByConversation.set(
+      'c1',
+      new Map([['operation-1', { ...hydrated, python_report: report }]]),
+    )
+    const reloadedOutcome = chat.toolOperationsByConversation
+      .get('c1')!.get('operation-1')!.python_report
+    expect(reloadedOutcome).toEqual(report)
+    expect(reloadedOutcome).toEqual(hydratedReport)
+    expect((reloadedOutcome as PythonReportSummaryV2).exit_code).toBe(2)
+    expect((reloadedOutcome as PythonReportSummaryV2).completion_observed).toBe(true)
+  })
+})

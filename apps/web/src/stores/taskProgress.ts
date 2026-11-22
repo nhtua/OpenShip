@@ -17,6 +17,7 @@ import type {
   TaskCardStateV2,
   TaskDecisionCommand,
   TaskDecisionCommandV2,
+  TaskDecisionBindingV2,
   TaskPendingDecision,
   TaskSummary,
   TaskSummaryV2,
@@ -305,6 +306,11 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
         decisionError: null,
         submitting: false,
         readOnly: false,
+        // An event that names a pending id claims NO binding: the session
+        // identity fields only cross through the authenticated snapshot read
+        // (19D), so the fold starts a card bound to nothing.
+        decisionBinding: null,
+        lastResult: null,
       }),
       sequence: event.sequence,
       // The projection's plan revision is the durable current revision.
@@ -343,6 +349,8 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
       decisionError: null,
       submitting: false,
       readOnly: false,
+      decisionBinding: null,
+      lastResult: null,
     }
     // Absent/unknown keys leave the rest of the fold alone: only the task
     // THIS read names is replaced, field-for-field by the shared projection.
@@ -360,8 +368,97 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
         // (never a fabricated pending-decision record).
         pendingDecision: known?.pendingDecision ?? null,
         decisionError: null,
+        // 19D: the summary read claims NO decision binding — the binding is
+        // the DECISION read's to hand (handleSnapshotTaskDecisionV2 below),
+        // so a rehydration re-binds this card rather than keeping an older
+        // binding around past the request the read says is open.
+        decisionBinding: null,
       },
     )
+  }
+
+  // The decision BINDING, hydrated from the authenticated snapshot read only
+  // (19D): events name a pending request id, they never carry the session
+  // identity, and the store never guesses one. The binding is keyed by the
+  // TASK its own request names — a binding for a task no read authorized
+  // lands on no card and claims nothing (the map lookup says so). Staleness
+  // is enforced where the command is BUILT (v6CommandFor below), never here:
+  // hydration states what the records say, the read of what is open decides
+  // what may be claimed.
+  function handleSnapshotTaskDecisionV2(binding: TaskDecisionBindingV2, cursor?: number): void {
+    const taskId = binding.request.task_id
+    if (!taskId) return
+    const card = cardsV2.value.get(taskId)
+    if (!card) return
+    writeV6Card(
+      taskId,
+      {
+        ...card,
+        sequence: cursor === undefined ? card.sequence : Math.max(card.sequence, cursor),
+        decisionBinding: binding,
+      },
+    )
+  }
+
+  // The maintained v6 vocabulary (services/api.ts + TaskDecisionCommandV2): a
+  // stray action name builds nothing.
+  const V6_DECISION_ACTIONS = [
+    'confirm',
+    'reject',
+    'answer',
+    'resume_configuration',
+    'abort',
+    'repeat_step',
+    'continue_next',
+    'continue_execution',
+    'authorize_repair_cycle',
+    'continue_and_repair',
+    'stop_task',
+    'provide_guidance',
+  ]
+
+  // The card's own v6 command, built ONLY from the hydrated binding: every
+  // field quotes the records (the request row plus the allowlisted session
+  // identity), the store mints NOTHING but the client id, and that id is
+  // cached per logical request+action so a retry of a lost response re-posts
+  // a field-for-field identical command (D2). No door is reached here — the
+  // caller still submits through submitTaskDecisionV2.
+  function v6CommandFor(
+    taskId: string,
+    action: string,
+    answer?: string | null,
+  ): TaskDecisionCommandV2 | null {
+    const card = cardsV2.value.get(taskId)
+    if (!card || card.readOnly || card.submitting) return null
+    const binding = card.decisionBinding
+    if (!binding) return null
+    // A binding older than what the durable read says is open claims nothing:
+    // the command would name a request the card no longer shows.
+    if (card.progress.pending_decision_id !== binding.request.request_id) return null
+    if (!V6_DECISION_ACTIONS.includes(action)) return null
+    // Bounded text crosses on the two actions the maintained contract admits
+    // text on, and only with the text itself.
+    const needsText = action === 'answer' || action === 'provide_guidance'
+    if (needsText && !(answer ?? '').trim()) return null
+    const key = `${taskId}|${binding.request.request_id}|${action}`
+    const clientRequestId = commandIds.value.get(key) ?? generateRequestId()
+    const ids = new Map(commandIds.value)
+    ids.set(key, clientRequestId)
+    commandIds.value = ids
+    return {
+      schema_version: 2,
+      client_request_id: clientRequestId,
+      request_id: binding.request.request_id,
+      session_id: binding.session_id,
+      epoch: binding.epoch,
+      task_id: taskId,
+      originating_run_id: binding.request.origin_run_id,
+      plan_revision: binding.request.plan_revision,
+      expected_digest: binding.request.expected_digest,
+      allowance_revision: binding.allowance_revision,
+      action: action as TaskDecisionCommandV2['action'],
+      ...(needsText ? { answer } : {}),
+    }
   }
 
   // The snapshot is authoritative over the fold: a reload lands what the
@@ -609,6 +706,10 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
           pendingDecision: current.pendingDecision,
           decisionError: null,
           submitting: current.submitting,
+          // 19D: the applied RESULT lands on the card exactly as the door
+          // read it back — the ONLY place a grant_id is ever NAMED, so
+          // 17B3's grant labels quote this record and nothing else mints one.
+          lastResult: result,
         },
       )
     } catch (failure: unknown) {
@@ -645,6 +746,11 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
     // are, byte-untouched.
     cardsV2,
     handleSnapshotTaskV2,
+    // 19D: the binding hydration (authenticated snapshot read only) and the
+    // card's own command builder — every field quotes the records, the store
+    // mints nothing but the cached client id (retry identity, D2).
+    handleSnapshotTaskDecisionV2,
+    v6CommandFor,
     handleEvent,
     handleSnapshot,
     markReadOnly,

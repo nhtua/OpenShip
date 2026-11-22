@@ -275,6 +275,26 @@ class TaskDecisionRequestV2(FrozenModel):
     expires_at: datetime
 
 
+class TaskDecisionBindingV2(FrozenModel):
+    """One authenticated snapshot's decision binding for one v6 task (19D).
+
+    ``request`` is the persisted OPEN request row's PUBLIC read - exactly the
+    fields the maintained decision command re-states, and its ``expected_digest``
+    is that command's binding, never a checkpoint or receipt digest.
+    ``session_id``, ``epoch`` and ``allowance_revision`` travel ONLY from the
+    row's validated allowlist inside ``request_json`` (``session_id``/
+    ``session_epoch``/``allowance_revision``, written by
+    ``prepare_continuation_request``): this shape is a read - it mints no
+    request, recomputes no authority and copies no other payload field.
+    """
+
+    schema_version: Literal[2] = 2
+    request: TaskDecisionRequestV2
+    session_id: UUID
+    epoch: int = Field(ge=1)
+    allowance_revision: int = Field(ge=1)
+
+
 class TaskDecisionResultV2(FrozenModel):
     """The result of applying one v6 command, read back from the ledger.
 

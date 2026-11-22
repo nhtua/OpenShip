@@ -1100,4 +1100,80 @@ describe('ChatView', () => {
     expect(wrapper.text()).toContain('Start a conversation')
     expect(fixtureConversations).toHaveLength(2)
   })
+
+  // 19D: the folded v6 surfaces mount in the REAL ChatView tree — the
+  // session card from `sessionCards` and the task-group labels from the
+  // store's NAMED linkage. Audit run cards stay their own entries; the
+  // origin/successor lineage shares ONE task group without any run
+  // identity being rewritten.
+  it('mounts the folded session card and task-group labels on a v6 reload', async () => {
+    const taskUuid = (n: string) => `${n}1111111-1111-1111-1111-111111111111`
+    const taskId = taskUuid('1')
+    const originRun = taskUuid('2')
+    const successorRun = taskUuid('3')
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    const chat = useChatStore()
+    chat.messages = [
+      { id: 'ask', role: 'user', content: 'Chart the weather', conversation_id: 'c1', run_id: originRun, created_at: '2026-11-01T00:00:00Z' },
+    ]
+    chat.runCards.set('c1', {
+      run_id: successorRun, status: 'waiting_input', started_at: null, ended_at: null, usage: null,
+      model: null, attempts: [], error_code: null, error_message: null,
+    } as never)
+    chat.foldSnapshotV2Surfaces(
+      'c1',
+      {
+        conversation_id: 'c1',
+        sequence: 9,
+        events: [],
+        session: {
+          schema_version: 1,
+          session_id: taskUuid('5'),
+          epoch: 3,
+          status: 'idle',
+          run_id: successorRun,
+          task_id: taskId,
+          blocker: null,
+        },
+        task_summaries: {
+          [taskId]: {
+            schema_version: 2,
+            task_id: taskId,
+            origin_run_id: originRun,
+            current_run_id: successorRun,
+            plan_revision: 1,
+            disposition: 'partial',
+            step_count: 1,
+            attempt_count: 1,
+            cycle_count: 0,
+            source_links: [],
+            report_links: [],
+            verified_outputs: [],
+            allowance_lines: [
+              { dimension: 'generation_attempts', consumed: 1, reserved: 0, effective_limit: 3, hard_cap: 3 },
+            ],
+            pending_decision_id: null,
+          },
+        },
+        task_decisions: {},
+      },
+    )
+    await vi.waitFor(
+      () => {
+        expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(true)
+      },
+      { timeout: wait },
+    )
+
+    // `idle` renders its WORD with NO completion affordance (P8 mirror).
+    expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="session-status-word"]').text()).toBe('Idle')
+    expect(wrapper.text().includes('Completed')).toBe(false)
+
+    // One task group across the lineage: the successor's audit card names
+    // the group, and the timeline entry for the lane names the same task
+    // — linkage metadata only, the audit card keeps its own run identity.
+    expect(wrapper.get('[data-testid="run-lane-task"]').text()).toBe(`Task group ${taskId}`)
+    expect(wrapper.get('[data-testid="task-lane-v6"]').text()).toBe(`Task ${taskId} · partial`)
+  })
 })

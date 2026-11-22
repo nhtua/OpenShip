@@ -14,6 +14,7 @@ import type {
   InboxMessageSummary,
   MessageAdmissionResponse,
   ModelProfileCatalog,
+  PythonReportSummaryV2,
   Run,
   RunCard,
   SessionSummaryV1,
@@ -470,6 +471,23 @@ export const useChatStore = defineStore('chat', () => {
     toolOperationsByConversation.value.set(conversationId, nextById)
   }
 
+  // 19D (P15 parity): fold one schema-2 `python.operation_outcome` envelope
+  // into the operation lane. The envelope carries the SAME PythonReportSummaryV2
+  // the operation-page reload projects (execution/projections.py:230, whose
+  // validator keeps the exit WORD and its completion CERTAINTY in agreement),
+  // so the event fold lands the lane field-for-field equal to a reload. The
+  // envelope names its OWN operation and the lane lands ONLY on an operation
+  // the read already hydrated — an event never mints one, and an envelope
+  // naming nothing claims nothing.
+  function foldPythonOutcomeLane(conversationId: string, lane: PythonReportSummaryV2 | null): void {
+    if (!lane || !lane.operation_id) return
+    const byId = toolOperationsByConversation.value.get(conversationId)
+    if (!byId) return
+    const known = byId.get(lane.operation_id)
+    if (!known) return
+    byId.set(lane.operation_id, { ...known, python_report: lane })
+  }
+
   async function hydrateOperationContinuation(
     conversationId: string,
     runId: string,
@@ -631,6 +649,14 @@ export const useChatStore = defineStore('chat', () => {
       writeLaneLinkage(conversationId, summary.current_run_id, taskId)
       writeLaneLinkage(conversationId, summary.origin_run_id, taskId)
     }
+    // 19D: the decision bindings hydrate ONLY from THIS authenticated read —
+    // an event that names a pending id claims no binding, so nothing here
+    // guesses a session identity. The bindings are keyed by the SAME task ids
+    // the read above authorized: a binding for a task this snapshot does not
+    // name lands on no card and claims nothing.
+    for (const binding of Object.values(snapshot.task_decisions ?? {})) {
+      useTaskProgressStore().handleSnapshotTaskDecisionV2(binding, snapshot.sequence)
+    }
     // session: null ⇒ NO session card: the entry stays absent (a legacy
     // conversation reads both new keys NULL/empty, P5).
     applySessionCard(conversationId, snapshot.session ?? null, snapshot.sequence)
@@ -699,11 +725,19 @@ export const useChatStore = defineStore('chat', () => {
         applySessionCard(convId, event.payload.session as SessionSummaryV1 | undefined ?? null, event.sequence)
         return
       }
+      if (event.type === 'python.operation_outcome') {
+        // 19D: the schema-2 outcome envelope lands the operation lane exactly
+        // as the operation-page reload does (P15) — see foldPythonOutcomeLane.
+        foldPythonOutcomeLane(convId, event.payload.operation as PythonReportSummaryV2 | null)
+        return
+      }
       if (event.type.startsWith('task.')) {
         linkTaskLaneFromPayload(convId, event)
         useTaskProgressStore().handleEvent(event)
         return
       }
+      // Any other schema-2 envelope is a claim-nothing no-op: the fold never
+      // invents semantics for a name it does not maintain.
       return
     }
     if (event.type.startsWith('task.')) {

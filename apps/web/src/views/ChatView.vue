@@ -16,6 +16,7 @@ import ChatInput from '@/components/chat/ChatInput.vue'
 import AgentModeSelector from '@/components/chat/AgentModeSelector.vue'
 import RunCard from '@/components/chat/RunCard.vue'
 import ConversationFiles from '@/components/chat/ConversationFiles.vue'
+import SessionStatus from '@/components/chat/SessionStatus.vue'
 import ArchivedConversationsDialog from '@/components/chat/ArchivedConversationsDialog.vue'
 import Icon from '@/components/common/Icon.vue'
 import {
@@ -312,6 +313,29 @@ const conversationTaskCards = computed(() => {
   ])
   return [...taskProgress.cards.values()].filter((card) => runIds.has(card.runId))
 })
+// 19D: the folded v6 surfaces, read from the stores' NAMED linkage — the
+// session card is the conversation's own folded session, and a v6 task card
+// belongs to this conversation only when the chat store's lane linkage NAMES
+// that run→task pair (durable ids the snapshot read and the event envelopes
+// carried; nothing here guesses an association).
+const sessionCard = computed(() => {
+  const conversationId = chat.currentConversation?.id
+  return conversationId ? chat.sessionCardFor(conversationId) : null
+})
+const laneTaskId = computed(() => {
+  const conversationId = chat.currentConversation?.id
+  const runCard = conversationId ? chat.runCards.get(conversationId) : null
+  return conversationId ? chat.taskLaneFor(conversationId, runCard?.run_id ?? null) : null
+})
+const v6TaskCards = computed(() => {
+  const conversationId = chat.currentConversation?.id
+  if (!conversationId) return []
+  return [...taskProgress.cardsV2.values()].filter(
+    (card) =>
+      chat.taskLaneFor(conversationId, card.origin_run_id) === card.task_id ||
+      chat.taskLaneFor(conversationId, card.current_run_id) === card.task_id,
+  )
+})
 // The composer stays open while a run streams or waits: the next event may
 // depend on this answer (an open clarification), and a composer that waits
 // for the stream waits for the answer. Only navigation or read-only scope
@@ -341,6 +365,17 @@ async function handleDecisionRespond(action: string, answer: string | null): Pro
 async function handleTimelineDecisionRespond(runId: string, action: string, answer: string | null): Promise<void> {
   if (taskCard.value?.runId !== runId) return
   await handleDecisionRespond(action, answer)
+}
+
+async function handleTimelineDecisionRespondV6(taskId: string, action: string, answer: string | null): Promise<void> {
+  // 19D: the v6 sibling — the SAME maintained door (taskProgress.submitTaskDecisionV2
+  // → services/api.ts:200 → POST /tasks/{task_id}/decisions). The command is
+  // built ONLY from the card's hydrated decision binding, so a card whose
+  // binding is missing or stale builds NOTHING: no post, no invented session
+  // identity, no reused request id.
+  const command = taskProgress.v6CommandFor(taskId, action, answer)
+  if (!command) return
+  await taskProgress.submitTaskDecisionV2(taskId, command)
 }
 
 async function handleResumeConnector(): Promise<void> {
@@ -712,6 +747,7 @@ onBeforeUnmount(() => {
           :has-actions="Boolean(pendingSubmissionId || (activeRunId && chat.runCards.get(chat.currentConversation.id)!.kind !== 'tool') || chat.runCards.get(chat.currentConversation.id)!.connector_blocker)"
           :can-resume-connector="canResumeConnector"
           :connector-action-busy="connectorActionBusy"
+          :lane-task-id="laneTaskId"
           @resume-connector="handleResumeConnector"
           @analysis-resumed="run => { if (chat.currentConversation?.id === run.conversation_id) void chat.loadConversation(run.conversation_id) }"
           @dismiss-connector="handleDismissConnector"
@@ -743,11 +779,21 @@ onBeforeUnmount(() => {
           </Button>
         </RunCard>
       </div>
+      <!-- 19D: the session card mounts from the folded session read, in the
+           record's OWN words — `idle` is not a completion and renders no
+           completion affordance (P8). Nothing here infers a status from
+           deliveries; a conversation with no folded session renders nothing. -->
+      <SessionStatus
+        v-if="sessionCard"
+        :session="sessionCard"
+        :lane-task-id="laneTaskId"
+      />
       <!-- The stream/composer components own their data-testid hooks. -->
       <ChatStream
         :messages="chat.messages"
         :operations="conversationOperations"
         :tasks="conversationTaskCards"
+        :tasks-v2="v6TaskCards"
         :active-task-run-id="taskCard?.runId"
         :read-only="chat.currentConversationReadOnly"
         :is-streaming="chat.isStreaming"
@@ -756,6 +802,7 @@ onBeforeUnmount(() => {
         @cancel="handleCancelOperation"
         @resumed="run => { if (chat.currentConversation?.id === run.conversation_id) void chat.loadConversation(run.conversation_id) }"
         @respond="handleTimelineDecisionRespond"
+        @respond-v6="handleTimelineDecisionRespondV6"
       />
       <ChatInput
         :disabled="composerBlocked"

@@ -1883,6 +1883,130 @@ def test_pending_decision_surfaces_the_open_row_never_a_wrong_id():
         assert project_task_summary_v2(db, task_id=task.id).pending_decision_id is None
 
 
+def test_pending_decision_binding_is_scoped_and_allowlisted():
+    """19D: the authenticated snapshot's decision-binding projection.
+
+    The binding is a READ of the persisted OPEN request row: the request
+    fields come from the row's own columns, and the session identity
+    fields cross ONLY through the row's validated allowlist inside
+    ``request_json`` (``session_id``/``session_epoch``/``allowance_revision``
+    — written by the maintained allocation door). The read mints nothing
+    and recomputes no authority. Pins: the exact allowlisted values cross
+    the boundary while raw ``request_json`` and its private markers never
+    do — and neither does the row's owner column; a settled row claims
+    NONE binding (fabricating nothing); an allowlist that is absent,
+    partial or un-decodable projects NO binding (fail closed, no partial
+    render, no marker leak); and the map is scoped to the conversation's
+    own v6 task rows — a foreign conversation's open decision renders
+    only in its own snapshot, never here."""
+    with TestSessionLocal() as db:
+        user, _project, conversation, origin, task = _identity(
+            db, task_status="waiting", run_status="waiting_input"
+        )
+        future = datetime.now(UTC) + timedelta(hours=1)
+        session_id = uuid.uuid4()
+        open_row = TaskDecisionRecord(
+            task_id=task.id,
+            run_id=origin.id,
+            request_id=uuid.uuid4(),
+            kind="execution_continuation",
+            plan_revision=1,
+            expected_digest="e" * 64,
+            state="open",
+            schema_version=2,
+            expires_at=future,
+            request_json=json.dumps(
+                {
+                    "session_id": str(session_id),
+                    "session_epoch": 3,
+                    "allowance_revision": 7,
+                    "usage": REQUEST_MARK,
+                },
+                sort_keys=True,
+            ),
+        )
+        db.add(open_row)
+        db.commit()
+
+        # Foreign-task absence, seeded BEFORE the read: another
+        # conversation's open decision must not render here.
+        other_user, _other_project, other_conversation, other_origin, other_task = _identity(
+            db, task_status="waiting", run_status="waiting_input"
+        )
+        db.add(
+            TaskDecisionRecord(
+                task_id=other_task.id,
+                run_id=other_origin.id,
+                request_id=uuid.uuid4(),
+                kind="repair_cycle",
+                plan_revision=1,
+                expected_digest="f" * 64,
+                state="open",
+                schema_version=2,
+                expires_at=future,
+                request_json=json.dumps(
+                    {"session_id": str(session_id), "session_epoch": 1, "allowance_revision": 1},
+                    sort_keys=True,
+                ),
+            )
+        )
+        db.commit()
+
+        snapshot = read_snapshot(db, user.id, str(conversation.id))
+        assert set(snapshot.task_decisions) == {task.id}
+        binding = snapshot.task_decisions[task.id]
+        assert binding.session_id == session_id
+        assert binding.epoch == 3
+        assert binding.allowance_revision == 7
+        assert binding.request.request_id == open_row.request_id
+        assert binding.request.task_id == task.id
+        assert binding.request.origin_run_id == origin.id
+        assert binding.request.expected_digest == "e" * 64
+        assert binding.request.state == "open"
+        payload = snapshot.model_dump_json()
+        # The raw payload never crosses: not the marker, not the private
+        # usage body, not the row's owner column.
+        assert REQUEST_MARK not in payload
+        assert str(user.id) not in payload
+
+        other_snapshot = read_snapshot(db, other_user.id, str(other_conversation.id))
+        assert set(other_snapshot.task_decisions) == {other_task.id}
+        assert other_snapshot.task_decisions[other_task.id].session_id == session_id
+
+        # Settled rows claim nothing: the read fabricates no binding.
+        open_row.state = "confirmed"
+        db.commit()
+        assert read_snapshot(db, user.id, str(conversation.id)).task_decisions == {}
+
+    # Fail-closed lanes: an OPEN row whose request_json carries no
+    # allowlist (the ledger default), a PARTIAL allowlist, and un-decodable
+    # bytes carrying the private marker — each projects NO binding, and
+    # the marker never reaches the payload either.
+    for request_json in (None, json.dumps({"session_epoch": 2}), "{oops" + REQUEST_MARK):
+        with TestSessionLocal() as db:
+            user, _project, conversation, origin, task = _identity(
+                db, task_status="waiting", run_status="waiting_input"
+            )
+            row = TaskDecisionRecord(
+                task_id=task.id,
+                run_id=origin.id,
+                request_id=uuid.uuid4(),
+                kind="execution_continuation",
+                plan_revision=1,
+                expected_digest="e" * 64,
+                state="open",
+                schema_version=2,
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+            if request_json is not None:
+                row.request_json = request_json
+            db.add(row)
+            db.commit()
+            snapshot = read_snapshot(db, user.id, str(conversation.id))
+            assert snapshot.task_decisions == {}
+            assert REQUEST_MARK not in snapshot.model_dump_json()
+
+
 _NO_CARRIER = object()
 
 

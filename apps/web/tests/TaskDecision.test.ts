@@ -292,8 +292,8 @@ describe('TaskDecision', () => {
   // --- 17B3 v6 decision-surface legs (TaskCardStateV2, the 17B2 fold) -----
   //
   // The v6 card carries the maintained TaskSummaryV2 projection field-for-
-  // field (attempt data for the "attempt 2 of 3" label P1, allowance lines
-  // for both grant types P3, the hard cap P4, the durable disposition word
+  // field (attempt DATA for the attempt label P1, allowance lines in the
+  // public six dimensions, the hard cap P4, the durable disposition word
   // P5). The card renders ONLY what these records carry — labels are display
   // words over vocabulary fields that stay strings, and a capped dimension
   // removes the three continuation controls' clicks without removing the
@@ -301,22 +301,26 @@ describe('TaskDecision', () => {
   const taskUuidV6 = (letter: string): string =>
     `00000000-0000-0000-0000-00000000000${letter}00-000000000000`
 
+  // 19D item 4: the fixtures quote ONLY the public six dimensions
+  // (steps/tool_calls/model_turns/generation_attempts/output_tokens/active_ms
+  // — allowances.py:43); the fictional 'attempts'/'repair_cycles' words are
+  // retired everywhere on the wire.
   const ALLOWANCE_ATTEMPTS = {
-    dimension: 'attempts',
+    dimension: 'generation_attempts',
     consumed: 1,
     reserved: 1,
     effective_limit: 3,
     hard_cap: 6,
   }
   const ALLOWANCE_CYCLES = {
-    dimension: 'repair_cycles',
+    dimension: 'model_turns',
     consumed: 1,
     reserved: 0,
     effective_limit: 2,
     hard_cap: 2,
   }
   const ALLOWANCE_CYCLES_CAPPED = {
-    dimension: 'repair_cycles',
+    dimension: 'model_turns',
     consumed: 1,
     reserved: 1,
     effective_limit: 2,
@@ -358,14 +362,22 @@ describe('TaskDecision', () => {
     }
   }
 
-  it('labels the v6 card "attempt 2 of 3" from its attempt count and allowance limit', () => {
+  // 19D item 4: no truthful public cycle TOTAL exists (the six dimensions
+  // carry no per-step attempt denominator), so the label says `attempt N`
+  // and the repair cycle COUNT is its own record field, shown separately.
+  it('labels the v6 card attempt 2 with no denominator and shows the cycle count separately', () => {
     const wrapper = mount(TaskDecision, { props: { v6: v6Card() } })
     expect(wrapper.get('[data-testid="task-decision-v6-heading"]').text()).toContain('Partial')
-    expect(wrapper.get('[data-testid="task-decision-v6-attempt"]').text()).toBe('attempt 2 of 3')
+    expect(wrapper.get('[data-testid="task-decision-v6-attempt"]').text()).toBe('attempt 2')
+    expect(wrapper.get('[data-testid="task-decision-v6-cycle"]').text()).toBe('cycle 1')
     wrapper.unmount()
   })
 
-  it('displays both displayed grant types with their allowance dimensions', () => {
+  // 19D item 4/5: a result's `grant_id` confirms ONLY its actual applied
+  // result — the card never infers a repair authorization from allowance
+  // headroom (the old `repairGrantLabel` inference is retired; no new
+  // public denominator/grant field is invented).
+  it('confirms only the applied result grant and never infers one from allowance headroom', () => {
     const applied: TaskDecisionResultV2 = {
       schema_version: 2,
       request_id: taskUuidV6('f'),
@@ -377,11 +389,10 @@ describe('TaskDecision', () => {
       task: v6Summary(),
     }
     const wrapper = mount(TaskDecision, { props: { v6: v6Card(), lastResult: applied } })
-    // Continuation grant: the applied result names grant_id; repair grant:
-    // the repair allowance line carries granted headroom. Both are data the
-    // payload carries — never client bookkeeping.
-    expect(wrapper.get('[data-testid="task-decision-grant-continuation"]').text()).toBe('Continuation grant · attempts')
-    expect(wrapper.get('[data-testid="task-decision-grant-repair"]').text()).toBe('Repair grant · repair_cycles')
+    expect(wrapper.get('[data-testid="task-decision-grant-continuation"]').text()).toBe('Continuation grant · confirmed by this result')
+    // Headroom exists in the fixture (limit 2 > spent 1) — and STILL no
+    // repair-grant claim: the result names its grant, nothing else mints one.
+    expect(wrapper.find('[data-testid="task-decision-grant-repair"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -409,7 +420,7 @@ describe('TaskDecision', () => {
       await button.trigger('click')
       expect(wrapper.emitted('respond')).toBe(undefined)
       expect(wrapper.get(`[data-testid="task-decision-v6-reason-${action}"]`).text()).toContain('at hard cap')
-      expect(wrapper.get(`[data-testid="task-decision-v6-reason-${action}"]`).text()).toContain('repair_cycles')
+      expect(wrapper.get(`[data-testid="task-decision-v6-reason-${action}"]`).text()).toContain('model_turns')
       expect(wrapper.get(`[data-testid="task-decision-v6-reason-${action}"]`).text()).toContain('2 of 2')
     }
 

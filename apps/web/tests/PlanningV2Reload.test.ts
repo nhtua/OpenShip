@@ -52,11 +52,29 @@ function v6Projection() {
     report_links: [SUCCESSOR_RUN],
     verified_outputs: [],
     allowance_lines: [
-      { dimension: 'attempts', consumed: 1, reserved: 1, effective_limit: 3, hard_cap: 6 },
-      { dimension: 'repair_cycles', consumed: 1, reserved: 0, effective_limit: 2, hard_cap: 2 },
+      { dimension: 'generation_attempts', consumed: 1, reserved: 1, effective_limit: 3, hard_cap: 6 },
+      { dimension: 'model_turns', consumed: 1, reserved: 0, effective_limit: 2, hard_cap: 2 },
     ],
     pending_decision_id: OPEN_REQUEST,
   }
+}
+
+const DECISION_BINDING = {
+  schema_version: 2,
+  request: {
+    schema_version: 2,
+    request_id: OPEN_REQUEST,
+    task_id: TASK_ID,
+    origin_run_id: ORIGIN_RUN,
+    kind: 'execution_continuation',
+    state: 'open',
+    plan_revision: 2,
+    expected_digest: 'd'.repeat(64),
+    expires_at: '2026-11-13T10:00:00Z',
+  },
+  session_id: SESSION_ID,
+  epoch: 3,
+  allowance_revision: 7,
 }
 
 function sessionSummary(status: 'idle' | 'waiting') {
@@ -126,6 +144,9 @@ function foldSnapshotOnly(sequence: number) {
       events: [],
       session: sessionSummary('idle'),
       task_summaries: { [TASK_ID]: v6Projection() },
+      // 19D: the snapshot's own decision bindings — the authenticated
+      // read of the persisted OPEN row, keyed by the SAME task id.
+      task_decisions: { [TASK_ID]: DECISION_BINDING },
     },
   )
   return chat
@@ -161,6 +182,12 @@ describe('planning v2 reload', () => {
     const reloadCard = reloadCards.get(TASK_ID)
     expect(liveCard).toBeDefined()
     expect(reloadCard).toBeDefined()
+    // The decision binding hydrates ONLY from the authenticated snapshot
+    // read: the event fold names the pending id (progress.pending_decision_id)
+    // but claims no binding — a pending id alone strands nothing and
+    // fabricates nothing, the binding follows the authenticated rehydration.
+    expect(liveCard.decisionBinding).toBeNull()
+    expect(reloadCard.decisionBinding).toEqual(DECISION_BINDING)
 
     // The equality pin: BOTH folds land the same DURABLE card fields
     // (P7/P1 authority — emitted envelope == reload read == this card).
@@ -237,6 +264,7 @@ describe('planning v2 reload', () => {
         events: [],
         session: null,
         task_summaries: {},
+        task_decisions: {},
       },
     )
     expect(chat.sessionCardFor('c1')).toBeNull()

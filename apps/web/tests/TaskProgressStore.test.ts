@@ -391,15 +391,18 @@ describe('task progress store', () => {
   const taskUuid = (letter: string): string =>
     `00000000-0000-0000-0000-00000000000${letter}00-000000000000`
 
+  // 19D item 4: ONLY the public six dimensions (allowances.py:43) ever
+  // travel these fixtures — the fictional 'attempts'/'repair_cycles' words
+  // are retired on the wire.
   const ALLOWANCE_ATTEMPTS = {
-    dimension: 'attempts',
+    dimension: 'generation_attempts',
     consumed: 1,
     reserved: 1,
     effective_limit: 3,
     hard_cap: 6,
   }
   const ALLOWANCE_CYCLES = {
-    dimension: 'repair_cycles',
+    dimension: 'model_turns',
     consumed: 1,
     reserved: 0,
     effective_limit: 2,
@@ -546,6 +549,75 @@ describe('task progress store', () => {
     expect(new Set(clientIds).size).toBe(1)
     expect(postedIds).toEqual([taskUuid('f'), taskUuid('f')])
     expect(clientIds).toEqual([taskUuid('e'), taskUuid('e')])
+  })
+
+  // 19D: the applied v6 RESULT lands on the card (the door's own read-back),
+  // bindings hydrate ONLY from the authenticated snapshot read, and a read
+  // without an open decision re-binds the card to NOTHING (the older
+  // binding never claims past its request).
+  it('records the applied v6 result and hydrates/re-binds the decision binding', async () => {
+    const store = useTaskProgressStore()
+    const taskId = taskUuid('c')
+    store.handleSnapshotTaskV2(
+      { ...v6Summary('c'), pending_decision_id: taskUuid('f') },
+      5,
+    )
+    const binding = {
+      schema_version: 2,
+      request: {
+        schema_version: 2,
+        request_id: taskUuid('f'),
+        task_id: taskId,
+        origin_run_id: taskUuid('a'),
+        kind: 'execution_continuation',
+        state: 'open',
+        plan_revision: 2,
+        expected_digest: 'd'.repeat(64),
+        expires_at: '2026-12-01T00:00:00Z',
+      },
+      session_id: taskUuid('g'),
+      epoch: 1,
+      allowance_revision: 1,
+    }
+    store.handleSnapshotTaskDecisionV2(binding, 5)
+    expect(store.cardsV2.get(taskId)!.decisionBinding).toEqual(binding)
+
+    const applied = {
+      schema_version: 2,
+      request_id: taskUuid('f'),
+      task_id: taskId,
+      originating_run_id: taskUuid('a'),
+      resuming_run_id: taskUuid('b'),
+      grant_id: taskUuid('h'),
+      allowance_revision: 2,
+      task: { ...v6Summary('c'), pending_decision_id: null },
+    }
+    decisionV2Submit.mockReset().mockResolvedValue(applied as never)
+    await store.submitTaskDecisionV2(
+      taskId,
+      {
+        schema_version: 2,
+        client_request_id: taskUuid('e'),
+        request_id: taskUuid('f'),
+        session_id: taskUuid('g'),
+        epoch: 1,
+        task_id: taskId,
+        originating_run_id: taskUuid('a'),
+        plan_revision: 2,
+        expected_digest: 'd'.repeat(64),
+        allowance_revision: 1,
+        action: 'continue_execution',
+      },
+    )
+    const card = store.cardsV2.get(taskId)!
+    // The RESULT is recorded (its grant_id confirms only this applied
+    // decision) — and the applied read replaced the card's progress.
+    expect(card.lastResult).toEqual(applied)
+    expect(card.progress.pending_decision_id).toBeNull()
+
+    // A later authenticated read with NOTHING open re-binds to nothing.
+    store.handleSnapshotTaskV2({ ...v6Summary('c'), pending_decision_id: null }, 9)
+    expect(store.cardsV2.get(taskId)!.decisionBinding).toBeNull()
   })
 
   // O-2.4 (17B4): the FIFO pin above posted ONE logical decision twice, so

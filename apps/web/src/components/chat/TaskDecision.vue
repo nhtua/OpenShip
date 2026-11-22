@@ -124,30 +124,32 @@ const v6Heading = computed(() => {
   if (!summary) return ''
   return `Task · ${v6DispositionWord.value} · plan revision ${summary.plan_revision}`
 })
-// P1: "attempt N of M" — N is the summary's own attempt_count, M the
-// attempts allowance line's effective_limit; both read from the records.
+// P1 (19D, truthful): the attempt WORD is the summary's own attempt_count.
+// No public per-attempt total exists — the six allowance dimensions (allowances.py:43)
+// carry no "of M" denominator for attempts — so no denominator is invented and
+// no limit is dressed up as one. The repair CYCLE count is its own record field
+// and gets its own label, shown separately.
 const v6AttemptLabel = computed(() => {
   const summary = v6Progress.value
   if (!summary) return ''
-  const attempts = summary.allowance_lines.find((line) => line.dimension === 'attempts')
-  return attempts
-    ? `attempt ${summary.attempt_count} of ${attempts.effective_limit}`
-    : `attempt ${summary.attempt_count}`
+  return `attempt ${summary.attempt_count}`
+})
+const v6CycleLabel = computed(() => {
+  const summary = v6Progress.value
+  if (!summary) return ''
+  return `cycle ${summary.cycle_count}`
 })
 const v6Waiting = computed(() => v6Progress.value?.pending_decision_id ?? null)
-// P3: grants are DATA, never client bookkeeping. A continuation grant is
-// displayed only when the applied result NAMES grant_id; a repair grant only
-// when the repair-cycle allowance line still carries granted headroom.
-// Each label quotes the allowance `dimension` string the record carries.
+// P3 (19D, truthful): a grant is DATA the records carry, never client
+// bookkeeping and never inference. The applied result's `grant_id` is the ONLY
+// place a grant is ever NAMED (v6_contracts.py:TaskDecisionResultV2), so this
+// label confirms exactly THAT applied result. Allowance headroom is not a grant:
+// the old repair-grant inference from `repair_cycles` headroom is retired — the
+// public six dimensions say nothing about a grant being authorized, and naming
+// one from headroom would be a claim the records never made.
 const continuationGrantLabel = computed(() => {
   if (!props.lastResult?.grant_id) return null
-  const attempts = v6Progress.value?.allowance_lines.find((line) => line.dimension === 'attempts')
-  return attempts ? `Continuation grant · ${attempts.dimension}` : 'Continuation grant'
-})
-const repairGrantLabel = computed(() => {
-  const line = v6Progress.value?.allowance_lines.find((entry) => entry.dimension === 'repair_cycles')
-  if (!line || line.effective_limit <= line.consumed + line.reserved) return null
-  return `Repair grant · ${line.dimension}`
+  return 'Continuation grant · confirmed by this result'
 })
 // P4: the durable door's hard cap. When ANY allowance line is spent-to-cap
 // (consumed + reserved >= hard_cap), the three continuation actions lose
@@ -332,11 +334,11 @@ function chooseV6(action: string, answer: string | null = null) {
   >
     <p data-testid="task-decision-v6-heading" class="text-sm font-medium">{{ v6Heading }}</p>
     <p data-testid="task-decision-v6-attempt" class="text-xs text-muted-foreground">{{ v6AttemptLabel }}</p>
+    <p data-testid="task-decision-v6-cycle" class="text-xs text-muted-foreground">{{ v6CycleLabel }}</p>
     <p v-if="v6Waiting" data-testid="task-decision-v6-waiting" class="text-xs text-muted-foreground">Waiting for you · open request {{ v6Waiting }}</p>
 
-    <div v-if="continuationGrantLabel || repairGrantLabel" data-testid="task-decision-v6-grants" class="flex flex-wrap gap-2 text-xs">
+    <div v-if="continuationGrantLabel" data-testid="task-decision-v6-grants" class="flex flex-wrap gap-2 text-xs">
       <span v-if="continuationGrantLabel" data-testid="task-decision-grant-continuation">{{ continuationGrantLabel }}</span>
-      <span v-if="repairGrantLabel" data-testid="task-decision-grant-repair">{{ repairGrantLabel }}</span>
     </div>
 
     <!-- All five actions stay on the card; the hard cap removes only the
