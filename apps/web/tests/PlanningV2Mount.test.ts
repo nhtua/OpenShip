@@ -536,12 +536,14 @@ describe('PlanningV2Mount', () => {
   })
 
   it('refuses an older outcome event over a verification-advanced authenticated read whose operation timestamp never moved', async () => {
-    // 19D fix 2 (Important 1) — the REAL verification-advance case: `verified`
-    // is projected from the TASK record (TaskRecord.verified_steps_json,
-    // projections.py:364-368) and verification bumps the TASK timestamp
-    // (v6_state.py:108-116) — the OPERATION timestamp stays put. Nothing here
-    // fakes `updated_at`: the verified read carries the SAME
-    // 09:00 operation timestamp as the unverified one.
+    // 19D fix 2+3 — the REAL verification-advance case as the maintained
+    // projection produces it: the operation is a SUCCEEDED python run, and
+    // `verified` is projected from the TASK record (`TaskRecord.verified_steps_json`
+    // GROWS, projections.py:364-368 sets verified=True ONLY for succeeded
+    // operations) with verification bumping the TASK timestamp (v6_state.py:108-116)
+    // — the OPERATION timestamps never move. Nothing here fakes `updated_at`:
+    // the verified read carries the SAME 09:00 operation timestamps as the
+    // unverified one.
     const chat = useChatStore()
     const baseOperation: import('@/types').ToolOperationSummary = {
       id: 'operation-verify-1',
@@ -551,8 +553,8 @@ describe('PlanningV2Mount', () => {
       capability_id: 'python_execute',
       capability_version: '1.0.0',
       manifest_digest: 'a'.repeat(64),
-      status: 'failed',
-      error_code: 'python_exception',
+      status: 'succeeded',
+      error_code: null,
       error: null,
       result: null,
       artifacts: [],
@@ -565,13 +567,13 @@ describe('PlanningV2Mount', () => {
       schema_version: 2,
       report_id: '88888888-8888-8888-8888-888888888888',
       operation_id: 'operation-verify-1',
-      status: 'failed',
-      error_code: 'python_exception',
+      status: 'succeeded',
+      error_code: null,
       source_links: ['source-artifact-1'],
       report_links: ['report-artifact-1'],
       verified: false,
       completion_observed: true,
-      exit_code: 2,
+      exit_code: 0,
     }
     const verified: PythonReportSummaryV2 = {
       ...unverified,
@@ -582,7 +584,8 @@ describe('PlanningV2Mount', () => {
     // The operation lands WITHOUT a lane (authenticated page read #1).
     opsRead.mockResolvedValue({ data: { items: [baseOperation], next_cursor: null } } as never)
     await chat.hydrateRunOperations('fresh-1', SUCCESSOR_RUN)
-    // An outcome envelope at sequence 11 populates the lane UNVERIFIED.
+    // An outcome envelope at sequence 11 populates the lane UNVERIFIED
+    // (a succeeded operation whose step verification has not landed yet).
     chat.processDurableEvent({
       id: 'outcome-fresh-11',
       conversation_id: 'fresh-1',
@@ -720,6 +723,324 @@ describe('PlanningV2Mount', () => {
       request_id: burstRequest,
       session_id: burstSession,
       task_id: burstTask,
+    }))
+  })
+
+  it('a delayed authenticated read attests its OWN start cursor, not a mid-flight event sequence', async () => {
+    // 19D fix 3 (Important 1): the read marker must be a sequence the READ
+    // ATTESTS. A read that STARTED against watermark S attests S (captured
+    // synchronously before the await) — an event arriving WHILE the read was
+    // in flight must not inflate the marker and suppress envelopes the read
+    // never included. Both directions pinned.
+    const chat = useChatStore()
+    const opsRead = vi.mocked(runsApi).getOperations
+    chat.toolOperationsByConversation.clear()
+    // Durable state at 15 — the read's start watermark = its ATTESTED cursor.
+    chat.processDurableEvent({
+      id: 'session-delay-15',
+      conversation_id: 'delay-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 15,
+      type: 'session.updated',
+      payload: { schema_version: 2, session: undefined },
+      created_at: '2026-11-12T11:00:00Z',
+    })
+    const baseOperation: import('@/types').ToolOperationSummary = {
+      id: 'operation-delay-1',
+      run_id: SUCCESSOR_RUN,
+      conversation_id: 'delay-1',
+      logical_call_id: 'call-1',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'a'.repeat(64),
+      status: 'succeeded',
+      error_code: null,
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-12T09:00:00Z',
+      updated_at: '2026-11-12T09:00:00Z',
+      finished_at: '2026-11-12T10:00:00Z',
+    }
+    const verifiedReport: PythonReportSummaryV2 = {
+      schema_version: 2,
+      report_id: '99999999-9999-4999-9999-999999999999',
+      operation_id: 'operation-delay-1',
+      status: 'succeeded',
+      error_code: null,
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified: true,
+      completion_observed: true,
+      exit_code: 0,
+    }
+    const laterReport: PythonReportSummaryV2 = {
+      ...verifiedReport,
+      verified: false,
+    }
+    opsRead.mockResolvedValue({
+      data: { items: [{ ...baseOperation, python_report: verifiedReport }], next_cursor: null },
+    } as never)
+    // START the authenticated read (attests 15 synchronously) WITHOUT awaiting
+    // it…
+    const pendingRead = chat.hydrateRunOperations('delay-1', SUCCESSOR_RUN)
+    // …a NEWER durable event (20) lands MID-FLIGHT. Merge-time stamping would
+    // have marked the lane 20 — suppressing the 18 envelope the read never
+    // included. The ATTESTED cursor stays 15.
+    chat.processDurableEvent({
+      id: 'session-delay-20',
+      conversation_id: 'delay-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 20,
+      type: 'session.updated',
+      payload: { schema_version: 2, session: undefined },
+      created_at: '2026-11-12T12:00:00Z',
+    })
+    await pendingRead
+    // Direction 1: an envelope at sequence 12 <= the ATTESTED cursor is
+    // older evidence the read already covered — REFUSED even though its
+    // wall-clock moment is NEWER than the operation's own timestamps.
+    chat.processDurableEvent({
+      id: 'outcome-delay-12',
+      conversation_id: 'delay-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 12,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: laterReport },
+      created_at: '2026-11-12T14:00:00Z',
+    })
+    const laneAfterOld = chat.toolOperationsByConversation
+      .get('delay-1')!.get('operation-delay-1')!
+    expect(laneAfterOld.python_report).toEqual(verifiedReport)
+    // Direction 2: an envelope at sequence 18 IN (S=15, N=20] — the read
+    // never covered it — MUST still apply (a merge-time marker of 20 would
+    // have swallowed this evidence — the defect Terra named).
+    chat.processDurableEvent({
+      id: 'outcome-delay-18',
+      conversation_id: 'delay-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 18,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: laterReport },
+      created_at: '2026-11-12T15:00:00Z',
+    })
+    const laneAfterNew = chat.toolOperationsByConversation
+      .get('delay-1')!.get('operation-delay-1')!
+    expect(laneAfterNew.python_report).toEqual(laterReport)
+  })
+
+  it('a pruned initial snapshot still attests its own sequence for lane freshness', async () => {
+    // 19D fix 3 (Important 1, second half): the INITIAL snapshot merges run
+    // operations BEFORE foldSnapshotV2Surfaces records the snapshot's moment.
+    // With events pruned there is no watermark race at all — so the merge
+    // must attest the snapshot's OWN sequence, or an older outcome would
+    // silently overwrite the verified lane the load just landed.
+    const chat = useChatStore()
+    chat.toolOperationsByConversation.clear()
+    mockConversationsApi.get.mockResolvedValue({
+      data: {
+        id: 'pruned-1',
+        project_id: 'p1',
+        project_name: 'Pruned lane',
+        project_archived_at: null,
+        title: 'Pruned lane',
+        created_at: '2026-11-01T00:00:00Z',
+        updated_at: '2026-11-02T00:00:00Z',
+        archived_at: null,
+      },
+    } as never)
+    mockApi.get.mockResolvedValue({ data: [] } as never)
+    const prunedOperation: import('@/types').ToolOperationSummary = {
+      id: 'operation-pruned-1',
+      run_id: SUCCESSOR_RUN,
+      conversation_id: 'pruned-1',
+      logical_call_id: 'call-1',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'b'.repeat(64),
+      status: 'succeeded',
+      error_code: null,
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-11T09:00:00Z',
+      updated_at: '2026-11-11T10:00:00Z',
+      finished_at: '2026-11-11T10:00:00Z',
+    }
+    const prunedVerified: PythonReportSummaryV2 = {
+      schema_version: 2,
+      report_id: 'aaaaaaa1-aaaa-4aaa-aaaa-aaaaaaaaaaaa',
+      operation_id: 'operation-pruned-1',
+      status: 'succeeded',
+      error_code: null,
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified: true,
+      completion_observed: true,
+      exit_code: 0,
+    }
+    const staleReport: PythonReportSummaryV2 = {
+      ...prunedVerified,
+      verified: false,
+      exit_code: 2,
+    }
+    const lateReport: PythonReportSummaryV2 = {
+      ...prunedVerified,
+      verified: false,
+    }
+    // A PRUNED snapshot: NO events at all — the snapshot's own sequence 30
+    // is the only attestation available, and the lane lands from THIS read.
+    vi.mocked(runsApi).getSnapshot.mockResolvedValue({
+      data: {
+        conversation_id: 'pruned-1',
+        sequence: 30,
+        events: [],
+        inbox: [],
+        session: null,
+        runs: [
+          {
+            id: SUCCESSOR_RUN,
+            status: 'succeeded',
+            operations: [{ ...prunedOperation, python_report: prunedVerified }],
+            operations_next_cursor: null,
+          },
+        ],
+        task_summaries: {},
+        task_decisions: {},
+      } as never,
+    } as never)
+    await chat.loadConversation('pruned-1')
+    const laneAfterLoad = chat.toolOperationsByConversation
+      .get('pruned-1')!.get('operation-pruned-1')!
+    expect(laneAfterLoad.python_report).toEqual(prunedVerified)
+    // An OLDER outcome envelope (sequence 12 <= attested 30) whose wall clock
+    // is NEWER than the operation's own timestamps — the timestamp belt
+    // alone could NOT refuse this; the attested marker does.
+    chat.processDurableEvent({
+      id: 'outcome-pruned-12',
+      conversation_id: 'pruned-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 12,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: staleReport },
+      created_at: '2026-11-12T14:00:00Z',
+    })
+    const laneAfterOld = chat.toolOperationsByConversation
+      .get('pruned-1')!.get('operation-pruned-1')!
+    expect(laneAfterOld.python_report).toEqual(prunedVerified)
+    // An envelope NEWER than the attested cursor still applies.
+    chat.processDurableEvent({
+      id: 'outcome-pruned-35',
+      conversation_id: 'pruned-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 35,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: lateReport },
+      created_at: '2026-11-12T15:00:00Z',
+    })
+    const laneAfterNew = chat.toolOperationsByConversation
+      .get('pruned-1')!.get('operation-pruned-1')!
+    expect(laneAfterNew.python_report).toEqual(lateReport)
+  })
+
+  it('a coalescing burst follows up when the server snapshot trails the requested moment', async () => {
+    // 19D fix 3 (Important 2): coalescing must NOT drop the refresh a later
+    // event needs. Server captured snapshot sequence 20; event 21 arrives
+    // while the fetch is in flight; the older fold is rejected by the card
+    // as stale; the bounded follow-up (<=2 per burst) then binds the
+    // decision — and the card's newer state is never rewound.
+    const chat = useChatStore()
+    const store = useTaskProgressStore()
+    const fTask = 'f0f0f0f0-f0f0-4f0f-f0f0-f0f0f0f0f0f0'
+    const fOrigin = '0a0a0a0a-0a0a-4a0a-0a0a-0a0a0a0a0a0a'
+    const fRun = '1b1b1b1b-1b1b-4b1b-1b1b-1b1b1b1b1b1b'
+    const fOld = '2c2c2c2c-2c2c-4c2c-2c2c-2c2c2c2c2c2c'
+    const fNew = '3d3d3d3d-3d3d-4d3d-3d3d-3d3d3d3d3d3d'
+    const fSession = '4e4e4e4e-4e4e-4e4e-4e4e-4e4e4e4e4e4e'
+    const fSummary = (pending: string | null) => ({
+      ...v6Summary(),
+      task_id: fTask,
+      origin_run_id: fOrigin,
+      current_run_id: fRun,
+      pending_decision_id: pending,
+    })
+    const fBinding = (requestId: string) => ({
+      ...decisionBinding(),
+      request: {
+        ...decisionBinding().request,
+        request_id: requestId,
+        task_id: fTask,
+        origin_run_id: fOrigin,
+      },
+      session_id: fSession,
+    })
+    let followSnapshotFetches = 0
+    const snap = vi.mocked(runsApi).getSnapshot
+    snap.mockReset()
+    snap.mockImplementation((async (conversation: string) => {
+      followSnapshotFetches += 1
+      // The server captured sequence 20: its first response does NOT cover
+      // the event-21 decision at all.
+      const captured = followSnapshotFetches === 1 ? 20 : 21
+      return {
+        data: {
+          conversation_id: conversation,
+          sequence: captured,
+          events: [],
+          session: null,
+          inbox: [],
+          task_summaries: { [fTask]: fSummary(captured === 21 ? fNew : fOld) },
+          task_decisions: captured === 21 ? { [fTask]: fBinding(fNew) } : {},
+        } as never,
+      } as never
+    }) as never)
+    chat.processDurableEvent({
+      id: 'follow-20',
+      conversation_id: 'follow-1',
+      run_id: fRun,
+      sequence: 20,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: fSummary(fOld) },
+      created_at: '2026-11-12T10:00:00Z',
+    })
+    // Event 21 lands BEFORE any response resolves: coalesced — no second
+    // fetch started — but the REQUESTED moment moves to 21.
+    chat.processDurableEvent({
+      id: 'follow-21',
+      conversation_id: 'follow-1',
+      run_id: fRun,
+      sequence: 21,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: fSummary(fNew) },
+      created_at: '2026-11-12T10:01:00Z',
+    })
+    // Only the burst owner had started a fetch at this moment.
+    expect(snap.mock.calls).toHaveLength(1)
+    expect(store.cardsV2.get(fTask)!.sequence).toBe(21)
+    // Resolution: the seq-20 fold is STALE (the card already reached 21) —
+    // rejected BEFORE mutating — and the bounded follow-up then binds the
+    // decision the trailing event needs.
+    await vi.waitFor(
+      () => {
+        expect(store.cardsV2.get(fTask)!.decisionBinding).toEqual(fBinding(fNew))
+      },
+      { timeout: wait },
+    )
+    // Observed on the mocked service: exactly ONE coalesced burst fetch plus
+    // ONE bounded follow-up (the burst never storms: <=2 follow-ups).
+    expect(followSnapshotFetches).toBe(2)
+    expect(snap.mock.calls).toHaveLength(2)
+    const card = store.cardsV2.get(fTask)!
+    // The card's NEWER state survived the rejected older fold untouched.
+    expect(card.sequence).toBe(21)
+    expect(card.progress.pending_decision_id).toBe(fNew)
+    const command = store.v6CommandFor(fTask, 'continue_execution', null)
+    expect(command).toEqual(expect.objectContaining({
+      request_id: fNew,
+      task_id: fTask,
+      session_id: fSession,
     }))
   })
 

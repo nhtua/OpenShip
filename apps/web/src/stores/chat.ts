@@ -341,7 +341,11 @@ export const useChatStore = defineStore('chat', () => {
         // replace the conversation's latest run card.
         for (const run of snapshot.runs ?? []) {
           runCards.value.set(conversationId, runSummaryCard(run))
-          mergeToolOperations(conversationId, run.operations ?? [])
+          // 19D fix 3: lanes landing from the INITIAL snapshot attest the
+          // snapshot's OWN sequence — even a pruned/no-events snapshot attests
+          // it (no global watermark race: these lanes merged BEFORE
+          // foldSnapshotV2Surfaces recorded the snapshot's moment).
+          mergeToolOperations(conversationId, run.operations ?? [], snapshot.sequence)
           if (run.operations_next_cursor) {
             void hydrateOperationContinuation(
               conversationId,
@@ -455,10 +459,11 @@ export const useChatStore = defineStore('chat', () => {
   // and verification bumps the TASK timestamp (v6_state.py:108-116) — the
   // operation's `updated_at` can stay unchanged while verification advances.
   // So the fold tracks (a) the highest durable sequence it has SEEN (events,
-  // snapshot folds) and (b) per operation, the sequence at which a report was
-  // last populated FROM AN AUTHENTICATED READ. An outcome envelope whose
-  // sequence is at or below that READ marker is older than the read's evidence
-  // and never overwrites it — even when the operation timestamp never moved.
+  // snapshot folds) and (b) per operation, an ATTESTED cursor: the sequence
+  // the authenticated READ itself stated it covered (19D fix 3 — never a
+  // merge-time "highest seen so far"). An outcome envelope whose sequence is
+  // at or below that READ marker is older than the read's evidence and never
+  // overwrites it — even when the operation timestamp never moved.
   const seenV6Sequence = ref<Map<string, number>>(new Map())
   const outcomeReadSequence = ref<Map<string, Map<string, number>>>(new Map())
 
@@ -470,19 +475,29 @@ export const useChatStore = defineStore('chat', () => {
     seenV6Sequence.value = next
   }
 
-  function noteOperationReadLane(conversationId: string, operationId: string): void {
-    // Stamp the READ's durable watermark onto the lane. A read before any
-    // durable moment claims nothing (no marker).
-    const seen = seenV6Sequence.value.get(conversationId) ?? -1
-    if (seen < 0) return
-    const bySequence = new Map(outcomeReadSequence.value.get(conversationId) ?? new Map())
-    bySequence.set(operationId, seen)
+  function noteOperationReadLane(
+    conversationId: string,
+    operationId: string,
+    attestedCursor: number,
+  ): void {
+    // 19D fix 3: the marker is an ATTESTED cursor — the sequence the reading
+    // RESPONSE itself states it covered (snapshot `sequence`), or the durable
+    // watermark captured when the read STARTED (a lower bound on what it
+    // covers) — never the global "highest seen so far" at merge time. Markers
+    // only raise: a read attesting less than a prior read never un-protects a
+    // lane (a claim is not a licence to replay older envelopes).
+    if (attestedCursor < 0) return
+    const byLane = outcomeReadSequence.value.get(conversationId) ?? new Map()
+    if (attestedCursor <= (byLane.get(operationId) ?? -1)) return
+    const bySequence = new Map(byLane)
+    bySequence.set(operationId, attestedCursor)
     outcomeReadSequence.value = new Map(outcomeReadSequence.value).set(conversationId, bySequence)
   }
 
   function mergeToolOperations(
     conversationId: string,
     operations: ToolOperationSummary[],
+    attestedCursor: number | null = null,
   ): void {
     if (!operations.length) return
     const nextById = toolOperationsByConversation.value.get(conversationId) ?? new Map()
@@ -498,10 +513,14 @@ export const useChatStore = defineStore('chat', () => {
         (!Number.isFinite(incomingTime) || incomingTime < currentTime)
       ) continue
       nextById.set(operation.id, operation)
-      // The lane landed from THIS authenticated read: stamp the watermark
-      // (19D fix 2) so a later historical outcome envelope cannot downgrade
-      // a report the read verified from the TASK record.
-      if (operation.python_report) noteOperationReadLane(conversationId, operation.id)
+      // 19D fix 3: lanes landing from THIS response attest the cursor the
+      // caller threaded in — the snapshot's own `sequence`, or the watermark
+      // captured at the read's START. A read that began against older state
+      // never inherits a newer event's sequence (that would suppress an
+      // envelope the read did not include).
+      if (operation.python_report && attestedCursor !== null) {
+        noteOperationReadLane(conversationId, operation.id, attestedCursor)
+      }
     }
     toolOperationsByConversation.value.set(conversationId, nextById)
   }
@@ -558,10 +577,15 @@ export const useChatStore = defineStore('chat', () => {
     cursor: string | null,
   ): Promise<void> {
     let nextCursor = cursor
+    // 19D fix 3: a page read attests the watermark at its START (captured
+    // synchronously BEFORE the await) — a lower bound on what the read could
+    // have covered. Events arriving while the page is in flight do NOT join
+    // the attestation.
+    const attested = seenV6Sequence.value.get(conversationId) ?? -1
     try {
       while (nextCursor) {
         const response = await runsApi.getOperations(runId, { cursor: nextCursor })
-        mergeToolOperations(conversationId, response.data.items)
+        mergeToolOperations(conversationId, response.data.items, attested)
         const card = runCards.value.get(conversationId)
         if (card?.run_id === runId) {
           card.operations = [...(card.operations ?? []), ...response.data.items]
@@ -787,26 +811,61 @@ export const useChatStore = defineStore('chat', () => {
   // load, which all land before any response resolves) starts exactly ONE
   // snapshot fetch per conversation, not one per event.
   const v6RehydrateInFlight = ref<Set<string>>(new Set())
+  // 19D fix 3 (Important 2): coalescing must NOT drop the refresh a later
+  // event needs: the highest REQUESTED sequence per conversation is tracked
+  // even while siblings coalesce, and after a fold the rehydration follows
+  // up (bounded) while its attested cursor trails the requested moment.
+  const v6RequestedThrough = ref<Map<string, number>>(new Map())
+
+  function noteV6RequestedThrough(conversationId: string, sequence: number): void {
+    const current = v6RequestedThrough.value.get(conversationId) ?? -1
+    if (sequence <= current) return
+    const next = new Map(v6RequestedThrough.value)
+    next.set(conversationId, sequence)
+    v6RequestedThrough.value = next
+  }
 
   async function rehydrateV6FromSnapshot(conversationId: string, eventSequence: number): Promise<void> {
+    // The REQUEST is recorded before the coalescing guard: a coalesced
+    // sibling still states what the eventual fold must cover.
+    noteV6RequestedThrough(conversationId, eventSequence)
     // Coalescing guard (runs synchronously up to the fetch await): while a
     // rehydration for this conversation is in flight, qualifying siblings
-    // claim nothing further — the ONE in-flight read will carry their state.
+    // start no further fetch — the ONE in-flight read plus the bounded
+    // follow-up below will carry their state.
     if (v6RehydrateInFlight.value.has(conversationId)) return
     v6RehydrateInFlight.value.add(conversationId)
-    let folded = false
     try {
-      const snapRes = await runsApi.getSnapshot(conversationId)
-      foldSnapshotV2Surfaces(conversationId, snapRes.data as unknown as Snapshot)
-      folded = true
+      let attested = -1
+      let snapRes = await runsApi.getSnapshot(conversationId)
+      let snap = snapRes.data as unknown as Snapshot
+      // 19D fix 3: the watermark advances by the ATTESTED cursor the
+      // response states (its own sequence), not the event that requested it.
+      attested = snap.sequence
+      foldSnapshotV2Surfaces(conversationId, snap)
+      // 19D fix 3 (Important 2): a coalesced burst may need MORE than the
+      // first response covers — the server may have captured sequence 20
+      // while event 21 arrived mid-flight. While the attested cursor trails
+      // the highest requested moment, refetch — BOUNDED: at most 2 follow-
+      // ups per in-flight owner, so a hostile stream can never storm.
+      for (let followUps = 0; followUps < 2; followUps++) {
+        const requested = v6RequestedThrough.value.get(conversationId) ?? -1
+        if (attested >= requested) break
+        snapRes = await runsApi.getSnapshot(conversationId)
+        snap = snapRes.data as unknown as Snapshot
+        if (snap.sequence > attested) attested = snap.sequence
+        foldSnapshotV2Surfaces(conversationId, snap)
+      }
+      if (attested >= 0) v6RehydratedAt.value.set(conversationId, attested)
     } catch (err: unknown) {
+      // A failed read advances NO watermark (the fold stays as it was); a
+      // later qualifying event gets its own shot.
       console.warn(`Authenticated v6 rehydration for ${conversationId} failed`, err)
     }
-    // The marker clears once the response is consumed (folded or failed): a
-    // later burst may try again; only a SUCCESSFUL fold advances the bounded
-    // watermark, so a failed read leaves the fold exactly as it was.
+    // The marker clears once the response(s) are consumed (folded or failed):
+    // a later burst may try again; only attested folds advance the bounded
+    // watermark.
     v6RehydrateInFlight.value.delete(conversationId)
-    if (folded) v6RehydratedAt.value.set(conversationId, eventSequence)
   }
 
   // Which schema-2 task events are "card-affecting": the two maintained names
@@ -1091,6 +1150,8 @@ export const useChatStore = defineStore('chat', () => {
 
   async function hydrateRunCard(convId: string, runId: string): Promise<void> {
     if (!runId) return
+    // 19D fix 3: read-start attestation (synchronous, before the await).
+    const attested = seenV6Sequence.value.get(convId) ?? -1
     try {
       const res = await runsApi.getRun(runId)
       const run = res.data as unknown as Run
@@ -1108,7 +1169,7 @@ export const useChatStore = defineStore('chat', () => {
       card.kind = run.kind ?? card.kind
       card.graph_version = run.graph_version ?? card.graph_version
       if (run.operations) {
-        mergeToolOperations(convId, run.operations)
+        mergeToolOperations(convId, run.operations, attested)
         card.operations = run.operations
         card.operations_next_cursor = run.operations_next_cursor ?? null
       }
@@ -1160,9 +1221,14 @@ export const useChatStore = defineStore('chat', () => {
 
   async function hydrateRunOperations(convId: string, runId: string): Promise<void> {
     if (!runId) return
+    // 19D fix 3: the operation-page read attests the watermark captured at
+    // its START — synchronously, before the fetch await — so an event that
+    // arrives while the page is in flight does NOT inflate what the read is
+    // allowed to suppress.
+    const attested = seenV6Sequence.value.get(convId) ?? -1
     try {
       const response = await runsApi.getOperations(runId)
-      mergeToolOperations(convId, response.data.items)
+      mergeToolOperations(convId, response.data.items, attested)
       const card = runCards.value.get(convId)
       // Historical operation reads remain useful to the conversation
       // timeline even after a newer run has replaced the pinned card.
@@ -1629,6 +1695,10 @@ export const useChatStore = defineStore('chat', () => {
     if (!pending?.conversation_id) return false
     const convId = pending.conversation_id
     isSubmitting.value = true
+    // 19D fix 3: the submission response's operation lanes attest the
+    // watermark at issue time (lower bound: the server had everything the
+    // fold had already seen when the command was issued).
+    const attested = seenV6Sequence.value.get(convId) ?? -1
     try {
       const response = await runsApi.submitTool(convId, pending.payload)
       const run = response.data
@@ -1648,7 +1718,7 @@ export const useChatStore = defineStore('chat', () => {
         operations_next_cursor: run.operations_next_cursor ?? null,
       connector_blocker: run.connector_blocker ?? null,
       })
-      mergeToolOperations(convId, run.operations ?? [])
+      mergeToolOperations(convId, run.operations ?? [], attested)
       pendingToolRequests.value.delete(requestId)
       void hydrateRunOperations(convId, run.id)
       const cursor = cursors.value.get(convId) ?? -1
@@ -1755,6 +1825,7 @@ export const useChatStore = defineStore('chat', () => {
     seenV6Sequence.value.clear()
     v6RehydratedAt.value.clear()
     v6RehydrateInFlight.value.clear()
+    v6RequestedThrough.value.clear()
   }
 
   return {
