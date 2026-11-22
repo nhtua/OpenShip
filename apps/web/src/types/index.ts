@@ -459,6 +459,11 @@ export interface TaskCardStateV2 {
   // The applied v6 RESULT the door read back (TaskDecisionResultV2): the ONLY
   // place a grant_id is ever NAMED, so grant claims quote this record.
   lastResult?: TaskDecisionResultV2 | null
+  // 19D fix 4 (Important 3): retryable UI STATE — the bounded coalescing burst
+  // ended with the highest requested moment still beyond the attested cursor,
+  // so the next qualifying event re-arms the authenticated read. Card-state
+  // display only: never serialized into any payload, never an authority.
+  decisionPendingRefresh?: boolean
 }
 
 // Every user response to a parked decision: bound to the exact request, the

@@ -329,6 +329,18 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
     cardsV2.value = map
   }
 
+  // 19D fix 4 (Important 3): retryable UI state for the v6 card — chat.ts's
+  // bounded rehydration flags it when a burst ends with the requested moment
+  // beyond the attested cursor, and clears it once a later burst covers the
+  // request. FIELD-ONLY rewrite: no sequence, binding, or authority touched;
+  // a no-op NEVER rewrites the card (viewers must not re-fire).
+  function markV6PendingRefresh(taskId: string, pending: boolean): void {
+    const card = cardsV2.value.get(taskId)
+    if (!card) return
+    if ((card.decisionPendingRefresh ?? false) === pending) return
+    writeV6Card(taskId, { ...card, decisionPendingRefresh: pending })
+  }
+
   // The snapshot stays authoritative over the v6 fold: a reload lands what
   // the records say NOW, mirroring the legacy handleSnapshot cursor rule —
   // the committed sequence cursor raises the card's bound, so an older
@@ -785,6 +797,9 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
     // The v6 submission sibling of the door above (retry identity stays the
     // caller's, D2 — this method's name shadows nothing legacy).
     submitTaskDecisionV2,
+    // 19D fix 4: the retryable UI-state marker for the bounded v6 refresh
+    // (display state only — never payload, never authority).
+    markV6PendingRefresh,
     reset,
   }
 })

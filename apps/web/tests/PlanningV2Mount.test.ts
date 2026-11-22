@@ -726,29 +726,33 @@ describe('PlanningV2Mount', () => {
     }))
   })
 
-  it('a delayed authenticated read attests its OWN start cursor, not a mid-flight event sequence', async () => {
-    // 19D fix 3 (Important 1): the read marker must be a sequence the READ
-    // ATTESTS. A read that STARTED against watermark S attests S (captured
-    // synchronously before the await) — an event arriving WHILE the read was
-    // in flight must not inflate the marker and suppress envelopes the read
-    // never included. Both directions pinned.
+  it('only a SERVER-ATTESTED cursor protects a lane — envelope above applies, below refuses', async () => {
+    // 19D fix 4 (R1): the lane marker is a coverage cursor the reading RESPONSE
+    // ATTESTS — only snapshot folds have one (their own `sequence`, pruned
+    // included). Reads that state NO coverage (operation-page/run/submission)
+    // stamp NOTHING and protect nothing by sequence arithmetic — "above the
+    // lower bound ⇒ apply" is gone everywhere; the ambiguous case settles with
+    // a bounded server re-read instead (lane below). These two directions are
+    // now pinned at TRUE server evidence.
     const chat = useChatStore()
-    const opsRead = vi.mocked(runsApi).getOperations
     chat.toolOperationsByConversation.clear()
-    // Durable state at 15 — the read's start watermark = its ATTESTED cursor.
-    chat.processDurableEvent({
-      id: 'session-delay-15',
-      conversation_id: 'delay-1',
-      run_id: SUCCESSOR_RUN,
-      sequence: 15,
-      type: 'session.updated',
-      payload: { schema_version: 2, session: undefined },
-      created_at: '2026-11-12T11:00:00Z',
-    })
+    mockConversationsApi.get.mockResolvedValue({
+      data: {
+        id: 'attest-1',
+        project_id: 'p1',
+        project_name: 'Attested lane',
+        project_archived_at: null,
+        title: 'Attested lane',
+        created_at: '2026-11-01T00:00:00Z',
+        updated_at: '2026-11-02T00:00:00Z',
+        archived_at: null,
+      },
+    } as never)
+    mockApi.get.mockResolvedValue({ data: [] } as never)
     const baseOperation: import('@/types').ToolOperationSummary = {
-      id: 'operation-delay-1',
+      id: 'operation-attest-1',
       run_id: SUCCESSOR_RUN,
-      conversation_id: 'delay-1',
+      conversation_id: 'attest-1',
       logical_call_id: 'call-1',
       capability_id: 'python_execute',
       capability_version: '1.0.0',
@@ -766,7 +770,7 @@ describe('PlanningV2Mount', () => {
     const verifiedReport: PythonReportSummaryV2 = {
       schema_version: 2,
       report_id: '99999999-9999-4999-9999-999999999999',
-      operation_id: 'operation-delay-1',
+      operation_id: 'operation-attest-1',
       status: 'succeeded',
       error_code: null,
       source_links: ['source-artifact-1'],
@@ -779,31 +783,48 @@ describe('PlanningV2Mount', () => {
       ...verifiedReport,
       verified: false,
     }
-    opsRead.mockResolvedValue({
-      data: { items: [{ ...baseOperation, python_report: verifiedReport }], next_cursor: null },
+    // A snapshot fold attests its OWN moment: the lane lands verified.
+    vi.mocked(runsApi).getSnapshot.mockResolvedValue({
+      data: {
+        conversation_id: 'attest-1',
+        sequence: 15,
+        events: [],
+        inbox: [],
+        session: null,
+        runs: [
+          {
+            id: SUCCESSOR_RUN,
+            status: 'succeeded',
+            operations: [{ ...baseOperation, python_report: verifiedReport }],
+            operations_next_cursor: null,
+          },
+        ],
+        task_summaries: {},
+        task_decisions: {},
+      } as never,
     } as never)
-    // START the authenticated read (attests 15 synchronously) WITHOUT awaiting
-    // it…
-    const pendingRead = chat.hydrateRunOperations('delay-1', SUCCESSOR_RUN)
-    // …a NEWER durable event (20) lands MID-FLIGHT. Merge-time stamping would
-    // have marked the lane 20 — suppressing the 18 envelope the read never
-    // included. The ATTESTED cursor stays 15.
+    await chat.loadConversation('attest-1')
+    const laneAfterLoad = chat.toolOperationsByConversation
+      .get('attest-1')!.get('operation-attest-1')!
+    expect(laneAfterLoad.python_report).toEqual(verifiedReport)
+    // Newer durable state — a MERGE-TIME marker would have moved to 20 and
+    // swallowed the 18 envelope below; the ATTESTED cursor stays 15.
     chat.processDurableEvent({
-      id: 'session-delay-20',
-      conversation_id: 'delay-1',
+      id: 'session-attest-20',
+      conversation_id: 'attest-1',
       run_id: SUCCESSOR_RUN,
       sequence: 20,
       type: 'session.updated',
       payload: { schema_version: 2, session: undefined },
       created_at: '2026-11-12T12:00:00Z',
     })
-    await pendingRead
-    // Direction 1: an envelope at sequence 12 <= the ATTESTED cursor is
-    // older evidence the read already covered — REFUSED even though its
-    // wall-clock moment is NEWER than the operation's own timestamps.
+    // Direction 1: an envelope at sequence 12 <= the server-ATTESTED cursor
+    // (the snapshot's OWN 15) is older evidence the fold already covered —
+    // REFUSED, even though its wall-clock moment is NEWER than the operation's
+    // own timestamps (the timestamp belt alone could not refuse it).
     chat.processDurableEvent({
-      id: 'outcome-delay-12',
-      conversation_id: 'delay-1',
+      id: 'outcome-attest-12',
+      conversation_id: 'attest-1',
       run_id: SUCCESSOR_RUN,
       sequence: 12,
       type: 'python.operation_outcome',
@@ -811,14 +832,14 @@ describe('PlanningV2Mount', () => {
       created_at: '2026-11-12T14:00:00Z',
     })
     const laneAfterOld = chat.toolOperationsByConversation
-      .get('delay-1')!.get('operation-delay-1')!
+      .get('attest-1')!.get('operation-attest-1')!
     expect(laneAfterOld.python_report).toEqual(verifiedReport)
-    // Direction 2: an envelope at sequence 18 IN (S=15, N=20] — the read
-    // never covered it — MUST still apply (a merge-time marker of 20 would
-    // have swallowed this evidence — the defect Terra named).
+    // Direction 2 (R1-a): an envelope at sequence 18 ABOVE the server-attested
+    // 15 is LEGITIMATELY newer evidence — it APPLIES. Server evidence decides
+    // (the fold attests covering through 15), never local arithmetic guessing.
     chat.processDurableEvent({
-      id: 'outcome-delay-18',
-      conversation_id: 'delay-1',
+      id: 'outcome-attest-18',
+      conversation_id: 'attest-1',
       run_id: SUCCESSOR_RUN,
       sequence: 18,
       type: 'python.operation_outcome',
@@ -826,7 +847,7 @@ describe('PlanningV2Mount', () => {
       created_at: '2026-11-12T15:00:00Z',
     })
     const laneAfterNew = chat.toolOperationsByConversation
-      .get('delay-1')!.get('operation-delay-1')!
+      .get('attest-1')!.get('operation-attest-1')!
     expect(laneAfterNew.python_report).toEqual(laterReport)
   })
 
@@ -1041,6 +1062,349 @@ describe('PlanningV2Mount', () => {
       request_id: fNew,
       task_id: fTask,
       session_id: fSession,
+    }))
+  })
+
+  it('an ambiguous delayed envelope settles at the bounded server re-read, never by inference', async () => {
+    // 19D fix 4 (R1, case c): the lane's report came from an operation-page
+    // read that states NO coverage cursor. An envelope ABOVE the read's LOWER
+    // bound is not proven to postdate the read — its commit may precede the
+    // read while its delivery lagged — so it MUST NOT downgrade the read's
+    // report by sequence inference. Authority: PRESERVE the read, and resolve
+    // AT THE SERVER with ONE bounded authenticated re-read through the
+    // maintained operation-projection door (the response starts at or after
+    // this envelope's delivery, so the freshest SERVER read wins).
+    const chat = useChatStore()
+    chat.toolOperationsByConversation.clear()
+    const opsRead = vi.mocked(runsApi).getOperations
+    const baseOperation: import('@/types').ToolOperationSummary = {
+      id: 'operation-ambig-1',
+      run_id: SUCCESSOR_RUN,
+      conversation_id: 'ambig-1',
+      logical_call_id: 'call-1',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'a'.repeat(64),
+      status: 'succeeded',
+      error_code: null,
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-12T09:00:00Z',
+      updated_at: '2026-11-12T09:00:00Z',
+      finished_at: '2026-11-12T10:00:00Z',
+    }
+    const readReport: PythonReportSummaryV2 = {
+      schema_version: 2,
+      report_id: 'a1a1a1a1-a1a1-4a1a-a1a1-a1a1a1a1a1a1',
+      operation_id: 'operation-ambig-1',
+      status: 'succeeded',
+      error_code: null,
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified: false,
+      completion_observed: true,
+      exit_code: 0,
+    }
+    const envelopeReport: PythonReportSummaryV2 = {
+      ...readReport,
+      report_id: 'b2b2b2b2-b2b2-4b2b-b2b2-b2b2b2b2b2b2',
+      exit_code: 2,
+    }
+    const serverSettled: PythonReportSummaryV2 = {
+      ...readReport,
+      report_id: 'c3c3c3c3-c3c3-4c3c-c3c3-c3c3c3c3c3c3',
+      verified: true,
+    }
+    opsRead.mockResolvedValue({
+      data: { items: [{ ...baseOperation, python_report: readReport }], next_cursor: null },
+    } as never)
+    await chat.hydrateRunOperations('ambig-1', SUCCESSOR_RUN)
+    const laneAfterRead = chat.toolOperationsByConversation
+      .get('ambig-1')!.get('operation-ambig-1')!
+    expect(laneAfterRead.python_report).toEqual(readReport)
+    const opsCallsAfterRead = opsRead.mock.calls.length
+    // The NEXT authenticated projection the server holds (delivery of a
+    // verification advance — timestamps do not move, projections.py:364-368).
+    opsRead.mockResolvedValue({
+      data: { items: [{ ...baseOperation, python_report: serverSettled }], next_cursor: null },
+    } as never)
+    // The AMBIGUOUS delayed envelope (sequence above the read's lower bound,
+    // commit could precede the read): the read is PRESERVED — never
+    // overwritten by inference — and exactly ONE bounded re-read starts.
+    chat.processDurableEvent({
+      id: 'outcome-ambig-17',
+      conversation_id: 'ambig-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 17,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: envelopeReport },
+      created_at: '2026-11-12T14:00:00Z',
+    })
+    const laneAfterEnvelope = chat.toolOperationsByConversation
+      .get('ambig-1')!.get('operation-ambig-1')!
+    expect(laneAfterEnvelope.python_report).toEqual(readReport)
+    expect(opsRead.mock.calls.length).toBe(opsCallsAfterRead + 1)
+    // A SECOND ambiguous envelope while the re-read is pending: still bounded
+    // (no storm), still preserved.
+    chat.processDurableEvent({
+      id: 'outcome-ambig-19',
+      conversation_id: 'ambig-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 19,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: envelopeReport },
+      created_at: '2026-11-12T14:30:00Z',
+    })
+    expect(opsRead.mock.calls.length).toBe(opsCallsAfterRead + 1)
+    // The SERVER settles: the re-read's response — at the read's authority —
+    // is the final lane; NEVER either envelope's projection (no inference
+    // downgrade), asserted as server-read evidence.
+    await vi.waitFor(
+      () => {
+        const lane = chat.toolOperationsByConversation.get('ambig-1')!.get('operation-ambig-1')!
+        expect(lane.python_report).toEqual(serverSettled)
+      },
+      { timeout: wait },
+    )
+    const laneFinal = chat.toolOperationsByConversation
+      .get('ambig-1')!.get('operation-ambig-1')!
+    expect(laneFinal.python_report).toEqual(serverSettled)
+    expect((laneFinal.python_report as PythonReportSummaryV2).verified).toBe(true)
+  })
+
+  it('a delayed read never installs over an outcome envelope folded during its flight', async () => {
+    // 19D fix 4 (Important 2 — the ACTUAL ordering Terra named): the outcome
+    // envelope arrives AFTER the read started but BEFORE the delayed response
+    // lands; operation `updated_at` is unchanged. The older response must NOT
+    // silently replace the fresher envelope authority — the read reconciles.
+    const chat = useChatStore()
+    chat.toolOperationsByConversation.clear()
+    const opsRead = vi.mocked(runsApi).getOperations
+    const baseOperation: import('@/types').ToolOperationSummary = {
+      id: 'operation-flight-1',
+      run_id: SUCCESSOR_RUN,
+      conversation_id: 'flight-1',
+      logical_call_id: 'call-1',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'a'.repeat(64),
+      status: 'succeeded',
+      error_code: null,
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-12T09:00:00Z',
+      updated_at: '2026-11-12T09:00:00Z',
+      finished_at: '2026-11-12T10:00:00Z',
+    }
+    const readReport: PythonReportSummaryV2 = {
+      schema_version: 2,
+      report_id: 'd4d4d4d4-d4d4-4d4d-d4d4-d4d4d4d4d4d4',
+      operation_id: 'operation-flight-1',
+      status: 'succeeded',
+      error_code: null,
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified: false,
+      completion_observed: true,
+      exit_code: 0,
+    }
+    const envelopeReport: PythonReportSummaryV2 = {
+      ...readReport,
+      report_id: 'e5e5e5e5-e5e5-4e5e-e5e5-e5e5e5e5e5e5',
+      completion_observed: true,
+    }
+    const laterEnvelopeReport: PythonReportSummaryV2 = {
+      ...envelopeReport,
+      report_id: 'f6f6f6f6-f6f6-4f6f-f6f6-f6f6f6f6f6f6',
+    }
+    // Landing WITHOUT a report…
+    opsRead.mockResolvedValue({ data: { items: [baseOperation], next_cursor: null } } as never)
+    await chat.hydrateRunOperations('flight-1', SUCCESSOR_RUN)
+    // …then START a read that will land an OLDER projection — its start
+    // boundary is captured synchronously, BEFORE the envelope below arrives.
+    opsRead.mockResolvedValue({
+      data: { items: [{ ...baseOperation, python_report: readReport }], next_cursor: null },
+    } as never)
+    const delayedRead = chat.hydrateRunOperations('flight-1', SUCCESSOR_RUN)
+    // The outcome envelope folds WHILE the read is in flight — it applies
+    // (fresher authority: the lane has no report to protect)…
+    chat.processDurableEvent({
+      id: 'outcome-flight-22',
+      conversation_id: 'flight-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 22,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: envelopeReport },
+      created_at: '2026-11-12T10:30:00Z',
+    })
+    const laneMid = chat.toolOperationsByConversation
+      .get('flight-1')!.get('operation-flight-1')!
+    expect(laneMid.python_report).toEqual(envelopeReport)
+    // …the DELAYED read lands now — the OLD projection is NOT installed over
+    // the newer envelope authority (reconciled by durable sequence).
+    await delayedRead
+    const laneAfter = chat.toolOperationsByConversation
+      .get('flight-1')!.get('operation-flight-1')!
+    expect(laneAfter.python_report).toEqual(envelopeReport)
+    expect(laneAfter.updated_at).toBe('2026-11-12T09:00:00Z')
+    // The reconciled authority still accepts genuinely newer envelopes — the
+    // fold's own sequence bound (25 > 22) and the timestamp belt say yes.
+    chat.processDurableEvent({
+      id: 'outcome-flight-25',
+      conversation_id: 'flight-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 25,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: laterEnvelopeReport },
+      created_at: '2026-11-12T10:45:00Z',
+    })
+    const laneFinal = chat.toolOperationsByConversation
+      .get('flight-1')!.get('operation-flight-1')!
+    expect(laneFinal.python_report).toEqual(laterEnvelopeReport)
+  })
+
+  it('a bounded burst that cannot cover the request re-arms and surfaces a retryable state', async () => {
+    // 19D fix 4 (Important 3): BOUND EXHAUSTION — THREE successive lagging
+    // snapshot responses exhaust the bounded follow-ups while event 23's
+    // decision is still requested. The requested moment is NEVER marked
+    // covered: a pending retry re-arms a LATER replayed event even at a
+    // sequence <= the last attested, the card shows a retryable UI state
+    // (display only — no new authority), and NOTHING rewinds or invents.
+    const chat = useChatStore()
+    const store = useTaskProgressStore()
+    const eTask = 'e7e7e7e7-e7e7-4e7e-e7e7-e7e7e7e7e7e7'
+    const eOrigin = '1a1a1a1a-1a1a-4a1a-1a1a-1a1a1a1a1a1a'
+    const eRun = '2b2b2b2b-2b2b-4b2b-2b2b-2b2b2b2b2b2b'
+    const eOld = '3c3c3c3c-3c3c-4c3c-3c3c-3c3c3c3c3c3c'
+    const eNew = '4d4d4d4d-4d4d-4d4d-4d4d-4d4d4d4d4d4d'
+    const eSession = '5e5e5e5e-5e5e-45e5-5e5e-5e5e5e5e5e5e'
+    const eSummary = (pending: string | null) => ({
+      ...v6Summary(),
+      task_id: eTask,
+      origin_run_id: eOrigin,
+      current_run_id: eRun,
+      pending_decision_id: pending,
+    })
+    const eBinding = (requestId: string) => ({
+      ...decisionBinding(),
+      request: {
+        ...decisionBinding().request,
+        request_id: requestId,
+        task_id: eTask,
+        origin_run_id: eOrigin,
+      },
+      session_id: eSession,
+    })
+    const snap = vi.mocked(runsApi).getSnapshot
+    snap.mockReset()
+    let exhaustFetches = 0
+    snap.mockImplementation((async (conversation: string) => {
+      exhaustFetches += 1
+      // THREE successive LAGGING responses (20, 21, 22): the server never
+      // catches up to the requested moment (23) inside the burst's bounds.
+      const captured = exhaustFetches <= 3 ? 19 + exhaustFetches : 23
+      return {
+        data: {
+          conversation_id: conversation,
+          sequence: captured,
+          events: [],
+          session: null,
+          inbox: [],
+          task_summaries: { [eTask]: eSummary(captured >= 23 ? eNew : eOld) },
+          task_decisions: captured >= 23 ? { [eTask]: eBinding(eNew) } : {},
+        } as never,
+      } as never
+    }) as never)
+    // Events 20-23 land synchronously: ONE burst owner, three coalesced.
+    chat.processDurableEvent({
+      id: 'exhaust-20',
+      conversation_id: 'exhaust-1',
+      run_id: eRun,
+      sequence: 20,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: eSummary(eOld) },
+      created_at: '2026-11-12T10:00:00Z',
+    })
+    chat.processDurableEvent({
+      id: 'exhaust-21',
+      conversation_id: 'exhaust-1',
+      run_id: eRun,
+      sequence: 21,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: eSummary(eOld) },
+      created_at: '2026-11-12T10:00:30Z',
+    })
+    chat.processDurableEvent({
+      id: 'exhaust-22',
+      conversation_id: 'exhaust-1',
+      run_id: eRun,
+      sequence: 22,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: eSummary(eOld) },
+      created_at: '2026-11-12T10:01:00Z',
+    })
+    chat.processDurableEvent({
+      id: 'exhaust-23',
+      conversation_id: 'exhaust-1',
+      run_id: eRun,
+      sequence: 23,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: eSummary(eNew) },
+      created_at: '2026-11-12T10:01:30Z',
+    })
+    // One burst fetch while the events fold; the card reaches 23 unbound.
+    expect(snap.mock.calls).toHaveLength(1)
+    const cardEarly = store.cardsV2.get(eTask)!
+    expect(cardEarly.sequence).toBe(23)
+    expect(cardEarly.decisionBinding).toBeNull()
+    // Exhaustion is VISIBLE: bounded (1 + 2 follow-ups), retry pending,
+    // retryable UI state on the card, and NO binding invented.
+    await vi.waitFor(
+      () => {
+        expect(store.cardsV2.get(eTask)!.decisionPendingRefresh).toBe(true)
+      },
+      { timeout: wait },
+    )
+    expect(exhaustFetches).toBe(3)
+    const cardMid = store.cardsV2.get(eTask)!
+    expect(cardMid.decisionBinding).toBeNull()
+    expect(cardMid.sequence).toBe(23)
+    expect(cardMid.progress.pending_decision_id).toBe(eNew)
+    // RE-ARM: a replayed qualifying event BELOW the last attested cursor
+    // (21 <= 22) — without the pending retry it would never re-fire —
+    // triggers the authenticated read again.
+    chat.processDurableEvent({
+      id: 'exhaust-21b',
+      conversation_id: 'exhaust-1',
+      run_id: eRun,
+      sequence: 21,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: eSummary(eNew) },
+      created_at: '2026-11-12T10:02:00Z',
+    })
+    await vi.waitFor(
+      () => {
+        expect(store.cardsV2.get(eTask)!.decisionBinding).toEqual(eBinding(eNew))
+      },
+      { timeout: wait },
+    )
+    // Bounded still: exactly ONE fetch for the retry burst — four total.
+    expect(exhaustFetches).toBe(4)
+    const card = store.cardsV2.get(eTask)!
+    // The retry cleared once the request was covered…
+    expect(card.decisionPendingRefresh).toBe(false)
+    // …and NOTHING was rewound or invented by the lagging folds.
+    expect(card.sequence).toBe(23)
+    expect(card.progress.pending_decision_id).toBe(eNew)
+    const command = store.v6CommandFor(eTask, 'continue_execution', null)
+    expect(command).toEqual(expect.objectContaining({
+      request_id: eNew,
+      task_id: eTask,
+      session_id: eSession,
     }))
   })
 

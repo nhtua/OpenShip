@@ -140,6 +140,10 @@ const v6CycleLabel = computed(() => {
   return `cycle ${summary.cycle_count}`
 })
 const v6Waiting = computed(() => v6Progress.value?.pending_decision_id ?? null)
+// 19D fix 4 (Important 3): the bounded authenticated refresh could not cover
+// the requested moment — an EXPLICIT retryable state, so the reader never
+// faces a silently stuck card. Display of card state only; no authority.
+const v6RefreshPending = computed(() => props.v6?.decisionPendingRefresh === true)
 // P3 (19D fix 1, ruling 6a — neutral): a result's `grant_id` confirms ONLY
 // that THIS applied result carried a grant. The public result field does not
 // distinguish a continuation grant from a repair-cycle grant (the backend mints
@@ -176,6 +180,9 @@ function v6UnusableReason(): string {
   if (props.v6?.submitting) return 'this choice is already being sent'
   const card = props.v6
   if (!card) return ''
+  // 19D fix 4 (Important 3): the retryable state owns its own wording — the
+  // card says the authenticated refresh is pending, not "no binding" silence.
+  if (card.decisionPendingRefresh) return 'authenticated refresh pending · the next event retries it'
   // A settled card has NOTHING to answer: the applied result stays shown
   // (19D fix 1, finding 6b keeps the result surface mounted), and the
   // controls say why nothing can be sent.
@@ -368,6 +375,7 @@ function chooseV6(action: string, answer: string | null = null) {
     <p data-testid="task-decision-v6-attempt" class="text-xs text-muted-foreground">{{ v6AttemptLabel }}</p>
     <p data-testid="task-decision-v6-cycle" class="text-xs text-muted-foreground">{{ v6CycleLabel }}</p>
     <p v-if="v6Waiting" data-testid="task-decision-v6-waiting" class="text-xs text-muted-foreground">Waiting for you · open request {{ v6Waiting }}</p>
+    <p v-if="v6RefreshPending" data-testid="task-decision-v6-refresh" role="status" class="text-xs text-muted-foreground">Refresh pending · the next durable event retries the authenticated read</p>
 
     <!-- 19D fix 1 (6a): the grant claim is the applied result's own — the
          wording names NO kind, because the public result field does not
