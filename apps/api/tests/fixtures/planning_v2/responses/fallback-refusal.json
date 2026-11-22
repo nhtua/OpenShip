@@ -1,0 +1,11 @@
+[
+  {
+    "answer": {"text": "guarded answer"}
+  },
+  {
+    "answer": {"raises": "rate_limited"}
+  },
+  {
+    "answer": {"text": "recovered after the transient failure"}
+  }
+]

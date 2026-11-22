@@ -1,4 +1,5 @@
-"""Task 19A - lane selection guards and the owned-schema isolation proof.
+"""Task 19A/19E - lane selection guards, owned-schema isolation and the
+credential-free model-transport isolation proof (P17).
 
 Credential-free cases run in every default lane and prove:
 
@@ -23,6 +24,7 @@ one scope cannot disturb the other's survivors.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -37,8 +39,17 @@ from sqlalchemy import create_engine, text
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.engine import make_url
 
+from src.openship.providers.contracts import RunLimits, RunModelConfig
+from src.openship.providers.control import InvocationControl
+from src.openship.providers.errors import ProviderError
+from src.openship.providers.runner import run_model_turn
 from src.openship.runs.checkpoints import setup_checkpointer
 from tests.fixtures.planning_v2 import pg_scope as pg_scope_module
+from tests.fixtures.planning_v2.model_transport import (
+    StrictScriptTransport,
+    install_static_model,
+    load_script,
+)
 from tests.fixtures.planning_v2.pg_scope import (
     PG_LANE_SELECTOR,
     TEST_DATABASE,
@@ -433,3 +444,173 @@ def test_application_migration_and_saver_share_owned_test_schema(two_pg_scopes):
             == 0
         )  # the application session factory shares the schema
     first.close()
+
+
+# --- Task 19E: credential-free model-transport guards (P17) -----------------
+# Every Task 19 lane rejects real model transport and fallback even when a
+# credential/endpoint sentinel is present. The static transport only ever
+# answers from local pre-generated scenario scripts.
+
+#: A credential-free sentinel endpoint. Not a real deployment: live model
+#: qualification happens only in Task 20.  # rayloc:ignore
+SENTINEL_MODEL_ENDPOINT = "https://model-sentinel.test/v1"
+SENTINEL_CREDENTIAL_REF = "SENTINEL_TASK19_KEY"
+
+
+def _sdk_stream_chunks(stream):
+    """Drain one SDK-shaped stream into its chunks."""
+
+    async def _read() -> list:
+        return [chunk async for chunk in stream]
+
+    return asyncio.run(_read())
+
+
+def _sentinel_model_request():
+    """One text request the guard runner asks the scripted transport with."""
+    from src.openship.providers.contracts import ChatMessage, ModelRequest
+
+    return ModelRequest(
+        messages=(ChatMessage(role="user", content="sentinel turn"),),
+        max_output_tokens=32,
+    )
+
+
+def test_static_transport_refuses_unexpected_or_exhausted_script(tmp_path):
+    """Script exhaustion and unexpected requests fail locally, never repeat."""
+    script = load_script("transport-guards")
+    transport = StrictScriptTransport(script, record_path=tmp_path / "calls.jsonl")
+
+    first = _sdk_stream_chunks(
+        asyncio.run(transport.create(messages=[{"role": "user", "content": "guard answer"}]))
+    )
+    assert transport.requests == 1
+    assert len(first) == 1
+
+    # An unexpected request never consumes a scripted response: the next
+    # expected request still gets its own scripted answer.
+    with pytest.raises(AssertionError) as refused:
+        asyncio.run(transport.create(messages=[{"role": "user", "content": "wrong stage"}]))
+    assert "expects" in str(refused.value)
+    assert transport.requests == 2
+
+    second = _sdk_stream_chunks(
+        asyncio.run(transport.create(messages=[{"role": "user", "content": "guard retry"}]))
+    )
+    assert transport.requests == 3
+    assert len(second) == 1
+
+    # Exhaustion never repeats the last response: the script ends here.
+    with pytest.raises(AssertionError) as exhausted:
+        asyncio.run(transport.create(messages=[{"role": "user", "content": "one too many"}]))
+    assert transport.requests == 4
+    assert "exhausted" in str(exhausted.value)
+
+    seen = transport.seen
+    assert len(seen) == 4
+    log_lines = (tmp_path / "calls.jsonl").read_text().splitlines()
+    assert len(log_lines) == 4  # bounded call metadata only, never raw bodies
+    for line in log_lines:
+        assert len(line) < 400
+
+
+def test_selected_service_model_cannot_fall_back_to_real_provider(monkeypatch):
+    """Credentials present never authorize real transport: zero real-SDK calls
+    on normal, retry, missing-response and restart paths."""
+    real_sdk_calls: list = []
+
+    def poison_real_factory(*args, **kwargs):
+        real_sdk_calls.append("built")
+        raise AssertionError("the real model SDK client must never be built in Task 19")
+
+    monkeypatch.setattr("src.openship.providers.openai.AsyncOpenAI", poison_real_factory)
+    monkeypatch.setattr(
+        "src.openship.providers.credentials.credential_value",
+        lambda name: "sentinel-binding-present" if name == SENTINEL_CREDENTIAL_REF else None,
+    )
+    from tests.conftest import configure_profiles, profile_spec
+    from tests.providers.conftest import FakeRecorder, qualified_profile
+
+    configure_profiles(
+        monkeypatch,
+        [
+            profile_spec(
+                "fixture-profile",
+                endpoint=SENTINEL_MODEL_ENDPOINT,
+                credential_ref=SENTINEL_CREDENTIAL_REF,
+            )
+        ],
+        "fixture-profile",
+    )
+    profile = qualified_profile(
+        adapter="openai",
+        endpoint=SENTINEL_MODEL_ENDPOINT,
+        credential_ref=SENTINEL_CREDENTIAL_REF,
+    )
+    config = RunModelConfig(
+        schema_version=1,
+        primary=profile,
+        limits=RunLimits(max_attempts=3, max_output_tokens=64),
+        binding_origin="submission",
+    )
+    transport = StrictScriptTransport(load_script("fallback-refusal"))
+    install_static_model(monkeypatch, transport)
+
+    recorder = FakeRecorder()
+    normal = asyncio.run(
+        run_model_turn(
+            _sentinel_model_request(),
+            config,
+            InvocationControl(deadline=5.0, clock=lambda: 0.0, stop=lambda: False),
+            recorder,
+        )
+    )
+    assert normal.text == "guarded answer"
+    assert transport.requests == 1
+
+    retry = asyncio.run(
+        run_model_turn(
+            _sentinel_model_request(),
+            config,
+            InvocationControl(deadline=30.0, clock=lambda: 0.0, stop=lambda: False),
+            recorder,
+            sleeper=lambda _delay: asyncio.sleep(0),
+        )
+    )
+    assert retry.text == "recovered after the transient failure"
+    assert transport.requests == 3  # the transient failure retried through the script
+    assert recorder.finished[1:3] == [
+        {"outcome": "failed", "error_code": "rate_limited", "usage": None},
+        {"outcome": "succeeded", "error_code": None, "usage": None},
+    ]
+
+    # A missing scripted response surfaces as the maintained runner's own
+    # refusal, whose cause is the transport's bounded assertion - never a
+    # real SDK client and no fallback retry on this hard edge.
+    with pytest.raises(ProviderError) as missing:
+        asyncio.run(
+            run_model_turn(
+                _sentinel_model_request(),
+                config,
+                InvocationControl(deadline=5.0, clock=lambda: 0.0, stop=lambda: False),
+                recorder,
+            )
+        )
+    assert missing.value.code == "invalid_response"
+    assert "exhausted" in str(missing.value.cause), (
+        "the transport's own bounded exhaustion refusal is the cause"
+    )
+
+    # The restart path is another scripted boundary: the exhausted script
+    # refuses again, and the poison factory never ran on any path.
+    with pytest.raises(ProviderError) as restart_refused:
+        asyncio.run(
+            run_model_turn(
+                _sentinel_model_request(),
+                config,
+                InvocationControl(deadline=5.0, clock=lambda: 0.0, stop=lambda: False),
+                recorder,
+            )
+        )
+    assert "exhausted" in str(restart_refused.value.cause)
+    assert real_sdk_calls == []  # zero real-SDK factory calls, every path

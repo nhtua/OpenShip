@@ -1,0 +1,17 @@
+[
+  {
+    "expects": {"tool_choice": "auto", "tools_include": ["python_execute"]},
+    "answer": {
+      "tool_call": {
+        "id": "call-analyze-1",
+        "name": "python_execute",
+        "arguments": {
+          "source": "import csv, json, os\nrows = list(csv.DictReader(open(os.environ['OPENSHIP_INPUT_DIR'] + '/observations.csv')))\nmean = sum(float(r['temperature']) for r in rows) / len(rows)\njson.dump({'mean': mean}, open(os.environ['OPENSHIP_OUTPUT_DIR'] + '/averages.json', 'w'))\nopen(os.environ['OPENSHIP_OUTPUT_DIR'] + '/chart.png', 'wb').write(bytes(range(64)))\n",
+          "input_ids": {},
+          "parameters": {},
+          "output_media": {"averages.json": "application/json", "chart.png": "image/png"}
+        }
+      }
+    }
+  }
+]
