@@ -833,19 +833,25 @@ class PlanningJourney:
         return str(turn.text)
 
     def confirm_plan_through_decision(self, message_id) -> None:
-        """Consume the parked plan confirmation with the authority of a USER turn.
+        """Apply a decision from FIXTURE-CONSTRUCTED COMMAND INPUT for a user turn.
 
-        The command is built from a real ``Message(role="user")`` the durable
-        conversation holds, end to end: its typed text maps by EXACT match onto
-        the door's action vocabulary (``yes``→``confirm``, ``no``→``reject``,
-        anything else refused - never defaulted), and the command's
-        ``client_request_id`` is that turn's OWN inbox request, so the durable
-        decision command cites the request the user's turn carries - never a
-        model leg's. ``apply_decision`` validates the human authority itself
-        (``get_owned_conversation_scope`` for ``principal_id``, and the decision
-        row's ``actor_id`` plus the task's ``initiator_id`` must be that same
-        user) before it writes anything. A model-shaped answer never reaches the
-        door: the lane refuses it before the door is even opened.
+        FIXTURE-CONSTRUCTED, not a live-client transport: this fixture AUTHORS
+        the user-role ``Message`` and its inbox request itself and hands
+        ``apply_decision`` a bound command for the authenticated principal. What
+        the tests prove is the PRODUCT DOOR's checks on that supplied input:
+        ``get_owned_conversation_scope(owner_id=principal_id, ..., for_update=True)``
+        validates the principal, the decision row's ``actor_id`` and the task's
+        ``initiator_id`` must both be that user, and the command must bind the
+        durable request row (``client_request_id``, ``plan_revision``,
+        ``expected_digest``, whitelisted action). What is NOT proven and stays
+        OPEN with an owner: a real client transporting a bound approval and any
+        PRODUCT conversion of plain chat text into a decision command (owners
+        19G authenticated transport / 19H; the 19E live-client approval leg stays
+        OPEN). The exact-match map (``yes``→``confirm``, ``no``→``reject``,
+        anything else refused - never defaulted) and the model-answer refusal are
+        TEST-SIDE rules of this fixture - the door itself does not judge who
+        authored a ``Message`` - and the tests' spy pins show the door is never
+        even invoked on those refusal paths.
         """
         from datetime import UTC, datetime
 
@@ -876,7 +882,8 @@ class PlanningJourney:
                     "has no client request of its own to cite"
                 )
             requests = db.query(ConversationInboxEntry).filter_by(
-                message_id=message_id
+                conversation_id=self.lane["conversation_id"],
+                message_id=message_id,
             ).all()
             if len(requests) != 1:
                 raise _ModelAnswerNotHumanAuthority(

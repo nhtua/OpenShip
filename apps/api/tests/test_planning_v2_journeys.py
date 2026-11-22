@@ -120,16 +120,21 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
     """One connected credential-free journey: discuss -> FIFO clarify refusal
     while the execution owns the session (observed before/after, never a
     self-comparison) -> the MAINTAINED gate node parks the plan (park_task_wait
-    writes the durable request) -> the plan approval carries HUMAN authority end
-    to end: a model-shaped answer offered as authorization is REFUSED (no user
-    turn, no client request of its own) and a user turn whose text is not one of
-    the two exact decision words is refused too (never defaulted) -> the
-    approved row travels from a USER-authored ``Message(role=\"user\")`` whose
-    typed ``yes`` maps by exact match onto the door's confirm action, whose own
-    inbox ``client_request_id`` the command carries and the durable command row
-    cites -> ``apply_decision`` (the maintained plan-approval door) validates
-    that user authority itself (``get_owned_conversation_scope`` for
-    ``principal_id``, the decision row's actor) -> the APPROVED plan row is the
+    writes the durable request) -> the plan approval arrives as FIXTURE-CONSTRUCTED
+    COMMAND INPUT: this fixture authors the user-role turn and its inbox request
+    itself and hands the door a bound command for the authenticated principal -
+    a model-shaped answer offered as authorization is REFUSED by a TEST-SIDE
+    guard (the spy below counts ZERO invocations of the real door on both
+    refusal paths) and a user turn off the exact vocabulary is refused too
+    (never defaulted) -> what is pinned is the door's OWN authority/binding
+    checks on that SUPPLIED principal: ``get_owned_conversation_scope`` for
+    ``principal_id``, the decision's ``actor_id`` and the task's ``initiator_id``
+    both being that user, the turn's own ``client_request_id`` and the durable
+    command row citing it, plus the plan revision/digest binding (the door
+    validates the supplied principal and binding, NOT who authored a ``Message``
+    - a live-client transport of a bound approval and any product conversion of
+    plain chat text into a decision command stay OPEN, owners 19G/19H, the 19E
+    live-client approval leg stays OPEN) -> the APPROVED plan row is the
     executed row (decision-row kind/revision/digest/actor plus the executed
     attempt's ``plan_revision``) -> a real maintained KeyError publication whose
     attempt cites its own published report row -> fresh diagnosis and an
@@ -218,6 +223,24 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
         )
     assert parked_binding[3] == "plan_confirmation"
 
+    # Y3 spy: a recording wrapper that DELEGATES to the real product door and
+    # changes no behavior (no exception-class rebinding). It proves the
+    # fixture-side refusals never even reach the door - the guard-before-door is
+    # visible at the door itself, not just asserted - while the real approval
+    # below still runs through the same door exactly once.
+    from src.openship.runs.tasks.decisions import apply_decision as _real_apply_decision
+
+    apply_decision_calls: list = []
+
+    def _spy_apply_decision(*args, **kwargs):
+        apply_decision_calls.append(kwargs.get("principal_id"))
+        return _real_apply_decision(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "src.openship.runs.tasks.decisions.apply_decision",
+        _spy_apply_decision,
+    )
+
     with TestSessionLocal() as db:
         model_row = Message(
             conversation_id=journey.conversation_id,
@@ -238,6 +261,10 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
     assert "no client request of its own" in str(model_as_authority.value), (
         "and the refusal names why: the model leg carries no user request the "
         "command could cite"
+    )
+    assert apply_decision_calls == [], (
+        "the spy counts ZERO invocations of the real door on this refusal path: "
+        "the fixture-side guard refused BEFORE the door was even opened"
     )
     with TestSessionLocal() as db:
         assert db.get(TaskDecisionRecord, parked_row_id).state == "open", (
@@ -280,6 +307,10 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
         "the lane states the rule it refused: only an exact typed word carries "
         "human authority"
     )
+    assert apply_decision_calls == [], (
+        "and still zero after the off-vocabulary turn: the door is never opened "
+        "on either fixture-side refusal path"
+    )
     with TestSessionLocal() as db:
         assert db.get(TaskDecisionRecord, parked_row_id).state == "open", (
             "the off-vocabulary turn confirmed nothing"
@@ -320,6 +351,10 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
         )
         db.commit()
     journey.confirm_plan_through_decision(approval_turn_id)
+    assert len(apply_decision_calls) == 1 and apply_decision_calls[0] == journey.user_id, (
+        "exactly ONE delegation through the recording spy to the real door, for "
+        "the authenticated principal: the wrapper changed no behavior"
+    )
     with TestSessionLocal() as db:
         decision_row = (
             db.query(TaskDecisionRecord)
@@ -376,6 +411,12 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
     assert task_row.current_revision == plan_row.revision == decision_row.plan_revision, (
         "the row the approval confirmed is the current row the machinery "
         "executes, pinned through the decision binding"
+    )
+    assert task_row.initiator_id == decision_row.actor_id == journey.user_id, (
+        "the door's own authority comparison pinned at the durable level: the "
+        "decision's actor is the task's initiator (decisions.py refuses at "
+        "``task.initiator_id != principal_id`` otherwise) and both are the "
+        "supplied principal"
     )
     assert [step.id for step in saved_plan.steps] == ["read", "analyze"], (
         "the approved row names the committed read as the consuming step's input origin"
@@ -576,18 +617,29 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
     }, "the task ledger pays three step charges; the chat leg is a conversation turn, not a step charge"
 
 
-def _companion_legs(journey, claim_tag: str, artifact_ids: tuple[str, ...] = ()):
+def _companion_legs(
+    journey,
+    claim_tag: str,
+    artifact_ids: tuple[str, ...] = (),
+    *,
+    observed_failure: dict,
+):
     """Door COMPOSITION for the follow-up half, not a connected continuation.
 
     The prior task never reached its own END (the v6 verify gate stays OPEN on
-    this lane), so the prior run is closed through the finalization door with
-    the refusal the lane actually observed - never a fabricated success. The
-    follow-up is then admitted through the maintained session door, whose own
-    inbox-request selection pins the published chart into the follow-up run's
-    snapshot, and takes its lease from the maintained v6 acquisition door
-    (``claim_run``). No fixture writes a run status, lease, fence or execution
-    snapshot. The product driving run A to its own END, and the grant-bearing
-    post-END continuation, stay OPEN with owner 19E-PG.
+    this lane), so the prior run is closed through the finalization door UNDER
+    THE FAILURE THE CALLING TEST OBSERVED: ``observed_failure`` is built by the
+    caller from the maintained verify edge's refusal captured immediately
+    before this call, and the closed row below must cite EXACTLY that captured
+    cause - the helper supplies NO cause of its own (a cause the caller had not
+    observed would have to be labeled SYNTHETIC SETUP, never the observed-cause
+    wording used here). The follow-up is then admitted through the maintained
+    session door - whose inbox selection is pinned below to the lane's OWN
+    conversation, so no cross-thread entry reaches the door - and takes its
+    lease from the maintained v6 acquisition door (``claim_run``). No fixture
+    writes a run status, lease, fence or execution snapshot. The product
+    driving run A to its own END, and the grant-bearing post-END continuation,
+    stay OPEN with owner 19E-PG.
     """
     from src.openship.runs.queue import claim_run, finalize
 
@@ -596,17 +648,19 @@ def _companion_legs(journey, claim_tag: str, artifact_ids: tuple[str, ...] = ())
         db.commit()
     with TestSessionLocal() as db:
         assert (
-            finalize(
-                db,
-                journey.run_id,
-                journey.claim.fence,
-                {"status": "failed", "error_code": "plan_invalid"},
-            )
+            finalize(db, journey.run_id, journey.claim.fence, observed_failure)
         ), "the maintained finalization door closes the run the lane left"
         closed_a = db.get(Run, journey.run_id)
-        assert closed_a.status == "failed" and closed_a.error_code == "plan_invalid", (
-            "the composition closes under the lane's own verify refusal: an "
-            "unfinished task is never finalized as a success"
+        assert (closed_a.status, closed_a.error_code) == (
+            observed_failure["status"],
+            observed_failure["error_code"],
+        ), (
+            "the finalized outcome cites EXACTLY the refusal the caller captured "
+            "before this call: no unobserved cause is dressed as a product-observed "
+            "one, and an unfinished task is never finalized as a success"
+        )
+        assert observed_failure["status"] == "failed", (
+            "the caller's captured refusal is a refusal, not a success being closed under"
         )
         release_session_owner(db, owner=owner_a, disposition="idle")
         db.commit()
@@ -638,6 +692,13 @@ def _companion_legs(journey, claim_tag: str, artifact_ids: tuple[str, ...] = ())
             )
         )
         db.flush()
+        selected = db.query(ConversationInboxEntry).filter_by(message_id=second.id).all()
+        assert len(selected) == 1 and str(selected[0].conversation_id) == str(
+            journey.conversation_id
+        ), (
+            "the inbox entry the admission door selects for this turn belongs to "
+            "the lane's OWN conversation: no cross-thread entry reaches the door"
+        )
         run_b = admit_session_input(
             db,
             user_id=journey.user_id,
@@ -700,7 +761,22 @@ def test_two_tasks_share_context_not_authority(monkeypatch, tmp_path):
         session = db.get(ConversationSession, journey.session_id)
         assert session.conversation_id == journey.conversation_id
 
-    run_b, claim_b = _companion_legs(journey, "companion")
+    # OBSERVE the refusal the lane actually hit BEFORE closing: the maintained
+    # v6 verify edge refuses the schema-1 stored plan with its OWN code, and
+    # the finalization below must cite exactly this captured refusal. The
+    # helper never supplies a cause of its own - an unobserved cause would have
+    # to be labeled SYNTHETIC SETUP, which this caller no longer needs.
+    with pytest.raises(VerificationError) as observed_verify, TestSessionLocal() as db:
+        verify_step_v6(db, claim=journey.claim, task_id=journey.task_id, step_id="analyze")
+    observed_failure = {"status": "failed", "error_code": observed_verify.value.code}
+    assert observed_failure["error_code"] == "plan_invalid", (
+        "the captured cause is the recorded 19E (6b) gate's own refusal read "
+        "back as data, not a canned copy"
+    )
+
+    run_b, claim_b = _companion_legs(
+        journey, "companion", observed_failure=observed_failure
+    )
 
     plan_b = TaskPlan(
         revision=1,
@@ -793,8 +869,22 @@ def test_followup_consumes_exact_chart_artifact(monkeypatch, tmp_path):
         )
         assert run_a_chart.originating_run_id == journey.run_id
 
+    # OBSERVE the refusal the lane actually hit BEFORE closing: the maintained
+    # v6 verify edge refuses the schema-1 stored plan with its OWN code, and
+    # the finalization below must cite exactly this captured refusal.
+    with pytest.raises(VerificationError) as observed_verify, TestSessionLocal() as db:
+        verify_step_v6(db, claim=journey.claim, task_id=journey.task_id, step_id="analyze")
+    observed_failure = {"status": "failed", "error_code": observed_verify.value.code}
+    assert observed_failure["error_code"] == "plan_invalid", (
+        "the captured cause is the recorded 19E (6b) gate's own refusal read "
+        "back as data, not a canned copy"
+    )
+
     run_b, claim_b = _companion_legs(
-        journey, "followup", artifact_ids=(str(run_a_chart.id),)
+        journey,
+        "followup",
+        artifact_ids=(str(run_a_chart.id),),
+        observed_failure=observed_failure,
     )
 
     plan_b = TaskPlan(
