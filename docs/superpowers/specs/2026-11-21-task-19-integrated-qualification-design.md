@@ -1,6 +1,6 @@
 ---
 type: spec
-summary: Qualify persistent planning and repair through real PostgreSQL and JetStream, deterministic model fixtures, mounted browser journeys and a separately selected local GPT-6 Luna lane.
+summary: Qualify persistent planning and repair through real PostgreSQL and JetStream, static model-transport fixtures and mounted browser journeys, without remote model dependencies.
 date: 2026-11-21
 status: proposed-awaiting-user-review
 ---
@@ -17,9 +17,11 @@ bounded execution and missing authority must not turn into duplicate effects,
 lost context, inferred consent or fabricated success.
 
 The primary service evidence is **real PostgreSQL and authenticated JetStream**.
-Static model responses make the fault tests reproducible. An additional local,
-on-demand lane may use **`gpt-6-luna`**, as explicitly authorized by the user.
-Neither credentials being present nor ordinary test discovery selects live work.
+All Task 19 lanes use static, pre-generated responses to mock external model
+communication, keeping integration and fault tests reproducible without remote
+model latency or cost. Live-model interaction belongs exclusively to Task 20.
+Credentials present in local configuration never authorize or enable real
+model calls in Task 19, including explicitly selected service/browser tests.
 
 Authority, in order:
 
@@ -45,12 +47,12 @@ preparation, not automatic implementation, service startup or provider calls.
 | Decision | Binding direction |
 | --- | --- |
 | 19-D1 — Service infrastructure | Set up and start the dev stack with `scripts/openship-stack -e dev --sandbox start`; copying the ignored `.env` from the main worktree is authorized. Use the stack as service infrastructure, not as a disposable application database. |
-| 19-D2 — Test model boundaries | Retain static, request-checked model fixtures for deterministic regression and crash tests. Also support an explicitly selected local `gpt-6-luna` lane using the configured credentials. No automatic live calls, provider fallback or default CI live execution. |
+| 19-D2 — Test model boundaries | Use static, pre-generated, request-checked model-transport responses in every Task 19 lane. No real-model lane, provider credentials requirement, remote response generation or fallback. This supersedes the earlier authorization for a local live-model test. |
 | 19-D3 — Presentation | Wire the v6 runtime mount and correct 17B-1/17B-2 fixture and label semantics together. Extend Task 19's parent file scope to the necessary existing web types, stores and call sites. |
 | 19-D4 — Public operation outcomes | The user authorized the operation-event emitter carried as 17A-6. Extend the shared projection and event/read/UI path together; an event without reload parity does not satisfy this decision. |
 | 19-D5 — Exhaustion hardening | Include 18F-N1 cause-preserving projection handling, 18F-N2 database-enforced exhaustion-event uniqueness, and 18F-N3 zero-emission tests. One new revision, `planning047`, is proposed for the narrowly scoped index. Task 18's no-new-revision rule remains true for Task 18. |
 | 19-D6 — Deferred work | Do not implement the corrupt-lane alpha tie-break, a new authorized-source-reuse mechanism, or cosmetic MIN-5 work. However, unselected carries cannot waive master-plan acceptance requirements: an unmet no-progress or grant requirement remains a blocking qualification gate. |
-| 19-D7 — Acceptance boundary | Local real-model evidence is an explicit extension to the parent's non-live Task 19 scope. Task 20 retains its live acceptance journey, evidence review and explicit human acceptance. Production activation and Phase 7B unpause are not authorized. Task 21 is excluded. |
+| 19-D7 — Acceptance boundary | Task 19 retains the parent's non-live integration scope. Task 20 exclusively owns live-model interaction, its live acceptance journey, evidence review and explicit human acceptance. Production activation and Phase 7B unpause are not authorized. Task 21 is excluded. |
 
 The public-contract and migration changes below are proposed details for review,
 not claims that the user approved their exact implementation already.
@@ -73,7 +75,7 @@ evaluate completion and derive public projections itself.
 | Tasks 9–11 | Client-observed completion and sanitized diagnostics survive publication/replay; a correction creates a new source version; uncertain dispatch is never automatically repeated. |
 | Tasks 12–14 | Monotonic lifetime accounting, independent verification plus output-reading satisfaction, bounded same-step repair, no-progress stopping and honest limiting dimensions. |
 | Tasks 15–16 | Bound decision identity, grant consumption, terminal origin preservation, one successor across duplicate requests and crashes. |
-| Task 17 | Shared read/event projections, mounted cards, truthful labels, hostile text inert and live/reload parity. |
+| Task 17 | Shared read/event projections, mounted cards, truthful labels, hostile text inert and streaming/reload parity. |
 | Task 18 | Compatible migrations, retention protection, archive suspension, coordinated restore and actual enforcement of inconsistency reports. |
 
 Earlier narrow tests remain useful regression evidence but cannot substitute
@@ -85,7 +87,7 @@ change; it must not be replaced by fixture-authored success.
 ## 4. Test lanes and selection
 
 All commands below are planned interfaces, not claims that the new files exist.
-Each service/provider lane is local and opt-in. Markers classify tests;
+Each service lane is local and opt-in. Markers classify tests;
 selectors authorize execution. Both are required.
 
 | Lane | Test entry | Marks | Selector |
@@ -95,15 +97,13 @@ selectors authorize execution. Both are required.
 | JetStream | `apps/api/tests/integration/test_planning_v2_jetstream.py` | `postgres`, `jetstream` | `OPENSHIP_TEST_PLANNING_V2_JETSTREAM=1` |
 | Deterministic full-stack | `apps/api/tests/full_stack/test_planning_v2.py`, invoking the browser entry below | `postgres`, `jetstream`, `full_stack` | `OPENSHIP_FULL_STACK_PLANNING_V2=1` |
 | Browser | `apps/web/tests/full-stack/planning-v2.spec.ts` | Dedicated Playwright full-stack project | `OPENSHIP_FULL_STACK_PLANNING_V2=1` |
-| Local real-model services | `apps/api/tests/live/test_planning_v2_services.py` | `provider_live`, `postgres`, `jetstream` | `OPENSHIP_LIVE_PLANNING_V2_SERVICES=1` |
 
-Each row's selector is sufficient for that row; the live row does not also
-require selecting the deterministic rows. It must nevertheless validate all
-services it uses, including the actual sandbox for its repair scenario.
-The Task 20 selector `OPENSHIP_LIVE_PLANNING_V2=1` remains separate and does
-not select this Task 19 lane.
+Each row's selector is sufficient for that row. It must nevertheless validate
+all services it uses, including the actual sandbox for the full-stack repair
+scenario. Every row uses static model responses, irrespective of its selector.
+No Task 19 test creates or selects a live-provider lane.
 
-- Unselected service/provider tests skip before connections, lane-specific
+- Unselected service tests skip before connections, lane-specific
   credential resolution, subprocess startup or sandbox requests. Normal
   canonical runs deselect them.
 - Selected missing prerequisites fail before work; no conditional skip earns
@@ -116,7 +116,7 @@ not select this Task 19 lane.
 - Credential-free subprocess tests prove selection behavior with poison
   network/process hooks: ordinary discovery must not touch external services.
 
-### 4.1 Deterministic model and source fixtures
+### 4.1 Static model and source fixtures
 
 Extend the existing `tests/fixtures/planning_v2/` data and reuse the provider
 transport fixture pattern. Responses cover ordinary chat, clarification,
@@ -124,6 +124,12 @@ planning, assessment/diagnosis, corrected source, satisfaction and reporting.
 Match stage, scenario and expected request facts; reject unexpected extra calls,
 wrong history and exhausted scripts. Do not advance a script merely because
 some request occurred.
+
+Load pre-generated responses from local test fixtures; do not call a remote
+model to generate, refresh or repair them during test setup or execution.
+Model requests still pass through the maintained model runner and adapter
+contracts, with only their external transport replaced. Unexpected requests or
+missing responses fail locally, never fall back to a configured real provider.
 
 Only external model/source/sandbox wire responses may be synthetic in the
 credential-free lane. Maintained clients, gateway, graph, publication and
@@ -133,35 +139,23 @@ sandbox and controlled source bytes. No fixture inserts a successful operation,
 verified verdict, checkpoint receipt, allowance grant or final image as the
 asserted outcome. Setup may create accounts and initial input artifacts.
 
-### 4.2 On-demand GPT-6 Luna lane
+### 4.2 Model transport isolation
 
-Resolve the exact `gpt-6-luna` profile from local configuration using maintained
-provider selection. Do not guess an endpoint, credential name or model alias.
-Honor `tests/live/qualification.py`: this model's tool qualification requires
-`tool_call_reasoning_effort=none`. Validate the selected profile's actual
-capabilities and credentials, and disable fallback profiles.
+Selected integration/full-stack processes receive synthetic model profiles and
+the static transport fixtures explicitly. Do not inherit real provider endpoints,
+credentials or fallback chains from the copied `.env`. Service authentication
+for PostgreSQL, JetStream and the sandbox remains real and separately scoped.
 
-Use real model transport, PostgreSQL, JetStream and an actual sandbox for a
-bounded repair/restart/follow-up scenario. Controlled input or defective initial
-source may provoke failure; diagnosis/correction must then come from the model,
-not a static replacement response. Test assertions inspect committed evidence
-and independently recomputed outputs, not exact model prose.
-
-Harness ceilings: at most 32 provider requests per selected test invocation,
-at most 4,000 output tokens requested per call, and at most 20 minutes elapsed.
-Production task/operation limits still apply and may stop work sooner. Count
-retries toward the request ceiling; no automatic test rerun, fallback or hidden
-paid escalation. Reaching a ceiling fails with a bounded reason and preserves
-evidence. These are execution bounds, not a promised monetary cost ceiling.
-
-Before paid work, preflight service readiness, immutable sandbox profile,
-model capabilities and budgets. Record model/profile identity, request counts,
-configured bounds and provider usage when supplied. Do not record credential
-values, credential-bearing URLs, raw provider traffic or private continuation.
+Prove that no real model transport is invoked during fixture loading, normal
+execution, retries, crash recovery or unexpected-response handling, even when
+local configuration contains provider credentials. Network guards must
+distinguish allowed real service traffic from prohibited model traffic; a
+blanket network mock cannot substitute for real service qualification.
 Never contact the user-owned model server at `127.0.0.1:1212`.
 
-This lane supplements deterministic fault evidence; it does not replace
-controlled before/after-commit crash tests or constitute Task 20 acceptance.
+Static responses do not bypass production execution limits, charge/settle
+bookkeeping or model-call counters. The tests qualify those maintained paths
+with deterministic transport, not real-provider performance or model quality.
 
 ## 5. Local service safety and reproducibility
 
@@ -343,14 +337,13 @@ properties, not claims that the current implementation already satisfies them.
 | P9 | Three-attempt default, no automatic fourth, no-progress stop and exhausted-repair question; diagnostics/escalation require no extra inference. Uncertain execution is diagnosed, never automatically replayed. | Credential-free; full-stack |
 | P10 | Long approval/clarification/repair waits survive worker/browser absence without active-time charges. Plain “yes” is not a bound decision; manual-tool outcomes serialize and import once. | Credential-free; PG |
 | P11 | Full admitted history survives END/restart with no compaction/windowing. Context overflow retains input and prevents model dispatch. Private continuation never crosses incompatible bindings or public surfaces. | Credential-free; PG |
-| P12 | Mounted live/reloaded session/task/operation cards agree on exit/error/source/report and current verdict; hostile diagnostics create no executable HTML. Labels use real dimensions and evidence, not fixture-only grant fields. | Web units; browser |
+| P12 | Mounted streaming/reloaded session/task/operation cards agree on exit/error/source/report and current verdict; hostile diagnostics create no executable HTML. Labels use real dimensions and evidence, not fixture-only grant fields. | Web units; browser |
 | P13 | Missing artifact/checkpoint bytes, receipt/head or frontier mismatch is audited and enforced before runtime execution. Actual restore/admission flow invokes the blocking helpers; no empty-thread fallback or automatic rebuild. | PG; composed runtime test |
 | P14 | Routine retention and archive preserve the session thread/required evidence under the running workload. Coordinated restore keeps exact session/artifact identity; explicit delete remains coherent. | PG |
 | P15 | Two Python operations in one run emit two operation outcomes; duplicate/concurrent terminal publication emits one per operation. Event and read share the V2 projection; rollback/refusal emits none. | Credential-free; PG |
 | P16 | Exhaustion fault causes are not swallowed; narrow uniqueness holds under real contention; zero-event paths are genuinely reached. Migration fresh/populated/duplicate-refusal and old-byte checks pass. | Credential-free; PG |
-| P17 | Default discovery/regression cannot contact services/providers. Selected missing credentials/profile/service/image/browser configuration fails before dispatch. Each lane's selector authorizes only that lane. | Credential-free selection tests |
-| P18 | Selected local GPT-6 Luna scenario uses the real adapter and services within recorded limits, produces durable observed outcomes and independently checked results, with no fallback or raw-secret evidence. | Opt-in local provider |
-| P19 | Repeated test runs clean only their own databases, streams, consumers, processes, accounts and artifacts; ordinary stack configuration and production gate remain unchanged. | Service preflight/teardown tests |
+| P17 | Default discovery/regression cannot contact services/providers. Selected missing service credentials, sandbox profile/image, model fixtures or browser configuration fails before dispatch. Every Task 19 lane rejects real model transport and fallback even with provider credentials present. Each selector authorizes only its service lane. | Credential-free selection tests; service harness guards |
+| P18 | Repeated test runs clean only their own databases, streams, consumers, processes, accounts and artifacts; ordinary stack configuration and production gate remain unchanged. | Service preflight/teardown tests |
 
 For crash evidence, specify the exact commit boundary and expected durable
 before/after state. Use barriers/fault injection at real boundaries and process
@@ -390,8 +383,8 @@ Focused product scope amendments:
 - Existing test selection/configuration and nearest unit/integration hosts
   needed to pin these changes; preserve current security/authority assertions.
 
-Update `docs/operations/planning-v2.md`, `docs/validations.md`, master-plan
-Task 19 progress/selector amendment and the blocker ledger. Do not broadly
+Update `docs/operations/planning-v2.md`, `docs/validations.md`, the master plan's
+Task 19 progress and service selectors, and the blocker ledger. Do not broadly
 rewrite previous evidence or mark Task 20/roadmap acceptance complete.
 The implementation plan must resolve actual paths/callers and narrow each
 unit's file ownership before dispatch; this list is not authorization to
@@ -414,7 +407,7 @@ concurrently. Run Ruff and the web typecheck, unit and build commands; the
 45-file/466-test web baseline must not regress through deletion or weakened
 coverage.
 
-Explicit service/provider command shapes, with credentials supplied privately
+Explicit service command shapes, with credentials supplied privately
 through process configuration, never command-line literals:
 
 ```bash
@@ -428,9 +421,6 @@ OPENSHIP_TEST_PLANNING_V2_JETSTREAM=1 uv run pytest -q -m jetstream \
 OPENSHIP_FULL_STACK_PLANNING_V2=1 uv run pytest -q -m full_stack \
   --ignore=tests/integration/test_tool_admission_postgres.py \
   tests/full_stack/test_planning_v2.py
-OPENSHIP_LIVE_PLANNING_V2_SERVICES=1 uv run pytest -q -m provider_live \
-  --ignore=tests/integration/test_tool_admission_postgres.py \
-  tests/live/test_planning_v2_services.py
 
 # apps/web, against the lane-owned full-stack harness
 OPENSHIP_FULL_STACK_PLANNING_V2=1 pnpm test:e2e:full-stack -- \
@@ -445,37 +435,36 @@ changed an existing fixture that never reads it.
 
 Record evidence by tested commit: commands/selectors, pass/fail/skip counts,
 locked package/service/image versions, synthetic boundaries, injected fault
-locations, durable observations, usage when available and remaining gates.
+locations, durable observations, deterministic model-call/accounting counters
+and remaining gates.
 Never commit secrets, raw provider payloads, private continuation or
 credential-bearing service addresses. Secret scans must distinguish reviewed
 prose false positives from actual credentials; never weaken content to pass.
 
 Each acceptance row gets a result and owner, not just a global green count.
 Selected failures or required unrun service lanes keep their gates open.
-Optional real-model execution is demand-driven: implementation can be complete
-with its execution explicitly recorded NOT RUN; that is not real-provider
-qualification and must not be shown as P18 passed. When selected on demand,
-P18 must pass or retain its failure/blocker honestly. No flaky live rerun may
-overwrite a failed deterministic gate.
+No Task 19 result claims real-provider qualification. Static model transport is
+an explicit synthetic boundary in every evidence record; real-model interaction
+is deferred to Task 20, not an optional Task 19 gate.
 
 Close the implemented scope only after independent review and final-head
-regression evidence. Required P1–P17/P19 gaps prevent full Task 19 qualification;
+regression evidence. Required P1–P18 gaps prevent full Task 19 qualification;
 an implementation-only or partial close must name those open gates explicitly.
-The demand-driven P18 result is reported separately. The parent's final code subject remains
+The parent's final code subject remains
 `test: qualify persistent planning and repair journeys`; docs close separately,
-with the baseline/head change, live amendment, passed gates and remaining
+with the baseline/head change, synthetic boundaries, passed gates and remaining
 limitations visible. No push or merge without separate permission.
 
 ## 11. Task 20 handoff and exclusions
 
 Task 20 reuses these fixtures/harness assertions where appropriate but must
 meet its own real-provider/source/sandbox requirements without synthetic
-transport. A Task 19 local provider run may be cited with its exact boundaries;
-it does not automatically satisfy all Task 20 criteria or human acceptance.
+transport. Task 19's static-response evidence does not satisfy real-model
+qualification or human acceptance.
 Keep `tests/live/test_planning_v2_journey.py` and its selector owned by Task 20.
 
-Out of scope: production v6 activation, live providers other than the selected
-GPT-6 Luna profile, arbitrary paid retries, new source-reuse authority, corrupt
+Out of scope: production v6 activation, all real-model calls and paid retries,
+remote fixture generation, new source-reuse authority, corrupt
 lane tie-break healing, compaction, dynamic graphs, new schedulers, dependency
 installation by generated work, historical compatibility adapters and roadmap
 unpause. No Task 21 is introduced.
