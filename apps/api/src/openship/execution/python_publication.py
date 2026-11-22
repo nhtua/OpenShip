@@ -50,6 +50,7 @@ from src.openship.sandboxes.source_versions import SourceVersionRef
 
 from .admission import release_execution_slot, require_live_claim
 from .models import ExecutionSlot, ToolAttempt, ToolOperation
+from .projections import append_python_operation_outcome
 from .publication import (
     ToolPublicationError,
     _lock_conversation,
@@ -705,6 +706,7 @@ def publish_python_report(
     published_model = FailedPythonReportV1.model_validate_json(
         operation.result_json
     )
+    append_python_operation_outcome(db, operation=operation)
     return PublishedToolResult(
         operation_id=operation.id,
         status="failed",

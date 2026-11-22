@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
 from src.openship.artifacts.contracts import ArtifactSummary
@@ -43,7 +43,7 @@ class OperationSummary(BaseModel):
     # read (parent spec): the durable python report lane through the
     # shared projection, NULL for every other lane. A new nullable key
     # only - every key above it keeps its legacy bytes (P5).
-    python_report: PythonReportSummaryV1 | None = None
+    python_report: PythonReportSummaryV2 | None = None
 
 
 class ToolAttemptSummary(BaseModel):
@@ -227,12 +227,19 @@ def tool_attempt_summary(attempt) -> ToolAttemptSummary:
     )
 
 
-class PythonReportSummaryV1(BaseModel):
-    """One durable Python report lane, projected - never stored (spec D5)."""
+class PythonReportSummaryV2(BaseModel):
+    """One durable Python report lane, projected - never stored (spec D5).
+
+    V2 adds the exit word and its completion certainty to the shared lane:
+    both name ONLY evidence the durable publication envelopes carry, and the
+    validator below makes the certainty word agree with the exit word, so a
+    lane without decodable envelope bytes keeps the exit UNKNOWN instead of
+    inventing one.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     report_id: UUID | None = None
     operation_id: UUID
     status: str = Field(max_length=24)
@@ -240,6 +247,14 @@ class PythonReportSummaryV1(BaseModel):
     source_links: tuple[str, ...] = ()
     report_links: tuple[str, ...] = ()
     verified: bool = False
+    completion_observed: bool = False
+    exit_code: int | None = None
+
+    @model_validator(mode="after")
+    def certainty_names_evidence(self):
+        if self.completion_observed != (self.exit_code is not None):
+            raise ValueError("completion certainty and exit word disagree")
+        return self
 
 
 #: ``OperationSummary`` names this contract forward (legacy operation reads
@@ -248,7 +263,7 @@ class PythonReportSummaryV1(BaseModel):
 OperationSummary.model_rebuild()
 
 
-def project_python_report(db: Session, operation) -> PythonReportSummaryV1 | None:
+def project_python_report(db: Session, operation) -> PythonReportSummaryV2 | None:
     """Project the durable python report lane; anything else is NULL.
 
     A lane is a succeeded ``python_execute`` operation or a failed one whose
@@ -262,10 +277,47 @@ def project_python_report(db: Session, operation) -> PythonReportSummaryV1 | Non
     solely by the passing-verdict gate) names this succeeded operation's
     step, so a failed operation NEVER projects ``verified=true``: failed
     reports are evidence, not successful deliverables.
+
+    The V2 exit words name only envelope evidence: a failed lane re-reads
+    ``completion_observed`` and ``exit_code`` from the decoded failure
+    envelope, a succeeded lane re-reads them from the maintained
+    ``PythonResult`` published by the success door, and a lane whose bytes
+    do not decode keeps the exit UNKNOWN - never an invented ``exit 0``.
     """
+    from src.openship.sandboxes.python_tool import PythonResult
+
     from ..runs.tasks.models import TaskStepAttempt
     from ..runs.tasks.v6_state import task_for_run
     from .python_publication import FailedPythonReportV1
+
+    if operation.capability_id != "python_execute":
+        return None
+    envelope = None
+    if operation.status == "failed":
+        try:
+            envelope = FailedPythonReportV1.model_validate_json(
+                operation.result_json or ""
+            )
+        except ValueError:
+            return None
+        if envelope.error_code != operation.error_code:
+            return None
+    elif operation.status != "succeeded":
+        return None
+
+    completion_observed = False
+    exit_code: int | None = None
+    if envelope is not None:
+        completion_observed = envelope.completion_observed
+        exit_code = envelope.exit_code
+    else:
+        try:
+            result = PythonResult.model_validate_json(operation.result_json or "")
+        except ValueError:
+            result = None
+        if result is not None:
+            exit_code = result.exit_code
+            completion_observed = exit_code is not None
 
     if operation.capability_id != "python_execute":
         return None
@@ -317,8 +369,8 @@ def project_python_report(db: Session, operation) -> PythonReportSummaryV1 | Non
         if task is not None and attempt is not None:
             verified = attempt.step_id in _decoded_list(task.verified_steps_json)
 
-    return PythonReportSummaryV1(
-        schema_version=1,
+    return PythonReportSummaryV2(
+        schema_version=2,
         report_id=report_id,
         operation_id=operation.id,
         status=operation.status,
@@ -326,6 +378,38 @@ def project_python_report(db: Session, operation) -> PythonReportSummaryV1 | Non
         source_links=tuple(source_links),
         report_links=tuple(report_links),
         verified=verified,
+        completion_observed=completion_observed,
+        exit_code=exit_code,
+    )
+
+
+def append_python_operation_outcome(db: Session, *, operation) -> None:
+    """Mint the schema-2 outcome event inside the caller's transaction (P15).
+
+    Emission re-runs the shared ``project_python_report``, so the stored
+    payload is the same contract JSON a reload read produces - no parallel
+    vocabulary at the event door. The event lands (with its outbox notice)
+    only when the caller transaction commits: replay legs return before any
+    publication write, refusals raise before it, and rollback unwinds it.
+    The event service and schema classes are imported here, not at the
+    module top: ``events.service`` reads operation projections, so a top
+    level import would close an import cycle.
+    """
+    from ..events.schemas import PythonOperationOutcomeEvent
+    from ..events.service import append_schema2_event
+
+    projected = project_python_report(db, operation)
+    if projected is None:
+        return
+    append_schema2_event(
+        db,
+        operation.conversation_id,
+        operation.run_id,
+        "python.operation_outcome",
+        PythonOperationOutcomeEvent(
+            schema_version=2,
+            operation=projected,
+        ),
     )
 
 

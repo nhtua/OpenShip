@@ -788,6 +788,17 @@ def test_python_report_projection_needs_a_durable_lane():
         assert succeeded_report.verified is True
         assert succeeded_report.status == "succeeded"
 
+        # V2 exit words are envelope evidence only: the failed lane re-reads
+        # the committed envelope's certainty and exit, and a succeeded lane
+        # without published result bytes keeps the exit UNKNOWN - never a
+        # borrowed exit 0.
+        assert failed_report.schema_version == 2
+        assert failed_report.completion_observed is True
+        assert failed_report.exit_code == 2
+        assert succeeded_report.schema_version == 2
+        assert succeeded_report.completion_observed is False
+        assert succeeded_report.exit_code is None
+
 
 def test_event_and_snapshot_report_match():
     """Parent-verbatim pin (event side, part 1): an emitted schema-2 event and
@@ -872,10 +883,10 @@ def test_event_and_snapshot_report_match():
         # P2 reload half: one snapshot of the SAME durable state taken after
         # the emission (events written at t0, read at t1, nothing mutated
         # between) replays every emitted field verbatim, and the operation's
-        # report summary - error code, source and report links - is equal on
-        # both the operations-page read and the reloaded snapshot. The public
-        # report shape carries no exit word: exit codes stay durable-envelope
-        # state until an operation-event emitter names them (Task 18 side).
+        # report summary - error code, source and report links, and the V2
+        # exit word with its completion certainty - is equal on
+        # both the operations-page read and the reloaded snapshot. The exit
+        # words are durable-envelope evidence the shared projection re-reads.
         snapshot = read_snapshot(db, lane["user"].id, str(lane["conversation"].id))
         assert snapshot.session is not None
         assert (
@@ -909,6 +920,16 @@ def test_event_and_snapshot_report_match():
             failed_read.report_links
             == snapshot.task_summaries[lane["task"].id].report_links
         )
+        # The reloaded snapshot carries the same V2 exit words the durable
+        # envelope proves - and the envelope-less succeeded lane keeps the
+        # exit unknown, identical to the operations-page read.
+        assert failed_read.schema_version == 2
+        assert failed_read.completion_observed is True
+        assert failed_read.exit_code == 2
+        succeeded_read = by_operation_id[lane["succeeded_operation"].id].python_report
+        assert succeeded_read is not None
+        assert succeeded_read.exit_code is None
+        assert succeeded_read.completion_observed is False
 
 
 def test_legacy_schema1_event_bytes_decode_unchanged():

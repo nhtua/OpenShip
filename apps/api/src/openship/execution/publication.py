@@ -978,6 +978,9 @@ def publish_python_result(db, claim, conversation, operation, attempt, observati
         "capability_id": operation.capability_id, "status": "succeeded",
         "artifact_ids": [str(item) for item in ids], "result_digest": operation.result_digest,
     })
+    from .projections import append_python_operation_outcome
+
+    append_python_operation_outcome(db, operation=operation)
     db.flush()
     return PublishedToolResult(operation_id=operation.id, status="succeeded", result=result_data,
                                artifacts=(normalized.source, *(output_refs[key] for key in sorted(output_refs))))

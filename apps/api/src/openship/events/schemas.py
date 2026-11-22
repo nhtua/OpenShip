@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..artifacts.contracts import ArtifactSummary
 from ..capabilities.contracts import SHA256_PATTERN
-from ..execution.projections import OperationSummary
+from ..execution.projections import OperationSummary, PythonReportSummaryV2
 from ..runs.schemas import (
     AnalysisResumeSummary,
     AttemptSummary,
@@ -189,6 +189,23 @@ class TaskRepairExhaustedEvent(BaseModel):
     task: TaskSummaryV2
 
 
+class PythonOperationOutcomeEvent(BaseModel):
+    """One terminal Python operation outcome as the shared reload contract.
+
+    The ``operation`` field is the same ``PythonReportSummaryV2`` the
+    operation-page reload projects - including the exit word and its
+    completion certainty - so an emitted event and a reloaded read agree
+    field-for-field (spec P15). No owner, fence, digest chain, checkpoint
+    state or raw diagnostic crosses this envelope: links only, plus the
+    bounded evidence words the projection itself admits.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[2]
+    operation: PythonReportSummaryV2
+
+
 class MessageAdmittedEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -242,6 +259,7 @@ V6_EVENT_SCHEMAS = {
     "task.continuation_requested": TaskContinuationRequestedEvent,
     "task.continued": TaskContinuedEvent,
     "task.repair_exhausted": TaskRepairExhaustedEvent,
+    "python.operation_outcome": PythonOperationOutcomeEvent,
 }
 
 
