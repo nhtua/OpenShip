@@ -18,7 +18,6 @@ import uuid
 
 import httpx
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
 
 from src.openship.capabilities.contracts import (
     AuthorizationContext,
@@ -26,7 +25,6 @@ from src.openship.capabilities.contracts import (
 )
 from src.openship.config import settings
 from src.openship.execution.gateway import ToolGateway
-from src.openship.runs.conversation_graph import build_conversation_graph
 from src.openship.runs.task_graph import build_task_graph
 from src.openship.runs.tasks.state import save_plan
 from src.openship.runs.worker import Worker
@@ -41,12 +39,9 @@ from tests.fixtures.planning_v2.model_transport import (
     load_script,
 )
 from tests.sandboxes.test_tool import REQUIREMENTS, Provider, enable_sandbox
-from tests.test_conversation_graph import FakeClients, _runtime_factory
-from tests.test_conversation_graph import _input as _graph_input
 from tests.test_task_allowances_v6 import (
     _lane_invocation,
     _lane_state,
-    _v6_dispatch_lane,
     _v6_ledger,
 )
 from tests.test_task_verification_v6 import _store
@@ -55,15 +50,18 @@ from tests.test_task_verification_v6 import _store
 #: deployment or key: fixture sentinel only.  # rayloc:ignore
 _PROFILE_SPEC = _profile_spec("fixture-profile")
 _PROFILE_SPEC["capabilities"]["tool_calls"] = True
-#: this installation declares a four-reservation run budget: the journey's
-#: three tool-carrying model legs each stay admitted while one further
-#: request can still be reserved (the runner's retry budget above it stays
-#: bounded by the same declaration).
-_PROFILE_SPEC["limits"] = {"max_attempts": 4}
+#: this installation declares a five-reservation run attempt budget: the
+#: lane's typed-yes chat leg plus the journey's three tool-carrying model
+#: legs each stay admitted while one further request can still be reserved
+#: (the runner's retry budget above it stays bounded by the same
+#: declaration).
+_PROFILE_SPEC["limits"] = {"max_attempts": 5}
 
-#: The canned reply the maintained conversation clients door answers with.
-PLAN_CONFIRMED_REPLY = "plan confirmed, executing"
-CONVERSATION_REPLY = "the thread is acknowledged"
+#: The bounded refusal the sandbox wire raises when a dispatch exceeds the
+#: scenario's leg table: unexpected sandbox work is never absorbed by
+#: repeating the last leg.
+class _SandboxLegsExhausted(Exception):
+    """the scenario's sandbox leg table has no leg for this dispatch"""
 
 
 class _ScenarioWire(Provider):
@@ -85,7 +83,13 @@ class _ScenarioWire(Provider):
         self._leg = None
 
     def _leg_for(self, dispatch_index: int) -> dict:
-        return self.legs[min(dispatch_index, len(self.legs) - 1)]
+        if dispatch_index >= len(self.legs):
+            raise _SandboxLegsExhausted(
+                f"the scenario declares {len(self.legs)} sandbox leg(s); "
+                f"sandbox dispatch {dispatch_index + 1} has no leg to answer "
+                "from, and the wire never repeats an earlier one"
+            )
+        return self.legs[dispatch_index]
 
     def command_response(self, body):
         self._leg = self._leg_for(len(self.commands) - 1)
@@ -198,10 +202,17 @@ class PlanningJourney:
         cycle_total_attempts: int = 2,
         widen_loop_limits: bool = False,
         episode_limits: dict | None = None,
+        cycle_budget: int | None = None,
+        intent_text: str = (
+            "Chart the supplied observations and report their averages."
+        ),
     ):
-        monkeypatch.setattr(
-            settings, "planning_v2_total_attempts_per_cycle", cycle_total_attempts
-        )
+        if cycle_budget is not None:
+            #: an explicitly labeled scenario budget, never the default proof
+            monkeypatch.setattr(
+                settings, "planning_v2_total_attempts_per_cycle", cycle_budget
+            )
+        self.intent_text = intent_text
         configure_profiles(monkeypatch, [_PROFILE_SPEC], "fixture-profile")
         #: synthetic credential binding; a sentinel value, never a real key
         monkeypatch.setenv("FIXTURE_KEY", "sentinel-credential-value")  # rayloc:ignore
@@ -225,30 +236,55 @@ class PlanningJourney:
             "sandbox_dependency_identity",
             REQUIREMENTS.dependency_identity,
         )
-        self.lane = _v6_dispatch_lane(
-            monkeypatch,
-            cycle_total_attempts=cycle_total_attempts,
-            episode_limits=episode_limits,
-        )
+        # the discussion itself enters through the maintained admission door
+        # (``admit_session_input``), which owns the run, the session, the
+        # frontier entry and the queued command; the claim comes back from the
+        # maintained v6 command door (``claim_run``), so the lease the walk
+        # runs under is the queue's own write, not a hand-made one. Only the
+        # durable TASK authority (task row, initial plan row, initial cycle)
+        # is seeded here - the v6 planner/verify edge that would produce those
+        # rows credential-free stays OPEN (owner 19E-PG), and this fixture
+        # never claims otherwise.
         # the deployment ceiling this installation runs under: the read
         # capability the plan's first step names is enabled alongside python
         # here, before the run pinned its policy revision, so the read step
         # carries the same pinned-policy authority the python step does.
         monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute,workspace_read_file")
-        # deployment sizing for this installation: a tool-carrying model
-        # request is only admitted while one further request can still be
-        # reserved, so the three-leg journey above runs under a four-reservation
-        # cycle budget (the repair-cycle row itself still grants three step
-        # attempts, which is what bounds the repair loop).
-        monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 4)
+        # deployment sizing stays the deployment's OWN default here: the
+        # attempt ceiling every ceiling test below pins is the settings row
+        # unread (planning_v2_total_attempts_per_cycle = 3), and the loop
+        # ceilings are the admission door's own writes. Only an explicitly
+        # labeled scenario passes ``cycle_budget`` - a scenario that needs
+        # more reservations admitted declares it, and no default-ceiling
+        # proof ever cites one.
         # this installation's sandbox mount is the catalog the lane seed
         # installed; a fresh Worker re-reads the mount through the loader, so
         # pin that same mount to stay mounted instead of a second load of a
         # default file this fixture installation never wrote.
+        # the sandbox catalog this installation mounts: the reviewed lane
+        # catalog, installed before the run pins its own profile catalog.
+        from src.openship.sandboxes.profiles import install_runtime_catalog
+        from tests.test_task_profile_selection import _all_profiles, _catalog
+
+        install_runtime_catalog(_catalog(_all_profiles()))
+        monkeypatch.setattr(settings, "planning_v2_enabled", True)
         mounted_catalog = runtime_catalog()
         monkeypatch.setattr(
             "src.openship.sandboxes.profiles.load_runtime_catalog",
             lambda _path=None: mounted_catalog,
+        )
+        # the discussion itself enters through the maintained admission door
+        # (``admit_session_input``), which owns the run, the session, the
+        # frontier entry and the queued command; the claim comes back from the
+        # maintained v6 command door (``claim_run``), so the lease the walk
+        # runs under is the queue's own write, not a hand-made one. Only the
+        # durable TASK authority (task row, initial plan row, initial cycle)
+        # is seeded here - the v6 planner/verify edge that would produce those
+        # rows credential-free stays OPEN (owner 19E-PG), and this fixture
+        # never claims otherwise.
+        self.lane = self._admitted_lane(
+            cycle_total_attempts=cycle_total_attempts,
+            episode_limits=episode_limits,
         )
         # a v6 Python dispatch only runs on bytes the durable task binding
         # pins: the observations input lands through the store door, the run
@@ -295,24 +331,6 @@ class PlanningJourney:
         monkeypatch.setattr(
             "src.openship.providers.openai.AsyncOpenAI", _poison_real_sdk_client
         )
-        # observation-only spy: the maintained worker's chat turn records the
-        # refusal code it sees at the conversation graph's error door, so a
-        # restart case can pin the refusal without changing what is raised
-        worker_refusals: list = []
-        self.worker_refusals = worker_refusals
-        from src.openship.runs.conversation_graph import ProviderError as _graph_errors
-
-        class _RecordedGraphRefusal(_graph_errors):
-            """observation-only: records the refusal code the worker sees"""
-
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                worker_refusals.append(str(self.code))
-
-        monkeypatch.setattr(
-            "src.openship.runs.conversation_graph.ProviderError",
-            _RecordedGraphRefusal,
-        )
         self.wire = _ScenarioWire(_leg_table(scenario))
         self.wire.install(monkeypatch)
         self.gateway = ToolGateway(TestSessionLocal)
@@ -326,9 +344,6 @@ class PlanningJourney:
         self.state = _lane_state(self.lane)
         self.thread_id = str(self.lane["session_id"])
         self.graph_config = {"configurable": {"thread_id": self.thread_id}}
-        self.conversation_graph = None
-        self.conversation_clients: FakeClients | None = None
-        self.intent_text: str | None = None
 
     def _lane_context(self) -> ToolInvocationContext:
         return ToolInvocationContext(
@@ -345,6 +360,208 @@ class PlanningJourney:
             session_factory=TestSessionLocal,
             claim=self.lane["claim"],
         )
+
+    def _admitted_lane(self, *, cycle_total_attempts: int, episode_limits: dict | None):
+        """The lane's discussion admitted through the MAINTAINED session door.
+
+        ``admit_session_input`` owns the run, the session, the frontier
+        ``SessionEntry`` and the queued command; ``claim_run`` hands back the
+        lease the walk runs under, so the claim is the queue's own write. What
+        this fixture still seeds is the durable TASK authority only (task row,
+        the initial plan row, the initial repair cycle) - the v6 planner edge
+        that would write those rows from a real assessment is an OPEN gate
+        (owner 19E-PG), and the approval leg below proves that the seeded row
+        is the row the human's decision actually approved.
+        """
+        import json
+        import uuid
+
+        from src.openship.auth.models import User
+        from src.openship.capabilities.catalog import list_capability_manifests
+        from src.openship.capabilities.contracts import CapabilityRef
+        from src.openship.chat.models import Conversation, Message
+        from src.openship.messaging.models import MessageTransportState
+        from src.openship.runs.inbox.models import ConversationInboxEntry
+        from src.openship.runs.models import Outbox, Run, RunJob
+        from src.openship.runs.queue import claim_run
+        from src.openship.runs.sessions.admission import admit_session_input
+        from src.openship.runs.sessions.models import (
+            ConversationSession,
+            SessionEntry,
+        )
+        from src.openship.runs.tasks.contracts import TaskContext, TaskPlan, TaskStep
+        from src.openship.runs.tasks.models import (
+            TaskPlanRecord,
+            TaskRecord,
+            TaskRepairCycle,
+        )
+        from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+        from src.openship.workspace.models import Project
+
+        manifest = next(item for item in list_capability_manifests() if item.id == "python_execute")
+        python_ref = CapabilityRef(
+            id=manifest.id,
+            version=manifest.version,
+            manifest_digest=manifest.manifest_digest,
+        )
+        plan = TaskPlan(
+            revision=1,
+            intent=self.intent_text,
+            steps=(
+                TaskStep(
+                    id="analyze",
+                    intent=self.intent_text,
+                    capability=python_ref,
+                    completion_checks=("The chart and averages both exist.",),
+                ),
+            ),
+            available_capabilities=(python_ref,),
+            status="validated",
+        )
+        with TestSessionLocal() as db:
+            suffix = uuid.uuid4().hex
+            user = User(
+                username=f"lane_{suffix}", email=f"lane_{suffix}@test", password_hash="x"
+            )
+            db.add(user)
+            db.flush()
+            project = Project(owner_user_id=user.id, name=suffix)
+            db.add(project)
+            db.flush()
+            conversation = Conversation(user_id=user.id, project_id=project.id, title="lane")
+            db.add(conversation)
+            db.flush()
+            user_id, project_id, conversation_id = user.id, project.id, conversation.id
+            transport = db.get(MessageTransportState, 1)
+            assert transport is not None, "the migration seeds the transport gate"
+            transport.active = transport.execution_open = True
+            lane_transport_epoch = transport.transport_epoch
+            db.flush()
+            message = Message(
+                conversation_id=conversation_id,
+                role="user",
+                content=self.intent_text,
+            )
+            db.add(message)
+            db.flush()
+            message_id = message.id
+            db.add(
+                ConversationInboxEntry(
+                    conversation_id=conversation_id,
+                    message_id=message_id,
+                    client_request_id=str(uuid.uuid4()),
+                    request_digest="a" * 64,
+                    sequence=1,
+                    disposition="queued",
+                    status="queued",
+                    request_json=json.dumps(
+                        {
+                            "enable_tools": True,
+                            "provider_profile_id": "fixture-profile",
+                            "agent_mode": "auto",
+                        }
+                    ),
+                )
+            )
+            db.flush()
+            admitted = admit_session_input(
+                db,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                message_id=message_id,
+                through_sequence=1,
+            )
+            admitted_id = admitted.id
+            session_id = admitted.session_id
+            assert admitted.status == "queued", "the door admits behind the frontier"
+            session = db.get(ConversationSession, session_id)
+            assert session.input_frontier == 1
+            assert (
+                db.query(SessionEntry).filter_by(session_id=session_id).count() == 1
+            ), "the door wrote the frontier entry itself"
+            outbox_row = db.query(Outbox).filter_by(run_id=admitted_id).one()
+            assert outbox_row.destination == "command", "the door queued the command"
+            outbox_generation = outbox_row.dispatch_generation
+            decision = claim_run(
+                db,
+                run_id=admitted_id,
+                generation=outbox_generation,
+                epoch=transport.transport_epoch,
+                worker_id="lane-worker",
+                lease_seconds=600,
+            )
+            assert decision.kind == "claimed", f"the queue refused: {decision.kind}"
+            claim = decision.claim
+            run_row = db.get(Run, admitted_id)
+            assert run_row.status == "running" and run_row.fence == claim.fence
+            job_row = db.query(RunJob).filter_by(run_id=admitted_id).one()
+            assert job_row.lease_until is not None and job_row.owner_id == "lane-worker"
+            db.commit()
+        with TestSessionLocal() as db:
+            run_row = db.get(Run, admitted_id)
+            task_row = TaskRecord(
+                run_id=admitted_id,
+                project_id=project_id,
+                conversation_id=conversation_id,
+                initiator_id=user_id,
+                scope="conversation",
+                mode="auto",
+                graph_version=6,
+                current_revision=1,
+                status="planned",
+                digest=plan.digest,
+                fence=claim.fence,
+                context_json=TaskContext(
+                    root_run_id=admitted_id,
+                    project_id=project_id,
+                    conversation_id=conversation_id,
+                    initiator_id=user_id,
+                    scope="conversation",
+                    mode="auto",
+                    graph_version=6,
+                    original_intent=self.intent_text,
+                ).model_dump_json(),
+                counters_json="{}",
+            )
+            db.add(task_row)
+            db.flush()
+            db.add(
+                TaskPlanRecord(
+                    task_id=task_row.id,
+                    run_id=admitted_id,
+                    revision=1,
+                    digest=plan.digest,
+                    status="validated",
+                    plan_json=plan.model_dump_json(),
+                )
+            )
+            db.flush()
+            db.add(
+                TaskRepairCycle(
+                    task_id=task_row.id,
+                    ordinal=1,
+                    total_attempts=cycle_total_attempts,
+                    grant_id=None,
+                    status="active",
+                )
+            )
+            db.commit()
+            return {
+                "run_id": run_row.id,
+                "message_id": message_id,
+                "project_id": project_id,
+                "conversation_id": conversation_id,
+                "user_id": user_id,
+                "session_id": session_id,
+                "task_id": task_row.id,
+                "claim": claim,
+                "transport_epoch": lane_transport_epoch,
+                "execution": ExecutionConfigV6.model_validate_json(
+                    run_row.execution_configuration
+                ),
+                "python_ref": python_ref,
+                "policy_revision": run_row.tool_policy_revision,
+            }
 
     def _task_input_authority(self):
         """Set up the task input authority through the maintained doors.
@@ -410,21 +627,15 @@ class PlanningJourney:
             snapshot["selected_artifacts"] = [expected.model_dump(mode="json")]
             snapshot["allowed_capabilities"] = [
                 item.model_dump(mode="json")
-                for item in (*self.lane["execution"].allowed_capabilities, self._read_capability())
+                for item in dict.fromkeys(
+                    (*self.lane["execution"].allowed_capabilities, self._read_capability())
+                )
             ]
-            # the loop ceilings this journey's own plan needs, pinned into the
-            # snapshot like every other authority: the read step, the failing
-            # analyze attempt and its repair attempt are three tool-carrying
-            # model requests, and a tool-carrying request is only admitted
-            # while one further request can still be reserved - so the leg
-            # budget here is three tool calls / four turns / four reservations.
-            snapshot["loop_limits"] = {
-                **snapshot["loop_limits"],
-                "max_tool_calls": 3,
-                "max_model_turns": 4,
-                "max_generation_attempts": 4,
-                "max_total_output_tokens": 24_000,
-            }
+            # the loop ceilings stay exactly as the admission door declared
+            # them: this lane never widens a loop limit, so every ceiling the
+            # ceiling tests below pin is the deployment's own row (the fixture
+            # only adds the read capability the plan's first step names and
+            # the input selection - authorities, not budgets).
             pinned = ExecutionConfigV6.model_validate_json(json.dumps(snapshot, sort_keys=True))
             run.execution_configuration = pinned.model_dump_json()
             db.commit()
@@ -497,62 +708,149 @@ class PlanningJourney:
         return invocation
 
     def submit(self, text: str) -> uuid.UUID:
-        """Admit the discussion through the maintained session doors.
+        """The discussion's admission is the MAINTAINED door's own write.
 
-        The lane's admitted execution already owns the session (the accepted
-        lane seeding), so the discussion lands behind that owner: the owner
-        door transfers the writer to the live claim and the durable rows show
-        the admitted frontier and owner - the run really is admitted, not
-        just a message added to a table.
+        The lane admitted this very message through ``admit_session_input``
+        (the run, the session, the frontier ``SessionEntry`` and the queued
+        command are the door's rows); handing the same message back asks the
+        door to re-admit it, which stays idempotent and returns the same run -
+        so the pinned frontier and owner transfer are the door's writes, never
+        a fixture's.
         """
-        from src.openship.chat.models import Message
-        from src.openship.runs.sessions.admission import acquire_session_owner
-        from src.openship.runs.sessions.models import ConversationSession, SessionEntry
+        from src.openship.runs.sessions.admission import (
+            acquire_session_owner,
+            admit_session_input,
+        )
+        from src.openship.runs.sessions.models import ConversationSession
 
-        message_id = uuid.uuid4()
+        assert text == self.intent_text, (
+            "submit admits the discussion the lane pinned; a different text "
+            "would be a different message and must go through the door itself"
+        )
         with TestSessionLocal() as db:
-            message = Message(
-                id=message_id,
+            session_before = db.get(ConversationSession, self.lane["session_id"])
+            assert session_before.owner_run_id == self.lane["run_id"]
+            admitted = admit_session_input(
+                db,
+                user_id=self.lane["user_id"],
                 conversation_id=self.lane["conversation_id"],
-                run_id=self.lane["run_id"],
-                role="user",
-                content=text,
+                message_id=self.lane["message_id"],
+                through_sequence=session_before.input_frontier,
             )
-            db.add(message)
-            db.flush()
-            db.commit()
-        self.intent_text = text
-        with TestSessionLocal() as db:
-            entry = SessionEntry(
-                session_id=self.lane["session_id"],
-                stable_id=f"input:{message_id}",
-                sequence=0,
-                provenance="message",
-                reference_type="message",
-                reference_id=str(message_id),
+            assert admitted.id == self.lane["run_id"], (
+                "the door's replay returns the run it admitted: no second "
+                "run, no hand-written session entry"
             )
-            db.add(entry)
-            db.flush()
             owner = acquire_session_owner(db, claim=self.lane["claim"])
-            session = db.get(ConversationSession, self.lane["session_id"])
-            assert owner.session_id == session.id
-            assert session.owner_run_id == self.lane["run_id"]
+            assert owner.session_id == self.lane["session_id"]
+            assert session_before.input_frontier == 1
             db.commit()
         return self.lane["run_id"]
 
-    def answer(self, command: str) -> dict:
-        """One ordinary chat reply through the maintained clients door."""
-        self._ensure_conversation_graph(reply=command)
-        return self._invoke_conversation(self._conversation_payload(command))
+    def chat_turn(self, content: str) -> str:
+        """One chat model turn through the MAINTAINED runner and adapter doors.
 
-    def run_until_parked(self, request_id: str) -> dict:
-        self._ensure_conversation_graph()
-        payload = self._conversation_payload("confirm the plan?")
-        payload["committed_request"] = {"request_id": request_id}
-        return self._invoke_conversation(payload)
+        ``run_model_turn`` builds the adapter through the registry factory
+        this lane installed (the scripted transport stands in for the SDK at
+        its outermost edge only), so the reply below really is the typed text
+        the lane's own model leg produced - no canned client answer.
+        """
+        import time
+        from asyncio import run as _run
 
-    def resume(self, resume_value: dict) -> dict:
-        return self._invoke_conversation(Command(resume=resume_value))
+        from src.openship.providers.attempts import DatabaseAttemptRecorder
+        from src.openship.providers.contracts import (
+            ChatMessage,
+            ModelRequest,
+            RunModelConfig,
+        )
+        from src.openship.providers.control import InvocationControl
+        from src.openship.providers.runner import (
+            authorize_current_profile,
+            run_model_turn,
+        )
+
+        config = RunModelConfig.model_validate_json(self.state["model_configuration"])
+        request = ModelRequest(
+            messages=(ChatMessage(role="user", content=content),),
+            max_output_tokens=128,
+        )
+        recorder = DatabaseAttemptRecorder(
+            lambda: TestSessionLocal(),
+            self.lane["run_id"],
+            self.lane["claim"].fence,
+            commit_each=True,
+        )
+        control = InvocationControl(
+            deadline=time.monotonic() + 60,
+            clock=time.monotonic,
+            stop=lambda: False,
+        )
+        turn = _run(
+            run_model_turn(
+                request,
+                config,
+                control,
+                recorder,
+                authorize_profile=authorize_current_profile,
+            )
+        )
+        return str(turn.text)
+
+    def confirm_plan_through_decision(self, typed_reply: str) -> None:
+        """Consume the parked plan confirmation through ``apply_decision``.
+
+        The action is the word the lane's own model leg actually typed - the
+        maintained door (``runs/tasks/decisions.py``) enforces the plan-
+        confirmation action vocabulary and binds the command to the durable
+        decision row's own revision and digest, refusing every other shape.
+        The run comes back from the maintained v6 acquisition door (``claim_run``)
+        because consuming the confirmation re-queues it under a new command
+        generation; the lane's claim is replaced by that door's write.
+        """
+        import uuid
+        from datetime import UTC, datetime
+
+        from src.openship.runs.models import RunJob
+        from src.openship.runs.queue import claim_run
+        from src.openship.runs.tasks.contracts import TaskDecisionCommand
+        from src.openship.runs.tasks.decisions import apply_decision
+        from src.openship.runs.tasks.models import TaskDecisionRecord
+
+        typed = typed_reply.strip().lower()
+        action = "reject" if typed.startswith("reject") else "confirm"
+        with TestSessionLocal() as db:
+            open_rows = db.query(TaskDecisionRecord).filter_by(
+                run_id=self.lane["run_id"], state="open"
+            ).all()
+            assert len(open_rows) == 1, "the park wrote exactly one open request"
+            parked_request = open_rows[0]
+            apply_decision(
+                db,
+                principal_id=self.lane["user_id"],
+                run_id=self.lane["run_id"],
+                command=TaskDecisionCommand(
+                    client_request_id=uuid.uuid4(),
+                    request_id=parked_request.request_id,
+                    plan_revision=parked_request.plan_revision,
+                    expected_digest=parked_request.expected_digest,
+                    action=action,
+                ),
+                now=datetime.now(UTC),
+            )
+            db.commit()
+        with TestSessionLocal() as db:
+            job = db.query(RunJob).filter_by(run_id=self.lane["run_id"]).one()
+            decision = claim_run(
+                db,
+                run_id=self.lane["run_id"],
+                generation=job.dispatch_generation,
+                epoch=self.lane["transport_epoch"],
+                worker_id=self.lane["claim"].worker_id,
+                lease_seconds=600,
+            )
+            assert decision.kind == "claimed", f"the queue refused: {decision.kind}"
+            self.lane["claim"] = decision.claim
 
     def walk(self) -> dict:
         """One connected walk of the compiled graph over the durable thread.
@@ -568,11 +866,13 @@ class PlanningJourney:
 
         Mirrors the accepted restart lanes (a NEW ``Worker`` object over the
         durable thread with the shared saver, processing the durable claim),
-        not a re-invocation of the graph with a copied state dict. The
-        refusal the maintained chat turn sees at this boundary is recorded by
-        an observation-only spy on the conversation graph's error door, so the
-        test pins the refusal the worker really saw instead of papering it
-        over: the restart boundary beyond that edge stays OPEN with owner 19E-PG.
+        not a re-invocation of the graph with a copied state dict. What this
+        boundary demonstrates is the maintained refusal recorded on the
+        PRODUCT rows - the run reads back ``failed``/``execution_interrupted``
+        with nothing new minted across the boundary. The committed-effects
+        REPLAY this lane must eventually show through a restarted worker stays
+        OPEN with owner 19E-PG (the recorded ``entry_reconcile`` gate), and a
+        refusing worker is never called a replay.
         """
         worker = Worker(
             worker_id=self.lane["claim"].worker_id,
@@ -643,27 +943,6 @@ class PlanningJourney:
             )
             save_plan(db, claim, plan, expected_revision=0, context=context)
             db.commit()
-
-    def _ensure_conversation_graph(self, reply: str | None = None):
-        if self.conversation_graph is not None:
-            return
-        answers = [PLAN_CONFIRMED_REPLY, CONVERSATION_REPLY]
-        if reply is not None:
-            answers.insert(0, reply)
-        clients = FakeClients(iter(answers))
-        self.conversation_clients = clients
-        self.conversation_graph = build_conversation_graph(
-            InMemorySaver(),
-            runtime_factory=_runtime_factory(clients),
-        )
-
-    def _conversation_payload(self, content: str) -> dict:
-        return {"new_input": _graph_input(content, 0)}
-
-    def _invoke_conversation(self, payload) -> dict:
-        return self.conversation_graph.invoke(
-            payload, config=self.graph_config, durability="sync"
-        )
 
     @property
     def run_id(self):

@@ -535,11 +535,14 @@ def test_static_transport_refuses_unexpected_or_exhausted_script(tmp_path):
 def test_selected_service_model_cannot_fall_back_to_real_provider(monkeypatch):
     """Credentials present never authorize real transport: zero real-SDK builds
     on the local runner lanes this case exercises - normal, retry, missing
-    (exhausted) scripted answers - with the poison at the SDK client-factory
-    position the maintained adapter builds through. The genuinely restarted-Worker
-    boundary is pinned in ``test_planning_v2_journeys.py`` (fresh maintained
-    worker + zero poison hits there); this file's proof covers exactly the
-    local runner lanes, never "every Task 19 lane"."""
+    (exhausted) scripted answers and an unexpected scripted stage - with the
+    poison at BOTH real-client positions: the SDK client itself and the
+    maintained adapter's ``build_client`` door the registry factory would
+    otherwise build through. The genuinely restarted-Worker boundary is
+    pinned in ``test_planning_v2_journeys.py`` (fresh maintained worker +
+    zero poison hits there); this file's proof covers exactly the local
+    runner lanes, never "every Task 19 lane" - and there the committed-
+    effects REPLAY through a restarted worker stays OPEN with owner 19E-PG."""
     real_sdk_calls: list = []
 
     def poison_real_factory(*args, **kwargs):
@@ -577,7 +580,8 @@ def test_selected_service_model_cannot_fall_back_to_real_provider(monkeypatch):
         binding_origin="submission",
     )
     transport = StrictScriptTransport(load_script("fallback-refusal"))
-    install_static_model(monkeypatch, transport)
+    build_client_calls: list = []
+    install_static_model(monkeypatch, transport, poison_factory_calls=build_client_calls)
 
     recorder = FakeRecorder()
     normal = asyncio.run(
@@ -637,3 +641,39 @@ def test_selected_service_model_cannot_fall_back_to_real_provider(monkeypatch):
         )
     assert "exhausted" in str(restart_refused.value.cause)
     assert real_sdk_calls == []  # zero real-SDK factory calls, every local path
+
+    # the same guard with the maintained adapter's OWN client-factory door
+    # poisoned: the normal, the retry and the exhausted scripted answers above
+    # all ran without ever asking for a real SDK client - the build door is
+    # the position the maintained adapter would use, and it recorded nothing.
+    assert build_client_calls == [], (
+        "zero real client-factory builds on the normal, retry and exhausted "
+        "runner legs"
+    )
+
+    # an UNEXPECTED scripted stage also travels through the poisoned runner:
+    # the stage check refuses before any answer, and the runner reports its
+    # own invalid_response with that refusal as the cause.
+    guarded = StrictScriptTransport(load_script("transport-guards"))
+    install_static_model(monkeypatch, guarded, poison_factory_calls=build_client_calls)
+    with pytest.raises(ProviderError) as unexpected:
+        asyncio.run(
+            run_model_turn(
+                _sentinel_model_request(),
+                config,
+                InvocationControl(deadline=5.0, clock=lambda: 0.0, stop=lambda: False),
+                recorder,
+            )
+        )
+    assert unexpected.value.code == "invalid_response"
+    assert "expects" in str(unexpected.value.cause), (
+        "the transport's own stage refusal is the cause the runner reports"
+    )
+    assert guarded.script_consumed == 0, "a refused stage consumes no scripted answer"
+    assert build_client_calls == [], (
+        "the unexpected leg never reached the client-factory door either: "
+        "normal, retry, exhausted and unexpected-through-runner are the "
+        "boundaries this file proves, while the genuinely restarted-Worker "
+        "boundary is another file's (the journeys lane, where the committed-"
+        "effects REPLAY stays OPEN with owner 19E-PG)"
+    )

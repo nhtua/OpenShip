@@ -21,6 +21,10 @@ from tests.providers.conftest import (
 #: Bounded facts kept per request in the transport's log: never raw bodies.
 _FACT_CHARS = 512
 
+#: The read-only view ``seen`` hands back: nested mutation is refused, so the
+#: recorded evidence cannot be restaged through the entry it was handed out.
+from types import MappingProxyType as _MappingView
+
 
 def _request_facts(kwargs: dict) -> dict:
     messages = kwargs.get("messages") or []
@@ -169,7 +173,9 @@ class StrictScriptTransport:
 
     @property
     def seen(self) -> tuple:
-        return tuple(self._seen)
+        # non-aliasing: each entry is a read-only view, so a caller cannot
+        # restage the recorded evidence by mutating what it was handed back
+        return tuple(_MappingView(entry) for entry in self._seen)
 
     @property
     def script_consumed(self) -> int:

@@ -39,22 +39,10 @@
   },
   {
     "expects": {
-      "tool_choice": "auto",
-      "tools_include": [
-        "python_execute"
-      ]
+      "tool_choice": "none"
     },
     "answer": {
-      "tool_call": {
-        "id": "call-analyze-2",
-        "name": "python_execute",
-        "arguments": {
-          "source": "values = {'count': 2}\nprint(values['temperature'])\n",
-          "input_ids": {},
-          "parameters": {},
-          "output_media": {}
-        }
-      }
+      "text": "the ceiling admits no tool call for this leg"
     }
   }
 ]

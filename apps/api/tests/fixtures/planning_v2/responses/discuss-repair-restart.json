@@ -1,6 +1,16 @@
 [
   {
     "expects": {
+      "contains": [
+        "Review the plan"
+      ]
+    },
+    "answer": {
+      "text": "confirm"
+    }
+  },
+  {
+    "expects": {
       "tool_choice": "auto",
       "tools_include": [
         "workspace_read_file"
