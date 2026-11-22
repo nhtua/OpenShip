@@ -41,10 +41,16 @@ property is proven, not assumed:
 * ``downgrade planning045`` with v6 rows present REFUSES through the pinned
   coded path in ``planning046``'s own preflight - walking
   ``planning047 -> planning046`` first, then stopping - and no v6 row is lost.
-* two concurrent exhaustion determinations for one (conversation, run) land
-  exactly ONE moment and ONE outbox notice: the emitter holds the maintained
-  conversation-scope lock before its dedup recheck, and the durable index
-  backs the exactly-once authority.
+* two SEPARATE PROCESSES calling the maintained emitter door for one
+  (conversation, run) pair land exactly ONE exhaustion event and ONE outbox
+  notice: each child reports only DB-side counts read through the maintained
+  ``Event``/``Outbox`` rows (per-child after-door ``(1, 1)``, one shared event
+  id, one DB-clock ``created_at``) and no second moment was minted; the durable
+  ``uq_events_repair_exhausted_run`` index refuses a violating row outright.
+  NOT claimed here: that the two door transactions OVERLAPPED at the emitter's
+  ``for_update`` lock / landed-recheck boundary - a sequential schedule yields
+  the same readings, so that contention gate is OPEN and owned by Task 19F's
+  real PG race harness (the concurrent exhaustion notice test, plan line 336).
 * gate-off rollback (``planning_v2_enabled`` stays False in source, never
   flipped): the durable v6 rows stay READABLE through the maintained
   projection while the MAINTAINED v6 entry points refuse with their own
@@ -1301,9 +1307,11 @@ def test_two_emitter_processes_land_one_event_lock_boundary_gate_open(
 ):
     """Two real door calls land ONE moment; lock-boundary overlap is NOT claimed.
 
-    Fix round 2 review Important 1 chose route (b) for the contention leg: the
-    strongest evidence the credential-free lane can produce with MAINTAINED
-    authority only. What this test establishes, precisely:
+    Fix round 2 review Important 1 narrowed this leg to what the credential-free
+    lane demonstrates under that name, and fix round 3 review Important 1/2
+    aligned its wording: acceptance claims matched to the open gates, and "not
+    implemented in this unit" instead of any infeasibility claim. What this test
+    establishes, precisely:
 
     * Two separate processes each drive the MAINTAINED emitter door
       (``_emit_repair_exhausted`` over its own engine/session - no fixture
@@ -1319,16 +1327,21 @@ def test_two_emitter_processes_land_one_event_lock_boundary_gate_open(
       BY the ``uq_events_repair_exhausted_run`` index itself.
 
     What this test deliberately does NOT claim, and stays an OPEN qualification
-    gate owned by Task 19F's real PG fault/race harness: that the two door
+    gate OWNED BY TASK 19F - whose real PG race harness owns the concurrent
+    exhaustion notice test at plan line 336: that the two door
     TRANSACTIONS overlapped AT the emitter's maintained ``for_update`` lock /
-    landed-recheck boundary. The arrival marker barrier sits BEFORE either
-    child's door transaction opens, so a sequential schedule - child one's
-    whole transaction, then child two's - produces exactly these readings too.
-    The emitter's lock-acquire / recheck / mint / commit is one atomic
-    maintained transaction with no hook to hold it open across a process
-    boundary, so the lane lacks the authority to observe that blocking;
-    ``run_selected_tests.py --full-lane`` and this file's own pytest run are
-    the reproducing commands, and nothing here labels that gate green.
+    landed-recheck boundary. That observation is NOT IMPLEMENTED IN THIS UNIT,
+    and this says nothing about the property being out of reach: the candidate
+    external coordination design - one real SEPARATE transaction taking the
+    SAME maintained conversation-scope lock, with observable PostgreSQL waiters
+    / blocking before it releases - is a plausible design whose suitability is
+    unverified here, and it is deferred to 19F, the approved owner. What this
+    file records is only that the emitter itself exposes no hook to extend, and
+    that the arrival marker barrier sits BEFORE either child's door transaction
+    opens - so a sequential schedule (child one's whole transaction, then child
+    two's) produces exactly these readings too, which is why this leg must not
+    be read as contention evidence and nothing here labels that gate green.
+    Reproducers: this file's pytest run and ``run_selected_tests.py --full-lane``.
     """
     bounded_lane, lane_url, work, engine = pg_populated_lane
     assert _stamped(lane_url) == HEAD_REVISION

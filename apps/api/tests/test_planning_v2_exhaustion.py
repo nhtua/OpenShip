@@ -31,6 +31,11 @@ Every charge/dispatch reading in this file is the maintained ledger reading
 (``_v6_ledger``/``_dispatch_consumed`` and the allowance row), so "charged
 nothing" is pinned before and after each runtime-state change around the
 invalid-plan and stale-assessment legs, not asserted as a fixture count.
+The (event, notice) pair is read the same way - through the maintained
+``Event``/``Outbox`` rows via ``_exhaustion_mint`` - and in all four reached
+legs it is snapshotted BEFORE the routed decision and re-read after it, so the
+zero-mint claim is a measured delta and the minted leg's ``(1, 1)`` is a
+measured single increment (fix round 3 review Minor 1).
 """
 
 from __future__ import annotations
@@ -225,7 +230,9 @@ def test_exhaustion_rejects_invalid_v6_plan():
     The row is v6-shaped but incomplete: it is not a valid ``TaskPlanV2`` and
     it is not an explicitly foreign schema-1 ``TaskPlan``, so the emitter may
     not claim the lane is merely unprojectable. The maintained ``plan_invalid``
-    reason surfaces, still with no moment and no payload of its own invention.
+    reason surfaces, still with no moment and no payload of its own invention -
+    and the (event, notice) pair is read through the maintained rows BEFORE the
+    refusal and again after it, so that zero is a measured delta.
     """
     with TestSessionLocal() as db:
         lane = _repair_exhaustion_lane(db, total_attempts=1)
@@ -233,6 +240,11 @@ def test_exhaustion_rejects_invalid_v6_plan():
         row = _plan_row(db, task.id)
         row.plan_json = _malformed_v6_plan_json()
         db.commit()
+        run_id = lane["invocation"].claim.run_id
+        mint_before = _exhaustion_mint(
+            db, conversation_id=lane["conversation"].id, run_id=run_id
+        )
+        assert mint_before == (0, 0), mint_before
         runtime_before = _lane_runtime_state(db, task_id=task.id)
         # The row really is malformed for BOTH maintained contracts: this is
         # what separates it from the foreign-plan leg below.
@@ -240,17 +252,15 @@ def test_exhaustion_rejects_invalid_v6_plan():
             TaskPlanV2.model_validate_json(row.plan_json)
         with pytest.raises(ValidationError):
             TaskPlan.model_validate_json(row.plan_json)
-        run_id = lane["invocation"].claim.run_id
         with pytest.raises(VerificationError) as refused:
             _settled_failure_repair(lane["invocation"], lane["published"])
         assert refused.value.code == "plan_invalid"
         assert refused.value.message == "the stored plan is not a valid v6 plan"
-        assert (
-            _exhaustion_mint(
-                db, conversation_id=lane["conversation"].id, run_id=run_id
-            )
-            == (0, 0)
+        mint_after = _exhaustion_mint(
+            db, conversation_id=lane["conversation"].id, run_id=run_id
         )
+        assert mint_after == (0, 0), mint_after
+        assert mint_after == mint_before, "the refused route minted no event/notice"
         _assert_runtime_unchanged(runtime_before, db, task_id=task.id)
 
 
@@ -260,25 +270,31 @@ def test_foreign_plan_does_not_invent_public_payload():
     This is the explicitly foreign shape the bounded-repair lanes seed, so
     omitting a payload stays correct - and it stays the ONLY honest omission:
     the lane still stops with its maintained stop word and its own awaiting
-    words, and neither an event nor its outbox notice appears.
+    words, and neither an event nor its outbox notice appears - the pair read
+    through the maintained rows before the routed decision and after it.
     """
     with TestSessionLocal() as db:
         lane = _repair_exhaustion_lane(db, total_attempts=1, plan="v5")
         task = lane["task"]
         assert _plan_row(db, task.id).plan_json == _foreign_plan_json()
+        mint_before = _exhaustion_mint(
+            db,
+            conversation_id=lane["conversation"].id,
+            run_id=lane["invocation"].claim.run_id,
+        )
+        assert mint_before == (0, 0), mint_before
         runtime_before = _lane_runtime_state(db, task_id=task.id)
         route = _settled_failure_repair(lane["invocation"], lane["published"])
         assert route is not None
         assert route["stopped"] == "allowance_exhausted"
         assert route["next_action"] == "stop"
-        assert (
-            _exhaustion_mint(
-                db,
-                conversation_id=lane["conversation"].id,
-                run_id=lane["invocation"].claim.run_id,
-            )
-            == (0, 0)
+        mint_after = _exhaustion_mint(
+            db,
+            conversation_id=lane["conversation"].id,
+            run_id=lane["invocation"].claim.run_id,
         )
+        assert mint_after == (0, 0), mint_after
+        assert mint_after == mint_before, "the stopped route minted no event/notice"
         assert db.get(TaskAllowanceRecord, task.id).consumed_json == json.dumps(
             {}, sort_keys=True
         )
@@ -404,7 +420,10 @@ def test_stale_assessment_mints_no_exhaustion_event():
     The attempt settled without binding its published report digest, so
     freshness refuses the claim before any exhaustion determination - and the
     same lane shape WITHOUT that drift does mint its one moment, which is how
-    this pins the freshness branch rather than an earlier guard.
+    this pins the freshness branch rather than an earlier guard. Both lanes
+    snapshot their (event, notice) pair through the maintained rows before the
+    routed decision, so the waited lane's zero and the minted lane's ``(1, 1)``
+    are measured deltas.
     """
     with TestSessionLocal() as db:
         drifted = _repair_exhaustion_lane(db, total_attempts=1)
@@ -412,30 +431,43 @@ def test_stale_assessment_mints_no_exhaustion_event():
         stale_attempt = _attempts_on_step(db, drifted["task"].id)[0]
         stale_attempt.diagnostic_digest = None
         db.commit()
+        stale_mint_before = _exhaustion_mint(
+            db,
+            conversation_id=drifted["conversation"].id,
+            run_id=drifted["invocation"].claim.run_id,
+        )
+        fresh_mint_before = _exhaustion_mint(
+            db,
+            conversation_id=current["conversation"].id,
+            run_id=current["invocation"].claim.run_id,
+        )
+        assert stale_mint_before == (0, 0), stale_mint_before
+        assert fresh_mint_before == (0, 0), fresh_mint_before
         drifted_runtime = _lane_runtime_state(db, task_id=drifted["task"].id)
         current_runtime = _lane_runtime_state(db, task_id=current["task"].id)
 
         stale_route = _settled_failure_repair(drifted["invocation"], drifted["published"])
         assert stale_route is None, "a lagging claim reached the repair decision"
-        assert (
-            _exhaustion_mint(
-                db,
-                conversation_id=drifted["conversation"].id,
-                run_id=drifted["invocation"].claim.run_id,
-            )
-            == (0, 0)
+        stale_mint_after = _exhaustion_mint(
+            db,
+            conversation_id=drifted["conversation"].id,
+            run_id=drifted["invocation"].claim.run_id,
         )
+        assert stale_mint_after == (0, 0), stale_mint_after
+        assert stale_mint_after == stale_mint_before, "the wait edge minted no moment"
 
         _assert_runtime_unchanged(drifted_runtime, db, task_id=drifted["task"].id)
         fresh_route = _settled_failure_repair(current["invocation"], current["published"])
         assert fresh_route is not None
         assert fresh_route["stopped"] == "allowance_exhausted"
-        assert (
-            _exhaustion_mint(
-                db,
-                conversation_id=current["conversation"].id,
-                run_id=current["invocation"].claim.run_id,
-            )
-            == (1, 1)
+        fresh_mint_after = _exhaustion_mint(
+            db,
+            conversation_id=current["conversation"].id,
+            run_id=current["invocation"].claim.run_id,
         )
+        assert fresh_mint_after == (1, 1), fresh_mint_after
+        assert fresh_mint_after == (
+            fresh_mint_before[0] + 1,
+            fresh_mint_before[1] + 1,
+        ), "exactly one moment and one notice landed"
         _assert_runtime_unchanged(current_runtime, db, task_id=current["task"].id)
