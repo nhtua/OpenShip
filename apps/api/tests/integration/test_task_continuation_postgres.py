@@ -76,13 +76,13 @@ def test_fresh_chain_to_046_settles_a_resolved_stop_on_pg(owned_schema, tmp_path
     live session authority, with no grant and no successor minted."""
     _, url, _ = owned_schema
     api_root = Path(__file__).parents[2]
-    assert len(list((api_root / "alembic" / "versions").glob("[0-9]*.py"))) == 46
+    assert len(list((api_root / "alembic" / "versions").glob("[0-9]*.py"))) == 47
     upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
     assert upgraded.returncode == 0, upgraded.stderr
     with create_engine(url).connect() as connection:
         assert (
             connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            == "planning046"
+            == "planning047"
         )
     engine = create_engine(url)
     with Session(engine) as db:

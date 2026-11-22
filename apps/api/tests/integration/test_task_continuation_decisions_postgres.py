@@ -1,11 +1,15 @@
 """PostgreSQL qualification of the planning046 continuation-decision records.
 
 Three legs, mirroring the 045 module's PostgreSQL patterns: a fresh schema
-upgrades to ``planning045`` and then to ``planning046``; a schema stamped at the
-real inbox038 surface carrying v5 decision rows upgrades through the whole
-chain with those rows intact; and a downgrade refuses while v6 decisions and
-grants exist. Credentials are never written: the endpoint comes from the
-process environment only.
+upgrades to ``planning045`` and then to the current head ``planning047``; a
+schema stamped at the real inbox038 surface carrying v5 decision rows upgrades
+through the whole chain with those rows intact; and a downgrade refuses while
+v6 decisions and grants exist - PostgreSQL runs the multi-revision walk in ONE
+transaction, so ``planning046``'s coded refusal unwinds the whole
+``planning047 -> planning045`` attempt and the head stays ``planning047`` with
+every row intact.
+Credentials are never written: the endpoint comes from the process environment
+only.
 """
 
 from __future__ import annotations
@@ -143,7 +147,7 @@ def _seed_legacy_v5_rows(db: Session) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
 def test_fresh_schema_upgrades_to_planning045_then_046(owned_schema, tmp_path):
     _, url, _ = owned_schema
     api_root = Path(__file__).parents[2]
-    assert len(list((api_root / "alembic" / "versions").glob("[0-9]*.py"))) == 46
+    assert len(list((api_root / "alembic" / "versions").glob("[0-9]*.py"))) == 47
     to_045 = _run_alembic(api_root, tmp_path, url, "upgrade", "planning045")
     assert to_045.returncode == 0, to_045.stderr
     with create_engine(url).connect() as connection:
@@ -160,7 +164,7 @@ def test_fresh_schema_upgrades_to_planning045_then_046(owned_schema, tmp_path):
             connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-            == "planning046"
+            == "planning047"
         )
         grant_columns = {
             item["name"]
@@ -229,7 +233,7 @@ def test_populated_upgrade_from_inbox038_preserves_v5_decisions(owned_schema, tm
             connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-            == "planning046"
+            == "planning047"
         )
         assert connection.execute(
             text(
@@ -323,7 +327,7 @@ def test_downgrade_refuses_when_v6_decisions_exist(owned_schema, tmp_path):
             connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-            == "planning046"
+            == "planning047"
         )
         assert (
             connection.execute(text("SELECT COUNT(*) FROM task_grants")).scalar_one()

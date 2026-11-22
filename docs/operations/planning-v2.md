@@ -19,14 +19,16 @@ does not line up.
 
 ## Rollout
 
-The durable schema and readers are already at Alembic head `planning046`;
+The durable schema and readers are already at Alembic head `planning047`;
 enabling planning v2 is a separate decision from having the state.
 
 1. **Upgrade the data.** Run the migration chain through head
-   `inbox038 → planning046`. The chain is safe to re-run on a populated
+   `inbox038 → planning047`. The chain is safe to re-run on a populated
    deployment: the revision files are byte-untouched and the rollout adds no
-   new revision (the whole v6 surface already exists at head, including the
-   hard-cap carrier below). Nothing in the chain rewrites an existing v6 row.
+   new v6 surface (planning047 adds only the narrow exhaustion-identity index,
+   no rows and no new columns; the whole v6 surface already exists at head,
+   including the hard-cap carrier below). Nothing in the chain rewrites an
+   existing v6 row.
 2. **Leave the gate off until you want v6 work.** The source gate is
    `planning_v2_enabled: bool = False` in `src/openship/config.py`. It is
    never flipped in the source tree; tests monkeypatch it only. With the gate
@@ -57,8 +59,8 @@ Rollback means: stop planning v2 work while keeping the conversation usable.
 * **A downgrade that would drop v6 rows refuses.** Do not "roll back" by
   running an Alembic downgrade while v6 rows exist: the downgrade path
   refuses in that state rather than deleting the session lineage, and the
-  head stays `planning046`. Verify the head and the revision count
-  (46 revisions) after any migration work.
+  head stays `planning047`. Verify the head and the revision count
+  (47 revisions) after any migration work.
 * **Never hand-delete the session lineage** to roll back. Use the retention
   semantics below: archive suspends, explicit delete removes, and routine
   cleanup never touches the protected set.

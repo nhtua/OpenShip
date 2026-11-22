@@ -1,28 +1,50 @@
-"""Rollout/rollback safety for the planning-v2 chain at ``planning046`` (Task 18D, spec 18-D1 / P6).
+"""Rollout/rollback safety for the planning-v2 chain at the CURRENT head (Task 18D/19B, spec 18-D1 / P6 / 7.2).
+
+The head moved at Task 19B: ``planning047`` adds the narrow exhaustion-identity
+index (19B-N1), so every current-head leg walks the segment to
+``inbox038 -> planning047``. Task 18's pinned evidence stays byte-intact below:
+``planning046``'s own downgrade refusal, its revision bytes and the historical
+explicit-revision legs keep naming that revision.
 
 Every migration leg runs BOTH ways on BOTH dialects, so the additive-replay
 property is proven, not assumed:
 
-* ``inbox038 -> planning046`` re-run GREEN on a FRESH database (the chain is
+* ``inbox038 -> planning047`` re-run GREEN on a FRESH database (the chain is
   built to ``inbox038`` from empty, then the segment is applied as one
   ``upgrade inbox038:head`` step).
-* ``inbox038 -> planning046`` re-run GREEN over an ACCUMULATING v6 population
+* ``inbox038 -> planning047`` re-run GREEN over an ACCUMULATING v6 population
   (task records, sessions, checkpoint receipts, ``task_allowances``,
-  ``TaskInputBinding``, decision rows): the segment is applied revision by
-  revision and each surface the revision just made available is seeded before
-  the NEXT revision runs, so every later revision applies with the earlier
-  durable rows already on the DB and must leave them intact. A whole-segment
-  replay against a reset stamp is NOT attempted and is recorded as unsupported:
-  ``planning039``/``040``/``041``/``043`` create tables and columns
-  unconditionally, so replaying them on an already-migrated schema raises
-  (observed returncode 255) - the honest proof of the additive property is the
-  per-revision replay over accumulating rows.
-* the old revision files, ``alembic/env.py``, ``script.py.mako`` and
-  ``alembic.ini`` are byte-identical to git at this unit's BASE (hash-compared,
-  plus a clean ``git diff``), the revision set is unchanged and alembic still
-  reports ONE head: ``planning046``.
+  ``TaskInputBinding``, decision rows and one exhaustion moment): the segment
+  is applied revision by revision and each surface the revision just made
+  available is seeded before the NEXT revision runs, so every later revision
+  applies with the earlier durable rows already on the DB and must leave them
+  intact. A whole-segment replay against a reset stamp is NOT attempted and is
+  recorded as unsupported: ``planning039``/``040``/``041``/``043`` create
+  tables and columns unconditionally, so replaying them on an already-migrated
+  schema raises (observed returncode 255) - the honest proof of the additive
+  property is the per-revision replay over accumulating rows.
+* the 46 revision files that existed at this unit's BASE, ``alembic/env.py``,
+  ``script.py.mako`` and ``alembic.ini`` are byte-identical to git at BASE
+  (hash-compared, plus a clean ``git diff``); the ONLY delta on disk is the
+  new ``planning047`` revision file, and alembic reports exactly ONE head:
+  ``planning047`` over 47 revisions.
+* ``planning047``'s own upgrade refuses with its pinned coded reason when the
+  populated head already carries two exhaustion moments for one
+  (conversation, run) pair: the refusal lands no index, keeps every row and
+  leaves the stamp at ``planning046`` - migration neither merges nor deletes
+  a collision.
+* ``planning047``'s index is NARROW: only the ``task.repair_exhausted`` family
+  with a non-null run is constrained; other event types and NULL-run rows
+  repeat freely under the same (conversation, run).
+* ``downgrade planning046`` from the head succeeds and drops ONLY that index:
+  every row survives and the stamp lands at ``planning046``.
 * ``downgrade planning045`` with v6 rows present REFUSES through the pinned
-  coded path in ``planning046``'s own preflight and no v6 row is lost.
+  coded path in ``planning046``'s own preflight - walking
+  ``planning047 -> planning046`` first, then stopping - and no v6 row is lost.
+* two concurrent exhaustion determinations for one (conversation, run) land
+  exactly ONE moment and ONE outbox notice: the emitter holds the maintained
+  conversation-scope lock before its dedup recheck, and the durable index
+  backs the exactly-once authority.
 * gate-off rollback (``planning_v2_enabled`` stays False in source, never
   flipped): the durable v6 rows stay READABLE through the maintained
   projection while the MAINTAINED v6 entry points refuse with their own
@@ -43,12 +65,14 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import uuid as uuid_module
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, insert, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.openship.artifacts.models import Artifact
@@ -58,7 +82,7 @@ from src.openship.config import settings
 from src.openship.runs.dispatch import UnsupportedGraphVersion, resolve_graph
 from src.openship.runs.inbox.models import ConversationInboxEntry
 from src.openship.runs.inbox.promotion import promote_next_message
-from src.openship.runs.models import Run
+from src.openship.runs.models import Event, Outbox, Run
 from src.openship.runs.sessions.admission import (
     RESTORE_BLOCKED_REASON,
     SessionAdmissionError,
@@ -83,6 +107,7 @@ from src.openship.runs.tasks.v6_projections import project_task_summary_v2
 from src.openship.workspace.models import Project
 from tests.fixtures.planning_v2.pg_scope import (
     PG_LANE_SELECTOR,
+    _sanitize,
     migrate_scope,
     open_pg_scope,
     require_lane,
@@ -94,7 +119,7 @@ API_ROOT = Path(__file__).parents[2]
 REPO_ROOT = API_ROOT.parents[1]
 #: 18-D's BASE: 18-A/18-B/18-C are closed and the head is this commit.
 BASE_COMMIT = "596296c"
-HEAD_REVISION = "planning046"
+HEAD_REVISION = "planning047"
 SEGMENT_START = "inbox038"
 #: The segment in order; each step is one alembic ``upgrade`` command.
 SEGMENT_STEPS = (
@@ -106,6 +131,7 @@ SEGMENT_STEPS = (
     "planning044",
     "planning045",
     "planning046",
+    "planning047",
 )
 #: The v6 surfaces seeded as soon as the revision that created them applies.
 SEED_AFTER = {
@@ -115,6 +141,7 @@ SEED_AFTER = {
     "planning044": "allowance",
     "planning045": "binding",
     "planning046": "decision",
+    "planning047": "exhaustion",
 }
 #: Pinned coded refusal raised by ``planning046``'s own downgrade preflight
 #: (alembic/versions/046_task_continuation_decisions.py:189).
@@ -122,6 +149,17 @@ DOWNGRADE_REFUSAL = "cannot downgrade while task-owned v6 decisions or grants ex
 #: The maintained refusal message for foreign/archived/other dispositions -
 #: pinned so the new blocked-disposition reason did not move it.
 SCOPE_REFUSAL = "session scope is foreign or archived"
+#: Pinned coded refusal raised by ``planning047``'s own upgrade preflight
+#: (alembic/versions/047_repair_exhausted_event_uniqueness.py): a populated
+#: head already carrying a duplicate exhaustion pair refuses before the
+#: index lands, every row survives and the stamp stays at ``planning046``.
+PREFLIGHT_REFUSAL = "planning047_duplicate_repair_exhausted_events"
+#: The ONLY revision delta at this unit: 46 BASE files plus this new one.
+NEW_REVISION_FILE = "apps/api/alembic/versions/047_repair_exhausted_event_uniqueness.py"
+#: The narrow identity index ``planning047`` owns (key
+#: ``(conversation_id, run_id, type)``, predicate
+#: ``type = 'task.repair_exhausted' AND run_id IS NOT NULL``).
+EXHAUSTION_INDEX_NAME = "uq_events_repair_exhausted_run"
 #: v6-era durable tables the projection reads, each seeded before the legs run.
 V6_TABLES = (
     "conversation_sessions",
@@ -514,6 +552,43 @@ def _seed_decision_rows(db: Session, seeded: dict) -> None:
     seeded["v6_request"] = decision.request_id
 
 
+def _seed_exhaustion_rows(db: Session, seeded: dict, *, count: int = 1) -> None:
+    """The exhaustion-family surface the 047 index constrains.
+
+    Written through the ORM row, not the emission door: the chain legs seed the
+    surface directly, and the narrow index the upgrade adds must ACCEPT it.
+    ``count`` rows for ONE (conversation, run) pair are legal only while the
+    schema is pre-047: past the index the ledger refuses the second row, which
+    is what the duplicate-preflight leg pins.
+    """
+    moments = [
+        Event(
+            conversation_id=seeded["conversation"],
+            project_id=seeded["project"],
+            run_id=seeded["origin_run"],
+            sequence=9000 + offset,
+            type="task.repair_exhausted",
+            payload=json.dumps({"schema_version": 2, "seeded": "by the chain leg"}),
+        )
+        for offset in range(count)
+    ]
+    db.add_all(moments)
+    db.flush()
+    db.add_all(
+        Outbox(
+            conversation_id=seeded["conversation"],
+            event_id=moment.id,
+            run_id=seeded["origin_run"],
+            type="task.repair_exhausted",
+            payload=json.dumps({"event_id": str(moment.id)}),
+            destination="event",
+        )
+        for moment in moments
+    )
+    db.flush()
+    seeded["exhaustion_events"] = [moment.id for moment in moments]
+
+
 def _seed_v6_population(db: Session) -> dict:
     """The full v6 durable population on a database already at head."""
     seeded: dict = {}
@@ -628,9 +703,14 @@ def test_chain_rerun_populated_on_postgres(pg_populated_lane):
         if stage is None:
             continue
         with Session(engine) as db:
-            {"session": _seed_session_rows, "task": _seed_task_rows,
-             "allowance": _seed_allowance_rows, "binding": _seed_binding_rows,
-             "decision": _seed_decision_rows}[stage](db, rows)
+            {
+                "session": _seed_session_rows,
+                "task": _seed_task_rows,
+                "allowance": _seed_allowance_rows,
+                "binding": _seed_binding_rows,
+                "decision": _seed_decision_rows,
+                "exhaustion": _seed_exhaustion_rows,
+            }[stage](db, rows)
             db.commit()
     assert _stamped(lane_url) == HEAD_REVISION
     counts = _row_counts(lane_url)
@@ -646,8 +726,149 @@ def test_chain_rerun_populated_on_postgres(pg_populated_lane):
     assert _row_counts(lane_url)["task_grants"] == 1
 
 
+def _event_index_names(url: str) -> set[str]:
+    """The index names the events table carries on this lane right now."""
+    engine = create_engine(url)
+    try:
+        with engine.connect() as connection:
+            return {index["name"] for index in connection.dialect.get_indexes(connection, "events")}
+    finally:
+        engine.dispose()
+
+
+def _row_counts_with_events(url: str) -> dict[str, int]:
+    """The v6-era counts PLUS the event/outbox rows the preflight guards."""
+    counts = _row_counts(url)
+    engine = create_engine(url)
+    try:
+        with engine.connect() as connection:
+            for table in ("events", "outbox"):
+                counts[table] = connection.execute(
+                    text(f"SELECT COUNT(*) FROM {table}")
+                ).scalar_one()
+    finally:
+        engine.dispose()
+    return counts
+
+
+def test_planning047_upgrade_single_on_sqlite(tmp_path):
+    """One-step ``planning046 -> planning047`` lands the narrow index.
+
+    Fresh leg: the chain builds to ``planning046``, then the brief's single
+    ``upgrade planning047`` step applies GREEN, the stamp moves to 047 and
+    the index is visible on the table (SQLite renders the conditional
+    constraint as its own CHECK); no pre-existing row is touched.
+    """
+    url = f"sqlite:///{tmp_path / 'single.db'}"
+    built = _alembic(tmp_path, url, "upgrade", "planning046")
+    assert built.returncode == 0, built.stderr
+    assert _stamped(url) == "planning046"
+    single = _alembic(tmp_path, url, "upgrade", "planning047")
+    assert single.returncode == 0, single.stderr
+    assert _stamped(url) == HEAD_REVISION
+    assert EXHAUSTION_INDEX_NAME in _event_index_names(url)
+
+
+def test_planning047_upgrade_single_over_populated_on_sqlite(tmp_path):
+    """The same single step over a seeded v6 population keeps every row.
+
+    A pre-047 head already carrying ONE exhaustion moment for one
+    (conversation, run) pair is not a collision, so the step lands, the
+    index accepts the existing row and the counts prove no row moved.
+    """
+    url = f"sqlite:///{tmp_path / 'populated.db'}"
+    built = _alembic(tmp_path, url, "upgrade", "planning046")
+    assert built.returncode == 0, built.stderr
+    with Session(create_engine(url)) as db:
+        _seed_v6_population_with_exhaustion(db)
+    before = _row_counts_with_events(url)
+    single = _alembic(tmp_path, url, "upgrade", "planning047")
+    assert single.returncode == 0, single.stderr
+    assert _stamped(url) == HEAD_REVISION
+    assert EXHAUSTION_INDEX_NAME in _event_index_names(url)
+    assert _row_counts_with_events(url) == before
+
+
+def test_planning047_duplicate_preflight_preserves_rows_and_stamp_on_sqlite(tmp_path):
+    """Two moments for one pair at a pre-047 head refuse the index step.
+
+    The refusal lands NO index, keeps every row and leaves the stamp at
+    ``planning046`` - migration can neither merge nor delete a collision.
+    """
+    url = f"sqlite:///{tmp_path / 'duplicate.db'}"
+    built = _alembic(tmp_path, url, "upgrade", "planning046")
+    assert built.returncode == 0, built.stderr
+    with Session(create_engine(url)) as db:
+        _seed_v6_population_with_exhaustion(db, count=2)
+    before = _row_counts_with_events(url)
+    refused = _alembic(tmp_path, url, "upgrade", "planning047")
+    assert refused.returncode != 0
+    assert PREFLIGHT_REFUSAL in refused.stderr, refused.stderr
+    assert _stamped(url) == "planning046"
+    assert EXHAUSTION_INDEX_NAME not in _event_index_names(url)
+    assert _row_counts_with_events(url) == before
+
+
+def test_planning047_index_is_narrow_on_sqlite(tmp_path):
+    """Only the exhaustion family with a non-null run is constrained.
+
+    Two ``session.updated`` and two ``python.operation_completed`` rows for
+    one (conversation, run) pair, and one exhaustion moment with a NULL
+    run, all land under the head index; a SECOND exhaustion moment for the
+    same pair is the only shape the index refuses.
+    """
+    url = f"sqlite:///{tmp_path / 'narrow.db'}"
+    built = _alembic(tmp_path, url, "upgrade", "head")
+    assert built.returncode == 0, built.stderr
+    with Session(create_engine(url)) as db:
+        seeded = _seed_narrow_index_proof_rows(db)
+    assert EXHAUSTION_INDEX_NAME in _event_index_names(url)
+    with pytest.raises(Exception) as refused, Session(create_engine(url)) as db:
+        db.add(
+            Event(
+                conversation_id=seeded["conversation"],
+                project_id=seeded["project"],
+                run_id=seeded["origin_run"],
+                sequence=9400,
+                type="task.repair_exhausted",
+                payload=json.dumps({"schema_version": 2, "second": True}),
+            )
+        )
+        db.commit()
+    assert "constraint" in str(refused.value).lower(), str(refused.value)
+
+
+def test_planning047_downgrade_drops_index_only_on_sqlite(tmp_path):
+    """``downgrade planning046`` from the head: index gone, every row kept.
+
+    047's own downgrade is one revision: it lands GREEN on SQLite, drops
+    ONLY the narrow index, keeps every row and moves the stamp to
+    ``planning046``. The following ``downgrade planning045`` then refuses
+    through ``planning046``'s preflight with its own coded reason and leaves
+    the stamp where it stands - SQLite's refusal is not the atomic whole-walk
+    rollback PostgreSQL gives this walk (see the PG leg above), and that is
+    exactly why the two legs pin their own dialect's outcome.
+    """
+    url = f"sqlite:///{tmp_path / 'index-drop.db'}"
+    built = _alembic(tmp_path, url, "upgrade", "head")
+    assert built.returncode == 0, built.stderr
+    with Session(create_engine(url)) as db:
+        _seed_v6_population_with_exhaustion(db)
+    before = _row_counts_with_events(url)
+    back = _alembic(tmp_path, url, "downgrade", "planning046")
+    assert back.returncode == 0, back.stderr
+    assert _stamped(url) == "planning046"
+    assert EXHAUSTION_INDEX_NAME not in _event_index_names(url)
+    assert _row_counts_with_events(url) == before
+    refused = _alembic(tmp_path, url, "downgrade", "planning045")
+    assert refused.returncode != 0
+    assert DOWNGRADE_REFUSAL in refused.stderr, refused.stderr
+    assert _stamped(url) == "planning046"
+    assert _row_counts_with_events(url) == before
+
+
 def test_chain_rerun_fresh_on_sqlite(tmp_path):
-    """``inbox038 -> planning046`` applies GREEN on an empty SQLite DB."""
+    """``inbox038 -> planning047`` applies GREEN on an empty SQLite DB."""
     url = f"sqlite:///{tmp_path / 'fresh.db'}"
     seeded = _alembic(tmp_path, url, "upgrade", SEGMENT_START)
     assert seeded.returncode == 0, seeded.stderr
@@ -686,6 +907,7 @@ def test_chain_rerun_populated_on_sqlite(tmp_path):
                 "allowance": _seed_allowance_rows,
                 "binding": _seed_binding_rows,
                 "decision": _seed_decision_rows,
+                "exhaustion": _seed_exhaustion_rows,
             }[stage](db, rows)
             db.commit()
     assert _stamped(url) == HEAD_REVISION
@@ -698,7 +920,7 @@ def test_chain_rerun_populated_on_sqlite(tmp_path):
 
 
 def test_migration_files_untouched_and_head_single(pg_populated_lane):
-    """Old revision bytes match git at BASE; alembic has exactly one head."""
+    """Base revision bytes match git at BASE; alembic has exactly one head."""
     tracked = _git(
         "ls-tree",
         "-r",
@@ -715,9 +937,15 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
         for entry in alembic_root.rglob("*")
         if entry.is_file() and not entry.name.endswith(".pyc")
     }
-    assert set(base_paths) == on_disk, (
-        f"revision-file set changed: {sorted(set(base_paths) ^ on_disk)}"
+    # 19B-N3: the set proof is 46 BASE files PLUS exactly the one new head file.
+    assert on_disk == set(base_paths) | {NEW_REVISION_FILE}, (
+        f"revision-file set is not BASE plus exactly {NEW_REVISION_FILE}: "
+        f"{sorted(on_disk ^ (set(base_paths) | {NEW_REVISION_FILE}))}"
     )
+    base_version_files = [line for line in base_paths if "/versions/" in line]
+    on_disk_version_files = [line for line in on_disk if "/versions/" in line]
+    assert len(base_version_files) == 46, sorted(base_version_files)
+    assert len(on_disk_version_files) == 47, sorted(on_disk_version_files)
     for path in base_paths:
         blob = _git_bytes("show", f"{BASE_COMMIT}:{path}")
         assert blob.returncode == 0, blob.stderr
@@ -731,23 +959,36 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
     assert hashlib.sha256(ini_blob.stdout).hexdigest() == hashlib.sha256(
         (REPO_ROOT / "apps/api/alembic.ini").read_bytes()
     ).hexdigest()
-    # A clean git diff is the second, independent proof of the same fact.
+    # A clean git diff for the BASE files is the second, independent proof of
+    # the same fact: the only delta since BASE is the added head revision.
     diff = _git("diff", "--stat", BASE_COMMIT, "--", "apps/api/alembic")
-    assert diff.returncode == 0 and diff.stdout == "", diff.stdout
+    assert diff.returncode == 0, diff.stderr
+    diff_lines = [line for line in diff.stdout.splitlines() if line.strip()]
+    assert all(NEW_REVISION_FILE in line for line in diff_lines), diff.stdout
     status = _git("status", "--porcelain", "--", "apps/api/alembic")
-    assert status.returncode == 0 and status.stdout == "", status.stdout
+    assert status.returncode == 0, status.stderr
+    status_lines = [line for line in status.stdout.splitlines() if line.strip()]
+    assert all(NEW_REVISION_FILE in line for line in status_lines), status.stdout
 
     _, lane_url, work, _engine = pg_populated_lane
     heads = _alembic(work, lane_url, "heads")
     assert heads.returncode == 0, heads.stderr
-    assert heads.stdout.strip() == "planning046 (head)", heads.stdout
+    assert heads.stdout.strip() == "planning047 (head)", heads.stdout
     chain = _alembic(work, lane_url, "history")
     assert chain.returncode == 0, chain.stderr
-    assert len([line for line in chain.stdout.splitlines() if line.strip()]) == 46
+    assert len([line for line in chain.stdout.splitlines() if line.strip()]) == 47
 
 
 def test_downgrade_with_v6_rows_refuses_on_postgres(pg_populated_lane):
-    """``downgrade planning045`` with v6 rows refuses and loses nothing."""
+    """``downgrade planning045`` from the head refuses and loses nothing.
+
+    Alembic runs the multi-revision walk ``planning047 -> planning046 ->
+    planning045`` inside ONE PostgreSQL transaction: ``planning046``'s coded
+    preflight refuses because task-owned v6 decisions and grants exist, and
+    the refusal rolls the walk back ATOMICALLY - the stamp never leaves the
+    head, the index stays in place, and no durable row is lost. (SQLite has
+    no such atomic multi-revision downgrade; its leg below lands 046 first.)
+    """
     bounded_lane, lane_url, work, engine = pg_populated_lane
     _seed_v6_population_on_pg(bounded_lane, lane_url, work, engine)
     before = _row_counts(lane_url)
@@ -767,8 +1008,244 @@ def _seed_v6_population_on_pg(bounded_lane: str, lane_url: str, work: Path, engi
         return _seed_v6_population(db)
 
 
+def _seed_v6_population_with_exhaustion(db: Session, *, count: int = 1) -> dict:
+    """The v6 population plus ``count`` exhaustion moments for ONE pair."""
+    seeded = _seed_v6_population(db)
+    _seed_exhaustion_rows(db, seeded, count=count)
+    db.commit()
+    return seeded
+
+
+def _seed_narrow_index_proof_rows(db: Session) -> dict:
+    """The exhaustion pair plus repeating families - the narrow-index proof.
+
+    Two ``session.updated`` and two ``python.operation_completed`` rows for
+    one (conversation, run) pair, plus one exhaustion moment with a NULL
+    run: none matches the index predicate, so the head accepts all of them
+    alongside the one constrained row. The second same-pair exhaustion row
+    is what the index refuses, asserted separately at the call site.
+    """
+    seeded = _seed_v6_population(db)
+    _seed_exhaustion_rows(db, seeded, count=1)
+    db.add_all(
+        [
+            Event(
+                conversation_id=seeded["conversation"],
+                project_id=seeded["project"],
+                run_id=seeded["origin_run"],
+                sequence=9100 + offset,
+                type=event_type,
+                payload=json.dumps({"schema_version": 1, "narrow": "proof"}),
+            )
+            for offset, event_type in enumerate(
+                (
+                    "session.updated",
+                    "session.updated",
+                    "python.operation_completed",
+                    "python.operation_completed",
+                )
+            )
+        ]
+    )
+    db.flush()
+    db.add(
+        Event(
+            conversation_id=seeded["conversation"],
+            project_id=seeded["project"],
+            run_id=None,
+            sequence=9104,
+            type="task.repair_exhausted",
+            payload=json.dumps({"schema_version": 2, "runless": True}),
+        )
+    )
+    db.flush()
+    db.commit()
+    return seeded
+
+
+def _spawn_exhaustion_emitter_on_pg(
+    work: Path, lane_url: str, *, task_id: uuid_module.UUID, run_id: uuid_module.UUID, user_id: uuid_module.UUID
+):
+    """One REAL emitter child against the PostgreSQL lane (19B race leg).
+
+    The child is a real process over its own engine: the race is real, the
+    maintained emitter door is the only shared authority, and the durable
+    index is the only shared ledger state. The ids are UUIDs - never
+    credentials - and the scoped lane URL lives in the child env only; the
+    streams are scrubbed through the maintained sanitizer before the test
+    can quote them.
+    """
+    script = (
+        "import os, uuid\n"
+        "from datetime import UTC, datetime, timedelta\n"
+        "from types import SimpleNamespace\n"
+        "from sqlalchemy import create_engine\n"
+        "from sqlalchemy.orm import sessionmaker\n"
+        "from src.openship.runs.queue import Claim\n"
+        "from src.openship.runs.task_graph import _emit_repair_exhausted\n"
+        "claim = Claim(\n"
+        "    run_id=uuid.UUID(os.environ['OPENSHIP_RACE_RUN_ID']),\n"
+        "    fence=1,\n"
+        "    lease_until=datetime.now(UTC) + timedelta(minutes=30),\n"
+        "    worker_id='race-worker',\n"
+        "    user_id=uuid.UUID(os.environ['OPENSHIP_RACE_USER_ID']),\n"
+        ")\n"
+        "task_id = uuid.UUID(os.environ['OPENSHIP_RACE_TASK_ID'])\n"
+        "invocation = SimpleNamespace(\n"
+        "    claim=claim,\n"
+        "    session_factory=sessionmaker(\n"
+        "        bind=create_engine(os.environ['OPENSHIP_RACE_URL']),\n"
+        "        autocommit=False,\n"
+        "        autoflush=False,\n"
+        "        expire_on_commit=False,\n"
+        "    ),\n"
+        "    task_context=SimpleNamespace(task_id=task_id),\n"
+        ")\n"
+        "_emit_repair_exhausted(invocation, task_id)\n"
+    )
+    return subprocess.Popen(
+        [sys.executable, "-c", script],
+        cwd=work,
+        env={
+            "PYTHONPATH": f"{API_ROOT / 'src'}:{API_ROOT}",
+            "OPENSHIP_RACE_URL": lane_url,
+            "OPENSHIP_RACE_TASK_ID": str(task_id),
+            "OPENSHIP_RACE_RUN_ID": str(run_id),
+            "OPENSHIP_RACE_USER_ID": str(user_id),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def test_planning047_downgrade_drops_index_only_on_postgres(pg_populated_lane):
+    """``downgrade planning046`` from the head: index gone, every row kept.
+
+    047's own downgrade is the single-revision leg: it lands GREEN, drops
+    ONLY the narrow index (the rows and their maintained constraints are
+    untouched), and the stamp moves to ``planning046``. The following
+    ``downgrade planning045`` then hits ``planning046``'s coded preflight
+    again - this time as its own step, so the stamp stays at ``planning046``.
+    """
+    bounded_lane, lane_url, work, _engine = pg_populated_lane
+    assert _stamped(lane_url) == HEAD_REVISION
+    before = _row_counts_with_events(lane_url)
+    back = _alembic(work, bounded_lane, "downgrade", "planning046")
+    assert back.returncode == 0, back.stderr
+    assert _stamped(lane_url) == "planning046"
+    assert EXHAUSTION_INDEX_NAME not in _event_index_names(lane_url)
+    assert _row_counts_with_events(lane_url) == before
+    refused = _alembic(work, bounded_lane, "downgrade", "planning045")
+    assert refused.returncode != 0
+    assert DOWNGRADE_REFUSAL in refused.stderr, refused.stderr
+    assert _stamped(lane_url) == "planning046"
+    assert _row_counts_with_events(lane_url) == before
+
+
+def test_planning047_upgrade_single_on_postgres(pg_populated_lane):
+    """One maintained step ``planning046 -> planning047`` lands on PG.
+
+    The downgrade walk left this lane at ``planning046`` with the
+    accumulated rows of every earlier leg: the exhaustion moments they carry
+    are all distinct pairs, so the preflight passes, the step lands GREEN,
+    the stamp moves, the index is on the schema, and no row changed.
+    """
+    bounded_lane, lane_url, work, _engine = pg_populated_lane
+    assert _stamped(lane_url) == "planning046"
+    before = _row_counts_with_events(lane_url)
+    single = _alembic(work, bounded_lane, "upgrade", "planning047")
+    assert single.returncode == 0, single.stderr
+    assert _stamped(lane_url) == HEAD_REVISION
+    assert EXHAUSTION_INDEX_NAME in _event_index_names(lane_url)
+    assert _row_counts_with_events(lane_url) == before
+
+
+def test_planning047_index_is_narrow_on_postgres(pg_populated_lane):
+    """The same narrow proof on PostgreSQL: repeats land, one pair refuses.
+
+    Two ``session.updated`` and two ``python.operation_completed`` rows for
+    one (conversation, run) pair and one exhaustion moment with a NULL run
+    are all outside the predicate and land under the live index; the second
+    exhaustion moment for the constrained pair is refused BY THE INDEX
+    itself - the violation names ``uq_events_repair_exhausted_run`` - so the
+    exactly-once authority is durable, not just the emitter's recheck.
+    """
+    _bounded_lane, lane_url, _work, _engine = pg_populated_lane
+    assert _stamped(lane_url) == HEAD_REVISION
+    with Session(create_engine(lane_url)) as db:
+        seeded = _seed_narrow_index_proof_rows(db)
+    assert EXHAUSTION_INDEX_NAME in _event_index_names(lane_url)
+    with (
+        pytest.raises(IntegrityError) as refused,
+        Session(create_engine(lane_url)) as narrow_db,
+    ):
+        narrow_db.add(
+            Event(
+                conversation_id=seeded["conversation"],
+                project_id=seeded["project"],
+                run_id=seeded["origin_run"],
+                sequence=9400,
+                type="task.repair_exhausted",
+                payload=json.dumps({"schema_version": 2, "second": True}),
+            )
+        )
+        narrow_db.commit()
+    assert EXHAUSTION_INDEX_NAME in str(refused.value), str(refused.value)
+
+
+def test_concurrent_exhaustion_determinations_land_one_event(pg_populated_lane):
+    """Two REAL concurrent emitter processes land exactly one moment.
+
+    P16's race on the maintained door: two children each build the same
+    claim shape the graph route hands ``_emit_repair_exhausted`` and call it
+    at the same time for one (conversation, run) pair. Exactly-once is the
+    ledger's - the conversation-scope lock orders the landed recheck, and
+    the durable index backs it - so one mints and the other skips, read back
+    as ``(exhaustion_events, exhaustion_notices) == (1, 1)`` through the
+    maintained Event/Outbox rows.
+    """
+    bounded_lane, lane_url, work, engine = pg_populated_lane
+    assert _stamped(lane_url) == HEAD_REVISION
+    seeded = _seed_v6_population_on_pg(bounded_lane, lane_url, work, engine)
+    first = _spawn_exhaustion_emitter_on_pg(
+        work, lane_url, task_id=seeded["v6_task"], run_id=seeded["origin_run"], user_id=seeded["user"]
+    )
+    second = _spawn_exhaustion_emitter_on_pg(
+        work, lane_url, task_id=seeded["v6_task"], run_id=seeded["origin_run"], user_id=seeded["user"]
+    )
+    _first_out, first_err = first.communicate(timeout=180)
+    first_code = first.returncode
+    _second_out, second_err = second.communicate(timeout=180)
+    second_code = second.returncode
+    assert (first_code, second_code) == (0, 0), (
+        _sanitize(first_err, lane_url),
+        _sanitize(second_err, lane_url),
+    )
+    with Session(engine) as db:
+        events = (
+            db.query(Event)
+            .filter(
+                Event.conversation_id == seeded["conversation"],
+                Event.type == "task.repair_exhausted",
+                Event.run_id == seeded["origin_run"],
+            )
+            .count()
+        )
+        notices = (
+            db.query(Outbox)
+            .filter(
+                Outbox.conversation_id == seeded["conversation"],
+                Outbox.destination == "event",
+                Outbox.type == "task.repair_exhausted",
+            )
+            .count()
+        )
+    assert (events, notices) == (1, 1), (events, notices)
+
+
 def test_downgrade_with_v6_rows_refuses_on_sqlite(tmp_path):
-    """The same refusal, and no v6 row lost, on SQLite."""
+    """The same walk and refusal, and no v6 row lost, on SQLite."""
     url = f"sqlite:///{tmp_path / 'refusal.db'}"
     built = _alembic(tmp_path, url, "upgrade", "head")
     assert built.returncode == 0, built.stderr
@@ -778,7 +1255,7 @@ def test_downgrade_with_v6_rows_refuses_on_sqlite(tmp_path):
     refused = _alembic(tmp_path, url, "downgrade", "planning045")
     assert refused.returncode != 0
     assert DOWNGRADE_REFUSAL in refused.stderr, refused.stderr
-    assert _stamped(url) == HEAD_REVISION
+    assert _stamped(url) == "planning046"
     assert _row_counts(url) == before
 
 
@@ -884,6 +1361,35 @@ def test_gate_off_rollout_reads_v6_and_pins_maintained_doors_on_postgres(
     with pytest.raises(UnsupportedGraphVersion) as blocked:
         resolve_graph("chat", 6, None)
     assert blocked.value.args == ("planning v2 is disabled",)
+
+
+def test_planning047_duplicate_preflight_preserves_rows_and_stamp_on_postgres(
+    pg_populated_lane,
+):
+    """The same duplicate refusal on PostgreSQL: rows kept, stamp not moved.
+
+    Walking back to ``planning046`` (047's own downgrade drops only the
+    index), seeding two moments for one fresh pair, then attempting the step
+    must fail through the pinned coded reason, leave the stamp at
+    ``planning046``, keep the index absent, and move no row. This is the
+    last leg that consumes the populated lane, so its leftover collision is
+    never replayed.
+    """
+    bounded_lane, lane_url, work, _engine = pg_populated_lane
+    assert _stamped(lane_url) == HEAD_REVISION
+    back = _alembic(work, bounded_lane, "downgrade", "planning046")
+    assert back.returncode == 0, back.stderr
+    assert _stamped(lane_url) == "planning046"
+    assert EXHAUSTION_INDEX_NAME not in _event_index_names(lane_url)
+    with Session(create_engine(lane_url)) as db:
+        _seed_v6_population_with_exhaustion(db, count=2)
+    before = _row_counts_with_events(lane_url)
+    refused = _alembic(work, bounded_lane, "upgrade", "planning047")
+    assert refused.returncode != 0
+    assert PREFLIGHT_REFUSAL in refused.stderr, refused.stderr
+    assert _stamped(lane_url) == "planning046"
+    assert EXHAUSTION_INDEX_NAME not in _event_index_names(lane_url)
+    assert _row_counts_with_events(lane_url) == before
 
 
 def test_restore_blocked_disposition_refuses_with_its_own_reason(tmp_path):

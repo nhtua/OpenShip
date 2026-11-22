@@ -64,7 +64,7 @@ from tests.fixtures.planning_v2.pg_scope import (
 )
 
 pytestmark = pytest.mark.postgres
-HEAD_REVISION = "planning046"
+HEAD_REVISION = "planning047"
 BASE = datetime(2026, 10, 1, tzinfo=UTC)
 CHECKPOINT_TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
 #: Bytes that must never leave a public shape: a private continuation body and

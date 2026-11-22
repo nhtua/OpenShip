@@ -71,7 +71,8 @@ def pg_lane(tmp_path_factory):
 
     Observed mismatch (recorded 2026-11-21): this module used to run ``upgrade
     head`` while asserting the stamp ``planning040``; head has since moved to
-    planning046. The fixture now migrates to the CURRENT head and asserts that
+    planning047 (planning046 at Task 18, planning047 at Task 19B). The fixture
+    now migrates to the CURRENT head and asserts that
     stamp, keeping the head-regression coverage instead of pinning the old
     revision.
     """
@@ -81,7 +82,7 @@ def pg_lane(tmp_path_factory):
     with open_pg_scope(os.environ.get("TEST_POSTGRES_URL", ""), workdir=work) as scope:
         engine = scope.engine
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "planning046"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "planning047"
         yield scope.database_url, engine
 
 

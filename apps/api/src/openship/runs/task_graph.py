@@ -56,7 +56,7 @@ from ..providers.contracts import ChatMessage, ModelRequest
 from ..providers.errors import SAFE_MESSAGES, ProviderError
 from ..providers.runner import run_model_turn
 from ..runs.models import Event
-from ..runs.service import parse_run_model_config
+from ..runs.service import _lock_active_conversation_scope, parse_run_model_config
 from ..runs.tasks.allowances import (
     WorkCharge,
     assess_work_admission,
@@ -125,7 +125,7 @@ from ..runs.tasks.v6_contracts import (
 from ..runs.tasks.v6_projections import project_task_summary_v2
 from ..runs.tasks.v6_state import record_v6_step_verification
 from ..runs.tasks.v6_verification import verify_step_v6
-from ..runs.tasks.verification import _stored_bytes, verify_step
+from ..runs.tasks.verification import VerificationError, _stored_bytes, verify_step
 from .agent_graph import _failure_for_tool, _result_message
 from .transcript import append_transcript, read_transcript
 
@@ -624,8 +624,25 @@ def _emit_repair_exhausted(invocation, task_id: uuid.UUID) -> None:
     (conversation, run), so a route that crashed after the write and replayed
     lands ONE row, and a later exhaustion for the SAME (conversation, run) adds
     none - its payload is the same public summary and any work after the
-    decision happens in a successor run that carries its own run_id. The
-    envelope is the ONE shared public projection of the durable state at emit
+    decision happens in a successor run that carries its own run_id.
+
+    The lock holds before the recheck: two concurrent exhaustion determinations
+    reaching the same (conversation, run) both hold the maintained conversation
+    scope lock before they read the dedup count, so only the first sees zero and
+    mints; the second sees the landed row and skips.
+
+    Cause classification is explicit, not a blanket catch. The plan row at the
+    task's current revision is read BEFORE any compatibility-shaped suppression:
+    a row that decodes as ``TaskPlanV2`` is the maintained v6 shape, so the
+    projection runs and its genuine ledger faults (the corrupt hard-cap
+    ``ValueError`` and the ``TaskDecisionError`` multiplicity from v6_projections)
+    propagate with their own identity. A row that is instead an explicitly
+    foreign schema-1 ``TaskPlan`` (as the bounded-repair lanes seed) omits
+    payload honestly - the lane still stops, the emitter mints nothing. A row
+    that neither maintained contract can read is a genuine corruption: it raises
+    the maintained ``plan_invalid`` code so the stop never reports success.
+
+    The envelope is the ONE shared public projection of the durable state at emit
     time (17A's authority: accepted checkpoint identity, owner fences,
     checkpoint receipts and grant envelopes never cross into it), and a task
     whose durable rows project no public v6 summary emits nothing rather than
@@ -635,6 +652,16 @@ def _emit_repair_exhausted(invocation, task_id: uuid.UUID) -> None:
         task = db.get(TaskRecord, task_id)
         if task is None:
             return
+        plan_row = (
+            db.query(TaskPlanRecord)
+            .filter_by(task_id=task.id, revision=task.current_revision)
+            .one_or_none()
+        )
+        _lock_active_conversation_scope(
+            db,
+            user_id=invocation.claim.user_id,
+            conversation_id=task.conversation_id,
+        )
         landed = (
             db.query(Event)
             .filter(
@@ -645,14 +672,32 @@ def _emit_repair_exhausted(invocation, task_id: uuid.UUID) -> None:
             .count()
         )
         if landed == 0:
-            try:
-                summary = project_task_summary_v2(db, task_id=task_id)
-            except (TypeError, ValueError, ValidationError):
-                # The durable rows behind this lane cannot project a public v6
-                # summary (a foreign or v5-shaped plan row, as the bounded-repair
-                # lanes seed). The moment still stops the lane, but no payload is
-                # invented for it and the graph never crashes over this read.
-                summary = None
+            summary = None
+            if plan_row is not None:
+                plan_is_v6 = True
+                try:
+                    TaskPlanV2.model_validate_json(plan_row.plan_json)
+                except (TypeError, ValidationError):
+                    plan_is_v6 = False
+                if plan_is_v6:
+                    # The row decodes as the maintained v6 shape; project it and
+                    # let any genuine ledger fault (the corrupt hard-cap ValueError
+                    # and the TaskDecisionError multiplicity) propagate with its
+                    # own identity - it must not be re-labeled as a foreign plan.
+                    summary = project_task_summary_v2(db, task_id=task_id)
+                else:
+                    try:
+                        TaskPlan.model_validate_json(plan_row.plan_json)
+                        # An explicitly foreign schema-1 plan row (as the bounded-repair
+                        # lanes seed): omit payload honestly, the lane still stops.
+                        summary = None
+                    except (TypeError, ValidationError):
+                        # Neither maintained contract reads this row: a genuine
+                        # corruption. Refuse with the maintained code, never mint.
+                        raise VerificationError(
+                            "plan_invalid",
+                            "the stored plan is not a valid v6 plan",
+                        ) from None
             if summary is not None:
                 append_schema2_event(
                     db,
