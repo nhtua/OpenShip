@@ -12,45 +12,40 @@ pinned separately, each reached through the maintained routing doors only:
 * An explicitly foreign/unprojectable plan row still stops the lane and
   invents nothing: zero events and zero outbox notices, read back through the
   maintained ``Event``/``Outbox`` rows.
-* The two zero-mint branches are REACHED, not approximated. The repeated-
-  fingerprint stop carries its own ``repair_exhausted`` stop word - never the
-  cycle-terminal ``allowance_exhausted`` one - while the same lane shape under
-  its attempt ceiling still admits a repair. The stale assessment routes to the
-  existing wait edge (``None``), contrasted in the same test against the
-  undrifted lane shape, which does mint exactly one event.
+* The zero-mint branches are REACHED, not approximated - with ONE honest
+  exception. The corrupt-carrier, invalid-plan, foreign-plan and stale-assess-
+  ment branches all run to their branch through the maintained routing doors.
+  The repeated-FINGERPRINT pair cannot be produced by this lane's runtime, so
+  fix round 1 review Important 2 took option (b): ONE settled failure with
+  runtime-published evidence is dispatched through the maintained 13D/14C path
+  (graph step/dispatch/switch over the gateway's real ``admit_operation`` ->
+  sandbox-boundary stream -> ``stage_python_diagnostic`` -> ``publish_python_report``
+  leg) and its fingerprint is read off the PUBLISHED stored bytes; the pair's
+  second half refuses at the maintained source-capture door ("identical source
+  requires explicit authorized reuse"), which is the blocker recorded by name
+  in the test itself - never a fixture-invented reuse authority, never a
+  claimed zero-mint property, never an xfail/skip. The stale-assessment branch
+  still contrasts minted-vs-waited against the undrifted lane shape.
 
-The repeated-fingerprint leg stages the diagnostic report bytes through the
-maintained ``LocalArtifactStore`` capture path (the same helper
-``tests/test_task_verification_v6`` uses) because the exhaustion route reads an
-attempt's PUBLISHED bytes, never a declared digest: the maintained
-``_repair_exhaustion_lane`` seeds the diagnostic row without stored content,
-so this leg re-binds that row's identity to the real staged bytes. No source-
-reuse authority is added or widened here.
+Every charge/dispatch reading in this file is the maintained ledger reading
+(``_v6_ledger``/``_dispatch_consumed`` and the allowance row), so "charged
+nothing" is pinned before and after each runtime-state change around the
+invalid-plan and stale-assessment legs, not asserted as a fixture count.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
-import uuid
-from datetime import timedelta
 
 import pytest
 from pydantic import ValidationError
 
-from src.openship.artifacts.contracts import ArtifactRef
-from src.openship.artifacts.filesystem import LocalArtifactStore
 from src.openship.artifacts.models import Artifact
-from src.openship.capabilities.contracts import PublishedToolResult, ToolFailure
 from src.openship.config import settings
-from src.openship.execution.models import ToolOperation
-from src.openship.execution.python_publication import (
-    FailedPythonReportV1,
-    decode_python_report,
-    encode_python_report,
-)
+from src.openship.execution.python_publication import decode_python_report
+from src.openship.providers.errors import ProviderError
 from src.openship.runs.models import Event, Outbox
-from src.openship.runs.task_graph import _settled_failure_repair
+from src.openship.runs.task_graph import _settled_failure_repair, build_task_graph
 from src.openship.runs.tasks.allowances import (
     HARD_CAP_CARRIER_KEY,
     TaskAllowanceRecord,
@@ -63,17 +58,29 @@ from src.openship.runs.tasks.models import (
 )
 from src.openship.runs.tasks.repair import failure_fingerprint
 from src.openship.runs.tasks.v6_contracts import TaskPlanV2
-from src.openship.runs.tasks.verification import VerificationError
-from src.openship.sandboxes.reports import PythonExecutionReportV1
+from src.openship.runs.tasks.verification import VerificationError, _stored_bytes
 from tests.conftest import TestSessionLocal
+from tests.sandboxes.test_tool import REQUIREMENTS
 from tests.test_planning_v2_public_api import (
-    _ATTEMPT_RESULT_DIGEST,
-    _DIAGNOSTIC_DIGEST,
-    _SOURCE_DIGEST,
     BASE_ALLOWANCE,
     _repair_exhaustion_lane,
 )
-from tests.test_python_failed_publication import _failed_report
+from tests.test_python_failed_publication import (
+    _V6_FAILURE_SOURCE,
+    _v6_failure_stream,
+)
+from tests.test_python_repair_loop_v6 import (
+    _PublishingRepairGateway,
+    _repair_model_turn,
+    _widen_v6_loop_limits,
+)
+from tests.test_task_allowances_v6 import (
+    _dispatch_consumed,
+    _lane_invocation,
+    _lane_state,
+    _v6_dispatch_lane,
+    _v6_ledger,
+)
 from tests.test_task_verification_v6 import _store
 
 STEP = "s1"
@@ -160,85 +167,28 @@ def _foreign_plan_json() -> str:
     ).model_dump_json()
 
 
-def _admitted_source_artifact(db, attempt) -> Artifact:
-    """The operation's admitted input artifact, read off its own binding."""
-    operation = db.get(ToolOperation, attempt.operation_id)
-    refs = json.loads(operation.input_artifact_refs)
-    return db.get(Artifact, uuid.UUID(str(refs[0]["id"])))
+def _assert_runtime_unchanged(before, db, *, task_id):
+    """The maintained ledger reading is identical after the routed decision."""
+    assert _lane_runtime_state(db, task_id=task_id) == before, (
+        before,
+        _lane_runtime_state(db, task_id=task_id),
+    )
 
 
-def _published_report(db, attempt) -> PythonExecutionReportV1:
-    """The report one settled attempt published as its failure evidence.
+def _lane_runtime_state(db, *, task_id) -> tuple[dict[str, int], dict[str, int], int]:
+    """The lane's dispatch charges, usage totals and open reservation rows.
 
-    Built from the maintained failed-report contract, bound to that attempt's
-    own operation and ordinal plus the step's admitted input artifact: the
-    evidence identity ``failure_fingerprint`` hashes (task, step, outcome,
-    source digest, findings, evidence refs) is what two attempts of one step
-    share, since it excludes the operation and the attempt ordinal.
+    ``_v6_ledger``/``_dispatch_consumed`` are the maintained ledger readings
+    the 12A/14A charge-before-dispatch tests already use, so "the route
+    charged nothing" is stated against exactly what the next dispatch would
+    write - never against a fixture-local count.
     """
-    plan = _plan_row(db, attempt.task_id)
-    source = _admitted_source_artifact(db, attempt)
-    return _failed_report().model_copy(
-        update={
-            "operation_id": attempt.operation_id,
-            "run_id": attempt.run_id,
-            "task_id": attempt.task_id,
-            "plan_revision_id": plan.id,
-            "step_id": STEP,
-            "attempt": attempt.ordinal,
-            "source_artifact_id": source.id,
-            "source_digest": source.sha256,
-            "evidence_refs": (f"artifact:{source.id}:{source.sha256}",),
-        }
+    settled = _v6_ledger(db, task_id)
+    return (
+        _dispatch_consumed(settled["consumed"]),
+        settled["usage"],
+        len(settled["rows"]),
     )
-
-
-def _published_evidence(db, attempt) -> bytes:
-    """The retained report bytes the publication chain would store."""
-    return encode_python_report(_published_report(db, attempt)).encode("utf-8")
-
-
-def _stage_artifact_bytes(db, artifact, data: bytes) -> None:
-    """Publish real bytes for one diagnostic artifact through the store door.
-
-    The store verifies the staged stream against the declared digest before it
-    links the file, and the row then carries exactly what was written, so the
-    route's evidence read can only ever see bytes that still prove their own
-    digest.
-    """
-    digest = hashlib.sha256(data).hexdigest()
-    store = LocalArtifactStore(settings.artifact_root, settings.artifact_storage_id)
-    reference = ArtifactRef(
-        id=artifact.id,
-        sha256=digest,
-        size_bytes=len(data),
-        media_type="application/json",
-    )
-    staged = store.stage(
-        artifact.id,
-        [data],
-        reference,
-        project_id=artifact.project_id,
-        conversation_id=artifact.conversation_id,
-    )
-    store.publish_file(staged, artifact.relative_storage_key)
-    artifact.sha256 = digest
-    artifact.size_bytes = len(data)
-    artifact.status = "ready"
-    db.flush()
-
-
-def _next_operation(db, origin, *, ordinal):
-    """The replayed attempt's own operation row: same capability, same inputs."""
-    values = {
-        column.name: getattr(origin, column.name)
-        for column in ToolOperation.__table__.columns
-        if column.name not in {"id", "logical_call_id"}
-    }
-    operation = ToolOperation(**values, logical_call_id=f"call-settled-{ordinal}")
-    db.add(operation)
-    db.flush()
-    return operation
 
 
 def test_exhaustion_rejects_corrupt_v6_carrier_without_silent_success():
@@ -255,7 +205,7 @@ def test_exhaustion_rejects_corrupt_v6_carrier_without_silent_success():
         task = lane["task"]
         row = db.get(TaskAllowanceRecord, task.id)
         row.base_json = _corrupt_carrier_json()
-        consumed_before = row.consumed_json
+        runtime_before = _lane_runtime_state(db, task_id=task.id)
         db.commit()
         minted = (
             lane["conversation"].id,
@@ -266,7 +216,7 @@ def test_exhaustion_rejects_corrupt_v6_carrier_without_silent_success():
             _settled_failure_repair(lane["invocation"], lane["published"])
         assert "persisted hard-cap carrier is corrupt" in str(refused.value)
         assert _exhaustion_mint(db, conversation_id=minted[0], run_id=minted[1]) == (0, 0)
-        assert db.get(TaskAllowanceRecord, task.id).consumed_json == consumed_before
+        _assert_runtime_unchanged(runtime_before, db, task_id=task.id)
 
 
 def test_exhaustion_rejects_invalid_v6_plan():
@@ -283,6 +233,7 @@ def test_exhaustion_rejects_invalid_v6_plan():
         row = _plan_row(db, task.id)
         row.plan_json = _malformed_v6_plan_json()
         db.commit()
+        runtime_before = _lane_runtime_state(db, task_id=task.id)
         # The row really is malformed for BOTH maintained contracts: this is
         # what separates it from the foreign-plan leg below.
         with pytest.raises(ValidationError):
@@ -300,6 +251,7 @@ def test_exhaustion_rejects_invalid_v6_plan():
             )
             == (0, 0)
         )
+        _assert_runtime_unchanged(runtime_before, db, task_id=task.id)
 
 
 def test_foreign_plan_does_not_invent_public_payload():
@@ -314,6 +266,7 @@ def test_foreign_plan_does_not_invent_public_payload():
         lane = _repair_exhaustion_lane(db, total_attempts=1, plan="v5")
         task = lane["task"]
         assert _plan_row(db, task.id).plan_json == _foreign_plan_json()
+        runtime_before = _lane_runtime_state(db, task_id=task.id)
         route = _settled_failure_repair(lane["invocation"], lane["published"])
         assert route is not None
         assert route["stopped"] == "allowance_exhausted"
@@ -329,123 +282,119 @@ def test_foreign_plan_does_not_invent_public_payload():
         assert db.get(TaskAllowanceRecord, task.id).consumed_json == json.dumps(
             {}, sort_keys=True
         )
+        _assert_runtime_unchanged(runtime_before, db, task_id=task.id)
 
 
-def test_repeated_fingerprint_stop_mints_no_exhaustion_event(tmp_path, monkeypatch):
-    """Two settled failures publishing ONE fingerprint stop with no public moment.
+def test_repeated_fingerprint_second_failure_records_the_reuse_blocker(monkeypatch, tmp_path):
+    """BLOCKER recorded: the lane's runtime cannot produce the pair's second half.
 
-    Both attempts sit inside the SAME active repair cycle below its pinned
-    ``total_attempts``, so the cycle bound admits the next attempt and could
-    mint nothing - the only stop available is 14C's no-progress one, and its
-    evidence is the two published reports the store still proves.
+    Fix round 1 review Important 2, option (b). Only the runtime-reachable half
+    is claimed: ONE settled failure with runtime-published evidence is
+    dispatched through the maintained 13D/14C path - the graph's step/dispatch/
+    switch nodes over the gateway's real ``admit_operation`` -> sandbox-boundary
+    stream -> ``stage_python_diagnostic`` -> ``publish_python_report`` leg - and
+    its fingerprint is read off the PUBLISHED stored bytes. The pair's second
+    half cannot exist: re-dispatching the same failing program admits the
+    replayed step and then the DISPATCH door refuses at the maintained source
+    capture, where ``sandboxes/source_versions.py`` rejects an identical source
+    with "identical source requires explicit authorized reuse" and no reuse-
+    authorized sibling of ``capture_source_version`` exists in the runtime -
+    exactly the authority a second settled failure of one fingerprint would
+    need. Unit 14D's own ``test_v6_exhausted_alternative_...`` records the same
+    carried-open gate, so nothing here invents a fixture-only reuse door and
+    the repeated-fingerprint zero-mint property stays OPEN (not claimed, never
+    xfailed); the reproducing command is this file's pytest run. What IS pinned
+    is the refusal's own shape: it settles no second attempt, mints no
+    exhaustion moment, and leaves the replayed step's charge-before-dispatch
+    charged but unsettled.
     """
-    _store(monkeypatch, tmp_path)
+    store = _store(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 3)
+    lane = _v6_dispatch_lane(monkeypatch, cycle_total_attempts=3)
+    _widen_v6_loop_limits(lane)
+    monkeypatch.setattr(settings, "sandbox_image", REQUIREMENTS.image)
+    monkeypatch.setattr(settings, "sandbox_profile_id", REQUIREMENTS.profile_id)
+    monkeypatch.setattr(
+        settings, "sandbox_dependency_identity", REQUIREMENTS.dependency_identity
+    )
+    probe_rows: list[dict] = []
+    programs = (_V6_FAILURE_SOURCE,) * 2
+    monkeypatch.setattr(
+        "src.openship.runs.task_graph.run_model_turn",
+        _repair_model_turn(probe_rows, lane, programs),
+    )
+    gateway = _PublishingRepairGateway(
+        lane=lane,
+        probe=probe_rows,
+        store=store,
+        published={},
+        programs=programs,
+        streams=(_v6_failure_stream(),) * 2,
+    )
+    graph = build_task_graph(
+        None,
+        gateway_factory=lambda: gateway,
+        invocation_factory=lambda _state: _lane_invocation(lane),
+    )
+    state = _lane_state(lane)
+
+    step_out = graph.builder.nodes["step"].runnable.invoke(state)
+    first_dispatch = graph.builder.nodes["dispatch"].runnable.invoke(
+        {**state, "cursor": step_out["cursor"]}
+    )
+    first_switch = graph.builder.nodes["switch"].runnable.invoke(
+        {**state, "cursor": first_dispatch["cursor"]}
+    )
+    assert first_switch["cursor"]["next_action"] == "repair", (
+        "one settled failure is progress: the pair rule has nothing to name yet"
+    )
+
     with TestSessionLocal() as db:
-        lane = _repair_exhaustion_lane(db, total_attempts=3)
-        task = lane["task"]
-        first = _attempts_on_step(db, task.id)[0]
-        origin_operation = db.get(ToolOperation, first.operation_id)
-
-        seeded_diagnostic = db.get(Artifact, first.diagnostic_artifact_id)
-        seeded_diagnostic.relative_storage_key = f"repair/{seeded_diagnostic.id}/content"
-        db.flush()
-        _stage_artifact_bytes(db, seeded_diagnostic, _published_evidence(db, first))
-        first.diagnostic_digest = seeded_diagnostic.sha256
-        db.commit()
-
-        replay = _next_operation(db, origin_operation, ordinal=first.ordinal + 1)
-        diagnostic = Artifact(
-            project_id=replay.project_id,
-            conversation_id=replay.conversation_id,
-            kind="upload",
-            media_type="application/json",
-            display_name=f"python-report-{replay.id}.json",
-            size_bytes=24,
-            sha256=_DIAGNOSTIC_DIGEST,
-            relative_storage_key=f"repair/{replay.id}/content",
-            source="generated",
-            status="ready",
+        first_row = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).one()
+        evidence = db.get(Artifact, first_row.diagnostic_artifact_id)
+        cycle = (
+            db.query(TaskRepairCycle)
+            .filter_by(task_id=lane["task_id"], status="active")
+            .one()
         )
-        db.add(diagnostic)
-        db.flush()
-        cycle = db.query(TaskRepairCycle).filter_by(task_id=task.id).one()
-        db.add(
-            TaskStepAttempt(
-                task_id=task.id,
-                run_id=first.run_id,
-                plan_revision=first.plan_revision,
-                step_id=STEP,
-                ordinal=first.ordinal + 1,
-                graph_version=6,
-                cycle_id=cycle.id,
-                cycle_ordinal=cycle.ordinal,
-                status="failed",
-                operation_id=replay.id,
-                diagnostic_artifact_id=diagnostic.id,
-                input_digest=first.input_digest,
-                result_digest=_ATTEMPT_RESULT_DIGEST,
-                created_at=first.finished_at,
-                finished_at=first.finished_at + timedelta(minutes=1),
-            )
-        )
-        db.flush()
-        repeat = _attempts_on_step(db, task.id)[-1]
-        _stage_artifact_bytes(db, diagnostic, _published_evidence(db, repeat))
-        repeat.diagnostic_digest = diagnostic.sha256
-        db.commit()
+        runtime_after_first = _lane_runtime_state(db, task_id=lane["task_id"])
+    assert first_row.status == "failed" and first_row.finished_at is not None
+    assert first_row.diagnostic_artifact_id is not None
+    published_report = decode_python_report(_stored_bytes(evidence).decode("utf-8"))
+    assert failure_fingerprint(published_report, ()), "runtime evidence fingerprints"
 
-        marks = {
-            attempt.ordinal: failure_fingerprint(
-                decode_python_report(_published_evidence(db, attempt).decode("utf-8")), ()
-            )
-            for attempt in _attempts_on_step(db, task.id)
-        }
-        assert len(set(marks.values())) == 1, "the two attempts did not publish one fingerprint"
-
-        published = PublishedToolResult(
-            operation_id=replay.id,
-            status="failed",
-            result=FailedPythonReportV1(
-                schema_version=1,
-                operation_id=replay.id,
-                run_id=replay.run_id,
-                task_id=task.id,
-                step_id=STEP,
-                attempt=first.ordinal + 1,
-                outcome="python_exception",
-                error_code="python_exception",
-                completion_observed=True,
-                exit_code=1,
-                source_artifact_id=_admitted_source_artifact(db, repeat).id,
-                source_digest=_SOURCE_DIGEST,
-                exception_type="KeyError",
-                exception_message="temperature",
-                diagnostic_artifact_id=diagnostic.id,
-                diagnostic_digest=diagnostic.sha256,
-                report_digest=diagnostic.sha256,
-                evidence_refs=(f"artifact:{diagnostic.id}:{diagnostic.sha256}",),
-            ).model_dump(mode="json"),
-            error=ToolFailure(
-                code="python_exception",
-                message="the step's python run raised the same way again",
-            ),
+    second_step = graph.builder.nodes["step"].runnable.invoke(
+        {**state, "cursor": first_switch["cursor"]}
+    )
+    assert second_step["cursor"]["step_id"] == first_row.step_id
+    with pytest.raises(ProviderError) as refused:
+        graph.builder.nodes["dispatch"].runnable.invoke(
+            {**state, "cursor": second_step["cursor"]}
         )
-        route = _settled_failure_repair(lane["invocation"], published)
-        assert route is not None
-        assert route["stopped"] == "repair_exhausted", "the stop did not come from the pair"
-        assert route["next_action"] == "stop"
-        assert "same failure fingerprint" in route["awaiting"]
+    cause = refused.value.cause
+    assert type(cause) is ValueError, type(cause)
+    assert "identical source requires explicit authorized reuse" in str(cause), str(cause)
+
+    with TestSessionLocal() as db:
         assert (
             _exhaustion_mint(
                 db,
-                conversation_id=lane["conversation"].id,
-                run_id=lane["invocation"].claim.run_id,
+                conversation_id=lane["conversation_id"],
+                run_id=lane["run_id"],
             )
             == (0, 0)
         )
-        assert db.get(TaskAllowanceRecord, task.id).consumed_json == json.dumps(
-            {}, sort_keys=True
-        )
+        attempts = db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).all()
+        runtime_after_refusal = _lane_runtime_state(db, task_id=lane["task_id"])
+    assert sorted(row.ordinal for row in attempts) == [1], (
+        "the refused leg settled no second attempt row"
+    )
+    assert cycle.grant_id is None
+    assert runtime_after_first[0] == {"model_turns": 1, "steps": 1, "tool_calls": 1}
+    assert runtime_after_refusal[0] == {"model_turns": 2, "steps": 1, "tool_calls": 2}, (
+        "the replayed step charged before its dispatch, and the source refusal "
+        "left that charge unsettled"
+    )
 
 
 def test_stale_assessment_mints_no_exhaustion_event():
@@ -462,6 +411,8 @@ def test_stale_assessment_mints_no_exhaustion_event():
         stale_attempt = _attempts_on_step(db, drifted["task"].id)[0]
         stale_attempt.diagnostic_digest = None
         db.commit()
+        drifted_runtime = _lane_runtime_state(db, task_id=drifted["task"].id)
+        current_runtime = _lane_runtime_state(db, task_id=current["task"].id)
 
         stale_route = _settled_failure_repair(drifted["invocation"], drifted["published"])
         assert stale_route is None, "a lagging claim reached the repair decision"
@@ -474,6 +425,7 @@ def test_stale_assessment_mints_no_exhaustion_event():
             == (0, 0)
         )
 
+        _assert_runtime_unchanged(drifted_runtime, db, task_id=drifted["task"].id)
         fresh_route = _settled_failure_repair(current["invocation"], current["published"])
         assert fresh_route is not None
         assert fresh_route["stopped"] == "allowance_exhausted"
@@ -485,3 +437,4 @@ def test_stale_assessment_mints_no_exhaustion_event():
             )
             == (1, 1)
         )
+        _assert_runtime_unchanged(current_runtime, db, task_id=current["task"].id)

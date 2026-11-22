@@ -736,6 +736,53 @@ def _event_index_names(url: str) -> set[str]:
         engine.dispose()
 
 
+#: The maintained identity fields of the guarded rows, in a stable order: the
+#: preservation proofs compare these exact CONTENTS before/after.
+_EVENT_IDENTITY_FIELDS = (
+    "id",
+    "project_id",
+    "conversation_id",
+    "run_id",
+    "sequence",
+    "type",
+    "payload",
+)
+_OUTBOX_IDENTITY_FIELDS = (
+    "id",
+    "conversation_id",
+    "event_id",
+    "type",
+    "payload",
+    "destination",
+    "schema_version",
+    "message_id",
+)
+
+
+def _guarded_row_contents(url: str) -> dict[str, list[tuple]]:
+    """Exact CONTENT for the event/outbox rows a refused step must keep whole.
+
+    Counting rows alone cannot show that a refused migration kept them: this
+    reads the maintained identity fields plus payload for every guarded row, so
+    any rewrite, merge, drop or re-create changes the snapshot.
+    """
+    engine = create_engine(url)
+    try:
+        with engine.connect() as connection:
+            snapshot: dict[str, list[tuple]] = {}
+            for table, columns in (
+                ("events", _EVENT_IDENTITY_FIELDS),
+                ("outbox", _OUTBOX_IDENTITY_FIELDS),
+            ):
+                rows = connection.execute(
+                    text(f"SELECT {', '.join(columns)} FROM {table} ORDER BY id")
+                ).fetchall()
+                snapshot[table] = [tuple(row) for row in rows]
+            return snapshot
+    finally:
+        engine.dispose()
+
+
 def _row_counts_with_events(url: str) -> dict[str, int]:
     """The v6-era counts PLUS the event/outbox rows the preflight guards."""
     counts = _row_counts(url)
@@ -801,12 +848,14 @@ def test_planning047_duplicate_preflight_preserves_rows_and_stamp_on_sqlite(tmp_
     with Session(create_engine(url)) as db:
         _seed_v6_population_with_exhaustion(db, count=2)
     before = _row_counts_with_events(url)
+    before_rows = _guarded_row_contents(url)
     refused = _alembic(tmp_path, url, "upgrade", "planning047")
     assert refused.returncode != 0
     assert PREFLIGHT_REFUSAL in refused.stderr, refused.stderr
     assert _stamped(url) == "planning046"
     assert EXHAUSTION_INDEX_NAME not in _event_index_names(url)
     assert _row_counts_with_events(url) == before
+    assert _guarded_row_contents(url) == before_rows
 
 
 def test_planning047_index_is_narrow_on_sqlite(tmp_path):
@@ -823,7 +872,14 @@ def test_planning047_index_is_narrow_on_sqlite(tmp_path):
     with Session(create_engine(url)) as db:
         seeded = _seed_narrow_index_proof_rows(db)
     assert EXHAUSTION_INDEX_NAME in _event_index_names(url)
-    with pytest.raises(Exception) as refused, Session(create_engine(url)) as db:
+    with (
+        pytest.raises(
+            IntegrityError,
+            match=r"UNIQUE constraint failed: events\.conversation_id, "
+            r"events\.run_id, events\.type",
+        ),
+        Session(create_engine(url)) as db,
+    ):
         db.add(
             Event(
                 conversation_id=seeded["conversation"],
@@ -835,7 +891,6 @@ def test_planning047_index_is_narrow_on_sqlite(tmp_path):
             )
         )
         db.commit()
-    assert "constraint" in str(refused.value).lower(), str(refused.value)
 
 
 def test_planning047_downgrade_drops_index_only_on_sqlite(tmp_path):
@@ -959,16 +1014,23 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
     assert hashlib.sha256(ini_blob.stdout).hexdigest() == hashlib.sha256(
         (REPO_ROOT / "apps/api/alembic.ini").read_bytes()
     ).hexdigest()
-    # A clean git diff for the BASE files is the second, independent proof of
-    # the same fact: the only delta since BASE is the added head revision.
-    diff = _git("diff", "--stat", BASE_COMMIT, "--", "apps/api/alembic")
+    # The second, independent proof is the NAME SET of the delta: every tracked
+    # change since BASE and every untracked addition under the alembic tree,
+    # compared as sets of paths, must be exactly the new head revision file.
+    # (No stat-format line scan and no count-only claim: real stat output
+    # shortens paths and adds a summary line.)
+    diff = _git("diff", "--name-only", BASE_COMMIT, "--", "apps/api/alembic")
     assert diff.returncode == 0, diff.stderr
-    diff_lines = [line for line in diff.stdout.splitlines() if line.strip()]
-    assert all(NEW_REVISION_FILE in line for line in diff_lines), diff.stdout
+    tracked_names = {line.strip() for line in diff.stdout.splitlines() if line.strip()}
     status = _git("status", "--porcelain", "--", "apps/api/alembic")
     assert status.returncode == 0, status.stderr
     status_lines = [line for line in status.stdout.splitlines() if line.strip()]
-    assert all(NEW_REVISION_FILE in line for line in status_lines), status.stdout
+    assert all(line.startswith("?? ") for line in status_lines), status.stdout
+    untracked_names = {line[len("?? "):].strip() for line in status_lines}
+    assert tracked_names | untracked_names == {NEW_REVISION_FILE}, (
+        f"the tracked delta plus untracked additions under apps/api/alembic must "
+        f"be exactly {NEW_REVISION_FILE}: got {sorted(tracked_names | untracked_names)}"
+    )
 
     _, lane_url, work, _engine = pg_populated_lane
     heads = _alembic(work, lane_url, "heads")
@@ -996,6 +1058,9 @@ def test_downgrade_with_v6_rows_refuses_on_postgres(pg_populated_lane):
     assert refused.returncode != 0
     assert DOWNGRADE_REFUSAL in refused.stderr, refused.stderr
     assert _stamped(lane_url) == HEAD_REVISION
+    assert EXHAUSTION_INDEX_NAME in _event_index_names(lane_url), (
+        "the refused walk rolled back whole: its index is still in place"
+    )
     assert _row_counts(lane_url) == before
 
 
@@ -1064,27 +1129,60 @@ def _seed_narrow_index_proof_rows(db: Session) -> dict:
 
 
 def _spawn_exhaustion_emitter_on_pg(
-    work: Path, lane_url: str, *, task_id: uuid_module.UUID, run_id: uuid_module.UUID, user_id: uuid_module.UUID
+    work: Path,
+    lane_url: str,
+    *,
+    barrier: Path,
+    label: str,
+    sibling: str,
+    task_id: uuid_module.UUID,
+    run_id: uuid_module.UUID,
+    conversation_id: uuid_module.UUID,
+    user_id: uuid_module.UUID,
 ):
-    """One REAL emitter child against the PostgreSQL lane (19B race leg).
+    """One REAL emitter child against the PostgreSQL lane, arrival-barrier gated.
 
-    The child is a real process over its own engine: the race is real, the
-    maintained emitter door is the only shared authority, and the durable
-    index is the only shared ledger state. The ids are UUIDs - never
-    credentials - and the scoped lane URL lives in the child env only; the
-    streams are scrubbed through the maintained sanitizer before the test
-    can quote them.
+    The child reaches the maintained emitter door ONLY after a file barrier: it
+    writes its own arrival marker and waits for the sibling's before the call,
+    so neither child's door can even start before the other has completed its
+    pre-door read - the check-then-mint windows are guaranteed to overlap.
+
+    Every number the child reports is a MAINTAINED-READ DB-side observation,
+    never a Python clock: it reads the (conversation, run) exhaustion landed
+    count before the door, then after the door reads the count plus the single
+    event's id and ``created_at`` (the DB's own server clock) through the
+    maintained ``Event`` rows, and prints them as one JSON line the parent
+    parses. The ids in the env are UUIDs - never credentials - and the scoped
+    lane URL stays in the child env only.
     """
     script = (
-        "import os, uuid\n"
+        "import json, os, time, uuid\n"
         "from datetime import UTC, datetime, timedelta\n"
         "from types import SimpleNamespace\n"
         "from sqlalchemy import create_engine\n"
         "from sqlalchemy.orm import sessionmaker\n"
+        "from src.openship.runs.models import Event\n"
         "from src.openship.runs.queue import Claim\n"
         "from src.openship.runs.task_graph import _emit_repair_exhausted\n"
+        "barrier = os.environ['OPENSHIP_RACE_BARRIER']\n"
+        "label = os.environ['OPENSHIP_RACE_LABEL']\n"
+        "sibling = os.environ['OPENSHIP_RACE_SIBLING']\n"
+        "run_id = uuid.UUID(os.environ['OPENSHIP_RACE_RUN_ID'])\n"
+        "conversation_id = uuid.UUID(os.environ['OPENSHIP_RACE_CONVERSATION_ID'])\n"
+        "engine = create_engine(os.environ['OPENSHIP_RACE_URL'])\n"
+        "def landed_count():\n"
+        "    with sessionmaker(bind=engine)() as db:\n"
+        "        return db.query(Event).filter(\n"
+        "            Event.conversation_id == conversation_id,\n"
+        "            Event.type == 'task.repair_exhausted',\n"
+        "            Event.run_id == run_id,\n"
+        "        ).count()\n"
+        "before = landed_count()\n"
+        "open(os.path.join(barrier, label), 'w').close()\n"
+        "while not os.path.exists(os.path.join(barrier, sibling)):\n"
+        "    time.sleep(0.005)\n"
         "claim = Claim(\n"
-        "    run_id=uuid.UUID(os.environ['OPENSHIP_RACE_RUN_ID']),\n"
+        "    run_id=run_id,\n"
         "    fence=1,\n"
         "    lease_until=datetime.now(UTC) + timedelta(minutes=30),\n"
         "    worker_id='race-worker',\n"
@@ -1102,6 +1200,19 @@ def _spawn_exhaustion_emitter_on_pg(
         "    task_context=SimpleNamespace(task_id=task_id),\n"
         ")\n"
         "_emit_repair_exhausted(invocation, task_id)\n"
+        "after = landed_count()\n"
+        "with sessionmaker(bind=engine)() as db:\n"
+        "    rows = db.query(Event).filter(\n"
+        "        Event.conversation_id == conversation_id,\n"
+        "        Event.type == 'task.repair_exhausted',\n"
+        "        Event.run_id == run_id,\n"
+        "    ).all()\n"
+        "print(json.dumps({\n"
+        "    'before': before,\n"
+        "    'after': after,\n"
+        "    'event_ids': sorted(str(row.id) for row in rows),\n"
+        "    'created_at': sorted(row.created_at.isoformat() for row in rows),\n"
+        "}))\n"
     )
     return subprocess.Popen(
         [sys.executable, "-c", script],
@@ -1109,8 +1220,12 @@ def _spawn_exhaustion_emitter_on_pg(
         env={
             "PYTHONPATH": f"{API_ROOT / 'src'}:{API_ROOT}",
             "OPENSHIP_RACE_URL": lane_url,
+            "OPENSHIP_RACE_BARRIER": str(barrier),
+            "OPENSHIP_RACE_LABEL": label,
+            "OPENSHIP_RACE_SIBLING": sibling,
             "OPENSHIP_RACE_TASK_ID": str(task_id),
             "OPENSHIP_RACE_RUN_ID": str(run_id),
+            "OPENSHIP_RACE_CONVERSATION_ID": str(conversation_id),
             "OPENSHIP_RACE_USER_ID": str(user_id),
         },
         stdout=subprocess.PIPE,
@@ -1195,33 +1310,82 @@ def test_planning047_index_is_narrow_on_postgres(pg_populated_lane):
 
 
 def test_concurrent_exhaustion_determinations_land_one_event(pg_populated_lane):
-    """Two REAL concurrent emitter processes land exactly one moment.
+    """Two REAL emitter processes, barrier-overlapped, land exactly one moment.
 
-    P16's race on the maintained door: two children each build the same
-    claim shape the graph route hands ``_emit_repair_exhausted`` and call it
-    at the same time for one (conversation, run) pair. Exactly-once is the
-    ledger's - the conversation-scope lock orders the landed recheck, and
-    the durable index backs it - so one mints and the other skips, read back
-    as ``(exhaustion_events, exhaustion_notices) == (1, 1)`` through the
-    maintained Event/Outbox rows.
+    P16's race on the maintained door, made observable (fix round 1 review
+    Important 3): each child writes an arrival marker and waits for its
+    sibling's BEFORE reaching the emitter, so a child's door cannot start
+    until the other has finished its pre-door read - a sequential run is
+    excluded by construction. Every observation is DB-side and maintained:
+    each child reads the (conversation, run) exhaustion landed count through
+    the maintained ``Event`` rows before the door and reports it, then reads
+    the count plus the single landed event's id and ``created_at`` (the DB's
+    own server clock, never a Python clock) after. The parent asserts the
+    overlap actually happened - BOTH children read zero landed rows at their
+    door, so neither could have known about the other - and that the lock-
+    ordered recheck still resolved the pair to exactly one row and one
+    notice: per-child before counts ``(0, 0)``, per-child after counts
+    ``(1, 1)``, one shared event id, one shared DB-clock ``created_at``, and
+    the final ``(exhaustion_events, exhaustion_notices) == (1, 1)`` read
+    through maintained Event/Outbox rows.
     """
     bounded_lane, lane_url, work, engine = pg_populated_lane
     assert _stamped(lane_url) == HEAD_REVISION
     seeded = _seed_v6_population_on_pg(bounded_lane, lane_url, work, engine)
+    barrier = work / "exhaustion-race-barrier"
+    barrier.mkdir()
     first = _spawn_exhaustion_emitter_on_pg(
-        work, lane_url, task_id=seeded["v6_task"], run_id=seeded["origin_run"], user_id=seeded["user"]
+        work,
+        lane_url,
+        barrier=barrier,
+        label="first",
+        sibling="second",
+        task_id=seeded["v6_task"],
+        run_id=seeded["origin_run"],
+        conversation_id=seeded["conversation"],
+        user_id=seeded["user"],
     )
     second = _spawn_exhaustion_emitter_on_pg(
-        work, lane_url, task_id=seeded["v6_task"], run_id=seeded["origin_run"], user_id=seeded["user"]
+        work,
+        lane_url,
+        barrier=barrier,
+        label="second",
+        sibling="first",
+        task_id=seeded["v6_task"],
+        run_id=seeded["origin_run"],
+        conversation_id=seeded["conversation"],
+        user_id=seeded["user"],
     )
-    _first_out, first_err = first.communicate(timeout=180)
+    first_out, first_err = first.communicate(timeout=180)
     first_code = first.returncode
-    _second_out, second_err = second.communicate(timeout=180)
+    second_out, second_err = second.communicate(timeout=180)
     second_code = second.returncode
     assert (first_code, second_code) == (0, 0), (
         _sanitize(first_err, lane_url),
         _sanitize(second_err, lane_url),
     )
+    first_seen = json.loads(first_out)
+    second_seen = json.loads(second_out)
+
+    # The overlap is real: BOTH children read zero landed rows at their own
+    # door, so neither's decision could have seen the other's row.
+    assert (first_seen["before"], second_seen["before"]) == (0, 0), (
+        first_seen["before"],
+        second_seen["before"],
+    )
+    # The lock-ordered recheck resolved the overlapped pair to one row.
+    assert (first_seen["after"], second_seen["after"]) == (1, 1), (
+        first_seen["after"],
+        second_seen["after"],
+    )
+    assert len(first_seen["event_ids"]) == 1 == len(second_seen["event_ids"])
+    assert first_seen["event_ids"] == second_seen["event_ids"], (
+        "both children observe ONE durable moment"
+    )
+    assert first_seen["created_at"] == second_seen["created_at"], (
+        "the single moment carries one DB-clock identity"
+    )
+
     with Session(engine) as db:
         events = (
             db.query(Event)
@@ -1384,12 +1548,14 @@ def test_planning047_duplicate_preflight_preserves_rows_and_stamp_on_postgres(
     with Session(create_engine(lane_url)) as db:
         _seed_v6_population_with_exhaustion(db, count=2)
     before = _row_counts_with_events(lane_url)
+    before_rows = _guarded_row_contents(lane_url)
     refused = _alembic(work, bounded_lane, "upgrade", "planning047")
     assert refused.returncode != 0
     assert PREFLIGHT_REFUSAL in refused.stderr, refused.stderr
     assert _stamped(lane_url) == "planning046"
     assert EXHAUSTION_INDEX_NAME not in _event_index_names(lane_url)
     assert _row_counts_with_events(lane_url) == before
+    assert _guarded_row_contents(lane_url) == before_rows
 
 
 def test_restore_blocked_disposition_refuses_with_its_own_reason(tmp_path):
