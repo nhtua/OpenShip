@@ -869,8 +869,14 @@ def test_python_report_projection_needs_a_durable_lane():
         corrupt_lane = _seed_succeeded_with_bytes("{not-json", ordinal=4)
         db.commit()
 
+        # The EMPTY STRING is present, contract-invalid JSON too - presence is
+        # ``is not None``, not truthiness, so it fails closed the same way.
+        empty_lane = _seed_succeeded_with_bytes("", ordinal=5)
+        db.commit()
+
         valid_report = project_python_report(db, valid_lane)
         corrupt_report = project_python_report(db, corrupt_lane)
+        empty_report = project_python_report(db, empty_lane)
         assert valid_report is not None
         assert valid_report.verified is True, "valid bytes plus the ledger claim verify"
         assert valid_report.completion_observed is True
@@ -880,6 +886,11 @@ def test_python_report_projection_needs_a_durable_lane():
         assert corrupt_report.completion_observed is False, "corrupt bytes never claim completion"
         assert corrupt_report.exit_code is None, "corrupt bytes never invent an exit"
         assert corrupt_report.verified is False, "corrupt bytes contradict the ledger claim"
+        assert empty_report is not None
+        assert empty_report.status == "succeeded"
+        assert empty_report.completion_observed is False, "empty present bytes never claim completion"
+        assert empty_report.exit_code is None, "empty present bytes never invent an exit"
+        assert empty_report.verified is False, "present empty bytes contradict the ledger claim"
 
         # Strict contract: coercions are rejected BEFORE the certainty/exit
         # validator can be satisfied, and mismatches refuse outright.

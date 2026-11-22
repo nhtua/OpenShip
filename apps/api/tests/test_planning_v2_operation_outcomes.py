@@ -33,16 +33,19 @@ import pytest
 from fastapi import HTTPException
 
 from src.openship.artifacts.contracts import ArtifactRef
+from src.openship.artifacts.models import Artifact
 from src.openship.capabilities.contracts import AuthorizationContext
+from src.openship.capabilities.definitions import get_tool_definition_by_id
 from src.openship.config import settings
 from src.openship.events.schemas import PythonOperationOutcomeEvent
-from src.openship.execution.admission import admit_operation
+from src.openship.execution.admission import acquire_execution_slot, admit_operation
 from src.openship.execution.gateway import ToolGateway
 from src.openship.execution.models import ToolAttempt, ToolOperation
 from src.openship.execution.projections import (
     append_python_operation_outcome,
     project_python_report,
 )
+from src.openship.execution.publication import publish_tool_result
 from src.openship.execution.python_publication import (
     decode_failed_python_result,
     publish_python_report,
@@ -52,7 +55,11 @@ from src.openship.providers.control import InvocationControl
 from src.openship.runs.models import Event, Outbox, Run
 from src.openship.runs.queue import Claim
 from src.openship.runs.tasks.models import TaskStepAttempt
-from src.openship.sandboxes.python_tool import PythonResult
+from src.openship.sandboxes.python_tool import (
+    PythonObservation,
+    PythonResult,
+    capture_python_source,
+)
 from src.openship.sandboxes.reports import PythonProcessObservationV1
 from src.openship.sandboxes.source_versions import (
     SourceVersion,
@@ -318,6 +325,40 @@ async def test_failed_and_successful_reports_retain_observed_exit_on_reload(monk
         assert verified_read.exit_code == 0
         assert verified_read.verified is True, "valid bytes plus the ledger record verify"
 
+        # EMPTY-STRING result bytes are PRESENT, contract-invalid JSON: the
+        # ``PythonResult`` decode rejects them exactly like the malformed bytes
+        # above, and presence is tested with ``is not None`` (never truthiness),
+        # so they take the same corrupt fail-closed path - the ledger's claim
+        # about this very operation is contradicted and demoted, not kept.
+        empty_success = _seed_durable_python_operation(
+            lane,
+            logical_call="call-empty-success",
+            status="succeeded",
+            result_json="",
+            error_code=None,
+        )
+        lane.db.add(
+            TaskStepAttempt(
+                task_id=task.id,
+                run_id=lane.run.id,
+                plan_revision=1,
+                step_id="analysis",
+                ordinal=10,
+                graph_version=6,
+                status="succeeded",
+                operation_id=empty_success.id,
+            )
+        )
+        lane.db.flush()
+        task.verified_steps_json = json.dumps(["analysis"])
+        lane.db.commit()
+        empty_read = project_python_report(lane.db, empty_success)
+        assert empty_read is not None
+        assert empty_read.status == "succeeded"
+        assert empty_read.completion_observed is False
+        assert empty_read.exit_code is None
+        assert empty_read.verified is False, "empty present bytes contradict the ledger claim"
+
         # Fail closed on a corrupt envelope: the contract contradiction (an
         # exception outcome claiming exit 0) projects NO lane and NO result.
         contradicting = _seed_durable_python_operation(
@@ -432,6 +473,12 @@ async def test_replay_and_rollback_do_not_duplicate_outcomes(monkeypatch, tmp_pa
     running operation: refusal raises before any write, rollback unwinds the
     whole transaction (zero new outcome events, operation still running), and
     only the committed transaction lands event + operation + outbox together.
+    The success leg drives the MAINTAINED success publication transaction
+    (``publish_tool_result`` routing to ``publish_python_result``) over a
+    RUNNING operation and rolls THAT transaction back whole - operation
+    transition, artifact readiness, completion delivery, outcome event and
+    outbox notice all unwound; the direct emission-door append on an
+    already-published operation is kept and labelled helper-level only.
     """
     lane, provider, task, python_ref, input_ref, failure, failure_arguments, success = await _drive_v6_lane(
         monkeypatch, tmp_path
@@ -476,8 +523,11 @@ async def test_replay_and_rollback_do_not_duplicate_outcomes(monkeypatch, tmp_pa
         assert len(provider.commands) == 2, "the replay dispatches nothing new (two real dispatches total)"
         assert len(_outcome_events(lane.db, lane.conversation.id)) == initial, "success replay mints zero new outcomes"
 
-        # Success-path rollback: the emission door inside a rolled-back
-        # transaction is visible only in-flight, never durable (rolled_back == 0).
+        # Helper-level rollback, described as what it is: the emission door
+        # called DIRECTLY on an already-succeeded, previously published
+        # operation unwinds only its own extra append. This is helper-level
+        # evidence ONLY - it is not success-publication atomicity, which the
+        # maintained-transaction leg below proves.
         succeeded_op = lane.db.get(ToolOperation, success.operation_id)
         with lane.session_factory() as rolled_success_db:
             append_python_operation_outcome(rolled_success_db, operation=succeeded_op)
@@ -487,7 +537,128 @@ async def test_replay_and_rollback_do_not_duplicate_outcomes(monkeypatch, tmp_pa
         lane.db.expire_all()
         assert (
             len(_outcome_events(lane.db, lane.conversation.id)) - initial == 0
-        ), "success rollback mints zero durable outcomes"
+        ), "helper-level rollback mints zero durable outcomes"
+
+        # Success-path rollback through the MAINTAINED success publication
+        # transaction: publish_tool_result routes a RUNNING python_execute
+        # operation to publish_python_result, which stages the operation
+        # transition, artifact readiness, the schema-1 completion delivery, the
+        # python.operation_outcome event and its outbox notice in ONE transaction
+        # before the caller commits. Rolling that transaction back must leave the
+        # operation running and every durable count net-zero.
+        success_op_id, success_attempt_id, source_artifact = _manual_running_success_leg(
+            lane, task, python_ref, input_ref, "model:1:call:4", _SUCCESS_SOURCE
+        )
+        lane.db.expire_all()
+        base_completed = lane.db.query(Event).filter(
+            Event.conversation_id == lane.conversation.id, Event.type == "tool.completed"
+        ).count()
+        base_outbox = lane.db.query(Outbox).filter(
+            Outbox.conversation_id == lane.conversation.id
+        ).count()
+        base_outcome_notices = lane.db.query(Outbox).filter(
+            Outbox.conversation_id == lane.conversation.id,
+            Outbox.type == "python.operation_outcome",
+        ).count()
+        base_ready = lane.db.query(Artifact).filter(
+            Artifact.conversation_id == lane.conversation.id, Artifact.status == "ready"
+        ).count()
+        observation_success = PythonObservation(
+            source=source_artifact,
+            outputs={},
+            exit_code=0,
+            stdout="analysis complete\n",
+            stderr="",
+        )
+        with lane.session_factory() as rolled_pub_db:
+            staged = publish_tool_result(
+                rolled_pub_db,
+                lane.claim,
+                success_attempt_id,
+                observation_success,
+                (),
+                definition=get_tool_definition_by_id("python_execute"),
+            )
+            assert staged.status == "succeeded", staged
+            assert staged.operation_id == success_op_id
+            # In-flight, the whole publication is staged inside the transaction.
+            assert rolled_pub_db.get(ToolOperation, success_op_id).status == "succeeded"
+            assert len(_outcome_events(rolled_pub_db, lane.conversation.id)) == initial + 1
+            assert (
+                rolled_pub_db.query(Event)
+                .filter(
+                    Event.conversation_id == lane.conversation.id,
+                    Event.type == "tool.completed",
+                )
+                .count()
+                == base_completed + 1
+            )
+            assert (
+                rolled_pub_db.query(Outbox)
+                .filter(Outbox.conversation_id == lane.conversation.id)
+                .count()
+                == base_outbox + 2
+            ), "the schema-1 completion notice and the schema-2 outcome notice are staged"
+            assert (
+                rolled_pub_db.query(Outbox)
+                .filter(
+                    Outbox.conversation_id == lane.conversation.id,
+                    Outbox.type == "python.operation_outcome",
+                )
+                .count()
+                == base_outcome_notices + 1
+            )
+            assert rolled_pub_db.get(Artifact, source_artifact.id).status == "ready"
+            assert (
+                rolled_pub_db.query(Artifact)
+                .filter(
+                    Artifact.conversation_id == lane.conversation.id,
+                    Artifact.status == "ready",
+                )
+                .count()
+                == base_ready
+            )
+            rolled_pub_db.rollback()
+        lane.db.expire_all()
+        assert lane.db.get(ToolOperation, success_op_id).status == "running", (
+            "the rolled-back success publication leaves the operation running"
+        )
+        assert len(_outcome_events(lane.db, lane.conversation.id)) == initial, (
+            "and zero net-new outcome events"
+        )
+        assert (
+            lane.db.query(Event)
+            .filter(
+                Event.conversation_id == lane.conversation.id,
+                Event.type == "tool.completed",
+            )
+            .count()
+            == base_completed
+        ), "and zero net-new completion deliveries"
+        assert (
+            lane.db.query(Outbox)
+            .filter(Outbox.conversation_id == lane.conversation.id)
+            .count()
+            == base_outbox
+        ), "and zero net-new outbox notices"
+        assert (
+            lane.db.query(Outbox)
+            .filter(
+                Outbox.conversation_id == lane.conversation.id,
+                Outbox.type == "python.operation_outcome",
+            )
+            .count()
+            == base_outcome_notices
+        ), "and zero net-new outcome notices"
+        assert (
+            lane.db.query(Artifact)
+            .filter(
+                Artifact.conversation_id == lane.conversation.id,
+                Artifact.status == "ready",
+            )
+            .count()
+            == base_ready
+        ), "and zero net-new artifact readiness"
 
         # Refusal: a stale claim identity cannot publish even a running leg.
         operation_id, observation, source_ref = _manual_running_leg(
@@ -639,6 +810,58 @@ def _manual_running_leg(lane, task, python_ref, input_ref, logical_call: str, so
         stderr=_ROLLBACK_STDERR,
     )
     return operation.id, observation, source_ref
+
+
+def _manual_running_success_leg(lane, task, python_ref, input_ref, logical_call: str, source: bytes):
+    """Admit one RUNNING operation with the inputs the maintained SUCCESS door
+    consumes: a live execution slot, a started attempt and the captured READY
+    source artifact (``capture_python_source``).
+    """
+    task.call_bindings_json = json.dumps(
+        [
+            *json.loads(task.call_bindings_json),
+            {
+                "schema_version": 1,
+                "plan_revision": 1,
+                "step_id": "analysis",
+                "attempt": 4,
+                "logical_call_id": logical_call,
+            },
+        ]
+    )
+    lane.db.commit()
+    operation = admit_operation(
+        lane.db,
+        lane.claim,
+        AuthorizationContext(
+            principal_id=lane.user.id,
+            project_id=lane.project.id,
+            conversation_id=lane.conversation.id,
+            action="execute_tool",
+            target_id=str(lane.run.id),
+        ),
+        logical_call,
+        python_ref,
+        _v6_route_arguments(input_ref, source),
+        (),
+        _v6_task_step_context(task),
+    )
+    slot = acquire_execution_slot(lane.db, lane.claim, operation.id)
+    if slot is None:
+        raise AssertionError("no execution slot is available for this operation")
+    operation.status = "running"
+    attempt = ToolAttempt(
+        operation_id=operation.id,
+        ordinal=1,
+        fence=lane.claim.fence,
+        dispatch_started_at=datetime.now(UTC),
+        request_digest=operation.arguments_digest,
+        outcome="started",
+    )
+    lane.db.add(attempt)
+    lane.db.commit()
+    source_artifact = capture_python_source(lane.context(), lane.claim, operation.id, source)
+    return operation.id, attempt.id, source_artifact
 
 
 @pytest.mark.asyncio
@@ -793,8 +1016,6 @@ async def test_legacy_python_publication_mints_no_schema2_outcome(monkeypatch, t
     refuses any run whose durable ``graph_version`` is not the v6 Planning value.
     The reload read keeps the lane: the gate never hides durable evidence.
     """
-    from src.openship.sandboxes.python_tool import capture_python_source
-
     enable_sandbox(monkeypatch, tmp_path)
     monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute")
     lane_obj = PythonLane(tmp_path)

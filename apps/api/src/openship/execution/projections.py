@@ -274,12 +274,13 @@ def project_python_report(db: Session, operation) -> PythonReportSummaryV2 | Non
     the envelope's source/diagnostic artifacts, the operation's input refs
     and the committed attempt's evidence refs - never argument bodies.
     ``verified`` reads only maintained validated evidence, and the choice for
-    an absent record is explicit: a succeeded lane with NO result bytes at all
-    keeps the durable verification record's claim (absence never contradicts
-    it), but result bytes that ARE present and do not decode as the
-    maintained ``PythonResult`` contract contradict it - such a lane projects
-    honest unknown (``completion_observed=False``/``exit_code=None``) AND
-    ``verified=False``, never a verified public report from corrupt typed
+    an absent record is explicit: a succeeded lane whose ``result_json`` is
+    NULL (truly absent - NOT the empty string, which is present bytes) keeps
+    the durable verification record's claim (absence never contradicts it),
+    but result bytes that ARE present and do not decode as the maintained
+    ``PythonResult`` contract contradict it - EMPTY and malformed bytes alike
+    project honest unknown (``completion_observed=False``/``exit_code=None``)
+    AND ``verified=False``, never a verified public report from corrupt typed
     results. A failed operation NEVER projects ``verified=true``: failed
     reports are evidence, not successful deliverables.
 
@@ -291,7 +292,7 @@ def project_python_report(db: Session, operation) -> PythonReportSummaryV2 | Non
     Corrupt SUCCEED bytes additionally demote ``verified``: present-but-
     contract-invalid result bytes on a succeeded operation project honest
     unknown AND ``verified=False`` (see the rule above), while a lane with
-    no result bytes at all keeps the ledger's claim, because honest absence
+    a NULL ``result_json`` keeps the ledger's claim, because honest absence
     contradicts nothing.
     """
     from src.openship.sandboxes.python_tool import PythonResult
@@ -365,7 +366,11 @@ def project_python_report(db: Session, operation) -> PythonReportSummaryV2 | Non
         task = task_for_run(db, operation.run_id)
         if task is not None and attempt is not None:
             verified = attempt.step_id in _decoded_list(task.verified_steps_json)
-        if operation.result_json and not success_bytes_valid:
+        # Presence is tested with ``is not None``, NEVER truthiness: an EMPTY
+        # STRING is present, contract-invalid JSON (it fails the ``PythonResult``
+        # decode above like the malformed bytes do) and must take the same
+        # fail-closed path, not fall through as absent.
+        if operation.result_json is not None and not success_bytes_valid:
             # Present result bytes that fail the maintained success contract
             # contradict the ledger's claim about this very operation: corrupt
             # evidence never yields a verified public report.
