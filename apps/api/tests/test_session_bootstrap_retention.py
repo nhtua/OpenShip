@@ -1502,6 +1502,114 @@ def test_restore_audit_keeps_a_consistent_session_runnable(tmp_path):
         assert refusal.value.code == "missing_checkpoint_refs"
 
 
+def test_restore_audit_never_reports_success_for_an_unavailable_checkpointer(tmp_path):
+    """Task 19F honesty pin: an unavailable checkpointer is never "success".
+
+    The audit door calls the caller's checkpointer; when that saver cannot
+    read the thread, the failure TRAVELS - no SessionConsistencyReport
+    exists, nothing is suspended, and no consistent session is claimed. The
+    session keeps its exact identity and no audit row is written.
+    """
+    from src.openship.runs.sessions.restore import audit_restored_sessions
+
+    class _OfflineSaver:
+        def get_tuple(self, config):
+            raise ConnectionError("the restore volume's checkpointer is offline")
+
+    with _isolated_session() as db:
+        seeded = _seed_live_v6_session(db, tmp_path)
+        seeded["session"].input_frontier = 0
+        db.commit()
+        status_before = db.get(ConversationSession, seeded["ids"]["session"]).status
+
+        with pytest.raises(ConnectionError):
+            audit_restored_sessions(
+                db, artifact_store=seeded["store"], checkpointer=_OfflineSaver()
+            )
+        session = db.get(ConversationSession, seeded["ids"]["session"])
+        assert session.status == status_before, session.status
+        assert (
+            db.query(SessionStageRecord)
+            .filter_by(session_id=seeded["ids"]["session"])
+            .count()
+            == 0
+        ), "an unavailable checkpointer writes no audit and no block"
+
+
+def test_restore_audit_partial_failure_keeps_discovered_blocks_committed(tmp_path):
+    """Task 19F partial failure: blocks already found stay committed.
+
+    The audit door walks the durable sessions (ordered by id) and commits a
+    suspension per inconsistent session BEFORE returning. Here BOTH restored
+    sessions lost their thread rows and the checkpointer goes OFFLINE after
+    the first call: whichever session was audited FIRST was suspended and
+    committed; the SECOND call's failure travels. Exactly one block stays
+    durable - the discovered work is never lost with the exception.
+    """
+    from src.openship.runs.sessions.restore import (
+        RESTORE_SUSPENSION_STAGE_KEY,
+        audit_restored_sessions,
+    )
+
+    class _FirstLostThenOffline:
+        calls = 0
+
+        def get_tuple(self, config):
+            self.calls += 1
+            if self.calls == 1:
+                return
+            raise ConnectionError("offline after the first session")
+
+    with _isolated_session() as db:
+        seeded = _seed_live_v6_session(db, tmp_path)
+        # A second restored session in the SAME conversation (next epoch):
+        # both claim a head thread that the restore lost.
+        db.add(
+            ConversationSession(
+                conversation_id=seeded["ids"]["conversation"],
+                project_id=seeded["ids"]["project"],
+                epoch=2,
+                graph_version=6,
+                state_version=1,
+                status="idle",
+                owner_run_id=seeded["ids"]["origin_run"],
+                accepted_checkpoint_id="audit-lost-head-2",
+            )
+        )
+        db.commit()
+        statuses_before = [
+            session.status
+            for session in db.query(ConversationSession)
+            .filter(ConversationSession.conversation_id == seeded["ids"]["conversation"])
+            .all()
+        ]
+
+        with pytest.raises(ConnectionError):
+            audit_restored_sessions(
+                db,
+                artifact_store=seeded["store"],
+                checkpointer=_FirstLostThenOffline(),
+            )
+        sessions = db.query(ConversationSession).filter(
+            ConversationSession.conversation_id == seeded["ids"]["conversation"]
+        ).all()
+        blocked = [s for s in sessions if s.status == "blocked"]
+        untouched = [s for s in sessions if s.status != "blocked"]
+        assert len(blocked) == 1, [s.status for s in sessions]
+        assert len(untouched) == 1, [s.status for s in sessions]
+        assert statuses_before.count("blocked") == 0, statuses_before
+        assert untouched[0].status in statuses_before, untouched[0].status
+        audits = db.query(SessionStageRecord).filter_by(session_id=blocked[0].id).all()
+        assert len(audits) == 1, len(audits)
+        assert audits[0].stage_key == RESTORE_SUSPENSION_STAGE_KEY
+        assert (
+            db.query(SessionStageRecord)
+            .filter_by(session_id=untouched[0].id)
+            .count()
+            == 0
+        )
+
+
 def test_explicit_delete_removes_session_coherently(tmp_path):
     """P4: explicit DELETE acts through policy and removes the session's
     durable rows coherently - no orphan receipts, entries or stage records

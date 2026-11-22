@@ -1,54 +1,73 @@
 """Task 19F test-only process barrier and fault-injection helpers.
 
-This module is TEST scaffolding only: it exposes no production fault API and
-mutates no durable row. The barrier coordinates one independent child process
-with the parent exactly at a named boundary:
+TEST scaffolding only: it exposes no production fault API and mutates no
+durable row. The barrier coordinates independent child processes with the
+parent exactly at a named boundary:
 
-* every barrier exposes ``reached`` and ``release`` (multiprocessing events);
-  a child sets ``reached`` AFTER its durable connection is established and
-  IMMEDIATELY BEFORE the real durable commit it is about to perform, then
-  pauses on ``release``. The parent only proceeds once every expected child
-  has set ``reached`` - so the intended boundary is PROVEN, not assumed from
-  sleep-based timing;
-* the parent releases the barrier, then joins (or kills) the child;
-* the parent kills ONLY the child processes spawned by THIS module
-  (:func:`spawn_at_barrier` returns the handle) - never an arbitrary worker;
-* the lane URL travels through the child's process environment only
-  (:func:`child_env`), never argv, a generated file or the barrier itself.
+* each child gets its OWN arrival signal (:meth:`FaultBarrier.arrival`) - the
+  parent waits for ALL of them (:meth:`wait_all_reached`) before opening the
+  boundary, so simultaneous arrival is PROVEN, not assumed from timing;
+* for a death leg the signal is set from INSIDE the guarded write transaction
+  (:func:`instrument_write_transaction`) after the durable mutation landed and
+  before the commit - the pause therefore happens with the transaction OPEN,
+  and killing the child proves rollback of work in progress, not of a child
+  that never issued the write;
+* the parent releases the barrier, then joins (or kills) ONLY the child
+  processes started by this module - never an arbitrary worker;
+* the lane URL and durable ids travel through the CHILD process environment
+  only (:func:`child_environment`), never argv, a generated file or the
+  barrier; the parent environment is restored when the scope exits.
 
 Children use the ``spawn`` start method: a fresh interpreter that imports the
-test module and shares nothing with the parent except the two barrier events.
+test module and shares nothing with the parent except the barrier events.
 """
 
 from __future__ import annotations
 
+import json
 import os
-from multiprocessing import Process, get_context
+from contextlib import contextmanager
+from multiprocessing import get_context
 
 #: Name of the process-environment variable carrying the scoped lane URL.
 #: The value never appears in argv, a file, or an exception message.
 FAULT_LANE_URL_ENV = "OPENSHIP_LANE_URL"
 
+#: The ``spawn`` child needs the applications root importable; the CALLER
+#: passes it through :func:`child_environment` so the parent's own PYTHONPATH
+#: is never permanently mutated.
+SPAWN_ROOT_ENV = "PYTHONPATH"
+
 
 class FaultBarrier:
-    """A named boundary one fault child can pause at.
+    """A named boundary with one independent arrival signal per child.
 
-    ``reached`` proves the child arrived just before its real durable commit;
-    ``release`` is the parent's gate opening (or, for a death leg, never
-    opened before the kill).
+    ``arrival()`` hands a fresh event to each child: a shared event would let
+    ONE child satisfy the parent's wait while the other has not arrived.
+    ``release`` is the parent's gate (opening it lets every paused child
+    proceed; a death leg never opens it and kills the paused child instead).
     """
 
     def __init__(self, boundary: str) -> None:
         self.boundary = boundary
         context = get_context("spawn")
-        self.reached = context.Event()
         self.release = context.Event()
+        self._arrivals: list = []
 
-    def wait_reached(self, timeout: float = 60.0) -> None:
-        if not self.reached.wait(timeout):
-            raise AssertionError(
-                f"no child reached the {self.boundary!r} barrier boundary"
-            )
+    def arrival(self):
+        """One fresh arrival signal for the next child of this barrier."""
+        event = get_context("spawn").Event()
+        self._arrivals.append(event)
+        return event
+
+    def wait_all_reached(self, timeout: float = 60.0) -> None:
+        if not self._arrivals:
+            raise AssertionError("no child was registered at this barrier")
+        for event in self._arrivals:
+            if not event.wait(timeout):
+                raise AssertionError(
+                    f"a child never reached the {self.boundary!r} barrier boundary"
+                )
 
     def reached_boundary(self) -> str:
         return self.boundary
@@ -58,16 +77,63 @@ class FaultBarrier:
 
     def close(self) -> None:
         self.release.set()
-        self.reached.close()
+        for event in self._arrivals:
+            event.close()
+        self._arrivals.clear()
         self.release.close()
 
 
-def observe_database(url: str) -> str:
-    """The database one scoped connection actually lands on (never the URL)."""
+def instrument_write_transaction(saver, reached, release, *, pause_timeout: float = 120.0) -> None:
+    """TEST-ONLY: pause a guarded write with its transaction OPEN and ACKED.
+
+    Re-runs the maintained ``GuardedPostgresSaver._write_transaction`` shape
+    (owner validate -> operation -> owner validate -> commit on exit) with the
+    child's arrival signal set AFTER ``operation()`` landed its durable
+    mutations and BEFORE the context exits its ``conn.transaction()`` - so the
+    parent knows the child is paused INSIDE the open transaction, and killing
+    that child proves PostgreSQL aborts the work in progress. The product
+    code path stays intact: this override lives only in the fixture and only
+    inside the child interpreter.
+    """
+    from psycopg.rows import dict_row
+
+    def transaction(operation):
+        with (
+            saver._guard_lock,
+            saver.conn.transaction(),
+            saver.conn.cursor(binary=True, row_factory=dict_row) as cur,
+        ):
+            saver._active_cursor = cur
+            try:
+                saver._validate_owner(cur)
+                result = operation()
+                reached.set()
+                if not release.wait(pause_timeout):
+                    raise AssertionError(
+                        "the parent never opened the in-transaction boundary"
+                    )
+                saver._validate_owner(cur)
+                return result
+            finally:
+                saver._write_intent = False
+                saver._active_cursor = None
+
+    saver._write_transaction = transaction
+
+
+def observe_database(url: str) -> dict:
+    """The database AND schema one scoped connection actually lands on.
+
+    Returns ``{"database": ..., "schemas": [...]}`` - the values only, never
+    the URL. Children call this to attest their own lane identity.
+    """
     from psycopg import connect
 
     with connect(url) as connection:
-        return connection.execute("SELECT current_database()").fetchone()[0]
+        return {
+            "database": connection.execute("SELECT current_database()").fetchone()[0],
+            "schemas": list(connection.execute("SELECT current_schemas(false)").fetchone()[0]),
+        }
 
 
 def child_env(url: str, extra_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -78,31 +144,35 @@ def child_env(url: str, extra_env: dict[str, str] | None = None) -> dict[str, st
     return env
 
 
-def spawn_at_barrier(
-    entry,
-    barrier: FaultBarrier,
+@contextmanager
+def child_environment(
     url: str,
     *,
+    ids: dict[str, str] | None = None,
     extra_env: dict[str, str] | None = None,
-) -> Process:
-    """Spawn one independent child paused at ``barrier``.
+    ids_env: str = "OPENSHIP_FAULT_IDS",
+):
+    """Scope the fault child's process environment to the with-block.
 
-    ``entry`` is a module-level function of the calling test module taking
-    ``(reached, release)``; the spawn start method means the child shares no
-    parent interpreter state. The returned handle is the ONLY process the
-    parent may later terminate or kill.
+    The lane URL, the durable ids and any per-child settings (sandbox pins,
+    the import root) are SET for the duration of the block and the parent's
+    environment is restored EXACTLY on exit - including ``PYTHONPATH`` - so a
+    fault leg can never contaminate a later test.
     """
-    context = get_context("spawn")
-    process = context.Process(
-        target=entry,
-        args=(barrier.reached, barrier.release),
-        env=child_env(url, extra_env),
-    )
-    process.start()
-    return process
+    saved = dict(os.environ)
+    os.environ[FAULT_LANE_URL_ENV] = url
+    if ids is not None:
+        os.environ[ids_env] = json.dumps(ids)
+    if extra_env:
+        os.environ.update(extra_env)
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
-def terminate_child(process: Process, timeout: float = 30.0) -> int:
+def terminate_child(process, timeout: float = 30.0) -> int:
     """Terminate (then, if still alive, kill) ONE child this module started."""
     process.terminate()
     process.join(timeout)

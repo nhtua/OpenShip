@@ -40,6 +40,7 @@ from sqlalchemy.orm import Session
 
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.artifacts.filesystem import LocalArtifactStore
+from src.openship.artifacts.models import Artifact
 from src.openship.auth.models import User
 from src.openship.chat.models import Conversation, Message
 from src.openship.execution.models import ToolAttempt, ToolOperation
@@ -67,6 +68,7 @@ from src.openship.runs.sessions.restore import (
     validate_restored_session,
 )
 from src.openship.runs.task_graph import _emit_repair_exhausted
+from src.openship.runs.tasks.models import TaskStepAttempt
 from src.openship.runs.tasks.v6_contracts import TaskPlanV2, TaskStepV2
 from src.openship.sandboxes.reports import PythonProcessObservationV1
 from src.openship.sandboxes.source_versions import SourceVersionRef
@@ -74,6 +76,9 @@ from src.openship.workspace.models import Project
 from tests.fixtures.planning_v2.faults import (
     FAULT_LANE_URL_ENV,
     FaultBarrier,
+    child_environment,
+    instrument_write_transaction,
+    observe_database,
     terminate_child,
 )
 from tests.fixtures.planning_v2.pg_scope import (
@@ -99,6 +104,49 @@ API_ROOT = str(Path(__file__).resolve().parents[2])
 
 def _child_ids() -> dict[str, str]:
     return json.loads(os.environ[FAULT_IDS_ENV])
+
+
+def _attest_child_lane(ids: dict[str, str]) -> None:
+    """Inside a spawned child: the lane identity its OWN connection lands on.
+
+    The child connects through the scoped lane URL and reads back
+    ``current_database()`` plus ``current_schemas(false)``: the test database
+    and the one owned ``planning_v2_test_<32 hex>`` schema must be exactly
+    what the parent opened - no shared-schema fallback is possible. Only
+    these values are checked; the URL itself never leaves the environment.
+    """
+    observed = observe_database(os.environ[FAULT_LANE_URL_ENV])
+    assert observed == {
+        "database": "openship_test",
+        "schemas": [ids["schema"]],
+    }, observed
+
+
+def _spawn_at(
+    barrier: FaultBarrier,
+    entry,
+    url: str,
+    ids: dict[str, str],
+    extra_env: dict[str, str] | None = None,
+):
+    """Spawn one fault child; its environment is scoped to the spawn only.
+
+    The lane URL and durable ids live ONLY in the child's process
+    environment (never argv, files or the barrier): the ``spawn`` start
+    method snapshots the current environment at launch. Each child gets
+    its OWN arrival event from the barrier, and the parent's environment
+    (including ``PYTHONPATH`` and any sandbox pins) is restored when the
+    scope exits, so a fault leg can never contaminate a later test.
+    """
+    from multiprocessing import get_context
+
+    arrival = barrier.arrival()
+    with child_environment(
+        url, ids=ids, extra_env={"PYTHONPATH": API_ROOT, **(extra_env or {})}
+    ):
+        process = get_context("spawn").Process(target=entry, args=(arrival, barrier.release))
+        process.start()
+    return process
 
 
 def _thread_config(thread_id: str, checkpoint_id: str | None = None) -> dict:
@@ -130,13 +178,19 @@ def _guarded_writer(lane_url: str, session_id: str, epoch: int, run_id: str, fen
 
 
 def _publish_thread_checkpoint(
-    lane_url: str, session_id: str, run_id: str, fence: int, checkpoint_id: str, value: str
+    lane_url: str,
+    session_id: str,
+    run_id: str,
+    fence: int,
+    checkpoint_id: str,
+    value: str,
+    parent: str | None = None,
 ) -> None:
-    """One guarded parent write establishing an accepted head."""
+    """One guarded parent write establishing an accepted head (under ``parent``)."""
     conn, _owner, saver = _guarded_writer(lane_url, session_id, 1, run_id, fence)
     try:
         saver.put(
-            _thread_config(session_id),
+            _thread_config(session_id, parent),
             _checkpoint(value, checkpoint_id),
             {},
             {"state": "1"},
@@ -177,29 +231,6 @@ def _lane_events_and_notices(conn, conversation_id: str) -> dict:
     }
 
 
-def _spawn_at(barrier: FaultBarrier, entry, url: str, ids: dict[str, str]):
-    """Spawn one fault child whose ids travel in ITS process environment.
-
-    The lane URL and durable ids live ONLY in the child's process
-    environment (never argv, files or the barrier): the ``spawn`` start
-    method snapshots the current environment at launch.
-    """
-    from multiprocessing import get_context
-
-    os.environ[FAULT_LANE_URL_ENV] = url
-    os.environ[FAULT_IDS_ENV] = json.dumps(ids)
-    os.environ["PYTHONPATH"] = API_ROOT
-    try:
-        process = get_context("spawn").Process(
-            target=entry, args=(barrier.reached, barrier.release)
-        )
-        process.start()
-    finally:
-        for key in (FAULT_LANE_URL_ENV, FAULT_IDS_ENV):
-            os.environ.pop(key, None)
-    return process
-
-
 @pytest.fixture(scope="module")
 def pg_lane(tmp_path_factory):
     if not require_lane(os.environ, PG_LANE_SELECTOR):
@@ -211,13 +242,13 @@ def pg_lane(tmp_path_factory):
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
         assert stamped == HEAD_REVISION, stamped
-        yield scope.database_url, scope.engine
+        yield scope.database_url, scope.engine, scope.schema
 
 
 @pytest.fixture
 def live_lane(pg_lane):
     """One ACTIVE v6 session owning one live fenced run (guarded writes accept)."""
-    lane_url, engine = pg_lane
+    lane_url, engine, schema = pg_lane
     suffix = uuid_module.uuid4().hex[:12]
     with Session(engine, expire_on_commit=False) as db:
         user = User(
@@ -268,6 +299,7 @@ def live_lane(pg_lane):
         db.commit()
         return {
             "url": lane_url,
+            "schema": schema,
             "session_id": str(session.id),
             "run_id": str(run.id),
             "conversation_id": str(conversation.id),
@@ -316,18 +348,29 @@ def _install_fence(conn, scenario: str, table: str, *, pause: bool) -> None:
 
 @pytest.fixture(autouse=True)
 def remove_qualification_triggers(pg_lane):
-    lane_url, _ = pg_lane
+    lane_url = pg_lane[0]
     with psycopg.connect(lane_url, autocommit=True) as conn:
         for scenario in ("expire", "cancel", "archive", "boundary"):
             conn.execute(
                 f"DROP FUNCTION IF EXISTS qualify_fence_{scenario}() CASCADE"
             )
+        conn.execute("DROP FUNCTION IF EXISTS qualify_boundary() CASCADE")
 
 
 def _child_fault_writer(reached, release) -> None:
-    """Child guarded writer paused at the barrier right before its durable commit."""
+    """Child guarded writer; ``pause=inside`` pauses with its transaction OPEN.
+
+    In the classic mode the child arrives at the barrier immediately BEFORE
+    its write; in the instrumented mode (test-only override of the guarded
+    saver's ``_write_transaction`` in THIS interpreter) the child's arrival
+    fires AFTER the durable mutation landed but BEFORE the commit - so the
+    parent knows the child is paused INSIDE the open transaction, and
+    killing it proves PostgreSQL aborts work in progress, not a child that
+    never issued the write.
+    """
     ids = _child_ids()
     url = os.environ[FAULT_LANE_URL_ENV]
+    _attest_child_lane(ids)
     conn = psycopg.connect(url, autocommit=True)
     owner = SessionOwner(
         uuid_module.UUID(ids["session"]),
@@ -339,17 +382,20 @@ def _child_fault_writer(reached, release) -> None:
     saver.setup()
     config = _thread_config(ids["session"], ids.get("target_checkpoint_id"))
     checkpoint = _checkpoint(ids["value"], ids["new_checkpoint_id"])
-    try:
-        reached.set()
-        release.wait(120)
+
+    def perform() -> None:
         if ids["path"] == "put":
             saver.put(config, checkpoint, {}, {"state": "1"})
         else:
-            saver.put_writes(
-                config,
-                [(ids["write_key"], ids["value"])],
-                ids["new_checkpoint_id"],
-            )
+            saver.put_writes(config, [(ids["write_key"], ids["value"])], ids["new_checkpoint_id"])
+
+    try:
+        if ids.get("pause") == "inside":
+            instrument_write_transaction(saver, reached, release)
+        else:
+            reached.set()
+            release.wait(120)
+        perform()
     except OwnershipError:
         if ids["expect"] != "refuse":
             raise
@@ -409,6 +455,7 @@ def test_one_accepted_lineage_survives_process_owner_race(pg_lane, live_lane):
         lane["url"],
         {
             "session": lane["session_id"],
+            "schema": lane["schema"],
             "epoch": "1",
             "run": lane["run_id"],
             "fence": "1",
@@ -426,6 +473,7 @@ def test_one_accepted_lineage_survives_process_owner_race(pg_lane, live_lane):
         lane["url"],
         {
             "session": lane["session_id"],
+            "schema": lane["schema"],
             "epoch": "1",
             "run": str(successor_run),
             "fence": "2",
@@ -437,8 +485,8 @@ def test_one_accepted_lineage_survives_process_owner_race(pg_lane, live_lane):
             "expect": "accept",
         },
     )
-    barrier_stale.wait_reached(timeout=90)
-    barrier_successor.wait_reached(timeout=90)
+    barrier_stale.wait_all_reached(timeout=90)
+    barrier_successor.wait_all_reached(timeout=90)
     barrier_stale.release_boundary()
     barrier_successor.release_boundary()
     stale.join(120)
@@ -505,29 +553,40 @@ def test_fences_and_process_death_refuse_both_saver_paths(live_lane, scenario, s
         lane["url"],
         {
             "session": lane["session_id"],
+            "schema": lane["schema"],
             "epoch": "1",
             "run": lane["run_id"],
             "fence": "1",
             "path": saver_path,
             "value": "race",
+            "pause": "inside" if kill_writer else "before",
             "new_checkpoint_id": new_head.hex[:32],
             "target_checkpoint_id": head,
             "write_key": "race-write",
             "expect": "refuse",
         },
     )
-    barrier.wait_reached(timeout=90)
+    barrier.wait_all_reached(timeout=90)
     with psycopg.connect(lane["url"], autocommit=True) as conn:
         before = _lane_counts(conn, lane["session_id"])
-    barrier.release_boundary()
     if kill_writer:
+        # The instrumented child is PAUSED INSIDE its open transaction
+        # (durable mutation landed, commit pending): kill ONLY this child.
         exitcode = terminate_child(writer, timeout=60.0)
         assert exitcode != 0, f"the killed writer exited cleanly: {exitcode}"
     else:
+        barrier.release_boundary()
         writer.join(120)
         assert writer.exitcode == 0, writer.exitcode  # refusal assert passed
     with psycopg.connect(lane["url"]) as conn:
         after = _lane_counts(conn, lane["session_id"])
+        # The rows the killed child wrote are ABSENT, not just uncounted.
+        child_new_rows = conn.execute(
+            f"SELECT count(*) FROM {table} WHERE thread_id = %s AND "
+            + ("checkpoint_id" if saver_path == "put" else "task_id")
+            + " = %s",
+            (lane["session_id"], new_head.hex[:32]),
+        ).fetchone()[0]
         if scenario == "expire":
             fenced = conn.execute(
                 "SELECT (lease_until - %s) > interval '1 second' FROM run_jobs WHERE run_id = %s",
@@ -543,6 +602,7 @@ def test_fences_and_process_death_refuse_both_saver_paths(live_lane, scenario, s
                 (lane["conversation_id"],),
             ).fetchone()[0]
 
+    assert child_new_rows == 0, child_new_rows
     assert after["checkpoints"] == before["checkpoints"], after
     assert after["checkpoint_writes"] == 0, after
     assert after["receipts"] == before["receipts"], after
@@ -626,19 +686,20 @@ def test_writer_death_rolls_back_publications_decisions_and_checkpoints(pg_lane,
         lane["url"],
         {
             "session": lane["session_id"],
+            "schema": lane["schema"],
             "epoch": "1",
             "run": lane["run_id"],
             "fence": "1",
             "path": "put_writes",
             "value": "boundary",
+            "pause": "inside",
             "new_checkpoint_id": uuid_module.uuid4().hex[:32],
             "target_checkpoint_id": head,
             "write_key": "boundary-write",
             "expect": "accept",
         },
     )
-    barrier.wait_reached(timeout=90)
-    barrier.release_boundary()
+    barrier.wait_all_reached(timeout=90)
     exitcode = terminate_child(writer, timeout=60.0)
     assert exitcode != 0, f"the killed writer exited cleanly: {exitcode}"
     with psycopg.connect(lane["url"]) as conn:
@@ -691,6 +752,7 @@ def _child_python_publisher(reached, release) -> None:
         reason_digest="2" * 64,
         source_id=None,
     )
+    _attest_child_lane(ids)
     reached.set()
     release.wait(120)
     with Session(engine, expire_on_commit=False) as db:
@@ -705,6 +767,18 @@ def _child_python_publisher(reached, release) -> None:
         published = db.get(ToolOperation, uuid_module.UUID(ids["operation"]))
         assert result.status == "failed", result.status
         assert published.status == "failed", published.status
+    # DURABLE ATTESTATION: whichever child LOST the publication race completed
+    # only against the winner's already-terminal row - its OWN commit minted
+    # a second outcome for the SAME operation (replayed projection), and the
+    # operation itself is terminal EXACTLY ONCE. (The post-race replay below
+    # additionally proves a third replay mints NOTHING new at all.)
+    with psycopg.connect(url) as conn:
+        terminal_rows = conn.execute(
+            "SELECT count(*) FROM tool_operations WHERE conversation_id = %s "
+            "AND id = %s AND status = 'failed'",
+            (ids["conversation"], ids["operation"]),
+        ).fetchone()[0]
+    assert terminal_rows == 1, terminal_rows
 
 
 def test_concurrent_python_publication_mints_one_terminal_outcome(pg_lane, live_lane):
@@ -755,19 +829,31 @@ def test_concurrent_python_publication_mints_one_terminal_outcome(pg_lane, live_
         )
         db.commit()
     barrier = FaultBarrier("python-publication")
-    os.environ["SANDBOX_IMAGE"] = "debian-trixie"
-    os.environ["SANDBOX_ENDPOINT"] = "https://sandbox.invalid"
     ids = {
         "run": lane["run_id"],
+        "schema": lane["schema"],
+        "conversation": lane["conversation_id"],
         "fence": "1",
         "user": lane["user_id"],
         "operation": str(operation_id),
         "series": str(uuid_module.UUID(uuid_module.uuid4().hex)),
         "source_artifact": str(uuid_module.UUID(uuid_module.uuid4().hex)),
     }
-    first = _spawn_at(barrier, _child_python_publisher, lane["url"], ids)
-    second = _spawn_at(barrier, _child_python_publisher, lane["url"], ids)
-    barrier.wait_reached(timeout=90)
+    first = _spawn_at(
+        barrier,
+        _child_python_publisher,
+        lane["url"],
+        ids,
+        extra_env={"SANDBOX_IMAGE": "debian-trixie", "SANDBOX_ENDPOINT": "https://sandbox.invalid"},
+    )
+    second = _spawn_at(
+        barrier,
+        _child_python_publisher,
+        lane["url"],
+        ids,
+        extra_env={"SANDBOX_IMAGE": "debian-trixie", "SANDBOX_ENDPOINT": "https://sandbox.invalid"},
+    )
+    barrier.wait_all_reached(timeout=90)
     barrier.release_boundary()
     first.join(180)
     second.join(180)
@@ -854,9 +940,20 @@ def _child_exhaustion_notice(reached, release) -> None:
         claim=claim,
     )
 
+    _attest_child_lane(ids)
     reached.set()
     release.wait(120)
     _emit_repair_exhausted(invocation, uuid_module.UUID(ids["task"]))
+    # DURABLE ATTESTATION: the second determination re-reads the landed-event
+    # ledger under the emitter's lock - it can only see (and refuse to mint
+    # against) exactly ONE landed notice, the winner's.
+    with psycopg.connect(url) as conn:
+        landed = conn.execute(
+            "SELECT count(*) FROM events WHERE conversation_id = %s "
+            "AND type = 'task.repair_exhausted'",
+            (ids["conversation"],),
+        ).fetchone()[0]
+    assert landed == 1, landed
 
 
 def test_concurrent_exhaustion_mints_one_notice(pg_lane, live_lane):
@@ -905,13 +1002,15 @@ def test_concurrent_exhaustion_mints_one_notice(pg_lane, live_lane):
     barrier = FaultBarrier("exhaustion-notice")
     ids = {
         "run": lane["run_id"],
+        "schema": lane["schema"],
+        "conversation": lane["conversation_id"],
         "fence": "1",
         "user": lane["user_id"],
         "task": str(task_id),
     }
     first = _spawn_at(barrier, _child_exhaustion_notice, lane["url"], ids)
     second = _spawn_at(barrier, _child_exhaustion_notice, lane["url"], ids)
-    barrier.wait_reached(timeout=90)
+    barrier.wait_all_reached(timeout=90)
     barrier.release_boundary()
     first.join(180)
     second.join(180)
@@ -939,7 +1038,7 @@ def _restore_pair_lane(pg_lane, tmp_path):
     session ``broken`` keeps its head trio but its thread row was lost with
     the restore - exactly what the coordinated restore can leave behind.
     """
-    lane_url, engine = pg_lane
+    lane_url, engine, _schema = pg_lane
     suffix = uuid_module.uuid4().hex[:12]
     with Session(engine, expire_on_commit=False) as db:
         user = User(
@@ -950,7 +1049,7 @@ def _restore_pair_lane(pg_lane, tmp_path):
         db.add(user)
         db.flush()
         rows = {}
-        for key in ("good", "broken"):
+        for key in ("good", "broken", "artifact"):
             project = Project(owner_user_id=user.id, name=f"restored {key}")
             db.add(project)
             db.flush()
@@ -997,19 +1096,37 @@ def _restore_pair_lane(pg_lane, tmp_path):
                 "run": str(run.id),
                 "session": str(session.id),
             }
+        # The "artifact" session's conversation owns one READY artifact whose
+        # bytes the restore left behind: the audit must name its exact public
+        # ref as a ``missing_artifact_refs`` finding at the CLI boundary.
+        db.add(
+            Artifact(
+                project_id=uuid_module.UUID(rows["artifact"]["project"]),
+                conversation_id=uuid_module.UUID(rows["artifact"]["conversation"]),
+                originating_run_id=uuid_module.UUID(rows["artifact"]["run"]),
+                kind="analysis_output",
+                media_type="text/plain",
+                display_name="restored-report.txt",
+                size_bytes=7,
+                sha256="4" * 64,
+                relative_storage_key="restored/lost-report.txt",
+                status="ready",
+                source="restoration",
+            )
+        )
         db.commit()
-    for key in ("good", "broken"):
+    for key in ("good", "broken", "artifact"):
         _publish_thread_checkpoint(
             lane_url, rows[key]["session"], rows[key]["run"], 1, uuid_module.uuid4().hex[:32], "restored"
         )
     with psycopg.connect(lane_url, autocommit=True) as conn:
         conn.execute(
-            "UPDATE conversation_sessions SET status='idle' WHERE id IN (%s, %s)",
-            (rows["good"]["session"], rows["broken"]["session"]),
+            "UPDATE conversation_sessions SET status='idle' WHERE id IN (%s, %s, %s)",
+            (rows["good"]["session"], rows["broken"]["session"], rows["artifact"]["session"]),
         )
         conn.execute(
-            "UPDATE runs SET status='completed' WHERE id IN (%s, %s)",
-            (rows["good"]["run"], rows["broken"]["run"]),
+            "UPDATE runs SET status='completed' WHERE id IN (%s, %s, %s)",
+            (rows["good"]["run"], rows["broken"]["run"], rows["artifact"]["run"]),
         )
         broken = rows["broken"]["session"]
         conn.execute(
@@ -1023,25 +1140,36 @@ def _restore_pair_lane(pg_lane, tmp_path):
 
 
 def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_lane, tmp_path):
-    """The real maintenance CLI (a real child) enforces the audit.
+    """The real maintenance CLI (a real child) enforces the audit at BOTH
+    finding classes, and the consistent session stays admissible.
 
-    After a coordinated restore left one session whose thread row is gone,
-    the child ``verify-restored`` command audits every session BEFORE any
-    artifact reconciliation can change a ``ready`` row and COMMITS the
-    suspension for the inconsistent session: it exits 2, the durable session
-    is suspended with its audit row, the consistent session keeps its exact
-    identity, and the next real admission refuses the blocked session with
-    zero durable changes.
+    After a coordinated restore left one session whose thread row is gone and
+    one whose ready artifact bytes are lost, the child ``verify-restored``
+    command audits every session BEFORE any artifact reconciliation can touch
+    a ``ready`` row and COMMITS a suspension for every inconsistent one: it
+    exits 2, its OWN printed JSON names both exact public classes, the durable
+    sessions are suspended with their audit rows, and the next real admission
+    refuses the blocked session with ZERO dispatch delta on the maintained
+    task-step-attempt and tool-operation counters - while a real admission
+    for the CONSISTENT session PROCEEDS (queued run created, frontier bound).
     """
-    lane_url, engine = pg_lane
+    lane_url, engine, schema = pg_lane
     rows = _restore_pair_lane(pg_lane, tmp_path)
     artifact_root = tmp_path / "restored-volume"
     storage_id = uuid_module.uuid4()
     store = LocalArtifactStore(artifact_root, storage_id)
     store.initialize()
 
+    with psycopg.connect(lane_url) as conn:
+        good_before = conn.execute(
+            "SELECT epoch, accepted_head_id, accepted_checkpoint_id, input_frontier "
+            "FROM conversation_sessions WHERE id = %s",
+            (rows["good"]["session"],),
+        ).fetchone()
+
     # A real child runs the maintained CLI: the scoped lane URL and volume
-    # settings travel through the CHILD environment only (never argv).
+    # settings travel through the CHILD environment only (never argv). The
+    # child FIRST attests the database+schema its own connection lands on.
     child = subprocess.run(
         [
             "uv",
@@ -1049,8 +1177,15 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
             "python",
             "-c",
             (
-                "from src.openship.artifacts.maintenance import main;"
-                " raise SystemExit(main(['verify-restored']))"
+                "import os\n"
+                "from psycopg import connect\n"
+                "with connect(os.environ['DATABASE_URL']) as probe:\n"
+                "    database = probe.execute('SELECT current_database()').fetchone()[0]\n"
+                "    schemas = list(probe.execute('SELECT current_schemas(false)').fetchone()[0])\n"
+                "    assert database == 'openship_test', database\n"
+                "    assert schemas == [os.environ['OPENSHIP_EXPECTED_SCHEMA']], schemas\n"
+                "from src.openship.artifacts.maintenance import main\n"
+                "raise SystemExit(main(['verify-restored']))"
             ),
         ],
         cwd=API_ROOT,
@@ -1059,6 +1194,7 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
             "DATABASE_URL": lane_url,
             "ARTIFACT_ROOT": str(artifact_root),
             "ARTIFACT_STORAGE_ID": str(storage_id),
+            "OPENSHIP_EXPECTED_SCHEMA": schema,
         },
         capture_output=True,
         text=True,
@@ -1070,7 +1206,23 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
         child.stderr,
     )
     printed = json.loads(child.stdout)
-    assert printed["blocked_sessions"] == 1, printed
+    assert printed["blocked_sessions"] == 2, printed
+    classes_by_session = {entry["session_id"]: entry["report_classes"] for entry in printed["sessions"]}
+    # BOTH public classes come from the CHILD's own printed JSON:
+    assert "missing_artifact_refs" in classes_by_session[rows["artifact"]["session"]], classes_by_session
+    assert "missing_checkpoint_refs" in classes_by_session[rows["broken"]["session"]], classes_by_session
+    # Reconciliation ran AFTER the audit and saw the lost artifact volume byte:
+    assert printed["report"]["unavailable"] == 1, printed["report"]
+
+    # The audit retained the CONSISTENT session's exact identity: the durable
+    # snapshot AFTER the child but BEFORE any admission is unchanged.
+    with psycopg.connect(lane_url) as conn:
+        good_mid = conn.execute(
+            "SELECT status, accepted_head_id, accepted_checkpoint_id, input_frontier "
+            "FROM conversation_sessions WHERE id = %s",
+            (rows["good"]["session"],),
+        ).fetchone()
+    assert good_mid == ("idle", good_before[1], good_before[2], good_before[3]), (good_mid, good_before)
 
     with Session(engine, expire_on_commit=False) as db:
         with PostgresSaver.from_conn_string(lane_url) as checkpointer:
@@ -1108,6 +1260,18 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
             )
         )
         db.commit()
+
+        def _dispatch_rows() -> dict:
+            return {
+                "task_step_attempts": db.query(TaskStepAttempt)
+                .filter_by(run_id=uuid_module.UUID(rows["broken"]["run"]))
+                .count(),
+                "tool_operations": db.query(ToolOperation)
+                .filter_by(conversation_id=uuid_module.UUID(rows["broken"]["conversation"]))
+                .count(),
+            }
+
+        before_dispatch = _dispatch_rows()
         with pytest.raises(SessionAdmissionError):
             admit_session_input(
                 db,
@@ -1117,6 +1281,8 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
                 through_sequence=1,
             )
         db.rollback()
+        after_dispatch = _dispatch_rows()
+        assert after_dispatch == before_dispatch, (before_dispatch, after_dispatch)
         assert (
             db.query(Run)
             .filter(Run.conversation_id == uuid_module.UUID(rows["broken"]["conversation"]))
@@ -1130,26 +1296,190 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
             == 1
         )
 
+        # The CONSISTENT restore keeps exact identity and REAL admission
+        # PROCEEDS: a queued run is created and the frontier is bound.
+        good_message_id = uuid_module.uuid4()
+        db.add(
+            Message(
+                id=good_message_id,
+                conversation_id=uuid_module.UUID(rows["good"]["conversation"]),
+                role="user",
+                content="resume the consistent restore",
+            )
+        )
+        db.commit()
+        db.add(
+            ConversationInboxEntry(
+                conversation_id=uuid_module.UUID(rows["good"]["conversation"]),
+                message_id=good_message_id,
+                client_request_id="qualified:proceed",
+                request_digest="4" * 64,
+                sequence=1,
+                status="queued",
+                request_json="{}",
+            )
+        )
+        db.commit()
+        admitted_run = admit_session_input(
+            db,
+            user_id=uuid_module.UUID(rows["good"]["user"]),
+            conversation_id=uuid_module.UUID(rows["good"]["conversation"]),
+            message_id=good_message_id,
+            through_sequence=1,
+        )
+        db.commit()
+        assert admitted_run is not None, "the consistent session must admit"
+        assert (
+            db.query(Run)
+            .filter(Run.conversation_id == uuid_module.UUID(rows["good"]["conversation"]))
+            .count()
+            == 2
+        )
+
     with psycopg.connect(lane_url) as conn:
+        good_status = conn.execute(
+            "SELECT status, accepted_head_id, accepted_checkpoint_id, input_frontier "
+            "FROM conversation_sessions WHERE id = %s",
+            (rows["good"]["session"],),
+        ).fetchone()
         broken_status = conn.execute(
             "SELECT status, accepted_checkpoint_id FROM conversation_sessions WHERE id = %s",
             (rows["broken"]["session"],),
         ).fetchone()
-        good_status = conn.execute(
-            "SELECT status, accepted_head_id, accepted_checkpoint_id, state_version "
-            "FROM conversation_sessions WHERE id = %s",
-            (rows["good"]["session"],),
-        ).fetchone()
-        audits = conn.execute(
-            "SELECT count(*) FROM session_stage_records WHERE session_id = %s AND stage_key = %s",
-            (rows["broken"]["session"], RESTORE_SUSPENSION_STAGE_KEY),
+        artifact_status = conn.execute(
+            "SELECT status FROM conversation_sessions WHERE id = %s",
+            (rows["artifact"]["session"],),
         ).fetchone()[0]
+        audits = {}
+        for key in ("broken", "artifact"):
+            audits[key] = conn.execute(
+                "SELECT count(*) FROM session_stage_records WHERE session_id = %s AND stage_key = %s",
+                (rows[key]["session"], RESTORE_SUSPENSION_STAGE_KEY),
+            ).fetchone()[0]
         thread_rows = conn.execute(
             "SELECT count(*) FROM checkpoints WHERE thread_id = %s",
             (rows["good"]["session"],),
         ).fetchone()[0]
     assert broken_status[0] == RESTORE_SUSPENSION_DISPOSITION, broken_status
     assert broken_status[1] is not None, broken_status
-    assert audits == 1, audits
-    assert good_status[0] == "idle" and good_status[1] is not None, good_status
+    assert artifact_status == RESTORE_SUSPENSION_DISPOSITION, artifact_status
+    assert audits == {"broken": 1, "artifact": 1}, audits
+    # Real admission PROCEEDED: the consistent session resumed (active), its
+    # head trio retained exactly, and only the frontier advanced (0 -> 1).
+    assert good_status[0] == "active", good_status
+    # Audit retained the exact identity; ONLY the real admission moved the
+    # frontier (0 -> 1) and nothing else.
+    assert good_status[1] == good_before[1] and good_status[2] == good_before[2], (good_status, good_before)
+    assert good_status[3] == good_before[3] + 1, (good_status, good_before)
     assert thread_rows == 1, thread_rows
+
+
+def test_pending_write_lag_guard_pins_every_accept_reject_boundary(pg_lane, live_lane):
+    """Pin every accept/reject boundary of the ONE-STEP lag guard (F1).
+
+    The durable receipt row of the accepted head (``write_digest=''``, read
+    FOR UPDATE under the guard) proves the pending-write target is the head's
+    OWN parent - exactly one accepted superstep behind the head. This test
+    states what the guard code ACTUALLY does at each boundary:
+
+    * legitimate lag: accepted;
+    * identical replay (same task identity, same content): returns, mints no
+      rows;
+    * conflicting replay (same task identity, different content): refused;
+    * SECOND, DIFFERENT task identity against the same lagging parent:
+      ACCEPTED - parallel pending writes into one superstep are exactly this
+      shape (the receipt carries no task column, so the guard cannot pin a
+      per-parent pending-write budget; recorded OPEN with an owner, not
+      claimed refused);
+    * two steps behind the head: refused;
+    * head with no durable receipt row: refused;
+    * foreign (unrelated) target: refused;
+    * competing owner (foreign run): refused at the owner validation.
+    """
+    lane = live_lane
+    parent = uuid_module.uuid4().hex[:32]
+    _publish_thread_checkpoint(lane["url"], lane["session_id"], lane["run_id"], 1, parent, "parent")
+    lag_head = uuid_module.uuid4().hex[:32]
+    _publish_thread_checkpoint(
+        lane["url"], lane["session_id"], lane["run_id"], 1, lag_head, "lag", parent
+    )
+
+    def _rows() -> dict:
+        with psycopg.connect(lane["url"]) as conn:
+            return {
+                "pending": conn.execute(
+                    "SELECT count(*) FROM checkpoint_writes WHERE thread_id = %s",
+                    (lane["session_id"],),
+                ).fetchone()[0],
+                "receipts": conn.execute(
+                    "SELECT count(*) FROM session_checkpoint_receipts WHERE session_id = %s",
+                    (lane["session_id"],),
+                ).fetchone()[0],
+            }
+
+    _conn, _owner, saver = _guarded_writer(lane["url"], lane["session_id"], 1, lane["run_id"], 1)
+    try:
+        assert _rows() == {"pending": 0, "receipts": 2}, _rows()
+
+        # Legitimate one-step lag: accepted, and it lands one pending row.
+        saver.put_writes(_thread_config(lane["session_id"], parent), [("ch-a", "a")], "task-a")
+        assert _rows() == {"pending": 1, "receipts": 3}, _rows()
+
+        # Identical replay (same task identity, same content): returns quietly.
+        saver.put_writes(_thread_config(lane["session_id"], parent), [("ch-a", "a")], "task-a")
+        assert _rows() == {"pending": 1, "receipts": 3}, _rows()
+
+        # Conflicting replay of the SAME task identity: refused.
+        with pytest.raises(OwnershipError):
+            saver.put_writes(
+                _thread_config(lane["session_id"], parent), [("ch-a", "conflicting")], "task-a"
+            )
+        assert _rows() == {"pending": 1, "receipts": 3}, _rows()
+
+        # SECOND, DIFFERENT identity against the same lagging parent: the
+        # parallel pending-write fan-in of one superstep - ACCEPTED here
+        # (residual recorded OPEN, owner: Task 19F follow-up).
+        saver.put_writes(_thread_config(lane["session_id"], parent), [("ch-b", "b")], "task-b")
+        assert _rows() == {"pending": 2, "receipts": 4}, _rows()
+
+        # Advance the head again: target is now TWO steps behind.
+        two_behind_head = uuid_module.uuid4().hex[:32]
+        _publish_thread_checkpoint(
+            lane["url"], lane["session_id"], lane["run_id"], 1, two_behind_head, "two", lag_head
+        )
+        with pytest.raises(OwnershipError):
+            saver.put_writes(
+                _thread_config(lane["session_id"], parent), [("ch-c", "c")], "task-c"
+            )
+
+        # Head WITHOUT its durable receipt row: the lag proof is unavailable.
+        with psycopg.connect(lane["url"], autocommit=True) as conn:
+            conn.execute(
+                "DELETE FROM session_checkpoint_receipts WHERE session_id = %s "
+                "AND checkpoint_id = %s AND write_digest = ''",
+                (lane["session_id"], two_behind_head),
+            )
+        with pytest.raises(OwnershipError):
+            saver.put_writes(
+                _thread_config(lane["session_id"], lag_head), [("ch-d", "d")], "task-d"
+            )
+
+        # Foreign target unrelated to the head chain: refused.
+        with pytest.raises(OwnershipError):
+            saver.put_writes(
+                _thread_config(lane["session_id"], uuid_module.uuid4().hex[:32]),
+                [("ch-e", "e")],
+                "task-e",
+            )
+
+        # Competing owner (foreign run): refused at owner validation.
+        foreign = SessionOwner(uuid_module.UUID(lane["session_id"]), 1, uuid_module.uuid4(), 1)
+        with psycopg.connect(lane["url"], autocommit=True) as conn:
+            foreign_saver = GuardedPostgresSaver(conn, owner=foreign)
+            foreign_saver.setup()
+            with pytest.raises(OwnershipError):
+                foreign_saver.put_writes(
+                    _thread_config(lane["session_id"], lag_head), [("ch-f", "f")], "task-f"
+                )
+    finally:
+        _conn.close()

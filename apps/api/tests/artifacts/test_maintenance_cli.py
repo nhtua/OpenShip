@@ -106,3 +106,69 @@ def test_verify_restored_cli_exits_two_when_the_audit_blocks_a_session(
     finally:
         seeded.close()
         engine.dispose()
+
+
+def test_verify_restored_cli_exits_two_without_a_report_when_the_checkpointer_is_unavailable(
+    tmp_path, monkeypatch, capsys
+):
+    """Task 19F honesty: no successful audit is claimed for an unavailable saver.
+
+    The maintained checkpointer itself refuses, so the audit never runs: the
+    command exits non-zero, prints NO JSON report at all (the aggregate must
+    not pretend success), and the seeded session stays untouched - no
+    suspension, no audit claim.
+    """
+    lane_db = tmp_path / "cli_honesty.db"
+    lane_url = f"sqlite:///{lane_db}"
+    engine = create_engine(lane_url)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    with factory() as db:
+        user = User(username="cli_honesty", email="cli_honesty@example.test", password_hash="h")
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name="cli honesty")
+        db.add(project)
+        db.flush()
+        conversation = Conversation(user_id=user.id, project_id=project.id, title="lane")
+        db.add(conversation)
+        db.flush()
+        db.add(
+            ConversationSession(
+                conversation_id=conversation.id,
+                project_id=project.id,
+                epoch=1,
+                graph_version=6,
+                state_version=1,
+                status="idle",
+                accepted_checkpoint_id="ckpt-head",
+            )
+        )
+        db.commit()
+    engine.dispose()
+
+    root = tmp_path / "restored-volume"
+    storage_id = uuid.uuid4()
+    monkeypatch.setattr(settings, "artifact_root", root)
+    monkeypatch.setattr(settings, "artifact_storage_id", storage_id)
+    monkeypatch.setattr(settings, "database_url", lane_url)
+
+    def _unavailable_checkpointer(database_url, *, require_tables: bool = True):
+        raise ConnectionError("the restore checkpointer is unavailable")
+
+    monkeypatch.setattr(
+        "src.openship.artifacts.maintenance.get_checkpointer", _unavailable_checkpointer
+    )
+
+    assert main(["verify-restored"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "", "an unavailable audit must not print a report"
+    assert "failed due to" in captured.err, captured.err
+
+    seeded = sessionmaker(bind=create_engine(lane_url))()
+    try:
+        session = seeded.query(ConversationSession).one()
+        assert session.status == "idle", "nothing was audited, nothing was blocked"
+    finally:
+        seeded.close()
+        engine.dispose()

@@ -309,11 +309,20 @@ class GuardedPostgresSaver(PostgresSaver):
             )
             head = cur.fetchone()
             if head is not None and head["accepted_checkpoint_id"] != target:
-                # Langgraph lands a superstep's ``put`` between the task-result
-                # ``put_writes`` calls, so a pending write can legitimately sit
-                # exactly one step behind the accepted head. Accept ONLY that
-                # shape - the durable receipt proves the target is the head's
-                # own parent - and keep every other stale target refused.
+                # One-step lag, pinned by the durable receipt: the accepted
+                # head's OWN receipt row (``write_digest=''``, re-read FOR
+                # UPDATE under the guard) names ``target`` as its parent, so
+                # the pending write sits exactly one accepted superstep behind
+                # the head - the shape langgraph leaves when a superstep's
+                # ``put`` lands between task-result ``put_writes`` calls.
+                # EVERY other stale target stays refused: two steps behind,
+                # an absent head receipt, or a foreign target. NOTE (residual,
+                # Task 19F follow-up): receipts carry no task column, so a
+                # SECOND, DIFFERENT task identity against the SAME lagging
+                # parent is accepted - the legitimate parallel fan-in of one
+                # superstep - and the guard cannot pin a per-parent pending-
+                # write budget without new durable data. Identical replays
+                # still return via the digest below, conflicting ones raise.
                 cur.execute(
                     """
                     SELECT parent_checkpoint_id FROM session_checkpoint_receipts
