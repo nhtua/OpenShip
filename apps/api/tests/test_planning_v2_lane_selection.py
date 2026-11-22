@@ -513,10 +513,33 @@ def test_static_transport_refuses_unexpected_or_exhausted_script(tmp_path):
     for line in log_lines:
         assert len(line) < 400
 
+    # The read-only surface: mutation is refused, and what ``seen`` recorded is
+    # only bounded identity - counts, lengths and ids - never a message body.
+    for surface, value in (("requests", 0), ("seen", ()), ("script_consumed", 0)):
+        with pytest.raises(AttributeError) as refused_surface:
+            setattr(transport, surface, value)
+        assert refused_surface.value is not None
+    assert all(entry.get("content_lengths") for entry in seen), (
+        "lengths only: the recorder owns no content anywhere"
+    )
+    assert all(
+        "content" not in entry and "contents" not in entry and len(entry) == 6
+        for entry in seen
+    )
+    assert transport.script_consumed == 2, (
+        "the refused requests consumed nothing: two scripted answers only"
+    )
+    assert transport.script_length == 2
+
 
 def test_selected_service_model_cannot_fall_back_to_real_provider(monkeypatch):
-    """Credentials present never authorize real transport: zero real-SDK calls
-    on normal, retry, missing-response and restart paths."""
+    """Credentials present never authorize real transport: zero real-SDK builds
+    on the local runner lanes this case exercises - normal, retry, missing
+    (exhausted) scripted answers - with the poison at the SDK client-factory
+    position the maintained adapter builds through. The genuinely restarted-Worker
+    boundary is pinned in ``test_planning_v2_journeys.py`` (fresh maintained
+    worker + zero poison hits there); this file's proof covers exactly the
+    local runner lanes, never "every Task 19 lane"."""
     real_sdk_calls: list = []
 
     def poison_real_factory(*args, **kwargs):
@@ -613,4 +636,4 @@ def test_selected_service_model_cannot_fall_back_to_real_provider(monkeypatch):
             )
         )
     assert "exhausted" in str(restart_refused.value.cause)
-    assert real_sdk_calls == []  # zero real-SDK factory calls, every path
+    assert real_sdk_calls == []  # zero real-SDK factory calls, every local path

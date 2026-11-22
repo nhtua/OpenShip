@@ -43,6 +43,18 @@ def _request_facts(kwargs: dict) -> dict:
     }
 
 
+def _seen_facts(request: int, facts: dict) -> dict:
+    """Bounded identity only - counts, lengths and ids; never a body."""
+    return {
+        "request": request,
+        "model": facts["model"],
+        "roles": facts["roles"],
+        "content_lengths": tuple(len(content) for content in facts["contents"]),
+        "tools": facts["tools"],
+        "tool_choice": facts["tool_choice"],
+    }
+
+
 class StrictScriptTransport:
     """A scripted transport for the SDK-shaped fixture clients.
 
@@ -50,20 +62,22 @@ class StrictScriptTransport:
     any response is consumed: a wrong stage, a missing fact or an exhausted
     script raises a bounded local ``AssertionError`` and never repeats the
     last response, so no path - normal, retry, restart - falls back anywhere.
+    ``requests`` and ``seen`` are read-only accessors; ``seen`` records only
+    counts, lengths and bounded identity - never a message body.
     """
 
     def __init__(self, responses, *, record_path: Path | None = None):
         self._responses = tuple(responses)
         self._consumed = 0
-        self.requests = 0
-        self.seen: list[dict] = []
+        self._requests = 0
+        self._seen: list[dict] = []
         self.closed = False
         self.record_path = record_path
 
     async def create(self, **kwargs):
-        self.requests += 1
+        self._requests += 1
         facts = _request_facts(kwargs)
-        self.seen.append(facts)
+        self._seen.append(_seen_facts(self._requests, facts))
         self._record(facts)
         if self._consumed >= len(self._responses):
             raise AssertionError(
@@ -134,7 +148,7 @@ class StrictScriptTransport:
             return
         line = json.dumps(
             {
-                "request": self.requests,
+                "request": self._requests,
                 "model": facts["model"],
                 "roles": facts["roles"],
                 "tools": facts["tools"],
@@ -148,6 +162,14 @@ class StrictScriptTransport:
 
     def aclose(self) -> None:
         self.closed = True
+
+    @property
+    def requests(self) -> int:
+        return self._requests
+
+    @property
+    def seen(self) -> tuple:
+        return tuple(self._seen)
 
     @property
     def script_consumed(self) -> int:
@@ -170,13 +192,15 @@ def load_script(scenario: str) -> tuple[dict, ...]:
     return tuple(entries)
 
 
-def install_static_model(monkeypatch, transport, *, factory_calls: list | None = None):
+def install_static_model(monkeypatch, transport, *, poison_factory_calls: list | None = None):
     """The maintained adapter, with only its external transport replaced.
 
     The registry factory builds the real adapter class over the scripted
     transport; the real SDK client factory stays untouched unless a case asks
-    to watch it, and then the watch records - it never replaces - so a case
-    can state that zero real-SDK client builds happened on every path.
+    to poison it. With ``poison_factory_calls`` the maintained adapter's
+    client-factory door (``OpenAIAdapter.build_client``) records the attempt
+    and RAISES, so a real-provider fallback can never silently pass: tests
+    prove the list stays empty on every path they exercise.
     """
     from src.openship.providers.openai import OpenAIAdapter
     from src.openship.providers.registry import _adapter_factories
@@ -186,12 +210,13 @@ def install_static_model(monkeypatch, transport, *, factory_calls: list | None =
         "openai",
         lambda _profile: make_adapter("openai", transport),
     )
-    if factory_calls is None:
+    if poison_factory_calls is None:
         return
-    real_build_client = OpenAIAdapter.build_client
 
-    def watching_build_client(adapter_self, config):
-        factory_calls.append("build_client")
-        return real_build_client(adapter_self, config)
+    def poison_build_client(adapter_self, config):
+        poison_factory_calls.append("build_client")
+        raise AssertionError(
+            "the real SDK client factory must never build in a Task 19 lane"
+        )
 
-    monkeypatch.setattr(OpenAIAdapter, "build_client", watching_build_client)
+    monkeypatch.setattr(OpenAIAdapter, "build_client", poison_build_client)
