@@ -140,16 +140,15 @@ const v6CycleLabel = computed(() => {
   return `cycle ${summary.cycle_count}`
 })
 const v6Waiting = computed(() => v6Progress.value?.pending_decision_id ?? null)
-// P3 (19D, truthful): a grant is DATA the records carry, never client
-// bookkeeping and never inference. The applied result's `grant_id` is the ONLY
-// place a grant is ever NAMED (v6_contracts.py:TaskDecisionResultV2), so this
-// label confirms exactly THAT applied result. Allowance headroom is not a grant:
-// the old repair-grant inference from `repair_cycles` headroom is retired — the
-// public six dimensions say nothing about a grant being authorized, and naming
-// one from headroom would be a claim the records never made.
-const continuationGrantLabel = computed(() => {
+// P3 (19D fix 1, ruling 6a — neutral): a result's `grant_id` confirms ONLY
+// that THIS applied result carried a grant. The public result field does not
+// distinguish a continuation grant from a repair-cycle grant (the backend mints
+// grants for both, v6_decisions.py:266-275 and :852), so the wording never says
+// "continuation" or "repair" — no kind is claimed from an ID alone. Allowance
+// headroom is still not a grant: nothing renders when the result names none.
+const grantLabel = computed(() => {
   if (!props.lastResult?.grant_id) return null
-  return 'Continuation grant · confirmed by this result'
+  return 'Grant confirmed by this result'
 })
 // P4: the durable door's hard cap. When ANY allowance line is spent-to-cap
 // (consumed + reserved >= hard_cap), the three continuation actions lose
@@ -160,14 +159,47 @@ function v6CappedLine(): AllowanceLine | null {
   return lines.find((line) => line.consumed + line.reserved >= line.hard_cap) ?? null
 }
 const v6Capped = computed(() => v6CappedLine() !== null)
+// 19D fix 1 (finding 4): is the card's hydrated binding USABLE for a command?
+// Exactly what `taskProgress.v6CommandFor` accepts — no binding, a binding whose
+// request is not the one the durable read says is open, or a submission already
+// in flight. Mirroring the door here is not a second authority: it only makes
+// the refusal VISIBLE, so a reader never sees an enabled control that silently
+// does nothing. The door stays the sole authority for what it accepts.
+const v6BindingUsable = computed(() => {
+  const card = props.v6
+  if (!card || card.submitting) return false
+  const binding = card.decisionBinding
+  if (!binding) return false
+  return card.progress.pending_decision_id === binding.request.request_id
+})
+function v6UnusableReason(): string {
+  if (props.v6?.submitting) return 'this choice is already being sent'
+  const card = props.v6
+  if (!card) return ''
+  // A settled card has NOTHING to answer: the applied result stays shown
+  // (19D fix 1, finding 6b keeps the result surface mounted), and the
+  // controls say why nothing can be sent.
+  if (!card.progress.pending_decision_id) return 'no open request on this card · the recorded state stays shown'
+  const binding = card.decisionBinding
+  if (!binding) return 'no hydrated binding for this request · the card shows the recorded state'
+  return 'open request differs from this binding · the card shows the recorded state'
+}
 function v6Reason(action: string): string {
   if (!V6_CONTINUATION.includes(action)) return ''
   const line = v6CappedLine()
-  if (!line) return ''
-  return `${line.dimension} at hard cap · ${line.consumed + line.reserved} of ${line.hard_cap}`
+  if (line) return `${line.dimension} at hard cap · ${line.consumed + line.reserved} of ${line.hard_cap}`
+  return ''
+}
+// The cap reason explains only the three continuation controls; a missing or
+// stale binding explains every control, since none of them can be sent.
+function v6ReasonFor(action: string): string {
+  const cap = v6Reason(action)
+  if (cap) return cap
+  return v6BindingUsable.value ? '' : v6UnusableReason()
 }
 function v6BlockedFor(action: string): boolean {
   if (!props.v6 || props.v6.readOnly || props.readOnly) return true
+  if (!v6BindingUsable.value) return true
   return V6_CONTINUATION.includes(action) && v6Capped.value
 }
 function chooseV6(action: string, answer: string | null = null) {
@@ -337,13 +369,19 @@ function chooseV6(action: string, answer: string | null = null) {
     <p data-testid="task-decision-v6-cycle" class="text-xs text-muted-foreground">{{ v6CycleLabel }}</p>
     <p v-if="v6Waiting" data-testid="task-decision-v6-waiting" class="text-xs text-muted-foreground">Waiting for you · open request {{ v6Waiting }}</p>
 
-    <div v-if="continuationGrantLabel" data-testid="task-decision-v6-grants" class="flex flex-wrap gap-2 text-xs">
-      <span v-if="continuationGrantLabel" data-testid="task-decision-grant-continuation">{{ continuationGrantLabel }}</span>
+    <!-- 19D fix 1 (6a): the grant claim is the applied result's own — the
+         wording names NO kind, because the public result field does not
+         distinguish a continuation grant from a repair-cycle grant. -->
+    <div v-if="grantLabel" data-testid="task-decision-v6-grants" class="flex flex-wrap gap-2 text-xs">
+      <span v-if="grantLabel" data-testid="task-decision-grant">{{ grantLabel }}</span>
     </div>
 
     <!-- All five actions stay on the card; the hard cap removes only the
          CLICK of the three continuation choices, with the reason beside
-         each so the reader knows why. -->
+         each so the reader knows why. 19D fix 1 (finding 4): a card whose
+         hydrated binding is missing or stale — or a submission already in
+         flight — loses the CLICK of EVERY control, visibly, with the reason
+         beside each: no silently enabled control that does nothing. -->
     <div data-testid="task-decision-v6-choices" class="flex flex-wrap gap-2">
       <button
         v-for="action in V6_ORDER"
@@ -357,11 +395,11 @@ function chooseV6(action: string, answer: string | null = null) {
       >
         <span :data-testid="`task-decision-v6-label-${action}`">{{ V6_LABEL[action] }}</span>
         <span
-          v-if="v6Reason(action)"
+          v-if="v6ReasonFor(action)"
           :data-testid="`task-decision-v6-reason-${action}`"
           aria-live="polite"
           class="text-xs text-muted-foreground"
-        >{{ v6Reason(action) }}</span>
+        >{{ v6ReasonFor(action) }}</span>
       </button>
     </div>
   </section>

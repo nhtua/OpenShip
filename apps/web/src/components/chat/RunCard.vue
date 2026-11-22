@@ -11,6 +11,7 @@ import type {
   UsageSummary,
   Run,
   TaskCardState,
+  TaskCardStateV2,
 } from '@/types'
 
 interface Props {
@@ -24,6 +25,13 @@ interface Props {
   // card itself, its identity and its status pipeline stay byte-untouched —
   // this only says which task group the timeline filed this run card under.
   laneTaskId?: string | null
+  // 19D fix 1 (finding 5, controller ruling): RunCard accepts the durable v6
+  // card for the lane its audit entry is filed under. From it RunCard mounts
+  // ONLY the RESULT surface (an applied result for the task's durable id
+  // renders under `task-decision-result`); the INTERACTIVE respond-v6 decision
+  // control stays mounted solely at the ChatStream call site — one decision
+  // control per task, never a second same-testid choice over one click.
+  cardV2?: TaskCardStateV2 | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -33,6 +41,7 @@ const props = withDefaults(defineProps<Props>(), {
   task: null,
   readOnly: false,
   laneTaskId: null,
+  cardV2: null,
 })
 const emit = defineEmits<{
   'analysis-resumed': [run: Run]
@@ -46,6 +55,29 @@ const kind = computed(() => props.card.kind ?? 'chat')
 const expanded = ref(false)
 const now = ref(Date.now())
 const detailsId = computed(() => `run-details-${props.card.run_id || 'current'}`)
+
+// 19D fix 1 (finding 5, controller ruling): RunCard accepts the durable v6 card
+// (`cardV2`) for the lane its audit entry is filed under and mounts ONLY the
+// RESULT surface from it — the applied result the maintained door read back
+// renders in this subtree (`task-decision-result`), for the SAME durable task
+// id the timeline entry names. The audit card's own identity, steps and status
+// pipeline stay byte-untouched, and NO interactive v6 control mounts here: the
+// single respond-v6 decision control stays at the ChatStream call site (Terra
+// flagged the duplicate same-testid control as a real concern — keeping one
+// control per task is the approved shape, recorded in the plan evidence).
+const v6Result = computed(() => props.cardV2?.lastResult ?? null)
+const v6ResultLabel = computed(() => {
+  const result = v6Result.value
+  if (!result) return null
+  // Quote the RESULT's own durable disposition word — nothing inferred from
+  // run state, and no grant KIND claimed.
+  const word = result.task.disposition.charAt(0).toUpperCase() + result.task.disposition.slice(1)
+  return `Applied result · ${word}`
+})
+// Neutral grant wording (19D fix 1, finding 6a): the applied result's grant_id
+// confirms ONLY that this result carried a grant; the public result field does
+// not distinguish continuation from repair-cycle grants, so no kind is named.
+const v6ResultGrant = computed(() => (v6Result.value?.grant_id ? 'Grant confirmed by this result' : null))
 let durationTimer: number | null = null
 
 const statusLabel = computed(() => {
@@ -230,6 +262,10 @@ onBeforeUnmount(() => {
         <!-- Timeline grouping: the chat store's taskLaneFor names which task
              lane this run card's audit entry belongs to — metadata only. -->
         <span v-if="laneTaskId" data-testid="run-lane-task" class="text-xs text-muted-foreground">Task group {{ laneTaskId }}</span>
+        <!-- 19D fix 1 (finding 5, ruling): the v6 RESULT surface — data the
+             applied result states, never an interactive control. -->
+        <span v-if="v6ResultLabel" data-testid="task-decision-result" class="text-xs text-muted-foreground">{{ v6ResultLabel }}</span>
+        <span v-if="v6ResultGrant" data-testid="task-decision-result-grant" class="text-xs text-muted-foreground">{{ v6ResultGrant }}</span>
         <span v-if="currentStep" data-testid="run-current-step" class="min-w-0 truncate text-muted-foreground">Now: {{ currentStep }}</span>
         <span v-if="needsAttention" class="shrink-0 font-medium text-destructive">Action needed</span>
         <span class="ml-auto flex shrink-0 items-center gap-2">

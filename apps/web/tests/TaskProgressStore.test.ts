@@ -860,4 +860,56 @@ describe('task progress store', () => {
     expect(chat.taskLaneFor('c1', taskUuid('a'))).toBe(taskId)
     expect(chat.taskLaneFor('c1', taskUuid('d'))).toBeNull()
   })
+
+  it('rejects an out-of-order stale snapshot response before it rewinds the card', () => {
+    const store = useTaskProgressStore()
+    const taskId = taskUuid('c')
+    // NEWER authenticated read lands first: sequence 9, open request f, and
+    // the binding hydrated from that same read.
+    store.handleSnapshotTaskV2(
+      { ...v6Summary('c'), pending_decision_id: taskUuid('f') },
+      9,
+    )
+    const binding = {
+      schema_version: 2,
+      request: {
+        schema_version: 2,
+        request_id: taskUuid('f'),
+        task_id: taskId,
+        origin_run_id: taskUuid('a'),
+        kind: 'execution_continuation',
+        state: 'open',
+        plan_revision: 2,
+        expected_digest: 'd'.repeat(64),
+        expires_at: '2026-12-01T00:00:00Z',
+      },
+      session_id: taskUuid('g'),
+      epoch: 1,
+      allowance_revision: 1,
+    }
+    store.handleSnapshotTaskDecisionV2(binding, 9)
+    expect(store.cardsV2.get(taskId)!.decisionBinding).toEqual(binding)
+
+    // An OLDER asynchronous response arrives AFTER it (cursor 6 < 9): it must
+    // change NOTHING — rejecting it BEFORE mutating either surface keeps the
+    // newer progress, the newer open request, the newer binding and the newer
+    // sequence (no Math.max-repair while state rewinds).
+    store.handleSnapshotTaskV2(
+      { ...v6Summary('c'), pending_decision_id: taskUuid('d'), disposition: 'pending' },
+      6,
+    )
+    store.handleSnapshotTaskDecisionV2(
+      { ...binding, request: { ...binding.request, request_id: taskUuid('d') } },
+      6,
+    )
+    const card = store.cardsV2.get(taskId)!
+    expect(card.sequence).toBe(9)
+    expect(card.progress.pending_decision_id).toBe(taskUuid('f'))
+    expect(card.progress.disposition).toBe('partial')
+    expect(card.decisionBinding).toEqual(binding)
+    // The door stays honest: a command builds for the NEWER open request only,
+    // never for the one the stale response named.
+    const fresh = store.v6CommandFor(taskId, 'continue_execution', null)
+    expect(fresh).toEqual(expect.objectContaining({ request_id: taskUuid('f') }))
+  })
 })

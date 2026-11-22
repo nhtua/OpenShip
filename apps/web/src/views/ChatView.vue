@@ -336,6 +336,14 @@ const v6TaskCards = computed(() => {
       chat.taskLaneFor(conversationId, card.current_run_id) === card.task_id,
   )
 })
+// 19D fix 1 (finding 5): the RunCard gets the v6 card for the lane its audit
+// entry is filed under — the chat store's NAMED linkage (taskLaneFor) picks
+// the card whose durable task id it names; nothing guesses an association.
+const laneV6Card = computed(() => {
+  const taskId = laneTaskId.value
+  if (!taskId) return null
+  return v6TaskCards.value.find((card) => card.task_id === taskId) ?? null
+})
 // The composer stays open while a run streams or waits: the next event may
 // depend on this answer (an open clarification), and a composer that waits
 // for the stream waits for the answer. Only navigation or read-only scope
@@ -748,6 +756,7 @@ onBeforeUnmount(() => {
           :can-resume-connector="canResumeConnector"
           :connector-action-busy="connectorActionBusy"
           :lane-task-id="laneTaskId"
+          :card-v2="laneV6Card"
           @resume-connector="handleResumeConnector"
           @analysis-resumed="run => { if (chat.currentConversation?.id === run.conversation_id) void chat.loadConversation(run.conversation_id) }"
           @dismiss-connector="handleDismissConnector"

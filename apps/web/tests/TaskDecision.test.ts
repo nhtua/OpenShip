@@ -6,7 +6,11 @@ import { taskDecisionApi } from '@/services/api'
 import TaskDecision from '@/components/chat/TaskDecision.vue'
 import type { RecoveryAction, TaskCardState, TaskSummary } from '@/types'
 // v6 mirror types (additive import line — 17B3's v6 decision surface).
-import type { TaskCardStateV2, TaskSummaryV2, TaskDecisionResultV2 } from '@/types'
+import type { TaskCardStateV2, TaskSummaryV2, TaskDecisionResultV2, TaskDecisionBindingV2 } from '@/types'
+import { submitTaskDecisionV2 } from '@/services/api'
+
+// The five v6 controls the card mounts (TaskDecision.vue's V6_ORDER).
+const V6_ALL_ACTIONS = ['continue_execution', 'authorize_repair_cycle', 'continue_and_repair', 'provide_guidance', 'stop_task']
 
 // A decision card only ever offers what the records say is offerable, and a
 // click sends a command bound to the exact request, revision and digest the
@@ -21,6 +25,9 @@ vi.mock('@/services/api', () => ({
   preferencesApi: { get: vi.fn(), update: vi.fn() },
   runsApi: { submitTurn: vi.fn(), getSnapshot: vi.fn(), getRun: vi.fn(), getOperations: vi.fn(), cancelRun: vi.fn() },
   taskDecisionApi: { submit: vi.fn() },
+  // The v6 door the store resolves at call time (services/api.ts:200) —
+  // declared so the mounted-control lanes can watch it.
+  submitTaskDecisionV2: vi.fn(),
 }))
 
 const mockSubmit = vi.mocked(taskDecisionApi)
@@ -359,6 +366,37 @@ describe('TaskDecision', () => {
       pendingDecision: null,
       decisionError: null,
       readOnly: false,
+      decisionBinding: null,
+      lastResult: null,
+    }
+  }
+
+  // 19D fix 1 (finding 4): an ANSWERABLE card is one the authenticated snapshot
+  // read hydrated a binding for — the durable read names the open request AND
+  // the binding carries the session identity the command must name. A card
+  // without that pairing has nothing to answer with (see the pins below).
+  const OPEN_REQUEST = taskUuidV6('f')
+  const OPEN_BINDING: TaskDecisionBindingV2 = {
+    schema_version: 2,
+    request: {
+      schema_version: 2,
+      request_id: OPEN_REQUEST,
+      task_id: taskUuidV6('c'),
+      origin_run_id: taskUuidV6('a'),
+      kind: 'execution_continuation',
+      state: 'open',
+      plan_revision: 2,
+      expected_digest: 'd'.repeat(64),
+      expires_at: '2026-12-01T00:00:00Z',
+    },
+    session_id: taskUuidV6('g'),
+    epoch: 1,
+    allowance_revision: 1,
+  }
+  function v6CardOpen(binding: TaskDecisionBindingV2 = OPEN_BINDING): TaskCardStateV2 {
+    return {
+      ...v6Card({ pending_decision_id: binding.request.request_id }),
+      decisionBinding: binding,
     }
   }
 
@@ -373,11 +411,12 @@ describe('TaskDecision', () => {
     wrapper.unmount()
   })
 
-  // 19D item 4/5: a result's `grant_id` confirms ONLY its actual applied
-  // result — the card never infers a repair authorization from allowance
-  // headroom (the old `repairGrantLabel` inference is retired; no new
-  // public denominator/grant field is invented).
-  it('confirms only the applied result grant and never infers one from allowance headroom', () => {
+  // 19D fix 1 (finding 6a, controller ruling): NEUTRAL confirmation. The
+  // applied result's grant_id is the only place a grant is NAMED, but the
+  // public result field does not say WHICH kind of grant it was (the backend
+  // mints grants for continuation AND for `authorize_repair_cycle`), so the
+  // wording claims no kind — and allowance headroom still mints no claim at all.
+  it('confirms the applied grant neutrally and never infers one from allowance headroom', () => {
     const applied: TaskDecisionResultV2 = {
       schema_version: 2,
       request_id: taskUuidV6('f'),
@@ -389,7 +428,7 @@ describe('TaskDecision', () => {
       task: v6Summary(),
     }
     const wrapper = mount(TaskDecision, { props: { v6: v6Card(), lastResult: applied } })
-    expect(wrapper.get('[data-testid="task-decision-grant-continuation"]').text()).toBe('Continuation grant · confirmed by this result')
+    expect(wrapper.get('[data-testid="task-decision-grant"]').text()).toBe('Grant confirmed by this result')
     // Headroom exists in the fixture (limit 2 > spent 1) — and STILL no
     // repair-grant claim: the result names its grant, nothing else mints one.
     expect(wrapper.find('[data-testid="task-decision-grant-repair"]').exists()).toBe(false)
@@ -424,8 +463,10 @@ describe('TaskDecision', () => {
       expect(wrapper.get(`[data-testid="task-decision-v6-reason-${action}"]`).text()).toContain('2 of 2')
     }
 
-    // An uncapped sibling keeps exactly those controls live.
-    const uncapped = mount(TaskDecision, { props: { v6: v6Card() } })
+    // An uncapped sibling keeps exactly those controls live — on a card the
+    // authenticated read hydrated a binding for (19D fix 1: a card without a
+    // usable binding has nothing to answer with, see the pin further below).
+    const uncapped = mount(TaskDecision, { props: { v6: v6CardOpen() } })
     for (const action of ['continue_execution', 'authorize_repair_cycle', 'continue_and_repair']) {
       expect(uncapped.find(`[data-testid="task-decision-v6-reason-${action}"]`).exists()).toBe(false)
       await uncapped.get(`[data-testid="task-decision-v6-choice-${action}"]`).trigger('click')
@@ -446,6 +487,113 @@ describe('TaskDecision', () => {
     const wrapper = mount(TaskDecision, { props: { v6: partial } })
     expect(wrapper.get('[data-testid="task-decision-v6-heading"]').text()).toContain('Partial')
     expect(wrapper.text().includes('Verified')).toBe(false)
+    wrapper.unmount()
+  })
+
+  // 19D fix 1 (finding 4): missing or stale hydrated bindings DISABLE the
+  // mounted controls — no enabled control that silently does nothing. The
+  // store's refusal (`v6CommandFor -> null`) and the visible disabled UI are
+  // asserted together on the ACTUAL mounted buttons.
+  it('disables every mounted control when the card has no usable binding', async () => {
+    const store = useTaskProgressStore()
+    // A durable read names an open request, but no authenticated snapshot read
+    // has hydrated a binding for it yet (the event-only leg).
+    store.handleSnapshotTaskV2(v6Summary({ pending_decision_id: OPEN_REQUEST }), 5)
+    expect(store.v6CommandFor(taskUuidV6('c'), 'continue_execution', null)).toBeNull()
+
+    const mounted = mount(TaskDecision, { props: { v6: store.cardsV2.get(taskUuidV6('c'))! } })
+    for (const action of V6_ALL_ACTIONS) {
+      const button = mounted.get(`[data-testid="task-decision-v6-choice-${action}"]`)
+      expect(button.attributes('aria-disabled')).toBe('true')
+      expect(button.attributes('disabled')).toBeDefined()
+      await button.trigger('click')
+      // The reason is visible: the reader knows nothing can be sent.
+      expect(mounted.get(`[data-testid="task-decision-v6-reason-${action}"]`).text()).toContain('no hydrated binding')
+    }
+    expect(mounted.emitted('respond')).toBe(undefined)
+    mounted.unmount()
+  })
+
+  it('disables the mounted controls when the binding is stale for the read', async () => {
+    const store = useTaskProgressStore()
+    store.handleSnapshotTaskV2(v6Summary({ pending_decision_id: OPEN_REQUEST }), 5)
+    store.handleSnapshotTaskDecisionV2(OPEN_BINDING, 5)
+    // A NEWER authenticated read says a DIFFERENT request is open; the older
+    // binding claims nothing.
+    store.handleSnapshotTaskV2(
+      v6Summary({ pending_decision_id: taskUuidV6('k') }),
+      9,
+    )
+    store.handleSnapshotTaskDecisionV2(OPEN_BINDING, 9)
+    expect(store.v6CommandFor(taskUuidV6('c'), 'continue_execution', null)).toBeNull()
+
+    const mounted = mount(TaskDecision, { props: { v6: store.cardsV2.get(taskUuidV6('c'))! } })
+    for (const action of V6_ALL_ACTIONS) {
+      const button = mounted.get(`[data-testid="task-decision-v6-choice-${action}"]`)
+      expect(button.attributes('aria-disabled')).toBe('true')
+      await button.trigger('click')
+      expect(mounted.get(`[data-testid="task-decision-v6-reason-${action}"]`).text()).toContain('differs from this binding')
+    }
+    expect(mounted.emitted('respond')).toBe(undefined)
+    mounted.unmount()
+  })
+
+  it('disables the mounted controls while a submission is in flight', async () => {
+    const store = useTaskProgressStore()
+    store.handleSnapshotTaskV2(v6Summary({ pending_decision_id: OPEN_REQUEST }), 5)
+    store.handleSnapshotTaskDecisionV2(OPEN_BINDING, 5)
+    const applied: TaskDecisionResultV2 = {
+      schema_version: 2,
+      request_id: OPEN_REQUEST,
+      task_id: taskUuidV6('c'),
+      originating_run_id: taskUuidV6('a'),
+      resuming_run_id: taskUuidV6('b'),
+      grant_id: taskUuidV6('h'),
+      allowance_revision: 2,
+      task: v6Summary({ pending_decision_id: OPEN_REQUEST }),
+    }
+    vi.mocked(submitTaskDecisionV2).mockReset().mockResolvedValue(applied as never)
+    const command = store.v6CommandFor(taskUuidV6('c'), 'continue_execution', null)
+    expect(command).toEqual(expect.objectContaining({ action: 'continue_execution' }))
+    // Not awaited: the synchronous claim lands first, and the card says so.
+    void store.submitTaskDecisionV2(taskUuidV6('c'), command!)
+    const busy = store.cardsV2.get(taskUuidV6('c'))!
+    expect(busy.submitting).toBe(true)
+    expect(store.v6CommandFor(taskUuidV6('c'), 'continue_execution', null)).toBeNull()
+    const mounted = mount(TaskDecision, { props: { v6: busy } })
+    for (const action of V6_ALL_ACTIONS) {
+      const button = mounted.get(`[data-testid="task-decision-v6-choice-${action}"]`)
+      expect(button.attributes('aria-disabled')).toBe('true')
+      await button.trigger('click')
+      expect(mounted.get(`[data-testid="task-decision-v6-reason-${action}"]`).text()).toContain('already being sent')
+    }
+    expect(mounted.emitted('respond')).toBe(undefined)
+    mounted.unmount()
+  })
+
+  // 19D fix 1 (finding 6b): the result-bearing surface must stay mounted once
+  // the submission resolves — mount on pending decision OR resolved result.
+  it('keeps the result surface mounted after the decision resolves', () => {
+    const applied: TaskDecisionResultV2 = {
+      schema_version: 2,
+      request_id: OPEN_REQUEST,
+      task_id: taskUuidV6('c'),
+      originating_run_id: taskUuidV6('a'),
+      resuming_run_id: taskUuidV6('b'),
+      grant_id: taskUuidV6('h'),
+      allowance_revision: 2,
+      task: v6Summary({ pending_decision_id: null, disposition: 'verified' }),
+    }
+    const resolved: TaskCardStateV2 = {
+      ...v6Card({ pending_decision_id: null, disposition: 'verified' }),
+      decisionBinding: null,
+      lastResult: applied,
+    }
+    const wrapper = mount(TaskDecision, { props: { v6: resolved, lastResult: applied } })
+    // Nothing is pending any more — and the applied result still shows.
+    expect(wrapper.find('[data-testid="task-decision-v6-waiting"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="task-decision-v6-heading"]').text()).toContain('Verified')
+    expect(wrapper.get('[data-testid="task-decision-grant"]').text()).toBe('Grant confirmed by this result')
     wrapper.unmount()
   })
 })

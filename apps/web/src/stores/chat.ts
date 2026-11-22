@@ -479,13 +479,34 @@ export const useChatStore = defineStore('chat', () => {
   // envelope names its OWN operation and the lane lands ONLY on an operation
   // the read already hydrated — an event never mints one, and an envelope
   // naming nothing claims nothing.
-  function foldPythonOutcomeLane(conversationId: string, lane: PythonReportSummaryV2 | null): void {
+  // 19D fix 1 (finding 2): the fold is FRESHNESS-BOUNDED. A delayed or replayed
+  // outcome emitted BEFORE a later verification must not revert a newer read —
+  // so the lane lands only (a) after the last event that set it (strict
+  // sequence order, the same fold rule every other lane uses) and (b) never
+  // over a lane the record already carries whose own persisted `updated_at` is
+  // at or after the event's moment (the same persisted-timestamp rule
+  // `mergeToolOperations` uses at :474-481, no invented freshness field).
+  const outcomeLaneSequence = ref<Map<string, Map<string, number>>>(new Map())
+
+  function foldPythonOutcomeLane(
+    conversationId: string,
+    event: DurableEvent,
+    lane: PythonReportSummaryV2 | null,
+  ): void {
     if (!lane || !lane.operation_id) return
     const byId = toolOperationsByConversation.value.get(conversationId)
     if (!byId) return
     const known = byId.get(lane.operation_id)
     if (!known) return
+    const bySequence = outcomeLaneSequence.value.get(conversationId) ?? new Map()
+    const appliedAt = bySequence.get(lane.operation_id) ?? -1
+    if (event.sequence <= appliedAt) return
+    const eventAt = Date.parse(event.created_at)
+    const readAt = known.updated_at ? Date.parse(known.updated_at) : Number.NaN
+    if (known.python_report && Number.isFinite(eventAt) && Number.isFinite(readAt) && readAt >= eventAt) return
     byId.set(lane.operation_id, { ...known, python_report: lane })
+    bySequence.set(lane.operation_id, event.sequence)
+    outcomeLaneSequence.value = new Map(outcomeLaneSequence.value).set(conversationId, bySequence)
   }
 
   async function hydrateOperationContinuation(
@@ -698,6 +719,41 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
+  // 19D fix 1 (finding 1): the event fold alone can strand the UI. A schema-2
+  // task envelope states WHAT waits (`task.pending_decision_id` in the
+  // maintained payload) but carries no session identity, so the binding — the
+  // fields a command must name — only crosses the boundary through the
+  // MAINTAINED authenticated snapshot read (`runsApi.getSnapshot`, the same
+  // door the initial load and the stream-recovery path already use). This
+  // rehydration fabricates nothing: no parallel fetch, no invented authority,
+  // and the fold stays exactly the shared `foldSnapshotV2Surfaces` (P7/P8: the
+  // authenticated read over the event fold, never the reverse). Bounded per
+  // conversation by the sequence we last rehydrated at, so a replayed history
+  // never storms the door; a failed read leaves the fold as it was (the card
+  // keeps its durable word and simply stays unbound until a later read).
+  const v6RehydratedAt = ref<Map<string, number>>(new Map())
+
+  async function rehydrateV6FromSnapshot(conversationId: string, eventSequence: number): Promise<void> {
+    try {
+      const snapRes = await runsApi.getSnapshot(conversationId)
+      foldSnapshotV2Surfaces(conversationId, snapRes.data as unknown as Snapshot)
+    } catch (err: unknown) {
+      console.warn(`Authenticated v6 rehydration for ${conversationId} failed`, err)
+      return
+    }
+    v6RehydratedAt.value.set(conversationId, eventSequence)
+  }
+
+  // Which schema-2 task events are "card-affecting": the two maintained names
+  // the v6 fold acts on (19C's `V6_FOLDED_TASK_EVENTS` siblings) plus any
+  // envelope that NAMES an open decision — that is the moment the UI would
+  // otherwise strand, and the moment 19D must rehydrate.
+  function v6EventNeedsRehydration(event: DurableEvent): boolean {
+    const task = event.payload.task as TaskSummaryV2 | undefined
+    if (!task) return false
+    return Boolean(task.pending_decision_id) || event.type === 'task.continuation_requested'
+  }
+
   function processDurableEvent(event: DurableEvent): void {
     // Deduplicate by event ID
     if (appliedEventIds.value.has(event.id)) {
@@ -728,12 +784,19 @@ export const useChatStore = defineStore('chat', () => {
       if (event.type === 'python.operation_outcome') {
         // 19D: the schema-2 outcome envelope lands the operation lane exactly
         // as the operation-page reload does (P15) — see foldPythonOutcomeLane.
-        foldPythonOutcomeLane(convId, event.payload.operation as PythonReportSummaryV2 | null)
+        foldPythonOutcomeLane(convId, event, event.payload.operation as PythonReportSummaryV2 | null)
         return
       }
       if (event.type.startsWith('task.')) {
         linkTaskLaneFromPayload(convId, event)
         useTaskProgressStore().handleEvent(event)
+        // 19D fix 1: an event that NAMES an open decision (or is one of the
+        // maintained card-affecting v6 names) triggers the authenticated
+        // rehydration above — never a binding invented from the envelope.
+        const last = v6RehydratedAt.value.get(convId)
+        if (v6EventNeedsRehydration(event) && (last === undefined || event.sequence > last)) {
+          void rehydrateV6FromSnapshot(convId, event.sequence)
+        }
         return
       }
       // Any other schema-2 envelope is a claim-nothing no-op: the fold never
@@ -1200,6 +1263,12 @@ export const useChatStore = defineStore('chat', () => {
           }
         }
         applySnapshotInbox(conversationId, snapshot.inbox, snapshot.sequence)
+        // 19D fix 1: the recovery snapshot carries the same shared v6 reads the
+        // initial load folded (session card, task summaries, decision bindings) —
+        // a reconnect that replayed a pending-decision event but never reloaded
+        // must still land the binding the authenticated read states, so the
+        // decision stays submittable instead of stranded.
+        foldSnapshotV2Surfaces(conversationId, snapshot)
         lastSeenSequence = Math.max(lastSeenSequence, snapshot.sequence)
         cursors.value.set(conversationId, lastSeenSequence)
         const activeRunStatuses = ['created', 'queued', 'running', 'waiting_connector']
@@ -1611,6 +1680,8 @@ export const useChatStore = defineStore('chat', () => {
     inboxEventSequences.value.clear()
     sessionCards.value.clear()
     laneTaskIds.value.clear()
+    outcomeLaneSequence.value.clear()
+    v6RehydratedAt.value.clear()
   }
 
   return {

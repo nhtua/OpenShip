@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import ChatStream from '@/components/chat/ChatStream.vue'
+import TaskTimelineEntry from '@/components/chat/TaskTimelineEntry.vue'
 import type { ChatMessage, TaskCardState } from '@/types'
+import type { TaskCardStateV2, TaskSummaryV2, TaskDecisionResultV2 } from '@/types'
 
 const messages: ChatMessage[] = [
   { id: 'before', role: 'user', content: 'Earlier question', conversation_id: 'c1', run_id: 'other', created_at: '2026-11-01T00:00:00Z' },
@@ -112,6 +114,62 @@ describe('task entries in the conversation', () => {
     await wrapper.setProps({ tasks: [task()] })
     await nextTick()
     expect(scroller.scrollTop).toBe(500)
+    wrapper.unmount()
+  })
+
+  it('keeps the resolved v6 result surface mounted once the decision settles', () => {
+    // 19D fix 1 (finding 6b): the timeline entry mounts the RESULT-bearing
+    // surface when the lane is pending OR a resolved result is present — the
+    // applied result never disappears right after a successful submission.
+    const taskId = '11111111-1111-1111-1111-111111111111'
+    const summary: TaskSummaryV2 = {
+      schema_version: 2,
+      task_id: taskId,
+      origin_run_id: '22222222-2222-2222-2222-222222222222',
+      current_run_id: '33333333-3333-3333-3333-333333333333',
+      plan_revision: 2,
+      disposition: 'partial',
+      step_count: 3,
+      attempt_count: 2,
+      cycle_count: 1,
+      source_links: [],
+      report_links: [],
+      verified_outputs: [],
+      allowance_lines: [],
+      pending_decision_id: null,
+    }
+    const applied: TaskDecisionResultV2 = {
+      schema_version: 2,
+      request_id: '44444444-4444-4444-4444-444444444444',
+      task_id: taskId,
+      originating_run_id: summary.origin_run_id,
+      resuming_run_id: summary.current_run_id,
+      grant_id: '55555555-5555-5555-5555-555555555555',
+      allowance_revision: 2,
+      task: summary,
+    }
+    const resolved: TaskCardStateV2 = {
+      task_id: taskId,
+      origin_run_id: summary.origin_run_id,
+      current_run_id: summary.current_run_id,
+      sequence: 9,
+      currentRevision: 2,
+      progress: summary,
+      pendingDecision: null,
+      decisionError: null,
+      readOnly: false,
+      submitting: false,
+      decisionBinding: null,
+      lastResult: applied,
+    }
+    const wrapper = mount(TaskTimelineEntry, { props: { v6: resolved } })
+    // Nothing pending any more…
+    expect(wrapper.find('[data-testid="task-decision-v6-waiting"]').exists()).toBe(false)
+    // …and the v6 surface (lane label + applied result) is STILL mounted.
+    expect(wrapper.get('[data-testid="task-lane-v6"]').text()).toBe(`Task ${taskId} · partial`)
+    expect(wrapper.find('[data-testid="task-decision-v6"]').exists()).toBe(true)
+    // The grant claim quotes the applied result neutrally.
+    expect(wrapper.get('[data-testid="task-decision-grant"]').text()).toBe('Grant confirmed by this result')
     wrapper.unmount()
   })
 })

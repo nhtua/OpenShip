@@ -43,6 +43,13 @@ const legacyPending = computed(() => Boolean(props.card?.pendingDecision))
 // binding, and the choice only becomes a command once the card carries one
 // (taskProgress.v6CommandFor refuses a missing or stale binding).
 const v6OpenDecision = computed(() => Boolean(props.v6?.progress?.pending_decision_id) && !legacyPending.value)
+// 19D fix 1 (finding 6b): the RESULT-bearing surface must stay mounted once the
+// submission resolves — the mount condition is pending decision OR resolved
+// result present, so the applied result never disappears right after a
+// successful submit. The interactive controls inside stay honest: TaskDecision
+// disables every choice when no request is open (its binding is stale by
+// definition), showing the applied result instead.
+const v6LaneMounted = computed(() => v6OpenDecision.value || Boolean(props.v6?.lastResult))
 
 // The v6 lane word — from the DURABLE fields alone, no status invented from
 // run state: an open request waits; the disposition WORD the records hold
@@ -79,8 +86,11 @@ const v6LaneWord = computed(() => {
            names an open request. The choice emits `respond-v6`, which the
            stream forwards and the view submits through the maintained task-
            scoped door — the same single door, never a second one. -->
+      <!-- 19D fix 1 (finding 6b): mounted when the lane is PENDING or a
+           resolved RESULT is present — history stays visible, never a
+           second local task. -->
       <TaskDecision
-        v-else-if="v6OpenDecision"
+        v-else-if="v6LaneMounted"
         class="mt-3"
         :v6="v6"
         :last-result="v6?.lastResult"

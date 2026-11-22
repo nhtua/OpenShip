@@ -4,7 +4,7 @@ import { mountWithRouter } from './helpers/mountWithRouter'
 import ChatView from '@/views/ChatView.vue'
 import { useChatStore } from '@/stores/chat'
 import { useTaskProgressStore } from '@/stores/taskProgress'
-import api, { conversationsApi, projectsApi, submitTaskDecisionV2 } from '@/services/api'
+import api, { conversationsApi, projectsApi, runsApi, submitTaskDecisionV2 } from '@/services/api'
 import {
   apiError,
   fixtureConversations,
@@ -14,6 +14,7 @@ import type {
   PythonReportSummaryV2,
   SessionSummaryV1,
   TaskCardStateV2,
+  TaskDecisionBindingV2,
   TaskSummaryV2,
 } from '@/types'
 
@@ -55,6 +56,9 @@ vi.mock('@/services/api', () => ({
     cancelRun: vi.fn(),
     getSnapshot: vi.fn(),
     getRun: vi.fn(),
+    // 19D fix 1 (Minor): the authenticated operation-page read the maintained
+    // hydration path performs (runsApi.getOperations → mergeToolOperations).
+    getOperations: vi.fn(),
   },
   taskDecisionApi: { submit: vi.fn() },
   artifactsApi: { list: vi.fn(), download: vi.fn(), delete: vi.fn() },
@@ -323,7 +327,7 @@ describe('PlanningV2Mount', () => {
     expect(guided).toEqual(expect.objectContaining({ answer: 'chart the daily readings' }))
   })
 
-  it('folds the python outcome event and the operation reload to equal report fields', () => {
+  it('folds the python outcome event and rehydrates it from a mocked authenticated operation read', async () => {
     const chat = useChatStore()
     const report: PythonReportSummaryV2 = {
       schema_version: 2,
@@ -355,11 +359,21 @@ describe('PlanningV2Mount', () => {
       updated_at: '2026-11-12T09:00:00Z',
       finished_at: '2026-11-12T10:00:00Z',
     }
+    chat.toolOperationsByConversation.clear()
+    const opsRead = vi.mocked(runsApi).getOperations
 
-    // HYDRATION: the operation page read lands WITHOUT the report (the lane
-    // arrives on its own envelope), then the schema-2 outcome event patches
-    // it in; the event names its OWN operation, never a guessed one.
-    chat.toolOperationsByConversation.set('c1', new Map([['operation-1', hydrated]]))
+    // HYDRATION THROUGH THE MAINTAINED PATH (19D fix 1, Minor): the operation
+    // lands through the authenticated operation-page read the live UI
+    // actually performs (hydrateRunOperations → runsApi.getOperations →
+    // mergeToolOperations) — not a hand-placed map entry. The read carries
+    // the operation WITHOUT the report lane (the lane arrives on its own
+    // envelope).
+    opsRead.mockResolvedValue({ data: { items: [hydrated], next_cursor: null } } as never)
+    await chat.hydrateRunOperations('c1', SUCCESSOR_RUN)
+    expect(chat.toolOperationsByConversation.get('c1')!.get('operation-1')!.python_report).toBeUndefined()
+
+    // The schema-2 outcome envelope patches the lane onto the operation
+    // whose OWN id it names — the event never mints an operation.
     chat.processDurableEvent({
       id: 'outcome-1',
       conversation_id: 'c1',
@@ -369,25 +383,155 @@ describe('PlanningV2Mount', () => {
       payload: { schema_version: 2, operation: report },
       created_at: '2026-11-12T10:00:00Z',
     })
-    const hydratedReport = chat.toolOperationsByConversation
+    const eventReport = chat.toolOperationsByConversation
       .get('c1')!.get('operation-1')!.python_report
-    expect(hydratedReport).toEqual(report)
+    expect(eventReport).toEqual(report)
     // The envelope never mints an operation of its own.
     expect(chat.toolOperationsByConversation.get('c1')!.size).toBe(1)
 
-    // RELOAD: the operation page read carries the SAME projected lane —
-    // event fold and reload agree field-for-field (P15), including the
+    // RELOAD THROUGH THE SAME AUTHENTICATED READ (19D fix 1, Minor): the
+    // parity Terra asked for is READ evidence, not fixture equivalence —
+    // the mocked operation-page response re-projects an equal lane, so the
+    // event fold and the read agree field-for-field (P15), including the
     // exit word and its completion certainty.
-    chat.toolOperationsByConversation.clear()
-    chat.toolOperationsByConversation.set(
-      'c1',
-      new Map([['operation-1', { ...hydrated, python_report: report }]]),
-    )
+    opsRead.mockResolvedValue({
+      data: { items: [{ ...hydrated, python_report: report }], next_cursor: null },
+    } as never)
+    await chat.hydrateRunOperations('c1', SUCCESSOR_RUN)
     const reloadedOutcome = chat.toolOperationsByConversation
       .get('c1')!.get('operation-1')!.python_report
-    expect(reloadedOutcome).toEqual(report)
-    expect(reloadedOutcome).toEqual(hydratedReport)
+    expect(reloadedOutcome).toEqual(eventReport)
     expect((reloadedOutcome as PythonReportSummaryV2).exit_code).toBe(2)
     expect((reloadedOutcome as PythonReportSummaryV2).completion_observed).toBe(true)
+
+    // FRESHNESS (19D fix 1, finding 2): a NEWER authenticated read lands its
+    // verified projection (its persisted updated_at is later)…
+    const verifiedReport: PythonReportSummaryV2 = {
+      ...report,
+      status: 'succeeded',
+      error_code: null,
+      verified: true,
+      exit_code: 0,
+    }
+    opsRead.mockResolvedValue({
+      data: {
+        items: [{
+          ...hydrated,
+          status: 'succeeded',
+          error_code: null,
+          updated_at: '2026-11-12T12:00:00Z',
+          finished_at: '2026-11-12T12:00:00Z',
+          python_report: verifiedReport,
+        }],
+        next_cursor: null,
+      },
+    } as never)
+    await chat.hydrateRunOperations('c1', SUCCESSOR_RUN)
+    expect(chat.toolOperationsByConversation.get('c1')!.get('operation-1')!.python_report).toEqual(verifiedReport)
+
+    // …and a REPLAYED outcome envelope from BEFORE that moment (a higher-sequence
+    // replay whose created_at predates the read) must not turn the newer
+    // verified report back into the older projection — the fold's read-freshness
+    // bound refuses it…
+    chat.processDurableEvent({
+      id: 'outcome-replay-old',
+      conversation_id: 'c1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 13,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: report },
+      created_at: '2026-11-12T10:00:00Z',
+    })
+    // …and an older-sequence replay is refused by the fold's sequence bound.
+    chat.processDurableEvent({
+      id: 'outcome-replay-older-seq',
+      conversation_id: 'c1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 9,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: report },
+      created_at: '2026-11-12T09:30:00Z',
+    })
+    const laneAfter = chat.toolOperationsByConversation
+      .get('c1')!.get('operation-1')!.python_report
+    expect(laneAfter).toEqual(verifiedReport)
+    expect((laneAfter as PythonReportSummaryV2).exit_code).toBe(0)
+  })
+
+  it('hydrates the binding from the authenticated snapshot when a live task event names an open decision', async () => {
+    const chat = useChatStore()
+    const store = useTaskProgressStore()
+    // Lane ids used ONLY by this live lane: the cards a prior fold hydrated
+    // must not stand in for the read this lane is about to perform.
+    const liveTask = '9a9a9a9a-9a9a-4a9a-9a9a-9a9a9a9a9a9a'
+    const liveOrigin = 'abababab-abab-4bab-abab-abababababab'
+    const liveRun = 'cdcdcdcd-cdcd-4dcd-cdcd-cdcdcdcdcdcd'
+    const liveRequest = 'efefefef-efef-4fef-efef-efefefefefef'
+    const liveSession = 'a1a1a1a1-a1a1-4a1a-a1a1-a1a1a1a1a1a1'
+    const liveSummary = (): TaskSummaryV2 => ({
+      ...v6Summary(),
+      task_id: liveTask,
+      origin_run_id: liveOrigin,
+      current_run_id: liveRun,
+      pending_decision_id: liveRequest,
+    })
+    const liveBinding = (): TaskDecisionBindingV2 => ({
+      ...decisionBinding(),
+      request: {
+        ...decisionBinding().request,
+        request_id: liveRequest,
+        task_id: liveTask,
+        origin_run_id: liveOrigin,
+      },
+      session_id: liveSession,
+    })
+    const mockGetSnapshot = vi.mocked(runsApi).getSnapshot
+    mockGetSnapshot.mockResolvedValue({
+      data: {
+        conversation_id: 'live-1',
+        sequence: 12,
+        events: [],
+        session: null,
+        task_summaries: { [liveTask]: liveSummary() },
+        task_decisions: { [liveTask]: liveBinding() },
+      } as never,
+    } as never)
+    // A LIVE task event names an OPEN decision — the envelope carries no
+    // session identity, so right after the fold nothing can be sent…
+    chat.processDurableEvent({
+      id: 'live-continuation-1',
+      conversation_id: 'live-1',
+      run_id: liveRun,
+      sequence: 12,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: liveSummary() },
+      created_at: '2026-11-12T10:00:00Z',
+    })
+    expect(store.cardsV2.get(liveTask)!.decisionBinding).toBeNull()
+    expect(store.v6CommandFor(liveTask, 'continue_execution', null)).toBeNull()
+    // …but the event-driven AUTHENTICATED REHYDRATION (chat.ts rehydrateV6FromSnapshot
+    // through the maintained runsApi.getSnapshot + foldSnapshotV2Surfaces) lands
+    // the binding the read states — NO full page reload, and the binding never
+    // comes from the envelope.
+    await vi.waitFor(
+      () => {
+        expect(store.cardsV2.get(liveTask)!.decisionBinding).toEqual(liveBinding())
+      },
+      { timeout: wait },
+    )
+    // The decision is USABLE: the command builds non-null from the hydrated
+    // binding, naming the session identity the authenticated read carried.
+    const command = store.v6CommandFor(liveTask, 'continue_execution', null)
+    expect(command).toEqual(expect.objectContaining({
+      request_id: liveRequest,
+      session_id: liveSession,
+      task_id: liveTask,
+      epoch: 3,
+      allowance_revision: 7,
+      action: 'continue_execution',
+    }))
+    // The bounded fold storms nothing: this event burst fetched the snapshot
+    // exactly once through the maintained door.
+    expect(mockGetSnapshot.mock.calls).toHaveLength(1)
   })
 })

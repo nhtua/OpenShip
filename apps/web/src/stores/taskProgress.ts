@@ -338,6 +338,14 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
   function handleSnapshotTaskV2(summary: TaskSummaryV2, cursor?: number): void {
     const taskId = summary.task_id
     const known = cardsV2.value.get(taskId)
+    // 19D fix 1 (finding 3): a STALE read is rejected BEFORE it mutates. Two
+    // async snapshot responses can arrive out of order, and `Math.max`-ing the
+    // sequence while installing the older state would rewind the card's fields
+    // (progress, disposition, the open request, the binding) while leaving the
+    // newer sequence number in place — which then swallows every later replay
+    // that would repair it. A cursor older than the card's own bound changes
+    // NOTHING on either surface.
+    if (known && cursor !== undefined && cursor < known.sequence) return
     // A read that names no sequence claims no bound: locking one here would
     // swallow the moments the stream has not replayed yet.
     const card = known ?? {
@@ -390,6 +398,10 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
     if (!taskId) return
     const card = cardsV2.value.get(taskId)
     if (!card) return
+    // 19D fix 1 (finding 3): the same stale-read boundary as the summary read
+    // above — an older async snapshot response replaces neither the card's
+    // state nor its binding, so an older request never claims a newer card.
+    if (cursor !== undefined && cursor < card.sequence) return
     writeV6Card(
       taskId,
       {
