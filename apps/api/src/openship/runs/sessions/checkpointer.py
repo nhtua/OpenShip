@@ -308,11 +308,34 @@ class GuardedPostgresSaver(PostgresSaver):
                 (self.owner.session_id, self.owner.epoch),
             )
             head = cur.fetchone()
-            if head is None or head["accepted_checkpoint_id"] != target:
+            if head is not None and head["accepted_checkpoint_id"] != target:
+                # Langgraph lands a superstep's ``put`` between the task-result
+                # ``put_writes`` calls, so a pending write can legitimately sit
+                # exactly one step behind the accepted head. Accept ONLY that
+                # shape - the durable receipt proves the target is the head's
+                # own parent - and keep every other stale target refused.
+                cur.execute(
+                    """
+                    SELECT parent_checkpoint_id FROM session_checkpoint_receipts
+                     WHERE session_id=%s AND checkpoint_id=%s AND write_digest=''
+                     FOR UPDATE
+                    """,
+                    (self.owner.session_id, head["accepted_checkpoint_id"]),
+                )
+                head_receipt = cur.fetchone()
+                if (
+                    head_receipt is None
+                    or head_receipt["parent_checkpoint_id"] != target
+                ):
+                    raise OwnershipError(
+                        "pending writes target is not the accepted checkpoint: "
+                        f"target={target!r}, accepted="
+                        f"{head['accepted_checkpoint_id']!r}"
+                    )
+            elif head is None:
                 raise OwnershipError(
                     "pending writes target is not the accepted checkpoint: "
-                    f"target={target!r}, accepted="
-                    f"{head['accepted_checkpoint_id'] if head else None!r}"
+                    f"target={target!r}, accepted=None"
                 )
             cur.execute(
                 """

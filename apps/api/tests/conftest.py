@@ -90,6 +90,8 @@ def setup_db(request):
         or "test_task_continuation_postgres" in test_path
         or "test_task_continuation_decisions_postgres" in test_path
         or "test_v6_composed_worker_postgres" in test_path
+        # Task 19F: the qualification module manages its owned schema.
+        or "test_planning_v2_qualification_postgres" in test_path
             )
         )
     ):

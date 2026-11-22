@@ -344,6 +344,43 @@ def block_inconsistent_session(
     return audit
 
 
+def audit_restored_sessions(
+    db: Session,
+    *,
+    artifact_store,
+    checkpointer,
+) -> tuple[SessionConsistencyReport, ...]:
+    """Task 19F operational audit: every durable session, then the blocks.
+
+    One coordinated restore leaves sessions; before anything else re-reads
+    them, this door audits EVERY existing session with the read-only
+    validator and COMMITS a suspension (``block_inconsistent_session``) for
+    every inconsistent one before returning - so the maintained admission
+    door refuses the session whether or not the caller inspects the report.
+    Consistent sessions keep their exact identity and stay runnable; nothing
+    here fabricates, re-homes or rebuilds state (``rebuild_restored_session``
+    stays an explicit, separate decision). A failure part-way through the
+    audit commits the blocks already found and lets the failure travel.
+    """
+    reports: list[SessionConsistencyReport] = []
+    for conversation_session in db.query(ConversationSession).order_by(
+        ConversationSession.id
+    ).all():
+        report = validate_restored_session(
+            db,
+            session_id=conversation_session.id,
+            artifact_store=artifact_store,
+            checkpointer=checkpointer,
+        )
+        reports.append(report)
+        if not report.consistent:
+            block_inconsistent_session(
+                db, session_id=conversation_session.id, report=report
+            )
+            db.commit()
+    return tuple(reports)
+
+
 def rebuild_restored_session(
     db: Session,
     *,

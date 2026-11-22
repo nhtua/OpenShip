@@ -1417,6 +1417,91 @@ def test_restore_resumes_suspended_session_status_word(tmp_path):
         )
 
 
+def test_restore_audit_keeps_a_consistent_session_runnable(tmp_path):
+    """Task 19F credential-free audit composition: the audit reads the restored
+    session and only SUSPENDS inconsistent ones.
+
+    The audit door never fabricates or rebuilds: a consistent session keeps
+    its exact identity (same head trio, epoch, versions) and stays runnable;
+    the thread row behind the claimed head is read through the checkpointer
+    supplied by the caller - a test-side stand-in here, since the real-PG
+    qualification module carries the real-saver leg.
+    """
+    from src.openship.runs.sessions.restore import (
+        RESTORE_SUSPENSION_STAGE_KEY,
+        RestoreExecutionRefusal,
+        audit_restored_sessions,
+        ensure_execution_allowed,
+    )
+
+    class _ThreadReader:
+        """Test-side checkpointer stand-in: the thread exists or it does not."""
+
+        def __init__(self, missing: bool) -> None:
+            self.missing = missing
+
+        def get_tuple(self, config):
+            return None if self.missing else {"checkpoint": {}}
+
+    with _isolated_session() as db:
+        seeded = _seed_live_v6_session(db, tmp_path)
+        store = seeded["store"]
+        seeded["session"].accepted_head_id = (
+            db.query(SessionCheckpointReceipt)
+            .filter(
+                SessionCheckpointReceipt.session_id == seeded["ids"]["session"],
+                SessionCheckpointReceipt.checkpoint_id == "ckpt-head",
+            )
+            .one()
+            .id
+        )
+        seeded["session"].input_frontier = 0
+        db.commit()
+
+        reports = audit_restored_sessions(
+            db, artifact_store=store, checkpointer=_ThreadReader(missing=False)
+        )
+        assert len(reports) == 1, len(reports)
+        report = reports[0]
+        assert report.consistent, report.report_classes
+        assert report.session_id == seeded["ids"]["session"]
+        ensure_execution_allowed(report)
+        session = db.get(ConversationSession, seeded["ids"]["session"])
+        assert session.status == "idle"
+        assert session.accepted_head_id == seeded["session"].accepted_head_id
+        assert session.accepted_checkpoint_id == "ckpt-head"
+        assert session.state_version == 1
+        assert (
+            db.query(SessionStageRecord)
+            .filter(SessionStageRecord.session_id == session.id)
+            .count()
+            == 0
+        ), "a consistent audit writes no suspension"
+
+    with _isolated_session() as db:
+        seeded = _seed_live_v6_session(db, tmp_path)
+        store = seeded["store"]
+        reports = audit_restored_sessions(
+            db, artifact_store=store, checkpointer=_ThreadReader(missing=True)
+        )
+        report = reports[0]
+        assert not report.consistent
+        assert "missing_checkpoint_refs" in report.report_classes
+        assert report.missing_checkpoint_refs == ("ckpt-head",)
+        session = db.get(ConversationSession, seeded["ids"]["session"])
+        assert session.status == "blocked", session.status
+        audits = (
+            db.query(SessionStageRecord)
+            .filter(SessionStageRecord.session_id == session.id)
+            .all()
+        )
+        assert len(audits) == 1, len(audits)
+        assert audits[0].stage_key == RESTORE_SUSPENSION_STAGE_KEY
+        with pytest.raises(RestoreExecutionRefusal) as refusal:
+            ensure_execution_allowed(report)
+        assert refusal.value.code == "missing_checkpoint_refs"
+
+
 def test_explicit_delete_removes_session_coherently(tmp_path):
     """P4: explicit DELETE acts through policy and removes the session's
     durable rows coherently - no orphan receipts, entries or stage records
