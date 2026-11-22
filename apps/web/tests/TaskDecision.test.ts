@@ -596,4 +596,49 @@ describe('TaskDecision', () => {
     expect(wrapper.get('[data-testid="task-decision-grant"]').text()).toBe('Grant confirmed by this result')
     wrapper.unmount()
   })
+
+  it('re-enables the mounted controls once a submission resolves successfully', async () => {
+    // 19D fix 2 (Important 2): the in-flight flag must not survive a
+    // RESOLVED submission — after the door read-back lands, the NEXT bound
+    // decision on the SAME task re-enables the actual mounted buttons.
+    const store = useTaskProgressStore()
+    store.handleSnapshotTaskV2(v6Summary({ pending_decision_id: OPEN_REQUEST }), 5)
+    store.handleSnapshotTaskDecisionV2(OPEN_BINDING, 5)
+    const applied: TaskDecisionResultV2 = {
+      schema_version: 2,
+      request_id: OPEN_REQUEST,
+      task_id: taskUuidV6('c'),
+      originating_run_id: taskUuidV6('a'),
+      resuming_run_id: taskUuidV6('b'),
+      grant_id: taskUuidV6('h'),
+      allowance_revision: 2,
+      task: v6Summary({ pending_decision_id: taskUuidV6('j') }),
+    }
+    vi.mocked(submitTaskDecisionV2).mockReset().mockResolvedValue(applied as never)
+    const command = store.v6CommandFor(taskUuidV6('c'), 'continue_execution', null)
+    expect(command).toEqual(expect.objectContaining({ action: 'continue_execution' }))
+    await store.submitTaskDecisionV2(taskUuidV6('c'), command!)
+    // The resolved submission cleared the flag: the store builds for the NEW
+    // open request once its binding is hydrated…
+    const settled = store.cardsV2.get(taskUuidV6('c'))!
+    expect(settled.submitting).toBe(false)
+    store.handleSnapshotTaskDecisionV2({
+      ...OPEN_BINDING,
+      request: { ...OPEN_BINDING.request, request_id: taskUuidV6('j') },
+    })
+    expect(store.v6CommandFor(taskUuidV6('c'), 'stop_task', null)).toEqual(
+      expect.objectContaining({ action: 'stop_task' }),
+    )
+    // …and the MOUNTED controls are live again: no disabled attribute, no
+    // refusal reason, and a click reaches the maintained door.
+    const mounted = mount(TaskDecision, { props: { v6: store.cardsV2.get(taskUuidV6('c'))! } })
+    for (const action of V6_ALL_ACTIONS) {
+      const button = mounted.get(`[data-testid="task-decision-v6-choice-${action}"]`)
+      expect(button.attributes('aria-disabled')).toBeUndefined()
+      expect(mounted.find(`[data-testid="task-decision-v6-reason-${action}"]`).exists()).toBe(false)
+    }
+    await mounted.get('[data-testid="task-decision-v6-choice-stop_task"]').trigger('click')
+    expect(mounted.emitted('respond')).toEqual([['stop_task', null]])
+    mounted.unmount()
+  })
 })

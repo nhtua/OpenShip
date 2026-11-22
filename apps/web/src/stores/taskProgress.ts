@@ -335,7 +335,7 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
   // replayed delivery event cannot overwrite the durable word afterwards
   // (P5: `partial` survives even after a SUCCESSFUL successor-delivery
   // event was folded earlier; the store never rewrites the word it read).
-  function handleSnapshotTaskV2(summary: TaskSummaryV2, cursor?: number): void {
+  function handleSnapshotTaskV2(summary: TaskSummaryV2, cursor?: number): boolean {
     const taskId = summary.task_id
     const known = cardsV2.value.get(taskId)
     // 19D fix 1 (finding 3): a STALE read is rejected BEFORE it mutates. Two
@@ -345,7 +345,7 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
     // newer sequence number in place — which then swallows every later replay
     // that would repair it. A cursor older than the card's own bound changes
     // NOTHING on either surface.
-    if (known && cursor !== undefined && cursor < known.sequence) return
+    if (known && cursor !== undefined && cursor < known.sequence) return false
     // A read that names no sequence claims no bound: locking one here would
     // swallow the moments the stream has not replayed yet.
     const card = known ?? {
@@ -383,6 +383,11 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
         decisionBinding: null,
       },
     )
+    // 19D fix 2 (Important 4): the cursor boundary that ACCEPTED this read
+    // (above, the stale-cursor rejection) is the SAME gate the snapshot fold
+    // must use before writing run→task linkage — a REJECTED older response
+    // says false here and changes neither grouping nor RunCard association.
+    return true
   }
 
   // The decision BINDING, hydrated from the authenticated snapshot read only
@@ -717,7 +722,12 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
           progress: result.task,
           pendingDecision: current.pendingDecision,
           decisionError: null,
-          submitting: current.submitting,
+          // 19D fix 2 (Important 2): in-flight state must NOT survive a
+          // RESOLVED submission — the response was consumed successfully, so
+          // the card's controls return to usable for the NEXT decision the
+          // read hydrates. The flag stays true only while actually awaiting
+          // a response (the failure path clears it the same way, below).
+          submitting: false,
           // 19D: the applied RESULT lands on the card exactly as the door
           // read it back — the ONLY place a grant_id is ever NAMED, so
           // 17B3's grant labels quote this record and nothing else mints one.

@@ -534,4 +534,266 @@ describe('PlanningV2Mount', () => {
     // exactly once through the maintained door.
     expect(mockGetSnapshot.mock.calls).toHaveLength(1)
   })
+
+  it('refuses an older outcome event over a verification-advanced authenticated read whose operation timestamp never moved', async () => {
+    // 19D fix 2 (Important 1) — the REAL verification-advance case: `verified`
+    // is projected from the TASK record (TaskRecord.verified_steps_json,
+    // projections.py:364-368) and verification bumps the TASK timestamp
+    // (v6_state.py:108-116) — the OPERATION timestamp stays put. Nothing here
+    // fakes `updated_at`: the verified read carries the SAME
+    // 09:00 operation timestamp as the unverified one.
+    const chat = useChatStore()
+    const baseOperation: import('@/types').ToolOperationSummary = {
+      id: 'operation-verify-1',
+      run_id: SUCCESSOR_RUN,
+      conversation_id: 'fresh-1',
+      logical_call_id: 'call-1',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'a'.repeat(64),
+      status: 'failed',
+      error_code: 'python_exception',
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-12T09:00:00Z',
+      updated_at: '2026-11-12T09:00:00Z',
+      finished_at: '2026-11-12T10:00:00Z',
+    }
+    const unverified: PythonReportSummaryV2 = {
+      schema_version: 2,
+      report_id: '88888888-8888-8888-8888-888888888888',
+      operation_id: 'operation-verify-1',
+      status: 'failed',
+      error_code: 'python_exception',
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified: false,
+      completion_observed: true,
+      exit_code: 2,
+    }
+    const verified: PythonReportSummaryV2 = {
+      ...unverified,
+      verified: true,
+    }
+    const opsRead = vi.mocked(runsApi).getOperations
+    chat.toolOperationsByConversation.clear()
+    // The operation lands WITHOUT a lane (authenticated page read #1).
+    opsRead.mockResolvedValue({ data: { items: [baseOperation], next_cursor: null } } as never)
+    await chat.hydrateRunOperations('fresh-1', SUCCESSOR_RUN)
+    // An outcome envelope at sequence 11 populates the lane UNVERIFIED.
+    chat.processDurableEvent({
+      id: 'outcome-fresh-11',
+      conversation_id: 'fresh-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 11,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: unverified },
+      created_at: '2026-11-12T10:00:00Z',
+    })
+    // Verification advances on the TASK side: durable state moves to
+    // sequence 15 (a session envelope — no operation timestamp involved)…
+    chat.processDurableEvent({
+      id: 'session-fresh-15',
+      conversation_id: 'fresh-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 15,
+      type: 'session.updated',
+      payload: { schema_version: 2, session: undefined },
+      created_at: '2026-11-12T11:00:00Z',
+    })
+    // …and the authenticated operation read lands the VERIFIED projection
+    // with the operation's timestamp EXACTLY where it was (09:00).
+    opsRead.mockResolvedValue({
+      data: { items: [{ ...baseOperation, python_report: verified }], next_cursor: null },
+    } as never)
+    await chat.hydrateRunOperations('fresh-1', SUCCESSOR_RUN)
+    expect(chat.toolOperationsByConversation.get('fresh-1')!.get('operation-verify-1')!.updated_at).toBe('2026-11-12T09:00:00Z')
+    const laneAfterRead = chat.toolOperationsByConversation.get('fresh-1')!.get('operation-verify-1')!
+    expect(laneAfterRead.python_report).toEqual(verified)
+    // An OLDER outcome envelope (sequence 13 — older than the read's
+    // watermark 15, though NEWER than the last outcome event's 11) now
+    // arrives and MUST NOT downgrade the verified report: the READ MARKER
+    // refuses it. (The operation's own timestamp could not have — it never
+    // moved — so only the read authority can, which is the point.)
+    chat.processDurableEvent({
+      id: 'outcome-fresh-13',
+      conversation_id: 'fresh-1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 13,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: unverified },
+      created_at: '2026-11-12T10:00:00Z',
+    })
+    const laneAfterReplay = chat.toolOperationsByConversation
+      .get('fresh-1')!.get('operation-verify-1')!
+    expect(laneAfterReplay.python_report).toEqual(verified)
+    expect((laneAfterReplay.python_report as PythonReportSummaryV2).verified).toBe(true)
+    expect(laneAfterReplay.updated_at).toBe('2026-11-12T09:00:00Z')
+  })
+
+  it('starts exactly ONE authenticated fetch for a burst of qualifying events', async () => {
+    // 19D fix 2 (Important 3): the coalescing marker is set SYNCHRONOUSLY
+    // before the fetch, so a burst of qualifying task events — all landing
+    // before ANY response resolves, exactly like the retained events replayed
+    // during initial load — starts ONE snapshot fetch, not one per event.
+    const chat = useChatStore()
+    const store = useTaskProgressStore()
+    const burstTask = 'c1c1c1c1-c1c1-4c1c-c1c1-c1c1c1c1c1c1'
+    const burstOrigin = 'd1d1d1d1-d1d1-4d1d-d1d1-d1d1d1d1d1d1'
+    const burstRun = 'e1e1e1e1-e1e1-4e1e-e1e1-e1e1e1e1e1e1'
+    const burstRequest = 'f1f1f1f1-f1f1-4f1f-f1f1-f1f1f1f1f1f1'
+    const burstSession = 'a2a2a2a2-a2a2-4a2a-a2a2-a2a2a2a2a2a2'
+    const burstSummary = (): TaskSummaryV2 => ({
+      ...v6Summary(),
+      task_id: burstTask,
+      origin_run_id: burstOrigin,
+      current_run_id: burstRun,
+      pending_decision_id: burstRequest,
+    })
+    const burstBinding = (): TaskDecisionBindingV2 => ({
+      ...decisionBinding(),
+      request: {
+        ...decisionBinding().request,
+        request_id: burstRequest,
+        task_id: burstTask,
+        origin_run_id: burstOrigin,
+      },
+      session_id: burstSession,
+    })
+    let snapshotFetches = 0
+    const snap = vi.mocked(runsApi).getSnapshot
+    snap.mockReset()
+    snap.mockImplementation((async (conversation: string) => {
+      snapshotFetches += 1
+      return {
+        data: {
+          conversation_id: conversation,
+          sequence: 22,
+          events: [],
+          session: null,
+          task_summaries: { [burstTask]: burstSummary() },
+          task_decisions: { [burstTask]: burstBinding() },
+        } as never,
+      } as never
+    }) as never)
+    // THREE qualifying task events fire back-to-back BEFORE any response can
+    // resolve — the initial-load replay pattern.
+    chat.processDurableEvent({
+      id: 'burst-20',
+      conversation_id: 'burst-1',
+      run_id: burstRun,
+      sequence: 20,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: burstSummary() },
+      created_at: '2026-11-12T10:00:00Z',
+    })
+    chat.processDurableEvent({
+      id: 'burst-21',
+      conversation_id: 'burst-1',
+      run_id: burstRun,
+      sequence: 21,
+      type: 'task.continued',
+      payload: { schema_version: 2, task: burstSummary() },
+      created_at: '2026-11-12T10:01:00Z',
+    })
+    chat.processDurableEvent({
+      id: 'burst-22',
+      conversation_id: 'burst-1',
+      run_id: burstRun,
+      sequence: 22,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: burstSummary() },
+      created_at: '2026-11-12T10:02:00Z',
+    })
+    // All three land before resolution: exactly ONE fetch serves the burst.
+    await vi.waitFor(
+      () => {
+        expect(store.cardsV2.get(burstTask)!.decisionBinding).toEqual(burstBinding())
+      },
+      { timeout: wait },
+    )
+    expect(snapshotFetches).toBe(1)
+    const command = store.v6CommandFor(burstTask, 'continue_execution', null)
+    expect(command).toEqual(expect.objectContaining({
+      request_id: burstRequest,
+      session_id: burstSession,
+      task_id: burstTask,
+    }))
+  })
+
+  it('the actual ChatView tree mounts the RunCard subtree with the resolved v6 result after a submission read-back', async () => {
+    // 19D fix 2 (Minor): the RunCard RULING at the parent level — no direct
+    // `cardV2` prop supply here. Through the ChatView tree, the store's NAMED
+    // linkage (taskLaneFor) hands the v6 card to the audit card's RunCard
+    // child call site; a mounted choice reaches the maintained door; and the
+    // door's read-back renders in the RUNCARD SUBTREE (`task-decision-result`)
+    // for the task's durable id. The component-level RunCard.test.ts pin
+    // stays as COMPLEMENTARY evidence of the same surface.
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    const chat = useChatStore()
+    chat.messages = [
+      { id: 'ask', role: 'user', content: 'Chart the weather', conversation_id: 'c1', run_id: ORIGIN_RUN, created_at: '2026-11-01T00:00:00Z' },
+    ]
+    chat.runCards.set('c1', {
+      run_id: SUCCESSOR_RUN, status: 'waiting_input', started_at: null, ended_at: null, usage: null,
+      model: null, attempts: [], error_code: null, error_message: null,
+    } as never)
+    chat.foldSnapshotV2Surfaces(
+      'c1',
+      {
+        conversation_id: 'c1',
+        sequence: 9,
+        events: [],
+        session: null,
+        task_summaries: { [TASK_ID]: v6Summary() },
+        task_decisions: { [TASK_ID]: decisionBinding() },
+      },
+    )
+    // The audit card files under the SAME task group the stream entry names.
+    await vi.waitFor(
+      () => {
+        expect(wrapper.get('[data-testid="run-lane-task"]').text()).toBe(`Task group ${TASK_ID}`)
+      },
+      { timeout: wait },
+    )
+    // A mounted choice (the single interactive control at the stream site)
+    // takes the maintained door with the hydrated binding's identity…
+    const applied = {
+      schema_version: 2,
+      request_id: OPEN_REQUEST,
+      task_id: TASK_ID,
+      originating_run_id: ORIGIN_RUN,
+      resuming_run_id: SUCCESSOR_RUN,
+      grant_id: SESSION_ID,
+      allowance_revision: 8,
+      task: { ...v6Summary(), pending_decision_id: null },
+    }
+    mockSubmitV2.mockReset().mockResolvedValue(applied as never)
+    const choice = wrapper.get('[data-testid="task-decision-v6-choice-continue_execution"]')
+    await choice.trigger('click')
+    expect(mockSubmitV2.mock.calls).toHaveLength(1)
+    expect(mockSubmitV2.mock.calls[0][0]).toBe(TASK_ID)
+    // …and the read-back lands on the card.
+    const store = useTaskProgressStore()
+    await vi.waitFor(
+      () => {
+        expect(store.cardsV2.get(TASK_ID)!.lastResult).toEqual(applied)
+      },
+      { timeout: wait },
+    )
+    // THE PARENT-TREE PROOF: the RunCard subtree under the ChatView tree
+    // renders the resolved v6 RESULT for the same durable task id — reached
+    // through the named linkage, not by supplying `cardV2` to a bare RunCard.
+    await vi.waitFor(
+      () => {
+        expect(wrapper.find('[data-testid="task-decision-result"]').exists()).toBe(true)
+      },
+      { timeout: wait },
+    )
+    expect(wrapper.get('[data-testid="task-decision-result"]').text()).toBe('Applied result · Partial')
+    expect(wrapper.get('[data-testid="task-decision-result-grant"]').text()).toBe('Grant confirmed by this result')
+    wrapper.unmount()
+  })
 })

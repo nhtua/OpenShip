@@ -449,6 +449,37 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  // 19D fix 2 (Important 1): freshness AUTHORITY is the authenticated READ,
+  // not the operation's persisted timestamp. `verified` on a report is projected
+  // from the TASK record (`TaskRecord.verified_steps_json`, projections.py:364-368)
+  // and verification bumps the TASK timestamp (v6_state.py:108-116) — the
+  // operation's `updated_at` can stay unchanged while verification advances.
+  // So the fold tracks (a) the highest durable sequence it has SEEN (events,
+  // snapshot folds) and (b) per operation, the sequence at which a report was
+  // last populated FROM AN AUTHENTICATED READ. An outcome envelope whose
+  // sequence is at or below that READ marker is older than the read's evidence
+  // and never overwrites it — even when the operation timestamp never moved.
+  const seenV6Sequence = ref<Map<string, number>>(new Map())
+  const outcomeReadSequence = ref<Map<string, Map<string, number>>>(new Map())
+
+  function noteDurableSequence(conversationId: string, sequence: number): void {
+    const current = seenV6Sequence.value.get(conversationId) ?? -1
+    if (sequence <= current) return
+    const next = new Map(seenV6Sequence.value)
+    next.set(conversationId, sequence)
+    seenV6Sequence.value = next
+  }
+
+  function noteOperationReadLane(conversationId: string, operationId: string): void {
+    // Stamp the READ's durable watermark onto the lane. A read before any
+    // durable moment claims nothing (no marker).
+    const seen = seenV6Sequence.value.get(conversationId) ?? -1
+    if (seen < 0) return
+    const bySequence = new Map(outcomeReadSequence.value.get(conversationId) ?? new Map())
+    bySequence.set(operationId, seen)
+    outcomeReadSequence.value = new Map(outcomeReadSequence.value).set(conversationId, bySequence)
+  }
+
   function mergeToolOperations(
     conversationId: string,
     operations: ToolOperationSummary[],
@@ -467,6 +498,10 @@ export const useChatStore = defineStore('chat', () => {
         (!Number.isFinite(incomingTime) || incomingTime < currentTime)
       ) continue
       nextById.set(operation.id, operation)
+      // The lane landed from THIS authenticated read: stamp the watermark
+      // (19D fix 2) so a later historical outcome envelope cannot downgrade
+      // a report the read verified from the TASK record.
+      if (operation.python_report) noteOperationReadLane(conversationId, operation.id)
     }
     toolOperationsByConversation.value.set(conversationId, nextById)
   }
@@ -482,10 +517,12 @@ export const useChatStore = defineStore('chat', () => {
   // 19D fix 1 (finding 2): the fold is FRESHNESS-BOUNDED. A delayed or replayed
   // outcome emitted BEFORE a later verification must not revert a newer read —
   // so the lane lands only (a) after the last event that set it (strict
-  // sequence order, the same fold rule every other lane uses) and (b) never
-  // over a lane the record already carries whose own persisted `updated_at` is
-  // at or after the event's moment (the same persisted-timestamp rule
-  // `mergeToolOperations` uses at :474-481, no invented freshness field).
+  // sequence order, the same fold rule every other lane uses), (b) never over
+  // a lane an AUTHENTICATED READ populated at or after the envelope's sequence
+  // — the READ marker is the authority (19D fix 2: operation `updated_at` does
+  // NOT track verification, which is projected from the task record) — and
+  // (c) as a belt beyond the marker, never over a lane whose own persisted
+  // timestamp is at or after the event's moment (no invented freshness field).
   const outcomeLaneSequence = ref<Map<string, Map<string, number>>>(new Map())
 
   function foldPythonOutcomeLane(
@@ -501,6 +538,12 @@ export const useChatStore = defineStore('chat', () => {
     const bySequence = outcomeLaneSequence.value.get(conversationId) ?? new Map()
     const appliedAt = bySequence.get(lane.operation_id) ?? -1
     if (event.sequence <= appliedAt) return
+    // (b) READ authority: the authenticated read populated this lane at (or
+    // after) its durable watermark; an envelope at or below that moment is
+    // older evidence — it never downgrades a verified report, EVEN when the
+    // operation timestamp stayed unchanged while the TASK verification grew.
+    const readMarker = outcomeReadSequence.value.get(conversationId)?.get(lane.operation_id) ?? -1
+    if (event.sequence <= readMarker) return
     const eventAt = Date.parse(event.created_at)
     const readAt = known.updated_at ? Date.parse(known.updated_at) : Number.NaN
     if (known.python_report && Number.isFinite(eventAt) && Number.isFinite(readAt) && readAt >= eventAt) return
@@ -663,8 +706,14 @@ export const useChatStore = defineStore('chat', () => {
   // :336-340), so a pruned history still reconstructs the cards (P7) and
   // the snapshot stays authoritative over the fold.
   function foldSnapshotV2Surfaces(conversationId: string, snapshot: Snapshot): void {
+    // The snapshot's own moment joins the durable watermark (19D fix 2).
+    noteDurableSequence(conversationId, snapshot.sequence)
     for (const [taskId, summary] of Object.entries(snapshot.task_summaries ?? {})) {
-      useTaskProgressStore().handleSnapshotTaskV2(summary, snapshot.sequence)
+      // 19D fix 2 (Important 4): the run→task linkage is written ONLY for a
+      // summary the SAME accepted-cursor boundary accepted (taskProgress
+      // rejects an older cursor BEFORE mutating the card): a rejected older
+      // async response must not change grouping or RunCard association.
+      if (!useTaskProgressStore().handleSnapshotTaskV2(summary, snapshot.sequence)) continue
       // Summary-key derivation: the read names its task; the summary names
       // its own run lineage — durable ids, never run-guesswork.
       writeLaneLinkage(conversationId, summary.current_run_id, taskId)
@@ -732,16 +781,32 @@ export const useChatStore = defineStore('chat', () => {
   // never storms the door; a failed read leaves the fold as it was (the card
   // keeps its durable word and simply stays unbound until a later read).
   const v6RehydratedAt = ref<Map<string, number>>(new Map())
+  // 19D fix 2 (Important 3): a SYNCHRONOUS in-flight marker, set BEFORE the
+  // fetch starts and cleared when the response folds — so a burst of
+  // qualifying events (including the retained events replayed during initial
+  // load, which all land before any response resolves) starts exactly ONE
+  // snapshot fetch per conversation, not one per event.
+  const v6RehydrateInFlight = ref<Set<string>>(new Set())
 
   async function rehydrateV6FromSnapshot(conversationId: string, eventSequence: number): Promise<void> {
+    // Coalescing guard (runs synchronously up to the fetch await): while a
+    // rehydration for this conversation is in flight, qualifying siblings
+    // claim nothing further — the ONE in-flight read will carry their state.
+    if (v6RehydrateInFlight.value.has(conversationId)) return
+    v6RehydrateInFlight.value.add(conversationId)
+    let folded = false
     try {
       const snapRes = await runsApi.getSnapshot(conversationId)
       foldSnapshotV2Surfaces(conversationId, snapRes.data as unknown as Snapshot)
+      folded = true
     } catch (err: unknown) {
       console.warn(`Authenticated v6 rehydration for ${conversationId} failed`, err)
-      return
     }
-    v6RehydratedAt.value.set(conversationId, eventSequence)
+    // The marker clears once the response is consumed (folded or failed): a
+    // later burst may try again; only a SUCCESSFUL fold advances the bounded
+    // watermark, so a failed read leaves the fold exactly as it was.
+    v6RehydrateInFlight.value.delete(conversationId)
+    if (folded) v6RehydratedAt.value.set(conversationId, eventSequence)
   }
 
   // Which schema-2 task events are "card-affecting": the two maintained names
@@ -762,6 +827,11 @@ export const useChatStore = defineStore('chat', () => {
     appliedEventIds.value.add(event.id)
 
     const convId = event.conversation_id
+    // 19D fix 2 (Important 1): every durable event joins the watermark the
+    // authenticated READ stamps — the read marker for a lane is "what the
+    // fold had seen when the read populated it", the authority for refusing
+    // an older outcome envelope.
+    noteDurableSequence(convId, event.sequence)
     // Admission and queue transitions rebuild the durable inbox state. They
     // are not chat messages and never start, resume, or approve work.
     if (event.type === 'message.admitted' || event.type === 'message.assigned' || event.type === 'message.status_changed') {
@@ -1681,7 +1751,10 @@ export const useChatStore = defineStore('chat', () => {
     sessionCards.value.clear()
     laneTaskIds.value.clear()
     outcomeLaneSequence.value.clear()
+    outcomeReadSequence.value.clear()
+    seenV6Sequence.value.clear()
     v6RehydratedAt.value.clear()
+    v6RehydrateInFlight.value.clear()
   }
 
   return {

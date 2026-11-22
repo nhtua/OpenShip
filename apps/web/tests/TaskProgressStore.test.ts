@@ -911,5 +911,124 @@ describe('task progress store', () => {
     // never for the one the stale response named.
     const fresh = store.v6CommandFor(taskId, 'continue_execution', null)
     expect(fresh).toEqual(expect.objectContaining({ request_id: taskUuid('f') }))
+
+    // 19D fix 2 (Important 4): the SAME rejection also freezes GROUPING —
+    // THROUGH `foldSnapshotV2Surfaces`. The newer response first names its
+    // run→task linkage; an OLDER async response naming DIFFERENT runs must
+    // leave the lane linkage — and therefore the RunCard's task-group
+    // association — exactly unchanged while the newer card state stays.
+    const chat = useChatStore()
+    chat.foldSnapshotV2Surfaces(
+      'stale-1',
+      {
+        conversation_id: 'stale-1',
+        sequence: 9,
+        events: [],
+        session: null,
+        task_summaries: {
+          [taskId]: { ...v6Summary('c'), current_run_id: taskUuid('b'), origin_run_id: taskUuid('a') },
+        },
+        task_decisions: {},
+      } as never,
+    )
+    expect(chat.taskLaneFor('stale-1', taskUuid('b'))).toBe(taskId)
+    expect(chat.taskLaneFor('stale-1', taskUuid('a'))).toBe(taskId)
+    chat.foldSnapshotV2Surfaces(
+      'stale-1',
+      {
+        conversation_id: 'stale-1',
+        sequence: 6,
+        events: [],
+        session: null,
+        task_summaries: {
+          [taskId]: { ...v6Summary('c'), current_run_id: taskUuid('d'), origin_run_id: taskUuid('e') },
+        },
+        task_decisions: {},
+      } as never,
+    )
+    // The rejected older response changed NOTHING: the runs it named stay
+    // unlinked, the accepted grouping stays exactly as the newer read drew
+    // it, and the card's bound cursor never rewound.
+    expect(chat.taskLaneFor('stale-1', taskUuid('d'))).toBeNull()
+    expect(chat.taskLaneFor('stale-1', taskUuid('e'))).toBeNull()
+    expect(chat.taskLaneFor('stale-1', taskUuid('b'))).toBe(taskId)
+    expect(chat.laneTaskIds.get('stale-1')?.size ?? 0).toBe(2)
+    expect(store.cardsV2.get(taskId)!.sequence).toBe(9)
+  })
+
+  it('clears the in-flight flag on a successful submission and admits the NEXT bound decision', async () => {
+    // 19D fix 2 (Important 2): in-flight state must NOT survive a resolved
+    // submission — a later decision on the SAME task must become usable.
+    const store = useTaskProgressStore()
+    const taskId = taskUuid('c')
+    store.handleSnapshotTaskV2(
+      { ...v6Summary('c'), pending_decision_id: taskUuid('f') },
+      5,
+    )
+    const bindingOne = {
+      schema_version: 2,
+      request: {
+        schema_version: 2,
+        request_id: taskUuid('f'),
+        task_id: taskId,
+        origin_run_id: taskUuid('a'),
+        kind: 'execution_continuation',
+        state: 'open',
+        plan_revision: 2,
+        expected_digest: 'd'.repeat(64),
+        expires_at: '2026-12-01T00:00:00Z',
+      },
+      session_id: taskUuid('g'),
+      epoch: 1,
+      allowance_revision: 1,
+    }
+    store.handleSnapshotTaskDecisionV2(bindingOne, 5)
+
+    // The door read-back says the task is NOW waiting on a NEW request — the
+    // next decision the reader will face.
+    const applied = {
+      schema_version: 2,
+      request_id: taskUuid('f'),
+      task_id: taskId,
+      originating_run_id: taskUuid('a'),
+      resuming_run_id: taskUuid('b'),
+      grant_id: taskUuid('h'),
+      allowance_revision: 2,
+      task: { ...v6Summary('c'), pending_decision_id: taskUuid('j') },
+    }
+    decisionV2Submit.mockReset().mockResolvedValue(applied as never)
+    const first = store.v6CommandFor(taskId, 'continue_execution', null)
+    expect(first).toEqual(expect.objectContaining({ action: 'continue_execution', request_id: taskUuid('f') }))
+    await store.submitTaskDecisionV2(taskId, first!)
+
+    const settled = store.cardsV2.get(taskId)!
+    // The submission resolved SUCCESSFULLY: the in-flight flag is cleared —
+    // it stays true only while actually awaiting a response.
+    expect(settled.submitting).toBe(false)
+    expect(settled.lastResult).toEqual(applied)
+    expect(settled.progress.pending_decision_id).toBe(taskUuid('j'))
+
+    // The NEXT decision on the same task hydrates and is USABLE: the store
+    // returns a non-null command and a second post lands (retry discipline
+    // unchanged — its own ids).
+    store.handleSnapshotTaskDecisionV2({
+      ...bindingOne,
+      request: { ...bindingOne.request, request_id: taskUuid('j') },
+    })
+    const second = store.v6CommandFor(taskId, 'stop_task', null)
+    expect(second).toEqual(expect.objectContaining({ action: 'stop_task', request_id: taskUuid('j') }))
+    // NOTE: NO mockReset here — the call count must stay cumulative so the
+    // SECOND post landing is observable (retry discipline unchanged — its own ids).
+    decisionV2Submit.mockResolvedValue(
+      {
+        ...applied,
+        request_id: taskUuid('j'),
+        allowance_revision: 3,
+        task: { ...v6Summary('c'), pending_decision_id: null },
+      } as never,
+    )
+    await store.submitTaskDecisionV2(taskId, second!)
+    expect(decisionV2Submit.mock.calls).toHaveLength(2)
+    expect(store.cardsV2.get(taskId)!.submitting).toBe(false)
   })
 })

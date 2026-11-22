@@ -391,13 +391,12 @@ describe('RunCard', () => {
   })
 
   it('mounts the v6 applied-result surface for the task group its audit entry is filed under', () => {
-    // 19D fix 1 (finding 5, controller ruling): RunCard ACCEPTS the durable v6
-    // card (cardV2) and mounts the RESULT surface from it — an applied result
-    // for the task's durable id renders in the RunCard subtree, filed under
-    // the SAME task group the timeline entry names. The audit card's own
-    // identity and status pipeline stay untouched, and NO interactive v6
-    // control mounts here — the single decision control stays at the ChatStream
-    // call site (the approved one-control-per-task shape).
+    // COMPLEMENTARY component-level evidence (19D fix 2 Minor): RunCard's
+    // RESULT surface with `cardV2` supplied directly. The parent-tree
+    // integration — the ChatView RunCard child call site receiving the card
+    // through the store's NAMED linkage after a real submission/read-back —
+    // is pinned in `PlanningV2Mount.test.ts` (see 'the actual ChatView tree's
+    // RunCard subtree…' test).
     const taskId = '11111111-1111-1111-1111-111111111111'
     const originRun = '22222222-2222-2222-2222-222222222222'
     const successorRun = '33333333-3333-3333-3333-333333333333'
