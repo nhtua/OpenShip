@@ -296,11 +296,12 @@ def test_repeated_fingerprint_second_failure_records_the_reuse_blocker(monkeypat
     its fingerprint is read off the PUBLISHED stored bytes. The pair's second
     half cannot exist: re-dispatching the same failing program admits the
     replayed step and then the DISPATCH door refuses at the maintained source
-    capture, where ``sandboxes/source_versions.py`` rejects an identical source
-    with "identical source requires explicit authorized reuse" and no reuse-
-    authorized sibling of ``capture_source_version`` exists in the runtime -
-    exactly the authority a second settled failure of one fingerprint would
-    need. Unit 14D's own ``test_v6_exhausted_alternative_...`` records the same
+    capture, where ``sandboxes/source_versions.py:358-362`` rejects an identical
+    source (same task, step and source digest) with "identical source requires
+    explicit authorized reuse" and no reuse-authorized sibling of
+    ``capture_source_version`` exists in the runtime - exactly the
+    AUTHORIZED IDENTICAL-SOURCE REUSE ROUTE a second settled failure of one
+    fingerprint would need, which is the authority Task 19E owns. Unit 14D's own ``test_v6_exhausted_alternative_...`` records the same
     carried-open gate, so nothing here invents a fixture-only reuse door and
     the repeated-fingerprint zero-mint property stays OPEN (not claimed, never
     xfailed); the reproducing command is this file's pytest run. What IS pinned

@@ -736,44 +736,24 @@ def _event_index_names(url: str) -> set[str]:
         engine.dispose()
 
 
-#: The maintained identity fields of the guarded rows, in a stable order: the
-#: preservation proofs compare these exact CONTENTS before/after.
-_EVENT_IDENTITY_FIELDS = (
-    "id",
-    "project_id",
-    "conversation_id",
-    "run_id",
-    "sequence",
-    "type",
-    "payload",
-)
-_OUTBOX_IDENTITY_FIELDS = (
-    "id",
-    "conversation_id",
-    "event_id",
-    "type",
-    "payload",
-    "destination",
-    "schema_version",
-    "message_id",
-)
-
-
 def _guarded_row_contents(url: str) -> dict[str, list[tuple]]:
-    """Exact CONTENT for the event/outbox rows a refused step must keep whole.
+    """EVERY column of every guarded event/outbox row, before/after.
 
-    Counting rows alone cannot show that a refused migration kept them: this
-    reads the maintained identity fields plus payload for every guarded row, so
-    any rewrite, merge, drop or re-create changes the snapshot.
+    Fix round 2 review Minor 1: a subset snapshot cannot support an "exact row
+    content" claim, so this reads the FULL row - every column the maintained
+    ``Event``/``Outbox`` models declare, in the models' own column order
+    (``actor_id``, ``created_at``, ``run_id``, ``subject`` and the timestamps
+    included, not just the identity fields). A refused migration that rewrote,
+    merged, dropped or re-created any guarded row changes this snapshot, and
+    equality means every column of every guarded row stayed put.
     """
     engine = create_engine(url)
     try:
         with engine.connect() as connection:
             snapshot: dict[str, list[tuple]] = {}
-            for table, columns in (
-                ("events", _EVENT_IDENTITY_FIELDS),
-                ("outbox", _OUTBOX_IDENTITY_FIELDS),
-            ):
+            for model in (Event, Outbox):
+                table = model.__tablename__
+                columns = [str(column.name) for column in model.__table__.columns]
                 rows = connection.execute(
                     text(f"SELECT {', '.join(columns)} FROM {table} ORDER BY id")
                 ).fetchall()
@@ -1015,21 +995,26 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
         (REPO_ROOT / "apps/api/alembic.ini").read_bytes()
     ).hexdigest()
     # The second, independent proof is the NAME SET of the delta: every tracked
-    # change since BASE and every untracked addition under the alembic tree,
-    # compared as sets of paths, must be exactly the new head revision file.
-    # (No stat-format line scan and no count-only claim: real stat output
-    # shortens paths and adds a summary line.)
+    # change since BASE and every ADDED file under the alembic tree, compared
+    # as sets of paths, must be exactly the new head revision file. (No stat-
+    # format line scan and no count-only claim: real stat output shortens paths
+    # and adds a summary line.) Fix round 2 review Minor 2: an added file is
+    # `?? ` while untracked but `A ` once staged for the very commit this test
+    # guards, so BOTH porcelain shapes for an addition are accepted here - the
+    # set equality to exactly {NEW_REVISION_FILE} stays, and no other status
+    # shape under this tree is silently tolerated.
     diff = _git("diff", "--name-only", BASE_COMMIT, "--", "apps/api/alembic")
     assert diff.returncode == 0, diff.stderr
     tracked_names = {line.strip() for line in diff.stdout.splitlines() if line.strip()}
     status = _git("status", "--porcelain", "--", "apps/api/alembic")
     assert status.returncode == 0, status.stderr
     status_lines = [line for line in status.stdout.splitlines() if line.strip()]
-    assert all(line.startswith("?? ") for line in status_lines), status.stdout
-    untracked_names = {line[len("?? "):].strip() for line in status_lines}
-    assert tracked_names | untracked_names == {NEW_REVISION_FILE}, (
-        f"the tracked delta plus untracked additions under apps/api/alembic must "
-        f"be exactly {NEW_REVISION_FILE}: got {sorted(tracked_names | untracked_names)}"
+    addition_statuses = ("??", "A ", "AM")
+    assert all(line[:2] in addition_statuses for line in status_lines), status.stdout
+    added_names = {line[3:].strip() for line in status_lines}
+    assert tracked_names | added_names == {NEW_REVISION_FILE}, (
+        f"the tracked delta plus staged-or-untracked additions under apps/api/alembic must "
+        f"be exactly {NEW_REVISION_FILE}: got {sorted(tracked_names | added_names)}"
     )
 
     _, lane_url, work, _engine = pg_populated_lane
@@ -1140,17 +1125,19 @@ def _spawn_exhaustion_emitter_on_pg(
     conversation_id: uuid_module.UUID,
     user_id: uuid_module.UUID,
 ):
-    """One REAL emitter child against the PostgreSQL lane, arrival-barrier gated.
+    """One REAL emitter child against the PostgreSQL lane, shared-start gated.
 
-    The child reaches the maintained emitter door ONLY after a file barrier: it
-    writes its own arrival marker and waits for the sibling's before the call,
-    so neither child's door can even start before the other has completed its
-    pre-door read - the check-then-mint windows are guaranteed to overlap.
-
-    Every number the child reports is a MAINTAINED-READ DB-side observation,
-    never a Python clock: it reads the (conversation, run) exhaustion landed
-    count before the door, then after the door reads the count plus the single
-    event's id and ``created_at`` (the DB's own server clock) through the
+    Fix round 2 review Important 1 moved this leg to route (b): the arrival
+    barrier (each child writes its own marker and waits for the sibling's
+    before the call) only ensures BOTH children set out together - the barrier
+    sits BEFORE either child's door transaction opens, so it does NOT establish,
+    and may not be read as establishing, overlap at the emitter's ``for_update``
+    lock / recheck boundary; that qualification stays OPEN and is owned by Task
+    19F, whose real PG fault/race harness can drive the contested window. What
+    this child establishes is narrower and DB-side only: it reads the
+    (conversation, run) exhaustion landed count through the maintained
+    ``Event`` rows before the door, and after the door reads the count plus the
+    landed event's id and ``created_at`` (the DB's own server clock) through the
     maintained ``Event`` rows, and prints them as one JSON line the parent
     parses. The ids in the env are UUIDs - never credentials - and the scoped
     lane URL stays in the child env only.
@@ -1309,25 +1296,39 @@ def test_planning047_index_is_narrow_on_postgres(pg_populated_lane):
     assert EXHAUSTION_INDEX_NAME in str(refused.value), str(refused.value)
 
 
-def test_concurrent_exhaustion_determinations_land_one_event(pg_populated_lane):
-    """Two REAL emitter processes, barrier-overlapped, land exactly one moment.
+def test_two_emitter_processes_land_one_event_lock_boundary_gate_open(
+    pg_populated_lane,
+):
+    """Two real door calls land ONE moment; lock-boundary overlap is NOT claimed.
 
-    P16's race on the maintained door, made observable (fix round 1 review
-    Important 3): each child writes an arrival marker and waits for its
-    sibling's BEFORE reaching the emitter, so a child's door cannot start
-    until the other has finished its pre-door read - a sequential run is
-    excluded by construction. Every observation is DB-side and maintained:
-    each child reads the (conversation, run) exhaustion landed count through
-    the maintained ``Event`` rows before the door and reports it, then reads
-    the count plus the single landed event's id and ``created_at`` (the DB's
-    own server clock, never a Python clock) after. The parent asserts the
-    overlap actually happened - BOTH children read zero landed rows at their
-    door, so neither could have known about the other - and that the lock-
-    ordered recheck still resolved the pair to exactly one row and one
-    notice: per-child before counts ``(0, 0)``, per-child after counts
-    ``(1, 1)``, one shared event id, one shared DB-clock ``created_at``, and
-    the final ``(exhaustion_events, exhaustion_notices) == (1, 1)`` read
-    through maintained Event/Outbox rows.
+    Fix round 2 review Important 1 chose route (b) for the contention leg: the
+    strongest evidence the credential-free lane can produce with MAINTAINED
+    authority only. What this test establishes, precisely:
+
+    * Two separate processes each drive the MAINTAINED emitter door
+      (``_emit_repair_exhausted`` over its own engine/session - no fixture
+      authors an Event or Outbox row) for one (conversation, run) pair, and
+      the ledger resolves the pair to exactly one moment and one notice:
+      per-child after-door counts ``== (1, 1)``, ONE shared landed event id,
+      ONE shared DB-clock ``created_at`` (the DB's own server clock - never a
+      Python clock), and the final ``(exhaustion_events, exhaustion_notices)
+      == (1, 1)`` read through the maintained Event/Outbox rows. No duplicate
+      moment was minted by the second door.
+    * The durable backstop behind that dedup is proven by the sibling narrow-
+      index test: a second violating row for the constrained pair is refused
+      BY the ``uq_events_repair_exhausted_run`` index itself.
+
+    What this test deliberately does NOT claim, and stays an OPEN qualification
+    gate owned by Task 19F's real PG fault/race harness: that the two door
+    TRANSACTIONS overlapped AT the emitter's maintained ``for_update`` lock /
+    landed-recheck boundary. The arrival marker barrier sits BEFORE either
+    child's door transaction opens, so a sequential schedule - child one's
+    whole transaction, then child two's - produces exactly these readings too.
+    The emitter's lock-acquire / recheck / mint / commit is one atomic
+    maintained transaction with no hook to hold it open across a process
+    boundary, so the lane lacks the authority to observe that blocking;
+    ``run_selected_tests.py --full-lane`` and this file's own pytest run are
+    the reproducing commands, and nothing here labels that gate green.
     """
     bounded_lane, lane_url, work, engine = pg_populated_lane
     assert _stamped(lane_url) == HEAD_REVISION
@@ -1367,13 +1368,13 @@ def test_concurrent_exhaustion_determinations_land_one_event(pg_populated_lane):
     first_seen = json.loads(first_out)
     second_seen = json.loads(second_out)
 
-    # The overlap is real: BOTH children read zero landed rows at their own
-    # door, so neither's decision could have seen the other's row.
+    # Honest observation of THIS schedule - not contention evidence (see the
+    # docstring): both children's pre-door maintained reads saw no landed row.
     assert (first_seen["before"], second_seen["before"]) == (0, 0), (
         first_seen["before"],
         second_seen["before"],
     )
-    # The lock-ordered recheck resolved the overlapped pair to one row.
+    # The ledger resolved the pair of door calls to one moment, per child.
     assert (first_seen["after"], second_seen["after"]) == (1, 1), (
         first_seen["after"],
         second_seen["after"],
