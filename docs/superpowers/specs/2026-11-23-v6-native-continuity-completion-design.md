@@ -2,7 +2,7 @@
 type: spec
 summary: Replace the split agent orchestration with one v6-native durable graph, coherent context and evidence, and connected continuity qualification for new conversations only.
 date: 2026-11-23
-status: draft-awaiting-user-review
+status: approved-for-planning
 ---
 
 # V6-native graph and complete conversation continuity
@@ -30,10 +30,10 @@ User decisions recorded on 2026-11-23:
 
 This spec refines the [original continuity design](2026-11-13-planning-v2-conversation-continuity-and-python-repair-design.md)
 and its [no-compatibility addendum](2026-11-14-agent-v6-reuse-v5-scope-addendum.md).
-On approval, it supersedes requirements to preserve old agent execution paths,
+The user requested its implementation plan on 2026-11-23 after reviewing the
+written spec. It supersedes requirements to preserve old agent execution paths,
 bootstrap existing conversations, or retain incompatible graph/plan adapters
-for this rewrite. The user decisions above already establish the no-compatibility
-and new-conversation boundary; the detailed design below awaits written review.
+for this rewrite. Spec approval permits planning, not implementation or rollout.
 Preserve the original safety, continuity and verification requirements. Reuse
 sound infrastructure and algorithms, not v5 interfaces or graph structure for
 their own sake.
@@ -513,8 +513,8 @@ but are not silently absorbed or marked fixed.
   mandatory, with no seeded-result substitute.
 - No live calls, data cleanup, deployment or implementation is authorized yet.
 
-**Next gate:** user review of this written spec. Once approved, prepare the
-dependency-ordered implementation subplan, including file-level ownership,
-RED/GREEN cases, test retirement mapping, schema/removal boundaries, service
-permissions and acceptance evidence. Implementation starts only after that
-subplan is reviewed and its execution method selected.
+**Next gate:** review the [implementation subplan](../plans/2026-11-23-v6-native-continuity-completion.md),
+including file-level ownership, RED/GREEN cases, test retirement mapping,
+schema/removal boundaries, service permissions and acceptance evidence.
+Implementation starts only after that subplan is reviewed and its execution
+method confirmed.
