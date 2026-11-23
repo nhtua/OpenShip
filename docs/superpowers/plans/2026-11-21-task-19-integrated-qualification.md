@@ -686,23 +686,40 @@ publish stores v1 `TaskPlan`, `verify_step_v6` requires `TaskPlanV2`).
 STAGE D CLOSED-BY-PROOF (web unit level): five new ChatStore pins + the
 chat.ts changes close 19D RESIDUALS (A)/(B)/(C) at their criteria —
 retained settling debt OBSERVABLE (`unresolvedLaneRefresh`) and RETRYABLE
-(`retryLaneRefresh`, re-armed also by `retryV6Refresh`); settling
-pagination CONTINUES from a RETAINED cursor across bursts (the page-four
-lane lands on the retry burst's FIRST fetched page; failed-read recovery
-and mid-flight debt retention pinned); an older ATTESTED snapshot whose
-cursor does not cover a mid-flight envelope PRESERVES the newer folded
-outcome and reconciles AT THE SERVER; covered task ids RETIRED on
-coverage so a later exhausted burst cannot re-mark them (minor C); no
-second outcome is fabricated anywhere (single-operation assertions).
+(`retryLaneRefresh`, re-armed also by `retryV6Refresh` — fix round 2 routes
+that click path THROUGH `retryLaneRefresh`, pinned on the REAL mounted
+ChatView card whose display copy `laneDebtForTask` renders the debt);
+settling pagination CONTINUES from a RETAINED cursor across bursts (the
+page-four lane lands on the retry burst's FIRST fetched page; a failed
+RESUMED request keeps the cursor — pinned in fix round 1); failed-read
+recovery and mid-flight debt retention pinned — fix round 2 corrected the
+mid-flight pin to EXACTLY ONE outcome envelope per operation (the debt now
+arises from maintained read mechanics alone: two overlapping unattested
+reads with the single envelope folded between their landings); an older
+ATTESTED snapshot whose cursor does not cover a mid-flight envelope
+PRESERVES the newer folded outcome and reconciles AT THE SERVER (ONE
+envelope, fix round 2); covered task ids RETIRED on coverage so a later
+exhausted burst cannot re-mark them (minor C; fix round 2 observes the
+first covering burst's completion through the store's own accessor before
+the later burst starts); no second outcome is fabricated anywhere
+(single-operation assertions everywhere).
 STAGE E gates as measured: credential-free lane `2,890 passed / 29 skipped
 / 0 failed` (floor 2890/29/0 — controller sweep at the committed tree;
 an earlier worktree sweep counted `2,898` because EIGHT scratch
 `tests/full_stack/` modules never committed were collected then —
 recorded separately, never smoothed); PG regression `52 passed / 1
-failed` with the ONE preserved `plan_invalid`; web `46 files / 503
-tests / 0 failed` (floor 46/501: +5 unit pins +2 fix-round pins),
-`pnpm typecheck` + `pnpm build` green; Alembic head `planning047`, zero
-new revisions. LEFT OPEN (owners): sandbox journey (19E-PG plan_invalid
+failed` with the ONE preserved `plan_invalid`; web `46 files / 504
+tests / 0 failed` (floor 46/501: +5 unit pins +2 fix-round-1 pins
++1 fix-round-2 pin), `pnpm typecheck` + `pnpm build` green; Alembic head
+`planning047` via `uv run alembic --config alembic.ini heads` from
+`apps/api` (verified: prints `planning047 (head)`) and `git diff
+--exit-code a820c05 -- apps/api/alembic/versions` from the REPOSITORY
+ROOT exits 0 — 47 revisions, zero new, byte-identical. Lint scopes
+reported SEPARATELY and never blended: API-LINT `uv run ruff check .`
+from `apps/api` clean; the REPOSITORY-ROOT `uv run ruff check .` scan
+carries SEVEN PRE-EXISTING findings (`deploy/sandbox/profiles/standard/
+smoke.py`, `scripts/init_nats_nui_context.py`, `scripts/init_sandbox.py`)
+— the API product is clean; the root is NOT and is never called clean. LEFT OPEN (owners): sandbox journey (19E-PG plan_invalid
 gate, service drift, PG full-stack lane outside the fixed regression set),
 browser full Playwright leg (19D stack leg + 19G maintained-worker
 demonstration), child-env hygiene pins (19H follow-up), 19G maintained-

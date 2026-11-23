@@ -2365,13 +2365,16 @@ describe('chat store', () => {
       { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
     ])
     await chat.hydrateRunOperations('c1', 'run-lane')
-    chat.processDurableEvent(outcomeEnvelope(8, outcomeReport('failed', 2)))
 
-    // ONE outcome envelope for this operation end to end. Two unattested
-    // reads overlap before the envelope folds: the first detection starts
-    // the burst; the SECOND overlapping read's response lands while the
-    // burst is in flight (debt above the burst's start) — the burst still
-    // settles its own page but the mid-flight overlap RETAINS the work.
+    // 19H fix 2 (R1): exactly ONE outcome envelope for this operation end to
+    // end. The debt arises from MAINTAINED READ MECHANICS ALONE: the single
+    // envelope folds while two overlapping unattested page reads are in
+    // flight — the FIRST read lands and its collision resolves AT THE SERVER
+    // (a bounded settling burst starts); the SECOND overlapping read's
+    // response lands while that burst is in flight above the same start
+    // boundary, so its debt count RETAINS the work (a second settling read is
+    // refused while one is in flight) even though the burst settles its own
+    // page. No second envelope is ever delivered for this operation.
     armOperations([
       { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
       { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
@@ -2498,9 +2501,13 @@ describe('chat store', () => {
       created_at: '2026-11-12T12:00:00Z',
     } as never)
     await vi.waitFor(() => {
-      // N5: the FIRST covering burst COMPLETED — its authenticated snapshot
-      // read actually landed — before the later burst may start.
+      // R5 (19H fix 2): the FIRST covering burst OBSERVABLY completed — its
+      // authenticated snapshot read landed (the door was called) AND the
+      // covering fold's own card is visible through the store's accessor with
+      // its pending-refresh state retired (never re-marked) — before the
+      // later burst may start.
       expect(snapshotCalls.length).toBeGreaterThanOrEqual(1)
+      expect(taskProgress.cardsV2.get('task-covered')?.task_id).toBe('task-covered')
       expect(taskProgress.cardsV2.get('task-covered')?.decisionPendingRefresh ?? false).toBe(false)
     })
 
@@ -2559,11 +2566,13 @@ describe('chat store', () => {
       .toEqual(outcomeReport('failed', 2))
   })
 
-  // 19H fix 1 (N4, complementary): the retained debt is visible THROUGH a
-  // mounted view (display-only copy of the store accessor — no new durable
-  // authority) and the mounted retry control reaches retryLaneRefresh.
-  // The full Playwright browser leg stays OPEN (owner 19H follow-up).
-  it('a mounted view shows lane debt and its retry click re-arms it', async () => {
+  // 19H fix 2 (R2, rename): this component is TEST-ONLY — a store-accessor
+  // display test: it proves the accessor copy and that a handler body wired
+  // to a click event re-arms the debt. The REAL production surface is pinned
+  // separately through the actual ChatView/TaskDecision mount
+  // (PlanningV2Mount.test.ts); the full Playwright browser leg stays OPEN
+  // (owner 19H follow-up).
+  it('store-accessor display test: a test component renders the debt accessor and its handler re-arms', async () => {
     const chat = useChatStore()
     armOperations([
       { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },

@@ -146,6 +146,18 @@ const v6Waiting = computed(() => v6Progress.value?.pending_decision_id ?? null)
 // the requested moment — an EXPLICIT retryable state, so the reader never
 // faces a silently stuck card. Display of card state only; no authority.
 const v6RefreshPending = computed(() => props.v6?.decisionPendingRefresh === true)
+// 19H fix 2 (R2): DISPLAY-ONLY view of retained outcome-lane settling debt
+// for this card's conversation (a copy of the store accessor — never an
+// authority the fold consults; the retry control below already re-arms it).
+const v6LaneDebt = computed(() => {
+  try {
+    return useChatStore().laneDebtForTask(props.v6?.task_id ?? '')
+  } catch {
+    // Mounted outside an active pinia (a bare component mount, no app): the
+    // card has no lane state to show — display-only, never a crash.
+    return 0
+  }
+})
 // 19D fix 5 (Important 4): the bounded retry CONTROL exists ONLY while the
 // card itself carries the pending-refresh state — the door the card's own
 // task names, no second authority and no new payload field; one
@@ -395,6 +407,7 @@ function retryV6Refresh(): void {
     <p data-testid="task-decision-v6-cycle" class="text-xs text-muted-foreground">{{ v6CycleLabel }}</p>
     <p v-if="v6Waiting" data-testid="task-decision-v6-waiting" class="text-xs text-muted-foreground">Waiting for you · open request {{ v6Waiting }}</p>
     <p v-if="v6RefreshPending" data-testid="task-decision-v6-refresh" role="status" class="text-xs text-muted-foreground">Refresh pending · retry below · the next durable event retries the authenticated read</p>
+    <p v-if="v6LaneDebt > 0" data-testid="task-decision-lane-debt" role="status" class="text-xs text-muted-foreground">lane settling debt {{ v6LaneDebt }} · the retry below re-arms it at the server</p>
     <button
       v-if="v6Retryable"
       type="button"

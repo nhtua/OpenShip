@@ -205,14 +205,18 @@ Two ledger facts complete the v6 surface:
 cd apps/api
 
 # credential-free API lane (the full-lane sweep; the PG lane is a separate
-# explicit command, never concurrent)
+# explicit command, never concurrent). The launcher takes ONLY
+# --explain/--full-lane/--shards; the deselections come from
+# PYTEST_ADDOPTS and the launcher's own shard plan.
 env -u TEST_POSTGRES_URL \
   PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' \
   uv run python scripts/run_selected_tests.py --full-lane
+cd ..
 
 # PG regression (owned schemas ONLY via tests/fixtures/planning_v2/pg_scope;
 # TEST_POSTGRES_URL + OPENSHIP_TEST_PLANNING_V2_POSTGRES come from the
 # owned unit env; NEVER CREATE/DROP a PG database from any test)
+cd apps/api
 OPENSHIP_TEST_PLANNING_V2_POSTGRES=1 uv run pytest -q -m postgres \
   --ignore=tests/integration/test_tool_admission_postgres.py \
   tests/integration/test_session_checkpoints_postgres.py \
@@ -222,21 +226,28 @@ OPENSHIP_TEST_PLANNING_V2_POSTGRES=1 uv run pytest -q -m postgres \
   tests/integration/test_planning_v2_migration_postgres.py \
   tests/integration/test_session_restore_postgres.py \
   tests/integration/test_v6_composed_worker_postgres.py
+cd ..
 ```
 
 ```bash
 cd apps/web
-pnpm test:run          # web unit floor this unit: 46 files, 501 tests
+pnpm test:run          # web floor: 46 files, 501 tests (this round: 504)
 pnpm typecheck
 pnpm build
+cd ..
 ```
 
-Alembic check (zero new revisions, head byte-identical):
+Alembic check (zero new revisions, head byte-identical; every verb below
+was run and verified this round — there is no `alembic diff` verb in this
+project's alembic, so the identity check is the git pathspec, which is a
+REPOSITORY-ROOT path):
 
 ```bash
 cd apps/api
-uv run alembic --config alembic.ini heads   # must print: planning047 (head)
-# zero new revisions + byte-identical head, since the last unit base:
+uv run alembic --config alembic.ini heads   # prints: planning047 (head)
+cd ..
+# zero new revisions + byte-identical head, since the last unit base
+# (run from the repository root; exits 0 = identical):
 git diff --exit-code a820c05 -- apps/api/alembic/versions
 ```
 
@@ -248,10 +259,14 @@ below). SEPARATELY recorded: an earlier sweep of this worktree counted
 existing in the tree at that sweep were never committed and are NOT in
 the committed tree — history kept, never smoothed. PG regression
 `52 passed / 1 failed` — the one failure is the preserved `plan_invalid`
-v6-inbox pin (owner 19E-PG); web `46 files / 503 tests, 0 failed`
-(floor 46/501; +5 unit pins +2 fix-round pins); `pnpm typecheck` and
-`pnpm build` green; Alembic head stays `planning047` with 47 revisions
-and no `alembic/versions` diff against the unit base.
+v6-inbox pin (owner 19E-PG); web `46 files / 504 tests, 0 failed`
+(floor 46/501; +5 unit pins +2 fix-round-1 pins +1 fix-round-2 pin);
+`pnpm typecheck` and `pnpm build` green; Alembic head stays `planning047`
+with 47 revisions and no `alembic/versions` diff against the unit base.
+Lint scopes stay SEPARATE: `uv run ruff check .` from `apps/api` is clean;
+the repository-root scan carries SEVEN PRE-EXISTING findings
+(`deploy/sandbox/profiles/standard/smoke.py`, `scripts/init_nats_nui_context.py`,
+`scripts/init_sandbox.py`) — the API product is clean, the root is NOT.
 
 **Sandbox preflight (this unit's verification):** credential-free, the
 sandbox journeys are DESELECTED from the lane and a credential-free

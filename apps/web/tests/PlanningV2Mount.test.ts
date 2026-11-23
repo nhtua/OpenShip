@@ -2035,4 +2035,155 @@ describe('PlanningV2Mount', () => {
     expect(wrapper.get('[data-testid="task-decision-result-grant"]').text()).toBe('Grant confirmed by this result')
     wrapper.unmount()
   })
+
+  // 19H fix 2 (R2): the RETAINED lane debt reaches the REAL mounted tree —
+  // the actual ChatView's TaskDecision card renders the store accessor's
+  // copy (DISPLAY-ONLY state: no new authority, no payload) and the card's
+  // own Retry-refresh control re-arms it on its real click path
+  // (retryV6Refresh → retryLaneRefresh). Component-level, complementary to
+  // the full Playwright browser leg, which stays OPEN (owner 19H follow-up).
+  it('the real v6 card shows retained lane debt and its retry click re-arms it', async () => {
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    const chat = useChatStore()
+    chat.messages = [
+      { id: 'ask', role: 'user', content: 'Chart the weather', conversation_id: 'c1', run_id: ORIGIN_RUN, created_at: '2026-11-01T00:00:00Z' },
+    ]
+    chat.runCards.set('c1', {
+      run_id: SUCCESSOR_RUN, status: 'waiting_input', started_at: null, ended_at: null, usage: null,
+      model: null, attempts: [], error_code: null, error_message: null,
+    } as never)
+    chat.foldSnapshotV2Surfaces(
+      'c1',
+      {
+        conversation_id: 'c1',
+        sequence: 9,
+        events: [],
+        session: null,
+        task_summaries: { [TASK_ID]: v6Summary() },
+        task_decisions: { [TASK_ID]: decisionBinding() },
+      },
+    )
+    const laneReport: import('@/types').PythonReportSummaryV2 = {
+      schema_version: 2,
+      report_id: '88888888-8888-8888-8888-888888888888',
+      operation_id: 'operation-1',
+      status: 'failed',
+      error_code: 'python_exception',
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified: false,
+      completion_observed: true,
+      exit_code: 2,
+    }
+    const hydratedOperation: import('@/types').ToolOperationSummary = {
+      id: 'operation-1',
+      run_id: SUCCESSOR_RUN,
+      conversation_id: 'c1',
+      logical_call_id: 'call-lane-1',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'a'.repeat(64),
+      status: 'failed',
+      error_code: 'python_exception',
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-12T09:00:00Z',
+      updated_at: '2026-11-12T09:00:00Z',
+      finished_at: '2026-11-12T10:00:00Z',
+    }
+
+    // The task's conversation LINKAGE and the card's retryable state come
+    // from the maintained machinery: a live task event names the open
+    // decision, and its rehydration burst ends UNCOVERED (the snapshot
+    // attests 9, below the requested 12) → decisionPendingRefresh on.
+    vi.mocked(runsApi).getSnapshot.mockResolvedValue({
+      data: {
+        conversation_id: 'c1',
+        sequence: 9,
+        events: [],
+        session: null,
+        task_summaries: { [TASK_ID]: v6Summary() },
+        task_decisions: { [TASK_ID]: decisionBinding() },
+      } as never,
+    } as never)
+    chat.processDurableEvent({
+      id: 'lane-continuation',
+      conversation_id: 'c1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 12,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: v6Summary() },
+      created_at: '2026-11-12T10:00:00Z',
+    } as never)
+    await vi.waitFor(
+      () => {
+        expect(useTaskProgressStore().cardsV2.get(TASK_ID)?.decisionPendingRefresh).toBe(true)
+        expect(wrapper.find('[data-testid="task-decision-v6-retry"]').exists()).toBe(true)
+      },
+      { timeout: wait },
+    )
+
+    // The lane: hydrate through the maintained read (report lands → the
+    // unattested-read authority), fold ONE outcome envelope whose settling
+    // burst FAILS — the debt is RETAINED, and the mounted card RENDERS it.
+    const servedLaneCalls: Array<Array<unknown>> = []
+    const laneEntries = [
+      { value: { items: [{ ...hydratedOperation, python_report: laneReport }], next_cursor: null } },
+      { error: new Error('settling read failed') },
+      { value: { items: [{ ...hydratedOperation, python_report: laneReport }], next_cursor: null } },
+    ]
+    const opsRead = vi.mocked(runsApi).getOperations
+    opsRead.mockImplementation(async (...args) => {
+      servedLaneCalls.push([...args])
+      const entry = laneEntries.shift() ?? {}
+      if (entry.error) throw entry.error
+      return { data: entry.value ?? { items: [], next_cursor: null } } as never
+    })
+    await chat.hydrateRunOperations('c1', SUCCESSOR_RUN)
+    chat.processDurableEvent({
+      id: 'lane-outcome',
+      conversation_id: 'c1',
+      run_id: SUCCESSOR_RUN,
+      sequence: 20,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: laneReport },
+      created_at: '2026-11-12T11:00:00Z',
+    } as never)
+    await vi.waitFor(
+      () => {
+        expect(chat.laneDebtForTask(TASK_ID)).toBe(1)
+        expect(wrapper.get('[data-testid="task-decision-lane-debt"]').text())
+          .toContain('lane settling debt 1')
+      },
+      { timeout: wait },
+    )
+
+    // The REAL click path: the card's Retry-refresh control re-arms the
+    // retained debt THROUGH retryLaneRefresh — the settling read lands, the
+    // debt clears, and the mounted display follows it down.
+    vi.mocked(runsApi).getSnapshot.mockResolvedValue({
+      data: {
+        conversation_id: 'c1',
+        sequence: 30,
+        events: [],
+        session: null,
+        task_summaries: { [TASK_ID]: v6Summary() },
+        task_decisions: { [TASK_ID]: decisionBinding() },
+      } as never,
+    } as never)
+    await wrapper.get('[data-testid="task-decision-v6-retry"]').trigger('click')
+    await vi.waitFor(
+      () => {
+        expect(wrapper.find('[data-testid="task-decision-lane-debt"]').exists()).toBe(false)
+        expect([...chat.unresolvedLaneRefresh()]).toEqual([])
+        expect(chat.toolOperationsByConversation.get('c1')!.get('operation-1')!.python_report)
+          .toEqual(laneReport)
+        expect(servedLaneCalls[servedLaneCalls.length - 1]).toEqual([SUCCESSOR_RUN])
+      },
+      { timeout: wait },
+    )
+    wrapper.unmount()
+  })
 })

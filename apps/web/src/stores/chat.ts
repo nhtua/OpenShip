@@ -1146,6 +1146,21 @@ export const useChatStore = defineStore('chat', () => {
     return new Set(laneWorkUnresolved.value)
   }
 
+  // 19H fix 2 (R2): DISPLAY-ONLY count of retained lane debt for the
+  // conversation a v6 task belongs to — the mounted card surface reads this
+  // copy; it is never consulted by any fold or door (no new authority, no
+  // consent semantics, no payload field).
+  function laneDebtForTask(taskId: string): number {
+    const debtConversation = v6TaskConversation.value.get(taskId)
+    if (!debtConversation) return 0
+    let unresolvedCount = 0
+    for (const retainedKey of laneWorkUnresolved.value) {
+      const separator = retainedKey.lastIndexOf('|')
+      if (separator > 0 && retainedKey.slice(0, separator) === debtConversation) unresolvedCount += 1
+    }
+    return unresolvedCount
+  }
+
   // 19H (19D residual A): the retained work is also RETRYABLE — retrying an
   // operation lane re-arms the bounded settling read (resuming from any
   // retained cursor) ONLY for lanes actually recorded unresolved. A later
@@ -1177,16 +1192,15 @@ export const useChatStore = defineStore('chat', () => {
     // cover; then the maintained rehydration (fetches stay bounded per burst).
     noteV6RequestedThrough(convId, card.sequence)
     void rehydrateV6FromSnapshot(convId, card.sequence, taskId)
-    // 19H (19D residual A): the same click also re-arms RETAINED outcome-lane
-    // work for this conversation — the retry control no longer leaves the
-    // settled-lane debt waiting on another durable event never arriving.
+    // 19H fix 2 (R2): the same click also re-arms RETAINED outcome-lane
+    // work for this conversation THROUGH the maintained lane door
+    // (retryLaneRefresh) — one authority for "re-arm the lane", so the
+    // mounted card control and the store-level retry cannot drift apart.
     for (const retainedKey of laneWorkUnresolved.value) {
       const separator = retainedKey.lastIndexOf('|')
       if (separator <= 0) continue
       if (retainedKey.slice(0, separator) !== convId) continue
-      const retainedOperation = retainedKey.slice(separator + 1)
-      const known = toolOperationsByConversation.value.get(convId)?.get(retainedOperation)
-      if (known) scheduleLaneRefresh(convId, retainedOperation, known.run_id)
+      void retryLaneRefresh(retainedKey.slice(separator + 1))
     }
   }
 
@@ -2229,6 +2243,7 @@ export const useChatStore = defineStore('chat', () => {
     // 19H (19D residual A): retained outcome-lane settling debt — observable
     // (display/evidence copy only) and re-armed through the SAME bounded door.
     unresolvedLaneRefresh,
+    laneDebtForTask,
     retryLaneRefresh,
     cancelRun,
     subscribeToEvents,
