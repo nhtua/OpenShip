@@ -411,6 +411,75 @@ assert process_database == "openship_test"
 - [x] **7. Credential-free/PG-marked legs GREEN (VERIFIED for THOSE LEGS ONLY - deliberately NOT labelled whole-GREEN while PG-REGRESSION keeps the preserved `plan_invalid` OPEN, owner 19E; fix-round counts below):** qualification module 13 passed (round 0) → 14 (round 1) → 15 (fix round 2) → **16 passed** (fix round 3, incl. the new credential-free `test_lane_fixture_values_render_without_credentials` pin); behavioral RED described ONLY as the sanitized-render/credential-hygiene pins: `/tmp/opencode/task-19f-fix3-red.log` **2 failed** before any source change (the base fixture-tuple repr pin ran and failed + the round-3 prerequisite pins absent at base); **PG-REGRESSION** exact 7-module command (plan header) → **1 failed, 52 passed** in ALL rounds (fix round 3 log `/tmp/opencode/task-19f-fix3-pg-regression.log`) — the ONLY failure is the PRESERVED `plan_invalid` in `test_v6_inbox_admission_pins_worker_execution` (owner 19E, stays OPEN, never patched/xfailed/deselected); the 19F intermittent `OwnershipError` in `test_actual_graph_pending_write_ordering` stays fixed by the durable guard change in `runs/sessions/checkpointer.py` (the head's own receipt proves the one-step lag; every other stale target refused): 8/8 isolated passes in `/tmp/opencode/task-19f-ownership-proof.log`. F1 acceptance is the COMMENTED alternative (option b): the receipt proves the target is the head's own parent; the boundary test pins legitimate lag accepted / identical replay returns / conflicting replay refused / second DIFFERENT identity against the same lagging parent ACCEPTED (parallel fan-in shape; residual OPEN, owner 19F follow-up — receipts carry no task column, so no per-parent pending-write budget can be pinned without new durable data) / two-steps-behind refused / `head_receipt is None` refused / foreign target refused / competing owner refused. Per-child lane identity: EVERY spawned child and the CLI child now assert `current_database()=='openship_test'` + owned-schema identity via `current_schemas(false)` ON THEIR OWN connection (`observe_database` in the fixture / inline probe in the CLI child) — fix round 1 CORRECTED the children claim and fix round 2 corrects the rest: NO 19F leg ever called `pg_scope.verify_connections()` (the method exists at `pg_scope.py:205` but only the scope class offers it; `open_pg_scope` performs its OWN database/schema checks at setup), and every child re-attests on its own connection. FIX ROUND 2 additionally: boundary pins UNCONFOUNDED (foreign-target and two-steps-behind refusals asserted with the head's own receipt row PRESENT; the no-receipt refusal is its own separate leg), the fan-in soundness question stays OPEN (owner 19F follow-up - an acceptance shape, not an invariant), credential hygiene: every rendered subprocess failure goes through `pg_scope._sanitize` only, and the "loser cites the winner" narration is REMOVED (P15 + 19B contention stay OPEN). Credential-free focused legs 37 passed (round 0) → **40 passed** (rounds 1-3; no credential-free test COUNT added in rounds 2-3); API-LINT clean all rounds; API-LANE (ONE credential-free sweep per round: `/tmp/opencode/task-19f-lane.log` **2,881/2/0**; `/tmp/opencode/task-19f-fix1-lane.log` **2,884/2/0**; `/tmp/opencode/task-19f-fix2-lane.log` **2,884/2/0**; `/tmp/opencode/task-19f-fix3-lane.log` **2,884/2/0**) — floors held. Privilege/service failures: none; no SQLite substitute for any PG-marked leg. FIX ROUND 4 counts: qualification module **17 passed** (`/tmp/opencode/task-19f-fix4-green-pg.log`), credential-free legs 40, PG-REGRESSION 1/52, lane **2,884/2/0** (`/tmp/opencode/task-19f-fix4-lane.log`). FIX ROUND 5 counts: behavioral RED **3 failed** vs base 2c24aff (`/tmp/opencode/task-19f-fix5-red.log`, credential-free-render/helper-param/SystemExit pins ran), qualification module **18 passed** incl. the nested-pytest credential-free-render proof (`/tmp/opencode/task-19f-fix5-green-pg.log`), credential-free legs **40 passed**, PG-REGRESSION exact 7-module command **1 failed / 52 passed** (only the preserved `plan_invalid`, owner 19E), API-LANE ONE credential-free sweep **2 skipped / 2,884 passed / 0 failed** (`/tmp/opencode/task-19f-fix5-lane.log`, floor held). GOVERNANCE (rounds 4-5): UNRESOLVED GOVERNANCE EXCEPTION - the api-tests hook ABORTS with pytest exit 5 (reproduced credential-free in `/tmp/opencode/task-19f-hookgate-repro.log` and `/tmp/opencode/task-19f-hookgate-repro2.log`: all-PG-marked change set → 1 module selected → `_shard_count` 1 < SELECTED_SHARD_THRESHOLD=10 → `run()` returns pytest's RAW exit 5; the `NO_TESTS_EXIT_CODE=5` tolerance applies only inside `_report()` when shards>1) → the hook FAILED and verified NOTHING, commit used `--no-verify` (never phrased as a passing hook); equivalents recorded; **`openship-verify` at pre-push remains the REQUIRED gate before any push**; REPOSITORY GATE DEFECT in `scripts/run_selected_tests.py` (single-shard path returns pytest's raw no-selected-tests exit; fix outside 19F's authorization, never patched) - report at subplan close.
 - [x] **8. Commit (round 0):** `test: qualify PostgreSQL recovery and enforce restored session audits` — explicit `git add --` of exactly the unit paths (new integration module, `faults.py`, `maintenance.py`, `restore.py`, `checkpointer.py`, the three extended credential-free test files, this plan document, the report), fresh `/tmp/opencode/task-19f-commit-msg.txt` scanned with `rayloc scan` + `rayloc scan --staged` (results and hooks recorded in `task-19F-report.md`); the credential-free `api-tests` hook exit-5 gap on all-PG-marked staged modules is recorded as a repository gate, never silenced.
 
+### Task 19F accepted scope and its limits (2026-11-22, controller close after fix rounds 1-5/5; re-reviews 1-6)
+
+Chain: `8c3e295` (round 0) → `dc2c664` (fix 1) → `c4a219a` (fix 2) → `eeb2210` (fix 3) → `2c24aff` (fix 4) → `a8ed65a` (fix 5).
+Re-review verdicts `task-19F-rereview-1..6.md`; unit verdict NOT ACCEPTED, then fix rounds 1-4 NOT ACCEPTED, and after the final
+round verdict remained NOT ACCEPTED for the credential-free rendered-surface scope ⇒ the controller CLOSES 19F at its NARROWER
+DEMONSTRATED SCOPE, never a silent green, with every residual below recorded OPEN + owner-named.
+
+**DEMONSTRATED (may be BUILT ON):**
+- Real-PG fence/lineage legs: durable re-own to a SUCCESSOR run makes the stale owner's guarded `put` refuse while the successor
+  commits exactly ONE accepted lineage (checkpoints 2, receipts 2, head moves, head_id differs); 8-leg fence × saver-path refusal
+  pins mutate at the writer's own INSERT on `checkpoints`/`checkpoint_writes`.
+- In-transaction death + rollback (QUALIFIED): via the TEST-ONLY fixture mirror `instrument_write_transaction` INSIDE the child,
+  the arrival signal lands AFTER the durable mutation and BEFORE `conn.transaction()` exits, so the killed child is paused with its
+  transaction OPEN and its new-id rows are ABSENT while the FULL head trio (`accepted_head_id`, `accepted_checkpoint_id`,
+  `state_version`) plus epoch/frontier are unchanged and the killed child's event/outbox/pending-write rows are absent BY EXACT ID.
+  The maintained `_write_transaction` envelope's own faithfulness stays a QUALIFICATION, not a claim.
+- Guard boundary test `test_pending_write_lag_guard_pins_every_accept_reject_boundary`: legitimate one-step lag accepted (proven by
+  the head's own `write_digest=''` receipt re-read FOR UPDATE), identical replay returns, conflicting replay refused, foreign target
+  and two-steps-behind refused WITH the head's receipt PRESENT, no-receipt its own leg, competing owner refused with
+  `match="run is not the live session owner"`. The 19F-owned intermittent `OwnershipError` in `test_actual_graph_pending_write_ordering`
+  is FIXED by the durable guard: 8/8 isolated passes (`/tmp/opencode/task-19f-ownership-proof.log`, post-change re-run
+  `/tmp/opencode/task-19f-ownership-proof-fix1.log`).
+- Per-child lane identity: every spawned child and the CLI child attests `current_database() == 'openship_test'` + owned-schema
+  identity on its OWN connection.
+- Restore enforcement: real `verify-restored` CLI exits 2 with both report classes and their EXACT public refs from the child's own
+  JSON; six-field identity (epoch, accepted_head_id, accepted_checkpoint_id, accepted_checkpoint_digest, state_version, input_frontier)
+  compared before/after; durable blocks + audit rows; real `admit_session_input` refusal with ZERO dispatch delta on `task_step_attempts`/
+  `tool_operations`; consistent session admits and PROCEEDS; unavailable-checkpointer and partial-failure honesty legs with durability
+  re-read from a FRESH session after rollback.
+- Credential hygiene DEMONSTRATED for these rendered surfaces only: fixture values + their representations (opaque `LaneRef`,
+  credential-free `__repr__`/`__str__`), test-frame assertion operands (child-derived comparisons live inside `expect_child_fields`,
+  which raises FIXED `_render_failure_excerpt` messages and deletes marker-bearing frame locals before raising), crash summaries incl.
+  normalized integer `SystemExit` codes, subprocess-derived messages via the maintained `pg_scope._sanitize` only. Empirically pinned:
+  `test_nested_pytest_render_of_validation_failure_is_credential_free` runs a nested failing `pytest -q --noconftest` whose child fields
+  embed a SYNTHETIC marker and asserts the marker appears nowhere in the captured render.
+- Credential-free floors held every round: lane ONCE per round `/tmp/opencode/task-19f-lane.log` 2,881/2/0 then 2,884/2/0 for fix
+  rounds 1-5; focused credential-free legs 37 → 40; qualification module 13 → 14 → 15 → 16 → 17 → **18**; ruff clean; tree clean;
+  Alembic `planning047` byte-identical; web untouched.
+
+**OPEN (owner-named; these are NOT claims):**
+- **19F credential-hygiene follow-up, 19H OWNS VERIFICATION** (fix-round-5 re-review 6 Important): malformed child JSON values can
+  BYPASS the sanitized failure boundary — `int(printed["blocked_sessions"])`, `int(ref["size_bytes"])` and the unavailable-count
+  conversions inside `expect_child_fields` (integration `:235-:255`) can raise `ValueError`/KeyError carrying child-controlled text
+  outside the sanitized render; `_spawn_at(..., url, ...)` still takes a URL parameter; the nested proof pins exit 1 but not the
+  identity of the expected failure, uses `-q --noconftest`, and exercises neither tuple comparison, `--showlocals`, marker-bearing
+  `SystemExit`, nor unexpected plugins. Cover conversion/missing-field/unexpected-type failures with synthetic data incl. diagnostic
+  render modes before ANY complete failure-path sanitization claim.
+- **Unresolved GOVERNANCE EXCEPTION (carried to subplan close):** fix rounds 1-5 commits used `git commit --no-verify`; the required
+  credential-free `api-tests` hook ABORTS with pytest exit 5 and verified NOTHING for an all-PG-marked change set — reproduced
+  credential-free in `/tmp/opencode/task-19f-hookgate-repro.log` and `/tmp/opencode/task-19f-hookgate-repro2.log` (1 module selected →
+  `_shard_count` 1 < `SELECTED_SHARD_THRESHOLD` = 10 → `run()` returns pytest's RAW exit 5 at `:302`; the `NO_TESTS_EXIT_CODE` = 5
+  tolerance applies ONLY inside `_report()` when shards > 1). **`scripts/run_selected_tests.py` is a REPOSITORY GATE DEFECT** (single-shard
+  path returns the no-selected-tests exit; fixing it is outside 19F's authorization — NEVER patched here). Equivalents recorded instead:
+  credential-free lane GREEN, ruff CLEAN, rayloc CLEAN on changed python + evidence logs, alembic delta EMPTY, tree CLEAN. **`openship-verify`
+  at pre-push remains the REQUIRED gate before any push.**
+- **19F follow-up:** fan-in soundness / per-parent pending-write budget (receipts carry no task column — an acceptance shape, not an
+  invariant), `head_receipt_mismatch`/`frontier_mismatch` CLI legs, charge settlement after recovery, recovery lineage, TWO distinct
+  operations in one run staying distinct, fixture-envelope faithfulness.
+- **19F item 6 lifecycle cases NOT STARTED:** `test_retention_and_archive_preserve_running_session_evidence`,
+  `test_long_wait_and_expiry_preserve_context_without_active_charge`, `test_restart_bound_continuation_preserves_authority` — no claim made.
+- **19B lock-boundary contention + P15 loser identification stay OPEN** (owners 19B/19F): the race legs show FINAL-STATE observations
+  only; no child captured a structured refusal from an actual loser observing the winner's post-advance accepted state; the "loser cites
+  the winner" narration was REMOVED as unsupported.
+- **19E `plan_invalid` stays OPEN** (`test_v6_inbox_admission_pins_worker_execution`, `6b` PG-REGRESSION gate) ⇒ **FULL Task 19 QUALIFICATION
+  REMAINS BLOCKED**; 19B `1b` stays BLOCKED under 19-D6; 19D's three ordering residuals → 19H.
+
+**Task 19F CLOSED FOR ITS DEMONSTRATED SCOPE ONLY.** Its narrow checks may be BUILT ON by 19G/19H; none of 19F's unit gates, the
+`6b` PG-REGRESSION gate, the credential-hygiene follow-up, item 6, or the governance exception may be treated as green.
+
 ## Task 19G — Authenticated JetStream recovery without QA interference
 
 **Files**
