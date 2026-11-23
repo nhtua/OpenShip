@@ -1590,24 +1590,35 @@ def test_restore_audit_partial_failure_keeps_discovered_blocks_committed(tmp_pat
                 artifact_store=seeded["store"],
                 checkpointer=_FirstLostThenOffline(),
             )
-        sessions = db.query(ConversationSession).filter(
-            ConversationSession.conversation_id == seeded["ids"]["conversation"]
-        ).all()
-        blocked = [s for s in sessions if s.status == "blocked"]
-        untouched = [s for s in sessions if s.status != "blocked"]
-        assert len(blocked) == 1, [s.status for s in sessions]
-        assert len(untouched) == 1, [s.status for s in sessions]
-        assert statuses_before.count("blocked") == 0, statuses_before
-        assert untouched[0].status in statuses_before, untouched[0].status
-        audits = db.query(SessionStageRecord).filter_by(session_id=blocked[0].id).all()
-        assert len(audits) == 1, len(audits)
-        assert audits[0].stage_key == RESTORE_SUSPENSION_STAGE_KEY
-        assert (
-            db.query(SessionStageRecord)
-            .filter_by(session_id=untouched[0].id)
-            .count()
-            == 0
-        )
+        # INDEPENDENT durability read: roll the failed audit session back (so
+        # any flushed-but-uncommitted INSERT would NOT survive), then re-open
+        # a FRESH session on the engine - the discovered block must still be
+        # durable there, exactly as committed block-by-block during the audit.
+        db.rollback()
+        fresh = sessionmaker(bind=db.bind)()
+        try:
+            sessions = fresh.query(ConversationSession).filter(
+                ConversationSession.conversation_id == seeded["ids"]["conversation"]
+            ).all()
+            blocked = [s for s in sessions if s.status == "blocked"]
+            untouched = [s for s in sessions if s.status != "blocked"]
+            assert len(blocked) == 1, [s.status for s in sessions]
+            assert len(untouched) == 1, [s.status for s in sessions]
+            assert statuses_before.count("blocked") == 0, statuses_before
+            assert untouched[0].status in statuses_before, untouched[0].status
+            audits = fresh.query(SessionStageRecord).filter_by(
+                session_id=blocked[0].id
+            ).all()
+            assert len(audits) == 1, len(audits)
+            assert audits[0].stage_key == RESTORE_SUSPENSION_STAGE_KEY
+            assert (
+                fresh.query(SessionStageRecord)
+                .filter_by(session_id=untouched[0].id)
+                .count()
+                == 0
+            )
+        finally:
+            fresh.close()
 
 
 def test_explicit_delete_removes_session_coherently(tmp_path):

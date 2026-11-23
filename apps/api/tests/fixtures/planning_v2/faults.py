@@ -75,13 +75,6 @@ class FaultBarrier:
     def release_boundary(self) -> None:
         self.release.set()
 
-    def close(self) -> None:
-        self.release.set()
-        for event in self._arrivals:
-            event.close()
-        self._arrivals.clear()
-        self.release.close()
-
 
 def instrument_write_transaction(saver, reached, release, *, pause_timeout: float = 120.0) -> None:
     """TEST-ONLY: pause a guarded write with its transaction OPEN and ACKED.
@@ -159,17 +152,28 @@ def child_environment(
     environment is restored EXACTLY on exit - including ``PYTHONPATH`` - so a
     fault leg can never contaminate a later test.
     """
-    saved = dict(os.environ)
-    os.environ[FAULT_LANE_URL_ENV] = url
+    touched: dict[str, str | None] = {}
+
+    def _put(name: str, value: str) -> None:
+        touched.setdefault(name, os.environ.get(name))
+        os.environ[name] = value
+
+    _put(FAULT_LANE_URL_ENV, url)
     if ids is not None:
-        os.environ[ids_env] = json.dumps(ids)
+        _put(ids_env, json.dumps(ids))
     if extra_env:
-        os.environ.update(extra_env)
+        for name, value in extra_env.items():
+            _put(name, value)
     try:
         yield
     finally:
-        os.environ.clear()
-        os.environ.update(saved)
+        # Restore ONLY the keys THIS scope changed - an unrelated concurrent
+        # env change is never clobbered by a full environ.clear() sweep.
+        for name, previous in touched.items():
+            if previous is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = previous
 
 
 def terminate_child(process, timeout: float = 30.0) -> int:
