@@ -4,7 +4,11 @@ The commit gate asks the mapper what the staged files can reach, then runs
 exactly that. When the mapper cannot see a dependency it runs the whole
 credential-free lane, and when a change is invisible to the test lanes it
 says so and runs nothing. Every run prints its decision, its reasons and the
-command it issued.
+command it issued. An empty credential-free run never passes: the mapper
+replaces a selection whose tests all demand credential lanes with guards or
+the whole lane, and a lane - one process or shards - that ran no test at all
+fails with its emptiness reported, instead of the old exit-5 exception that
+verified nothing or summed empty shards into a green lane.
 """
 
 from __future__ import annotations
@@ -157,7 +161,13 @@ def _summary_line(output: str) -> str:
 
 
 def _report(results: list[tuple[int, str]], seconds: float) -> int:
-    """One line per shard, then the summed lane. Any shard that failed fails the lane."""
+    """One line per shard, then the summed lane. Any shard that failed fails the lane.
+
+    A shard that ran nothing (pytest's exit 5) is harmless only while another
+    shard executed tests and every real exit succeeded: a lane whose shards all
+    ran nothing verified nothing, and it fails - the sharded shape of the
+    governance exception must not sum to a green total.
+    """
     totals: Counter[str] = Counter()
     codes = []
     for index, (code, output) in enumerate(results, 1):
@@ -179,7 +189,26 @@ def _report(results: list[tuple[int, str]], seconds: float) -> int:
     ]
     counts = f"{', '.join(parts)}, " if parts else "no tests ran, "
     print(f"lane total: {counts}in {seconds:.1f}s across {len(results)} shards")
+    if all(code == NO_TESTS_EXIT_CODE for code in codes):
+        print("every shard ran no test: the credential-free lane verified nothing")
+        return 1
     return 0 if all(code in (0, NO_TESTS_EXIT_CODE) for code in codes) else 1
+
+
+def _run_lane(command: list[str], runner: Callable[[list[str]], int]) -> int:
+    """Run one process and report an empty lane honestly.
+
+    pytest exits 5 when its selection ran no test. Handing that raw exit to the
+    commit hook was the governance exception: a non-zero gate that verified
+    nothing, which the fix rounds then had to bypass. Report the empty run and
+    fail as a normal lane failure instead; the selector no longer hands a
+    selection the lane can run nothing from, so this path is a backstop.
+    """
+    code = runner(command)
+    if code == NO_TESTS_EXIT_CODE:
+        print(f"credential-free lane ran no tests (pytest exit {NO_TESTS_EXIT_CODE}): nothing was verified")
+        return 1
+    return code
 
 
 #: The shard seam, derived from a caller-supplied runner: a test that fakes the
@@ -299,7 +328,7 @@ def run(
         # reasons and its exact command, and nothing executed. The commit hook and
         # the pre-push gate ask for the lane without this flag.
         return 0
-    return runner(command)
+    return _run_lane(command, runner)
 
 
 def main(argv: list[str]) -> int:

@@ -817,3 +817,168 @@ def test_a_sharded_request_from_inside_a_shard_is_refused(
     assert "already running inside a shard" in out
     assert shards.calls == []
     assert single.commands == []
+
+
+# The governance exception shape (recorded through Task 19F): staged modules
+# whose tests all require services. The credential-free lane collected nothing
+# from that selection - pytest's exit 5 aborted the hook without verifying one
+# test, and the sharded variant summed empty shards into a green lane. The map
+# and the report below are the repair: real tests for a service change, an
+# honest failure for a lane that ran none.
+GUARDED: dict[str, str] = {
+    "src/openship/runs/service.py": "VALUE = 1\n",
+    "tests/test_service_guard.py": (
+        "from src.openship.runs.service import VALUE\n\n\n"
+        "def test_guard_reads_service():\n    assert VALUE\n"
+    ),
+    "tests/integration/test_service_postgres.py": (
+        "import pytest\n\n"
+        "from src.openship.runs.service import VALUE\n\n"
+        "pytestmark = pytest.mark.postgres\n\n\n"
+        "def test_pg_reads_service():\n    assert VALUE\n"
+    ),
+    "tests/integration/test_service_unreachable_postgres.py": (
+        "import pytest\n\n"
+        "pytestmark = pytest.mark.postgres\n\n\n"
+        "def test_pg_alone():\n    assert True\n"
+    ),
+    "docs/x.md": "x\n",
+}
+
+
+@pytest.fixture
+def guarded_root(tmp_path: Path) -> Path:
+    """A service tree whose credential-free coverage is exactly one guard module."""
+    root = tmp_path / "guarded"
+    api = root / "apps" / "api"
+    for relative, body in GUARDED.items():
+        path = api / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    return root
+
+
+class RealShardRecorder:
+    """The shard seam that runs the real lane and records what it was asked to run."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def __call__(self, command: list[str], env: dict[str, str]) -> tuple[int, str]:
+        self.calls.append((command, env))
+        return launcher._run_and_capture(command, env)
+
+
+def test_service_only_selection_runs_credential_free_guard(
+    guarded_root: Path, capsys: pytest.CaptureResponse[str]
+) -> None:
+    """Staging a service runs the credential-free guards that import it, not the empty PG lane.
+
+    The selector used to answer a mixed closure with every importing module,
+    credential-free and service-gated alike: for a selection whose tests all
+    need services, the credential-free lane collected nothing and pytest exited
+    5 - the governance exception recorded across the Task 19 fix rounds. The
+    map names the guard modules of the same sources instead, and the executed
+    command and exit outcome are asserted, not only printed text.
+    """
+    api = guarded_root / "apps" / "api"
+
+    plan = testselect.map_files(["apps/api/src/openship/runs/service.py"], api_root=api)
+    recorder = Recorder()
+    code = launcher.run(
+        [],
+        repo_root=guarded_root,
+        changed=["apps/api/src/openship/runs/service.py"],
+        runner=recorder,
+        plan=plan,
+    )
+
+    assert code == 0
+    assert recorder.commands == [[*launcher.PYTEST_PREFIX, "tests/test_service_guard.py"]]
+
+    # The same rule on this tree: staging a real service module has to execute
+    # the credential-free tests of its guards. Executed counts come from the
+    # lane's own summed report over the real shard runs, and the shard commands
+    # must not name a service-gated module at all.
+    shards = RealShardRecorder()
+    guarded_code = launcher.run(
+        ["--shards", "4"],
+        repo_root=APPS_API.parents[1],
+        changed=["apps/api/src/openship/runs/inbox/admission.py"],
+        cpus=4,
+        shard_runner=shards,
+    )
+
+    assert guarded_code == 0
+    assert len(shards.calls) == 4
+    for command, _ in shards.calls:
+        assert not [argument for argument in command if argument.endswith("test_v6_composed_worker_postgres.py")]
+    out = capsys.readouterr().out
+    lane_total = next(line for line in out.splitlines() if line.startswith("lane total"))
+    executed = sum(
+        int(value)
+        for value, label in launcher._COUNTS.findall(lane_total)
+        if label not in ("deselected", "skipped")
+    )
+    assert executed > 0
+
+
+def test_all_empty_shards_fail(repo: Path, capsys: pytest.CaptureResponse[str]) -> None:
+    """A sharded lane where every shard ran nothing fails: it verified nothing.
+
+    The sharded shape of the governance exception: shards that exit 5 ("no
+    tests ran") summed to a green lane before. The exit outcome must change,
+    not only the printed report.
+    """
+    shards = ShardRecorder({index: (5, "no tests ran in 1.00s") for index in range(3)})
+
+    code = launcher.run(
+        ["--full-lane", "--shards", "3"],
+        repo_root=repo,
+        changed=["docs/x.md"],
+        runner=Recorder(),
+        plan=testselect.FullLane("the selection ran no credential-free tests"),
+        shard_runner=shards,
+        cpus=8,
+    )
+    out = capsys.readouterr().out
+
+    assert code != 0
+    assert "no tests ran" in out
+
+
+def test_one_empty_shard_with_real_passing_tests_succeeds(repo: Path) -> None:
+    """An empty shard is harmless only while another shard executed tests and all real exits succeeded."""
+    shards = ShardRecorder(
+        {
+            0: (0, "12 passed in 3.00s"),
+            1: (5, "no tests ran in 1.00s"),
+        }
+    )
+
+    code = launcher.run(
+        ["--full-lane", "--shards", "2"],
+        repo_root=repo,
+        changed=["docs/x.md"],
+        runner=Recorder(),
+        plan=testselect.FullLane("maps to no test module"),
+        shard_runner=shards,
+        cpus=8,
+    )
+
+    assert code == 0
+
+
+def test_markdown_only_skip_is_explicit(repo: Path, capsys: pytest.CaptureResponse[str]) -> None:
+    """Genuinely irrelevant prose still skips - and the Skip carries a reason."""
+    recorder = Recorder()
+    plan = testselect.map_files(["docs/x.md"], api_root=repo / "apps" / "api")
+    assert plan.kind == "skip"
+    assert plan.reason
+
+    code = launcher.run([], repo_root=repo, changed=["docs/x.md"], runner=recorder, plan=plan)
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert recorder.commands == []
+    assert plan.reason in out

@@ -151,6 +151,80 @@ IGNORED_PREFIXES: tuple[str, ...] = ("docs/", "deploy/", "poc/", "apps/web/", ".
 # Paths whose changes the import graph can follow.
 CODE_PREFIXES: tuple[str, ...] = ("apps/api/src/", "apps/api/tests/")
 
+# The markers the credential-free lane deselects. ``run_selected_tests.py`` owns
+# the lane expression (``LANE_MARKER_EXPRESSION``); these names are what tells
+# whether a selected test module can contribute any test that lane runs. A
+# selection whose tests all need services collects nothing: pytest exits 5, and
+# the gate must not call an empty run a pass.
+CREDENTIAL_MARKERS = frozenset({"postgres", "provider_live", "full_stack", "jetstream"})
+
+
+def _mark_names(node: ast.AST) -> set[str]:
+    """Names a mark expression can mention: ``pytest.mark.postgres`` -> ``postgres``."""
+    return {
+        *(item.attr for item in ast.walk(node) if isinstance(item, ast.Attribute)),
+        *(item.id for item in ast.walk(node) if isinstance(item, ast.Name)),
+    }
+
+
+def _credential_requiring_module(module: str, api_root: Path) -> bool:
+    """True when every test the module's file holds demands a credential lane.
+
+    A file that holds no test (support, harness or fixture module), or one that
+    does not parse, is not a credential-requiring test module: it contributes
+    no test to any lane either way, and it stays where today's selection puts
+    it. Only a module whose collected tests all carry - directly or through the
+    module's own ``pytestmark`` - a marker the credential-free lane deselects is
+    a module that lane can run nothing from.
+    """
+    path = api_root.joinpath(*module.split(".")).with_suffix(".py")
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return False
+    module_marks: set[str] = set()
+    for statement in tree.body:
+        names_pytestmark = (
+            isinstance(statement, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in statement.targets)
+        ) or (
+            isinstance(statement, ast.AnnAssign)
+            and isinstance(statement.target, ast.Name)
+            and statement.target.id == "pytestmark"
+        )
+        if names_pytestmark and statement.value is not None:
+            module_marks |= _mark_names(statement.value)
+    tests = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test")
+    ]
+    if not tests:
+        return False
+    lane_module_marks = module_marks & CREDENTIAL_MARKERS
+    return all(
+        lane_module_marks
+        or {name for decorator in node.decorator_list for name in _mark_names(decorator)} & CREDENTIAL_MARKERS
+        for node in tests
+    )
+
+
+def _sources_imported(module: str, api_root: Path, graph: dict[str, set[str]]) -> set[str]:
+    """The source modules whose import lists mention ``module``.
+
+    Import prefixes alone: the graph also carries the parent of an absolute
+    import, and a prefix that names no module file must not widen the guards -
+    only a real source module's own imports count as affected sources.
+    """
+    return {
+        name
+        for name, importers in graph.items()
+        if name.startswith("src.")
+        and module in importers
+        and (api_root / Path(*name.split("."))).with_suffix(".py").is_file()
+    }
+
 
 def _full_lane_reason(path: str) -> str | None:
     if path.endswith("conftest.py"):
@@ -220,6 +294,37 @@ def map_files(
         files |= selected
         label = _module_of(path) if path.startswith("apps/api/src/") else path
         reasons.extend((target, f"{label} -> {target}") for target in sorted(selected))
+
+    runnable = {path for path in files if not _credential_requiring_module(_module_of(path), api_root)}
+    if runnable != files:
+        # A module whose tests all demand credential lanes contributes no test
+        # to the credential-free lane: naming only such modules is what made the
+        # lane collect nothing and pytest exit 5 - the recorded governance
+        # exception, a gate that aborted or summed empty without verifying one
+        # test. Drop the modules the lane runs nothing from.
+        if runnable:
+            files = runnable
+            reasons = [(target, reason) for target, reason in reasons if target in files]
+        else:
+            # Nothing runnable was selected: name the credential-free guards of
+            # the same sources when the graph knows them.
+            guards: dict[str, str] = {}
+            for module in sorted(_module_of(path) for path in files):
+                for source in sorted(_sources_imported(module, api_root, graph)):
+                    for guard in tests_for_src(graph, source, api_root):
+                        if (
+                            guard not in guards
+                            and PurePosixPath(guard).name != "conftest.py"
+                            and not _credential_requiring_module(_module_of(guard), api_root)
+                        ):
+                            guards[guard] = f"{source} -> {guard}"
+            if not guards:
+                return FullLane(
+                    "no selected module holds a credential-free test and none is guarded: "
+                    + ", ".join(sorted(files))
+                )
+            files = set(guards)
+            reasons = [(guard, reason) for guard, reason in guards.items()]
 
     return Selected(tuple(sorted(files)), tuple(reasons))
 
