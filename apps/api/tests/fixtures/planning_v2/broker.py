@@ -2,41 +2,59 @@
 
 TEST scaffolding only: it exposes no production entry point. Contract:
 
-* ``open_broker_scope`` PROVISIONS ITS OWN lane broker per context: a fresh
-  jetstream store, a fresh ``nats.conf`` whose first line carries a per-run NONCE
-  (``# openship-lane-nonce=<token>``) and a per-context unique publish principal
-  ``lane_<random hex>`` with fresh random credentials ONLY this context holds
-  (0600 auth file; admin and every other principal keep INFO/SUBSCRIBE service
-  verbs and NO publish grant on any contract create/update topic). The conf is
-  not merely READ: this context wrote it and started the container from exactly
-  that file, so the boundary is BOUND to the connected server - read-only
-  observation ties them together (the connected URL is the generated container's
-  mapped port, and the account starts EMPTY in the generated store);
-* NONCE ATTESTATION: the scope refuses BEFORE connecting when the conf it attests
-  carries no nonce marker, when its nonce does not match the expected one, or
-  when the contract create/update API-request subjects reach anything other than
-  EXACTLY ONE publish principal. Only the attested single principal connects.
-  Credential-free: principal names, counts and the nonce MARKER only - never the
-  nonce token's value, never a password;
-* CREDENTIAL EXCLUSIVITY IS THE OWNERSHIP PROOF: only this context holds the
-  attested principal's credentials, so no other client on that server can create
-  a contract resource at all. The ``created`` stamp is therefore a teardown-window
-  SELECTOR (which recorded names to remove when a partial apply leaves work
-  behind), never creator identity;
+* CONSTRUCTION-BOUND SERVER: ``provision_lane_broker()`` is the ONLY lane-issuer
+  in this fixture. It GENERATES a fresh jetstream store, a fresh ``nats.conf``
+  whose first line carries a per-run NONCE (``# openship-lane-nonce=<token>``)
+  and a per-context unique publish principal ``lane_<random hex>`` with fresh
+  random credentials ONLY this context holds (0600 auth file; admin and every
+  other principal keep INFO/SUBSCRIBE service verbs and NO publish grant on any
+  contract create/update topic), ATTESTS that conf, then starts the container
+  from exactly that file and returns an OPAQUE handle carrying that provenance.
+  ``open_broker_scope`` takes NO caller-supplied server knobs: it accepts only
+  that fixture-issued handle, and any other server description - a bare url/
+  paths/nonce, a handle another context issued, a handle this context already
+  tore down - is refused as the named selected failure "no server bound to
+  this context" BEFORE any connect;
+* OWNERSHIP IS AN IMPLICATION CHAIN, not post-apply inference: a contract
+  resource is this context's ONLY when (a) this context CONSTRUCTED the server
+  (it generated the conf+credentials+store and launched THAT container), AND
+  (b) the read-only preflight proved the account EMPTY before the apply, AND
+  (c) the attested conf grants the contract create/update API-request subjects
+  to EXACTLY ONE publish principal whose credentials only this context holds -
+  so no other connection on that server can publish a contract create at all
+  (the non-publish refusal is pinned at the selection module as the SERVER's
+  credential-free authorization class). The ``created`` stamp is ONLY a
+  teardown-window SELECTOR (which RECORDED names to remove when a partial apply
+  leaves work behind), never creator identity;
+* NONCE attestation happens INSIDE fixed-message helpers (``_lane_assert_conf_attested``
+  and the handle's ``nonce_attests``): the nonce token is compared, never printed,
+  and NEVER an ``assert`` operand (pytest rewriting renders operands);
 * readiness runs THROUGH the maintained contract: ``stream_configs``,
-  ``consumer_configs`` and ``ensure_topology`` are used UNCHANGED, and the only
-  resources this context may clean up are ones it recorded as SUCCESSFULLY CREATED
-  behind a ``NotFoundError`` pre-read - the create-only rule, because
-  ``create_or_update`` is upsert-capable and an upsert of a pre-existing resource
-  claims nothing;
+  ``consumer_configs`` and ``ensure_topology`` are used UNCHANGED. An applied
+  report that is NOT ready (drift/missing entries) remains an EXPLICIT failure -
+  the scope never yields;
+* the ONLY resources cleanup may delete are RECORDED owned entries: the scope
+  main path records a contract create ONLY behind the construction chain above
+  (the test-side create sites additionally use the create-only rule - absence
+  pre-read + success + in-window stamp - because the create door is upsert-
+  capable; the MAIN path does not share that helper and its rule is the
+  construction chain instead - stated where the pin lives);
 * ``BrokerScope.close()`` runs cleanup EXACTLY ONCE, deletes owned consumers
   before their streams, and REFUSES (credential-free report, delete never
-  attempted) any stream delete whose re-read still shows an unrecorded consumer
+  attempted) any stream delete whose re-read shows an unrecorded consumer
   under it - a stream delete cascades over consumers this context does not own.
-  Cleanup is best effort: names it could not remove are REPORTED as possible
-  leaks, never claimed absent;
-* the scope's ``repr`` renders names and counts only - role credentials live in
-  the 0600 lane file (PATHS in, VALUES never), and nothing here logs a credential.
+  Cleanup is best effort over the CONTRACT NAME SET ONLY (streams outside the
+  contract are never read for teardown and never deleted): names it could not
+  remove are REPORTED as possible leaks, and even the cleanup READ failure is
+  REPORTED (``("cleanup-read-failed", names...)``) - never a silent empty
+  report, never a claim that nothing is stranded;
+* the lane HANDLE and the scope's ``repr`` render names, counts and the url
+  only - the auth map, the nonce and the paths are reachable via methods, never
+  stored in renderable dict fields (empirically pinned in the selection module:
+  a SYNTHETIC marker placed in the handle's private fields appears NOWHERE in a
+  nested failing pytest render), role credentials exist as in-memory locals at
+  connect sites and in the child lane env only, and nothing here logs a
+  credential.
 """
 
 from __future__ import annotations
@@ -114,6 +132,160 @@ class BrokerServerNotIsolated(RuntimeError):
     boundary is not bound to what it connects, so the scope refuses BEFORE
     connecting. Credential-free: principal names and counts only.
     """
+
+
+class LaneBrokerHandle:
+    """OPAQUE handle for one lane broker issued by this fixture (P1/P3).
+
+    pytest renders fixture values verbatim into failure reports, so the auth map,
+    the nonce and the paths are NEVER stored in renderable dict fields: they live
+    in private attributes reachable only through methods, and :meth:`__repr__`
+    renders url + principal NAME + hex only (all credential-free). The handle
+    carries this context's PROVENANCE: the ``_provisioned`` flag is set ONLY by
+    ``provision_lane_broker()`` - the call that GENERATED this conf+credentials+
+    store, ATTESTED the conf, and launched THAT container - so the lane-exclusive
+    boundary is bound BY CONSTRUCTION to the server this context started. A bare
+    url/paths/nonce description, a handle another context issued, or a handle
+    whose generation never ran the provision path can never open a scope: the
+    scope refuses it as "no server bound to this context" BEFORE any connect.
+    """
+
+    def __init__(
+        self,
+        *,
+        installation_id: uuid.UUID,
+        auth: dict[str, dict[str, str]],
+        nonce: str,
+        lane_principal: str,
+        hex_id: str,
+        lane_dir: Path,
+        store_dir: Path,
+        conf_path: Path,
+        auth_path: Path,
+        port: int,
+    ) -> None:
+        self._installation_id = installation_id
+        self._auth = auth
+        self._nonce = nonce
+        self._lane_principal = lane_principal
+        self._hex_id = hex_id
+        self._lane_dir = lane_dir
+        self._store_dir = store_dir
+        self._conf_path = conf_path
+        self._auth_path = auth_path
+        self._port = port
+        self._container: str | None = None
+        self._launched = False
+        self._provisioned = False
+        self._torn_down = False
+        self._leak_report: tuple[tuple[str, ...], ...] = ()
+
+    def __repr__(self) -> str:
+        return (
+            f"<LaneBrokerHandle url=nats://127.0.0.1:{self._port} "
+            f"principal={self._lane_principal} hex={self._hex_id}>"
+        )
+
+    __str__ = __repr__
+
+    def url(self) -> str:
+        """The bare local endpoint this handle's container maps to (credential-free)."""
+        return f"nats://127.0.0.1:{self._port}"
+
+    def port(self) -> int:
+        return self._port
+
+    def installation_id(self) -> uuid.UUID:
+        return self._installation_id
+
+    def principal_name(self) -> str:
+        """The single publish principal NAME this context generated (a name, not a secret)."""
+        return self._lane_principal
+
+    def hex_id(self) -> str:
+        return self._hex_id
+
+    def conf_path(self) -> Path:
+        return self._conf_path
+
+    def auth_path(self) -> Path:
+        return self._auth_path
+
+    def store_dir(self) -> Path:
+        return self._store_dir
+
+    def lane_dir(self) -> Path:
+        return self._lane_dir
+
+    def container_name(self) -> str | None:
+        return self._container
+
+    def conf_text(self) -> str:
+        return self._conf_path.read_text(encoding="utf-8")
+
+    def launched(self) -> bool:
+        return self._launched
+
+    def provisioned(self) -> bool:
+        return self._provisioned
+
+    def torn_down(self) -> bool:
+        return self._torn_down
+
+    def nonce_attests(self, conf_text: str) -> bool:
+        """True when ``conf_text`` carries THIS handle's own nonce marker.
+
+        Credential-free proof: a bool - the token is compared inside this method,
+        never an ``assert`` operand and never printed, so pytest rewriting can
+        render neither side of the comparison.
+        """
+        return _lane_nonce(conf_text) == self._nonce
+
+    def role_credentials(self, role: str) -> dict:
+        """IN-MEMORY copy of one role's map for a test's OWN connect site.
+
+        The disclosed residual narrowed by contract to NAMED surfaces only:
+        in-memory locals at connect sites (the caller passes the map straight to
+        ``nats.connect`` and never renders it) and the child lane env - never the
+        handle's ``repr``, never an exception message, never a report.
+        """
+        return dict(self._auth[role])
+
+    def leak_report(self) -> tuple[tuple[str, ...], ...]:
+        """Cleanup/leak report this context could not attach to a scope.
+
+        Credential-free: names and the ``cleanup-read-failed`` marker only.
+        """
+        return self._leak_report
+
+    def set_leak_report(self, report: tuple[tuple[str, ...], ...]) -> None:
+        self._leak_report = report
+
+    def teardown(self) -> None:
+        """Remove ONLY this context's container + store, EXACTLY ONCE.
+
+        The ``_torn_down`` guard is SHARED across every caller (the provision
+        failure path, the test's finally, and any repeated call): a second
+        teardown is a NO-OP, so the fixture can never stop/remove the same
+        container twice - and never anything else's.
+        """
+        if self._torn_down:
+            return
+        self._torn_down = True
+        if self._container is not None:
+            subprocess.run(
+                ["podman", "stop", "--time", "5", self._container],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                ["podman", "rm", self._container],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        shutil.rmtree(self._lane_dir, ignore_errors=True)
 
 
 def _lane_stream_names(installation_id) -> tuple[str, ...]:
@@ -412,13 +584,14 @@ def _generate_lane_broker(
     installation_id,
     extra_publishers: tuple[str, ...] = (),
     omit_create_for: str | None = None,
-) -> dict:
-    """Write THIS context's conf+auth (no server yet): nonce, fresh principal.
+) -> LaneBrokerHandle:
+    """Issue an UNLAUNCHED, UNPROVISIONED opaque handle: conf+auth+store only.
 
     Fresh store dir (0700), 0600 conf and auth files, a fresh nonce marker and a
     fresh lane principal with fresh random credentials. Nothing is printed. The
-    server is launched only AFTER the conf passes attestation, so a refusal
-    never starts or touches a broker. Credential-free. ``extra_publishers`` and
+    handle is NOT provisioned here, so it can never open a scope (P1): only
+    :func:`provision_lane_broker` attests the conf and launches the server to
+    issue a scope-eligible handle. Credential-free. ``extra_publishers`` and
     ``omit_create_for`` exist for the refusal/induced-failure pins: they inject a
     second full-grant principal or deny ONE contract stream's create grant.
     """
@@ -463,25 +636,22 @@ def _generate_lane_broker(
     config_file.chmod(0o600)
     auth_file.write_text(json.dumps(auth), encoding="utf-8")
     auth_file.chmod(0o600)
-    return {
-        "url": f"nats://127.0.0.1:{port}",
-        "auth_file": auth_file,
-        "conf_file": config_file,
-        "store_dir": store_dir,
-        "lane_dir": lane_dir,
-        "container": None,
-        "port": port,
-        "nonce": nonce,
-        "lane_principal": lane_principal,
-        "hex_id": hex_id,
-        "auth": auth,
-        "launched": False,
-    }
+    return LaneBrokerHandle(
+        installation_id=installation_id,
+        auth=auth,
+        nonce=nonce,
+        lane_principal=lane_principal,
+        hex_id=hex_id,
+        lane_dir=lane_dir,
+        store_dir=store_dir,
+        conf_path=config_file,
+        auth_path=auth_file,
+        port=port,
+    )
 
 
-def _launch_lane_broker(handle: dict) -> dict:
+def _launch_lane_broker(handle: LaneBrokerHandle) -> None:
     """Start ONLY this generated lane server, from the attested conf."""
-    port = handle["port"]
     container = f"{_LANE_CONTAINER_PREFIX}{secrets.token_hex(6)}"
     launched = subprocess.run(
         [
@@ -492,11 +662,11 @@ def _launch_lane_broker(handle: dict) -> dict:
             "--name",
             container,
             "--publish",
-            f"127.0.0.1:{port}:{_LANE_LISTEN_PORT}",
+            f"127.0.0.1:{handle.port()}:{_LANE_LISTEN_PORT}",
             "--volume",
-            f"{handle['conf_file']}:{_LANE_CONF_MOUNT}:ro",
+            f"{handle.conf_path()}:{_LANE_CONF_MOUNT}:ro",
             "--volume",
-            f"{handle['store_dir']}:{_LANE_STORE_MOUNT}",
+            f"{handle.store_dir()}:{_LANE_STORE_MOUNT}",
             _LANE_SERVER_IMAGE,
             "-c",
             _LANE_CONF_MOUNT,
@@ -510,29 +680,109 @@ def _launch_lane_broker(handle: dict) -> dict:
             f"lane broker launch failed (container {container!r}): this context cannot "
             "bind the lane-exclusive boundary to a server it started"
         )
-    handle["container"] = container
-    handle["port"] = port
-    handle["url"] = f"nats://127.0.0.1:{port}"
-    handle["launched"] = True
+    handle._container = container
+    handle._launched = True
+
+
+def _lane_assert_conf_attested(handle: LaneBrokerHandle, installation_id) -> str:
+    """FIXED credential-free attestation of the conf on the handle's own path.
+
+    Every comparison here (nonce presence/match, boundary shape, principal
+    identity) raises a FIXED credential-free MESSAGE: the nonce token, a password
+    and a conf body are NEVER an operand, an exception-message operand or a log
+    value on this path, so pytest rewriting cannot render them either. Reads the
+    conf from the handle's OWN path again, so a conf file swapped in after
+    provisioning cannot bind either. Credential-free: principal names and counts
+    only. Returns the attested conf text for boundary bookkeeping.
+    """
+    conf_file = handle.conf_path()
+    if not conf_file.is_file():
+        raise BrokerServerNotIsolated(
+            f"lane server config {conf_file.name!r} is missing: the lane boundary "
+            "cannot be attested, refused before connecting"
+        )
+    conf_text = conf_file.read_text(encoding="utf-8")
+    if not handle.nonce_attests(conf_text):
+        raise BrokerServerNotIsolated(
+            "nonce attestation mismatch: the conf on this handle's own path does not "
+            "carry the per-run nonce this context generated - a conf this context did "
+            "not generate cannot bind the boundary to the connected server "
+            "(credential-free: marker presence only, the token never appears)"
+        )
+    lane_principal, holders = _lane_publish_boundary(
+        conf_text, _contract_topic_subjects(installation_id)
+    )
+    if len(holders) != 1:
+        raise BrokerAccountNotIsolated(
+            f"the lane boundary is not established: {len(holders)} principals "
+            f"{sorted(holders)!r} can PUBLISH the contract create/update topics - the "
+            "lane conf must grant those topics to exactly one principal whose "
+            "credentials this context holds (credential-free: principal names only)"
+        )
+    if handle.principal_name() != lane_principal:
+        raise BrokerAccountNotIsolated(
+            f"the single contract-publish principal {lane_principal!r} is not the lane "
+            "principal this context generated: the scope must connect as the one "
+            "principal the attested conf grants the contract topics to"
+        )
+    return conf_text
+
+
+async def _wait_for_lane_server(handle: LaneBrokerHandle) -> None:
+    """Readiness probe (credential-free): retry until THIS server answers."""
+    entry = handle.role_credentials("lane")
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            client = await _lane_client(handle.url(), entry)
+        except (
+            nats.errors.ProtocolError,
+            nats.errors.NoServersError,
+            nats.errors.ConnectionDrainingError,
+            OSError,
+        ):
+            await asyncio.sleep(0.2)
+            continue
+        await client.close()
+        return
+    raise BrokerServerNotIsolated(
+        f"lane broker at {handle.url()!r} never answered: this context cannot bind "
+        "its boundary to a server it started"
+    )
+
+
+async def provision_lane_broker(
+    *,
+    installation_id,
+    extra_publishers: tuple[str, ...] = (),
+    omit_create_for: str | None = None,
+) -> LaneBrokerHandle:
+    """THE ONLY lane issuer: GENERATE -> attest -> launch -> readiness -> handle.
+
+    The chain is the construction basis for the lane-exclusive boundary: this
+    call writes the conf+auth+store (nonce + fresh single publish principal),
+    ATTESTS the conf BEFORE anything starts, then launches the container from
+    exactly that file and waits for readiness. EVERY failure between issue and
+    return - attestation, a launch failure, a readiness raise - tears down
+    exactly what this context already generated (container, store, conf/auth
+    dirs), so a refusal never leaves generated state behind (pin
+    ``test_launch_failure_tears_down_generated_state``). The returned handle is
+    the ONLY thing ``open_broker_scope`` accepts. Credential-free.
+    """
+    handle = _generate_lane_broker(
+        installation_id=installation_id,
+        extra_publishers=extra_publishers,
+        omit_create_for=omit_create_for,
+    )
+    try:
+        _lane_assert_conf_attested(handle, installation_id)
+        _launch_lane_broker(handle)
+        await _wait_for_lane_server(handle)
+    except BaseException:
+        handle.teardown()
+        raise
+    handle._provisioned = True
     return handle
-
-
-def _teardown_lane_broker(handle: dict) -> None:
-    """Remove ONLY this context's container and store; a dev broker stays."""
-    if handle.get("container") is not None:
-        subprocess.run(
-            ["podman", "stop", "--time", "5", handle["container"]],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run(
-            ["podman", "rm", handle["container"]],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-    shutil.rmtree(handle["lane_dir"], ignore_errors=True)
 
 
 def _credential_free_error_label(exc: BaseException) -> str:
@@ -568,28 +818,6 @@ async def _lane_client(url: str, entry: dict, error_cb=None):
     return client
 
 
-async def _wait_for_lane_server(url: str, entry: dict) -> None:
-    """Readiness probe (credential-free): retry until the server answers."""
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        try:
-            client = await _lane_client(url, entry)
-        except (
-            nats.errors.ProtocolError,
-            nats.errors.NoServersError,
-            nats.errors.ConnectionDrainingError,
-            OSError,
-        ):
-            await asyncio.sleep(0.2)
-            continue
-        await client.close()
-        return
-    raise BrokerServerNotIsolated(
-        f"lane broker at {url!r} never answered: this context cannot bind its "
-        "boundary to a server it started"
-    )
-
-
 async def _owned_cleanup(
     js, created: list[tuple[str, ...]], *, label: str
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -618,7 +846,11 @@ async def _owned_cleanup(
         try:
             residents = await _account_consumers(js, (stream,))
         except (NatsJSError, NatsError):
-            reported.append(f"{stream}?")
+            # READ failure honesty: the stream is NEVER assumed clean and never
+            # deleted on a guess - report the fixed credential-free marker PLUS
+            # the name at risk, so the leak report can never be silent.
+            reported.append("cleanup-read-failed")
+            reported.append(stream)
             continue
         unowned = [pair for pair in residents if pair not in owned_consumers]
         if unowned:
@@ -637,7 +869,12 @@ async def _owned_cleanup(
 
 
 class BrokerScope:
-    """One lane broker scope plus the credential-free cleanup report."""
+    """One lane broker scope plus the credential-free cleanup report.
+
+    ``__repr__`` (the REAL dunder, not a ``repr`` lookalike) renders names and
+    counts only: the lane handle it carries is itself opaque, and the auth map,
+    the nonce and the paths are reachable only via handle methods.
+    """
 
     def __init__(
         self,
@@ -646,34 +883,40 @@ class BrokerScope:
         installation_id,
         created: list[tuple[str, ...]],
         *,
-        auth_file: Path | None = None,
-        lane_handle: dict | None = None,
+        lane_handle: LaneBrokerHandle | None = None,
         refusals: list[str] | None = None,
     ):
         self.client = client
         self.js = js
         self.installation_id = installation_id
         self.created = created
-        self.auth_file = auth_file
         self.lane_handle = lane_handle
         self.refusals = list(refusals) if refusals is not None else []
         self.cleanup_report: tuple[tuple[str, ...], tuple[str, ...]] = ()
         self.cleanup_done = False
 
-    def repr(self) -> str:  # noqa: DEF001 - instance formatter
+    def __repr__(self) -> str:
         created = sorted(
             ("/".join(item) if len(item) > 1 else item[0]) for item in self.created
         )
         return f"<BrokerScope installation={self.installation_id.hex} created={created}>"
 
+    __str__ = __repr__
+
     async def close(self):
-        """Owned cleanup EXACTLY once; later calls are a no-op (M4)."""
+        """Owned cleanup EXACTLY once; later calls are a no-op (M4 + P1.4).
+
+        Cleanup deletes ONLY the recorded owned entries and reports what it
+        could not. It does NOT tear down the lane container: a refusal hands
+        the SAME server back to its caller, which may still inspect the account
+        it is proving things about, so the caller's finally owns teardown and
+        the handle's ``torn_down`` guard makes any repeat a NO-OP - each podman
+        verb still happens EXACTLY ONCE.
+        """
         if self.cleanup_done:
             return
         self.cleanup_done = True
         self.cleanup_report = await _owned_cleanup(self.js, self.created, label="scope")
-        if self.lane_handle is not None:
-            _teardown_lane_broker(self.lane_handle)
         try:
             await self.client.close()
         except NatsError:
@@ -685,20 +928,26 @@ async def _cleanup_after_mutated_apply(
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Best-effort teardown after a failure that FOLLOWED a mutating apply.
 
-    Credential exclusivity is what makes this sound: only this context holds the
-    attested single publish principal's credentials, so a contract resource that
-    exists on this server and whose ``created`` stamp falls inside this context's
-    apply window came from THIS context - the stamp is the teardown-window
-    SELECTOR, never an identity guess. Enumerates the account, deletes in-window
-    resources (consumers before their streams, with the cascade refusal) and
-    REPORTS what it could not remove; resources outside the window are never
-    touched. Credential-free: names and counts only.
+    Enumerates the CONTRACT NAME SET ONLY (``stream_configs``/``consumer_configs``
+    of THIS installation): a stream outside the contract was never this context's
+    to touch, so it is NEVER read for teardown and NEVER deleted - even one seeded
+    mid-run inside this window stays standing (pinned credential-free). Soundness
+    is the construction chain, not a time guess: this context CONSTRUCTED this
+    server (it generated the conf+credentials+store and launched THAT container),
+    the read-only preflight proved the account EMPTY before the apply, and the
+    attested conf grants the contract create subjects to exactly one publish
+    principal whose credentials only this context holds - so a CONTRACT-NAMED
+    resource that exists after the apply inside this context's window is this
+    context's create, and the ``created`` stamp is only the teardown-window
+    SELECTOR deciding which of those recorded names to remove. Deletes consumers
+    first (with the cascade refusal), then streams, and REPORTS everything it
+    could not remove. Credential-free: names and counts only.
     """
     now = datetime.now(UTC)
     in_window_streams: list[str] = []
     in_window_consumers: set[tuple[str, str]] = set()
     residents: dict[str, list[tuple[str, ...]]] = {}
-    for name in await _account_streams(js):
+    for name in _lane_stream_names(installation_id):
         try:
             info = await js.stream_info(name)
         except (NotFoundError, NatsJSError, NatsError):
@@ -751,14 +1000,18 @@ async def _cleanup_after_mutated_apply(
 async def _record_owned_create(
     js, kind: str, config, *, stream: str | None = None, window_start: datetime
 ) -> tuple[bool, tuple[str, ...] | None, str | None]:
-    """CREATE-ONLY ownership helper shared by the fixture and the tests (M3).
+    """CREATE-ONLY ownership record at the TESTS' own create sites (M3).
 
-    Records ONLY when: the immediately-preceding ``stream_info``/``consumer_info``
-    re-read raised ``NotFoundError`` (the target was absent, so the door's create
-    is a real create and not an upsert), the ``add_*`` call succeeded, and the
-    broker's own ``created`` stamp is inside this context's window. An upsert on
-    a pre-existing resource records NOTHING and says so credential-free.
-    Returns ``(ok, entry, reason)``.
+    The FIXTURE main apply path does NOT call this helper: its ownership rule is
+    the construction chain (this context CONSTRUCTED the server, the preflight
+    proved the account EMPTY, one exclusive publish principal) - stated above.
+    A test seeding its own resources has no construction chain behind the seed,
+    so IT records only what its own site proved created: the immediately-
+    preceding ``stream_info``/``consumer_info`` re-read raised ``NotFoundError``
+    (the target was absent, so the door's create is a real create and not an
+    upsert), the ``add_*`` call succeeded, and the broker's own ``created`` stamp
+    is inside this context's window. An upsert on a pre-existing resource records
+    NOTHING and says so credential-free. Returns ``(ok, entry, reason)``.
     """
     name = config.name
     try:
@@ -788,47 +1041,44 @@ async def _record_owned_create(
 async def open_broker_scope(
     *,
     installation_id,
-    expected_nonce: str | None = None,
-    server_url: str | None = None,
-    auth_file: Path | None = None,
-    conf_file: Path | None = None,
-    extra_publishers: tuple[str, ...] = (),
-    omit_create_for: str | None = None,
+    lane_handle: LaneBrokerHandle,
 ):
-    """Open one lane broker scope: provision, attest, preflight, then the contract.
+    """Open one lane scope on THIS context's provisioned lane server (P1).
 
-    Every check - auth file, server URL, NONCE ATTESTATION, lane-exclusive
-    boundary - runs BEFORE any connect and before any topology mutation. With no
-    explicit ``server_url``/``auth_file``/``conf_file`` this context generates its
-    OWN lane conf (fresh nonce, fresh single publish principal) and starts the
-    server only AFTER that conf is attested, so the boundary is bound to the
-    server it connects to.
+    There are NO caller-supplied server knobs: the ONLY accepted server
+    description is the opaque handle ISSUED BY ``provision_lane_broker()`` in
+    this fixture - the call that GENERATED this conf+credentials+store, ATTESTED
+    the conf, then launched THAT container. A bare url/auth/conf/nonce
+    description, a handle another context issued, one whose generation never
+    ran provision, or one this context already tore down is refused as the named
+    selected failure "no server bound to this context" BEFORE any connect. The
+    handle's provenance makes the lane-exclusive boundary bound BY CONSTRUCTION
+    to the connected server; the read-only preflight below then proves the
+    account EMPTY before the apply, closing the ownership implication chain
+    (construction AND EMPTY-before-apply AND credential exclusivity).
     """
-    handle = None
-    if server_url is None and auth_file is None and conf_file is None:
-        handle = _generate_lane_broker(
-            installation_id=installation_id,
-            extra_publishers=extra_publishers,
-            omit_create_for=omit_create_for,
+    if (
+        not isinstance(lane_handle, LaneBrokerHandle)
+        or not lane_handle.provisioned()
+        or not lane_handle.launched()
+        or lane_handle.torn_down()
+        or lane_handle.installation_id() != installation_id
+    ):
+        raise BrokerServerNotIsolated(
+            "no server is bound to this context: open_broker_scope accepts ONLY the "
+            "opaque lane handle issued by provision_lane_broker() in this fixture - "
+            "an external server description can never bind the lane-exclusive "
+            "boundary, and this context owns no cleanup on one"
         )
-        server_url, auth_file, conf_file = (
-            handle["url"] or "",
-            handle["auth_file"],
-            handle["conf_file"],
-        )
-        expected_nonce = handle["nonce"]
+    handle = lane_handle
 
-    path = Path(auth_file)
+    path = handle.auth_path()
     if not path.is_file():
-        if handle is not None:
-            _teardown_lane_broker(handle)
         raise BrokerAuthFileUnusable(
             f"lane auth file {path.name!r} is missing (paths only, never values)"
         )
     mode = path.stat().st_mode & 0o777
     if mode != 0o600:
-        if handle is not None:
-            _teardown_lane_broker(handle)
         raise BrokerAuthFileUnusable(
             f"lane auth file {path.name!r} must carry mode 0600 (found {mode:o})"
         )
@@ -836,14 +1086,13 @@ async def open_broker_scope(
     for role in (*_LANE_SERVICE_ROLES, "lane"):
         entry = auth.get(role)
         if not isinstance(entry, dict) or not {"user", "password"} <= set(entry):
-            if handle is not None:
-                _teardown_lane_broker(handle)
             raise BrokerAuthFileUnusable(
                 f"lane auth file {path.name!r} lacks the {role!r} role map"
             )
 
-    # SERVER isolation: a bare single local endpoint; embedded user:pass,
-    # paths, multiple hosts or a foreign host are refused BEFORE connecting.
+    # SERVER isolation: the handle's own generated endpoint, re-checked bare
+    # local BEFORE connecting (a tampered handle can't smuggle user:pass/paths).
+    server_url = handle.url()
     scheme, separator, rest = server_url.partition("://")
     if (
         separator != "://"
@@ -851,70 +1100,29 @@ async def open_broker_scope(
         or not rest
         or any(marker in rest for marker in ("@", ",", "/"))
     ):
-        if handle is not None:
-            _teardown_lane_broker(handle)
         raise BrokerServerNotIsolated(
             "the lane broker URL must be a bare local nats://127.0.0.1:<port> endpoint"
         )
     host, _, port = rest.partition(":")
     if host != "127.0.0.1" or not port.isdigit():
-        if handle is not None:
-            _teardown_lane_broker(handle)
         raise BrokerServerNotIsolated(
             "the lane broker must be served on 127.0.0.1 with a numeric port"
         )
 
-    # NONCE ATTESTATION + LANE-EXCLUSIVE BOUNDARY on the conf THIS context
-    # generated - the file is not merely read: the container was started from it,
-    # so the boundary is bound to the connected server. Credential-free:
-    # principal names, counts and the nonce MARKER, never the token value.
-    attested_conf = Path(conf_file)
-    if not attested_conf.is_file():
-        if handle is not None:
-            _teardown_lane_broker(handle)
-        raise BrokerServerNotIsolated(
-            f"lane server config {attested_conf.name!r} is missing: the lane boundary "
-            "cannot be attested, refused before connecting"
-        )
-    conf_text = attested_conf.read_text(encoding="utf-8")
-    nonce = _lane_nonce(conf_text)
-    if expected_nonce is None or nonce is None or nonce != expected_nonce:
-        if handle is not None:
-            _teardown_lane_broker(handle)
-        raise BrokerServerNotIsolated(
-            "the lane conf is not attested as this context's: the nonce marker is "
-            "absent or does not match the expected per-run nonce - a conf this "
-            "context did not generate cannot bind the boundary to the connected "
-            "server (credential-free: marker presence only)"
-        )
-    lane_principal, holders = _lane_publish_boundary(
-        conf_text, _contract_topic_subjects(installation_id)
-    )
-    if len(holders) != 1:
-        if handle is not None:
-            _teardown_lane_broker(handle)
-        raise BrokerAccountNotIsolated(
-            f"the lane boundary is not established: {len(holders)} principals "
-            f"{sorted(holders)!r} can PUBLISH the contract create/update topics - the "
-            "lane conf must grant those topics to exactly one principal whose "
-            "credentials this context holds (credential-free: principal names only)"
-        )
-    lane = auth["lane"]
-    if lane["user"] != lane_principal:
-        if handle is not None:
-            _teardown_lane_broker(handle)
-        raise BrokerAccountNotIsolated(
-            f"the single contract-publish principal {lane_principal!r} is not the lane "
-            "principal in the auth file: the scope must connect as the one principal "
-            "the attested conf grants the contract topics to"
-        )
+    # NONCE ATTESTATION + LANE-EXCLUSIVE BOUNDARY: the conf is re-read from the
+    # handle's OWN path here (a conf swapped in after provisioning is caught),
+    # and EVERY comparison raises a FIXED credential-free message inside
+    # ``_lane_assert_conf_attested`` - no nonce token, password or conf body is
+    # ever an operand, a message operand or a log value. Credential-free:
+    # principal names and counts only.
+    _lane_assert_conf_attested(handle, installation_id)
+
     refusals: list[str] = []
-    if handle is not None:
-        # the conf passed attestation, so THIS context may start its server
-        _launch_lane_broker(handle)
-        server_url = handle["url"]
-    await _wait_for_lane_server(server_url, lane)
-    client = await _lane_client(server_url, lane, error_cb=await _lane_refusal_callback(refusals))
+    client = await _lane_client(
+        handle.url(),
+        handle.role_credentials("lane"),
+        error_cb=await _lane_refusal_callback(refusals),
+    )
     js = client.jetstream(timeout=5)
     apply_started = None
     scope = None
@@ -977,6 +1185,23 @@ async def open_broker_scope(
         applied = await ensure_topology(
             apply=True, js=js, installation_id=installation_id
         )
+        if not applied.ready:
+            not_ready = [
+                item.name
+                for item in applied.streams
+                if item.status != "ready"
+            ]
+            not_ready += [
+                f"{item.stream}.{item.name}"
+                for item in applied.consumers
+                if item.status != "ready"
+            ]
+            raise BrokerAccountNotIsolated(
+                f"the applied report is not ready: entries {not_ready!r} came "
+                "back drift or missing from the apply - drift/missing topology "
+                "stays an EXPLICIT failure, the scope never yields a half-ready "
+                "account (credential-free: names only)"
+            )
         claimed_streams = {
             item.name for item in applied.streams if item.status == "ready"
         }
@@ -1001,6 +1226,12 @@ async def open_broker_scope(
                         "silently ignored (credential-free: names only)"
                     ) from None
                 continue  # a failed create BEFORE any ready claim: owns nothing
+            # OWNERSHIP = the construction chain (this context CONSTRUCTED the
+            # server, the preflight proved the account EMPTY before the apply,
+            # and only this context's single publish principal can create at all)
+            # - the in-window stamp and the EMPTY state below are CONSISTENCY
+            # checks plus the teardown-window SELECTOR, never an identity guess:
+            # a disagreement stays an EXPLICIT failure below, never a record.
             if (
                 _create_time_proof(info.created, apply_started, datetime.now(UTC))
                 and (info.state.messages or 0) == 0
@@ -1048,7 +1279,6 @@ async def open_broker_scope(
             js,
             installation_id,
             created,
-            auth_file=path,
             lane_handle=handle,
             refusals=refusals,
         )
@@ -1057,28 +1287,36 @@ async def open_broker_scope(
         finally:
             await scope.close()
     except BaseException:
-        # A failure AFTER the apply mutated the account tears down on a best-effort
-        # basis: only resources whose ``created`` stamp falls inside THIS context's
-        # apply window (credential exclusivity: only this context holds the attested
-        # principal's credentials, so an in-window create is this context's),
-        # consumers first with the cascade refusal, and REPORTS anything it could
-        # not remove - it never claims nothing is stranded. A refused preflight
-        # mutated NOTHING: it deletes nothing and leaves any foreign account exactly
-        # as found. cleanup_done guards the ONE pass (M4): a body exception raised
-        # after scope.close() already ran never re-triggers this teardown.
+        # A failure AFTER the apply mutated the account runs cleanup on a best-effort
+        # basis over the CONTRACT NAME SET ONLY (construction chain: this context
+        # owns the server and proved the account EMPTY before the apply, so an
+        # in-window CONTRACT-NAMED resource is its create; streams outside the
+        # contract are never read and never deleted), consumers first with the
+        # cascade refusal, and REPORTS anything it could not remove - even the
+        # cleanup READ failure is REPORTED credential-free
+        # ("cleanup-read-failed" + the contract names at risk), NEVER a silent
+        # empty report and never a claim that nothing is stranded. A refused
+        # preflight mutated NOTHING: it deletes nothing and leaves any foreign
+        # account exactly as found. cleanup_done guards the ONE cleanup pass
+        # (M4/P1.4): a body exception raised after scope.close() already ran
+        # never re-triggers the cleanup pass, and the handle's own torn_down
+        # guard makes the container teardown EXACTLY ONCE across every caller
+        # (provision failure path, a test's finally, repeated calls). The
+        # outer path itself never tears down: a refusal - preflight or post-apply
+        # - hands the SAME server back to its caller, which may still inspect
+        # the account it is proving things about (the foreign account stays
+        # exactly as found); the caller's finally performs the one teardown.
         if apply_started is not None and not (scope is not None and scope.cleanup_done):
             try:
                 report = await _cleanup_after_mutated_apply(
                     js, installation_id, apply_started, "apply"
                 )
             except (NatsJSError, NatsError):
-                report = ((), ())
+                report = ((), ("cleanup-read-failed", *sorted(set(_lane_stream_names(installation_id)))))
             if scope is not None:
                 scope.cleanup_report = report
-            elif handle is not None:
-                handle["leak_report"] = report
-        if handle is not None:
-            _teardown_lane_broker(handle)
+            else:
+                handle.set_leak_report(report)
         try:
             await client.close()
         except NatsError:
@@ -1086,22 +1324,25 @@ async def open_broker_scope(
         raise
 
 
-#: Public step the selection module uses to provision a lane broker BEFORE
-#: opening a scope on it (a test must seed the account first). The server is
-#: launched here, but attestation still happens inside ``open_broker_scope``
-#: BEFORE the connect, so a bad conf never reaches a server. Credential-free.
-launch_lane_broker = _launch_lane_broker
-teardown_lane_broker = _teardown_lane_broker
+#: Public steps the test modules use: ``provision_lane_broker`` is the ONLY
+#: lane issuer (generate -> attest -> launch -> readiness, with a teardown of
+#: exactly what generation produced on any failure before it yields), and teardown
+#: is GUARDED so the container is torn down EXACTLY ONCE across ``BrokerScope.close()``
+#: and a test's own finally (a second call is a NO-OP). A refused scope - preflight
+#: or post-apply - never tears down on its own: it hands the same server back to
+#: its caller. Credential-free; a dev broker is never touched.
+teardown_lane_broker = LaneBrokerHandle.teardown
 
 
-def lane_role_credentials(handle: dict, role: str) -> dict:
+def lane_role_credentials(handle: LaneBrokerHandle, role: str) -> dict:
     """Role map for a test's OWN setup/reading connection (credential-free).
 
     ``lane`` is the single contract-publish principal the conf attests; every
     other role keeps service verbs only, so a non-publish role is how the
-    boundary pins attempt a create that the SERVER must refuse.
+    boundary pins attempt a create that the SERVER must refuse. The map is an
+    IN-MEMORY local at the connect site - never rendered, never reported.
     """
-    return handle["auth"][role]
+    return handle.role_credentials(role)
 
 
 async def owned_create_stream(js, config, *, window_start: datetime):

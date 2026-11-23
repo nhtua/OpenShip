@@ -18,13 +18,14 @@ exceed committed effects, so redelivery is OBSERVED at the broker and never
 re-funded; an obsolete dispatch generation is acked without acquiring the
 current run; a publish/commit/ack crash leaves exactly ONE committed effect and
 ONE admission proof, and the restarted delivery's decision is DEFERRED by the
-still-live lease and its ack is accepted once - the test acks the fetched broker
-copy MANUALLY, so lease-expiry recovery and the maintained ack path are NOT
-demonstrated here; a lost final-answer notice is republished once under the same
-identity; and a durable wait parks and releases its lease while its grant-bearing
-successor command is observed claimable once through the DIRECT ``claim_run``
-door, the broker copy fetched once and left UNACKED, with the grant/allowance/
-charge dimensions of the task ledger unchanged.
+still-live lease - the test acks the fetched broker copy MANUALLY through the
+subscription door (re-ack rejection is not observed at that door), so ack-once
+honour, lease-expiry recovery and the maintained ack path are NOT demonstrated
+here; a lost final-answer notice is republished once under the same identity; and
+a durable wait parks and releases its lease while its grant-bearing successor
+command is observed claimable once through the DIRECT ``claim_run`` door, the
+broker copy fetched once and left UNACKED, with the grant/allowance/charge
+dimensions of the task ledger unchanged.
 
 The v6 planner's own graph execution is NOT claimed here: the recorded 19E gate
 (``verify_step_v6`` refusing ``plan_invalid`` on the maintained save door's plan
@@ -178,20 +179,16 @@ async def lane_broker(planning_pg):
     this container and its store. Request subscriptions live on the test's own
     loop, so the broker is opened per test.
     """
-    handle = broker_module._generate_lane_broker(installation_id=_installation_id())
-    broker_module._launch_lane_broker(handle)
+    handle = await broker_module.provision_lane_broker(
+        installation_id=_installation_id()
+    )
     try:
         async with open_broker_scope(
-            installation_id=_installation_id(),
-            expected_nonce=handle["nonce"],
-            server_url=handle["url"],
-            auth_file=handle["auth_file"],
-            conf_file=handle["conf_file"],
+            installation_id=_installation_id(), lane_handle=handle
         ) as scope:
-            scope.lane_handle = handle
             yield scope
     finally:
-        broker_module._teardown_lane_broker(handle)
+        broker_module.teardown_lane_broker(handle)
 
 
 def _planning_lane(sessions, *, dispatch_generation: int = 1, task_fence: int = 0) -> dict:
@@ -412,7 +409,7 @@ async def _lane_client(scope):
     handle = scope.lane_handle
     auth = broker_module.lane_role_credentials(handle, "runtime")
     return await nats.connect(
-        handle["url"],
+        handle.url(),
         user=auth["user"],
         password=auth["password"],  # rayloc:ignore
         name="openship-planning-v2-runtime",
@@ -648,8 +645,8 @@ async def test_publish_commit_and_ack_crashes_converge(
     """A publish that lands, a commit that survives and an ack that never
     arrives leave ONE committed effect and ONE admission proof standing: the
     restarted delivery's decision is DEFERRED by the still-live lease
-    (``claim_deferred``) and the ack of that deferred decision is accepted
-    once - the test acks the fetched broker copy MANUALLY.
+    (``claim_deferred``) and the test acks that fetched copy MANUALLY through
+    the subscription door - re-ack rejection at that door is NOT observed here.
 
     Observed at the maintained doors under a fixture-driven worker: the test
     itself acquires via ``prepare_run_delivery``, commits through the
@@ -657,8 +654,9 @@ async def test_publish_commit_and_ack_crashes_converge(
     crash - maintained ``Worker.process_job`` scheduling is not exercised here
     (recorded OPEN below). The restarted delivery then settles WITHOUT
     duplication: its decision is deferred by the still-live lease
-    (``claim_deferred``) and the ack of that deferred decision is accepted
-    once. Lease-EXPIRY recovery (the lease expiring and a fresh take
+    (``claim_deferred``) and the fetched copy is acked once through the
+    subscription door (a second acknowledge against that door is NOT
+    exercised). Lease-EXPIRY recovery (the lease expiring and a fresh take
     after the crash) is NOT exercised here: OPEN, owner 19G.
     """
     sessions = planning_pg.sessions
