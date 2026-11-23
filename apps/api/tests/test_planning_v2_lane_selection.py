@@ -25,26 +25,39 @@ one scope cannot disturb the other's survivors.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import uuid
 from contextlib import ExitStack
 from pathlib import Path
 
+import nats
 import psycopg
 import pytest
 from langgraph.checkpoint.postgres import PostgresSaver
+from nats.errors import Error as NatsError
+from nats.js import JetStreamContext
+from nats.js.api import DiscardPolicy, RetentionPolicy, StorageType, StreamConfig
+from nats.js.errors import NotFoundError
 from sqlalchemy import create_engine, text
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.engine import make_url
 
+from src.openship.messaging.topology import ensure_topology, stream_configs
 from src.openship.providers.contracts import RunLimits, RunModelConfig
 from src.openship.providers.control import InvocationControl
 from src.openship.providers.errors import ProviderError
 from src.openship.providers.runner import run_model_turn
 from src.openship.runs.checkpoints import setup_checkpointer
 from tests.fixtures.planning_v2 import pg_scope as pg_scope_module
+from tests.fixtures.planning_v2.broker import (
+    BrokerAccountNotIsolated,
+    BrokerAuthFileUnusable,
+    open_broker_scope,
+)
 from tests.fixtures.planning_v2.model_transport import (
     StrictScriptTransport,
     install_static_model,
@@ -348,6 +361,270 @@ def test_pg_scope_repr_hides_credentials():
     shown = repr(scope)
     for secret in ("SENTINEL-USER", "SENTINEL-PASS", "postgresql://", "@"):
         assert secret not in shown
+
+
+# --- Task 19G: broker preflight/ownership isolation -------------------------
+# The two broker-effect cases skip unless a lane-owned authenticated broker is
+# supplied through ``TEST_NATS_URL``/``TEST_NATS_AUTH_FILE`` (the same lane-gate
+# shape as ``test_messaging_relay.py``): they run against the REAL account. The
+# auth-file case is credential-free: its guard must refuse BEFORE any connect,
+# so no broker is needed. The core plan assertions name the untouched foreign
+# account state explicitly:
+#   assert foreign_topology_mutations == []
+#   assert foreign_resources_after == foreign_resources_before
+
+BROKER_URL_ENV = "TEST_NATS_URL"
+BROKER_AUTH_FILE_ENV = "TEST_NATS_AUTH_FILE"
+BROKER_INSTALLATION_ENV = "TEST_NATS_INSTALLATION_ID"
+FOREIGN_STREAM = "OS_FOREIGN_QA"
+#: Credential-free sentinel installation: only its hex appears in the FOREIGN
+#: stream's subjects, proving the account belongs to a DIFFERENT installation
+#: - the contract stream NAMES are fixed within an account, so different
+#: installation SUBJECTS alone never establish isolation.
+FOREIGN_INSTALLATION = uuid.UUID("00000000-0000-0000-0000-000000006b00")
+
+
+def _broker_lane_env() -> tuple[str, Path]:
+    url = os.environ.get(BROKER_URL_ENV)
+    auth_file = os.environ.get(BROKER_AUTH_FILE_ENV)
+    if not url or not auth_file:
+        pytest.skip(
+            "the JetStream planning-v2 lane requires TEST_NATS_URL and "
+            "TEST_NATS_AUTH_FILE for its broker-effect cases"
+        )
+    return url, Path(auth_file)
+
+
+def _lane_installation_id() -> uuid.UUID:
+    configured = os.environ.get(BROKER_INSTALLATION_ENV)
+    if not configured:
+        pytest.skip("TEST_NATS_INSTALLATION_ID names the lane's installation")
+    return uuid.UUID(configured)
+
+
+def _foreign_stream_config() -> StreamConfig:
+    namespace = f"openship.{FOREIGN_INSTALLATION.hex}.v1"
+    return StreamConfig(
+        name=FOREIGN_STREAM,
+        subjects=[f"{namespace}.command.run.execute"],
+        retention=RetentionPolicy.WORK_QUEUE,
+        max_bytes=1024 * 1024,
+        max_age=0.0,
+        discard=DiscardPolicy.NEW,
+        storage=StorageType.FILE,
+        num_replicas=1,
+        max_msg_size=16 * 1024,
+        duplicate_window=120.0,
+    )
+
+
+async def _account_resources(js) -> tuple:
+    """Credential-free fingerprint of EVERY resource on the account.
+
+    Names, subjects and consumer filters only: a broker config carries no
+    credential, and this fingerprint is what the untouched-account assertion
+    compares.
+    """
+    items = []
+    for info in await js.streams_info():
+        consumers = [
+            (item.name, str(item.config.filter_subject or ""))
+            for item in await js.consumers_info(info.config.name)
+        ]
+        items.append(
+            (
+                str(info.config.name),
+                tuple(sorted(info.config.subjects or ())),
+                tuple(sorted(consumers)),
+            )
+        )
+    return tuple(sorted(items))
+
+
+def _record_mutation_spies(monkeypatch, calls: list) -> None:
+    """Recording wrappers over the JetStream mutation verbs (delegating).
+
+    A preflight refusal must leave this list EMPTY: these are the only
+    account-mutating verbs the maintained contract uses (plus the topology's
+    atomic create door).
+    """
+
+    def wrap(method_name: str) -> None:
+        original = getattr(JetStreamContext, method_name)
+
+        async def spy(self, *args, **kwargs):
+            calls.append(f"js.{method_name}")
+            return await original(self, *args, **kwargs)
+
+        monkeypatch.setattr(JetStreamContext, method_name, spy)
+
+    for method_name in (
+        "add_stream",
+        "update_stream",
+        "delete_stream",
+        "add_consumer",
+        "delete_consumer",
+        "pause_consumer",
+        "resume_consumer",
+        "purge_stream",
+    ):
+        wrap(method_name)
+
+    from src.openship.messaging.topology import _create_consumer_only
+
+    original = _create_consumer_only
+
+    async def spy_create(js, stream, config):
+        calls.append("topology.create_consumer")
+        return await original(js, stream, config)
+
+    monkeypatch.setattr(
+        "src.openship.messaging.topology._create_consumer_only", spy_create
+    )
+
+
+@pytest.mark.asyncio
+async def test_foreign_broker_topology_refuses_before_mutation(tmp_path, monkeypatch):
+    """A foreign account is refused BEFORE any topology mutation, on the broker.
+
+    The account carries one FOREIGN stream - another installation's subjects
+    under the FIXED contract-adjacent namespace. ``open_broker_scope`` must
+    refuse with no mutation verb fired and the foreign resources exactly where
+    they were::
+
+        assert foreign_topology_mutations == []
+        assert foreign_resources_after == foreign_resources_before
+    """
+    url, auth_file = _broker_lane_env()
+    installation_id = _lane_installation_id()
+    mutations: list = []
+    _record_mutation_spies(monkeypatch, mutations)
+    auth = json.loads(auth_file.read_text(encoding="utf-8"))
+    setup_client = await nats.connect(
+        url,
+        user=auth["admin"]["user"],
+        password=auth["admin"]["password"],  # rayloc:ignore
+        name="openship-19g-foreign-setup",
+        connect_timeout=2,
+    )
+    js = setup_client.jetstream(timeout=5)
+    try:
+        await js.add_stream(config=_foreign_stream_config())
+        foreign_resources_before = await _account_resources(js)
+        mutations_before_open = len(mutations)  # the SETUP verb is not the open's
+        with pytest.raises(BrokerAccountNotIsolated):
+            async with open_broker_scope(
+                server_url=url,
+                auth_file=auth_file,
+                installation_id=installation_id,
+            ):
+                pass
+        foreign_resources_after = await _account_resources(js)
+        foreign_topology_mutations = mutations[mutations_before_open:]
+        assert foreign_topology_mutations == [], (
+            "the refusal fired no topology verb: it happened BEFORE any "
+            "topology mutation"
+        )
+        assert foreign_resources_after == foreign_resources_before, (
+            "the foreign account is unchanged across the refusal"
+        )
+        assert FOREIGN_STREAM in {
+            name for name, _subjects, _consumers in foreign_resources_after
+        }
+    finally:
+        try:
+            await js.delete_stream(FOREIGN_STREAM)
+        except (NotFoundError, NatsError):
+            pass
+        await setup_client.close()
+
+
+@pytest.mark.asyncio
+async def test_broker_cleanup_keeps_unowned_resources(tmp_path):
+    """Cleanup deletes ONLY what this context created - never a name match.
+
+    A direct ``ensure_topology`` apply OUTSIDE any scope pre-occupies the
+    account for this installation. A scope opened there must create nothing
+    new, and its cleanup must leave every pre-existing resource standing.
+    """
+    url, auth_file = _broker_lane_env()
+    installation_id = _lane_installation_id()
+    auth = json.loads(auth_file.read_text(encoding="utf-8"))
+    setup_client = await nats.connect(
+        url,
+        user=auth["admin"]["user"],
+        password=auth["admin"]["password"],  # rayloc:ignore
+        name="openship-19g-unowned-setup",
+        connect_timeout=2,
+    )
+    js = setup_client.jetstream(timeout=5)
+    try:
+        occupied = await ensure_topology(
+            apply=True, js=js, installation_id=installation_id
+        )
+        assert occupied.ready
+        unowned_before = await _account_resources(js)
+        async with open_broker_scope(
+            server_url=url,
+            auth_file=auth_file,
+            installation_id=installation_id,
+        ):
+            pass
+        unowned_after = await _account_resources(js)
+        assert unowned_after == unowned_before, (
+            "cleanup may only delete what THIS context recorded creating"
+        )
+    finally:
+        # this test created the contract resources itself: it owns that cleanup
+        for config in stream_configs(installation_id):
+            try:
+                await js.delete_stream(config.name)
+            except (NotFoundError, NatsError):
+                pass
+        await setup_client.close()
+
+
+def test_selected_broker_missing_or_insecure_auth_fails(tmp_path, monkeypatch):
+    """The selected broker refuses a missing or non-0600 auth file, before any
+    connection: the connect spy records NOTHING, so credential resolution and
+    account access can never precede the guard. Credential-free."""
+    connects: list = []
+
+    async def spy_connect(*args, **kwargs):
+        connects.append("connect")
+        raise nats.errors.ClientError("spy connect must never run")
+
+    monkeypatch.setattr(nats, "connect", spy_connect)
+    sentinel_url = "nats://127.0.0.1:1"
+    sentinel_installation = uuid.UUID("00000000-0000-0000-0000-000000006b01")
+
+    async def _attempt(auth_file: Path) -> None:
+        async with open_broker_scope(
+            server_url=sentinel_url,
+            auth_file=auth_file,
+            installation_id=sentinel_installation,
+        ):
+            pass
+
+    missing = tmp_path / "no-such-auth.json"
+    with pytest.raises(BrokerAuthFileUnusable) as refused:
+        asyncio.run(_attempt(missing))
+    insecure = tmp_path / "insecure-auth.json"
+    insecure.write_text(
+        json.dumps(
+            {"admin": {"user": "sentinel-user", "password": "sentinel-pass"}}
+        ),
+        encoding="utf-8",
+    )
+    insecure.chmod(0o644)
+    with pytest.raises(BrokerAuthFileUnusable) as refused_insecure:
+        asyncio.run(_attempt(insecure))
+    assert connects == [], "the guard refused BEFORE any connection attempt"
+    for refused_case in (refused, refused_insecure):
+        message = str(refused_case.value)
+        assert "sentinel-user" not in message and "sentinel-pass" not in message, (
+            "the refusal message never carries auth-file content"
+        )
 
 
 @pytest.fixture

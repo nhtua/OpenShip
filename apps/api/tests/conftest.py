@@ -92,6 +92,8 @@ def setup_db(request):
         or "test_v6_composed_worker_postgres" in test_path
         # Task 19F: the qualification module manages its owned schema.
         or "test_planning_v2_qualification_postgres" in test_path
+        # Task 19G: the JetStream planning lane manages its owned schema too.
+        or "test_planning_v2_jetstream" in test_path
             )
         )
     ):
