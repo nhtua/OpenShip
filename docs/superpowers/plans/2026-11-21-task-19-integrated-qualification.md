@@ -540,6 +540,104 @@ assert committed_effect_count == expected_unique_effect_count
   - [x] FIX ROUND 2 (this commit): ONE commit from a fresh scanned `/tmp/opencode/task-19g-fix2-msg.txt` (subject `fix: enforce the lane-exclusive broker boundary and owned-only cleanup`), explicit `git add --` of exactly fixture `broker.py`, the two test modules and this plan doc; ZERO product paths; hooks ran WITHOUT `--no-verify` and ALL PASSED (API Ruff Lint, API Unit Tests, staged rayloc secret scan); staged rayloc PASS; tree CLEAN after commit.
   - [x] FIX ROUND 3 (this commit, fix base `8411872`): ONE commit from a fresh scanned `/tmp/opencode/task-19g-fix3-msg.txt` (subject `fix: bind the broker boundary to a nonce-attested conf and claim only checked creates`), explicit `git add --` of exactly fixture `broker.py`, the two test modules and this plan doc; ZERO product paths; Alembic head `planning047` byte-identical; hooks ran WITHOUT `--no-verify` and ALL PASSED (API Ruff Lint, API Unit Tests, staged rayloc secret scan — the exit-5 gap did not fire: the staged set is credential-free); staged rayloc PASS; tree CLEAN after commit; credential-free lane at this base `2,887 passed / 17 skipped / 0 failed`. Fixture/harness M1-M6 CLOSED by this change (fixture GENERATES the nonce-bound conf + per-context publish principal, attests BEFORE connecting, create-only ownership claims, single-pass cascade-refusal cleanup with leak report, honest jetstream docstrings, plan overclaims corrected in place).
 
+### Task 19G accepted scope and its limits (2026-11-23, controller close after fix rounds 1-5/5; re-reviews 1-6)
+
+Chain: `bd66164` (round 0) → `3cd1cc9` (fix 1) → `8411872` (fix 2) → `c4ac400` (fix 3) → `86b4a02` (fix 4) → `b5db5ac` (fix 5, FINAL).
+Re-review verdicts `task-19G-rereview-1..6.md`; the unit verdict and fix rounds 1-4 were NOT ACCEPTED, and after the FINAL round the
+verdict remained NOT ACCEPTED for a CLOSED cleanup boundary ⇒ the controller CLOSES 19G at its NARROWER DEMONSTRATED SCOPE, never a
+silent green, with every residual below recorded OPEN + owner-named and handed to 19H.
+
+**CORRECTED PLAN CLAIM (this close supersedes the FIX ROUND 5 bullet's headline at line 515):** "the CONSUMER stage is RECORDED-ONLY"
+and "the STREAM stage attempts that set ∩ the contract name set" are WIDER in the code than that wording says. `_cleanup_after_mutated_apply`
+does `recorded_streams |= contract_streams` (`broker.py:1052`) and, when NO consumer proof was gathered, `recorded_consumers |= contract_consumers`
+(`:1053-:1056`), then selects those pairs BY TIMESTAMP (`:1077-:1087`). So recorded-only holds ONLY for a pair this context actually recorded; an
+unrecorded in-window CONTRACT-NAMED consumer reached through another connection inside the window can still be deleted when the apply raised
+before any proof was gathered. The pinned survival proof (`test_failure_cleanup_deletes_only_recorded_creates`) is for an OFF-contract-named
+consumer. This is recorded as a SEAM inside the demonstrated scope, never presented as a closed recorded-only cleanup rule.
+
+**DEMONSTRATED (may be BUILT ON, at the named pins):**
+- Lane-exclusive broker boundary, construction-bound: `provision_lane_broker()` is the ONLY lane issuer - it GENERATES a lane `nats.conf`
+  (fresh 0700 store, first line `# openship-lane-nonce=<per-run random token>`) plus a fresh per-context publish principal `lane_<hex>` whose
+  random credentials ONLY this context holds in a 0600 auth file (admin/restricted/relay/runtime/api keep INFO/SUBSCRIBE verbs and get NO
+  publish grant on any contract create/update topic), ATTESTES the conf, then launches THAT container. `open_broker_scope(*, installation_id, lane_handle)`
+  accepts NO caller-supplied server description at all: a bare url/auth/conf/nonce description, a handle another context issued, an unprovisioned
+  generation or a torn-down handle is refused BEFORE any connect as the named selected failure (`test_scope_on_an_unbound_external_server_refuses`).
+  The conf↔container↔port binding is stated as BY CONSTRUCTION (generated conf → the store that container was mounted from → that container's mapped
+  port) plus nonce attestation re-read from the handle's own path - NOT as independent server-side attestation.
+- Boundary refusals pinned BEFORE any mutation: conf nonce absent/mismatch (`test_conf_nonce_mismatch_refuses_before_mutation`), ≠1 publish principals over the contract
+  create/update request subjects INCLUDING the filter-subject-suffixed
+  `CONSUMER.CREATE.<stream>.<name>.<subject>` and `CONSUMER.DURABLE.CREATE` forms and every maintained door's STREAM subjects
+  (`test_contract_subject_set_covers_the_suffixed_door_forms`, `test_two_publish_principals_nonce_attested_refuses`), foreign AND occupied-contract account preflight,
+  an applied report that is NOT ready staying an EXPLICIT refusal never a yield (`test_applied_report_not_ready_raises`, readiness stays CLOSED), and a
+  contract name the applied report claimed READY but the account lacks raising.
+- One handle, one active scope: `LaneBrokerHandle.claim_scope()`/`release_scope()` refuse a SECOND simultaneous `open_broker_scope` on one handle as
+  `BrokerHandleAlreadyInScope` BEFORE any connect or mutation with the first scope's resources observed still present (`test_handle_scope_single_use_refuses_second_scope`).
+- Authorization-refusal evidence on a CONTRACT-named create by a NON-publish principal: the maintained broker's server ERROR frame reaches `error_cb`
+  as the credential-free `Error/permissions violation` class while the CLIENT still observes `TimeoutError` - BOTH disclosed, and the class wording is the
+  maintained broker's own error text, not an inferred "insufficient".
+- Owned-only cleanup AS PINNED (not universal): the normal scope cleanup refuses a stream delete when a re-read finds an UNRECORDED consumer
+  (`cascade-refused:<stream>`), runs EXACTLY ONCE per state (`cleanup_done`; a body exception after `scope.close()` never re-triggers it)
+  (`test_cleanup_runs_once_and_body_exception_does_not_retrigger`); container teardown is CALLER-owned behind a `torn_down` guard so every repeat is a NO-OP
+  and each podman verb runs exactly once (`test_lane_container_torn_down_exactly_once`); failure cleanup NEVER reads or deletes a NON-contract stream
+  (`test_failure_cleanup_never_touches_non_contract_names`); an OFF-contract-named unrecorded consumer SURVIVES the tested failure and is reported
+  `<stream>/<name>:unowned-left-in-place` (`test_failure_cleanup_deletes_only_recorded_creates`); recorded creates ARE torn down in the labeled apply-raise
+  seam (`test_recorded_creates_still_torn_down`).
+- Leak/lifecycle REPORTING (a report is NOT proof of removal): a per-name cleanup re-read error appends `cleanup-read-failed:<name>` credential-free
+  instead of continuing silently (`test_cleanup_read_failures_are_reported`, `test_cleanup_read_failure_is_reported`); a mid-generation failure tears down
+  what generation created (`test_generation_failure_tears_down_created_dirs`, `test_launch_failure_tears_down_generated_state`); a nonzero podman teardown
+  exit reports `teardown-failed:<container>` instead of being ignored (`test_teardown_command_failure_is_reported`, a labeled lane seam: real verbs, simulated exit).
+- Test-side create/cascade discipline: a create site records a consumer pair ONLY when its own add SUCCEEDED (flag derived at the real call site, never
+  narrated) - a failed add records NOTHING and no phantom delete is attempted (`test_failed_add_records_nothing_and_teardown_reports`); an occupied-target
+  upsert claims NOTHING (`test_occupied_upsert_create_claims_no_ownership`); the test-side `_owned_delete` fails CLOSED on a re-read ERROR
+  (`cascade-refused:<stream>:read-failed`, never the delete) (`test_cascade_guard_fails_closed_on_read_error`).
+- Credential-free renders for the PINNED surfaces only: real dunder `__repr__`/`__str__` on handle and scope print names/hex only; `role_credentials`/
+  `lane_role_credentials` are GONE and connect sites consume credentials INSIDE the open methods (nothing renderable handed back); a nested failing
+  `pytest -q --noconftest` render of a SYNTHETIC marker placed in the handle's private fields shows the marker NOWHERE
+  (`test_lane_handle_render_is_credential_free`). NO universal credential-rendering claim is made - configuration-text locals around the conf, connect-site
+  credential maps, the child lane env and auth-parse/exception rendering stay OPEN (owner 19H).
+- Five real-broker recovery cases over the maintained doors + the maintained `RunConsumer` on a FIXTURE lane worker: deliveries `[1, 2]` against ONE durable
+  `ProviderAttempt` with committed effects unique; stale-generation lease refusal (`("ack","obsolete_generation")` + `("disposed","obsolete_generation")`, lease alone,
+  zero effects); the lost puback still ONE effect + ONE `claimed` proof; the lost final-answer notice recovered with its `Message` identity + ONE `Event` + one recovered
+  notice; and the wait/successor ledger with grant identity + ONE allowance-revision bump, the successor claimed through the durable command's DIRECT `claim_run` door with
+  the broker copy observed fetched-once/UNACKED. The maintained `Worker.process_job` scheduling and failure-handoff relay, and the successor's own
+  `prepare_run_delivery`/fetched-message ACK, are NOT covered here (OPEN, owner 19H).
+- The injected-version leg demonstrates the maintained `TopologyCompatibilityError` branch DURING an apply (`test_unsupported_server_version_is_an_explicit_failure`):
+  streams land, ZERO consumers, the message names the qualified `2.15.1`, and the scope never reaches a usable state.
+- 19A's owned-schema + per-scope database attestation is USED by the PG-marked legs; 19F's per-child attestations remain PRIOR-scope evidence - no new 19G child-process claim.
+- Credential-free floors every round (lane swept ONCE per round, never concurrent): round 0 `2,885/4/0` → fix 1 `2,885/8/0` → fix 2 `2,885/12/0` → fix 3
+  `2,887/17/0` → fix 4 `2,891/21/0` (`/tmp/opencode/task-19g-fix4-lane.log`) → fix 5 `2,890/29/0` (`/tmp/opencode/task-19g-fix5-lane.log`, 8 shards, 478.8s).
+  FLOOR RECONCILIATION recorded, NOT silently lowered: fix 4's 2,891 INCLUDED ONE UNCOMMITTED scratch module collected during that sweep, so the comparable
+  COMMITTED-tree credential-free pass count is FLAT at 2,890 with skips 21→29 = this round's broker-gated pins and ZERO failures - not a regression.
+  PG-REGRESSION stayed `1 failed / 52 passed` every round with the PRESERVED `plan_invalid` on
+  `test_v6_inbox_admission_pins_worker_execution` (owner 19E, never patched/xfailed/deselected). Behavioral REDs discriminated against the PRIOR round's
+  byte-identical blobs every round with assertions running (fix 3 `17 failed/11 passed`, fix 4 `12 failed/23 passed`, fix 5 `8 failed/35 passed`).
+- Broker discipline held every round: only lane-owned `openship-19g-lane-*` containers/stores, ZERO strays at the end; `openship-dev-postgres-1` stays running;
+  `openship-dev-nats-1` untouched; the model server at `127.0.0.1:1212` never touched; Alembic head `planning047` byte-identical across all six commits; ZERO product
+  paths in any 19G commit.
+- Lint scope stated honestly: API-LINT `uv run ruff check .` from `apps/api` → `All checks passed!` (incl. the changed fixture/test modules); repository-root
+  `uv run ruff check .` keeps SEVEN PRE-EXISTING findings in `deploy/sandbox/profiles/standard/smoke.py` and `scripts/init_nats_nui_context.py` OUTSIDE this unit's
+  paths - never claimed clean, never patched.
+
+**OPEN (owner-named; NOT claims, NOT green):**
+- **19G's cleanup-ownership boundary stays OPEN - handed to 19H:** recorded-create-only failure cleanup is NOT proven generally (the contract-name fallbacks and
+  timestamp selection above); scope CLAIM release when `_lane_client` fails AFTER `claim_scope()` (the claim at `:1232` sits outside the release handler), a cleanup
+  failure before scope release leaving the claim held, `shutil.rmtree(..., ignore_errors=True)` leaving files silently, the cascade test's `finally` able to read
+  `add_failed` BEFORE assignment (`:1592` follows two raising calls), and `add_consumer` upsert success not independently proving a NEW create.
+- **19G credential surfaces for 19H verification:** configuration-text locals around the conf, connect-site credential maps, child lane environment, auth-parse/exception
+  rendering, and the credential map's own text forms.
+- **Maintained-worker gaps → 19H:** `Worker.process_job` scheduling and the failure-handoff relay (`failure_handoff_state`/`publish_failure_handoff`), the successor's own
+  `prepare_run_delivery`/fetched-message ACK, and lease-EXPIRY recovery.
+- **Evidence gap handed to 19H:** the five transport cases' own per-case behavioral REDs remain unsubstantiated (the fixture/isolation REDs plus the named pins are the evidence that exists).
+- **UNCERTAIN sandbox action with no automatic replay → 19H** (its v6 tool-dispatch legs sit behind the still-OPEN `plan_invalid` gate, owner 19E).
+- Carried standing gates stay OPEN: 19E `plan_invalid` + the `6b` PG-REGRESSION gate ⇒ **FULL Task 19 QUALIFICATION REMAINS BLOCKED**; 19B `1b` stays BLOCKED under 19-D6 plus
+  lock-boundary contention/P15 loser identification (19B/19F); 19F item 6 lifecycle NOT STARTED plus its credential-hygiene follow-up (19H owns verification) plus the
+  fan-in/restore-class/accounting residuals; 19D's three ordering residuals → 19H; the `api-tests` exit-5 repository GATE DEFECT in `scripts/run_selected_tests.py` (reported,
+  never patched) plus the 19F UNRESOLVED GOVERNANCE EXCEPTION; `openship-verify` remains REQUIRED before any push (attempted; exits 1 on PRE-EXISTING repository-wide findings -
+  not passed, not bypassed).
+
+**Task 19G CLOSED FOR ITS DEMONSTRATED SCOPE ONLY.** The bullets under DEMONSTRATED may be BUILT ON by 19H; none of 19G's unit gates, its cleanup-ownership boundary, its
+credential-surface inventory, the `6b` PG-REGRESSION gate, or either governance exception may be treated as green.
+
 ## Task 19H — Actual sandbox, child processes and browser qualification
 
 **Files**
