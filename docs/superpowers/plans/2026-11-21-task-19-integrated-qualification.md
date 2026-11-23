@@ -686,9 +686,14 @@ publish stores v1 `TaskPlan`, `verify_step_v6` requires `TaskPlanV2`).
 STAGE D CLOSED-BY-PROOF (web unit level): five new ChatStore pins + the
 chat.ts changes close 19D RESIDUALS (A)/(B)/(C) at their criteria —
 retained settling debt OBSERVABLE (`unresolvedLaneRefresh`) and RETRYABLE
-(`retryLaneRefresh`, re-armed also by `retryV6Refresh` — fix round 2 routes
-that click path THROUGH `retryLaneRefresh`, pinned on the REAL mounted
-ChatView card whose display copy `laneDebtForTask` renders the debt);
+where the maintained door holds (`retryLaneRefresh`, re-armed also by
+`retryV6Refresh` — fix round 2 routes that click path THROUGH `retryLaneRefresh`,
+pinned on the REAL mounted ChatView card whose display copy `laneDebtForTask`
+renders the debt; fix round 4: that mounted retryability is door-gated — the
+card only offers the click while 19D fix 5's `decisionPendingRefresh` holds,
+and without the door the copy states RETENTION only, so an automatic retry /
+guaranteed convergence for lane debt alone stays OPEN with owner 19H-followup,
+the same limit 19D fix 5 recorded —
 settling pagination CONTINUES from a RETAINED cursor across bursts (the
 page-four lane lands on the retry burst's FIRST fetched page; a failed
 RESUMED request keeps the cursor — pinned in fix round 1); failed-read
@@ -705,18 +710,39 @@ the later burst starts); no second outcome is fabricated anywhere
 (single-operation assertions everywhere).
 Fix round 3 (base `a82d3c5`) keeps that door UNCHANGED (R7: the card's
 debt copy renders `the retry below re-arms it` ONLY while the maintained
-pending-refresh control exists — with the door absent the copy says
-`the next bounded settling burst retries it at the server`, pinned for BOTH
-states on the REAL ChatView tree); `laneDebtForTask` now attributes debt
-PER TASK through the maintained `laneTaskIds` run→task linkage (R8: two
-v6 tasks in one conversation, debt on one, the other shows 0 — RED vs the
-`a82d3c5` blob), and the task's conversations come from that same linkage
-so the display survives a snapshot reload with no live task event (R9,
-component-level; the Playwright reload journey stays OPEN); the covered-task
-pin now OBSERVES the `decisionPendingRefresh` true→false transition with the
-property PRESENT instead of standing in call counts (R12); and the mid-flight
-pin records WHICH served call each response came from so the in-flight
-ordering is attested (R13).
+pending-refresh control exists — with the door absent the copy then said
+`the next bounded settling burst retries it at the server`, which fix round
+4 SUPERSEDED because nothing schedules that burst; pinned for BOTH states on
+the REAL ChatView tree); `laneDebtForTask` now attributes debt PER TASK
+through the maintained `laneTaskIds` run→task linkage (R8: two v6 tasks in
+one conversation, debt on one, the other shows 0 — RED vs the `a82d3c5`
+blob), and the task's conversations come from that same linkage so the
+display survives a snapshot reload with no live task event (R9, component-
+level; the Playwright reload journey stays OPEN); the covered-task pin now
+OBSERVES the `decisionPendingRefresh` true→false transition with the
+property PRESENT instead of standing in call counts (R12); and the mid-
+flight pin recorded WHICH served call each response came from — fix round 3's
+deltas alone did NOT gate the settling request as dispatched-before-the-
+overlapping-response-landed (that claim is what fix round 4 replaced with an
+explicitly GATED witness, see below).
+Fix round 4 (base `d7d99b8`) — copy and ordering made honest. F1: with the
+door absent the mounted card copy is RETENTION-ONLY, `retained until an
+authenticated settling read covers it` (no promise of a future burst, no
+reference to an absent control); the door-present copy `the retry below re-
+arms it at the server` stays TRUE (the click routes through the maintained
+`retryLaneRefresh` door); BOTH states pinned with EXACT rendered text and the
+control asserted present in one, ABSENT in the other. Mounted retryability is
+therefore CLOSED ONLY where 19D fix 5's `decisionPendingRefresh` door holds —
+the lane-debt-only automatic retry / guaranteed convergence stays OPEN with
+owner 19H-followup, the SAME design limit 19D fix 5 already recorded ("debt
+can stay unresolved indefinitely"), not a new defect. F2: the mid-flight pin
+now GATES the second overlapping response's release behind the store's own
+state — the settling read for THAT lane was already dispatched (its request
+args name the lane's run) and the lane was already recorded settling-pending
+with its debt counted, both captured AT dispatch and AT release, and the
+burst's own response is held until that second response landed; the arrival
+ledger agrees (`servedAtCall` 1/2/3, dispatched deltas 1/3/3, total 3 lane
+requests → the second ambiguous read REFUSED a second settling read).
 STAGE E gates as measured: credential-free lane `2,890 passed / 29 skipped
 / 0 failed` (floor 2890/29/0 — controller sweep at the committed tree;
 an earlier worktree sweep counted `2,898` because EIGHT scratch

@@ -2279,32 +2279,41 @@ describe('chat store', () => {
     }
   }
 
-  // Responses served in call order; optional per-entry hold runs WHILE the
-  // page read is in flight. A missing entry serves an exhausted empty page.
-  // 19H fix 3 (R13): an optional entry LABEL records, at the moment each
-  // response is CONSUMED, how many lane requests had been dispatched — so
-  // "landed while the settling burst was in flight" is ATTESTED (the burst's
-  // request already counted, its response not yet arrived), not inferred from
-  // microtask scheduling.
-  // 19H fix 3 (R13): optional entry LABELS record WHICH served call each
-  // response came from (servedAtCall) and how many lane requests had been
-  // dispatched at that moment (dispatchedThen) — so "a burst's request was
-  // dispatched while its response had not yet landed" is ATTESTED against the
-  // served-call ledger, not inferred from microtask scheduling.
+  // ONE timing boundary, stated once: responses are served IN CALL ORDER, an
+  // optional per-entry `hold` runs WHILE the page read is in flight (the
+  // documented delivery-lag device — it times the NETWORK, never the store),
+  // `dispatchWitness` runs AT REQUEST DISPATCH (args + 1-based call index) and
+  // `afterHold` runs the moment the response is about to be consumed. A missing
+  // entry serves an exhausted empty page. `label` records into `laneArrivals`
+  // which served call each response came from (`servedAtCall`) and how many
+  // lane requests had been dispatched at that moment (`dispatchedThen`).
   const servedLaneCalls: Array<Array<unknown>> = []
   const laneArrivals: Array<{ label: string; dispatchedThen: number; servedAtCall: number }> = []
-  const armOperations = (entries: Array<{ value?: { items: unknown[]; next_cursor: string | null }; error?: Error; hold?: () => Promise<void>; label?: string }>) => {
+  const armOperations = (
+    entries: Array<{
+      value?: { items: unknown[]; next_cursor: string | null }
+      error?: Error
+      hold?: () => Promise<void>
+      label?: string
+      dispatchWitness?: (args: Array<unknown>, callIndex: number) => void
+      afterHold?: () => void
+    }>,
+  ) => {
     let served = 0
     mockRunsApi.getOperations.mockImplementation(async (...args) => {
       servedLaneCalls.push([...args])
-      const entry = served < entries.length ? entries[served++] : {}
+      const entryIndex = served
+      const entry = entryIndex < entries.length ? entries[entryIndex] : {}
+      served += 1
+      if (entry.dispatchWitness) entry.dispatchWitness([...args], servedLaneCalls.length)
       if (entry.hold) await entry.hold()
+      if (entry.afterHold) entry.afterHold()
       if (entry.error) throw entry.error
       if (entry.label) {
         laneArrivals.push({
           label: entry.label,
           dispatchedThen: servedLaneCalls.length,
-          servedAtCall: served,
+          servedAtCall: entryIndex + 1,
         })
       }
       return { data: entry.value ?? { items: [], next_cursor: null } } as never
@@ -2386,52 +2395,124 @@ describe('chat store', () => {
     await chat.hydrateRunOperations('c1', 'run-lane')
     const callsBeforeOverlap = servedLaneCalls.length
 
-    // 19H fix 2 (R1): exactly ONE outcome envelope for this operation end to
-    // end. The debt arises from MAINTAINED READ MECHANICS ALONE: the single
-    // envelope folds while two overlapping unattested page reads are in
-    // flight — the FIRST read lands and its collision resolves AT THE SERVER
-    // (a bounded settling burst starts); the SECOND overlapping read's
-    // response lands while that burst is in flight above the same start
-    // boundary, so its debt count RETAINS the work (a second settling read is
-    // refused while one is in flight) even though the burst settles its own
-    // page. No second envelope is ever delivered for this operation.
+    // 19H fix 2 (R1) + fix 4 (F2): EXACTLY ONE outcome envelope for this
+    // operation end to end, and the in-flight ordering is GATED, not inferred.
+    // The debt arises from MAINTAINED READ MECHANICS ALONE: two overlapping
+    // unattested page reads with the single envelope folded while both are in
+    // flight. The SECOND overlapping response's release is held behind the
+    // store's OWN state, checked AT REQUEST DISPATCH of the settling read for
+    // THAT lane: the witness names the lane's run in the request args and shows
+    // the store already records that lane as settling-pending with its debt
+    // counted. Only then does the second response resume — and the settling
+    // burst's OWN response is held until AFTER that second response landed.
+    // The holds time the NETWORK (the harness's documented delivery-lag device
+    // over a mocked transport); the store's machinery decides what to schedule.
+    let settlingWitness:
+      { callIndex: number; args: Array<string>; pendingAtDispatch: boolean; debtAtDispatch: number } | null = null
+    let releaseSecondOverlap: () => void = () => {}
+    const settlingDispatched = new Promise<void>((resolve) => { releaseSecondOverlap = resolve })
+    let overlapRelease:
+      { dispatchedCalls: number; settlingCallIndex: number; pendingAtRelease: boolean; debtAtRelease: number; arrivalsBefore: Array<string> } | null = null
+    // The evidence accessors are NEW in this round; read them defensively so a
+    // pre-change tree fails on the WITNESS ASSERTION, not on a thrown lookup.
+    const settlingPending = () => {
+      try {
+        return chat.laneSettlingPending().has(laneKey)
+      } catch {
+        return false
+      }
+    }
+    const settlingDebt = () => {
+      try {
+        return chat.laneSettlingDebtCounts().get(laneKey) ?? 0
+      } catch {
+        return 0
+      }
+    }
     armOperations([
-      { label: 'first overlapping read', value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
-      { label: 'second overlapping read', value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
-      { label: 'settling burst read', value: { items: [laneOperation('2026-11-12T13:00:00Z', outcomeReport('failed', 2))], next_cursor: null } },
+      {
+        label: 'first overlapping read',
+        value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null },
+      },
+      {
+        label: 'second overlapping read',
+        value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null },
+        // GATED release: resumes only once the settling request for THIS lane
+        // has been dispatched (witness below), and records the store's own
+        // pending + debt readings AT that release moment.
+        hold: () => settlingDispatched,
+        afterHold: () => {
+          overlapRelease = {
+            dispatchedCalls: servedLaneCalls.length - callsBeforeOverlap,
+            settlingCallIndex: settlingWitness?.callIndex ?? -1,
+            pendingAtRelease: settlingPending(),
+            debtAtRelease: settlingDebt(),
+            arrivalsBefore: laneArrivals.slice(arrivalsFrom + 1).map((arrival) => arrival.label),
+          }
+        },
+      },
+      {
+        label: 'settling burst read',
+        value: { items: [laneOperation('2026-11-12T13:00:00Z', outcomeReport('failed', 2))], next_cursor: null },
+        dispatchWitness: (args, callIndex) => {
+          if (args[0] !== 'run-lane') return
+          settlingWitness = {
+            callIndex: callIndex - callsBeforeOverlap,
+            args: args.map((arg) => String(arg)),
+            pendingAtDispatch: settlingPending(),
+            debtAtDispatch: settlingDebt(),
+          }
+          releaseSecondOverlap()
+        },
+        // The burst's own response lands only after the SECOND overlapping
+        // response landed (that read's promise), so "in flight" is witnessed.
+        hold: () => secondRead,
+      },
     ])
     const firstRead = chat.hydrateRunOperations('c1', 'run-lane')
     const secondRead = chat.hydrateRunOperations('c1', 'run-lane')
     chat.processDurableEvent(outcomeEnvelope(12, outcomeReport('failed', 2)))
     await firstRead
-    // In-flight witness: the FIRST read's landing resolved its collision AT THE
-    // SERVER — its settling burst's request is the THIRD lane request this pin
-    // dispatched, dispatched while the SECOND overlapping response had not yet
-    // been merged (secondRead is still awaited below).
-    const servedAfterFirstRead = servedLaneCalls.length - callsBeforeOverlap
-    expect(servedAfterFirstRead).toBe(3)
     await secondRead
+
+    // GATE WITNESSES, captured at the moments named above (dispatch of the
+    // settling request, and release of the second response) — not afterwards.
+    expect(settlingWitness).toEqual(
+      { callIndex: 3, args: ['run-lane'], pendingAtDispatch: true, debtAtDispatch: 1 },
+    )
+    expect(overlapRelease).toEqual(
+      {
+        dispatchedCalls: 3,
+        settlingCallIndex: 3,
+        pendingAtRelease: true,
+        debtAtRelease: 1,
+        arrivalsBefore: ['first overlapping read'],
+      },
+    )
 
     await vi.waitFor(() => expect([...chat.unresolvedLaneRefresh()]).toEqual([laneKey]))
     expect([...chat.toolOperationsByConversation.get('c1')!.keys()]).toEqual(['operation-1'])
 
-    // R13 (fix 3): the overlap is ATTESTED against the served-call ledger. The
-    // labels record WHICH served call each response came from, relative to this
-    // pin's own lane calls: the first overlapping page was call 1, the second
-    // overlapping page call 2, and the settling burst's read call 3. The burst's
-    // request was dispatched (witness above: 3 requests dispatched right after
-    // the FIRST read landed, secondRead not yet merged), and after BOTH reads
-    // land the total is STILL 3 — the second ambiguous read REFUSED a second
-    // settling request ("at most one re-read per lane while one is in flight"),
-    // so the single settling response (call 3) belongs to the FIRST burst.
+    // The arrival ledger agrees with the gate: WHICH served call each response
+    // came from (first overlap 1, second overlap 2, settling burst 3), and how
+    // many lane requests had been DISPATCHED when each landed (1, then 3 — the
+    // settling request itself — then 3). So the second overlapping response
+    // landed AFTER the settling request for that lane was dispatched (call 3)
+    // and BEFORE that burst's own response arrived (served call 3 last). The
+    // total stays 3: the second ambiguous read REFUSED a second settling
+    // request ("at most one re-read per lane while one is in flight").
     const relativeArrivals = laneArrivals.slice(arrivalsFrom + 1)
     expect(relativeArrivals.map((arrival) => arrival.label)).toEqual(
       ['first overlapping read', 'second overlapping read', 'settling burst read'],
     )
+    expect(relativeArrivals.map((arrival) => arrival.servedAtCall)).toEqual([1, 2, 3])
     expect(relativeArrivals.map((arrival) => arrival.dispatchedThen - callsBeforeOverlap))
-      .toEqual([1, 2, 3])
+      .toEqual([1, 3, 3])
     const secondOverlap = relativeArrivals.find((arrival) => arrival.label === 'second overlapping read')!
+    const settlingArrival = relativeArrivals.find((arrival) => arrival.label === 'settling burst read')!
+    expect(secondOverlap.dispatchedThen - callsBeforeOverlap).toBe(3)
     expect(secondOverlap.servedAtCall).toBe(2)
+    expect(settlingArrival.servedAtCall).toBe(3)
     expect(servedLaneCalls.length - callsBeforeOverlap).toBe(3)
 
     armOperations([

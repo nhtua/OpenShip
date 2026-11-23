@@ -166,16 +166,18 @@ const v6Retryable = computed(() =>
   props.v6?.decisionPendingRefresh === true &&
   useTaskProgressStore().v6RetryRequestedFor(props.v6?.task_id ?? ''),
 )
-// 19H fix 3 (R7): the debt copy may NEVER advertise an absent control — the
-// retry DOOR stays 19D fix 5's maintained one (this card's own pending-refresh
-// state; no second door, no new payload field, no new authority, no consent
-// semantics). With the control present the old wording holds; without it the
-// copy states where the debt settles — the next bounded settling burst — and
-// never points down at a button that is not there.
+// 19H fix 4 (F1): the no-door copy states RETENTION and where the debt would be
+// covered — it may NEVER promise that a future burst WILL run (nothing in the
+// store schedules one: re-arming needs the door-gated click below, or another
+// qualifying read/event, and 19D fix 5 recorded that debt can stay unresolved
+// indefinitely). The door-present copy stays TRUE ("the retry below re-arms it"
+// — that click routes through the maintained retryLaneRefresh door). Door
+// UNCHANGED: 19D fix 5's card-state gate only, no second door, no new payload
+// field, no new authority, no consent semantics.
 const v6DebtSettlingCopy = computed(
   () => v6Retryable.value
     ? 'the retry below re-arms it at the server'
-    : 'the next bounded settling burst retries it at the server',
+    : 'retained until an authenticated settling read covers it',
 )
 // P3 (19D fix 1, ruling 6a — neutral): a result's `grant_id` confirms ONLY
 // that THIS applied result carried a grant. The public result field does not

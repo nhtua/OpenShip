@@ -277,6 +277,15 @@ files / 506 tests, 0 failed` (+2 fix-round-3 pins: the per-task attribution
 pin and the reload/no-door card pin); credential-free lane `2,890 passed /
 29 skipped / 0 failed`; PG `52 passed / 1 failed` unchanged.
 
+Fix round 4 re-ran the same four fenced blocks VERBATIM from the repository
+root again (`/tmp/opencode/task-19h-fix4-runbook-{lane,pg,web,alembic}.log`):
+the Alembic verb prints `planning047 (head)`, the labelled repository-root
+pathspec exits 0 against `a820c05` and against the fix base `d7d99b8` (47
+revisions, zero new), and the credential-free lane stays `2,890 / 29 / 0`.
+The card's lane-debt copy is now RETENTION-ONLY where the maintained pending-
+refresh door does not hold (`retained until an authenticated settling read
+covers it`) — nothing in the store schedules a further burst on its own.
+
 **Sandbox preflight (this unit's verification):** credential-free, the
 sandbox journeys are DESELECTED from the lane and a credential-free
 attempt fails at its own lane gate (`TEST_POSTGRES_URL is required for

@@ -1146,6 +1146,20 @@ export const useChatStore = defineStore('chat', () => {
     return new Set(laneWorkUnresolved.value)
   }
 
+  // 19H fix 4 (F2): DISPLAY/EVIDENCE copies of the bounded settling machinery's
+  // OWN state — which lanes have a settling read IN FLIGHT (`laneRefreshPending`,
+  // the state that makes a second ambiguous read REFUSE a second settling read)
+  // and the per-lane debt counts `mergeToolOperations` records while reads
+  // collide. Copies only: never consulted by any fold, door or retry decision —
+  // no new authority, no payload field, no consent semantics.
+  function laneSettlingPending(): Set<string> {
+    return new Set(laneRefreshPending.value)
+  }
+
+  function laneSettlingDebtCounts(): Map<string, number> {
+    return new Map(laneRefreshDebt.value)
+  }
+
   // 19H fix 3 (R8, R9): DISPLAY-ONLY debt count ATTRIBUTED TO THE TASK. A
   // retained lane `convId|operationId` belongs to this task ONLY when the
   // MAINTAINED linkage (`laneTaskIds`: conversation → run → task, written from
@@ -2268,6 +2282,10 @@ export const useChatStore = defineStore('chat', () => {
     unresolvedLaneRefresh,
     laneDebtForTask,
     retryLaneRefresh,
+    // 19H fix 4 (F2): evidence copies of the settling machinery's in-flight and
+    // debt state (see the accessors above) — display/evidence only.
+    laneSettlingPending,
+    laneSettlingDebtCounts,
     cancelRun,
     subscribeToEvents,
     processDurableEvent,

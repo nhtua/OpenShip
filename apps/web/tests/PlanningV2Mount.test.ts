@@ -2155,7 +2155,7 @@ describe('PlanningV2Mount', () => {
       () => {
         expect(chat.laneDebtForTask(TASK_ID)).toBe(1)
         expect(wrapper.get('[data-testid="task-decision-lane-debt"]').text())
-          .toContain('lane settling debt 1 · the retry below re-arms it at the server')
+          .toBe('lane settling debt 1 · the retry below re-arms it at the server')
       },
       { timeout: wait },
     )
@@ -2286,9 +2286,12 @@ describe('PlanningV2Mount', () => {
         expect(chat.laneDebtForTask(task9)).toBe(1)
         const debtLines = wrapper.findAll('[data-testid="task-decision-lane-debt"]')
         expect(debtLines.length).toBeGreaterThan(0)
+        // F1: the no-door copy is RETENTION-ONLY — it states where the debt
+        // would be covered, never that another burst WILL run, and never
+        // points at a control. The control is asserted ABSENT below.
         expect(
           debtLines.every((line) =>
-            line.text() === 'lane settling debt 1 · the next bounded settling burst retries it at the server',
+            line.text() === 'lane settling debt 1 · retained until an authenticated settling read covers it',
           ),
         ).toBe(true)
       },
