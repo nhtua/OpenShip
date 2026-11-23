@@ -439,30 +439,46 @@ async def _lane_broker(
     )
 
 
+async def _lane_setup_client(handle, name: str, role: str = "lane"):
+    """Credential-free-named setup/reading connection (Q3).
+
+    The credentials are consumed INSIDE the handle's ``open_role_client`` - no
+    credential map ever lands in a test local, so a failing pytest render sees
+    the CLIENT only. Credential-free on the outside: the role name and the
+    client.
+    """
+    return await handle.open_role_client(role, name=name)
+
+
 async def _lane_broker_down(handle) -> None:
     """Remove ONLY this test's container + store, EXACTLY ONCE (guarded).
 
-    The guard is shared by the scope close, the outer exception path and this
-    finally: a second call is a no-op, so a container can never be torn down
-    twice - and never anything else's.
+    Teardown is owned HERE (the caller's finally) plus the provision failure
+    path inside the fixture: neither ``BrokerScope.close()`` nor the scope's
+    exception path tears the lane down - a refusal hands the SAME server back
+    to its caller. The handle's ``torn_down`` guard makes any repeat a NO-OP,
+    so this context's container is stopped+removed EXACTLY ONCE - and never
+    anything else's.
     """
     broker_module.teardown_lane_broker(handle)
-
-
-def _lane_role_credentials(handle, role: str = "lane") -> dict:
-    """Role map for a test's OWN setup/reading connection (credential-free).
-
-    The map is an IN-MEMORY local at the connect site (the disclosed residual,
-    narrowed by contract to named surfaces: connect-site locals and the child
-    lane env) - never a rendered handle field.
-    """
-    return broker_module.lane_role_credentials(handle, role)
 
 
 def _owned_entry(created: list, entry, reason: str | None) -> None:
     """Create-site record: append ONLY what the create-only rule accepted."""
     if entry is not None:
         created.append(entry)
+
+
+def _lane_recorded_add(created: list, pair: tuple, added_ok: bool) -> None:
+    """Record a consumer pair ONLY if its add call SUCCEEDED (Q2).
+
+    The flag comes from the REAL call site (a try/except around the add), derived
+    never narrated: a failed add records NOTHING, so no phantom pair can ever
+    reach the teardown's delete set (a fabricated record would attempt a delete
+    of a resource this test never created).
+    """
+    if added_ok:
+        created.append(pair)
 
 
 async def _owned_delete(
@@ -485,8 +501,13 @@ async def _owned_delete(
         residents = tuple(
             (item[0], str(resident.name)) for resident in await js.consumers_info(item[0])
         )
-    except (NotFoundError, NatsError):
-        residents = ()
+    except NatsError:
+        # Q2 fail-CLOSED: a re-read ERROR is never treated as "no residents" -
+        # that would delete straight over an unread cascade. Refuse, credential-
+        # free, and never attempt the stream delete.
+        return (f"cascade-refused:{item[0]}:read-failed", ())
+    except NotFoundError:
+        residents = ()  # the stream itself is absent: nothing to cascade over
     unowned = [pair for pair in residents if pair not in recorded_consumers]
     if unowned:
         return (f"cascade-refused:{item[0]}", tuple(sorted(pair[1] for pair in unowned)))
@@ -598,13 +619,8 @@ async def test_foreign_broker_topology_refuses_before_mutation(tmp_path, monkeyp
     installation_id = LANE_INSTALLATION
     mutations: list = []
     _record_mutation_spies(monkeypatch, mutations)
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-foreign-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-foreign-setup"
     )
     js = setup_client.jetstream(timeout=5)
     own_created: list = []  # create-site records: ONLY what this test created
@@ -655,13 +671,8 @@ async def test_preexisting_contract_resources_refuse_and_stay_present(tmp_path):
     """
     handle = await _lane_broker()
     installation_id = LANE_INSTALLATION
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-preseed-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-preseed-setup"
     )
     js = setup_client.jetstream(timeout=5)
     seed_stream = next(
@@ -719,13 +730,8 @@ async def test_broker_cleanup_keeps_unowned_resources(tmp_path):
     """
     handle = await _lane_broker()
     installation_id = LANE_INSTALLATION
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-unowned-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-unowned-setup"
     )
     js = setup_client.jetstream(timeout=5)
     own_created: list = []
@@ -771,13 +777,8 @@ async def test_concurrent_creator_between_snapshot_and_apply(tmp_path, monkeypat
     """
     handle = await _lane_broker()
     installation_id = LANE_INSTALLATION
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-race-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-race-setup"
     )
     js = setup_client.jetstream(timeout=5)
     concurrent_stream = next(
@@ -845,13 +846,8 @@ async def test_concurrent_consumer_creation_partial_apply(tmp_path, monkeypatch)
     """
     handle = await _lane_broker()
     installation_id = LANE_INSTALLATION
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-partial-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-partial-setup"
     )
     js = setup_client.jetstream(timeout=5)
     partial_stream = next(
@@ -939,22 +935,13 @@ async def test_contract_named_create_by_a_non_publish_principal_is_refused(
     handle = await _lane_broker()
     installation_id = LANE_INSTALLATION
     auth_seen: list = []
-    creds = _lane_role_credentials(handle, "lane")
-    handle_admin = _lane_role_credentials(handle, "admin")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-inwindow-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-inwindow-setup"
     )
     js = setup_client.jetstream(timeout=5)
-    foreign_client = await nats.connect(
-        handle.url(),
-        user=handle_admin["user"],
-        password=handle_admin["password"],  # rayloc:ignore
+    foreign_client = await handle.open_role_client(
+        "admin",
         name="openship-19g-inwindow-foreign",
-        connect_timeout=2,
         error_cb=await broker_module._lane_refusal_callback(auth_seen),
     )
     foreign_js = foreign_client.jetstream(timeout=5)
@@ -1080,13 +1067,8 @@ async def test_conf_nonce_mismatch_refuses_before_mutation(tmp_path, monkeypatch
     """
     handle = await _lane_broker()
     installation_id = LANE_INSTALLATION
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-nonce-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-nonce-setup"
     )
     js = setup_client.jetstream(timeout=5)
     connects: list = []
@@ -1231,13 +1213,8 @@ async def test_applied_report_not_ready_raises(tmp_path, monkeypatch):
     from src.openship.messaging.topology import TopologyReport as _TopologyReport
 
     handle = await _lane_broker()
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-readiness-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-readiness-setup"
     )
     js = setup_client.jetstream(timeout=5)
     maintained_ensure = broker_module.ensure_topology
@@ -1289,13 +1266,8 @@ async def test_failure_cleanup_never_touches_non_contract_names(tmp_path, monkey
     creates are removed and the non-contract seed stays standing.
     """
     handle = await _lane_broker()
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-contract-only-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-contract-only-setup"
     )
     js = setup_client.jetstream(timeout=5)
     deletes: list = []
@@ -1420,13 +1392,8 @@ async def test_cleanup_read_failure_is_reported(tmp_path, monkeypatch):
     NEVER a silent empty report and never a claim that nothing is stranded.
     """
     handle = await _lane_broker()
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-read-fail-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-read-fail-setup"
     )
 
     def _fail_cleanup_read(*args, **kwargs):
@@ -1446,13 +1413,10 @@ async def test_cleanup_read_failure_is_reported(tmp_path, monkeypatch):
             "a cleanup READ failure is never a silent empty report"
         )
         entries = {str(entry) for entry in report[1]}
-        assert "cleanup-read-failed" in entries, (
-            "the report names the read failure credential-free"
-        )
         contract_names = {config.name for config in stream_configs(LANE_INSTALLATION)}
-        assert contract_names <= entries, (
-            "the report names every contract name at risk: possible leak, never a "
-            "claim that nothing is stranded"
+        assert entries == {f"cleanup-read-failed:{name}" for name in contract_names}, (
+            "the report names EVERY per-name read failure credential-free "
+            f"(Q4: cleanup-read-failed:<name>, never a bare continue): got {sorted(entries)!r}"
         )
     finally:
         await setup_client.close()
@@ -1541,13 +1505,8 @@ async def test_occupied_upsert_create_claims_no_ownership(tmp_path):
     """
     handle = await _lane_broker()
     installation_id = LANE_INSTALLATION
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-upsert-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-upsert-setup"
     )
     js = setup_client.jetstream(timeout=5)
     seed_stream = next(
@@ -1604,13 +1563,8 @@ async def test_stream_delete_cascade_refused_when_unrecorded_consumer_present(
     """
     handle = await _lane_broker()
     installation_id = LANE_INSTALLATION
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-cascade-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-cascade-setup"
     )
     js = setup_client.jetstream(timeout=5)
     seed_stream = next(
@@ -1635,7 +1589,11 @@ async def test_stream_delete_cascade_refused_when_unrecorded_consumer_present(
             js, seed_stream, window_start=datetime.now(UTC)
         )
         _owned_entry(created, entry, _reason)
-        await js.add_consumer(SEED_PAIR_STREAM, config=seed_consumer)
+        add_failed = False
+        try:
+            await js.add_consumer(SEED_PAIR_STREAM, config=seed_consumer)
+        except (NatsError, NotFoundError):
+            add_failed = True  # the add did NOT succeed: nothing is recorded for it
         _removed, _report = await broker_module._owned_cleanup(
             js, created, label="cascade-pin"
         )
@@ -1652,12 +1610,10 @@ async def test_stream_delete_cascade_refused_when_unrecorded_consumer_present(
             for name, _subjects, consumers in resources_after
         ), "the stream and its unrecorded consumer both stay standing"
     finally:
-        # P4 discipline: the finally iterates THIS test's RECORDED successful
-        # creates only. The direct consumer add DID succeed, so it is recorded
-        # now - after the fixture-level refusal above ran on the stream-only
-        # set - and the cascade-aware test-side delete finds ONLY recorded
-        # consumers under the stream, so it removes both owned resources.
-        created.append((SEED_PAIR_STREAM, seed_consumer.name))
+        # P4/Q2 discipline: the finally iterates THIS test's RECORDED successful
+        # creates only - the consumer pair is recorded ONLY IF the add call
+        # actually SUCCEEDED (flag derived at the real call site, never narrated).
+        _lane_recorded_add(created, (SEED_PAIR_STREAM, seed_consumer.name), not add_failed)
         recorded = frozenset(pair for pair in created if len(pair) >= 2)
         for item in created:
             await _owned_delete(js, item, recorded)
@@ -1676,13 +1632,8 @@ async def test_induced_create_failure_leaves_nothing_stranded(tmp_path):
     here. Credential-free: names and counts only."""
     handle = await _lane_broker(omit_create_for=PARTIAL_STREAM)
     installation_id = LANE_INSTALLATION
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-poison-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-poison-setup"
     )
     js = setup_client.jetstream(timeout=5)
     try:
@@ -1712,20 +1663,20 @@ async def test_ready_claim_for_absent_resource_raises(tmp_path, monkeypatch):
     own recorded creates, ending the lane account EMPTY."""
     handle = await _lane_broker()
     installation_id = LANE_INSTALLATION
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-ready-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-ready-setup"
     )
     js = setup_client.jetstream(timeout=5)
     armed = {"post_apply": False}
     original_stream_info = JetStreamContext.stream_info
+    # the seam arms on the LAST contract stream name: every EARLIER ownership
+    # record lands first, so the failure cleanup still tears down the whole
+    # recorded set (recorded-create-only); the claimed-but-absent name owns
+    # nothing to delete.
+    seam_name = [broker_module._lane_stream_names(installation_id)[-1]]
 
     async def stream_info_once_missing(self, name, *args, **kwargs):
-        if armed["post_apply"] and name == CONCURRENT_STREAM:
+        if armed["post_apply"] and name == seam_name[0]:
             armed["post_apply"] = False
             raise NotFoundError  # the report claimed ready; the account lacks
         return await original_stream_info(self, name, *args, **kwargs)
@@ -1748,7 +1699,7 @@ async def test_ready_claim_for_absent_resource_raises(tmp_path, monkeypatch):
             ):
                 pass
         message = str(refused.value)
-        assert CONCURRENT_STREAM in message, (
+        assert seam_name[0] in message, (
             "the refusal names the ready-claimed resource the account lacks"
         )
         assert "ready" in message, (
@@ -1853,13 +1804,8 @@ async def test_unsupported_server_version_is_an_explicit_failure(tmp_path, monke
         "connected_server_version",
         property(lambda _scope: ServerVersion("2.14.0")),
     )
-    creds = _lane_role_credentials(handle, "lane")
-    setup_client = await nats.connect(
-        handle.url(),
-        user=creds["user"],
-        password=creds["password"],  # rayloc:ignore
-        name="openship-19g-version-setup",
-        connect_timeout=2,
+    setup_client = await handle.open_role_client(
+        "lane", name="openship-19g-version-setup"
     )
     js = setup_client.jetstream(timeout=5)
     try:
@@ -2388,3 +2334,475 @@ def test_selected_service_model_cannot_fall_back_to_real_provider(monkeypatch):
         "boundary is another file's (the journeys lane, where the committed-"
         "effects REPLAY stays OPEN with owner 19E-PG)"
     )
+
+
+
+
+SEED_RECORD_STREAM = "OS_RUNS"
+#: the round-5 named refusal; resolved via the fixture module so the SAME pin
+#: text runs against pre-fix code (which lacks the class) and fails honestly.
+_SCOPE_CLAIM_REFUSAL = getattr(broker_module, "BrokerHandleAlreadyInScope", BrokerAccountNotIsolated)
+
+
+async def _poison_apply_with_unrecorded_seed(handle, setup_js, monkeypatch_module):
+    """Shared fixture for the Q1 pins: the maintained apply is poisoned at ONE
+    contract stream's create door, and an OFF-contract consumer pair is seeded
+    INSIDE the apply window by a NON-recorded path (the caller's own lane
+    connection, never the apply). Returns the spy lists; the pins assert."""
+    seed_config = next(
+        config
+        for stream, config in consumer_configs(LANE_INSTALLATION)
+        if stream != SEED_RECORD_STREAM
+    )
+    consumer_deletes: list = []
+    stream_deletes: list = []
+    original_delete_consumer = JetStreamContext.delete_consumer
+    original_delete_stream = JetStreamContext.delete_stream
+
+    async def spy_delete_consumer(self, stream, consumer, *args, **kwargs):
+        consumer_deletes.append((str(stream), str(getattr(consumer, "name", consumer))))
+        return await original_delete_consumer(self, stream, consumer, *args, **kwargs)
+
+    async def spy_delete_stream(self, name, *args, **kwargs):
+        stream_deletes.append(str(name))
+        return await original_delete_stream(self, name, *args, **kwargs)
+
+    monkeypatch_module.setattr(JetStreamContext, "delete_consumer", spy_delete_consumer)
+    monkeypatch_module.setattr(JetStreamContext, "delete_stream", spy_delete_stream)
+    maintained_ensure = broker_module.ensure_topology
+
+    async def seed_inside_apply_window(*, apply, js, installation_id):
+        if not apply:
+            return await maintained_ensure(
+                apply=apply, js=js, installation_id=installation_id
+            )
+        apply_leg = asyncio.create_task(
+            maintained_ensure(
+                apply=True, js=setup_js, installation_id=installation_id
+            )
+        )
+        # deterministic: wait until the FIRST contract stream landed, then seed
+        # a NON-contract consumer pair under it by this test's own connection
+        seeded = False
+        for _ in range(40):
+            try:
+                await setup_js.stream_info(SEED_RECORD_STREAM)
+            except (NotFoundError, NatsError):
+                await asyncio.sleep(0.05)
+                continue
+            try:
+                await setup_js.add_consumer(SEED_RECORD_STREAM, config=seed_config)
+                seeded = True
+            except (NotFoundError, NatsError, nats.errors.TimeoutError):
+                pass
+            break
+        assert seeded, "the non-recorded seed landed inside the apply window"
+        return await apply_leg
+
+    monkeypatch_module.setattr(broker_module, "ensure_topology", seed_inside_apply_window)
+    return seed_config, consumer_deletes, stream_deletes
+
+
+@pytest.mark.asyncio
+async def test_failure_cleanup_deletes_only_recorded_creates(
+    tmp_path, monkeypatch
+):
+    """Q1 (Critical): the post-apply failure cleanup is RECORDED-ATTEMPT-ONLY for
+    CONSUMERS too. The seeded OFF-contract consumer is NOT a create this context
+    recorded: it SURVIVES the teardown and is REPORTED credential-free
+    (``cascade-refused:<stream>`` above it + ``<stream>/<name>:unowned-left-
+    in-place``), and its delete is NEVER attempted (spy). Credential-free."""
+    handle = await _lane_broker(omit_create_for=PARTIAL_STREAM)
+    setup_client = await _lane_setup_client(handle, "openship-19g-recorded-only-setup")
+    js = setup_client.jetstream(timeout=5)
+    seed_config, consumer_deletes, _stream_deletes = await _poison_apply_with_unrecorded_seed(
+        handle, js, monkeypatch
+    )
+    try:
+        with pytest.raises(nats.errors.TimeoutError):
+            async with open_broker_scope(
+                installation_id=LANE_INSTALLATION, lane_handle=handle
+            ):
+                pass
+        report = handle.leak_report()
+        leaked = report[1] if len(report) > 1 else ()
+        entries = {str(entry) for entry in leaked}
+        assert (
+            f"cascade-refused:{SEED_RECORD_STREAM}" in entries
+            and f"{SEED_RECORD_STREAM}/{seed_config.name}:unowned-left-in-place"
+            in entries
+        ), (
+            "the unrecorded resident and the stream above it are REPORTED "
+            "credential-free, never silently swept"
+        )
+        assert (SEED_RECORD_STREAM, seed_config.name) not in consumer_deletes, (
+            "the unrecorded consumer's delete was NEVER attempted"
+        )
+        seed_subjects = tuple(
+            sorted(
+                next(
+                    config.subjects
+                    for config in stream_configs(LANE_INSTALLATION)
+                    if config.name == SEED_RECORD_STREAM
+                )
+            )
+        )
+        resources_after = await _account_resources(js)
+        assert resources_after == (
+            (
+                SEED_RECORD_STREAM,
+                seed_subjects,
+                ((seed_config.name, str(seed_config.filter_subject or "")),),
+            ),
+        ), "the unrecorded in-window consumer SURVIVES with its stream"
+    finally:
+        await setup_client.close()
+        await _lane_broker_down(handle)
+
+
+@pytest.mark.asyncio
+async def test_recorded_creates_still_torn_down(tmp_path, monkeypatch):
+    """Q1 (Critical), the other half: recorded creates DO go. The apply runs
+    with FULL grants and aborts at ONE contract consumer's create door (the
+    second pair), so the FIRST contract pair landed as this context's create
+    while an OFF-contract consumer is seeded under the same stream mid-window
+    by this test's own connection. The failure cleanup tears the RECORDED pair
+    down (spy) even though the stream above the foreign resident is cascade-
+    REFUSED - it never stops at the first foreign resident - never attempts the
+    seed's delete, leaves it IN PLACE and REPORTS both credential-free.
+    Credential-free."""
+    handle = await _lane_broker()
+    setup_client = await _lane_setup_client(handle, "openship-19g-recorded-torn-setup")
+    js = setup_client.jetstream(timeout=5)
+    seed_config = next(
+        config
+        for stream, config in consumer_configs(LANE_INSTALLATION)
+        if stream == SEED_PAIR_STREAM
+    )
+    recorded_pair = next(
+        (stream, config.name)
+        for stream, config in consumer_configs(LANE_INSTALLATION)
+        if stream == SEED_RECORD_STREAM
+    )
+    consumer_deletes: list = []
+    stream_deletes: list = []
+    original_delete_consumer = JetStreamContext.delete_consumer
+    original_delete_stream = JetStreamContext.delete_stream
+
+    async def spy_delete_consumer(self, stream, consumer, *args, **kwargs):
+        consumer_deletes.append((str(stream), str(getattr(consumer, "name", consumer))))
+        return await original_delete_consumer(self, stream, consumer, *args, **kwargs)
+
+    async def spy_delete_stream(self, name, *args, **kwargs):
+        stream_deletes.append(str(name))
+        return await original_delete_stream(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(JetStreamContext, "delete_consumer", spy_delete_consumer)
+    monkeypatch.setattr(JetStreamContext, "delete_stream", spy_delete_stream)
+    maintained_ensure = broker_module.ensure_topology
+    armed = {"consumer_door": False}
+
+    async def poison_consumer_door(*, apply, js, installation_id):
+        if not apply:
+            return await maintained_ensure(
+                apply=apply, js=js, installation_id=installation_id
+            )
+        original_consumer_info = JetStreamContext.consumer_info
+
+        async def guarded_consumer_info(self, stream, *args, **kwargs):
+            # the door is poisoned ONLY during the mutating apply: the read-only
+            # preflight before it ran untouched, so the abort is pinned mid-apply
+            if armed["consumer_door"] and str(stream) == PARTIAL_STREAM:
+                raise nats.errors.TimeoutError("poisoned consumer create door")
+            return await original_consumer_info(self, stream, *args, **kwargs)
+
+        monkeypatch.setattr(JetStreamContext, "consumer_info", guarded_consumer_info)
+        armed["consumer_door"] = True
+        apply_leg = asyncio.create_task(
+            maintained_ensure(apply=True, js=js, installation_id=installation_id)
+        )
+        seeded = False
+        for _ in range(40):
+            try:
+                await js.stream_info(SEED_RECORD_STREAM)
+            except (NotFoundError, NatsError):
+                await asyncio.sleep(0.05)
+                continue
+            try:
+                await js.add_consumer(SEED_RECORD_STREAM, config=seed_config)
+                seeded = True
+            except (NotFoundError, NatsError):
+                pass
+            break
+        assert seeded, "the off-contract seed landed inside the apply window"
+        return await apply_leg
+
+    monkeypatch.setattr(broker_module, "ensure_topology", poison_consumer_door)
+    try:
+        with pytest.raises(nats.errors.TimeoutError):
+            async with open_broker_scope(
+                installation_id=LANE_INSTALLATION, lane_handle=handle
+            ):
+                pass
+        report = handle.leak_report()
+        entries = {str(entry) for entry in (report[1] if len(report) > 1 else ())}
+        assert recorded_pair in consumer_deletes, (
+            "the RECORDED contract pair is torn down even with a foreign resident "
+            "standing beside it"
+        )
+        assert (SEED_RECORD_STREAM, seed_config.name) not in consumer_deletes, (
+            "the unrecorded seed pair's delete was NEVER attempted"
+        )
+        assert SEED_RECORD_STREAM not in stream_deletes, (
+            "the stream above the unrecorded resident is cascade-REFUSED, not deleted"
+        )
+        assert f"cascade-refused:{SEED_RECORD_STREAM}" in entries, (
+            "the refusal is REPORTED credential-free"
+        )
+        assert f"{SEED_RECORD_STREAM}/{seed_config.name}:unowned-left-in-place" in entries, (
+            "the unowned resident is REPORTED credential-free"
+        )
+        resources_after = await _account_resources(js)
+        assert any(
+            name == SEED_RECORD_STREAM
+            and any(pair_name == seed_config.name for pair_name, _filter in pairs)
+            for name, _subjects, pairs in resources_after
+        ), "the seed survives exactly where the cascade refusal left it"
+    finally:
+        await setup_client.close()
+        await _lane_broker_down(handle)
+
+
+@pytest.mark.asyncio
+async def test_cascade_guard_fails_closed_on_read_error(tmp_path, monkeypatch):
+    """Q2 (Important): a cascade re-read ERROR is FAIL-CLOSED. The test-side
+    ``_owned_delete`` must NOT read a failed re-read as "no residents" and delete
+    straight over an unread cascade - it returns a ``cascade-refused:<stream>:
+    read-failed`` outcome and the stream delete is NEVER attempted (spy). The
+    read error is induced at the lane seam (a refused consumers_info read)."""
+    handle = await _lane_broker()
+    setup_client = await _lane_setup_client(handle, "openship-19g-read-closed-setup")
+    js = setup_client.jetstream(timeout=5)
+    entry, _reason = await broker_module.owned_create_stream(
+        js,
+        next(
+            config
+            for config in stream_configs(LANE_INSTALLATION)
+            if config.name == SEED_PAIR_STREAM
+        ),
+        window_start=datetime.now(UTC),
+    )
+    assert entry is not None, "the recorded stream create landed for this test"
+    stream_deletes: list = []
+    original_delete_stream = JetStreamContext.delete_stream
+
+    async def spy_delete_stream(self, name, *args, **kwargs):
+        stream_deletes.append(name)
+        return await original_delete_stream(self, name, *args, **kwargs)
+
+    def _fail_cleanup_read(*args, **kwargs):
+        raise nats.errors.Error("re-read refused at the lane seam")
+
+    monkeypatch.setattr(JetStreamContext, "delete_stream", spy_delete_stream)
+    monkeypatch.setattr(JetStreamContext, "consumers_info", _fail_cleanup_read)
+    try:
+        outcome = await _owned_delete(js, (SEED_PAIR_STREAM,), frozenset())
+        assert outcome == (f"cascade-refused:{SEED_PAIR_STREAM}:read-failed", ()), (
+            "a re-read error refuses the cascade credential-free, fail-CLOSED"
+        )
+        assert stream_deletes == [], "the stream delete was NEVER attempted over an unread cascade"
+    finally:
+        await setup_client.close()
+        await _lane_broker_down(handle)
+
+
+@pytest.mark.asyncio
+async def test_failed_add_records_nothing_and_teardown_reports(tmp_path, monkeypatch):
+    """Q2 (Important): a FAILED create call records NOTHING. The record is
+    derived from the real call site (try/except around the add), never narrated:
+    when the add is refused server-side, no phantom consumer pair lands in the
+    recorded set, so the teardown never attempts its delete (spy). Credential-
+    free."""
+    handle = await _lane_broker(omit_create_for=SEED_PAIR_STREAM)
+    setup_client = await _lane_setup_client(handle, "openship-19g-failed-add-setup")
+    js = setup_client.jetstream(timeout=5)
+    created: list = []
+    entry, _reason = await broker_module.owned_create_stream(
+        js,
+        next(
+            config
+            for config in stream_configs(LANE_INSTALLATION)
+            if config.name == CONCURRENT_STREAM
+        ),
+        window_start=datetime.now(UTC),
+    )
+    _owned_entry(created, entry, _reason)
+    phantom = next(
+        config
+        for stream, config in consumer_configs(LANE_INSTALLATION)
+        if stream == SEED_PAIR_STREAM
+    )
+    add_ok = False
+    try:
+        await js.add_consumer(SEED_PAIR_STREAM, config=phantom)
+        add_ok = True  # the door accepted: only NOW may the pair be recorded
+    except (nats.errors.TimeoutError, NatsError):
+        pass  # the add FAILED: record NOTHING for it
+    assert not add_ok, (
+        "the poisoned conf refuses the pair's create: this pin exercises the failed path"
+    )
+    consumer_deletes: list = []
+    original_delete_consumer = JetStreamContext.delete_consumer
+
+    async def spy_delete_consumer(self, stream, consumer, *args, **kwargs):
+        consumer_deletes.append((str(stream), str(getattr(consumer, "name", consumer))))
+        return await original_delete_consumer(self, stream, consumer, *args, **kwargs)
+
+    monkeypatch.setattr(JetStreamContext, "delete_consumer", spy_delete_consumer)
+
+    # the record is appended ONLY on success - derived at the call site
+    _lane_recorded_add(created, (SEED_PAIR_STREAM, phantom.name), add_ok)
+    recorded = frozenset(pair for pair in created if len(pair) >= 2)
+    for item in created:
+        await _owned_delete(js, item, recorded)
+    assert (SEED_PAIR_STREAM, phantom.name) not in consumer_deletes, (
+        "a failed add records nothing: its phantom delete is NEVER attempted"
+    )
+    resources_after = await _account_resources(js)
+    assert resources_after == (), "the recorded stream alone is torn down; the account ends EMPTY"
+    await setup_client.close()
+    await _lane_broker_down(handle)
+
+
+@pytest.mark.asyncio
+async def test_handle_scope_single_use_refuses_second_scope(tmp_path):
+    """Q3 (Important): one handle serves ONE scope at a time. A SECOND
+    ``open_broker_scope`` on the SAME provisioned handle, while the first is
+    active, is refused as the NAMED ``BrokerHandleAlreadyInScope`` BEFORE any
+    connect or mutation - no second apply runs, so the account still carries
+    exactly the FIRST scope's recorded creates. Durable: two real async-with
+    scopes on one handle. Credential-free."""
+    handle = await _lane_broker()
+    reading_client = await _lane_setup_client(handle, "openship-19g-scope-claim-read")
+    reading_js = reading_client.jetstream(timeout=5)
+    try:
+        async with open_broker_scope(
+            installation_id=LANE_INSTALLATION, lane_handle=handle
+        ):
+            with pytest.raises(_SCOPE_CLAIM_REFUSAL) as refused:
+                async with open_broker_scope(
+                    installation_id=LANE_INSTALLATION, lane_handle=handle
+                ):
+                    pass
+            assert "context at a time" in str(refused.value).lower(), (
+                "the refusal states the single-use binding credential-free"
+            )
+            resources_mid = await _account_resources(reading_js)
+            contract_names = {config.name for config in stream_configs(LANE_INSTALLATION)}
+            assert {name for name, _subjects, _consumers in resources_mid} == contract_names, (
+                "the refused second scope mutated NOTHING: the account still carries "
+                "exactly the outer scope's contract resources"
+            )
+        await _lane_broker_down(handle)
+    finally:
+        await reading_client.close()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_read_failures_are_reported(tmp_path, monkeypatch):
+    """Q4 (Important): per-name cleanup READ failures are REPORTED as
+    ``cleanup-read-failed:<name>`` credential-free - never a bare ``continue``.
+    The read error is induced at the lane seam (a refused stream_info during the
+    post-apply failure cleanup) and lands in the handle's leak report."""
+    handle = await _lane_broker(omit_create_for=PARTIAL_STREAM)
+    setup_client = await _lane_setup_client(handle, "openship-19g-read-reported-setup")
+    setup_js = setup_client.jetstream(timeout=5)  # noqa: F841 - kept open for the pin
+    armed = {"cleanup": False}
+    original_stream_info = JetStreamContext.stream_info
+
+    async def stream_info_once_unreadable(self, name, *args, **kwargs):
+        if armed["cleanup"] and name == CONCURRENT_STREAM:
+            raise nats.errors.Error("cleanup re-read refused at the lane seam")
+        return await original_stream_info(self, name, *args, **kwargs)
+
+    maintained_ensure = broker_module.ensure_topology
+
+    async def ensure_arm_before_apply(*, apply, js, installation_id):
+        if apply:
+            armed["cleanup"] = True  # arm only the post-apply cleanup reads
+        return await maintained_ensure(
+            apply=apply, js=js, installation_id=installation_id
+        )
+
+    monkeypatch.setattr(JetStreamContext, "stream_info", stream_info_once_unreadable)
+    monkeypatch.setattr(broker_module, "ensure_topology", ensure_arm_before_apply)
+    try:
+        with pytest.raises(nats.errors.TimeoutError):
+            async with open_broker_scope(
+                installation_id=LANE_INSTALLATION, lane_handle=handle
+            ):
+                pass
+        report = handle.leak_report()
+        entries = {str(entry) for entry in (report[1] if len(report) > 1 else ())}
+        assert f"cleanup-read-failed:{CONCURRENT_STREAM}" in entries, (
+            "the per-name read failure is REPORTED credential-free"
+        )
+    finally:
+        await setup_client.close()
+        await _lane_broker_down(handle)
+
+
+@pytest.mark.asyncio
+async def test_generation_failure_tears_down_created_dirs(tmp_path, monkeypatch):
+    """Q4 (Important): generation runs INSIDE the provisioning guard. A failure
+    MID-generation (the conf user-block build raises at the lane seam) must still
+    remove exactly the dirs/files generation already created - no lane store dir
+    survives the refusal. Credential-free: directory NAMES only, never contents.
+    """
+    lane_root = Path(tempfile.gettempdir())
+    before = {entry.name for entry in lane_root.glob("openship-19g-lane-*")}
+
+    def _raise_mid_generation(*args, **kwargs):
+        raise RuntimeError("generation stage failure (lane seam)")
+
+    monkeypatch.setattr(
+        broker_module, "_lane_user_blocks_with_extra_publishers", _raise_mid_generation
+    )
+    with pytest.raises(RuntimeError):
+        await _lane_broker()
+    after = {entry.name for entry in lane_root.glob("openship-19g-lane-*")}
+    assert after == before, (
+        "a mid-generation failure tears down exactly what generation created"
+    )
+
+
+@pytest.mark.asyncio
+async def test_teardown_command_failure_is_reported(tmp_path, monkeypatch):
+    """Q4 (Important): a FAILED teardown command is REPORTED, never silently
+    ignored. An ATTEMPTED removal is not a PROOF of removal: when the podman
+    stop/rm exits nonzero the container may still stand, so the handle's leak
+    report carries ``teardown-failed:<container>`` credential-free. Lane seam:
+    the verbs still run (broker discipline holds) but their exit is simulated
+    nonzero."""
+    handle = await _lane_broker()
+    real_run = broker_module.subprocess.run
+
+    def fake_run(*args, **kwargs):
+        outcome = real_run(*args, **kwargs)
+        argv = args[0]
+        if argv[0] == "podman" and argv[1] in {"stop", "rm"}:
+            return broker_module.subprocess.CompletedProcess(argv, 1)
+        return outcome
+
+    monkeypatch.setattr(broker_module.subprocess, "run", fake_run)
+    try:
+        await _lane_broker_down(handle)
+        container = handle.container_name()
+        assert container is not None, "this context did launch its own lane container"
+        report = handle.leak_report()
+        leaked = report[1] if len(report) > 1 else ()
+        assert f"teardown-failed:{container}" in {str(entry) for entry in leaked}, (
+            "a failing teardown command is REPORTED credential-free, never silently ignored"
+        )
+    finally:
+        monkeypatch.setattr(broker_module.subprocess, "run", real_run)

@@ -55,7 +55,6 @@ import uuid as uuid_module
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
-import nats
 import pytest
 import pytest_asyncio
 from nats.aio.msg import Msg
@@ -407,14 +406,10 @@ async def _lane_client(scope):
     through the runtime inbox only.
     """
     handle = scope.lane_handle
-    auth = broker_module.lane_role_credentials(handle, "runtime")
-    return await nats.connect(
-        handle.url(),
-        user=auth["user"],
-        password=auth["password"],  # rayloc:ignore
+    return await handle.open_role_client(
+        "runtime",
         name="openship-planning-v2-runtime",
         inbox_prefix=b"_INBOX.runtime",
-        connect_timeout=2,
         reconnect_time_wait=0.05,
         allow_reconnect=True,
     )

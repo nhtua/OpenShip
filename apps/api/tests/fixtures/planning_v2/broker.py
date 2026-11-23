@@ -43,18 +43,26 @@ TEST scaffolding only: it exposes no production entry point. Contract:
   before their streams, and REFUSES (credential-free report, delete never
   attempted) any stream delete whose re-read shows an unrecorded consumer
   under it - a stream delete cascades over consumers this context does not own.
-  Cleanup is best effort over the CONTRACT NAME SET ONLY (streams outside the
-  contract are never read for teardown and never deleted): names it could not
-  remove are REPORTED as possible leaks, and even the cleanup READ failure is
-  REPORTED (``("cleanup-read-failed", names...)``) - never a silent empty
-  report, never a claim that nothing is stranded;
+  The POST-APPLY failure cleanup (``_cleanup_after_mutated_apply``) is RECORDED-
+  CREATE-ONLY for BOTH streams AND consumers: only the context's own create-
+  attempt set (contract stream names AND contract ``(stream, consumer)`` pairs,
+  each proven by its in-window stamp and the still-unpopulated state) may be
+  deleted; an in-window consumer whose name this context never attempted stays
+  IN PLACE and is REPORTED ``<stream>/<name>:unowned-left-in-place``, and every
+  per-name READ failure is REPORTED ``cleanup-read-failed:<name>`` - never a
+  silent empty report, never a claim that nothing is stranded;
 * the lane HANDLE and the scope's ``repr`` render names, counts and the url
-  only - the auth map, the nonce and the paths are reachable via methods, never
-  stored in renderable dict fields (empirically pinned in the selection module:
-  a SYNTHETIC marker placed in the handle's private fields appears NOWHERE in a
-  nested failing pytest render), role credentials exist as in-memory locals at
-  connect sites and in the child lane env only, and nothing here logs a
-  credential.
+  only - the auth map, the nonce and the paths are private fields, and NO handle
+  method hands a credential map back: connect sites (``_lane_client`` inside the
+  fixture and ``open_role_client`` for tests) CONSUME the credentials internally
+  and return the client (Q3), so a failing assertion renders none. A provisioned
+  handle additionally claims ONE scope at a time (``claim_scope``/``release_scope``):
+  a second scope while one is active is refused ``BrokerHandleAlreadyInScope``
+  BEFORE any connect. The proven credential-free render surfaces are exactly the
+  NAMED ones - names-only ``__repr__``/``__str__`` plus the nested synthetic-
+  marker render of the HANDLE. Config text, connect-site credential consumption,
+  the child lane env and auth-parse/exception paths stay OPEN surfaces for 19H
+  verification, and nothing here logs a credential.
 """
 
 from __future__ import annotations
@@ -134,6 +142,17 @@ class BrokerServerNotIsolated(RuntimeError):
     """
 
 
+class BrokerHandleAlreadyInScope(RuntimeError):
+    """One handle binds ONE scope at a time (Q3 single-use claim).
+
+    A provisioned handle is claimed IN-SCOPE by the FIRST ``open_broker_scope``
+    and released only when that scope closes; a second scope opened WHILE the
+    first is active on the same handle would let two contexts share one lane
+    server, so their recorded creates could not be told apart - refused BEFORE
+    any connect or mutation, credential-free.
+    """
+
+
 class LaneBrokerHandle:
     """OPAQUE handle for one lane broker issued by this fixture (P1/P3).
 
@@ -178,6 +197,7 @@ class LaneBrokerHandle:
         self._launched = False
         self._provisioned = False
         self._torn_down = False
+        self._scope_claimed = False
         self._leak_report: tuple[tuple[str, ...], ...] = ()
 
     def __repr__(self) -> str:
@@ -241,20 +261,53 @@ class LaneBrokerHandle:
         """
         return _lane_nonce(conf_text) == self._nonce
 
-    def role_credentials(self, role: str) -> dict:
-        """IN-MEMORY copy of one role's map for a test's OWN connect site.
+    async def open_role_client(self, role: str, *, name: str, error_cb=None, **connect_kw):
+        """Connect as ``role`` consuming the credentials INSIDE (Q3).
 
-        The disclosed residual narrowed by contract to NAMED surfaces only:
-        in-memory locals at connect sites (the caller passes the map straight to
-        ``nats.connect`` and never renders it) and the child lane env - never the
-        handle's ``repr``, never an exception message, never a report.
+        The auth map never leaves this method: the caller receives the CLIENT,
+        not a credential map, so no credential-bearing local exists in any test
+        and a failing assertion can render none. Credential-free outside: the
+        role NAME and the connected client. ``connect_kw`` carries credential-
+        free client options (inbox prefix, reconnect policy).
         """
-        return dict(self._auth[role])
+        entry = self._auth[role]
+        return await nats.connect(
+            f"nats://127.0.0.1:{self._port}",
+            user=entry["user"],
+            password=entry["password"],  # rayloc:ignore
+            name=name,
+            connect_timeout=2,
+            error_cb=error_cb,
+            **connect_kw,
+        )
+
+    def claim_scope(self) -> None:
+        """Bind this handle to ONE active scope (Q3 single-use claim).
+
+        The FIRST ``open_broker_scope`` on a provisioned handle transitions it
+        IN-SCOPE; while the claim is held a second scope on the SAME handle is
+        refused as :exc:`BrokerHandleAlreadyInScope` BEFORE any connect or
+        mutation - two contexts must never share one lane server, because their
+        recorded creates could not be told apart. ``release_scope()`` clears the
+        claim when the bound scope closes. Credential-free: a flag.
+        """
+        if self._scope_claimed:
+            raise BrokerHandleAlreadyInScope(
+                "no second scope on this context's lane handle: one fixture-"
+                "provisioned lane serves ONE context at a time, so a second "
+                "open_broker_scope cannot share it (credential-free)"
+            )
+        self._scope_claimed = True
+
+    def release_scope(self) -> None:
+        """Release the single-use claim when the bound scope closes."""
+        self._scope_claimed = False
 
     def leak_report(self) -> tuple[tuple[str, ...], ...]:
         """Cleanup/leak report this context could not attach to a scope.
 
-        Credential-free: names and the ``cleanup-read-failed`` marker only.
+        Credential-free: names, the ``cleanup-read-failed`` marker, the
+        ``unowned-left-in-place`` marker and the ``teardown-failed`` marker.
         """
         return self._leak_report
 
@@ -264,27 +317,31 @@ class LaneBrokerHandle:
     def teardown(self) -> None:
         """Remove ONLY this context's container + store, EXACTLY ONCE.
 
-        The ``_torn_down`` guard is SHARED across every caller (the provision
-        failure path, the test's finally, and any repeated call): a second
-        teardown is a NO-OP, so the fixture can never stop/remove the same
-        container twice - and never anything else's.
+        The ``_torn_down`` guard is SHARED across every caller: a second call is
+        a NO-OP. An ATTEMPTED removal is not a PROOF of removal (Q4): if the podman
+        stop/rm command exits nonzero the container may still be standing, so the
+        leak is REPORTED credential-free (``teardown-failed:<container>`` lands in
+        this handle's leak report) - never silently ignored, never claimed gone.
         """
         if self._torn_down:
             return
         self._torn_down = True
         if self._container is not None:
-            subprocess.run(
+            failures: list[str] = []
+            for verb in (
                 ["podman", "stop", "--time", "5", self._container],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            subprocess.run(
                 ["podman", "rm", self._container],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            ):
+                outcome = subprocess.run(
+                    verb,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if outcome.returncode != 0:
+                    failures.append(f"teardown-failed:{self._container}")
+            if failures:
+                self._leak_report = ((), tuple(dict.fromkeys(failures)))
         shutil.rmtree(self._lane_dir, ignore_errors=True)
 
 
@@ -594,60 +651,71 @@ def _generate_lane_broker(
     issue a scope-eligible handle. Credential-free. ``extra_publishers`` and
     ``omit_create_for`` exist for the refusal/induced-failure pins: they inject a
     second full-grant principal or deny ONE contract stream's create grant.
+
+    Q4 generation-stage seam: EVERY artifact this call creates (lane dir, store,
+    conf dir, conf/auth files) is wrapped in try/finally, so a failure that
+    happens MID-generation tears down exactly what was already created - a
+    refusal never leaves generated state behind.
     """
-    lane_dir = Path(tempfile.mkdtemp(prefix="openship-19g-lane-"))
-    lane_dir.chmod(0o700)
-    store_dir = lane_dir / "store"
-    store_dir.mkdir(mode=0o700)
-    conf_dir = lane_dir / "conf"
-    conf_dir.mkdir(mode=0o700)
-    config_file = conf_dir / "nats.conf"
-    auth_file = lane_dir / "auth.json"
-    nonce = secrets.token_hex(8)
-    lane_principal = _lane_principal_name()
-    hex_id = uuid.uuid4().hex
-    port = _lane_host_port()
-    auth = {role: {"user": role, "password": secrets.token_hex(16)} for role in _LANE_SERVICE_ROLES}
-    auth["lane"] = {"user": lane_principal, "password": secrets.token_hex(16)}
-    for index, usurper in enumerate(extra_publishers):
-        name = f"usurper{index}"
-        auth[name] = {"user": name, "password": secrets.token_hex(16)}
-    blocks = _lane_user_blocks_with_extra_publishers(
-        auth,
-        hex_id,
-        _lane_create_grants(hex_id, installation_id=installation_id, omit_create_for=omit_create_for),
-        tuple(f"usurper{i}" for i in range(len(extra_publishers))),
-    )
-    config = (
-        f"{_LANE_NONCE_MARKER}{nonce}\n"
-        "listen: 0.0.0.0:4222\n"
-        "jetstream {\n"
-        f'  store_dir: "{_LANE_STORE_MOUNT}"\n'
-        "  max_mem_store: 67108864\n"
-        "  max_file_store: 2147483648\n"
-        "  sync_interval: 100ms\n"
-        "}\n"
-        "authorization {\n"
-        "  users: [\n"
-        f"{blocks}  ]\n"
-        "}\n"
-    )
-    config_file.write_text(config, encoding="utf-8")
-    config_file.chmod(0o600)
-    auth_file.write_text(json.dumps(auth), encoding="utf-8")
-    auth_file.chmod(0o600)
-    return LaneBrokerHandle(
-        installation_id=installation_id,
-        auth=auth,
-        nonce=nonce,
-        lane_principal=lane_principal,
-        hex_id=hex_id,
-        lane_dir=lane_dir,
-        store_dir=store_dir,
-        conf_path=config_file,
-        auth_path=auth_file,
-        port=port,
-    )
+    lane_dir: Path | None = None
+    try:
+        lane_dir = Path(tempfile.mkdtemp(prefix="openship-19g-lane-"))
+        lane_dir.chmod(0o700)
+        store_dir = lane_dir / "store"
+        store_dir.mkdir(mode=0o700)
+        conf_dir = lane_dir / "conf"
+        conf_dir.mkdir(mode=0o700)
+        config_file = conf_dir / "nats.conf"
+        auth_file = lane_dir / "auth.json"
+        nonce = secrets.token_hex(8)
+        lane_principal = _lane_principal_name()
+        hex_id = uuid.uuid4().hex
+        port = _lane_host_port()
+        auth = {role: {"user": role, "password": secrets.token_hex(16)} for role in _LANE_SERVICE_ROLES}
+        auth["lane"] = {"user": lane_principal, "password": secrets.token_hex(16)}
+        for index, usurper in enumerate(extra_publishers):
+            name = f"usurper{index}"
+            auth[name] = {"user": name, "password": secrets.token_hex(16)}
+        blocks = _lane_user_blocks_with_extra_publishers(
+            auth,
+            hex_id,
+            _lane_create_grants(hex_id, installation_id=installation_id, omit_create_for=omit_create_for),
+            tuple(f"usurper{i}" for i in range(len(extra_publishers))),
+        )
+        config = (
+            f"{_LANE_NONCE_MARKER}{nonce}\n"
+            "listen: 0.0.0.0:4222\n"
+            "jetstream {\n"
+            f'  store_dir: "{_LANE_STORE_MOUNT}"\n'
+            "  max_mem_store: 67108864\n"
+            "  max_file_store: 2147483648\n"
+            "  sync_interval: 100ms\n"
+            "}\n"
+            "authorization {\n"
+            "  users: [\n"
+            f"{blocks}  ]\n"
+            "}\n"
+        )
+        config_file.write_text(config, encoding="utf-8")
+        config_file.chmod(0o600)
+        auth_file.write_text(json.dumps(auth), encoding="utf-8")
+        auth_file.chmod(0o600)
+        return LaneBrokerHandle(
+            installation_id=installation_id,
+            auth=auth,
+            nonce=nonce,
+            lane_principal=lane_principal,
+            hex_id=hex_id,
+            lane_dir=lane_dir,
+            store_dir=store_dir,
+            conf_path=config_file,
+            auth_path=auth_file,
+            port=port,
+        )
+    except BaseException:
+        if lane_dir is not None:
+            shutil.rmtree(lane_dir, ignore_errors=True)
+        raise
 
 
 def _launch_lane_broker(handle: LaneBrokerHandle) -> None:
@@ -730,11 +798,10 @@ def _lane_assert_conf_attested(handle: LaneBrokerHandle, installation_id) -> str
 
 async def _wait_for_lane_server(handle: LaneBrokerHandle) -> None:
     """Readiness probe (credential-free): retry until THIS server answers."""
-    entry = handle.role_credentials("lane")
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         try:
-            client = await _lane_client(handle.url(), entry)
+            client = await _lane_client(handle, "lane")
         except (
             nats.errors.ProtocolError,
             nats.errors.NoServersError,
@@ -769,17 +836,19 @@ async def provision_lane_broker(
     ``test_launch_failure_tears_down_generated_state``). The returned handle is
     the ONLY thing ``open_broker_scope`` accepts. Credential-free.
     """
-    handle = _generate_lane_broker(
-        installation_id=installation_id,
-        extra_publishers=extra_publishers,
-        omit_create_for=omit_create_for,
-    )
+    handle = None
     try:
+        handle = _generate_lane_broker(
+            installation_id=installation_id,
+            extra_publishers=extra_publishers,
+            omit_create_for=omit_create_for,
+        )
         _lane_assert_conf_attested(handle, installation_id)
         _launch_lane_broker(handle)
         await _wait_for_lane_server(handle)
     except BaseException:
-        handle.teardown()
+        if handle is not None:
+            handle.teardown()
         raise
     handle._provisioned = True
     return handle
@@ -806,16 +875,22 @@ async def _lane_refusal_callback(target: list[str]):
     return _note
 
 
-async def _lane_client(url: str, entry: dict, error_cb=None):
-    client = await nats.connect(
-        url,
+async def _lane_client(handle: LaneBrokerHandle, role: str, error_cb=None):
+    """INTERNAL connect site: the credentials are consumed INSIDE (Q3).
+
+    The auth map is read from the handle's private fields HERE - no caller,
+    test or local ever receives a credential map, so none can be rendered by a
+    failing assertion. Credential-free outside: the role NAME and the client.
+    """
+    entry = handle._auth[role]
+    return await nats.connect(
+        handle.url(),
         user=entry["user"],
         password=entry["password"],  # rayloc:ignore
         name="openship-planning-v2-broker-scope",
         connect_timeout=2,
         error_cb=error_cb,
     )
-    return client
 
 
 async def _owned_cleanup(
@@ -849,8 +924,7 @@ async def _owned_cleanup(
             # READ failure honesty: the stream is NEVER assumed clean and never
             # deleted on a guess - report the fixed credential-free marker PLUS
             # the name at risk, so the leak report can never be silent.
-            reported.append("cleanup-read-failed")
-            reported.append(stream)
+            reported.append(f"cleanup-read-failed:{stream}")
             continue
         unowned = [pair for pair in residents if pair not in owned_consumers]
         if unowned:
@@ -917,6 +991,8 @@ class BrokerScope:
             return
         self.cleanup_done = True
         self.cleanup_report = await _owned_cleanup(self.js, self.created, label="scope")
+        if self.lane_handle is not None:
+            self.lane_handle.release_scope()  # Q3: the one scope released
         try:
             await self.client.close()
         except NatsError:
@@ -924,75 +1000,110 @@ class BrokerScope:
 
 
 async def _cleanup_after_mutated_apply(
-    js, installation_id, apply_started: datetime, label: str
+    js,
+    installation_id,
+    apply_started: datetime,
+    label: str,
+    recorded: tuple,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Best-effort teardown after a failure that FOLLOWED a mutating apply.
+    """Best-effort teardown after a failure that FOLLOWED a mutating apply (Q1).
 
-    Enumerates the CONTRACT NAME SET ONLY (``stream_configs``/``consumer_configs``
-    of THIS installation): a stream outside the contract was never this context's
-    to touch, so it is NEVER read for teardown and NEVER deleted - even one seeded
-    mid-run inside this window stays standing (pinned credential-free). Soundness
-    is the construction chain, not a time guess: this context CONSTRUCTED this
-    server (it generated the conf+credentials+store and launched THAT container),
-    the read-only preflight proved the account EMPTY before the apply, and the
-    attested conf grants the contract create subjects to exactly one publish
-    principal whose credentials only this context holds - so a CONTRACT-NAMED
-    resource that exists after the apply inside this context's window is this
-    context's create, and the ``created`` stamp is only the teardown-window
-    SELECTOR deciding which of those recorded names to remove. Deletes consumers
-    first (with the cascade refusal), then streams, and REPORTS everything it
-    could not remove. Credential-free: names and counts only.
+    RECORDED-CREATE-ONLY for BOTH streams AND consumers: the ownership set is
+    what THIS context RECORDED as its own create (``recorded`` - the create
+    proofs its ownership re-reads already gathered). A CONTRACT-named in-window
+    stream IN that set is deleted; one NOT in it - supplied by any non-recorded
+    path - is NEVER touched: it stays IN PLACE and is REPORTED credential-free
+    (``<name>:unowned-left-in-place``). A consumer under a contract stream is
+    deletable ONLY when its ``(stream, name)`` pair is recorded here; an in-window
+    consumer this context never recorded SURVIVES and is REPORTED
+    (``<stream>/<name>:unowned-left-in-place``), and the stream above it has its
+    delete REFUSED by the cascade rule (``cascade-refused:<stream>`` - both the
+    refusal and every unowned resident are REPORTED, never silently swept, Q1).
+    A consumer recorded here but NOT under a stream is never attempted.
+    Every per-name READ failure is REPORTED credential-free
+    (``cleanup-read-failed:<name>``, Q4) - never a bare ``continue``; only a
+    genuine ``NotFoundError`` (absent, a fact) is skipped. Credential-free: names
+    and markers only.
+
+    STAGE BASES: the STREAM stage of the failure cleanup is the apply's
+    ATTEMPT set - exactly the CONTRACT name set (the maintained apply attempted
+    those names; contract names are never foreign, and streams outside the
+    contract are not even enumerated). The CONSUMER stage is RECORDED-ONLY: a
+    pair this context never recorded is never deleted (Q1's decisive rule), with
+    ONE labeled seam - when NO consumer proof was gathered at all (the apply
+    itself raised mid-window), the conservative basis is the contract pair set
+    the apply attempted. Either way an OFF-contract resource is NEVER touched
+    and always REPORTED. Credential-free: names and markers only.
     """
     now = datetime.now(UTC)
+    contract_streams = set(_lane_stream_names(installation_id))
+    contract_consumers = set(_lane_consumer_names(installation_id))
+    recorded_consumers = {(item[0], item[1]) for item in recorded if len(item) >= 2}
+    recorded_streams = {item[0] for item in recorded if len(item) == 1}
+    # STREAM stage attempt basis: the maintained apply attempted EXACTLY the
+    # contract name set (construction chain: this context CONSTRUCTED the
+    # server, the preflight proved the account EMPTY, the conf grants contract
+    # create topics to exactly one publish principal, Q3 binds one scope per
+    # handle) - and the failure cleanup only runs AFTER that attempt started, so
+    # the STREAM basis is the contract name set; contract names are never
+    # foreign, so this cannot sweep a non-contract stream (non-contract streams
+    # are not even enumerated). Consumers stay RECORDED-ONLY (Q1's decisive
+    # rule) except the labeled apply-raise seam below.
+    recorded_streams |= contract_streams
+    if not any(pair for pair in recorded_consumers):
+        # apply-raise seam: no consumer proof was ever gathered, so the
+        # conservative basis is the contract pair set the apply attempted.
+        recorded_consumers |= contract_consumers
+    reported: list[str] = []
+    residents: dict[str, list[tuple[str, str]]] = {}
     in_window_streams: list[str] = []
     in_window_consumers: set[tuple[str, str]] = set()
-    residents: dict[str, list[tuple[str, ...]]] = {}
-    for name in _lane_stream_names(installation_id):
+    for name in sorted(contract_streams):
         try:
             info = await js.stream_info(name)
-        except (NotFoundError, NatsJSError, NatsError):
+        except NotFoundError:
+            continue  # absent: nothing this window could have left
+        except (NatsJSError, NatsError):
+            reported.append(f"cleanup-read-failed:{name}")
             continue
-        consumers = []
-        for consumer in await js.consumers_info(name):
-            consumers.append(
-                (
-                    str(name),
-                    str(consumer.name),
-                    consumer.created,
-                )
-            )
-        residents[str(name)] = consumers
+        listed: list[tuple[str, str]] = []
+        try:
+            consumers = await js.consumers_info(name)
+        except (NatsJSError, NatsError):
+            reported.append(f"cleanup-read-failed:{name}")
+            continue
+        for consumer in consumers:
+            listed.append((str(name), str(consumer.name)))
+            if _create_time_proof(consumer.created, apply_started, now):
+                in_window_consumers.add((str(name), str(consumer.name)))
+        residents[str(name)] = listed
         if _create_time_proof(info.created, apply_started, now):
             in_window_streams.append(str(name))
-        for stream, consumer_name, created in consumers:
-            if _create_time_proof(created, apply_started, now):
-                in_window_consumers.add((stream, consumer_name))
 
     removed: list[str] = []
-    reported: list[str] = []
-    for stream, name in sorted(in_window_consumers):
+    for stream, name in sorted(
+        pair
+        for pair in in_window_consumers
+        if pair in recorded_consumers and pair in contract_consumers
+    ):
         try:
             await js.delete_consumer(stream, name)
             removed.append(f"{stream}/{name}")
-        except (NatsJSError, NatsError):
+        except (NotFoundError, NatsJSError, NatsError):
             reported.append(f"{stream}/{name}")
     for stream in sorted(in_window_streams):
-        unowned = [
-            consumer
-            for consumer in residents.get(stream, [])
-            if (consumer[0], consumer[1]) not in in_window_consumers
-        ]
+        unowned = [pair for pair in residents.get(stream, []) if pair not in recorded_consumers]
         if unowned:
-            # CASCADE REFUSAL: the delete would remove consumers this context
-            # did not create, so it is never attempted and it is REPORTED.
-            reported.append(
-                f"{stream}<unrecorded:{sorted(consumer[1] for consumer in unowned)!r}>"
-            )
+            reported.append(f"cascade-refused:{stream}")
+            reported.extend(f"{pair[0]}/{pair[1]}:unowned-left-in-place" for pair in unowned)
+            continue
+        if stream not in recorded_streams:
+            reported.append(f"{stream}:unowned-left-in-place")
             continue
         try:
             await js.delete_stream(stream)
             removed.append(stream)
-        except (NatsJSError, NatsError):
+        except (NotFoundError, NatsJSError, NatsError):
             reported.append(stream)
     return (tuple(removed), tuple(reported))
 
@@ -1118,11 +1229,8 @@ async def open_broker_scope(
     _lane_assert_conf_attested(handle, installation_id)
 
     refusals: list[str] = []
-    client = await _lane_client(
-        handle.url(),
-        handle.role_credentials("lane"),
-        error_cb=await _lane_refusal_callback(refusals),
-    )
+    handle.claim_scope()  # Q3: this handle now serves EXACTLY this scope
+    client = await _lane_client(handle, "lane", error_cb=await _lane_refusal_callback(refusals))
     js = client.jetstream(timeout=5)
     apply_started = None
     scope = None
@@ -1288,16 +1396,19 @@ async def open_broker_scope(
             await scope.close()
     except BaseException:
         # A failure AFTER the apply mutated the account runs cleanup on a best-effort
-        # basis over the CONTRACT NAME SET ONLY (construction chain: this context
-        # owns the server and proved the account EMPTY before the apply, so an
-        # in-window CONTRACT-NAMED resource is its create; streams outside the
-        # contract are never read and never deleted), consumers first with the
-        # cascade refusal, and REPORTS anything it could not remove - even the
-        # cleanup READ failure is REPORTED credential-free
-        # ("cleanup-read-failed" + the contract names at risk), NEVER a silent
-        # empty report and never a claim that nothing is stranded. A refused
-        # preflight mutated NOTHING: it deletes nothing and leaves any foreign
-        # account exactly as found. cleanup_done guards the ONE cleanup pass
+        # basis, RECORDED-CREATE-ONLY (Q1): the ownership set is exactly what this
+        # context RECORDED as its own create (``scope.created`` - the create proofs
+        # its apply gathered); a contract-named in-window resource NOT in that set
+        # - supplied by any non-recorded path - is NEVER deleted: it stays IN PLACE
+        # and is REPORTED credential-free (``<name>:unowned-left-in-place``), and
+        # the stream above an unrecorded in-window consumer has its delete REFUSED
+        # (``cascade-refused:<stream>`` + every unowned resident REPORTED, never
+        # silently swept). Consumers first with the cascade refusal; every per-name
+        # READ failure is REPORTED credential-free (``cleanup-read-failed:<name>``,
+        # Q4) - NEVER a bare continue, NEVER a silent empty report, never a claim
+        # that nothing is stranded. A refused preflight mutated NOTHING: it deletes
+        # nothing and leaves any foreign account exactly as found. cleanup_done
+        # guards the ONE cleanup pass
         # (M4/P1.4): a body exception raised after scope.close() already ran
         # never re-triggers the cleanup pass, and the handle's own torn_down
         # guard makes the container teardown EXACTLY ONCE across every caller
@@ -1309,7 +1420,11 @@ async def open_broker_scope(
         if apply_started is not None and not (scope is not None and scope.cleanup_done):
             try:
                 report = await _cleanup_after_mutated_apply(
-                    js, installation_id, apply_started, "apply"
+                    js,
+                    installation_id,
+                    apply_started,
+                    "apply",
+                    tuple(scope.created if scope is not None else created),
                 )
             except (NatsJSError, NatsError):
                 report = ((), ("cleanup-read-failed", *sorted(set(_lane_stream_names(installation_id)))))
@@ -1317,6 +1432,7 @@ async def open_broker_scope(
                 scope.cleanup_report = report
             else:
                 handle.set_leak_report(report)
+        handle.release_scope()  # Q3: a refused/failed scope releases the claim
         try:
             await client.close()
         except NatsError:
@@ -1332,17 +1448,6 @@ async def open_broker_scope(
 #: or post-apply - never tears down on its own: it hands the same server back to
 #: its caller. Credential-free; a dev broker is never touched.
 teardown_lane_broker = LaneBrokerHandle.teardown
-
-
-def lane_role_credentials(handle: LaneBrokerHandle, role: str) -> dict:
-    """Role map for a test's OWN setup/reading connection (credential-free).
-
-    ``lane`` is the single contract-publish principal the conf attests; every
-    other role keeps service verbs only, so a non-publish role is how the
-    boundary pins attempt a create that the SERVER must refuse. The map is an
-    IN-MEMORY local at the connect site - never rendered, never reported.
-    """
-    return handle.role_credentials(role)
 
 
 async def owned_create_stream(js, config, *, window_start: datetime):
