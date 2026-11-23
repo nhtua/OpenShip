@@ -188,6 +188,81 @@ def _render_failure_excerpt(
     )
 
 
+def expect_child_fields(
+    child,
+    lane,
+    *,
+    expected_returncode: int,
+    blocked_sessions: int | None = None,
+    session_ids: dict[str, str] | None = None,
+    classes: dict[str, list[str]] | None = None,
+    checkpoint_refs: dict[str, list[str]] | None = None,
+    artifact_refs: dict[str, list[tuple[str, str, int, str]]] | None = None,
+    unavailable: int | None = None,
+) -> None:
+    """K2 validation boundary pytest CANNOT rewrite.
+
+    EVERY comparison of child-derived data (lists, tuples, classes, refs,
+    counts) lives HERE; a mismatch raises AssertionError whose message is the
+    FIXED credential-free render from :func:`_render_failure_excerpt`
+    (sanitized via the EXISTING ``pg_scope._sanitize``). Tests CALL this
+    helper instead of using ``assert`` on child-derived operands, so pytest's
+    assertion rewriting has no child-derived operand to display. Additionally,
+    pytest's failure output dumps the LOCAL VARIABLES of the frame that
+    raised: before each raise the marker-bearing frame locals (child, parsed
+    payload, loop values, the lane handle) are DELETED so even the frame dump
+    carries no child payload; ``message`` holds only the sanitized render.
+    """
+    got = want = None
+    printed = None
+    try:
+        printed = json.loads(child.stdout)
+    except (ValueError, TypeError):
+        message = (
+            "child stdout is not JSON; "
+            f"{_render_failure_excerpt(child.returncode, child.stdout, child.stderr, lane.url())}"
+        )
+        del child, printed, lane, got, want
+        raise AssertionError(message) from None
+    if child.returncode != expected_returncode or not child.stdout.strip():
+        message = (
+            "child exit/stream contract failed; "
+            f"{_render_failure_excerpt(child.returncode, child.stdout, child.stderr, lane.url())}"
+        )
+        del child, printed, lane, got, want
+        raise AssertionError(message) from None
+    mismatches: list[str] = []
+    if blocked_sessions is not None and int(printed["blocked_sessions"]) != blocked_sessions:
+        mismatches.append("blocked_sessions")
+    entry_by_id = {str(entry["session_id"]): entry for entry in printed["sessions"]}
+    for key, want in (classes or {}).items():
+        got = sorted(str(value) for value in entry_by_id[session_ids[key]]["report_classes"])
+        if got != sorted(str(value) for value in want):
+            mismatches.append(f"classes[{key}]")
+    for key, want in (checkpoint_refs or {}).items():
+        got = sorted(str(value) for value in entry_by_id[session_ids[key]]["missing_checkpoint_refs"])
+        if got != sorted(str(value) for value in want):
+            mismatches.append(f"checkpoint_refs[{key}]")
+    for key, want in (artifact_refs or {}).items():
+        got = sorted(
+            (str(ref["id"]), str(ref["sha256"]), int(ref["size_bytes"]), str(ref["media_type"]))
+            for ref in entry_by_id[session_ids[key]]["missing_artifact_refs"]
+        )
+        if got != sorted(
+            (str(rid), str(rdigest), int(rsize), str(rmedia)) for (rid, rdigest, rsize, rmedia) in want
+        ):
+            mismatches.append(f"artifact_refs[{key}]")
+    if unavailable is not None and int(printed["report"]["unavailable"]) != unavailable:
+        mismatches.append("unavailable")
+    if mismatches:
+        message = (
+            f"child payload mismatch: {','.join(sorted(mismatches))}; "
+            f"{_render_failure_excerpt(child.returncode, child.stdout, child.stderr, lane.url())}"
+        )
+        del child, printed, entry_by_id, lane, got, want
+        raise AssertionError(message) from None
+
+
 def _child_entry_guard(reached, release, entry) -> None:
     """Spawn-wrapper: an UNHANDLED child crash prints only a fixed summary.
 
@@ -198,13 +273,15 @@ def _child_entry_guard(reached, release, entry) -> None:
     """
     try:
         entry(reached, release)
-    except SystemExit:
-        # Control flow, not a crash: SystemExit carries no credential (it is
-        # the child's own exit code).
-        raise
-    except BaseException as error:
-        print("fault child died: credential-free summary", file=sys.stderr)
-        raise SystemExit(3) from error
+    except BaseException as error:  # noqa: BLE001 - payload never propagated.
+        # The ORIGINAL exception object is never propagated: a SystemExit
+        # payload need not be an int and may carry values, so only a
+        # NORMALIZED integer exit code survives this boundary and crash
+        # diagnostics are the fixed credential-free summary only.
+        code = error.code if isinstance(getattr(error, "code", None), int) else 3
+        if not isinstance(error, SystemExit):
+            print("fault child died: credential-free summary", file=sys.stderr)
+        raise SystemExit(code)
 
 
 def _spawn_at(
@@ -259,8 +336,10 @@ def _checkpoint(value: str, checkpoint_id: str) -> dict:
     return checkpoint
 
 
-def _guarded_writer(lane_url: str, session_id: str, epoch: int, run_id: str, fence: int):
-    conn = psycopg.connect(lane_url, autocommit=True)
+def _guarded_writer(lane, session_id: str, epoch: int, run_id: str, fence: int):
+    """K1: takes the OPAQUE LaneRef handle, never the URL string - the URL is
+    materialized INSIDE this frame at the connect site only."""
+    conn = psycopg.connect(lane.url(), autocommit=True)
     owner = SessionOwner(
         uuid_module.UUID(session_id), epoch, uuid_module.UUID(run_id), fence
     )
@@ -270,7 +349,7 @@ def _guarded_writer(lane_url: str, session_id: str, epoch: int, run_id: str, fen
 
 
 def _publish_thread_checkpoint(
-    lane_url: str,
+    lane,
     session_id: str,
     run_id: str,
     fence: int,
@@ -278,8 +357,12 @@ def _publish_thread_checkpoint(
     value: str,
     parent: str | None = None,
 ) -> None:
-    """One guarded parent write establishing an accepted head (under ``parent``)."""
-    conn, _owner, saver = _guarded_writer(lane_url, session_id, 1, run_id, fence)
+    """One guarded parent write establishing an accepted head (under ``parent``).
+
+    K1: takes the OPAQUE LaneRef handle; ``.url()`` is called only inside the
+    helper's connect path - parent test paths never pass the URL itself.
+    """
+    conn, _owner, saver = _guarded_writer(lane, session_id, 1, run_id, fence)
     try:
         saver.put(
             _thread_config(session_id, parent),
@@ -511,7 +594,7 @@ def test_one_accepted_lineage_survives_process_owner_race(pg_lane, live_lane):
     lane = live_lane
     accepted = uuid_module.uuid4().hex[:32]
     _publish_thread_checkpoint(
-        lane["url"].url(), lane["session_id"], lane["run_id"], 1, accepted, "accepted"
+        lane["url"], lane["session_id"], lane["run_id"], 1, accepted, "accepted"
     )
     successor_run = uuid_module.uuid4()
     with psycopg.connect(lane["url"].url(), autocommit=True) as conn:
@@ -636,7 +719,7 @@ def test_fences_and_process_death_refuse_both_saver_paths(live_lane, scenario, s
     lane = live_lane
     table = "checkpoints" if saver_path == "put" else "checkpoint_writes"
     head = uuid_module.uuid4().hex[:32]
-    _publish_thread_checkpoint(lane["url"].url(), lane["session_id"], lane["run_id"], 1, head, "accepted")
+    _publish_thread_checkpoint(lane["url"], lane["session_id"], lane["run_id"], 1, head, "accepted")
     with psycopg.connect(lane["url"].url(), autocommit=True) as conn:
         _install_fence(conn, scenario, table, pause=kill_writer)
 
@@ -745,7 +828,7 @@ def test_writer_death_rolls_back_publications_decisions_and_checkpoints(pg_lane,
     """
     lane = live_lane
     head = uuid_module.uuid4().hex[:32]
-    _publish_thread_checkpoint(lane["url"].url(), lane["session_id"], lane["run_id"], 1, head, "accepted")
+    _publish_thread_checkpoint(lane["url"], lane["session_id"], lane["run_id"], 1, head, "accepted")
     task_id = uuid_module.uuid4()
     event_id = uuid_module.uuid4()
     notice_id = uuid_module.uuid4()
@@ -1245,7 +1328,7 @@ def _restore_pair_lane(pg_lane, tmp_path):
         restored_head = uuid_module.uuid4().hex[:32]
         rows[key]["restored_head"] = restored_head
         _publish_thread_checkpoint(
-            pg_lane.url(), rows[key]["session"], rows[key]["run"], 1, restored_head, "restored"
+            pg_lane, rows[key]["session"], rows[key]["run"], 1, restored_head, "restored"
         )
     with psycopg.connect(pg_lane.url(), autocommit=True) as conn:
         conn.execute(
@@ -1296,23 +1379,19 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
             (rows["good"]["session"],),
         ).fetchone()
 
-    # A real child runs the maintained CLI: the scoped lane URL and volume
-    # settings travel through the CHILD environment only (never argv, reached
-    # INLINE so no test-scope local ever holds it). The ENTIRE CLI child body
-    # - imports, connection probe AND the CLI call - sits inside ONE
-    # credential-free guard: any unhandled crash (BaseException, including
-    # startup/import/probe failures) prints ONLY the fixed summary and exits
-    # the pinned non-zero code 3; SystemExit is re-raised explicitly because
-    # the CLI's own exit code is control flow that carries no credential.
-    child = subprocess.run(
-        [
-            "uv",
-            "run",
-            "python",
-            "-c",
-            (
-                "import os, sys\n"
-                "def _cli_body() -> int:\n"
+    # K2 discipline pinned by the nested proof: the child object is passed to
+    # the validation helper in the SAME expression - no test-frame local holds
+    # a child-bearing payload at a raise boundary.
+    expect_child_fields(
+        subprocess.run(
+            [
+                "uv",
+                "run",
+                "python",
+                "-c",
+                (
+                    "import os, sys\n"
+                    "def _cli_body() -> int:\n"
                 "    from psycopg import connect\n"
                 "    with connect(os.environ['DATABASE_URL']) as probe:\n"
                 "        database = probe.execute('SELECT current_database()').fetchone()[0]\n"
@@ -1323,8 +1402,10 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
                 "    return main(['verify-restored'])\n"
                 "try:\n"
                 "    raise SystemExit(_cli_body())\n"
-                "except SystemExit:\n"
-                "    raise\n"
+                "except SystemExit as error:\n"
+                "    code = error.code if isinstance(getattr(error, 'code', None), int) else 3\n"
+                "    # payload never propagated: only a normalized int code survives\n"
+                "    raise SystemExit(code)\n"
                 "except BaseException:\n"
                 "    print('cli child died: credential-free summary', file=sys.stderr)\n"
                 "    raise SystemExit(3)\n"
@@ -1340,56 +1421,23 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
         },
         capture_output=True,
         text=True,
-        timeout=180,
-        check=False)
-    assert child.returncode == 2 and child.stdout.strip(), _render_failure_excerpt(
-        child.returncode, child.stdout, child.stderr, pg_lane.url()
-    )
-    # Parse inside a handler whose failure message is a SANITIZED excerpt.
-    try:
-        printed = json.loads(child.stdout)
-    except (ValueError, TypeError):
-        raise AssertionError(
-            _render_failure_excerpt(
-                child.returncode, child.stdout, child.stderr, pg_lane.url()
-            )
-        ) from None
-    # SCALAR-ONLY assertions: validate extracted scalars against pinned
-    # expectations; every failure MESSAGE is the sanitized render, never a
-    # parsed dict/list from the child's stdout.
-    assert int(printed["blocked_sessions"]) == 2, _render_failure_excerpt(
-        child.returncode, child.stdout, child.stderr, pg_lane.url()
-    )
-    entry_by_id = {str(entry["session_id"]): entry for entry in printed["sessions"]}
-    good_classes = sorted(str(value) for value in entry_by_id[rows["good"]["session"]]["report_classes"])
-    broken_classes = sorted(str(value) for value in entry_by_id[rows["broken"]["session"]]["report_classes"])
-    artifact_classes = sorted(str(value) for value in entry_by_id[rows["artifact"]["session"]]["report_classes"])
-    assert good_classes == [], _render_failure_excerpt(
-        child.returncode, child.stdout, child.stderr, pg_lane.url()
-    )
-    assert broken_classes == ["missing_checkpoint_refs"], _render_failure_excerpt(
-        child.returncode, child.stdout, child.stderr, pg_lane.url()
-    )
-    assert artifact_classes == ["missing_artifact_refs"], _render_failure_excerpt(
-        child.returncode, child.stdout, child.stderr, pg_lane.url()
-    )
-    broken_checkpoint_refs = sorted(
-        str(value) for value in entry_by_id[rows["broken"]["session"]]["missing_checkpoint_refs"]
-    )
-    assert broken_checkpoint_refs == [rows["broken"]["restored_head"]], _render_failure_excerpt(
-        child.returncode, child.stdout, child.stderr, pg_lane.url()
-    )
-    artifact_ref_fields = sorted(
-        (str(ref["id"]), str(ref["sha256"]), int(ref["size_bytes"]), str(ref["media_type"]))
-        for ref in entry_by_id[rows["artifact"]["session"]]["missing_artifact_refs"]
-    )
-    assert artifact_ref_fields == [
-        (rows["artifact"]["artifact_id"], "4" * 64, 7, "text/plain")
-    ], _render_failure_excerpt(
-        child.returncode, child.stdout, child.stderr, pg_lane.url()
-    )
-    assert int(printed["report"]["unavailable"]) == 1, _render_failure_excerpt(
-        child.returncode, child.stdout, child.stderr, pg_lane.url()
+                timeout=180,
+                check=False,
+        ),
+        pg_lane,
+        expected_returncode=2,
+        blocked_sessions=2,
+        session_ids={key: rows[key]["session"] for key in ("good", "broken", "artifact")},
+        classes={
+            "good": [],
+            "broken": ["missing_checkpoint_refs"],
+            "artifact": ["missing_artifact_refs"],
+        },
+        checkpoint_refs={"broken": [rows["broken"]["restored_head"]]},
+        artifact_refs={
+            "artifact": [(rows["artifact"]["artifact_id"], "4" * 64, 7, "text/plain")],
+        },
+        unavailable=1,
     )
 
     # The audit retained the CONSISTENT session's exact identity - the named
@@ -1583,7 +1631,8 @@ def test_rendered_child_failure_excerpt_never_carries_the_lane_url():
         text=True,
         timeout=120,
         check=False)
-    assert child.returncode == 1 and child.stdout.strip()
+    assert child.returncode == 1
+    assert len(child.stdout) > 0  # scalar length - never the raw stream operand
     rendered = _render_failure_excerpt(child.returncode, child.stdout, child.stderr, synthetic)
     # Helpers with FIXED messages - the failing case cannot render the secret:
     _assert_credential_free(rendered, synthetic)
@@ -1619,8 +1668,10 @@ def test_synthetic_marker_never_reaches_rendered_surfaces():
                 "    raise RuntimeError('probe failure')\n"
                 "try:\n"
                 "    raise SystemExit(_body())\n"
-                "except SystemExit:\n"
-                "    raise\n"
+                "except SystemExit as error:\n"
+                "    code = error.code if isinstance(getattr(error, 'code', None), int) else 3\n"
+                "    # payload never propagated: only a normalized int code survives\n"
+                "    raise SystemExit(code)\n"
                 "except BaseException:\n"
                 "    print('cli child died: credential-free summary', file=sys.stderr)\n"
                 "    raise SystemExit(3)\n"
@@ -1641,6 +1692,61 @@ def test_synthetic_marker_never_reaches_rendered_surfaces():
     )
     # The crash summary stream itself carries no marker.
     _assert_credential_free(child.stderr, synthetic)
+
+
+def test_nested_pytest_render_of_validation_failure_is_credential_free(tmp_path):
+    """K2 EMPIRICAL proof (not narration): a NESTED pytest subprocess runs a
+    DELIBERATELY failing validation case whose child JSON embeds a SYNTHETIC
+    marker inside list fields; the marker must appear NOWHERE in the nested
+    run's own rendered output - the validation helper raises AssertionError
+    with a FIXED sanitized message, and a raised (not rewritten) assertion
+    displays no child-derived operand. The real lane URL is never involved.
+    """
+    synthetic = "postgresql://synthetic-marker-for-nested-render-proof:obsolete@example.invalid/synth"
+    nested = tmp_path / "task19f_fix5_nested_validation.py"
+    nested.write_text(
+        "import os\n"
+        "import json\n"
+        "import types\n"
+        "MARK = os.environ['FIX5_SYNTH_MARKER']\n"
+        "from tests.integration.test_planning_v2_qualification_postgres import (\n"
+        "    expect_child_fields,\n"
+        "    LaneRef,\n"
+        ")\n"
+        "def test_deliberate_validation_failure():\n"
+        "    expect_child_fields(\n"
+        "        types.SimpleNamespace(\n"
+        "            returncode=2,\n"
+        "            stdout=json.dumps({\n"
+        "                'blocked_sessions': 3,\n"
+        "                'sessions': [{\n"
+        "                    'session_id': 'session-good',\n"
+        "                    'report_classes': [MARK],\n"
+        "                    'missing_checkpoint_refs': [MARK],\n"
+        "                    'missing_artifact_refs': [],\n"
+        "                }],\n"
+        "                'report': {'unavailable': 3},\n"
+        "            }),\n"
+        "            stderr='',\n"
+        "        ),\n"
+        "        LaneRef(MARK, None, 'planning_v2_test_' + '0' * 32),\n"
+        "        expected_returncode=2,\n"
+        "        blocked_sessions=3,\n"
+        "        session_ids={'good': 'session-good'},\n"
+        "        classes={'good': ['missing_checkpoint_refs']},\n"
+        "    )\n"
+    )
+    run = subprocess.run(
+        ["uv", "run", "pytest", "-q", "--noconftest", str(nested)],
+        cwd=API_ROOT,
+        env={**os.environ, "FIX5_SYNTH_MARKER": synthetic, "PYTHONPATH": API_ROOT},
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False)
+    assert run.returncode == 1  # the nested case fails DELIBERATELY
+    rendered = run.stdout + run.stderr
+    _assert_credential_free(rendered, synthetic)
 
 
 def test_lane_fixture_values_render_without_credentials(pg_lane, live_lane):
@@ -1694,10 +1800,10 @@ def test_pending_write_lag_guard_pins_every_accept_reject_boundary(pg_lane, live
     """
     lane = live_lane
     parent = uuid_module.uuid4().hex[:32]
-    _publish_thread_checkpoint(lane["url"].url(), lane["session_id"], lane["run_id"], 1, parent, "parent")
+    _publish_thread_checkpoint(lane["url"], lane["session_id"], lane["run_id"], 1, parent, "parent")
     lag_head = uuid_module.uuid4().hex[:32]
     _publish_thread_checkpoint(
-        lane["url"].url(), lane["session_id"], lane["run_id"], 1, lag_head, "lag", parent
+        lane["url"], lane["session_id"], lane["run_id"], 1, lag_head, "lag", parent
     )
 
     def _rows() -> dict:
@@ -1713,7 +1819,7 @@ def test_pending_write_lag_guard_pins_every_accept_reject_boundary(pg_lane, live
                 ).fetchone()[0],
             }
 
-    _conn, _owner, saver = _guarded_writer(lane["url"].url(), lane["session_id"], 1, lane["run_id"], 1)
+    _conn, _owner, saver = _guarded_writer(lane["url"], lane["session_id"], 1, lane["run_id"], 1)
     try:
         assert _rows() == {"pending": 0, "receipts": 2}, _rows()
 
@@ -1798,7 +1904,7 @@ def test_pending_write_lag_guard_pins_every_accept_reject_boundary(pg_lane, live
         # a missing receipt.
         two_behind_head = uuid_module.uuid4().hex[:32]
         _publish_thread_checkpoint(
-            lane["url"].url(), lane["session_id"], lane["run_id"], 1, two_behind_head, "two", lag_head
+            lane["url"], lane["session_id"], lane["run_id"], 1, two_behind_head, "two", lag_head
         )
         with pytest.raises(OwnershipError):
             saver.put_writes(
