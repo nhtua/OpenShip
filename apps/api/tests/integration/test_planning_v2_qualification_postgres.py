@@ -199,8 +199,10 @@ def _child_entry_guard(reached, release, entry) -> None:
     try:
         entry(reached, release)
     except SystemExit:
+        # Control flow, not a crash: SystemExit carries no credential (it is
+        # the child's own exit code).
         raise
-    except Exception as error:
+    except BaseException as error:
         print("fault child died: credential-free summary", file=sys.stderr)
         raise SystemExit(3) from error
 
@@ -342,7 +344,7 @@ def pg_lane(tmp_path_factory):
 @pytest.fixture
 def live_lane(pg_lane):
     """One ACTIVE v6 session owning one live fenced run (guarded writes accept)."""
-    _lane_url, engine, schema = pg_lane.url(), pg_lane.engine(), pg_lane.schema()
+    engine, schema = pg_lane.engine(), pg_lane.schema()
     suffix = uuid_module.uuid4().hex[:12]
     with Session(engine, expire_on_commit=False) as db:
         user = User(
@@ -442,8 +444,7 @@ def _install_fence(conn, scenario: str, table: str, *, pause: bool) -> None:
 
 @pytest.fixture(autouse=True)
 def remove_qualification_triggers(pg_lane):
-    lane_url = pg_lane.url()
-    with psycopg.connect(lane_url, autocommit=True) as conn:
+    with psycopg.connect(pg_lane.url(), autocommit=True) as conn:
         for scenario in ("expire", "cancel", "archive", "boundary"):
             conn.execute(
                 f"DROP FUNCTION IF EXISTS qualify_fence_{scenario}() CASCADE"
@@ -1162,7 +1163,7 @@ def _restore_pair_lane(pg_lane, tmp_path):
     session ``broken`` keeps its head trio but its thread row was lost with
     the restore - exactly what the coordinated restore can leave behind.
     """
-    lane_url, engine, _schema = pg_lane.url(), pg_lane.engine(), pg_lane.schema()
+    engine = pg_lane.engine()
     suffix = uuid_module.uuid4().hex[:12]
     with Session(engine, expire_on_commit=False) as db:
         user = User(
@@ -1244,9 +1245,9 @@ def _restore_pair_lane(pg_lane, tmp_path):
         restored_head = uuid_module.uuid4().hex[:32]
         rows[key]["restored_head"] = restored_head
         _publish_thread_checkpoint(
-            lane_url, rows[key]["session"], rows[key]["run"], 1, restored_head, "restored"
+            pg_lane.url(), rows[key]["session"], rows[key]["run"], 1, restored_head, "restored"
         )
-    with psycopg.connect(lane_url, autocommit=True) as conn:
+    with psycopg.connect(pg_lane.url(), autocommit=True) as conn:
         conn.execute(
             "UPDATE conversation_sessions SET status='idle' WHERE id IN (%s, %s, %s)",
             (rows["good"]["session"], rows["broken"]["session"], rows["artifact"]["session"]),
@@ -1280,14 +1281,14 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
     task-step-attempt and tool-operation counters - while a real admission
     for the CONSISTENT session PROCEEDS (queued run created, frontier bound).
     """
-    lane_url, engine, schema = pg_lane.url(), pg_lane.engine(), pg_lane.schema()
+    engine, schema = pg_lane.engine(), pg_lane.schema()
     rows = _restore_pair_lane(pg_lane, tmp_path)
     artifact_root = tmp_path / "restored-volume"
     storage_id = uuid_module.uuid4()
     store = LocalArtifactStore(artifact_root, storage_id)
     store.initialize()
 
-    with psycopg.connect(lane_url) as conn:
+    with psycopg.connect(pg_lane.url()) as conn:
         good_before = conn.execute(
             "SELECT epoch, accepted_head_id, accepted_checkpoint_id, "
             "accepted_checkpoint_digest, state_version, input_frontier "
@@ -1296,9 +1297,13 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
         ).fetchone()
 
     # A real child runs the maintained CLI: the scoped lane URL and volume
-    # settings travel through the CHILD environment only (never argv). The
-    # child FIRST attests the database+schema its own connection lands on.
-    # An unexpected child failure prints ONLY a credential-free summary (H1).
+    # settings travel through the CHILD environment only (never argv, reached
+    # INLINE so no test-scope local ever holds it). The ENTIRE CLI child body
+    # - imports, connection probe AND the CLI call - sits inside ONE
+    # credential-free guard: any unhandled crash (BaseException, including
+    # startup/import/probe failures) prints ONLY the fixed summary and exits
+    # the pinned non-zero code 3; SystemExit is re-raised explicitly because
+    # the CLI's own exit code is control flow that carries no credential.
     child = subprocess.run(
         [
             "uv",
@@ -1307,18 +1312,20 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
             "-c",
             (
                 "import os, sys\n"
-                "from psycopg import connect\n"
-                "with connect(os.environ['DATABASE_URL']) as probe:\n"
-                "    database = probe.execute('SELECT current_database()').fetchone()[0]\n"
-                "    schemas = list(probe.execute('SELECT current_schemas(false)').fetchone()[0])\n"
-                "    assert database == 'openship_test', database\n"
-                "    assert schemas == [os.environ['OPENSHIP_EXPECTED_SCHEMA']], schemas\n"
-                "from src.openship.artifacts.maintenance import main\n"
+                "def _cli_body() -> int:\n"
+                "    from psycopg import connect\n"
+                "    with connect(os.environ['DATABASE_URL']) as probe:\n"
+                "        database = probe.execute('SELECT current_database()').fetchone()[0]\n"
+                "        schemas = list(probe.execute('SELECT current_schemas(false)').fetchone()[0])\n"
+                "        assert database == 'openship_test', database\n"
+                "        assert schemas == [os.environ['OPENSHIP_EXPECTED_SCHEMA']], schemas\n"
+                "    from src.openship.artifacts.maintenance import main\n"
+                "    return main(['verify-restored'])\n"
                 "try:\n"
-                "    raise SystemExit(main(['verify-restored']))\n"
+                "    raise SystemExit(_cli_body())\n"
                 "except SystemExit:\n"
                 "    raise\n"
-                "except Exception:\n"
+                "except BaseException:\n"
                 "    print('cli child died: credential-free summary', file=sys.stderr)\n"
                 "    raise SystemExit(3)\n"
             ),
@@ -1326,7 +1333,7 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
         cwd=API_ROOT,
         env={
             **os.environ,
-            "DATABASE_URL": lane_url,
+            "DATABASE_URL": pg_lane.url(),
             "ARTIFACT_ROOT": str(artifact_root),
             "ARTIFACT_STORAGE_ID": str(storage_id),
             "OPENSHIP_EXPECTED_SCHEMA": schema,
@@ -1336,41 +1343,60 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
         timeout=180,
         check=False)
     assert child.returncode == 2 and child.stdout.strip(), _render_failure_excerpt(
-        child.returncode, child.stdout, child.stderr, lane_url
+        child.returncode, child.stdout, child.stderr, pg_lane.url()
     )
-    # Parse inside a handler whose failure message is a SANITIZED excerpt -
-    # raw child stdout never becomes an assertion operand.
+    # Parse inside a handler whose failure message is a SANITIZED excerpt.
     try:
         printed = json.loads(child.stdout)
     except (ValueError, TypeError):
         raise AssertionError(
-            _render_failure_excerpt(child.returncode, child.stdout, child.stderr, lane_url)
+            _render_failure_excerpt(
+                child.returncode, child.stdout, child.stderr, pg_lane.url()
+            )
         ) from None
-    assert printed["blocked_sessions"] == 2, printed
-    classes_by_session = {entry["session_id"]: entry["report_classes"] for entry in printed["sessions"]}
-    # BOTH public classes come from the CHILD's own printed JSON:
-    assert "missing_artifact_refs" in classes_by_session[rows["artifact"]["session"]], classes_by_session
-    assert "missing_checkpoint_refs" in classes_by_session[rows["broken"]["session"]], classes_by_session
-    # EXACT public refs, from the CHILD's own JSON - not just the classes.
-    # The artifact row is compared on the fields the DURABLE row carries
-    # (id, sha256 digest, size, media type); the checkpoint ref on its id.
-    refs_by_session = {entry["session_id"]: entry for entry in printed["sessions"]}
-    assert set(refs_by_session[rows["broken"]["session"]]["missing_checkpoint_refs"]) == {
-        rows["broken"]["restored_head"]
-    }, printed["sessions"]
-    assert {
-        (ref["id"], ref["sha256"], ref["size_bytes"], ref["media_type"])
-        for ref in refs_by_session[rows["artifact"]["session"]]["missing_artifact_refs"]
-    } == {(rows["artifact"]["artifact_id"], "4" * 64, 7, "text/plain")}, printed["sessions"]
-    assert refs_by_session[rows["good"]["session"]]["report_classes"] == [], printed["sessions"]
-    # Reconciliation ran AFTER the audit and saw the lost artifact volume byte:
-    assert printed["report"]["unavailable"] == 1, printed["report"]
+    # SCALAR-ONLY assertions: validate extracted scalars against pinned
+    # expectations; every failure MESSAGE is the sanitized render, never a
+    # parsed dict/list from the child's stdout.
+    assert int(printed["blocked_sessions"]) == 2, _render_failure_excerpt(
+        child.returncode, child.stdout, child.stderr, pg_lane.url()
+    )
+    entry_by_id = {str(entry["session_id"]): entry for entry in printed["sessions"]}
+    good_classes = sorted(str(value) for value in entry_by_id[rows["good"]["session"]]["report_classes"])
+    broken_classes = sorted(str(value) for value in entry_by_id[rows["broken"]["session"]]["report_classes"])
+    artifact_classes = sorted(str(value) for value in entry_by_id[rows["artifact"]["session"]]["report_classes"])
+    assert good_classes == [], _render_failure_excerpt(
+        child.returncode, child.stdout, child.stderr, pg_lane.url()
+    )
+    assert broken_classes == ["missing_checkpoint_refs"], _render_failure_excerpt(
+        child.returncode, child.stdout, child.stderr, pg_lane.url()
+    )
+    assert artifact_classes == ["missing_artifact_refs"], _render_failure_excerpt(
+        child.returncode, child.stdout, child.stderr, pg_lane.url()
+    )
+    broken_checkpoint_refs = sorted(
+        str(value) for value in entry_by_id[rows["broken"]["session"]]["missing_checkpoint_refs"]
+    )
+    assert broken_checkpoint_refs == [rows["broken"]["restored_head"]], _render_failure_excerpt(
+        child.returncode, child.stdout, child.stderr, pg_lane.url()
+    )
+    artifact_ref_fields = sorted(
+        (str(ref["id"]), str(ref["sha256"]), int(ref["size_bytes"]), str(ref["media_type"]))
+        for ref in entry_by_id[rows["artifact"]["session"]]["missing_artifact_refs"]
+    )
+    assert artifact_ref_fields == [
+        (rows["artifact"]["artifact_id"], "4" * 64, 7, "text/plain")
+    ], _render_failure_excerpt(
+        child.returncode, child.stdout, child.stderr, pg_lane.url()
+    )
+    assert int(printed["report"]["unavailable"]) == 1, _render_failure_excerpt(
+        child.returncode, child.stdout, child.stderr, pg_lane.url()
+    )
 
     # The audit retained the CONSISTENT session's exact identity - the named
     # fields epoch, accepted_head_id, accepted_checkpoint_id, accepted_
     # checkpoint_digest, state_version and input_frontier are each compared
     # before vs after the audit (not an unnamed "trio").
-    with psycopg.connect(lane_url) as conn:
+    with psycopg.connect(pg_lane.url()) as conn:
         good_mid = conn.execute(
             "SELECT status, epoch, accepted_head_id, accepted_checkpoint_id, "
             "accepted_checkpoint_digest, state_version, input_frontier "
@@ -1380,7 +1406,7 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
     assert good_mid == ("idle", *good_before), (good_mid, good_before)
 
     with Session(engine, expire_on_commit=False) as db:
-        with PostgresSaver.from_conn_string(lane_url) as checkpointer:
+        with PostgresSaver.from_conn_string(pg_lane.url()) as checkpointer:
             broken_report = validate_restored_session(
                 db,
                 session_id=uuid_module.UUID(rows["broken"]["session"]),
@@ -1491,7 +1517,7 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
             == 2
         )
 
-    with psycopg.connect(lane_url) as conn:
+    with psycopg.connect(pg_lane.url()) as conn:
         good_status = conn.execute(
             "SELECT status, epoch, accepted_head_id, accepted_checkpoint_id, "
             "accepted_checkpoint_digest, state_version, input_frontier "
@@ -1563,6 +1589,58 @@ def test_rendered_child_failure_excerpt_never_carries_the_lane_url():
     _assert_credential_free(rendered, synthetic)
     # Idempotence is safe to pin here: both operands hold SYNTHETIC text only.
     assert _sanitize(rendered, synthetic) == rendered
+
+
+def test_synthetic_marker_never_reaches_rendered_surfaces():
+    """J1: a SYNTHETIC lane marker threaded through the SAME code paths appears
+    in NO rendered failure surface - fixture values (LaneRef repr), excerpt
+    renders over streams that ECHO the marker, and the guarded CLI-child crash
+    summary. Checks run through helpers raising FIXED credential-free messages;
+    a real lane secret is never an assertion operand.
+    """
+    synthetic = "postgresql://synthetic-marker-for-fix4-render-proof:obsolete@example.invalid/synth"
+    handle = LaneRef(synthetic, None, "planning_v2_test_" + "0" * 32)
+    _assert_credential_free(repr(handle), synthetic)
+    _assert_credential_free(str(handle), synthetic)
+    _assert_credential_free(repr({"lane": handle}), synthetic)
+
+    # (a) echo-through-the-render-helper, and (b) the guarded CLI-child crash
+    # summary (startup INSIDE the guard): both use the marker in child env only.
+    child = subprocess.run(
+        [
+            "uv",
+            "run",
+            "python",
+            "-c",
+            (
+                "import os, sys\n"
+                "def _body() -> int:\n"
+                "    print('died on', os.environ['DATABASE_URL'])\n"
+                "    raise RuntimeError('probe failure')\n"
+                "try:\n"
+                "    raise SystemExit(_body())\n"
+                "except SystemExit:\n"
+                "    raise\n"
+                "except BaseException:\n"
+                "    print('cli child died: credential-free summary', file=sys.stderr)\n"
+                "    raise SystemExit(3)\n"
+            ),
+        ],
+        cwd=API_ROOT,
+        env={**os.environ, "DATABASE_URL": synthetic},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False)
+    assert child.returncode == 3
+    assert "credential-free summary" in child.stderr
+    # stdout ECHOES the marker; the render is sanitized and idempotent.
+    _assert_credential_free(
+        _render_failure_excerpt(child.returncode, child.stdout, child.stderr, synthetic),
+        synthetic,
+    )
+    # The crash summary stream itself carries no marker.
+    _assert_credential_free(child.stderr, synthetic)
 
 
 def test_lane_fixture_values_render_without_credentials(pg_lane, live_lane):
@@ -1662,17 +1740,17 @@ def test_pending_write_lag_guard_pins_every_accept_reject_boundary(pg_lane, live
 
         # Competing owner (foreign run), UNCONFOUNDED: the head (lag_head) and
         # its OWN receipt row are PRESENT, the head is unchanged, and the
-        # target legitimately lags one superstep for the session. The session's
-        # ownership pointer is moved to a DEAD foreign run row (no such row in
-        # `runs`), so the foreign SessionOwner passes the session SELECT but
-        # _validate_owner's OWNER check on `runs` refuses with the maintained
-        # message "run is not the live session owner" - not the lag guard.
+        # target legitimately lags one superstep for the session. The test
+        # first INSERTS a foreign run row whose status is 'completed' (never
+        # 'running'), then moves the session's ownership pointer to it: the
+        # foreign SessionOwner passes the session SELECT but _validate_owner's
+        # OWNER check on `runs` - which requires status='running' - fetches
+        # None and refuses with the maintained message "run is not the live
+        # session owner" (the lag guard is not consulted). The pointer is
+        # restored afterwards so later legs keep the real owner.
         foreign_run = uuid_module.uuid4()
         foreign_owner = SessionOwner(uuid_module.UUID(lane["session_id"]), 1, foreign_run, 1)
         with psycopg.connect(lane["url"].url(), autocommit=True) as conn:
-            # A DEAD foreign run row (status 'created', never live) exists so
-            # the FK on owner_run_id is satisfiable; the runs SELECT in
-            # _validate_owner requires status='running', so it refuses.
             conn.execute(
                 "INSERT INTO runs (id, conversation_id, project_id, status) "
                 "VALUES (%s, %s, %s, 'completed')",
