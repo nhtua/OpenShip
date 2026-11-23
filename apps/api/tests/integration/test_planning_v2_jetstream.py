@@ -24,6 +24,17 @@ The v6 planner's own graph execution is NOT claimed here: the recorded 19E gate
 (``verify_step_v6`` refusing ``plan_invalid`` on the maintained save door's plan
 row) stays open and unreached by this module, so nothing here substitutes a
 planner success for it.
+
+What this module deliberately does NOT cover, recorded OPEN with owner 19G:
+the fixture's ``LaneWorker`` stands in for the maintained ``Worker.process_job``
+scheduling and the failure-handoff relay (``failure_handoff_state`` and
+``publish_failure_handoff``), so maintained worker scheduling and failure
+handoff are UNCOVERED here; the wait/successor case routes the successor claim
+through the durable command's ``claim_run`` door while the broker copy is only
+observed fetched and unacked - routing the successor's OWN delivery through the
+fetched-message ``prepare_run_delivery``/ack path is OPEN; and in the crash
+case the restarted delivery's deferred decision is honoured and acked without
+duplication, but lease-EXPIRY recovery (an expired lease re-taken) is OPEN.
 """
 
 from __future__ import annotations
@@ -466,12 +477,14 @@ def _lane_worker_factory(sessions, effects, monkeypatch):
 async def test_duplicate_and_out_of_order_delivery_do_not_duplicate_effects(
     planning_pg, lane_broker, monkeypatch
 ):
-    """Three broker deliveries of one command still commit one effect.
+    """TWO broker deliveries of one command still commit one effect.
 
     The transport publishes a duplicate of the same command (same message
-    identity, one copy in the stream) and the consumer pulls the redelivered
-    copy too; a NEWER generation's command arrives before the older delivery
-    settles. The maintained doors own every decision.
+    identity, one copy in the stream); the consumer pulls it, the first ack is
+    lost through a forced reconnect and the broker redelivers the SAME copy -
+    so the two deliveries are of ONE command. The maintained doors own every
+    decision; the broker's own delivery counter is what this lane compares
+    against committed effects.
     """
     sessions = planning_pg.sessions
     lane = _planning_lane(sessions, dispatch_generation=1)
@@ -614,7 +627,13 @@ async def test_publish_commit_and_ack_crashes_converge(
     planning_pg, lane_broker, monkeypatch
 ):
     """A publish that lands, a commit that survives and an ack that never
-    arrives converge to ONE committed effect and ONE admission proof."""
+    arrives converge to ONE committed effect and ONE admission proof.
+
+    The restarted delivery then settles WITHOUT duplication: its decision is
+    deferred by the still-live lease and the ack of that deferred decision is
+    accepted once. Lease-EXPIRY recovery (the lease expiring and a fresh take
+    after the crash) is NOT exercised here: OPEN, owner 19G.
+    """
     sessions = planning_pg.sessions
     lane = _planning_lane(sessions, dispatch_generation=1)
     claimed = claim_outbox_batch(
@@ -790,7 +809,13 @@ async def test_wait_ack_and_successor_command_survive_restart(
     planning_pg, lane_broker
 ):
     """A durable wait ACKs, and the grant-bearing successor command is
-    claimable by the restarted worker exactly once, with the ledger intact."""
+    claimable by the restarted worker exactly once, with the ledger intact.
+
+    The successor CLAIM itself goes through the durable command's ``claim_run``
+    door while the broker's copy is only observed fetched once and unacked:
+    routing the successor's own delivery through the fetched-message
+    ``prepare_run_delivery``/ack path is NOT exercised here - OPEN, owner 19G.
+    """
     sessions = planning_pg.sessions
     installation_id = _installation_id()
     # the maintained plan door mints the task at the worker claim's fence

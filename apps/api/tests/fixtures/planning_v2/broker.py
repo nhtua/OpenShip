@@ -16,6 +16,13 @@ TEST scaffolding only: it exposes no production entry point. Contract:
 * ``BrokerScope.close()`` deletes only those recorded resources (consumers
   before their streams) and closes its own connections. It never deletes an
   existing stream merely because a name matches;
+* OWNERSHIP (G1) is decidable only with a durable create-proof, never a name
+  difference: the account preflight proves it is EMPTY before the apply, the
+  apply runs inside a wall-clock window this context owns, and after the apply
+  each contract resource is re-read - it is recorded ONLY if absent in the
+  preflight, its ``created`` stamp falls inside this context's window and it
+  is still unpopulated. A concurrent creator's resource fails the proof and is
+  REFUSED and left IN PLACE, never recorded and never deleted;
 * the scope's ``repr`` renders names and counts only - role credentials live
   in the 0600 lane file (PATHS in, VALUES never), and nothing here logs a
   credential.
@@ -25,11 +32,13 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import nats
 from nats.errors import Error as NatsError
 from nats.js.errors import Error as NatsJSError
+from nats.js.errors import NotFoundError
 
 from src.openship.messaging.topology import (
     consumer_configs,
@@ -69,6 +78,24 @@ def _lane_consumer_names(installation_id) -> tuple[tuple[str, str], ...]:
         (stream, config.name)
         for stream, config in consumer_configs(installation_id)
         if config.name is not None
+    )
+
+
+def _create_time_proof(created_at, apply_started, apply_ended) -> bool:
+    """True only when the broker's own stamp falls inside THIS window.
+
+    The lane broker's ``created`` field is a UTC datetime with microsecond
+    precision from the same host clock, so a resource supplied by a
+    concurrent creator BEFORE the apply window opens fails this test -
+    ownership is a durable attribute, never a name match.
+    """
+    if created_at is None:
+        return False
+    stamp = created_at if created_at.tzinfo else created_at.replace(tzinfo=UTC)
+    return (
+        apply_started - timedelta(milliseconds=100)
+        <= stamp
+        <= apply_ended + timedelta(milliseconds=500)
     )
 
 
@@ -188,8 +215,7 @@ async def open_broker_scope(
 
         # ACCOUNT isolation preflight - READ-ONLY enumeration, before anything
         # mutates: every existing resource must belong to this installation's
-        # contract, and the contract resources that exist must match its
-        # configs (fixed names with foreign subjects are NOT enough).
+        # contract (fixed names with foreign subjects are NOT enough).
         existing_streams = await _account_streams(js)
         foreign_streams = [
             name for name in existing_streams if name not in contract_streams
@@ -210,6 +236,20 @@ async def open_broker_scope(
                 f"{sorted(map(str, foreign_consumers))!r}: test-broker isolation "
                 "not established"
             )
+        # G1: EMPTY-before-apply. Ownership of created resources is decidable
+        # ONLY on a fresh account: any pre-existing resource - even under a
+        # CONTRACT name - is not this context's to create or clean up, so the
+        # context refuses before any mutation. A name-only match is never
+        # sufficient.
+        if existing_streams or existing_consumers:
+            raise BrokerAccountNotIsolated(
+                "the account is not empty before the contract apply: found "
+                f"streams {sorted(existing_streams)!r}, consumers "
+                f"{sorted(map(str, existing_consumers))!r}; created-resource "
+                "ownership is decidable only on an empty lane account "
+                "(EMPTY-before-apply + this context's create-proof window), "
+                "never by name difference"
+            )
         report = await ensure_topology(
             apply=False, js=js, installation_id=installation_id
         )
@@ -225,10 +265,13 @@ async def open_broker_scope(
                 "by another installation; request a separate test broker"
             )
 
-        # Readiness THROUGH the maintained contract; this is the ONLY mutation.
+        # Readiness THROUGH the maintained contract; this is the ONLY mutation,
+        # bracketed by THIS context's own wall-clock window.
+        apply_started = datetime.now(UTC)
         applied = await ensure_topology(
             apply=True, js=js, installation_id=installation_id
         )
+        apply_ended = datetime.now(UTC)
         if not applied.ready:
             not_ready = [
                 item.name
@@ -238,16 +281,54 @@ async def open_broker_scope(
             raise BrokerAccountNotIsolated(
                 f"broker topology not ready {not_ready!r} after the contract apply"
             )
-        created = [
-            (name,)
-            for name in contract_streams
-            if name not in existing_streams
-        ]
-        created += [
-            pair
-            for pair in contract_consumers
-            if pair not in existing_consumers
-        ]
+
+        # OWNERSHIP by durable create-proof, never name difference: re-read
+        # the account and record a resource ONLY when the broker's own
+        # attributes prove THIS context created it inside the apply window
+        # (absent in the preflight, created_at inside the window, unpopulated).
+        created: list = []
+        unowned: list = []
+        for name in contract_streams:
+            try:
+                info = await js.stream_info(name)
+            except NotFoundError:
+                continue  # the create failed: NOT recorded, owns nothing
+            if (
+                _create_time_proof(info.created, apply_started, apply_ended)
+                and (info.state.messages or 0) == 0
+            ):
+                created.append((name,))
+            else:
+                unowned.append(name)
+        for stream, name in contract_consumers:
+            try:
+                consumer = await js.consumer_info(stream, name)
+            except NotFoundError:
+                continue  # the create failed: NOT recorded, owns nothing
+            backlog_free = (
+                (consumer.num_ack_pending or 0) == 0
+                and (consumer.num_pending or 0) == 0
+                and (consumer.num_redelivered or 0) == 0
+                and (consumer.delivered is None or consumer.delivered.consumer_seq == 0)
+            )
+            if (
+                _create_time_proof(consumer.created, apply_started, apply_ended)
+                and backlog_free
+            ):
+                created.append((stream, name))
+            else:
+                unowned.append(f"{stream}/{name}")
+        if unowned:
+            # A concurrent creator supplied these: attributes do not match
+            # this context's window/creation, so ownership is UNVERIFIED -
+            # refuse, leave them IN PLACE, and record no cleanup for them.
+            raise BrokerAccountNotIsolated(
+                "concurrent creators supplied "
+                f"{sorted(unowned)!r} during the apply: durable create proof "
+                "failed (created_at outside this context's apply window or "
+                "already populated); left in place, NOT recorded - this "
+                "context owns no cleanup for resources it did not create"
+            )
         scope = BrokerScope(client, js, installation_id, path, created)
         try:
             yield scope
