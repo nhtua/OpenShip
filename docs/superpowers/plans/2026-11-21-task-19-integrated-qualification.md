@@ -703,14 +703,29 @@ exhausted burst cannot re-mark them (minor C; fix round 2 observes the
 first covering burst's completion through the store's own accessor before
 the later burst starts); no second outcome is fabricated anywhere
 (single-operation assertions everywhere).
+Fix round 3 (base `a82d3c5`) keeps that door UNCHANGED (R7: the card's
+debt copy renders `the retry below re-arms it` ONLY while the maintained
+pending-refresh control exists — with the door absent the copy says
+`the next bounded settling burst retries it at the server`, pinned for BOTH
+states on the REAL ChatView tree); `laneDebtForTask` now attributes debt
+PER TASK through the maintained `laneTaskIds` run→task linkage (R8: two
+v6 tasks in one conversation, debt on one, the other shows 0 — RED vs the
+`a82d3c5` blob), and the task's conversations come from that same linkage
+so the display survives a snapshot reload with no live task event (R9,
+component-level; the Playwright reload journey stays OPEN); the covered-task
+pin now OBSERVES the `decisionPendingRefresh` true→false transition with the
+property PRESENT instead of standing in call counts (R12); and the mid-flight
+pin records WHICH served call each response came from so the in-flight
+ordering is attested (R13).
 STAGE E gates as measured: credential-free lane `2,890 passed / 29 skipped
 / 0 failed` (floor 2890/29/0 — controller sweep at the committed tree;
 an earlier worktree sweep counted `2,898` because EIGHT scratch
 `tests/full_stack/` modules never committed were collected then —
 recorded separately, never smoothed); PG regression `52 passed / 1
-failed` with the ONE preserved `plan_invalid`; web `46 files / 504
+failed` with the ONE preserved `plan_invalid`; web `46 files / 506
 tests / 0 failed` (floor 46/501: +5 unit pins +2 fix-round-1 pins
-+1 fix-round-2 pin), `pnpm typecheck` + `pnpm build` green; Alembic head
++1 fix-round-2 pin +2 fix-round-3 pins), `pnpm typecheck` + `pnpm build`
+green; Alembic head
 `planning047` via `uv run alembic --config alembic.ini heads` from
 `apps/api` (verified: prints `planning047 (head)`) and `git diff
 --exit-code a820c05 -- apps/api/alembic/versions` from the REPOSITORY

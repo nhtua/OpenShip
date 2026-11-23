@@ -1146,17 +1146,40 @@ export const useChatStore = defineStore('chat', () => {
     return new Set(laneWorkUnresolved.value)
   }
 
-  // 19H fix 2 (R2): DISPLAY-ONLY count of retained lane debt for the
-  // conversation a v6 task belongs to — the mounted card surface reads this
-  // copy; it is never consulted by any fold or door (no new authority, no
-  // consent semantics, no payload field).
+  // 19H fix 3 (R8, R9): DISPLAY-ONLY debt count ATTRIBUTED TO THE TASK. A
+  // retained lane `convId|operationId` belongs to this task ONLY when the
+  // MAINTAINED linkage (`laneTaskIds`: conversation → run → task, written from
+  // task-event payloads and from snapshot folds via `writeLaneLinkage`) names
+  // the lane's operation `run_id` for this task — an unlinked or differently-
+  // linked lane is not this task's debt (R8). The task's conversations come
+  // from that same linkage (plus the live-event map), so the display survives
+  // a snapshot reload that carries no live task event (R9). Copy for the UI
+  // and test evidence only: never consulted by any fold or door — no new
+  // authority, no consent semantics, no payload field.
   function laneDebtForTask(taskId: string): number {
-    const debtConversation = v6TaskConversation.value.get(taskId)
-    if (!debtConversation) return 0
+    const conversations = new Set<string>()
+    for (const [conversationId, lanesByRun] of laneTaskIds.value) {
+      for (const linkedTask of lanesByRun.values()) {
+        if (linkedTask === taskId) {
+          conversations.add(conversationId)
+          break
+        }
+      }
+    }
+    const liveConversation = v6TaskConversation.value.get(taskId)
+    if (liveConversation) conversations.add(liveConversation)
     let unresolvedCount = 0
-    for (const retainedKey of laneWorkUnresolved.value) {
-      const separator = retainedKey.lastIndexOf('|')
-      if (separator > 0 && retainedKey.slice(0, separator) === debtConversation) unresolvedCount += 1
+    for (const conversationId of conversations) {
+      const operationsById = toolOperationsByConversation.value.get(conversationId)
+      for (const retainedKey of laneWorkUnresolved.value) {
+        const separator = retainedKey.lastIndexOf('|')
+        if (separator <= 0 || retainedKey.slice(0, separator) !== conversationId) continue
+        const retainedOperation = retainedKey.slice(separator + 1)
+        const runId = operationsById?.get(retainedOperation)?.run_id ?? null
+        // Attribution ONLY through the maintained linkage: a retained lane
+        // counts for this task when its operation's run is the task's run.
+        if (taskLaneFor(conversationId, runId) === taskId) unresolvedCount += 1
+      }
     }
     return unresolvedCount
   }

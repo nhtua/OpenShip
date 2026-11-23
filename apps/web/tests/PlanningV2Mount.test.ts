@@ -2155,7 +2155,7 @@ describe('PlanningV2Mount', () => {
       () => {
         expect(chat.laneDebtForTask(TASK_ID)).toBe(1)
         expect(wrapper.get('[data-testid="task-decision-lane-debt"]').text())
-          .toContain('lane settling debt 1')
+          .toContain('lane settling debt 1 · the retry below re-arms it at the server')
       },
       { timeout: wait },
     )
@@ -2184,6 +2184,120 @@ describe('PlanningV2Mount', () => {
       },
       { timeout: wait },
     )
+    wrapper.unmount()
+  })
+
+  // 19H fix 3 (R7a + R9): the card copy must stay TRUTHFUL when the maintained
+  // door does NOT hold — debt renders with the "next bounded settling burst"
+  // wording and NO retry control is mounted; and the display must RESOLVE after
+  // a snapshot reload ALONE (the task's conversation comes from the maintained
+  // run→task linkage, not only from a live task event). Component-level proof
+  // through the REAL ChatView tree; the Playwright reload journey stays OPEN
+  // (owner 19H follow-up).
+  it('a reloaded card shows lane debt honestly while no retry control exists', async () => {
+    // FRESH conversation: nothing earlier in this file touched 'c9', so the
+    // card's door state is exactly what the reload machinery leaves it — NO
+    // pending-refresh (no exhausted burst ever ran here).
+    const task9 = '44444444-4444-4444-4444-444444444444'
+    const run9 = '99999999-9999-9999-9999-999999999999'
+    const originRun9 = '55555555-5555-5555-5555-555555555555'
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c9')
+    const chat = useChatStore()
+    chat.messages = [
+      { id: 'ask-9', role: 'user', content: 'Chart the weather', conversation_id: 'c9', run_id: originRun9, created_at: '2026-11-01T00:00:00Z' },
+    ]
+    chat.runCards.set('c9', {
+      run_id: run9, status: 'waiting_input', started_at: null, ended_at: null, usage: null,
+      model: null, attempts: [], error_code: null, error_message: null,
+    } as never)
+    // RELOAD ONLY: the authenticated snapshot fold (NO live task event at all)
+    // writes the run→task linkage the debt display now follows (R9).
+    chat.foldSnapshotV2Surfaces(
+      'c9',
+      {
+        conversation_id: 'c9',
+        sequence: 9,
+        events: [],
+        session: null,
+        task_summaries: {
+          [task9]: {
+            ...v6Summary(),
+            task_id: task9,
+            origin_run_id: originRun9,
+            current_run_id: run9,
+          },
+        },
+      },
+    )
+    const laneReport: import('@/types').PythonReportSummaryV2 = {
+      schema_version: 2,
+      report_id: '88888888-8888-8888-8888-888888888888',
+      operation_id: 'operation-9',
+      status: 'failed',
+      error_code: 'python_exception',
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified: false,
+      completion_observed: true,
+      exit_code: 2,
+    }
+    const hydratedOperation: import('@/types').ToolOperationSummary = {
+      id: 'operation-9',
+      run_id: run9,
+      conversation_id: 'c9',
+      logical_call_id: 'call-lane-9',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'a'.repeat(64),
+      status: 'failed',
+      error_code: 'python_exception',
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-12T09:00:00Z',
+      updated_at: '2026-11-12T09:00:00Z',
+      finished_at: '2026-11-12T10:00:00Z',
+    }
+    const opsRead = vi.mocked(runsApi).getOperations
+    const reloadEntries = [
+      { value: { items: [{ ...hydratedOperation, python_report: laneReport }], next_cursor: null } },
+      { error: new Error('settling read failed') },
+    ]
+    opsRead.mockImplementation(async (...args) => {
+      const entry = reloadEntries.shift() ?? {}
+      if (entry.error) throw entry.error
+      return { data: entry.value ?? { items: [], next_cursor: null } } as never
+    })
+    await chat.hydrateRunOperations('c9', run9)
+    chat.processDurableEvent({
+      id: 'reload-outcome',
+      conversation_id: 'c9',
+      run_id: run9,
+      sequence: 20,
+      type: 'python.operation_outcome',
+      payload: { schema_version: 2, operation: laneReport },
+      created_at: '2026-11-12T11:00:00Z',
+    } as never)
+    await vi.waitFor(
+      () => {
+        // R9: linkage-derived — the accessor sees the debt with NO live event.
+        expect(chat.unresolvedLaneRefresh().has('c9|operation-9')).toBe(true)
+        expect(chat.laneDebtForTask(task9)).toBe(1)
+        const debtLines = wrapper.findAll('[data-testid="task-decision-lane-debt"]')
+        expect(debtLines.length).toBeGreaterThan(0)
+        expect(
+          debtLines.every((line) =>
+            line.text() === 'lane settling debt 1 · the next bounded settling burst retries it at the server',
+          ),
+        ).toBe(true)
+      },
+      { timeout: wait },
+    )
+    // R7(a): the door does not hold here → the control is ABSENT and the copy
+    // never advertises one.
+    expect(wrapper.find('[data-testid="task-decision-v6-retry"]').exists()).toBe(false)
+    expect(wrapper.element!.textContent.includes('the retry below re-arms it')).toBe(false)
     wrapper.unmount()
   })
 })

@@ -2281,14 +2281,32 @@ describe('chat store', () => {
 
   // Responses served in call order; optional per-entry hold runs WHILE the
   // page read is in flight. A missing entry serves an exhausted empty page.
+  // 19H fix 3 (R13): an optional entry LABEL records, at the moment each
+  // response is CONSUMED, how many lane requests had been dispatched — so
+  // "landed while the settling burst was in flight" is ATTESTED (the burst's
+  // request already counted, its response not yet arrived), not inferred from
+  // microtask scheduling.
+  // 19H fix 3 (R13): optional entry LABELS record WHICH served call each
+  // response came from (servedAtCall) and how many lane requests had been
+  // dispatched at that moment (dispatchedThen) — so "a burst's request was
+  // dispatched while its response had not yet landed" is ATTESTED against the
+  // served-call ledger, not inferred from microtask scheduling.
   const servedLaneCalls: Array<Array<unknown>> = []
-  const armOperations = (entries: Array<{ value?: { items: unknown[]; next_cursor: string | null }; error?: Error; hold?: () => Promise<void> }>) => {
+  const laneArrivals: Array<{ label: string; dispatchedThen: number; servedAtCall: number }> = []
+  const armOperations = (entries: Array<{ value?: { items: unknown[]; next_cursor: string | null }; error?: Error; hold?: () => Promise<void>; label?: string }>) => {
     let served = 0
     mockRunsApi.getOperations.mockImplementation(async (...args) => {
       servedLaneCalls.push([...args])
       const entry = served < entries.length ? entries[served++] : {}
       if (entry.hold) await entry.hold()
       if (entry.error) throw entry.error
+      if (entry.label) {
+        laneArrivals.push({
+          label: entry.label,
+          dispatchedThen: servedLaneCalls.length,
+          servedAtCall: served,
+        })
+      }
       return { data: entry.value ?? { items: [], next_cursor: null } } as never
     })
   }
@@ -2361,10 +2379,12 @@ describe('chat store', () => {
 
   it('retains mid-flight debt after a settled burst and makes it retryable', async () => {
     const chat = useChatStore()
+    const arrivalsFrom = laneArrivals.length
     armOperations([
-      { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
+      { label: 'detection read', value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
     ])
     await chat.hydrateRunOperations('c1', 'run-lane')
+    const callsBeforeOverlap = servedLaneCalls.length
 
     // 19H fix 2 (R1): exactly ONE outcome envelope for this operation end to
     // end. The debt arises from MAINTAINED READ MECHANICS ALONE: the single
@@ -2376,20 +2396,46 @@ describe('chat store', () => {
     // refused while one is in flight) even though the burst settles its own
     // page. No second envelope is ever delivered for this operation.
     armOperations([
-      { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
-      { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
-      { value: { items: [laneOperation('2026-11-12T13:00:00Z', outcomeReport('failed', 2))], next_cursor: null } },
+      { label: 'first overlapping read', value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
+      { label: 'second overlapping read', value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
+      { label: 'settling burst read', value: { items: [laneOperation('2026-11-12T13:00:00Z', outcomeReport('failed', 2))], next_cursor: null } },
     ])
     const firstRead = chat.hydrateRunOperations('c1', 'run-lane')
     const secondRead = chat.hydrateRunOperations('c1', 'run-lane')
     chat.processDurableEvent(outcomeEnvelope(12, outcomeReport('failed', 2)))
     await firstRead
+    // In-flight witness: the FIRST read's landing resolved its collision AT THE
+    // SERVER — its settling burst's request is the THIRD lane request this pin
+    // dispatched, dispatched while the SECOND overlapping response had not yet
+    // been merged (secondRead is still awaited below).
+    const servedAfterFirstRead = servedLaneCalls.length - callsBeforeOverlap
+    expect(servedAfterFirstRead).toBe(3)
     await secondRead
 
     await vi.waitFor(() => expect([...chat.unresolvedLaneRefresh()]).toEqual([laneKey]))
     expect([...chat.toolOperationsByConversation.get('c1')!.keys()]).toEqual(['operation-1'])
+
+    // R13 (fix 3): the overlap is ATTESTED against the served-call ledger. The
+    // labels record WHICH served call each response came from, relative to this
+    // pin's own lane calls: the first overlapping page was call 1, the second
+    // overlapping page call 2, and the settling burst's read call 3. The burst's
+    // request was dispatched (witness above: 3 requests dispatched right after
+    // the FIRST read landed, secondRead not yet merged), and after BOTH reads
+    // land the total is STILL 3 — the second ambiguous read REFUSED a second
+    // settling request ("at most one re-read per lane while one is in flight"),
+    // so the single settling response (call 3) belongs to the FIRST burst.
+    const relativeArrivals = laneArrivals.slice(arrivalsFrom + 1)
+    expect(relativeArrivals.map((arrival) => arrival.label)).toEqual(
+      ['first overlapping read', 'second overlapping read', 'settling burst read'],
+    )
+    expect(relativeArrivals.map((arrival) => arrival.dispatchedThen - callsBeforeOverlap))
+      .toEqual([1, 2, 3])
+    const secondOverlap = relativeArrivals.find((arrival) => arrival.label === 'second overlapping read')!
+    expect(secondOverlap.servedAtCall).toBe(2)
+    expect(servedLaneCalls.length - callsBeforeOverlap).toBe(3)
+
     armOperations([
-      { value: { items: [laneOperation('2026-11-12T15:00:00Z', outcomeReport('failed', 2))], next_cursor: null } },
+      { label: 'retry burst read', value: { items: [laneOperation('2026-11-12T15:00:00Z', outcomeReport('failed', 2))], next_cursor: null } },
     ])
     await chat.retryLaneRefresh('operation-1')
     await vi.waitFor(() => expect([...chat.unresolvedLaneRefresh()]).toEqual([]))
@@ -2481,16 +2527,18 @@ describe('chat store', () => {
       ],
       pending_decision_id: `request-${sequence}`,
     })
-    const snapshotCalls: Array<string> = []
+    // The bounded authenticated read, served with the moment it ATTESTS.
     const serveSnapshot = (sequence: number) => {
-      mockRunsApi.getSnapshot.mockImplementation(async (id: string) => {
-        snapshotCalls.push(id)
-        return {
-          data: { conversation_id: 'c1', sequence, events: [], runs: [], tasks: [] } as never,
-        }
-      })
+      mockRunsApi.getSnapshot.mockImplementation(async (id: string) => ({
+        data: { conversation_id: 'c1', sequence, events: [], runs: [], tasks: [] } as never,
+      }))
     }
-    serveSnapshot(12)
+
+    // PHASE 1 — the covering event joins a burst whose read ends EXHAUSTED
+    // (attests 4, below the requested 6): the card's own pending-refresh
+    // TRANSITION to true is OBSERVED through the maintained accessor (the
+    // property becomes PRESENT — never a defaulted `?? false`).
+    serveSnapshot(4)
     useChatStore().processDurableEvent({
       id: 'task-covering',
       conversation_id: 'c1',
@@ -2500,19 +2548,31 @@ describe('chat store', () => {
       payload: { schema_version: 2, task: taskSummary('task-covered', 6) },
       created_at: '2026-11-12T12:00:00Z',
     } as never)
-    await vi.waitFor(() => {
-      // R5 (19H fix 2): the FIRST covering burst OBSERVABLY completed — its
-      // authenticated snapshot read landed (the door was called) AND the
-      // covering fold's own card is visible through the store's accessor with
-      // its pending-refresh state retired (never re-marked) — before the
-      // later burst may start.
-      expect(snapshotCalls.length).toBeGreaterThanOrEqual(1)
-      expect(taskProgress.cardsV2.get('task-covered')?.task_id).toBe('task-covered')
-      expect(taskProgress.cardsV2.get('task-covered')?.decisionPendingRefresh ?? false).toBe(false)
-    })
+    await vi.waitFor(
+      () => expect(taskProgress.cardsV2.get('task-covered')?.decisionPendingRefresh).toBe(true),
+    )
 
-    // Only after that covering burst completed does the later, unrelated
-    // exhausted burst start — it marks ONLY the new task.
+    // PHASE 2 — the pending retry RE-ARMS the authenticated read and a COVERING
+    // read lands (attests 12, at/above the requested 7): the accessor now shows
+    // the property PRESENT and FALSE — the covering burst COMPLETED and retired
+    // the task — observed as the true→false TRANSITION, not a mock call count.
+    serveSnapshot(12)
+    useChatStore().processDurableEvent({
+      id: 'task-covering-retry',
+      conversation_id: 'c1',
+      run_id: 'current-run-1',
+      sequence: 7,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: taskSummary('task-covered', 7) },
+      created_at: '2026-11-12T12:00:05Z',
+    } as never)
+    await vi.waitFor(
+      () => expect(taskProgress.cardsV2.get('task-covered')?.decisionPendingRefresh).toBe(false),
+    )
+
+    // PHASE 3 — only after that transition completes does the later, unrelated
+    // EXHAUSTED burst start: it marks the NEW task and CANNOT re-mark the
+    // covered one (its retirement survives coverage).
     serveSnapshot(9)
     useChatStore().processDurableEvent({
       id: 'task-later',
@@ -2525,8 +2585,89 @@ describe('chat store', () => {
     } as never)
     await vi.waitFor(() => {
       expect(taskProgress.cardsV2.get('task-later')?.decisionPendingRefresh).toBe(true)
-      expect(taskProgress.cardsV2.get('task-covered')?.decisionPendingRefresh ?? false).toBe(false)
+      expect(taskProgress.cardsV2.get('task-covered')?.decisionPendingRefresh).toBe(false)
     })
+  })
+
+  // 19H fix 3 (R8): retained lane debt is ATTRIBUTED per task through the
+  // maintained run→task linkage (`laneTaskIds` written from task-event
+  // payloads and snapshots; `taskLaneFor` consulted): two v6 tasks share ONE
+  // conversation, the retained lane's operation names run 'run-a' — only the
+  // task linked to that run shows the debt; the other task shows NONE.
+  it('attributes retained lane debt only to the task whose linked run carries the lane', async () => {
+    const chat = useChatStore()
+    mockRunsApi.getSnapshot.mockImplementation(async (id: string) => ({
+      data: { conversation_id: 'c1', sequence: 99, events: [], runs: [], tasks: [] } as never,
+    }))
+    for (const [taskId, runId, sequence] of [['task-a', 'run-a', 1], ['task-b', 'run-b', 2]]) {
+      chat.processDurableEvent({
+        id: `link-task-${taskId}`,
+        conversation_id: 'c1',
+        run_id: runId,
+        sequence,
+        type: 'task.continuation_requested',
+        payload: {
+          schema_version: 2,
+          task: {
+            schema_version: 2,
+            task_id: taskId,
+            origin_run_id: `origin-${taskId}`,
+            current_run_id: runId,
+            plan_revision: 2,
+            disposition: 'partial',
+            step_count: 1,
+            attempt_count: 0,
+            cycle_count: 0,
+            source_links: [],
+            report_links: [],
+            verified_outputs: [],
+            allowance_lines: [],
+            pending_decision_id: null,
+          },
+        },
+        created_at: '2026-11-12T11:00:00Z',
+      } as never)
+    }
+
+    // The lane lands under run-a (its operation record names that run), then
+    // ONE envelope whose settling read FAILS — debt retained for the lane.
+    // Fresh ids keep this pin independent of the lane state earlier pins grew.
+    const laneKey9 = 'c1|operation-9'
+    const laneReport9: import('@/types').PythonReportSummaryV2 = {
+      ...outcomeReport('failed', 2),
+      operation_id: 'operation-9',
+    }
+    armOperations([
+      {
+        value: {
+          items: [{ ...laneOperation('2026-11-12T21:00:00Z', laneReport9), id: 'operation-9', run_id: 'run-a' }],
+          next_cursor: null,
+        },
+      },
+      { error: new Error('settling read failed') },
+    ])
+    await chat.hydrateRunOperations('c1', 'run-a')
+    chat.processDurableEvent({
+      sequence: 90,
+      type: 'python.operation_outcome',
+      conversation_id: 'c1',
+      run_id: 'run-a',
+      id: 'link-outcome-9',
+      created_at: '2026-11-12T11:30:00Z',
+      payload: { schema_version: 2, operation: laneReport9 },
+    } as never)
+    await vi.waitFor(() => expect(chat.unresolvedLaneRefresh().has(laneKey9)).toBe(true))
+
+    // Attribution: the debt belongs to the task whose LINKED run carries the
+    // lane; the sibling task in the same conversation shows none.
+    const attributed = new Map<string, string | null>()
+    for (const retainedKey of chat.unresolvedLaneRefresh()) {
+      const operationId = retainedKey.slice(retainedKey.lastIndexOf('|') + 1)
+      attributed.set(retainedKey, chat.toolOperationsByConversation.get('c1')?.get(operationId)?.run_id)
+    }
+    expect(attributed.get(laneKey9)).toBe('run-a')
+    expect(chat.laneDebtForTask('task-a')).toBe(1)
+    expect(chat.laneDebtForTask('task-b')).toBe(0)
   })
 
   // 19H fix 1 (N4): a resumed burst whose FIRST request FAILS keeps the

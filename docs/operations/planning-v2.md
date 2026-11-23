@@ -211,7 +211,7 @@ cd apps/api
 env -u TEST_POSTGRES_URL \
   PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' \
   uv run python scripts/run_selected_tests.py --full-lane
-cd ..
+cd ../..
 
 # PG regression (owned schemas ONLY via tests/fixtures/planning_v2/pg_scope;
 # TEST_POSTGRES_URL + OPENSHIP_TEST_PLANNING_V2_POSTGRES come from the
@@ -226,15 +226,15 @@ OPENSHIP_TEST_PLANNING_V2_POSTGRES=1 uv run pytest -q -m postgres \
   tests/integration/test_planning_v2_migration_postgres.py \
   tests/integration/test_session_restore_postgres.py \
   tests/integration/test_v6_composed_worker_postgres.py
-cd ..
+cd ../..
 ```
 
 ```bash
 cd apps/web
-pnpm test:run          # web floor: 46 files, 501 tests (this round: 504)
+pnpm test:run          # web floor: 46 files, 501 tests (fix round 3: 506)
 pnpm typecheck
 pnpm build
-cd ..
+cd ../..
 ```
 
 Alembic check (zero new revisions, head byte-identical; every verb below
@@ -245,7 +245,7 @@ REPOSITORY-ROOT path):
 ```bash
 cd apps/api
 uv run alembic --config alembic.ini heads   # prints: planning047 (head)
-cd ..
+cd ../..
 # zero new revisions + byte-identical head, since the last unit base
 # (run from the repository root; exits 0 = identical):
 git diff --exit-code a820c05 -- apps/api/alembic/versions
@@ -259,14 +259,23 @@ below). SEPARATELY recorded: an earlier sweep of this worktree counted
 existing in the tree at that sweep were never committed and are NOT in
 the committed tree — history kept, never smoothed. PG regression
 `52 passed / 1 failed` — the one failure is the preserved `plan_invalid`
-v6-inbox pin (owner 19E-PG); web `46 files / 504 tests, 0 failed`
-(floor 46/501; +5 unit pins +2 fix-round-1 pins +1 fix-round-2 pin);
+v6-inbox pin (owner 19E-PG); web `46 files / 506 tests, 0 failed`
+(floor 46/501; +5 unit pins +2 fix-round-1 pins +1 fix-round-2 pin
++2 fix-round-3 pins);
 `pnpm typecheck` and `pnpm build` green; Alembic head stays `planning047`
 with 47 revisions and no `alembic/versions` diff against the unit base.
 Lint scopes stay SEPARATE: `uv run ruff check .` from `apps/api` is clean;
 the repository-root scan carries SEVEN PRE-EXISTING findings
 (`deploy/sandbox/profiles/standard/smoke.py`, `scripts/init_nats_nui_context.py`,
 `scripts/init_sandbox.py`) — the API product is clean, the root is NOT.
+Fix round 3 re-ran every fenced block above VERBATIM from the repository
+root (logs `/tmp/opencode/task-19h-fix3-runbook-{lane,pg,web,alembic}.log`):
+the alembic verb prints `planning047 (head)` and the labelled repository-root
+pathspec `git diff --exit-code a820c05 -- apps/api/alembic/versions` exits 0
+(byte-identical, 47 revisions — also vs the fix base); web floor now `46
+files / 506 tests, 0 failed` (+2 fix-round-3 pins: the per-task attribution
+pin and the reload/no-door card pin); credential-free lane `2,890 passed /
+29 skipped / 0 failed`; PG `52 passed / 1 failed` unchanged.
 
 **Sandbox preflight (this unit's verification):** credential-free, the
 sandbox journeys are DESELECTED from the lane and a credential-free

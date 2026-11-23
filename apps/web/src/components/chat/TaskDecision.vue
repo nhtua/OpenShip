@@ -166,6 +166,17 @@ const v6Retryable = computed(() =>
   props.v6?.decisionPendingRefresh === true &&
   useTaskProgressStore().v6RetryRequestedFor(props.v6?.task_id ?? ''),
 )
+// 19H fix 3 (R7): the debt copy may NEVER advertise an absent control — the
+// retry DOOR stays 19D fix 5's maintained one (this card's own pending-refresh
+// state; no second door, no new payload field, no new authority, no consent
+// semantics). With the control present the old wording holds; without it the
+// copy states where the debt settles — the next bounded settling burst — and
+// never points down at a button that is not there.
+const v6DebtSettlingCopy = computed(
+  () => v6Retryable.value
+    ? 'the retry below re-arms it at the server'
+    : 'the next bounded settling burst retries it at the server',
+)
 // P3 (19D fix 1, ruling 6a — neutral): a result's `grant_id` confirms ONLY
 // that THIS applied result carried a grant. The public result field does not
 // distinguish a continuation grant from a repair-cycle grant (the backend mints
@@ -407,7 +418,7 @@ function retryV6Refresh(): void {
     <p data-testid="task-decision-v6-cycle" class="text-xs text-muted-foreground">{{ v6CycleLabel }}</p>
     <p v-if="v6Waiting" data-testid="task-decision-v6-waiting" class="text-xs text-muted-foreground">Waiting for you · open request {{ v6Waiting }}</p>
     <p v-if="v6RefreshPending" data-testid="task-decision-v6-refresh" role="status" class="text-xs text-muted-foreground">Refresh pending · retry below · the next durable event retries the authenticated read</p>
-    <p v-if="v6LaneDebt > 0" data-testid="task-decision-lane-debt" role="status" class="text-xs text-muted-foreground">lane settling debt {{ v6LaneDebt }} · the retry below re-arms it at the server</p>
+    <p v-if="v6LaneDebt > 0" data-testid="task-decision-lane-debt" role="status" class="text-xs text-muted-foreground">lane settling debt {{ v6LaneDebt }} · {{ v6DebtSettlingCopy }}</p>
     <button
       v-if="v6Retryable"
       type="button"
