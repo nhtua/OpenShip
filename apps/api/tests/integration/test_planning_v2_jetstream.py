@@ -1,8 +1,8 @@
 """Planning-v2 recovery qualified over the authenticated lane broker.
 
-Every leg is real: the lane's own authenticated JetStream broker (its topology
-comes from the maintained contract, opened by the 19G fixture), 19A's owned
-PostgreSQL schema at the Alembic head, and the maintained transport doors -
+The lane's own authenticated JetStream broker (its topology comes from the
+maintained contract, opened by the 19G fixture), 19A's owned PostgreSQL schema
+at the Alembic head, and the maintained transport doors -
 ``relay._record_envelope``, ``publish_record``, ``_settle_publication``,
 ``claim_outbox_batch``, ``prepare_run_delivery``/``settle_run_delivery``,
 ``claim_run``/``park_task_wait``, ``expire_task_decisions`` and
@@ -629,9 +629,14 @@ async def test_publish_commit_and_ack_crashes_converge(
     """A publish that lands, a commit that survives and an ack that never
     arrives converge to ONE committed effect and ONE admission proof.
 
-    The restarted delivery then settles WITHOUT duplication: its decision is
-    deferred by the still-live lease and the ack of that deferred decision is
-    accepted once. Lease-EXPIRY recovery (the lease expiring and a fresh take
+    The convergence is pinned AT THE MAINTAINED DOORS under a fixture-driven
+    worker: the test itself acquires via ``prepare_run_delivery``, commits
+    through the maintained runner, and MANUALLY acks the fetched broker copy
+    after the crash - maintained ``Worker.process_job`` scheduling is not
+    exercised here (recorded OPEN below). The restarted delivery then settles
+    WITHOUT duplication: its decision is deferred by the still-live lease
+    (``claim_deferred``) and the ack of that deferred decision is accepted
+    once. Lease-EXPIRY recovery (the lease expiring and a fresh take
     after the crash) is NOT exercised here: OPEN, owner 19G.
     """
     sessions = planning_pg.sessions
@@ -811,10 +816,14 @@ async def test_wait_ack_and_successor_command_survive_restart(
     """A durable wait ACKs, and the grant-bearing successor command is
     claimable by the restarted worker exactly once, with the ledger intact.
 
-    The successor CLAIM itself goes through the durable command's ``claim_run``
-    door while the broker's copy is only observed fetched once and unacked:
-    routing the successor's own delivery through the fetched-message
-    ``prepare_run_delivery``/ack path is NOT exercised here - OPEN, owner 19G.
+    Boundaries pinned here: the wait goes through the maintained ``park_task_wait``
+    door and the successor claim through the DIRECT ``claim_run`` door -
+    NOT through the fetched-message ``prepare_run_delivery``/ack path; the
+    broker's copy of the successor is only observed fetched once and unacked
+    (manual ack at the broker is not the maintained door here). Routing the
+    successor's own delivery through ``prepare_run_delivery``/ack is NOT
+    exercised - OPEN, owner 19G, as is maintained worker scheduling (recorded
+    below).
     """
     sessions = planning_pg.sessions
     installation_id = _installation_id()

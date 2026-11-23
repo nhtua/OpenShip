@@ -4,11 +4,17 @@ TEST scaffolding only: it exposes no production entry point. Contract:
 
 * ``open_broker_scope`` validates the auth file (present, regular, mode **0600**)
   and the SERVER (bare local ``nats://127.0.0.1:<port>`` URL - no embedded
-  credentials) and the ACCOUNT (every existing stream/consumer must belong to
-  this installation's maintained contract; a drifted or foreign resource means
-  QA or another installation occupies the account -> FAIL and request a
-  separately supplied test broker; this context never updates or deletes one)
-  BEFORE any topology mutation;
+  credentials) BEFORE any topology mutation;
+* LANE-EXCLUSIVE BOUNDARY (L1): the lane ``nats.conf`` this context writes
+  grants the contract create/publish topics (``$JS.API.STREAM.CREATE``/
+  ``UPDATE``, ``$JS.API.CONSUMER.(DURABLE.)CREATE`` for every contract stream)
+  to EXACTLY ONE principal - the scope's own lane user. Admin and every other
+  principal hold INFO/SUBSCRIBE service verbs only (extra ``$JS.*`` verbs
+  outside the contract create topics are fine). The fixture PARSES THE CONF IT
+  READS and refuses BEFORE any mutation when the boundary is not established
+  (credential-free: principal names and counts only), so a create captured
+  during the apply window can only be this context's: the boundary, not a
+  timestamp heuristic, is what makes in-window ownership decidable;
 * readiness then runs THROUGH the maintained contract: ``stream_configs``,
   ``consumer_configs`` and ``ensure_topology`` are used UNCHANGED, and the only
   resources this context may ever clean up are the ones it recorded as
@@ -16,13 +22,13 @@ TEST scaffolding only: it exposes no production entry point. Contract:
 * ``BrokerScope.close()`` deletes only those recorded resources (consumers
   before their streams) and closes its own connections. It never deletes an
   existing stream merely because a name matches;
-* OWNERSHIP (G1) is decidable only with a durable create-proof, never a name
-  difference: the account preflight proves it is EMPTY before the apply, the
-  apply runs inside a wall-clock window this context owns, and after the apply
-  each contract resource is re-read - it is recorded ONLY if absent in the
-  preflight, its ``created`` stamp falls inside this context's window and it
-  is still unpopulated. A concurrent creator's resource fails the proof and is
-  REFUSED and left IN PLACE, never recorded and never deleted;
+* OWNERSHIP (G1) is decidable only with the durable create-proof: the account
+  preflight proves it is EMPTY before the apply, the apply runs inside a wall-
+  clock window this context owns, and after the apply each contract resource
+  is re-read - it is recorded ONLY if absent in the preflight, its ``created``
+  stamp falls inside this context's window and it is still unpopulated. A
+  concurrent creator's resource fails the proof and is REFUSED and left IN
+  PLACE, never recorded and never deleted;
 * the scope's ``repr`` renders names and counts only - role credentials live
   in the 0600 lane file (PATHS in, VALUES never), and nothing here logs a
   credential.
@@ -31,6 +37,8 @@ TEST scaffolding only: it exposes no production entry point. Contract:
 from __future__ import annotations
 
 import json
+import os
+import re
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -50,10 +58,11 @@ from src.openship.messaging.topology import (
 class BrokerAccountNotIsolated(RuntimeError):
     """The broker account already carries resources outside this installation.
 
-    QA streams or another installation occupy the fixed contract names (or a
-    foreign stream exists alongside them): a test-only broker/account with no
-    foreign resources is required. This context refuses BEFORE any mutation
-    and never updates, deletes or renames what it found.
+    QA streams or another installation occupy the fixed contract names, a
+    foreign stream exists alongside them, or the lane-exclusive publish
+    boundary is not established: a test-only broker/account with no foreign
+    resources is required. This context refuses BEFORE any mutation and never
+    updates, deletes or renames what it found.
     """
 
 
@@ -114,6 +123,102 @@ async def _account_consumers(js, streams: tuple[str, ...]) -> tuple[tuple[str, s
     return tuple(pairs)
 
 
+#: The API request subjects a contract-resource create/update needs: granting
+#: PUBLISH of ANY of these to a principal is what lets it create contract
+#: resources. Extra grants elsewhere ($JS.API.INFO, deletes, INFO reads) do
+#: not make a principal able to create.
+_CONTRACT_CREATE_TOPICS = (
+    "STREAM.CREATE",
+    "STREAM.UPDATE",
+    "CONSUMER.CREATE",
+    "CONSUMER.DURABLE.CREATE",
+)
+
+
+def _subject_matches(pattern: str, subject: str) -> bool:
+    """NATS subject matching: ``*`` matches one token, ``>`` matches the rest."""
+    pattern_tokens = pattern.split(".")
+    subject_tokens = subject.split(".")
+    for index, token in enumerate(pattern_tokens):
+        if token == ">":
+            return index < len(subject_tokens)
+        if index >= len(subject_tokens):
+            return False
+        if token != "*" and token != subject_tokens[index]:
+            return False
+    return len(pattern_tokens) == len(subject_tokens)
+
+
+def _contract_topic_subjects(installation_id) -> tuple[str, ...]:
+    """Every API request subject a contract-resource create/update uses."""
+    subjects: list[str] = []
+    for name in _lane_stream_names(installation_id):
+        subjects += [
+            f"$JS.API.STREAM.CREATE.{name}",
+            f"$JS.API.STREAM.UPDATE.{name}",
+        ]
+    for stream, name in _lane_consumer_names(installation_id):
+        subjects += [
+            f"$JS.API.CONSUMER.CREATE.{stream}.{name}",
+            f"$JS.API.CONSUMER.DURABLE.CREATE.{stream}.{name}",
+        ]
+    return tuple(subjects)
+
+
+def _lane_publish_boundary(
+    conf_text: str, contract_subjects: tuple[str, ...]
+) -> tuple[str | None, frozenset[str]]:
+    """Lane-exclusive boundary: principals that can PUBLISH contract topics.
+
+    Returns the single grant holder (or ``None``) and the FULL set of
+    principals whose publish grants reach any contract create/update topic.
+    Credential-free: principal names only, never their passwords.
+    """
+    grants = _dcs_publish_grants(conf_text)
+    holders = frozenset(
+        principal
+        for principal, patterns in grants
+        if any(
+            _subject_matches(pattern, subject)
+            for pattern in patterns
+            for subject in contract_subjects
+        )
+    )
+    lane_principal = next(
+        (
+            principal
+            for principal, patterns in grants
+            if any(
+                _subject_matches(pattern, subject)
+                for pattern in patterns
+                for subject in contract_subjects
+            )
+        ),
+        None,
+    )
+    return lane_principal, holders
+
+
+def _dcs_publish_grants(conf_text: str) -> list[tuple[str, list[str]]]:
+    """Principal publish-pattern lists from a lane nats.conf (names only).
+
+    Parses the fixed generated shape: one ``user: "<name>"`` entry per
+    principal with a ``permissions: { publish: [...] }`` list. Password
+    VALUES are matched only to reach the next field; they are never returned.
+    """
+    grants: list[tuple[str, list[str]]] = []
+    pattern = re.compile(
+        r'user:\s*"([^"]+)"'  # principal name
+        r".*?publish:\s*\[(.*?)\]",  # its publish pattern list
+        re.DOTALL,
+    )
+    for match in pattern.finditer(conf_text):
+        principal = match.group(1)
+        items = re.findall(r'"([^"]*)"', match.group(2))
+        grants.append((principal, items))
+    return grants
+
+
 class BrokerScope:
     """Context-managed broker account handle for one lane scope."""
 
@@ -152,17 +257,46 @@ class BrokerScope:
             pass
 
 
+async def _owned_cleanup_after_mutated_apply(
+    js, installation_id, apply_started, apply_ended
+) -> None:
+    """Best-effort cleanup AFTER a mutated apply: proven-created names only.
+
+    Re-reads the account and deletes a contract resource ONLY when the broker's
+    own ``created`` stamp falls inside this context's apply window, so a partial
+    apply leaves nothing stranded while a resource this context never created
+    is never touched. Every delete is best-effort: a name already gone, or one
+    whose re-read fails, is left alone and never masks the original failure.
+    """
+    for stream, name in _lane_consumer_names(installation_id):
+        try:
+            consumer = await js.consumer_info(stream, name)
+            if _create_time_proof(consumer.created, apply_started, apply_ended):
+                await js.delete_consumer(stream, name)
+        except (NotFoundError, NatsJSError, NatsError):
+            continue
+    for name in _lane_stream_names(installation_id):
+        try:
+            info = await js.stream_info(name)
+            if _create_time_proof(info.created, apply_started, apply_ended):
+                await js.delete_stream(name)
+        except (NotFoundError, NatsJSError, NatsError):
+            continue
+
+
 @asynccontextmanager
 async def open_broker_scope(
     *,
     server_url: str,
     auth_file: Path,
     installation_id,
+    conf_file: Path | None = None,
 ):
     """Open one lane broker scope: validate, preflight, then run the contract.
 
-    Every check happens BEFORE any topology mutation; only a fresh-or-matching
-    account reaches ``ensure_topology(apply=True)``.
+    Every check - auth file, server URL, lane-exclusive boundary - happens
+    BEFORE any topology mutation; only a fresh-or-matching account reaches
+    ``ensure_topology(apply=True)``.
     """
     path = Path(auth_file)
     if not path.is_file():
@@ -175,7 +309,7 @@ async def open_broker_scope(
             f"lane auth file {path.name!r} must carry mode 0600 (found {mode:o})"
         )
     auth = json.loads(path.read_text(encoding="utf-8"))
-    for role in ("admin", "restricted", "relay", "runtime", "api"):
+    for role in ("admin", "restricted", "relay", "runtime", "api", "lane"):
         entry = auth.get(role)
         if not isinstance(entry, dict) or not {"user", "password"} <= set(entry):
             raise BrokerAuthFileUnusable(
@@ -200,14 +334,46 @@ async def open_broker_scope(
             "the lane broker must be served on 127.0.0.1 with a numeric port"
         )
 
-    admin = auth["admin"]
+    # LANE-EXCLUSIVE BOUNDARY (L1), established from the conf this context's
+    # setup wrote - parsed HERE, before any connect and before any mutation.
+    # The contract create/publish topics must reach exactly ONE principal: that
+    # is what makes in-window ownership decidable (a timestamp heuristic alone
+    # is NOT creator identity). Credential-free: principal names and counts
+    # only, never a password value.
+    conf_path = Path(conf_file) if conf_file is not None else Path(
+        os.environ.get("TEST_NATS_SERVER_CONFIG", "")
+    )
+    if not conf_path.is_file():
+        raise BrokerServerNotIsolated(
+            f"lane server config {conf_path.name!r} is missing: the lane-exclusive "
+            "broker boundary cannot be established, refused before mutation"
+        )
+    lane_principal, holders = _lane_publish_boundary(
+        conf_path.read_text(encoding="utf-8"),
+        _contract_topic_subjects(installation_id),
+    )
+    if len(holders) != 1:
+        raise BrokerAccountNotIsolated(
+            f"the lane boundary is not established: {len(holders)} principals "
+            f"{sorted(holders)!r} can PUBLISH the contract create/update topics - "
+            "the lane broker conf must grant the contract topics to exactly one "
+            "principal (credential-free: principal names only)"
+        )
+    lane = auth["lane"]
+    if lane["user"] != lane_principal:
+        raise BrokerAccountNotIsolated(
+            f"the single contract-publish principal {lane_principal!r} is not the "
+            "lane principal in the auth file: the scope must run as the one "
+            "principal the conf grants the contract topics to"
+        )
     client = await nats.connect(
         server_url,
-        user=admin["user"],
-        password=admin["password"],  # rayloc:ignore
+        user=lane["user"],
+        password=lane["password"],  # rayloc:ignore
         name="openship-planning-v2-broker-scope",
         connect_timeout=2,
     )
+    apply_started = None
     try:
         js = client.jetstream(timeout=5)
         contract_streams = _lane_stream_names(installation_id)
@@ -286,13 +452,31 @@ async def open_broker_scope(
         # the account and record a resource ONLY when the broker's own
         # attributes prove THIS context created it inside the apply window
         # (absent in the preflight, created_at inside the window, unpopulated).
+        claimed_streams = {
+            item.name for item in applied.streams if item.status == "ready"
+        }
+        claimed_consumers = {
+            (item.stream, item.name)
+            for item in applied.consumers
+            if item.status == "ready"
+        }
         created: list = []
         unowned: list = []
         for name in contract_streams:
             try:
                 info = await js.stream_info(name)
             except NotFoundError:
-                continue  # the create failed: NOT recorded, owns nothing
+                if name in claimed_streams:
+                    # The report claimed this READY but the account lacks it:
+                    # never a silent continue - the claim and the account
+                    # disagree, so the scope cannot be handed out. The names
+                    # already proven created are cleaned by the teardown below.
+                    raise BrokerAccountNotIsolated(
+                        f"the applied report claimed {name!r} ready but the account "
+                        f"is missing {name}: a claimed-ready create cannot be "
+                        "silently ignored (credential-free: names only)"
+                    ) from None
+                continue  # a failed create BEFORE any ready claim: owns nothing
             if (
                 _create_time_proof(info.created, apply_started, apply_ended)
                 and (info.state.messages or 0) == 0
@@ -304,7 +488,13 @@ async def open_broker_scope(
             try:
                 consumer = await js.consumer_info(stream, name)
             except NotFoundError:
-                continue  # the create failed: NOT recorded, owns nothing
+                if (stream, name) in claimed_consumers:
+                    raise BrokerAccountNotIsolated(
+                        f"the applied report claimed {stream}/{name} ready but the "
+                        f"account is missing {stream} consumer {name}: the claim "
+                        "and the account disagree (credential-free: names only)"
+                    ) from None
+                continue  # a failed create BEFORE any ready claim: owns nothing
             backlog_free = (
                 (consumer.num_ack_pending or 0) == 0
                 and (consumer.num_pending or 0) == 0
@@ -335,8 +525,19 @@ async def open_broker_scope(
         finally:
             await scope.close()
     except BaseException:
-        # a refused preflight or a setup failure closes only the connection:
-        # it deletes NOTHING, since no create was recorded by this context.
+        # A failure AFTER the apply mutated the account - including a create
+        # that failed MID-WAY through the contract - deletes on a best-effort
+        # basis ONLY the names the broker proves were created inside this
+        # window, so a partial apply leaves nothing stranded. A refused
+        # preflight mutated NOTHING: it closes its connection and deletes
+        # NOTHING, leaving any foreign account exactly as found.
+        if apply_started is not None:
+            try:
+                await _owned_cleanup_after_mutated_apply(
+                    js, installation_id, apply_started, datetime.now(UTC)
+                )
+            except (NatsJSError, NatsError):
+                pass
         try:
             await client.close()
         except NatsError:

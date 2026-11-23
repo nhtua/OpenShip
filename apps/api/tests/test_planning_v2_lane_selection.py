@@ -49,7 +49,6 @@ from sqlalchemy.engine import make_url
 from src.openship.messaging.topology import (
     TopologyCompatibilityError,
     consumer_configs,
-    ensure_topology,
     stream_configs,
 )
 from src.openship.providers.contracts import RunLimits, RunModelConfig
@@ -382,6 +381,7 @@ def test_pg_scope_repr_hides_credentials():
 BROKER_URL_ENV = "TEST_NATS_URL"
 BROKER_AUTH_FILE_ENV = "TEST_NATS_AUTH_FILE"
 BROKER_INSTALLATION_ENV = "TEST_NATS_INSTALLATION_ID"
+BROKER_SERVER_CONFIG_ENV = "TEST_NATS_SERVER_CONFIG"
 FOREIGN_STREAM = "OS_FOREIGN_QA"
 #: Credential-free sentinel installation: only its hex appears in the FOREIGN
 #: stream's subjects, proving the account belongs to a DIFFERENT installation
@@ -412,6 +412,17 @@ def _lane_installation_id() -> uuid.UUID:
     if not configured:
         pytest.skip("TEST_NATS_INSTALLATION_ID names the lane's installation")
     return uuid.UUID(configured)
+
+
+def _lane_role_credentials(auth: dict) -> dict:
+    """Role map for the test's OWN seeding/reading connection.
+
+    Under the lane-exclusive broker boundary ONLY the lane principal may
+    PUBLISH the contract create topics, so the test seeds and fingerprints
+    through that role when the lane conf names one; a legacy lane that put
+    every verb on admin still resolves. Credential-free: the role NAME only.
+    """
+    return auth["lane"] if "lane" in auth else auth["admin"]
 
 
 def _foreign_stream_config() -> StreamConfig:
@@ -451,15 +462,6 @@ async def _account_resources(js) -> tuple:
             )
         )
     return tuple(sorted(items))
-
-
-def _delta_resources(after: tuple, before: tuple) -> tuple:
-    """Resources only THIS test's own attempt added: stream entries present
-    in ``after`` whose names were absent in ``before``. The finally cleanups
-    iterate ONLY this recorded delta - never a re-enumerated contract list.
-    """
-    before_names = {name for name, _subjects, _consumers in before}
-    return tuple(entry for entry in after if entry[0] not in before_names)
 
 
 def _record_mutation_spies(monkeypatch, calls: list) -> None:
@@ -527,8 +529,8 @@ async def test_foreign_broker_topology_refuses_before_mutation(tmp_path, monkeyp
     auth = json.loads(auth_file.read_text(encoding="utf-8"))
     setup_client = await nats.connect(
         url,
-        user=auth["admin"]["user"],
-        password=auth["admin"]["password"],  # rayloc:ignore
+        user=_lane_role_credentials(auth)["user"],
+        password=_lane_role_credentials(auth)["password"],  # rayloc:ignore
         name="openship-19g-foreign-setup",
         connect_timeout=2,
     )
@@ -585,8 +587,8 @@ async def test_preexisting_contract_resources_refuse_and_stay_present(tmp_path):
     auth = json.loads(auth_file.read_text(encoding="utf-8"))
     setup_client = await nats.connect(
         url,
-        user=auth["admin"]["user"],
-        password=auth["admin"]["password"],  # rayloc:ignore
+        user=_lane_role_credentials(auth)["user"],
+        password=_lane_role_credentials(auth)["password"],  # rayloc:ignore
         name="openship-19g-preseed-setup",
         connect_timeout=2,
     )
@@ -638,37 +640,32 @@ async def test_preexisting_contract_resources_refuse_and_stay_present(tmp_path):
 async def test_broker_cleanup_keeps_unowned_resources(tmp_path):
     """The scope's close() may only delete resources it recorded creating.
 
-    A direct ``ensure_topology`` apply OUTSIDE any scope pre-occupies the
-    account for this installation (the test's own creates, recorded in a
-    create-site list). A scope opened on the occupied account must refuse -
-    ownership is only decidable when the account was EMPTY before the apply -
-    and its cleanup must leave every pre-existing resource standing. The test's
-    finally deletes ONLY its recorded creates, never the contract list.
+    A DIRECT seed of the contract pair - the test's own create sites, recorded
+    as it goes (never an applied report or a full contract enumeration) -
+    pre-occupies the account for this installation. A scope opened on the
+    occupied account must refuse - ownership is only decidable when the account
+    was EMPTY before the apply - and its cleanup must leave every pre-existing
+    resource standing. The test's finally deletes ONLY its recorded creates.
     """
     url, auth_file = _broker_lane_env()
     installation_id = _lane_installation_id()
     auth = json.loads(auth_file.read_text(encoding="utf-8"))
     setup_client = await nats.connect(
         url,
-        user=auth["admin"]["user"],
-        password=auth["admin"]["password"],  # rayloc:ignore
+        user=_lane_role_credentials(auth)["user"],
+        password=_lane_role_credentials(auth)["password"],  # rayloc:ignore
         name="openship-19g-unowned-setup",
         connect_timeout=2,
     )
     js = setup_client.jetstream(timeout=5)
     own_created: list = []
     try:
-        occupied = await ensure_topology(
-            apply=True, js=js, installation_id=installation_id
-        )
-        assert occupied.ready
-        # create-site record for every resource THIS test's own apply created:
-        for stream, name in (
-            (item.stream, item.name) for item in occupied.consumers
-        ):
-            own_created.append((stream, name))
         for config in stream_configs(installation_id):
+            await js.add_stream(config=config)
             own_created.append((config.name,))
+        for stream, config in consumer_configs(installation_id):
+            await js.add_consumer(stream, config=config)
+            own_created.append((stream, config.name))
         unowned_before = await _account_resources(js)
         with pytest.raises(BrokerAccountNotIsolated):
             async with open_broker_scope(
@@ -682,7 +679,7 @@ async def test_broker_cleanup_keeps_unowned_resources(tmp_path):
             "cleanup may only delete what THIS context recorded creating"
         )
     finally:
-        # owned-only: exactly the resources THIS test's own apply recorded
+        # owned-only: exactly the resources THIS test's own sites recorded
         for item in own_created:
             try:
                 if len(item) == 2:
@@ -700,15 +697,16 @@ async def test_concurrent_creator_between_snapshot_and_apply(tmp_path, monkeypat
     snapshot and the apply must never be recorded as created - and so never
     deleted - by the scope. The scope refuses (ownership unverified) and the
     concurrent stream stays present; a name-difference implementation would
-    record and delete it, failing the pins below.
+    record and delete it, failing the pins below. The seed is recorded at its
+    OWN create site, so the test's finally can only ever delete that seed.
     """
     url, auth_file = _broker_lane_env()
     installation_id = _lane_installation_id()
     auth = json.loads(auth_file.read_text(encoding="utf-8"))
     setup_client = await nats.connect(
         url,
-        user=auth["admin"]["user"],
-        password=auth["admin"]["password"],  # rayloc:ignore
+        user=_lane_role_credentials(auth)["user"],
+        password=_lane_role_credentials(auth)["password"],  # rayloc:ignore
         name="openship-19g-race-setup",
         connect_timeout=2,
     )
@@ -719,16 +717,14 @@ async def test_concurrent_creator_between_snapshot_and_apply(tmp_path, monkeypat
     )
     maintained_ensure = broker_module.ensure_topology
     creator_js = js  # the test's OWN connection: distinct from the scope's
-    concurrent_stream = next(
-        config for config in stream_configs(installation_id)
-        if config.name == CONCURRENT_STREAM
-    )
+    own_created: list = []
 
     async def concurrent_then_apply(*, apply, js, installation_id):
         if not apply:
             # a separate client lands the create AFTER the preflight snapshot
             # and BEFORE the apply window opens (deterministic race injection)
             await creator_js.add_stream(config=concurrent_stream)
+            own_created.append((CONCURRENT_STREAM,))  # create-site record
             await asyncio.sleep(1.2)
         return await maintained_ensure(
             apply=apply, js=js, installation_id=installation_id
@@ -748,6 +744,13 @@ async def test_concurrent_creator_between_snapshot_and_apply(tmp_path, monkeypat
                 pass
         resources_after = await _account_resources(js)
         message = str(refused.value)
+        assert {
+            name for name, _subjects, _consumers in resources_after
+        } - {
+            name for name, _subjects, _consumers in resources_before
+        } == {CONCURRENT_STREAM}, (
+            "exactly the planted concurrent stream is the delta: nothing else moved"
+        )
         assert CONCURRENT_STREAM in {
             name for name, _subjects, _consumers in resources_after
         }, "the concurrent creator's stream stays: the scope never deleted it"
@@ -755,16 +758,13 @@ async def test_concurrent_creator_between_snapshot_and_apply(tmp_path, monkeypat
             "the refusal reports the unowned concurrent resource"
         )
     finally:
-        # owned-only cleanup: exactly what THIS test's own attempt recorded
-        # (before/after delta: resources that only its own creates added)
-        for stream, _subjects, consumers in _delta_resources(resources_after, resources_before):
-            for consumer_name, _filter in consumers:
-                try:
-                    await js.delete_consumer(stream, consumer_name)
-                except (NotFoundError, NatsError):
-                    pass
+        # owned-only cleanup: exactly what THIS test's own create sites recorded
+        for item in own_created:
             try:
-                await js.delete_stream(stream)
+                if len(item) == 2:
+                    await js.delete_consumer(*item)
+                else:
+                    await js.delete_stream(item[0])
             except (NotFoundError, NatsError):
                 pass
         await setup_client.close()
@@ -775,15 +775,16 @@ async def test_concurrent_consumer_creation_partial_apply(tmp_path, monkeypatch)
     """Partial apply: a contract CONSUMER pair supplied by another creator
     during the apply window is never recorded as created. The maintained
     contract finds it already present, so this context's durable create
-    proof fails for it - and cleanup must not claim it either.
+    proof fails for it - and cleanup must not claim it either. The pair is
+    recorded at the test's own create sites, never by re-enumeration.
     """
     url, auth_file = _broker_lane_env()
     installation_id = _lane_installation_id()
     auth = json.loads(auth_file.read_text(encoding="utf-8"))
     setup_client = await nats.connect(
         url,
-        user=auth["admin"]["user"],
-        password=auth["admin"]["password"],  # rayloc:ignore
+        user=_lane_role_credentials(auth)["user"],
+        password=_lane_role_credentials(auth)["password"],  # rayloc:ignore
         name="openship-19g-partial-setup",
         connect_timeout=2,
     )
@@ -798,13 +799,16 @@ async def test_concurrent_consumer_creation_partial_apply(tmp_path, monkeypatch)
     )
     maintained_ensure = broker_module.ensure_topology
     creator_js = js  # the test's OWN connection: distinct from the scope's
+    own_created: list = []
 
     async def concurrent_then_apply(*, apply, js, installation_id):
         if not apply:
             # the supplied pair lands AFTER the preflight snapshot and
             # BEFORE the apply window opens: the read-only report leg
             await creator_js.add_stream(config=partial_stream)
+            own_created.append((PARTIAL_STREAM,))
             await creator_js.add_consumer(PARTIAL_STREAM, config=partial_consumer)
+            own_created.append((PARTIAL_STREAM, partial_consumer.name))
             await asyncio.sleep(1.2)
         return await maintained_ensure(
             apply=apply, js=js, installation_id=installation_id
@@ -824,6 +828,13 @@ async def test_concurrent_consumer_creation_partial_apply(tmp_path, monkeypatch)
                 pass
         resources_after = await _account_resources(js)
         message = str(refused.value)
+        assert {
+            name for name, _subjects, _consumers in resources_after
+        } - {
+            name for name, _subjects, _consumers in resources_before
+        } == {PARTIAL_STREAM}, (
+            "exactly the planted pair's stream is the delta: nothing else moved"
+        )
         assert any(
             name == PARTIAL_STREAM
             and (partial_consumer.name, str(partial_consumer.filter_subject or ""))
@@ -834,18 +845,254 @@ async def test_concurrent_consumer_creation_partial_apply(tmp_path, monkeypatch)
             "the refusal reports the unowned supplied pair"
         )
     finally:
-        for stream, _subjects, consumers in _delta_resources(
-            resources_after, resources_before
-        ):
-            for consumer_name, _filter in consumers:
-                try:
-                    await js.delete_consumer(stream, consumer_name)
-                except (NotFoundError, NatsError):
-                    pass
+        # owned-only cleanup: the create-site records of this test's own seeds
+        for item in own_created:
             try:
-                await js.delete_stream(stream)
+                if len(item) == 2:
+                    await js.delete_consumer(*item)
+                else:
+                    await js.delete_stream(item[0])
             except (NotFoundError, NatsError):
                 pass
+        await setup_client.close()
+
+
+@pytest.mark.asyncio
+async def test_in_window_create_by_another_principal_is_refused(
+    tmp_path, monkeypatch
+):
+    """L1 decisive coverage: a create attempted INSIDE the apply window by a
+    principal the lane conf grants NO contract create topic to is refused
+    SERVER-SIDE (the PUBLISH gets no responder), so the lane-exclusive boundary
+    is what makes in-window ownership decidable. The scope completes and its
+    cleanup deletes only its own creates: the foreign attempt leaves nothing
+    behind and nothing foreign is ever deleted. Credential-free: the refusal is
+    captured as the broker's exception CLASS NAME, never a credential."""
+    url, auth_file = _broker_lane_env()
+    installation_id = _lane_installation_id()
+    auth = json.loads(auth_file.read_text(encoding="utf-8"))
+    setup_client = await nats.connect(
+        url,
+        user=_lane_role_credentials(auth)["user"],
+        password=_lane_role_credentials(auth)["password"],  # rayloc:ignore
+        name="openship-19g-inwindow-setup",
+        connect_timeout=2,
+    )
+    js = setup_client.jetstream(timeout=5)
+    foreign_client = await nats.connect(
+        url,
+        user=auth["admin"]["user"],
+        password=auth["admin"]["password"],  # rayloc:ignore
+        name="openship-19g-inwindow-foreign",
+        connect_timeout=2,
+    )
+    foreign_js = foreign_client.jetstream(timeout=5)
+    maintained_ensure = broker_module.ensure_topology
+    attempts: list = []
+
+    async def in_window_then_apply(*, apply, js, installation_id):
+        if not apply:
+            return await maintained_ensure(
+                apply=apply, js=js, installation_id=installation_id
+            )
+        # the apply window runs as a task so another client can attempt its
+        # create WHILE the window is open (the in-window race, injected at the
+        # broker boundary rather than pre-window)
+        apply_leg = asyncio.create_task(
+            maintained_ensure(apply=True, js=js, installation_id=installation_id)
+        )
+        await asyncio.sleep(0.2)
+        try:
+            await foreign_js.add_stream(config=_foreign_stream_config())
+            attempts.append("accepted")
+        except NatsError as error:
+            attempts.append(type(error).__name__)  # credential-free class name
+        return await apply_leg
+
+    monkeypatch.setattr(broker_module, "ensure_topology", in_window_then_apply)
+    try:
+        async with open_broker_scope(
+            server_url=url,
+            auth_file=auth_file,
+            installation_id=installation_id,
+        ):
+            pass
+        assert attempts == ["TimeoutError"], (
+            "the non-publish principal's in-window create was refused server-side"
+        )
+        resources_final = await _account_resources(js)
+        assert resources_final == (), (
+            "the lane account ends EMPTY: the scope deleted only its own creates, "
+            "and the refused foreign attempt left nothing behind"
+        )
+    finally:
+        await foreign_client.close()
+        await setup_client.close()
+
+
+@pytest.mark.asyncio
+async def test_second_publish_principal_refuses_before_mutation(
+    tmp_path, monkeypatch
+):
+    """The lane-exclusive boundary is enforced, not assumed: a lane conf that
+    grants the contract create/publish topics to a SECOND principal makes
+    ``open_broker_scope`` refuse BEFORE any connect or mutation - it records
+    NOTHING and deletes NOTHING. Credential-free: principal names from the
+    conf only (passwords never), and the untouched account fingerprint."""
+    url, auth_file = _broker_lane_env()
+    installation_id = _lane_installation_id()
+    mutations: list = []
+    _record_mutation_spies(monkeypatch, mutations)
+    auth = json.loads(auth_file.read_text(encoding="utf-8"))
+    conf_path = Path(os.environ[BROKER_SERVER_CONFIG_ENV])
+    usurper = f"usurper_{uuid.uuid4().hex[:8]}"
+    # a SECOND principal carrying the same contract create grants as the lane:
+    # the boundary is what the fixture must reject, credential-free
+    usurper_entry = (
+        f'    {{\n      user: "{usurper}"\n'
+        f'      password: "{uuid.uuid4().hex}"\n'
+        f'      permissions: {{ publish: ["$JS.API.STREAM.CREATE.>", '
+        f'"$JS.API.CONSUMER.CREATE.>"], subscribe: [">"] }}\n    }}\n'
+    )
+    bad_conf = tmp_path / "nats-two-principals.conf"
+    bad_auth = tmp_path / "auth-two-principals.json"
+    conf_text = conf_path.read_text(encoding="utf-8")
+    head, bracket, tail = conf_text.partition("  ]\n}")
+    bad_conf.write_text(f"{head}{usurper_entry}{bracket}{tail}")
+    bad_conf.chmod(0o600)
+    bad_auth.write_text(
+        json.dumps({**auth, "usurper": {"user": usurper, "password": "x"}})
+    )
+    bad_auth.chmod(0o600)
+    setup_client = await nats.connect(
+        url,
+        user=_lane_role_credentials(auth)["user"],
+        password=_lane_role_credentials(auth)["password"],  # rayloc:ignore
+        name="openship-19g-boundary-setup",
+        connect_timeout=2,
+    )
+    js = setup_client.jetstream(timeout=5)
+    try:
+        resources_before = await _account_resources(js)
+        with pytest.raises(BrokerAccountNotIsolated) as refused:
+            async with open_broker_scope(
+                server_url=url,
+                auth_file=bad_auth,
+                installation_id=installation_id,
+                conf_file=bad_conf,
+            ):
+                pass
+        assert mutations == [], (
+            "the boundary refusal fired no topology verb: it happened "
+            "BEFORE any mutation"
+        )
+        resources_after = await _account_resources(js)
+        assert resources_after == resources_before, (
+            "the refusal recorded nothing and deleted nothing"
+        )
+        assert usurper in str(refused.value), (
+            "the refusal names the SECOND contract-publish principal it found "
+            "(credential-free: conf principal names only)"
+        )
+    finally:
+        await setup_client.close()
+
+
+@pytest.mark.asyncio
+async def test_induced_create_failure_leaves_nothing_stranded(tmp_path):
+    """L3: an INDUCED contract-create failure mid-apply. The lane conf denies
+    the lane principal ONE contract stream's create grant, so the maintained
+    apply raises at that door AFTER earlier streams landed. The scope never
+    reaches a usable state, and its teardown deletes on a best-effort basis
+    ONLY the resources the broker proves it created inside its window: the
+    lane account ends EMPTY. A teardown that deletes NOTHING strands the
+    earlier creates - pinned here. Credential-free: names and counts only."""
+    url, auth_file = _broker_lane_env()
+    installation_id = _lane_installation_id()
+    auth = json.loads(auth_file.read_text(encoding="utf-8"))
+    setup_client = await nats.connect(
+        url,
+        user=_lane_role_credentials(auth)["user"],
+        password=_lane_role_credentials(auth)["password"],  # rayloc:ignore
+        name="openship-19g-poison-setup",
+        connect_timeout=2,
+    )
+    js = setup_client.jetstream(timeout=5)
+    try:
+        with pytest.raises(nats.errors.TimeoutError):
+            async with open_broker_scope(
+                server_url=url,
+                auth_file=auth_file,
+                installation_id=installation_id,
+            ):
+                pass
+        resources_after = await _account_resources(js)
+        assert resources_after == (), (
+            "a mutated apply that failed mid-way left NOTHING stranded: the "
+            "teardown deleted exactly the names proven created in this window"
+        )
+    finally:
+        await setup_client.close()
+
+
+@pytest.mark.asyncio
+async def test_ready_claim_for_absent_resource_raises(tmp_path, monkeypatch):
+    """L3 second door: AFTER the apply, a contract name the applied report
+    claimed READY but the account lacks must RAISE, never silently continue -
+    the claim and the account disagree, so this context cannot yield a scope
+    whose resources it cannot even read. The injected absence is at the client
+    verb (credential-free: name only), and the teardown still cleans exactly
+    its own proven creates, ending the lane account EMPTY."""
+    url, auth_file = _broker_lane_env()
+    installation_id = _lane_installation_id()
+    auth = json.loads(auth_file.read_text(encoding="utf-8"))
+    setup_client = await nats.connect(
+        url,
+        user=_lane_role_credentials(auth)["user"],
+        password=_lane_role_credentials(auth)["password"],  # rayloc:ignore
+        name="openship-19g-ready-setup",
+        connect_timeout=2,
+    )
+    js = setup_client.jetstream(timeout=5)
+    armed = {"post_apply": False}
+    original_stream_info = JetStreamContext.stream_info
+
+    async def stream_info_once_missing(self, name, *args, **kwargs):
+        if armed["post_apply"] and name == CONCURRENT_STREAM:
+            armed["post_apply"] = False
+            raise NotFoundError  # the report claimed ready; the account lacks
+        return await original_stream_info(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(JetStreamContext, "stream_info", stream_info_once_missing)
+    maintained_ensure = broker_module.ensure_topology
+
+    async def arm_after_apply(*, apply, js, installation_id):
+        report = await maintained_ensure(apply=apply, js=js, installation_id=installation_id)
+        if apply:
+            armed["post_apply"] = True  # only the ownership re-read arms
+        return report
+
+    monkeypatch.setattr(broker_module, "ensure_topology", arm_after_apply)
+    try:
+        with pytest.raises(BrokerAccountNotIsolated) as refused:
+            async with open_broker_scope(
+                server_url=url,
+                auth_file=auth_file,
+                installation_id=installation_id,
+            ):
+                pass
+        message = str(refused.value)
+        assert CONCURRENT_STREAM in message, (
+            "the refusal names the ready-claimed resource the account lacks"
+        )
+        assert "ready" in message, (
+            "the refusal states the claim it could not honour"
+        )
+        resources_after = await _account_resources(js)
+        assert resources_after == (), (
+            "the raise still triggered the owned cleanup: nothing stranded"
+        )
+    finally:
         await setup_client.close()
 
 
@@ -856,9 +1103,10 @@ async def test_unsupported_server_version_is_an_explicit_failure(tmp_path, monke
     refuses consumer creation when ``connected_server_version`` is not the
     qualified 2.15.1 - poisoning that credential-free attribute makes the
     maintained :class:`TopologyCompatibilityError` reject the APPLY ITSELF:
-    streams land, NO consumer is ever created, and the scope never reaches a
-    usable state. Cleanup is owned-only: exactly the before/after delta of
-    this test's own attempt.
+    streams land, NO consumer is ever created, the scope never reaches a usable
+    state, and the teardown cleans its proven creates (the account ends EMPTY
+    - a teardown that deletes NOTHING strands the landed streams). Cleanup is
+    owned-only: this test creates NOTHING of its own, so it deletes NOTHING.
     """
     url, auth_file = _broker_lane_env()
     installation_id = _lane_installation_id()
@@ -872,16 +1120,13 @@ async def test_unsupported_server_version_is_an_explicit_failure(tmp_path, monke
     auth = json.loads(auth_file.read_text(encoding="utf-8"))
     setup_client = await nats.connect(
         url,
-        user=auth["admin"]["user"],
-        password=auth["admin"]["password"],  # rayloc:ignore
+        user=_lane_role_credentials(auth)["user"],
+        password=_lane_role_credentials(auth)["password"],  # rayloc:ignore
         name="openship-19g-version-setup",
         connect_timeout=2,
     )
     js = setup_client.jetstream(timeout=5)
-    resources_before: tuple = ()
-    resources_after: tuple = ()
     try:
-        resources_before = await _account_resources(js)
         with pytest.raises(TopologyCompatibilityError) as refused:
             async with open_broker_scope(
                 server_url=url,
@@ -889,27 +1134,19 @@ async def test_unsupported_server_version_is_an_explicit_failure(tmp_path, monke
                 installation_id=installation_id,
             ):
                 pass
-        resources_after = await _account_resources(js)
         message = str(refused.value)
         assert "qualified NATS server 2.15.1" in message, (
             "the maintained door names the qualified version it requires"
         )
+        resources_after = await _account_resources(js)
         assert all(entry[2] == () for entry in resources_after), (
             "the failure was at CONSUMER creation: no consumer was ever made"
         )
+        assert resources_after == (), (
+            "the mutated-then-refused apply left NOTHING stranded"
+        )
     finally:
-        for stream, _subjects, consumers in _delta_resources(
-            resources_after, resources_before
-        ):
-            for consumer_name, _filter in consumers:
-                try:
-                    await js.delete_consumer(stream, consumer_name)
-                except (NotFoundError, NatsError):
-                    pass
-            try:
-                await js.delete_stream(stream)
-            except (NotFoundError, NatsError):
-                pass
+        # this test created NOTHING: the scope's teardown owns all cleanup
         await setup_client.close()
 
 
