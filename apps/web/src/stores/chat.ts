@@ -663,7 +663,10 @@ export const useChatStore = defineStore('chat', () => {
     const startCursor = laneRefreshCursor.value.get(laneKey)
     void (async () => {
       let settled = false
-      let pendingNextCursor: string | null = null
+      // 19H fix 1 (N4): a RESUMED burst keeps its retained cursor while a
+      // request fails — only a settled or exhausted read retires it, so a
+      // second retry still resumes at the retained page, never page one.
+      let pendingNextCursor: string | null = startCursor === undefined ? null : startCursor
       try {
         // 19D fix 5 (Important 2): follow the MAINTAINED pagination path
         // (`getOperations(runId)` + `data.next_cursor`, then `{ cursor }`)

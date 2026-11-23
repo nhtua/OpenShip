@@ -694,17 +694,21 @@ cursor does not cover a mid-flight envelope PRESERVES the newer folded
 outcome and reconciles AT THE SERVER; covered task ids RETIRED on
 coverage so a later exhausted burst cannot re-mark them (minor C); no
 second outcome is fabricated anywhere (single-operation assertions).
-STAGE E gates as measured: credential-free lane `2898 passed / 29 skipped
-/ 0 failed` (floor 2890/29/0; swept EXACTLY ONCE; this unit's committed
-files add no lane tests, so the measured lane stays consistent); PG
-regression `52 passed / 1 failed` with the ONE preserved `plan_invalid`;
-web `46 files / 501 tests / 0 failed` (was 46/496: +5 ChatStore pins),
+STAGE E gates as measured: credential-free lane `2,890 passed / 29 skipped
+/ 0 failed` (floor 2890/29/0 — controller sweep at the committed tree;
+an earlier worktree sweep counted `2,898` because EIGHT scratch
+`tests/full_stack/` modules never committed were collected then —
+recorded separately, never smoothed); PG regression `52 passed / 1
+failed` with the ONE preserved `plan_invalid`; web `46 files / 503
+tests / 0 failed` (floor 46/501: +5 unit pins +2 fix-round pins),
 `pnpm typecheck` + `pnpm build` green; Alembic head `planning047`, zero
 new revisions. LEFT OPEN (owners): sandbox journey (19E-PG plan_invalid
 gate, service drift, PG full-stack lane outside the fixed regression set),
 browser full Playwright leg (19D stack leg + 19G maintained-worker
 demonstration), child-env hygiene pins (19H follow-up), 19G maintained-
 worker/ACK/lease-expiry demonstration.
+
+COMMIT (this unit): `e8180f5` — `test: qualify persistent planning and repair journeys` (4 files, +539/-9); hooks passed (typecheck, frontend tests, rayloc staged); `openship-verify` pre-push stays REQUIRED, never claimed passed; tree clean after commit.
 
 ## Spec-to-unit acceptance map
 

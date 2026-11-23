@@ -208,9 +208,7 @@ cd apps/api
 # explicit command, never concurrent)
 env -u TEST_POSTGRES_URL \
   PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' \
-  uv run python scripts/run_selected_tests.py --full-lane \
-  --pytest-parameter="-m not postgres and not broker" \
-  --pytest-parameter="-k" --pytest-parameter="not sandbox probe"
+  uv run python scripts/run_selected_tests.py --full-lane
 
 # PG regression (owned schemas ONLY via tests/fixtures/planning_v2/pg_scope;
 # TEST_POSTGRES_URL + OPENSHIP_TEST_PLANNING_V2_POSTGRES come from the
@@ -236,17 +234,24 @@ pnpm build
 Alembic check (zero new revisions, head byte-identical):
 
 ```bash
-uv run alembic --config alembic.head.ini heads
-uv run alembic --config alembic.head.ini diff planning047:head
+cd apps/api
+uv run alembic --config alembic.ini heads   # must print: planning047 (head)
+# zero new revisions + byte-identical head, since the last unit base:
+git diff --exit-code a820c05 -- apps/api/alembic/versions
 ```
 
 **Verification this unit (honest run counts):** credential-free lane
-`2898 passed, 29 skipped, 0 failed` (floor 2890/29/0); PG regression
+`2,890 passed, 29 skipped, 0 failed` (floor 2890/29/0; evidence
+`/tmp/opencode/task-19h-controller-lane.log` + this round's sweep
+below). SEPARATELY recorded: an earlier sweep of this worktree counted
+`2,898` passes because EIGHT scratch `tests/full_stack/` modules
+existing in the tree at that sweep were never committed and are NOT in
+the committed tree — history kept, never smoothed. PG regression
 `52 passed / 1 failed` — the one failure is the preserved `plan_invalid`
-v6-inbox pin (owner 19E-PG); web `46 files / 501 tests, 0 failed`
-(was 46/496 before this unit: +5 ChatStore pins); `pnpm typecheck` and
-`pnpm build` green; Alembic head stays `planning047`, `diff planning047:head`
-empty, revision count 47.
+v6-inbox pin (owner 19E-PG); web `46 files / 503 tests, 0 failed`
+(floor 46/501; +5 unit pins +2 fix-round pins); `pnpm typecheck` and
+`pnpm build` green; Alembic head stays `planning047` with 47 revisions
+and no `alembic/versions` diff against the unit base.
 
 **Sandbox preflight (this unit's verification):** credential-free, the
 sandbox journeys are DESELECTED from the lane and a credential-free
@@ -262,15 +267,18 @@ fabricated to work around it, and the gateway was not probed live.
 
 ## Deterministic product boundaries
 
-- API full-stack journey: `--role api|worker|relay` processes run on
-  sanitized children with attested owned schemas; a child carrying a
-  manual-QA `/openship` URL value, a real provider factory or a real
-  credential value FAILS; a missing profile image fails, never quiet-
-  skips.
-- Browser journey: a selected browser configuration whose
-  full-stack URL/API URL is missing FAILS (never quiet-skips); the
-  unit-level journey replays the 19D ordering criteria against a
-  real API head (no Playwright runtime needed for the unit-level leg).
+- API full-stack journey PLANNED (not yet implemented — owned by Task 19H
+  follow-up): `--role api|worker|relay` processes on sanitized children
+  with attested owned schemas; a child carrying a manual-QA `/openship`
+  URL value, a real provider factory or a real credential value is
+  PLANNED TO FAIL, never quiet-skip; a missing profile image is planned
+  to fail. No process harness exists in the tree yet.
+- Browser journey PLANNED (not yet implemented — owned by Task 19H
+  follow-up): a selected browser configuration whose full-stack URL/API
+  URL is missing is planned to FAIL (never quiet-skip); the only browser-
+  side evidence this unit holds is MOCKED store-level qualification
+  (ChatStore pins driving mocked service fixtures — NOT a real API head,
+  no Playwright runtime involved).
 - Sandbox: the pinned open-toolchain image and the backend-selection
   gate envs are the SELECTION inputs; this unit did not get a sandbox
   journey pass — credential-free the journeys de-select and the
