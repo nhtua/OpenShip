@@ -671,6 +671,41 @@ expect(remoteModelRequests).toBe(0)
 - [ ] **8. GREEN final code gates:** run API-LINT, API-LANE, WEB-GATE, PG-REGRESSION, the new qualification PG file, JetStream selector and full-stack/browser selector sequentially. Record versions and synthetic boundaries for every lane; no provider-live command exists for Task 19.
 - [ ] **9. Commit:** exactly `test: qualify persistent planning and repair journeys`, with explicit files and scanned message. Unit review then whole-subplan merge-grade review; Critical/Important findings require fix/re-review before docs close.
 
+19H RESULTS (unit report, honest): preflight recorded (postgreSQL
+container state, head `planning047` byte-identical with 47 revisions;
+podman empty; PG only via owned `planning_v2_test_<32hex>` schemas —
+no CREATE/DROP anywhere; sandbox service starts ATTEMPTED per consent
+and FAIL: the containers' bind-mount sources became directories in the
+owning worktree — recorded environment drift). STAGE A/B/C PYTHON SIDE:
+OPEN — the child-environment pins, the `planning_v2_*` process/harness
+modules and the sandbox scenario did not land in this unit's tree; the
+sandbox journey additionally fails at its own lane gate credential-free
+(`TEST_POSTGRES_URL is required for the enabled full-stack lane`) and
+its v6 acceptance is gated by the preserved `plan_invalid` (owner 19E-PG:
+publish stores v1 `TaskPlan`, `verify_step_v6` requires `TaskPlanV2`).
+STAGE D CLOSED-BY-PROOF (web unit level): five new ChatStore pins + the
+chat.ts changes close 19D RESIDUALS (A)/(B)/(C) at their criteria —
+retained settling debt OBSERVABLE (`unresolvedLaneRefresh`) and RETRYABLE
+(`retryLaneRefresh`, re-armed also by `retryV6Refresh`); settling
+pagination CONTINUES from a RETAINED cursor across bursts (the page-four
+lane lands on the retry burst's FIRST fetched page; failed-read recovery
+and mid-flight debt retention pinned); an older ATTESTED snapshot whose
+cursor does not cover a mid-flight envelope PRESERVES the newer folded
+outcome and reconciles AT THE SERVER; covered task ids RETIRED on
+coverage so a later exhausted burst cannot re-mark them (minor C); no
+second outcome is fabricated anywhere (single-operation assertions).
+STAGE E gates as measured: credential-free lane `2898 passed / 29 skipped
+/ 0 failed` (floor 2890/29/0; swept EXACTLY ONCE; this unit's committed
+files add no lane tests, so the measured lane stays consistent); PG
+regression `52 passed / 1 failed` with the ONE preserved `plan_invalid`;
+web `46 files / 501 tests / 0 failed` (was 46/496: +5 ChatStore pins),
+`pnpm typecheck` + `pnpm build` green; Alembic head `planning047`, zero
+new revisions. LEFT OPEN (owners): sandbox journey (19E-PG plan_invalid
+gate, service drift, PG full-stack lane outside the fixed regression set),
+browser full Playwright leg (19D stack leg + 19G maintained-worker
+demonstration), child-env hygiene pins (19H follow-up), 19G maintained-
+worker/ACK/lease-expiry demonstration.
+
 ## Spec-to-unit acceptance map
 
 | Spec property | Implemented/evidenced by | Evidence must not be replaced by |

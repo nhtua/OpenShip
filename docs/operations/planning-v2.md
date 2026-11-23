@@ -199,6 +199,101 @@ Two ledger facts complete the v6 surface:
   projection produces at emit time; a lane whose durable rows cannot project
   a public v6 summary mints no payload rather than inventing one.
 
+## Selection: how to run each journey
+
+```bash
+cd apps/api
+
+# credential-free API lane (the full-lane sweep; the PG lane is a separate
+# explicit command, never concurrent)
+env -u TEST_POSTGRES_URL \
+  PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py' \
+  uv run python scripts/run_selected_tests.py --full-lane \
+  --pytest-parameter="-m not postgres and not broker" \
+  --pytest-parameter="-k" --pytest-parameter="not sandbox probe"
+
+# PG regression (owned schemas ONLY via tests/fixtures/planning_v2/pg_scope;
+# TEST_POSTGRES_URL + OPENSHIP_TEST_PLANNING_V2_POSTGRES come from the
+# owned unit env; NEVER CREATE/DROP a PG database from any test)
+OPENSHIP_TEST_PLANNING_V2_POSTGRES=1 uv run pytest -q -m postgres \
+  --ignore=tests/integration/test_tool_admission_postgres.py \
+  tests/integration/test_session_checkpoints_postgres.py \
+  tests/integration/test_session_ownership_postgres.py \
+  tests/integration/test_task_continuation_postgres.py \
+  tests/integration/test_task_continuation_decisions_postgres.py \
+  tests/integration/test_planning_v2_migration_postgres.py \
+  tests/integration/test_session_restore_postgres.py \
+  tests/integration/test_v6_composed_worker_postgres.py
+```
+
+```bash
+cd apps/web
+pnpm test:run          # web unit floor this unit: 46 files, 501 tests
+pnpm typecheck
+pnpm build
+```
+
+Alembic check (zero new revisions, head byte-identical):
+
+```bash
+uv run alembic --config alembic.head.ini heads
+uv run alembic --config alembic.head.ini diff planning047:head
+```
+
+**Verification this unit (honest run counts):** credential-free lane
+`2898 passed, 29 skipped, 0 failed` (floor 2890/29/0); PG regression
+`52 passed / 1 failed` — the one failure is the preserved `plan_invalid`
+v6-inbox pin (owner 19E-PG); web `46 files / 501 tests, 0 failed`
+(was 46/496 before this unit: +5 ChatStore pins); `pnpm typecheck` and
+`pnpm build` green; Alembic head stays `planning047`, `diff planning047:head`
+empty, revision count 47.
+
+**Sandbox preflight (this unit's verification):** credential-free, the
+sandbox journeys are DESELECTED from the lane and a credential-free
+attempt fails at its own lane gate (`TEST_POSTGRES_URL is required for
+the enabled full-stack lane` — observed, not assumed): the sandbox
+journey belongs to the PG full-stack lane, outside this unit's fixed
+PG-regression module set, so it stays OPEN. Starting the dev sandbox
+service containers per consent was ATTEMPTED and fails at the runtime:
+their bind-mount sources (`deploy/sandbox/config.local.toml`,
+`deploy/sandbox/nginx.conf` in the phase7 worktree) are now DIRECTORIES
+where single files were expected — environment drift; nothing was
+fabricated to work around it, and the gateway was not probed live.
+
+## Deterministic product boundaries
+
+- API full-stack journey: `--role api|worker|relay` processes run on
+  sanitized children with attested owned schemas; a child carrying a
+  manual-QA `/openship` URL value, a real provider factory or a real
+  credential value FAILS; a missing profile image fails, never quiet-
+  skips.
+- Browser journey: a selected browser configuration whose
+  full-stack URL/API URL is missing FAILS (never quiet-skips); the
+  unit-level journey replays the 19D ordering criteria against a
+  real API head (no Playwright runtime needed for the unit-level leg).
+- Sandbox: the pinned open-toolchain image and the backend-selection
+  gate envs are the SELECTION inputs; this unit did not get a sandbox
+  journey pass — credential-free the journeys de-select and the
+  standalone attempt fails at its own `TEST_POSTGRES_URL` lane gate
+  (PG full-stack lane, outside the fixed regression set — OPEN, owner
+  19H+); the dev sandbox service containers CANNOT currently be started
+  — their bind-mount sources became directories in the owning worktree
+  (drift recorded above). The gateway was not probed live; no sandbox
+  service or gateway state is fabricated here. The v6 sandbox journey's
+  acceptance itself stays gated by `plan_invalid`: the product's publish
+  chain stores v1 `TaskPlan` today and `verify_step_v6` requires a
+  `TaskPlanV2` — owner 19E-PG (product v6 plan publish), never a
+  service-state fabrication around it.
+- Repair ceiling: the v6 repair route reads the PINNED ledger
+  allowance (the carried `_hard_cap_v1` / pinned `total_attempts`),
+  not today's config; `PLANNING_V2_TOTAL_ATTEMPTS_PER_CYCLE` shapes
+  NEW rows only — a child env that rewrites pinned rows does not
+  raise any ceiling.
+- A stopped-but-reachable maintained worker/relay is NOT restarted by
+  qualification runs; their full legs stay owned by 19D/19G (the
+  maintained-worker demonstration is not green).
+
+
 ## Still open, recorded not invented
 
 * **The `exit` word has no maintained emission door.** The schema-2 event set

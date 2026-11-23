@@ -7,6 +7,11 @@ import { useChatStore } from '@/stores/chat'
 import { useTaskProgressStore } from '@/stores/taskProgress'
 import api, { conversationsApi, modelProfilesApi, runsApi } from '@/services/api'
 import { buildConversationTimeline } from '@/lib/chatTimeline'
+import type {
+  PythonReportSummaryV2,
+  TaskSummaryV2,
+  ToolOperationSummary,
+} from '@/types'
 import {
   apiError,
   fixtureConversations,
@@ -2200,6 +2205,305 @@ describe('chat store', () => {
         { profile_id: 'secondary-fixture', outcome: 'succeeded', actual_model: 'fallback-served-alias' },
       ],
       model: { requested_model: 'primary-model', actual_model: 'fallback-served-alias' },
+    })
+  })
+
+
+  // --- Task 19H: 19D ordering residuals (A)/(B)/(C) at their criteria ------
+  //
+  // (A) retained outcome-lane settling debt is OBSERVABLE (unresolvedLaneRefresh)
+  // and RETRYABLE (retryLaneRefresh), and the bounded settling pagination
+  // CONTINUES from a retained cursor across bursts (page four reachable).
+  // (B) an older ATTESTED snapshot whose cursor does not cover an envelope
+  // folded during its flight PRESERVES the newer folded outcome and records
+  // reconcilable debt. (C) covered task ids are retired once coverage lands.
+  // No second outcome is fabricated for the same operation anywhere below.
+  function laneOperation(updatedAt: string, report?: PythonReportSummaryV2): ToolOperationSummary {
+    return {
+      id: 'operation-1',
+      run_id: 'run-lane',
+      conversation_id: 'c1',
+      logical_call_id: 'call-lane-1',
+      capability_id: 'python_execute',
+      capability_version: '1.0.0',
+      manifest_digest: 'a'.repeat(64),
+      status: 'failed',
+      error_code: 'python_exception',
+      error: null,
+      result: null,
+      artifacts: [],
+      attempts: [],
+      created_at: '2026-11-12T09:00:00Z',
+      updated_at: updatedAt,
+      finished_at: '2026-11-12T10:00:00Z',
+      python_report: report,
+    }
+  }
+
+  const outcomeReport = (status: string, exit: number): PythonReportSummaryV2 => ({
+    schema_version: 2,
+    report_id: '88888888-8888-8888-8888-888888888888',
+    operation_id: 'operation-1',
+    status,
+    error_code: status === 'failed' ? 'python_exception' : null,
+    source_links: ['source-artifact-1'],
+    report_links: ['report-artifact-1'],
+    verified: status === 'succeeded',
+    completion_observed: true,
+    exit_code: exit,
+  })
+
+  const outcomeEnvelope = (sequence: number, report: PythonReportSummaryV2): never => ({
+    id: `outcome-${sequence}`,
+    conversation_id: 'c1',
+    run_id: 'run-lane',
+    sequence,
+    type: 'python.operation_outcome',
+    payload: { schema_version: 2, operation: report },
+    created_at: '2026-11-12T12:00:00Z',
+  }) as never
+
+  // One deterministic mid-flight gate: the mocked read marks itself entered and
+  // waits until the test releases it — no timers, arrival-events only.
+  function makeGate(): { flight: () => Promise<void>; entered: () => boolean; release: () => void } {
+    let enteredNow = false
+    let finish = () => {}
+    const wait = new Promise<void>((resolve) => { finish = resolve })
+    return {
+      flight: async () => {
+        enteredNow = true
+        await wait
+      },
+      entered: () => enteredNow,
+      release: () => finish(),
+    }
+  }
+
+  // Responses served in call order; optional per-entry hold runs WHILE the
+  // page read is in flight. A missing entry serves an exhausted empty page.
+  const servedLaneCalls: Array<Array<unknown>> = []
+  const armOperations = (entries: Array<{ value?: { items: unknown[]; next_cursor: string | null }; error?: Error; hold?: () => Promise<void> }>) => {
+    let served = 0
+    mockRunsApi.getOperations.mockImplementation(async (...args) => {
+      servedLaneCalls.push([...args])
+      const entry = served < entries.length ? entries[served++] : {}
+      if (entry.hold) await entry.hold()
+      if (entry.error) throw entry.error
+      return { data: entry.value ?? { items: [], next_cursor: null } } as never
+    })
+  }
+
+  const laneKey = 'c1|operation-1'
+
+  it('retries retained lane work from a retained cursor and reaches page four', async () => {
+    const chat = useChatStore()
+    armOperations([
+      { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
+    ])
+    await chat.hydrateRunOperations('c1', 'run-lane')
+
+    // The envelope folds while the unattested re-read (which re-projects the
+    // operation) is still in flight: the collision is ambiguous, so the
+    // settling burst starts. The burst pages 1-3 and stops at the cap; page
+    // four stays unreachable THIS burst, and the cursor is RETAINED for the
+    // next one.
+    armOperations([
+      { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
+      { value: { items: [], next_cursor: 'lane-2' } },
+      { value: { items: [], next_cursor: 'lane-3' } },
+      { value: { items: [], next_cursor: 'lane-4' } },
+    ])
+    const foldingRead = chat.hydrateRunOperations('c1', 'run-lane')
+    chat.processDurableEvent(outcomeEnvelope(10, outcomeReport('failed', 2)))
+    await foldingRead
+    await vi.waitFor(() => expect([...chat.unresolvedLaneRefresh()]).toEqual([laneKey]))
+
+    // The retry RESUMES at the retained cursor: the first fetched page is the
+    // page-four position, the lane lands, and the debt clears.
+    armOperations([
+      { value: { items: [laneOperation('2026-11-12T13:00:00Z', outcomeReport('failed', 2))], next_cursor: null } },
+    ])
+    await chat.retryLaneRefresh('operation-1')
+    await vi.waitFor(() => expect([...chat.unresolvedLaneRefresh()]).toEqual([]))
+    const burstCalls = servedLaneCalls
+    expect(burstCalls[burstCalls.length - 1]).toEqual(['run-lane', { cursor: 'lane-4' }])
+    expect([...chat.toolOperationsByConversation.get('c1')!.keys()]).toEqual(['operation-1'])
+    expect(chat.toolOperationsByConversation.get('c1')!.get('operation-1')!.python_report)
+      .toEqual(outcomeReport('failed', 2))
+  })
+
+  it('recovers a failed settling read by re-arming the retained lane work', async () => {
+    const chat = useChatStore()
+    armOperations([
+      { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
+    ])
+    await chat.hydrateRunOperations('c1', 'run-lane')
+
+    // The read's response lands after the envelope folded during its flight;
+    // the settling burst's own fetch then FAILS — the debt stays retained.
+    armOperations([
+      { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
+      { error: new Error('settling read failed') },
+    ])
+    const foldingRead = chat.hydrateRunOperations('c1', 'run-lane')
+    chat.processDurableEvent(outcomeEnvelope(10, outcomeReport('failed', 2)))
+    await foldingRead
+
+    await vi.waitFor(() => expect([...chat.unresolvedLaneRefresh()]).toEqual([laneKey]))
+
+    armOperations([
+      { value: { items: [laneOperation('2026-11-12T13:00:00Z', outcomeReport('failed', 2))], next_cursor: null } },
+    ])
+    await chat.retryLaneRefresh('operation-1')
+    await vi.waitFor(() => expect([...chat.unresolvedLaneRefresh()]).toEqual([]))
+    expect([...chat.toolOperationsByConversation.get('c1')!.keys()]).toEqual(['operation-1'])
+  })
+
+  it('retains mid-flight debt after a settled burst and makes it retryable', async () => {
+    const chat = useChatStore()
+    armOperations([
+      { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
+    ])
+    await chat.hydrateRunOperations('c1', 'run-lane')
+    chat.processDurableEvent(outcomeEnvelope(8, outcomeReport('failed', 2)))
+
+    // A SECOND unattested read starts while the burst's first read is in
+    // flight, and a newer envelope for the SAME operation folds behind it:
+    // the burst lands its page (settled) but the mid-flight debt is RETAINED.
+    armOperations([
+      { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
+      { value: { items: [laneOperation('2026-11-12T09:00:00Z')], next_cursor: null } },
+      { value: { items: [], next_cursor: 'lane-2' } },
+      { value: { items: [laneOperation('2026-11-12T13:00:00Z', outcomeReport('failed', 2))], next_cursor: null } },
+    ])
+    const firstRead = chat.hydrateRunOperations('c1', 'run-lane')
+    const secondRead = chat.hydrateRunOperations('c1', 'run-lane')
+    chat.processDurableEvent(outcomeEnvelope(12, outcomeReport('failed', 2)))
+    await firstRead
+    await secondRead
+
+    await vi.waitFor(() => expect([...chat.unresolvedLaneRefresh()]).toEqual([laneKey]))
+    expect([...chat.toolOperationsByConversation.get('c1')!.keys()]).toEqual(['operation-1'])
+    armOperations([
+      { value: { items: [laneOperation('2026-11-12T15:00:00Z', outcomeReport('failed', 2))], next_cursor: null } },
+    ])
+    await chat.retryLaneRefresh('operation-1')
+    await vi.waitFor(() => expect([...chat.unresolvedLaneRefresh()]).toEqual([]))
+  })
+
+  it('preserves an outcome folded while an attested snapshot read is in flight', async () => {
+    const chat = useChatStore()
+    mockRunsApi.getSnapshot.mockResolvedValue({
+      data: {
+        conversation_id: 'c1',
+        sequence: 5,
+        events: [],
+        runs: [{
+          id: 'run-lane', status: 'completed', attempt: 1, started_at: null,
+          ended_at: null, error_code: null, kind: 'tool',
+          operations: [laneOperation('2026-11-12T09:00:00Z', outcomeReport('failed', 2))],
+          operations_next_cursor: null,
+        }],
+      } as never,
+    })
+    mockApi.get.mockImplementation(async (url: string) => {
+      if (url === '/conversations/c1/messages') return { data: [] } as never
+      return healthyChatApiGet(url)
+    })
+    await chat.loadConversation('c1')
+    chat.processDurableEvent(outcomeEnvelope(8, outcomeReport('succeeded', 0)))
+    expect(chat.toolOperationsByConversation.get('c1')!.get('operation-1')!.python_report)
+      .toEqual(outcomeReport('succeeded', 0))
+
+    // Reload: the snapshot response lands AFTER a newer envelope folded during
+    // its flight; its attested cursor (5) does not cover the envelope (10).
+    const gate = makeGate()
+    mockRunsApi.getSnapshot.mockImplementation(async (id: string) => {
+      await gate.flight()
+        return {
+          data: {
+            conversation_id: id,
+            sequence: 5,
+            events: [],
+            runs: [{
+              id: 'run-lane', status: 'completed', attempt: 1, started_at: null,
+              ended_at: null, error_code: null, kind: 'tool',
+              operations: [laneOperation('2026-11-12T09:00:00Z', outcomeReport('failed', 2))],
+              operations_next_cursor: null,
+            }],
+          } as never,
+        }
+      })
+    const reload = chat.loadConversation('c1')
+    await vi.waitFor(() => expect(gate.entered()).toBe(true))
+    chat.processDurableEvent(outcomeEnvelope(10, outcomeReport('succeeded', 0)))
+    gate.release()
+    await reload
+
+    await vi.waitFor(() => expect([...chat.unresolvedLaneRefresh()]).toEqual([laneKey]))
+    expect(chat.toolOperationsByConversation.get('c1')!.get('operation-1')!.python_report)
+      .toEqual(outcomeReport('succeeded', 0))
+
+    armOperations([
+      { value: { items: [laneOperation('2026-11-12T14:00:00Z', outcomeReport('succeeded', 0))], next_cursor: null } },
+    ])
+    await chat.retryLaneRefresh('operation-1')
+    await vi.waitFor(() => expect([...chat.unresolvedLaneRefresh()]).toEqual([]))
+    expect(chat.toolOperationsByConversation.get('c1')!.get('operation-1')!.python_report)
+      .toEqual(outcomeReport('succeeded', 0))
+  })
+
+  it('retires covered tasks so a later exhausted burst cannot re-mark them', async () => {
+    const taskProgress = useTaskProgressStore()
+    const taskSummary = (taskId: string, sequence: number): TaskSummaryV2 => ({
+      schema_version: 2,
+      task_id: taskId,
+      origin_run_id: 'origin-run-1',
+      current_run_id: 'current-run-1',
+      plan_revision: 2,
+      disposition: 'partial',
+      step_count: 3,
+      attempt_count: 2,
+      cycle_count: 1,
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified_outputs: [],
+      allowance_lines: [
+        { dimension: 'generation_attempts', consumed: 1, reserved: 1, effective_limit: 3, hard_cap: 6 },
+      ],
+      pending_decision_id: `request-${sequence}`,
+    })
+    mockRunsApi.getSnapshot.mockResolvedValue({
+      data: { conversation_id: 'c1', sequence: 12, events: [], runs: [], tasks: [] } as never,
+    })
+    useChatStore().processDurableEvent({
+      id: 'task-covering',
+      conversation_id: 'c1',
+      run_id: 'current-run-1',
+      sequence: 6,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: taskSummary('task-covered', 6) },
+      created_at: '2026-11-12T12:00:00Z',
+    } as never)
+    await vi.waitFor(() => {
+      expect(taskProgress.cardsV2.get('task-covered')?.decisionPendingRefresh ?? false).toBe(false)
+    })
+
+    mockRunsApi.getSnapshot.mockResolvedValue({
+      data: { conversation_id: 'c1', sequence: 9, events: [], runs: [], tasks: [] } as never,
+    })
+    useChatStore().processDurableEvent({
+      id: 'task-later',
+      conversation_id: 'c1',
+      run_id: 'current-run-1',
+      sequence: 20,
+      type: 'task.continuation_requested',
+      payload: { schema_version: 2, task: taskSummary('task-later', 20), },
+      created_at: '2026-11-12T12:00:10Z',
+    } as never)
+    await vi.waitFor(() => {
+      expect(taskProgress.cardsV2.get('task-later')?.decisionPendingRefresh).toBe(true)
+      expect(taskProgress.cardsV2.get('task-covered')?.decisionPendingRefresh ?? false).toBe(false)
     })
   })
 })
