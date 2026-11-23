@@ -12,13 +12,19 @@ is the durable ``ProviderAttempt`` row the maintained ``DatabaseAttemptRecorder`
 writes under the worker's fence through the maintained runner over 19E's strict
 scripted transport - never a fake success.
 
-What the five cases pin: broker deliveries exceed committed effects (redelivery
-is observed, not re-funded), an obsolete dispatch generation is acked without
-acquiring the current run, a publish/commit/ack crash converges to one effect
-and one admission proof, a lost final-answer notice is republished once under
-the same identity, and a durable wait ACK plus its grant-bearing successor
-command survive a worker restart with the task ledger (one grant, one allowance
-revision bump, pinned per-dimension charge) intact.
+What the five cases pin, at the maintained doors under a fixture-driven worker
+(NOT under the maintained ``Worker.process_job`` scheduling): broker deliveries
+exceed committed effects, so redelivery is OBSERVED at the broker and never
+re-funded; an obsolete dispatch generation is acked without acquiring the
+current run; a publish/commit/ack crash leaves exactly ONE committed effect and
+ONE admission proof, and the restarted delivery's decision is DEFERRED by the
+still-live lease and its ack is accepted once - the test acks the fetched broker
+copy MANUALLY, so lease-expiry recovery and the maintained ack path are NOT
+demonstrated here; a lost final-answer notice is republished once under the same
+identity; and a durable wait parks and releases its lease while its grant-bearing
+successor command is observed claimable once through the DIRECT ``claim_run``
+door, the broker copy fetched once and left UNACKED, with the grant/allowance/
+charge dimensions of the task ledger unchanged.
 
 The v6 planner's own graph execution is NOT claimed here: the recorded 19E gate
 (``verify_step_v6`` refusing ``plan_invalid`` on the maintained save door's plan
@@ -47,7 +53,6 @@ import threading
 import uuid as uuid_module
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import nats
 import pytest
@@ -103,6 +108,7 @@ from src.openship.runs.tasks.v6_decisions import (
 from src.openship.runs.worker import DatabaseAttemptRecorder
 from src.openship.sandboxes.profile_schema import ProfileCatalog, catalog_digest
 from src.openship.workspace.models import Project
+from tests.fixtures.planning_v2 import broker as broker_module
 from tests.fixtures.planning_v2.broker import open_broker_scope
 from tests.fixtures.planning_v2.model_transport import (
     StrictScriptTransport,
@@ -123,19 +129,20 @@ JETSTREAM_SELECTOR = "OPENSHIP_TEST_PLANNING_V2_JETSTREAM"
 COMMAND_STREAM = "OS_RUNS"
 COMMAND_CONSUMER = "run-v1"
 EVENT_STREAM = "OS_EVENTS"
+#: Credential-free sentinel installation: the fixture-generated lane conf and the
+#: contract stream names derive from this UUID, and the schema gate carries the
+#: SAME identity, so the broker and the durable lane agree on one installation.
+#: A supplied ``TEST_NATS_INSTALLATION_ID`` overrides it.
+LANE_INSTALLATION_ID = "00000000-0000-0000-0000-000000006a00"
 
 pytestmark = [pytest.mark.jetstream, pytest.mark.asyncio]
 
 
 def _installation_id() -> uuid_module.UUID:
-    """The installation identity the schema gate and the broker must agree on."""
-    configured = os.environ.get("TEST_NATS_INSTALLATION_ID")
-    if not configured:
-        pytest.fail(
-            "TEST_NATS_INSTALLATION_ID names the installation whose topology the "
-            "lane broker carries",
-            pytrace=False,
-        )
+    """The installation identity the schema gate and the broker agree on."""
+    if not require_lane(os.environ, JETSTREAM_SELECTOR):
+        pytest.skip("the planning-v2 JetStream lane is not selected")
+    configured = os.environ.get("TEST_NATS_INSTALLATION_ID") or LANE_INSTALLATION_ID
     return uuid_module.UUID(configured)
 
 
@@ -162,16 +169,29 @@ def planning_pg(tmp_path, monkeypatch):
 
 @pytest_asyncio.fixture
 async def lane_broker(planning_pg):
-    """The lane's own authenticated broker, opened by the 19G fixture.
+    """The lane's own authenticated broker: THIS context generates the conf.
 
-    Per test on purpose: request subscriptions live on the test's own loop.
+    Per test on purpose: a fresh store, a fresh per-run nonce and a fresh single
+    publish principal whose credentials only this context holds, so the lane-
+    exclusive boundary is BOUND to the server this context started from exactly
+    that file - nothing is shared across contexts, and the teardown removes only
+    this container and its store. Request subscriptions live on the test's own
+    loop, so the broker is opened per test.
     """
-    async with open_broker_scope(
-        server_url=os.environ["TEST_NATS_URL"],
-        auth_file=Path(os.environ["TEST_NATS_AUTH_FILE"]),
-        installation_id=_installation_id(),
-    ) as scope:
-        yield scope
+    handle = broker_module._generate_lane_broker(installation_id=_installation_id())
+    broker_module._launch_lane_broker(handle)
+    try:
+        async with open_broker_scope(
+            installation_id=_installation_id(),
+            expected_nonce=handle["nonce"],
+            server_url=handle["url"],
+            auth_file=handle["auth_file"],
+            conf_file=handle["conf_file"],
+        ) as scope:
+            scope.lane_handle = handle
+            yield scope
+    finally:
+        broker_module._teardown_lane_broker(handle)
 
 
 def _planning_lane(sessions, *, dispatch_generation: int = 1, task_fence: int = 0) -> dict:
@@ -381,19 +401,18 @@ def _delivery_proofs(sessions, message_id) -> list[str]:
         ]
 
 
-async def _lane_client():
-    """One runtime-role connection: the lane's own role credentials, by path.
+async def _lane_client(scope):
+    """One runtime-role connection: the lane's own role credentials, by handle.
 
-    Reads the 0600 lane auth file (path in, values never rendered) and connects
-    the runtime user this installation provisions - the same role split the
-    maintained qualification script pins - so the maintained consumer pulls
+    Reads the runtime user of THIS context's generated lane auth (role NAME only;
+    values never rendered) and connects the runtime inbox - the same role split
+    the maintained qualification script pins - so the maintained consumer pulls
     through the runtime inbox only.
     """
-    auth = json.loads(
-        Path(os.environ["TEST_NATS_AUTH_FILE"]).read_text(encoding="utf-8")
-    )["runtime"]
+    handle = scope.lane_handle
+    auth = broker_module.lane_role_credentials(handle, "runtime")
     return await nats.connect(
-        os.environ["TEST_NATS_URL"],
+        handle["url"],
         user=auth["user"],
         password=auth["password"],  # rayloc:ignore
         name="openship-planning-v2-runtime",
@@ -499,7 +518,7 @@ async def test_duplicate_and_out_of_order_delivery_do_not_duplicate_effects(
         await lane_broker.js.stream_info(COMMAND_STREAM)
     ).state.messages == 1, "one command, one copy in the stream"
 
-    client = await _lane_client()
+    client = await _lane_client(lane_broker)
     original_ack = Msg.ack_sync
     deliveries: list = []
     effects: list = []
@@ -627,14 +646,17 @@ async def test_publish_commit_and_ack_crashes_converge(
     planning_pg, lane_broker, monkeypatch
 ):
     """A publish that lands, a commit that survives and an ack that never
-    arrives converge to ONE committed effect and ONE admission proof.
+    arrives leave ONE committed effect and ONE admission proof standing: the
+    restarted delivery's decision is DEFERRED by the still-live lease
+    (``claim_deferred``) and the ack of that deferred decision is accepted
+    once - the test acks the fetched broker copy MANUALLY.
 
-    The convergence is pinned AT THE MAINTAINED DOORS under a fixture-driven
-    worker: the test itself acquires via ``prepare_run_delivery``, commits
-    through the maintained runner, and MANUALLY acks the fetched broker copy
-    after the crash - maintained ``Worker.process_job`` scheduling is not
-    exercised here (recorded OPEN below). The restarted delivery then settles
-    WITHOUT duplication: its decision is deferred by the still-live lease
+    Observed at the maintained doors under a fixture-driven worker: the test
+    itself acquires via ``prepare_run_delivery``, commits through the
+    maintained runner, and MANUALLY acks the fetched broker copy after the
+    crash - maintained ``Worker.process_job`` scheduling is not exercised here
+    (recorded OPEN below). The restarted delivery then settles WITHOUT
+    duplication: its decision is deferred by the still-live lease
     (``claim_deferred``) and the ack of that deferred decision is accepted
     once. Lease-EXPIRY recovery (the lease expiring and a fresh take
     after the crash) is NOT exercised here: OPEN, owner 19G.
@@ -813,8 +835,11 @@ async def test_lost_final_answer_notice_is_recovered(planning_pg, lane_broker):
 async def test_wait_ack_and_successor_command_survive_restart(
     planning_pg, lane_broker
 ):
-    """A durable wait ACKs, and the grant-bearing successor command is
-    claimable by the restarted worker exactly once, with the ledger intact.
+    """A durable wait parks, the maintained settle door answers ``ack``/``task_wait``
+    as the ACK authority, the dead worker's open wait is ended by the maintained
+    expiry door, and the successor command the task authorizes is claimed ONCE
+    through the DIRECT ``claim_run`` door while its broker copy is observed
+    fetched once and left UNACKED.
 
     Boundaries pinned here: the wait goes through the maintained ``park_task_wait``
     door and the successor claim through the DIRECT ``claim_run`` door -
