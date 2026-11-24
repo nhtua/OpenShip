@@ -34,6 +34,14 @@ TABLES = (
     "session_checkpoint_receipts",
 )
 
+#: The installed Alembic head the chain replay stamps into the owned schema:
+#: the same pin as ``test_planning_v2_migration_postgres.py``'s
+#: ``INSTALLED_HEAD_REVISION`` (Task 1's additive planning048 over Task 19B's
+#: planning047). Every claim this module makes is about checkpoint/ownership/
+#: fence behavior, not about one specific revision, so the fixture lands at the
+#: CURRENT head and asserts this constant instead of a stale literal.
+INSTALLED_HEAD_REVISION = "planning048"
+
 
 @pytest.fixture(autouse=True)
 def remove_test_triggers(pg_lane):
@@ -69,12 +77,14 @@ def remove_test_triggers(pg_lane):
 def pg_lane(tmp_path_factory):
     """One owned schema inside ``openship_test`` for the checkpoint proofs.
 
-    Observed mismatch (recorded 2026-11-21): this module used to run ``upgrade
-    head`` while asserting the stamp ``planning040``; head has since moved to
-    planning047 (planning046 at Task 18, planning047 at Task 19B). The fixture
-    now migrates to the CURRENT head and asserts that
-    stamp, keeping the head-regression coverage instead of pinning the old
-    revision.
+    Observed mismatch (recorded 2026-11-21 and re-recorded 2026-11-24): this
+    module used to run ``upgrade head`` while asserting the stamp
+    ``planning040``; head has since moved past planning047 (planning046 at
+    Task 18, planning047 at Task 19B) to planning048 (Task 1's additive
+    generation marker: nullable ``conversations.agent_runtime`` plus a widened
+    session-state CHECK). The fixture now migrates to the CURRENT head and
+    asserts the module's ``INSTALLED_HEAD_REVISION`` constant, keeping the
+    head-regression coverage instead of pinning any old revision literal.
     """
     if not require_lane(os.environ, PG_LANE_SELECTOR):
         pytest.skip("the PostgreSQL planning-v2 lane is not selected")
@@ -82,7 +92,12 @@ def pg_lane(tmp_path_factory):
     with open_pg_scope(os.environ.get("TEST_POSTGRES_URL", ""), workdir=work) as scope:
         engine = scope.engine
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "planning047"
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == INSTALLED_HEAD_REVISION
+            )
         yield scope.database_url, engine
 
 
@@ -121,7 +136,10 @@ def owner_context(pg_lane):
             project_id=project.id,
             epoch=1,
             graph_version=6,
-            state_version=1,
+            #: Task 1's 048-era admission surface: guarded writes require state
+            #: version 2 (the fence claims below pin owner/fence/lease behavior,
+            #: not a schema revision).
+            state_version=2,
             status="active",
             owner_run_id=run.id,
             owner_fence=1,
@@ -580,7 +598,10 @@ def test_other_session_progresses_during_external_io(owner_context):
             project_id=project.id,
             epoch=1,
             graph_version=6,
-            state_version=1,
+            #: Task 1's 048-era admission surface: guarded writes require state
+            #: version 2 (the fence claims below pin owner/fence/lease behavior,
+            #: not a schema revision).
+            state_version=2,
             status="active",
             owner_run_id=run.id,
             owner_fence=1,

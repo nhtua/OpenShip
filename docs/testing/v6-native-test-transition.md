@@ -158,6 +158,7 @@ fixture adapts, and the named safety assertion stays carried.
 | `tests/integration/test_planning_v2_migration_postgres.py` | 20 | 10 | rewrite-current (amends the retain row above) | Task 1 (head pins; PG legs rerun by Task 2) |
 | `tests/test_conversation_session_models.py` | 4 | 4 | rewrite-current (one node; plus one new evidence node) | Task 1 (migration 048 era contract) |
 | `tests/integration/test_v6_native_durable_g0_postgres.py` | 1 | 0 | new (guarded-durable G0 half; PG lane authorized) | Task 1 |
+| `tests/integration/test_session_checkpoints_postgres.py` | 14 | 0 | rewrite-current (fixture era surface + head stamp; amends the PG-identity retain row below) | Task 1 (PG7 regression the installed-head move caused) |
 
 Per-node re-pins inside those families (the retained safety assertion named):
 
@@ -342,6 +343,29 @@ Per-node re-pins inside those families (the retained safety assertion named):
   the one in-flight put, or a foreign target - and `_validate_owner`
   (conversation, project, session epoch/owner/fence/status/versions, run, live
   lease), the replay digests and the accepted-head update are unchanged.
+- `tests/integration/test_session_checkpoints_postgres.py` (module already
+  rewrite-current in the PG-identity table above) - ALL 14 node IDs RETAINED,
+  **rewrite-current** fixture adaptation, owner Task 1. Why: the controller
+  measured 14 passed at base `d577ad3` but 14 errors at `fb36c17`, every one at
+  the shared `pg_lane` fixture stamp assert - Task 1 moved the installed Alembic
+  head planning047 → planning048 (additive: nullable `conversations.agent_runtime`
+  plus the widened session-state CHECK), and the fixture pinned the stale literal.
+  Replacement: the fixture now asserts the module's `INSTALLED_HEAD_REVISION`
+  constant (`planning048`, the same pin as
+  `test_planning_v2_migration_postgres.py`'s `INSTALLED_HEAD_REVISION`), and the
+  two session seeds adopt the 048-era admission surface `state_version=2` that
+  Task 1's own guard requires (the conversation carries the generation marker
+  through the maintained ORM default). Retained safety assertions, unchanged and
+  re-measured green on the authorized lane (14 passed): fence refusals with zero
+  durable write (expired-lease rollback, cancellation/archival racing a write,
+  transaction death leaving no partial write, head-update failure rolling back),
+  stale-owner rejection while a successor writes, takeover reads pinned to the
+  accepted lineage only, exact-replay no-op with conflict refused, and the real
+  fan-in graph's pending-write ordering through the guard incl. the in-flight
+  tolerance - plus readiness failing without tables. Isolation rules kept:
+  owned `planning_v2_test_<32 hex>` schema, Alembic chain replay only, never the
+  `openship` QA DB, no database created or dropped, the dev DB never migrated.
+  Displaced behavior: none - no node skipped, deselected or retired.
 
 ### PG identity modules (retain)
 
@@ -352,7 +376,7 @@ is the real composed-worker `plan_invalid` regression.
 
 | module | nodes | credential-free | classification | owner |
 | --- | --- | --- | --- | --- |
-| `tests/integration/test_session_checkpoints_postgres.py` | 14 | 0 | retain | Task 2 reruns (PG authorized separately) |
+| `tests/integration/test_session_checkpoints_postgres.py` | 14 | 0 | rewrite-current (fixture adaptation; see the Task 1 addendum entry) | Task 1 (fixture), rerun green on the authorized lane |
 | `tests/integration/test_session_ownership_postgres.py` | 5 | 0 | retain | Task 2 reruns |
 | `tests/integration/test_task_continuation_postgres.py` | 3 | 0 | retain | Task 2 reruns |
 | `tests/integration/test_task_continuation_decisions_postgres.py` | 3 | 0 | retain | Task 2 reruns |
