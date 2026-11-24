@@ -43,6 +43,12 @@ _SCENARIO_SCRIPTS = (
     "interpretation-task",
 )
 
+#: Sentinel: the journey injects its credential-free saver stand-in. Passing
+#: ``None`` instead means "do not inject": the production worker builds its own
+#: :class:`GuardedPostgresSaver` on its own PostgreSQL connection, which is
+#: what the authorized durable lane drives. Nothing else changes.
+_INJECT_STAND_IN = object()
+
 
 class _RecordingScriptTransport(StrictScriptTransport):
     """The maintained static transport plus read-only request observation.
@@ -145,6 +151,8 @@ class NativeJourney:
         tmp_path,
         *,
         scenario: str = "ordinary-two-turns",
+        session_factory=TestSessionLocal,
+        checkpointer=_INJECT_STAND_IN,
     ):
         if scenario not in _SCENARIO_SCRIPTS:
             raise AssertionError(
@@ -154,6 +162,11 @@ class NativeJourney:
         self.headers = headers
         self.client = client
         self.tmp_path = Path(tmp_path)
+        #: The application's session factory. Credential-free default: the
+        #: shared SQLite lane. The authorized durable lane passes the session
+        #: factory of its own test-owned PostgreSQL schema; nothing else about
+        #: the journey changes.
+        self.db_factory = session_factory
         #: The rollout gate this installation runs under. The deployment default
         #: stays False everywhere else; this lane names its own gate explicitly.
         monkeypatch.setattr(settings, "planning_v2_enabled", True)
@@ -169,10 +182,17 @@ class NativeJourney:
             monkeypatch, self.transport, poison_factory_calls=self.live_factory_calls
         )
         self.threads: list[str] = []
-        #: Credential-free in-memory saver stand-in at the worker's declared
-        #: injection edge; the guarded durable GuardedPostgresSaver half of the
-        #: journey stays OPEN until the PostgreSQL lane is authorized.
-        self.saver = ThreadRecordingSaver(observed_threads=self.threads)
+        #: Credential-free default: the in-memory stand-in at the worker's
+        #: declared injection edge, exactly as disclosed. Passing
+        #: ``checkpointer=None`` injects NOTHING, so the production worker
+        #: builds its own :class:`GuardedPostgresSaver` on its own PostgreSQL
+        #: connection - what the authorized durable G0 lane drives. No third
+        #: saver shape exists here.
+        self.saver = (
+            ThreadRecordingSaver(observed_threads=self.threads)
+            if checkpointer is _INJECT_STAND_IN
+            else checkpointer
+        )
         self.storage_root = self.tmp_path / "artifacts"
         self.storage_id = uuid.uuid4()
         monkeypatch.setattr(settings, "artifact_root", self.storage_root)
@@ -188,7 +208,7 @@ class NativeJourney:
 
     def open_transport_gates(self) -> None:
         """Open this installation's own transport gates, as a deployment does."""
-        with TestSessionLocal() as db:
+        with self.db_factory() as db:
             transport = db.get(MessageTransportState, 1)
             assert transport is not None, "the migration seeds the transport gate"
             transport.active = True
@@ -255,7 +275,7 @@ class NativeJourney:
 
     def _next_claim(self) -> Claim | None:
         """Claim the next queued v6 command through the maintained command door."""
-        with TestSessionLocal() as db:
+        with self.db_factory() as db:
             transport = db.get(MessageTransportState, 1)
             if transport is None or not transport.active or self.conversation_id is None:
                 return None
@@ -293,11 +313,14 @@ class NativeJourney:
     def restart_worker(self) -> Worker:
         """A fresh worker over the same installation: the restart boundary."""
         self.worker_restarts += 1
-        return Worker(
-            worker_id=f"native-lane-{self.worker_restarts}",
-            session_factory=TestSessionLocal,
-            checkpointer=self.saver,
-        )
+        fields: dict = {
+            "worker_id": f"native-lane-{self.worker_restarts}",
+            "session_factory": self.db_factory,
+        }
+        if self.saver is not None:
+            #: The credential-free shape: injection at the declared edge.
+            fields["checkpointer"] = self.saver
+        return Worker(**fields)
 
     def snapshot(self) -> dict:
         """The public view the browser reloads: the conversation's own messages."""
@@ -342,7 +365,7 @@ class NativeJourney:
             TaskStepAttempt,
         )
 
-        with TestSessionLocal() as db:
+        with self.db_factory() as db:
             runs = [
                 row.id
                 for row in db.query(Run).filter(Run.conversation_id == conversation_id).all()

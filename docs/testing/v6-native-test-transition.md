@@ -157,6 +157,7 @@ fixture adapts, and the named safety assertion stays carried.
 | `tests/test_task_state.py` | 40 | 40 | rewrite-current | Task 1 (one head-pin node; the rest unchanged) |
 | `tests/integration/test_planning_v2_migration_postgres.py` | 20 | 10 | rewrite-current (amends the retain row above) | Task 1 (head pins; PG legs rerun by Task 2) |
 | `tests/test_conversation_session_models.py` | 4 | 4 | rewrite-current (one node; plus one new evidence node) | Task 1 (migration 048 era contract) |
+| `tests/integration/test_v6_native_durable_g0_postgres.py` | 1 | 0 | new (guarded-durable G0 half; PG lane authorized) | Task 1 |
 
 Per-node re-pins inside those families (the retained safety assertion named):
 
@@ -290,6 +291,57 @@ Per-node re-pins inside those families (the retained safety assertion named):
   (`pruned_*` >= 1 for each category, no native processed messaging row
   survives), so a sweep that swept nothing could not pass. Displaced
   behavior: none - messaging retention scoping is Task 1's own era contract.
+
+- `tests/integration/test_v6_native_durable_g0_postgres.py::test_guarded_postgres_saver_drives_the_native_g0_journey`
+  - **NEW** evidence node (new module, `postgres` + `owned_planning_v2_scope`
+    marked, owned `planning_v2_test_<32 hex>` schema inside the sanctioned
+    `openship_test` database), owner Task 1. It closes the half of G0 the
+    credential-free suite could only reach with a disclosed stand-in
+    (`tests/fixtures/planning_v2/native_journey.py` keeps its
+    `ThreadRecordingSaver` default and names that disclosure): the SAME
+    connected journey - auth, the server's conversation-creation door, real
+    inbox admission, the maintained `claim_run`, `Worker.process_job`, the
+    maintained relay - runs with NO saver injected, so the production worker
+    builds its own :class:`GuardedPostgresSaver` on its own connection into
+    the one owned schema. Retained safety claims: PER-INVOCATION guarded calls
+    (one entry per `put`/`put_writes`/`get_tuple` of the production class, each
+    naming the thread and the checkpoint target it carried - the credential-free
+    lane's deduplicated thread list records no such per-call facts), every one
+    of them for the SAME root thread `str(session_id)`; checkpoint rows and
+    channel-value byte digests really persisted in the owned schema between the
+    turns, with turn one's rows and digests still present while turn two adds
+    its own, turn two's new checkpoints chaining onto rows that exist and at
+    least one of them a row turn one persisted, and turn two's guarded READS
+    returning exactly the ids turn one persisted; the second turn's model
+    requests carry the first public answer; the owner/fence guard EXERCISED
+    through a forged fence (its own ownership refusal, zero checkpoint write,
+    zero receipt, accepted head unmoved) - G0 scope only, no G3 replay
+    qualification here; zero nested task-graph constructions, zero in-memory
+    saver builds, zero live provider factory calls and zero seeded task/plan/
+    attempt/operation/verdict rows. Displaced behavior: none - the credential-
+    free G0 nodes keep their node IDs, fixtures and stand-in disclosure.
+- `tests/fixtures/planning_v2/native_journey.py` - fixture adaptation
+  (**rewrite-current**, every node ID retained), owner Task 1. Replacement:
+  the journey takes its application session factory and whether to inject a
+  saver. Defaults stay byte-for-byte the disclosed credential-free shape (the
+  shared SQLite factory and the `ThreadRecordingSaver` stand-in at the worker's
+  declared injection edge); only the authorized durable lane passes its owned-
+  schema factory and `checkpointer=None`, which injects nothing and lets the
+  production worker build the guarded saver. The per-invocation observation
+  log lives in the PG companion, which wraps the production class's own
+  methods and replaces no saver behavior.
+- `apps/api/src/openship/runs/sessions/checkpointer.py` - product change
+  (not a test), owner Task 1. The pending-write fence now also tolerates the
+  mirror shape the maintained LangGraph leaves: the superstep's `put` is
+  submitted on its own thread, and the NEXT step's task writes can land before
+  that put has accepted its child, so the pending write names a child the
+  accepted head does not yet carry. That child is tolerated only while the
+  SAME guarded saver instance holds it as the in-flight put it itself entered,
+  with that put's parent equal to the accepted head. Every other stale target
+  stays refused - two steps behind, an absent head receipt, ahead by more than
+  the one in-flight put, or a foreign target - and `_validate_owner`
+  (conversation, project, session epoch/owner/fence/status/versions, run, live
+  lease), the replay digests and the accepted-head update are unchanged.
 
 ### PG identity modules (retain)
 

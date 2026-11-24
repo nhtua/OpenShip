@@ -52,6 +52,14 @@ class GuardedPostgresSaver(PostgresSaver):
         self._guard_lock = threading.RLock()
         self._active_cursor: Cursor[DictRow] | None = None
         self._write_intent = False
+        #: A ``put`` this saver entered but has not finished accepting:
+        #: ``(checkpoint_id, parent_id)``. Langgraph submits the superstep's
+        #: ``put`` on its own thread and lets the next step's task writes land
+        #: while that put is still in flight, so a pending write may name the
+        #: child that is about to be accepted. Only THIS saver's own in-flight
+        #: put can satisfy the rule below - a foreign or stale target never
+        #: matches it and stays refused.
+        self._inflight_put: tuple[str, str] | None = None
 
     @contextmanager
     def _cursor(self, *, pipeline: bool = False) -> Iterator[Cursor[DictRow]]:
@@ -207,6 +215,10 @@ class GuardedPostgresSaver(PostgresSaver):
         if configurable.get("thread_id") != str(self.owner.session_id):
             raise OwnershipError("checkpoint thread does not match session")
         payload_digest = self._checkpoint_digest(checkpoint, metadata, new_versions)
+        #: Recorded BEFORE the transaction opens: the pending-write tolerance
+        #: must already name this child when langgraph asks for the next
+        #: step's writes while this put is still running on its own thread.
+        self._inflight_put = (checkpoint["id"], configurable.get("checkpoint_id"))
 
         def write() -> RunnableConfig:
             cur = self._active_cursor
@@ -228,6 +240,8 @@ class GuardedPostgresSaver(PostgresSaver):
                     prior["parent_checkpoint_id"] == parent_id
                     and prior["checkpoint_digest"] == payload_digest
                 ):
+                    #: Already accepted: nothing is in flight any more.
+                    self._inflight_put = None
                     return self._next_config(config, checkpoint_id)
                 raise OwnershipError("checkpoint ID replay conflicts with its receipt")
             cur.execute(
@@ -275,6 +289,9 @@ class GuardedPostgresSaver(PostgresSaver):
             )
             if cur.rowcount != 1:
                 raise OwnershipError("accepted-head update did not affect exactly one session")
+            #: The put accepted its child: the pending-write tolerance no
+            #: longer needs the in-flight name, the durable head does.
+            self._inflight_put = None
             return self._next_config(config, checkpoint_id)
 
         return self._write_transaction(write)
@@ -309,44 +326,50 @@ class GuardedPostgresSaver(PostgresSaver):
                 (self.owner.session_id, self.owner.epoch),
             )
             head = cur.fetchone()
-            if head is not None and head["accepted_checkpoint_id"] != target:
+            accepted = head["accepted_checkpoint_id"] if head is not None else None
+            if accepted != target:
                 # One-step lag, pinned by the durable receipt: the accepted
                 # head's OWN receipt row (``write_digest=''``, re-read FOR
                 # UPDATE under the guard) names ``target`` as its parent, so
                 # the pending write sits exactly one accepted superstep behind
                 # the head - the shape langgraph leaves when a superstep's
                 # ``put`` lands between task-result ``put_writes`` calls.
-                # EVERY other stale target stays refused: two steps behind,
-                # an absent head receipt, or a foreign target. NOTE (residual,
-                # Task 19F follow-up): receipts carry no task column, so a
-                # SECOND, DIFFERENT task identity against the SAME lagging
-                # parent is accepted - the legitimate parallel fan-in of one
-                # superstep - and the guard cannot pin a per-parent pending-
-                # write budget without new durable data. Identical replays
-                # still return via the digest below, conflicting ones raise.
-                cur.execute(
-                    """
-                    SELECT parent_checkpoint_id FROM session_checkpoint_receipts
-                     WHERE session_id=%s AND checkpoint_id=%s AND write_digest=''
-                     FOR UPDATE
-                    """,
-                    (self.owner.session_id, head["accepted_checkpoint_id"]),
-                )
-                head_receipt = cur.fetchone()
-                if (
+                # The mirror shape that ordering leaves: langgraph submits the
+                # superstep's ``put`` on its own thread and lets the NEXT step's
+                # task writes land while that put has not accepted its child
+                # yet. That child is tolerated only while THIS guarded saver
+                # holds it as the in-flight put it itself entered, with that
+                # put's own parent equal to the accepted head; no durable row
+                # names it yet, so no other writer can claim it. EVERY other
+                # target stays refused: two steps behind, an absent head
+                # receipt, ahead by more than the one in-flight put, or a
+                # foreign target. NOTE (residual, Task 19F follow-up): receipts
+                # carry no task column, so a SECOND, DIFFERENT task identity
+                # against the SAME lagging parent is accepted - the legitimate
+                # parallel fan-in of one superstep - and the guard cannot pin a
+                # per-parent pending-write budget without new durable data.
+                # Identical replays still return via the digest below,
+                # conflicting ones raise.
+                in_flight_child = self._inflight_put == (target, accepted)
+                head_receipt = None
+                if accepted is not None and not in_flight_child:
+                    cur.execute(
+                        """
+                        SELECT parent_checkpoint_id FROM session_checkpoint_receipts
+                         WHERE session_id=%s AND checkpoint_id=%s AND write_digest=''
+                         FOR UPDATE
+                        """,
+                        (self.owner.session_id, accepted),
+                    )
+                    head_receipt = cur.fetchone()
+                if not in_flight_child and (
                     head_receipt is None
                     or head_receipt["parent_checkpoint_id"] != target
                 ):
                     raise OwnershipError(
                         "pending writes target is not the accepted checkpoint: "
-                        f"target={target!r}, accepted="
-                        f"{head['accepted_checkpoint_id']!r}"
+                        f"target={target!r}, accepted={accepted!r}"
                     )
-            elif head is None:
-                raise OwnershipError(
-                    "pending writes target is not the accepted checkpoint: "
-                    f"target={target!r}, accepted=None"
-                )
             cur.execute(
                 """
                 SELECT write_digest FROM session_checkpoint_receipts
