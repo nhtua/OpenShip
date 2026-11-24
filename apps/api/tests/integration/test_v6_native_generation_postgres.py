@@ -8,9 +8,9 @@ defaulted, never backfilled. The scope is the maintained test-owned schema in
 ``openship_test`` (:func:`tests.fixtures.planning_v2.pg_scope.open_pg_scope`),
 so nothing here ever touches the development database.
 
-OPEN LEG: this module is credential-marked. Without an authorized
-``TEST_POSTGRES_URL`` the lane skips, so neither the migration-preserves-old-rows
-half nor the checkpoint-byte half is executed or green here.
+LEG CONTRACT: this module is credential-marked. Without an authorized
+``TEST_POSTGRES_URL`` the lane skips; with one, both nodes run on owned
+``planning_v2_test_<32 hex>`` schemas and the halves below must be green.
 
 Era-correctness rules this module follows (carried from the 19A/19B review):
 
@@ -31,6 +31,7 @@ Era-correctness rules this module follows (carried from the 19A/19B review):
 
 from __future__ import annotations
 
+import os
 import uuid as uuid_module
 
 import psycopg
@@ -41,12 +42,14 @@ from sqlalchemy import MetaData, Table, create_engine, insert, select, text
 from sqlalchemy.orm import Session
 
 from src.openship.auth.models import User
-from src.openship.chat.models import Conversation
 from src.openship.runs.sessions.eligibility import RUNTIME_GENERATION, STATE_VERSION
 from src.openship.runs.sessions.models import ConversationSession, SessionEntry
 from src.openship.workspace.models import Project
 from tests.fixtures.planning_v2.pg_scope import (
+    PG_LANE_SELECTOR,
     migrate_scope,
+    open_pg_scope,
+    require_lane,
 )
 
 pytestmark = [pytest.mark.postgres, pytest.mark.owned_planning_v2_scope]
@@ -94,20 +97,25 @@ def _seed_old_lane(db: Session) -> dict:
     db.add(project)
     db.flush()
     conversation_id = uuid_module.uuid4()
-    era_columns = [
-        Conversation.__table__.c[name]
-        for name in _era_column_names(db.get_bind(), "conversations")
-        if name in Conversation.__table__.c
-    ]
     era_values = {
-        "id": str(conversation_id),
-        "user_id": str(user.id),
-        "project_id": str(project.id),
+        "id": conversation_id,
+        "user_id": user.id,
+        "project_id": project.id,
         "title": "Written before this runtime",
     }
-    db.execute(
-        insert(Table("conversations", MetaData(), *era_columns)).values(**era_values)
-    )
+    # The era introspection is ASSERTION input, not an insert column list:
+    # at planning047 the seed schema really lacks the marker column, and
+    # every written key names a column the era has. The insert itself only
+    # references the value keys, so the marker column is never addressed.
+    era_names = _era_column_names(db.get_bind(), "conversations")
+    assert _MARKER_COLUMN not in era_names, "the seed schema must be pre-048"
+    assert set(era_values) <= set(era_names), "the insert named an era-lacking column"
+    # The INSERT goes through the live schema's own reflection: at planning047
+    # the reflected table has no marker column and no ORM defaults, so the
+    # older era's row really carries no marker.
+    era_table = Table("conversations", MetaData(), autoload_with=db.get_bind())
+    assert _MARKER_COLUMN not in era_table.c
+    db.execute(insert(era_table).values(**era_values))
     db.flush()
     session_id = uuid_module.uuid4()
     session = ConversationSession(
@@ -158,13 +166,20 @@ def _write_checkpoint_bytes(sql_url: str, lane: dict) -> None:
         config = {
             "configurable": {"thread_id": lane["thread_id"], "checkpoint_ns": ""}
         }
+        # The full documented put() shape - the saver reads checkpoint["id"]
+        # - and a NON-primitive channel value: the saver keeps None/str/int/
+        # float/bool inline in the checkpoint table and only sends other
+        # values to checkpoint_blobs, so the proof needs a real blob row.
         checkpoint = {
-            "v": 1,
+            "id": str(uuid_module.uuid4()),
             "ts": "2026-10-01T00:00:00+00:00",
-            "channel_values": {"older-generation": "continuation bytes"},
+            "v": 1,
             "channel_versions": {"older-generation": 1},
             "versions_seen": {},
             "updated_channels": ["older-generation"],
+            "channel_values": {
+                "older-generation": {"continuation": "opaque continuation body"}
+            },
         }
         saver.put(
             config,
@@ -176,7 +191,7 @@ def _write_checkpoint_bytes(sql_url: str, lane: dict) -> None:
         conn.close()
 
 
-def _fingerprint(db: Session, lane: dict) -> dict:
+def _fingerprint(db: Session, lane: dict, sql_url: str) -> dict:
     """The old lane's rows (per column) and its checkpoint bytes, as era reads.
 
     Per-column values let the comparison say "the era-common columns are
@@ -193,30 +208,34 @@ def _fingerprint(db: Session, lane: dict) -> dict:
     for table_name, scope_key in _SCOPE_KEYS.items():
         table = Table(table_name, MetaData(), autoload_with=bind)
         names = _era_column_names(bind, table_name)
-        columns = [table[name] for name in names]
-        query = select(*columns).where(table[scope_key] == str(scope_values[table_name]))
+        columns = [table.c[name] for name in names]
+        query = select(*columns).where(table.c[scope_key] == scope_values[table_name])
         rows = db.execute(query).all()
         readings[table_name] = {
             name: sorted(str(row[index]) for row in rows)
             for index, name in enumerate(names)
         }
-    with psycopg.connect(_sql_url(bind), autocommit=True) as conn:
+    with psycopg.connect(sql_url, autocommit=True) as conn:
+        # The installed saver's own column set: thread_id, checkpoint_ns,
+        # channel, version, type, blob - no checkpoint_id, no encoding.
         blob_rows = conn.execute(
-            "SELECT thread_id, checkpoint_id, channel, type, encoding, blob "
+            "SELECT thread_id, checkpoint_ns, channel, version, type, blob "
             "FROM checkpoint_blobs WHERE thread_id = %s "
-            "ORDER BY checkpoint_id, channel",
+            "ORDER BY checkpoint_ns, channel, version",
             (lane["thread_id"],),
         ).fetchall()
     readings["checkpoint_blobs"] = [
-        (row[0], row[1], row[2], row[3], row[4], bytes(row[5]) if row[5] is not None else b"")
+        (
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            bytes(row[5]) if row[5] is not None else b"",
+        )
         for row in blob_rows
     ]
     return readings
-
-
-def _sql_url(bind) -> str:
-    """The bind's own address, so the byte read names the same schema."""
-    return str(bind.url)
 
 
 def _stamp(url: str) -> str:
@@ -230,14 +249,34 @@ def _stamp(url: str) -> str:
         engine.dispose()
 
 
+@pytest.fixture()
+def populated_lane(tmp_path_factory):
+    """One owned schema migrated to 047 and carrying one older lane's rows.
+
+    Mirrors the sibling's owned-scope leg: an owned ``planning_v2_test_<32
+    hex>`` schema inside ``openship_test``, created and dropped by
+    :func:`open_pg_scope` (nothing here touches the development database),
+    migrated to ``planning047`` - the era this lane upgrades from.
+    """
+    if not require_lane(os.environ, PG_LANE_SELECTOR):
+        pytest.skip("the PostgreSQL planning-v2 lane is not selected")
+    work = tmp_path_factory.mktemp("v6-native-generation")
+    with open_pg_scope(
+        os.environ.get("TEST_POSTGRES_URL", ""), workdir=work, revision=_FROM_REVISION
+    ) as scope:
+        # sql_url feeds SQLAlchemy legs; database_url is the psycopg-compatible
+        # rendering for raw byte reads/writes - both name the SAME owned schema.
+        yield scope.sql_url, scope.database_url, work, scope.sessions
+
+
 def test_migration_preserves_old_rows_and_checkpoint_bytes(populated_lane):
     """The additive migration keeps an older lane and its checkpoint bytes."""
-    url, work, sessions = populated_lane
+    url, psycopg_url, work, sessions = populated_lane
     with sessions() as db:
         lane = _seed_old_lane(db)
-    _write_checkpoint_bytes(url, lane)
+    _write_checkpoint_bytes(psycopg_url, lane)
     with sessions() as db:
-        before = _fingerprint(db, lane)
+        before = _fingerprint(db, lane, psycopg_url)
     assert lane["conversation_id"] is not None
     assert sorted(before["conversation_sessions"]["state_version"]) == ["1"]
 
@@ -246,7 +285,7 @@ def test_migration_preserves_old_rows_and_checkpoint_bytes(populated_lane):
     assert _stamp(url) == _TO_REVISION
 
     with sessions() as db:
-        after = _fingerprint(db, lane)
+        after = _fingerprint(db, lane, psycopg_url)
     shared = [
         table
         for table in ("conversations", "conversation_sessions", "session_entries")
@@ -270,26 +309,20 @@ def test_migration_preserves_old_rows_and_checkpoint_bytes(populated_lane):
 
 def test_the_marker_is_never_backfilled_and_state_two_is_admitted(populated_lane):
     """No existing row gains the marker; the widened CHECK admits state 2."""
-    url, work, sessions = populated_lane
+    url, _psycopg_url, work, sessions = populated_lane
     with sessions() as db:
         lane = _seed_old_lane(db)
     upgraded = migrate_scope(url, workdir=work, revision=_TO_REVISION)
     assert upgraded.returncode == 0, upgraded.stderr
 
     with sessions() as db:
+        upgraded_conversations = Table(
+            "conversations", MetaData(), autoload_with=db.get_bind()
+        )
+        assert _MARKER_COLUMN in upgraded_conversations.c
         marked = db.execute(
-            select(
-                Table(
-                    "conversations",
-                    MetaData(),
-                    autoload_with=db.get_bind(),
-                ).c[_MARKER_COLUMN]
-            ).where(
-                Table(
-                    "conversations",
-                    MetaData(),
-                    autoload_with=db.get_bind(),
-                ).c.id == str(lane["conversation_id"])
+            select(upgraded_conversations.c[_MARKER_COLUMN]).where(
+                upgraded_conversations.c.id == lane["conversation_id"]
             )
         ).all()
         assert all(row[0] is None for row in marked), (

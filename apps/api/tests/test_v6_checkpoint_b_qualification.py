@@ -3,10 +3,13 @@
 Both cases drive the doors a real v6 turn uses: the worker's own claim/queue
 plumbing, the conversation graph ``runs.dispatch`` resolves for
 ``graph_version == 6``, the reused task graph inside it, and the real
-``admit_operation`` admission that commits the durable operation row. The only
-thing a fixture supplies is external transport - the model turn and the sandbox
-leg - which is what a killed process leaves behind: work that never returned.
-No operation row, charge, attempt or published response is hand-built here.
+``admit_operation`` admission that commits the durable operation row, and
+the second case pins that admission draws only the bounded public history.
+Disclosure, as the transition map records: the bridge-era crashed sandbox
+leg no longer produces this ledger shape and Task 1's task path answers
+``task_path_not_ready`` with zero dispatch, so the qualification case seeds
+the unsettled shape directly - the operation row and its consumed charge
+are hand-built product shapes for a qualification test, not door output.
 
 The production behavior under test is the worker's consumption of unsettled-dispatch
 reconciliation: a dispatch the ledger never settled is classified uncertain,

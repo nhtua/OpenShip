@@ -241,6 +241,14 @@ Per-node re-pins inside those families (the retained safety assertion named):
   for this runtime and promotes NOTHING - never a v5 fallback (the v5
   `submit_turn` branch stays only for the manual non-agent writers until
   Task 10). PG-gated legs rerun unchanged by Task 2.
+- `tests/test_conversation_graph.py::test_v6_task_turn_uses_runtime_task_lifecycle`
+  (module already rewrite-current above) - node ID RETAINED, **rewrite-current**,
+  owner Task 1. Replacement: the same node ID asserting the bridge is gone.
+  Retained safety assertions: a task-classified turn performs zero lifecycle
+  calls, zero model requests, and ends at the truthful `not_ready` refusal.
+  Displaced behavior: task-lifecycle EXECUTION - what this node no longer
+  proves - which `test_real_planner_to_verified_end_without_seeded_rows`
+  owns in Task 2 once that node is green.
 
 ### PG identity modules (retain)
 
