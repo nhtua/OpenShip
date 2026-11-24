@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 from pydantic import ValidationError
 
@@ -901,10 +902,13 @@ def validate_plan_draft(
         return candidates[0]
 
     # What the admitted request asked for, in the request's own words. A
-    # criterion may only ask that question: the operation and the column come
-    # from the request, never from the model.
-    requested_operations = _requested_operations(request_words)
-    request_tokens = request_words.split()
+    # criterion may only ask that question: the operation, the column the
+    # operation applies to and the output it lands in come from the request,
+    # never from the model. ``None`` when the request leaves that binding
+    # ambiguous - a criterion then abstains (see ``_rebuild_criterion``).
+    request_binding = (
+        _request_binding(request_text, request_words) if request_text is not None else None
+    )
 
     built: list[TaskStepV2] = []
     seen: set[str] = set()
@@ -1015,9 +1019,7 @@ def validate_plan_draft(
                     resolved_names,
                     step_id,
                     output_aliases,
-                    request_text=request_text,
-                    request_tokens=request_tokens,
-                    requested_operations=requested_operations,
+                    request_binding=request_binding,
                 )
             )
 
@@ -1082,20 +1084,112 @@ def _admitted_request_text(catalog) -> str | None:
 def _requested_operations(text: str) -> frozenset[str]:
     """The numeric operations the admitted request named, in its own words."""
 
-    tokens = _normalize_text(text).split()
-    found: set[str] = set()
-    for token in tokens:
-        if token in ("mean", "average"):
-            found.add("mean")
-        elif token in ("sum", "total"):
-            found.add("sum")
-        elif token in ("min", "minimum", "lowest", "smallest"):
-            found.add("min")
-        elif token in ("max", "maximum", "highest", "largest"):
-            found.add("max")
-        elif token in ("count", "many"):
-            found.add("count")
-    return frozenset(found)
+    return frozenset(
+        item
+        for item in (_operation_of_token(token) for token in _normalize_text(text).split())
+        if item is not None
+    )
+
+
+_OPERATION_WORDS: dict[str, frozenset[str]] = {
+    "mean": frozenset({"mean", "average"}),
+    "sum": frozenset({"sum", "total"}),
+    "min": frozenset({"min", "minimum", "lowest", "smallest"}),
+    "max": frozenset({"max", "maximum", "highest", "largest"}),
+    "count": frozenset({"count", "many"}),
+}
+
+
+def _operation_of_token(token: str) -> str | None:
+    """The reviewed numeric operation one request word names, or ``None``."""
+
+    for operation, words in _OPERATION_WORDS.items():
+        if token in words:
+            return operation
+    return None
+
+
+def _request_binding(request_text: str, request_words: str) -> tuple[str, str, str] | None:
+    """The (operation, column, output) the admitted request named, or ``None``.
+
+    Token presence alone never established WHICH column the requested
+    operation applies to: a request may name several columns and the model
+    could point its criterion at any of them. This door reads the request's
+    own phrase - the operation word and the column it governs sit beside each
+    other - and binds the criterion to exactly that pair. A request whose
+    phrase names two candidate columns leaves the binding ambiguous and
+    answers ``None``: the stage abstains rather than choosing for the user.
+    The output is the one file the request asked to write, and the value's
+    path inside it is the operation's own name - both derived here, never
+    selected by the model.
+    """
+
+    operations = _requested_operations(request_words)
+    if len(operations) != 1:
+        return None
+    operation = next(iter(operations))
+    tokens = request_words.split()
+    columns: set[str] = set()
+    for index, token in enumerate(tokens):
+        if _operation_of_token(token) != operation:
+            continue
+        for candidate in (
+            tokens[index + 1] if index + 1 < len(tokens) else None,
+            tokens[index - 1] if index > 0 else None,
+        ):
+            if candidate is not None and candidate not in _COLUMN_STOPWORDS:
+                columns.add(candidate)
+    if len(columns) != 1:
+        return None
+    outputs = {
+        item.group(0) for item in re.finditer(r"[A-Za-z0-9_-]+\.[A-Za-z]{2,}", request_text)
+    }
+    if len(outputs) != 1:
+        return None
+    return (operation, next(iter(columns)), next(iter(outputs)))
+
+
+_COLUMN_STOPWORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "of",
+        "for",
+        "on",
+        "to",
+        "in",
+        "at",
+        "and",
+        "or",
+        "is",
+        "it",
+        "its",
+        "me",
+        "please",
+        "compute",
+        "calculate",
+        "find",
+        "report",
+        "show",
+        "tell",
+        "write",
+        "into",
+        "over",
+        "using",
+        "from",
+        "with",
+        "column",
+        "file",
+        "value",
+        "values",
+        "result",
+        "results",
+        "output",
+        "json",
+        "csv",
+    }
+)
 
 
 def _rebuild_criterion(
@@ -1104,9 +1198,7 @@ def _rebuild_criterion(
     step_id: str,
     output_aliases,
     *,
-    request_text: str,
-    request_tokens: tuple[str, ...],
-    requested_operations: frozenset[str],
+    request_binding: tuple[str, str, str] | None,
 ) -> NumericValueCriterion:
     """Rebuild one reviewed numeric criterion from the admitted request and bytes.
 
@@ -1114,11 +1206,12 @@ def _rebuild_criterion(
     server supplies the artifact identity, the expected digest and the
     resolved output selector, and refuses any model-selected literal target on
     a CSV-derived criterion - the expectation comes from the admitted bytes.
-    The operation and the column are additionally bound to the admitted
-    request: a draft that answers a different question than the one the user
-    approved is refused here, so "correct" never means whatever the model
-    chose. When the request names no such operation, the binding cannot be
-    established and the stage abstains.
+    The operation, the column it applies to and the output it lands in are
+    additionally bound to the admitted request: a draft that answers a
+    different question than the one the user approved is refused here, so
+    "correct" never means whatever the model chose. When the request leaves
+    that binding ambiguous, the binding cannot be established and the stage
+    abstains.
     """
     if not isinstance(check, dict) or not set(check) <= _DRAFT_CHECK_KEYS:
         raise ProviderError(
@@ -1153,31 +1246,55 @@ def _rebuild_criterion(
         "max",
     ):
         raise ProviderError("invalid_response", safe_message="A reviewed check declares an unreviewed numeric operation.")
-    # The operation is the request's, not the model's: a request for a mean
-    # cannot be answered by a max, and a request that never named one cannot
-    # be bound at all.
-    if csv_operation not in requested_operations or len(requested_operations) != 1:
+    # The question is the request's, not the model's: the request named one
+    # operation, the column that operation applies to and the file its answer
+    # lands in. A draft that answers another operation, measures another
+    # column or writes another path answers a different question than the
+    # user approved; a request that leaves that triple ambiguous cannot be
+    # bound at all, so the stage abstains.
+    if request_binding is None:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=(
+                "The admitted request does not name one operation, one column and "
+                "one output the criterion can bind to."
+            ),
+        )
+    bound_operation, bound_column, bound_output = request_binding
+    if csv_operation != bound_operation:
         raise ProviderError(
             "invalid_response",
             safe_message=(
                 "The reviewed check asks a numeric question the admitted request "
-                "did not ask, or one the request leaves ambiguous."
+                "did not ask."
             ),
         )
-    # The column is one the request named, so the check measures the axis the
-    # user approved rather than any column the model happened to pick.
-    if _normalize_text(csv_column) not in request_tokens:
+    if _normalize_text(csv_column) != bound_column:
         raise ProviderError(
             "invalid_response",
             safe_message=(
-                "The reviewed check measures a column the admitted request never "
-                "named."
+                "The reviewed check measures a column the admitted request's "
+                "operation never applied to."
             ),
         )
-    if not isinstance(json_path, list) or not json_path or any(not isinstance(k, str) for k in json_path):
-        raise ProviderError("invalid_response", safe_message="A reviewed check declares a malformed JSON path.")
+    if not isinstance(json_path, list) or tuple(json_path) != (bound_operation,):
+        raise ProviderError(
+            "invalid_response",
+            safe_message=(
+                "The reviewed check names an output path the request's operation "
+                "never named."
+            ),
+        )
     if not isinstance(output_alias, str) or output_alias not in output_aliases:
         raise ProviderError("invalid_response", safe_message="A reviewed check names an undeclared output alias.")
+    if output_alias != bound_output:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=(
+                "The reviewed check answers into an output the admitted request "
+                "never asked to write."
+            ),
+        )
     artifact = resolved_names[csv_input]
     try:
         return NumericValueCriterion(

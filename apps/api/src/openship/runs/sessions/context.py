@@ -1,13 +1,128 @@
-"""Full-history model request construction for v6 conversations."""
+"""Full-history model request construction and the shared stage context."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+from typing import Literal
+from uuid import UUID
 
+from pydantic import Field
+
+from ...capabilities.contracts import FrozenModel
 from ...providers.contracts import ChatMessage, ModelRequest, RunModelConfig
 from ...providers.errors import ProviderError
+from ..sessions.evidence import EvidenceCatalog, build_stage_catalog
 from ..tasks.v6_contracts import ExecutionConfigV6
+from .runtime import SessionRuntime
 from .state import ConversationState
+
+StagePurpose = Literal["interpret", "answer", "plan", "execute", "verify", "diagnose"]
+
+
+class StageContext(FrozenModel):
+    """The admitted snapshot one stage is shown, before it asks anything.
+
+    The request is the context-size-admitted surface; the catalog is the
+    receipt of the records this scope's admission landed - including the
+    committed results of earlier operations, so a later stage can reuse what
+    an earlier one published. The digests pin the entries, the frontier and
+    the evidence, so a replay that reconstructs a DIFFERENT admission fails
+    its digest check instead of quietly planning over drifted records.
+    """
+
+    request: ModelRequest
+    catalog: EvidenceCatalog
+    input_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    evidence_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    model_binding: str = Field(min_length=1, max_length=255)
+    entry_ids: tuple[UUID, ...] = ()
+    input_frontier: int = Field(ge=0)
+
+
+def _stage_input_digest(
+    state: ConversationState, catalog: EvidenceCatalog, model_binding: str
+) -> str:
+    """One digest over the entries, the frontier and the evidence receipt."""
+
+    encoded = json.dumps(
+        {
+            "entries": [entry.model_dump(mode="json") for entry in state.entries],
+            "input_frontier": state.input_frontier,
+            "evidence_digest": catalog.digest,
+            "model_binding": model_binding,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def build_stage_context(
+    db,
+    *,
+    state: ConversationState,
+    runtime: SessionRuntime,
+    purpose: StagePurpose,
+    input_ref: str | None = None,
+) -> StageContext:
+    """Name the admitted snapshot one stage is shown, replay-safe.
+
+    Without a reference the receipt is read fresh from the durable rows this
+    run's admission landed. With one, the committed input receipt under that
+    reference is replayed and its digests checked against this admission: a
+    stage handed another turn's receipt - or one whose records drifted - is
+    refused before any model call, so the planning stage plans over exactly
+    the admission the interpretation stage saw, never a second derivation.
+    """
+
+    catalog = build_stage_catalog(
+        db,
+        session_id=state.session_id,
+        run_id=runtime.run_id,
+        execution=runtime.execution,
+    )
+    model_binding = json.dumps(runtime.model_binding, separators=(",", ":"))
+    input_digest = _stage_input_digest(state, catalog, model_binding)
+    if input_ref is not None:
+        # The receipt door lives in the stage ledger; import it here so the
+        # ledger never needs this module at its own import time.
+        from .stages import load_stage_input
+
+        replayed = load_stage_input(db, ref=input_ref)
+        if replayed is None:
+            raise ProviderError(
+                "configuration_error",
+                safe_message=(
+                    "this stage was handed an input receipt the ledger never committed."
+                ),
+            )
+        if (
+            replayed.catalog.digest != catalog.digest
+            or replayed.input_digest != input_digest
+            or replayed.model_binding != model_binding
+        ):
+            raise ProviderError(
+                "invalid_request",
+                safe_message=(
+                    "the replayed stage input receipt does not match this admission."
+                ),
+            )
+    request = build_session_context(
+        state,
+        execution=runtime.execution,
+        model_config=runtime.model_config,
+    )
+    return StageContext(
+        request=request,
+        catalog=catalog,
+        input_digest=input_digest,
+        evidence_digest=catalog.digest,
+        model_binding=model_binding,
+        entry_ids=tuple(entry.id for entry in state.entries),
+        input_frontier=state.input_frontier,
+    )
 
 
 def build_session_context(

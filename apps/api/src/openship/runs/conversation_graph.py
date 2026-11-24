@@ -382,6 +382,12 @@ def build_conversation_graph(
             return "dispatch"
         if stage == "finish_task":
             return "finish_task"
+        if stage == "verify":
+            # A result-only step declares no capability: its step node named
+            # the verification edge itself, so the graph runs the verify node
+            # on the step's declared verified inputs - no operation is
+            # invented and no model turn is paid.
+            return "verify"
         return "not_ready"
 
     def after_verify(state: ConversationGraphState) -> str:

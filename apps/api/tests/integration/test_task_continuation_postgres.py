@@ -108,6 +108,9 @@ def test_fresh_chain_to_046_settles_a_resolved_stop_on_pg(owned_schema, tmp_path
             "stage": "finished",
             "stage_key": None,
             "decision_id": decision_id,
+            # The shared stage-context contract carries the committed input
+            # receipt on the execution cursor; a finished stage names none.
+            "stage_input_ref": None,
         }
         session = db.get(ConversationSession, db.get(Run, task.run_id).session_id)
         assert session.accepted_checkpoint_id == f"task-wait-to-end:{task.id}"

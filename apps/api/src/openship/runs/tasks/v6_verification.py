@@ -129,6 +129,49 @@ def _verified_steps(task: TaskRecord) -> set[str]:
     return {str(step) for step in verified} if isinstance(verified, list) else set()
 
 
+def _stable_step_across_revisions(
+    db,
+    *,
+    task_id: UUID,
+    step_id: str,
+    from_revision: int,
+    to_revision: int,
+) -> bool:
+    """Whether one step's canonical bytes are identical across two revisions.
+
+    A revision preserves stable executed step IDs and their immutable
+    canonical bytes; it only rewrites the steps it actually changed. So the
+    question this door asks is durable: read the plan rows of both revisions
+    and compare exactly the step's own canonical bytes. A missing or corrupt
+    row answers ``False`` - coverage is never assumed from a record the
+    ledger cannot show.
+    """
+
+    def step_bytes(revision: int) -> str | None:
+        row = (
+            db.query(TaskPlanRecord)
+            .filter(
+                TaskPlanRecord.task_id == task_id,
+                TaskPlanRecord.revision == revision,
+            )
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        try:
+            plan = TaskPlanV2.model_validate_json(row.plan_json)
+        except ValueError:
+            return None
+        step = next((item for item in plan.steps if item.id == step_id), None)
+        if step is None:
+            return None
+        return json.dumps(step.model_dump(mode="json"), sort_keys=True)
+
+    current = step_bytes(to_revision)
+    origin = step_bytes(from_revision)
+    return current is not None and origin is not None and current == origin
+
+
 def _producer_alias(
     db,
     *,
@@ -161,7 +204,21 @@ def _producer_alias(
     attempts = _step_attempts(db, task_id, producer_id)
     if not attempts or attempts[-1].status != "succeeded":
         return {}
-    if attempts[-1].plan_revision != plan_revision:
+    # A verdict stays current across a later revision when the step it covers
+    # is UNAFFECTED by it: a revision preserves stable executed step IDs and
+    # their immutable canonical bytes, so a producer whose step bytes are
+    # identical in the revision that made the attempt and in the current plan
+    # still carries its passing verdict. Only a step the revision changed -
+    # or a producer whose verdict was dropped from the ledger - loses
+    # coverage here; refusing every older-revision attempt outright would
+    # hide a verified output a later revision never touched.
+    if attempts[-1].plan_revision != plan_revision and not _stable_step_across_revisions(
+        db,
+        task_id=task_id,
+        step_id=producer_id,
+        from_revision=attempts[-1].plan_revision,
+        to_revision=plan_revision,
+    ):
         return {}
     operation = _operation_row(db, attempts[-1].operation_id)
     if (

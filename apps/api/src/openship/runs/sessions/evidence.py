@@ -24,9 +24,9 @@ from pydantic import Field, model_validator
 from ...artifacts.models import Artifact
 from ...capabilities.contracts import FrozenModel
 from ...chat.models import Message
+from ...execution.models import ToolOperation
 from ..tasks.v6_contracts import ExecutionConfigV6
 from .models import ConversationSession
-from .stages import StageKey, StageResult, commit_stage_result, load_committed_stage
 
 
 class EvidenceReferenceError(ValueError):
@@ -34,22 +34,30 @@ class EvidenceReferenceError(ValueError):
 
 
 class EvidenceRef(FrozenModel):
-    """One admitted record a stage may cite: a message or an artifact.
+    """One admitted record a stage may cite: a message, an artifact or a result.
 
     A message ref carries the text the admission landed, so every stage binds
     its goal and its reviewed checks to the request the user actually approved
     - not to a restatement the model invented. An artifact ref carries its
     stored digest and the name the upload door recorded, so an input name
-    resolves to one admitted identity instead of a positional pairing.
+    resolves to one admitted identity instead of a positional pairing. An
+    operation ref names a committed result: the operation record's identity
+    and its result digest, so a later stage can reuse what an earlier one
+    already published instead of paying for it again. ``availability`` says
+    how far this stage checked the record: ``inspected`` cross-checked the
+    durable bytes, ``metadata`` names the identity only, ``missing`` marks
+    a record this scope admitted but can no longer read.
     """
 
-    kind: Literal["message", "artifact"]
+    kind: Literal["message", "artifact", "operation", "report"]
     id: UUID
     sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     size_bytes: int | None = Field(default=None, ge=0)
     media_type: str | None = Field(default=None, max_length=64)
     display_name: str | None = Field(default=None, max_length=255)
     text: str | None = Field(default=None, max_length=8_000)
+    availability: Literal["metadata", "inspected", "missing"] = "inspected"
+    operation_id: UUID | None = None
 
     @model_validator(mode="after")
     def _artifact_identity(self):
@@ -57,17 +65,28 @@ class EvidenceRef(FrozenModel):
             raise ValueError("an artifact citation names its stored digest")
         if self.kind == "message" and self.text is None:
             raise ValueError("a message citation names the text its admission landed")
+        if self.kind == "operation" and (
+            self.sha256 is None or self.operation_id is None
+        ):
+            raise ValueError("an operation citation names its result digest and its record")
         return self
 
 
 class EvidenceCatalog(FrozenModel):
-    """The immutable receipt of what one stage's scope admitted."""
+    """The immutable receipt of what one stage's scope admitted.
+
+    ``result_refs`` carry the committed-result evidence: the outputs the
+    operations this run already committed published. A later stage's receipt
+    therefore names the results an earlier one landed - the writer→executor→
+    verifier journey can reuse them - and never a model-named identity.
+    """
 
     session_id: UUID
     run_id: UUID
     admitted_message_ids: tuple[UUID, ...] = ()
     message_refs: tuple[EvidenceRef, ...] = ()
     artifact_refs: tuple[EvidenceRef, ...] = ()
+    result_refs: tuple[EvidenceRef, ...] = ()
     digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
@@ -84,6 +103,8 @@ class EvidenceCatalog(FrozenModel):
             raise ValueError("the message receipt carries only message records")
         if any(ref.kind != "artifact" for ref in self.artifact_refs):
             raise ValueError("the artifact receipt carries only artifact records")
+        if any(ref.kind not in ("operation", "report") for ref in self.result_refs):
+            raise ValueError("the result receipt carries only committed result records")
         return self
 
 
@@ -109,6 +130,10 @@ def _catalog_digest(payload: dict) -> str:
         "artifact_refs": [
             item.model_dump(mode="json") if hasattr(item, "model_dump") else item
             for item in payload["artifact_refs"]
+        ],
+        "result_refs": [
+            item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+            for item in payload["result_refs"]
         ],
     }
     return hashlib.sha256(
@@ -170,12 +195,42 @@ def build_stage_catalog(
         EvidenceRef(kind="message", id=item.id, text=item.content)
         for item in admitted
     )
+    # Committed-result evidence: the outputs the operations this run already
+    # committed published. A later stage's receipt therefore names the results
+    # an earlier one landed - the writer→executor→verifier journey reuses them
+    # - and never a model-named identity. The operation's result digest is the
+    # token; the output bytes are cross-checked when readable, and a record
+    # this scope admitted but can no longer read stays ``metadata``.
+    result_refs: list[EvidenceRef] = []
+    for operation in sorted(
+        db.query(ToolOperation).filter(ToolOperation.run_id == run_id).all(),
+        key=lambda item: str(item.id),
+    ):
+        if operation.status != "succeeded" or not operation.result_digest:
+            continue
+        output_ids = json.loads(operation.output_artifact_ids or "[]")
+        if not output_ids:
+            continue
+        readable = all(
+            (row := db.get(Artifact, UUID(item))) is not None and row.status == "ready"
+            for item in output_ids
+        )
+        result_refs.append(
+            EvidenceRef(
+                kind="operation",
+                id=operation.id,
+                sha256=operation.result_digest,
+                availability="inspected" if readable else "metadata",
+                operation_id=operation.id,
+            )
+        )
     payload = {
         "session_id": session_id,
         "run_id": run_id,
         "admitted_message_ids": tuple(UUID(item) for item in admitted_message_ids),
         "message_refs": message_refs,
         "artifact_refs": tuple(sorted(refs, key=lambda item: (str(item.id), item.kind))),
+        "result_refs": tuple(result_refs),
     }
     return EvidenceCatalog(
         **payload,
@@ -194,6 +249,11 @@ def render_stage_prompt(catalog: EvidenceCatalog, *, purpose: str) -> StagePromp
     tokens.extend(
         f"artifact:{item.id}:{item.sha256}"
         for item in catalog.artifact_refs
+        if item.sha256 is not None
+    )
+    tokens.extend(
+        f"operation:{item.id}:{item.sha256}"
+        for item in catalog.result_refs
         if item.sha256 is not None
     )
     surface = "\n".join(
@@ -220,6 +280,10 @@ def require_citations(catalog: EvidenceCatalog, tokens: tuple[str, ...]) -> tupl
         f"artifact:{ref.id}:{ref.sha256}": ref
         for ref in catalog.artifact_refs
         if ref.sha256 is not None
+    } | {
+        f"operation:{ref.id}:{ref.sha256}": ref
+        for ref in catalog.result_refs
+        if ref.sha256 is not None
     }
     resolved = []
     for token in tokens:
@@ -230,22 +294,4 @@ def require_citations(catalog: EvidenceCatalog, tokens: tuple[str, ...]) -> tupl
     return tuple(resolved)
 
 
-def commit_stage_input(db, *, key: StageKey, receipt: EvidenceCatalog) -> EvidenceCatalog:
-    """Commit the receipt once under the maintained stage identity."""
-    stored = commit_stage_result(
-        db,
-        key=key,
-        result=StageResult(payload=json.loads(receipt.model_dump_json()), references={}),
-    )
-    replayed = EvidenceCatalog.model_validate_json(json.dumps(stored.payload))
-    if replayed != receipt:
-        raise EvidenceReferenceError("stage_input_conflict")
-    return replayed
 
-
-def load_stage_input(db, key: StageKey) -> EvidenceCatalog | None:
-    """Re-read the committed receipt, or answer that this stage has not committed one."""
-    stored = load_committed_stage(db, key)
-    if stored is None:
-        return None
-    return EvidenceCatalog.model_validate_json(json.dumps(stored.payload))

@@ -75,6 +75,51 @@ def commit_stage_result(db: Session, *, key: StageKey, result: StageResult) -> S
     return result
 
 
+def commit_stage_input(db: Session, *, key: StageKey, context) -> str:
+    """Append one stage's immutable input receipt to the stage ledger.
+
+    The receipt names the admitted snapshot a stage was shown - its entry and
+    evidence references, its digests, its frontier and its model binding - not
+    credentials and not a second transcript. It is distinct from a completed
+    generation result: committing it says this stage's question was asked over
+    exactly this admission, so a later stage can replay the SAME receipt
+    through :func:`load_stage_input` instead of re-deriving - and drifting -
+    its own. Returns the receipt's stable reference: the stage key identity.
+    """
+
+    commit_stage_result(
+        db,
+        key=key,
+        result=StageResult(payload=context.model_dump(mode="json"), references={}),
+    )
+    return key.identity
+
+
+def load_stage_input(db: Session, *, ref: str) -> object | None:
+    """Re-read one committed input receipt by its stable reference."""
+
+    row = (
+        db.query(SessionStageRecord)
+        .filter(
+            SessionStageRecord.session_id.is_not(None),
+            SessionStageRecord.stage_key == ref,
+            SessionStageRecord.digest == ref,
+        )
+        .one_or_none()
+    )
+    if row is None:
+        return None
+    if not row.result_reference:
+        raise ValueError("committed session stage input is malformed")
+    from .context import StageContext
+
+    try:
+        stored = StageResult.model_validate_json(row.result_reference)
+        return StageContext.model_validate_json(json.dumps(stored.payload))
+    except (TypeError, ValueError) as invalid:
+        raise ValueError("committed session stage input is malformed") from invalid
+
+
 def mark_uncommitted_generation_dispositions(
     db: Session, *, session_id: UUID, run_id: UUID
 ) -> int:

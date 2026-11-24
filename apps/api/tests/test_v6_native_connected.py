@@ -1303,7 +1303,13 @@ def test_real_planner_to_verified_end_without_seeded_rows(
     journey = _lane(
         monkeypatch, client, authorized_client, tmp_path, scenario="native-wages", tools=True
     )
-    journey.enable_sandbox(outputs={"result.json": b'{"mean": 35.0}'})
+    # The canned sandbox answer is not a scripted constant: the bytes it
+    # replays are derived from the very CSV this lane uploads, so a published
+    # result only matches when the STORED input agrees with it.
+    wage_values = [int(line.split(",")[1]) for line in wages.splitlines()[1:] if line]
+    journey.enable_sandbox(
+        outputs={"result.json": json.dumps({"mean": sum(wage_values) / len(wage_values)}).encode()}
+    )
     conversation_id = journey.create_conversation(title="Real wages")
     artifact_id = journey.upload_csv("wages.csv", wages)
     journey.set_agent_mode("auto")
@@ -1389,10 +1395,6 @@ def test_real_planner_to_verified_end_without_seeded_rows(
     computed_mean = sum(wages_values) / len(wages_values)
     published_bytes = (journey.store.root / published.relative_storage_key).read_bytes()
     assert json.loads(published_bytes) == {"mean": computed_mean}
-    # The verdict the product created is durable: the step carries a passing
-    # verdict over the published evidence, and the graph ended at its verified
-    # END - the assistant answer names the verified plan, never a scripted line.
-    assert json.loads(task.verified_steps_json) == [step.id for step in plan.steps]
     with TestSessionLocal() as db:
         assistant = (
             db.query(Message)
@@ -1404,6 +1406,24 @@ def test_real_planner_to_verified_end_without_seeded_rows(
         )
     assert "verified" in assistant.content and "compute" in assistant.content
     assert journey.live_factory_calls == []
+
+    # The product-created verdict row: the attempt the product wrote carries
+    # the operation it ran, and the durable verified state names the step the
+    # passing verdict advanced - nothing here was seeded.
+    assert str(attempt.operation_id) == str(operation.id)
+    assert json.loads(task.verified_steps_json) == [step.id for step in plan.steps]
+    # The graph's OWN verified END, read from the final checkpoint: the turn
+    # stopped at the verified finish the product reached, not a scripted line.
+    checkpoint = journey.saver.get_tuple(
+        {
+            "configurable": {
+                "thread_id": journey.threads[-1],
+                "checkpoint_ns": "",
+            }
+        }
+    )
+    final = checkpoint.checkpoint["channel_values"]
+    assert final.get("finish_reason") == "verified"
 
 
 def test_copilot_plan_stops_before_any_dispatch(

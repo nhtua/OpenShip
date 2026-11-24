@@ -24,6 +24,7 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
+from ...artifacts.contracts import ArtifactRef
 from ...artifacts.models import Artifact
 from ...capabilities.catalog import resolve_capability
 from ...capabilities.definitions import get_tool_definition
@@ -230,6 +231,10 @@ def build_nodes(
         # reservation key instead of adding a second tally. Only the first
         # attempt of a step consumes the step itself - a repair attempt reruns
         # the same plan step, so it charges the turn without a second step.
+        # The turn also pays a generation attempt and reserves the output
+        # ceiling the request declared: the ledger's dimensions name every
+        # piece of work this call can spend, so exhaustion is decided on the
+        # execution path, not only on a ledger a test drives directly.
         with session_factory() as db:
             try:
                 charge_dispatch_reservation(
@@ -242,6 +247,8 @@ def build_nodes(
                     charge=WorkCharge(
                         steps=1 if attempt == 1 else 0,
                         model_turns=1,
+                        generation_attempts=1,
+                        output_tokens=request.max_output_tokens,
                     ),
                 )
             except ValueError as blocked:
@@ -375,16 +382,27 @@ def build_nodes(
                 artifact = by_id.get(artifact_id) or db.get(Artifact, artifact_id)
                 if artifact is None:
                     continue
+                # The maintained binding door takes an exact reference, never
+                # an ORM row: the resolved artifact - an admitted upload or a
+                # verified producer's published output - is named by its
+                # stored identity here, so the gateway admits the same
+                # ArtifactRef the authority row records.
+                reference = ArtifactRef(
+                    id=artifact.id,
+                    sha256=artifact.sha256,
+                    size_bytes=artifact.size_bytes,
+                    media_type=artifact.media_type,
+                )
                 bind_task_input(
                     db,
                     claim=runtime.claim,
                     task_id=plan.task_id,
                     plan_revision=plan.revision,
                     step_id=step_id,
-                    artifact=artifact,
+                    artifact=reference,
                     purpose="data",
                 )
-                inputs.append(artifact)
+                inputs.append(reference)
             db.commit()
 
         # The tool call is charged before the gateway runs, in its own short

@@ -130,6 +130,22 @@ def test_v6_inbox_admission_pins_worker_execution(
     assert journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
     assert journey.drain() == [True], "the production worker processed the one queued command"
 
+    # The inbox-admission leg on the CURRENT contract: the submission lands
+    # exactly one inbox entry, the maintained admission door promotes it and
+    # binds the run it admits, and the maintained worker claims and processes
+    # that run's command (the drain above answered for it).
+    from src.openship.runs.inbox.models import ConversationInboxEntry
+
+    with scope.sessions() as db:
+        entries = (
+            db.query(ConversationInboxEntry)
+            .filter_by(conversation_id=uuid.UUID(conversation_id))
+            .all()
+        )
+    assert len(entries) == 1, "the one submission lands one inbox entry"
+    assert entries[0].status == "promoted", "admission promoted the entry"
+    assert entries[0].run_id is not None, "the promoted entry names the run it admitted"
+
     ledger = journey.ledger()
     assert ledger["tasks"] == 1
     assert ledger["plans"] == 1
@@ -225,12 +241,13 @@ def test_v6_inbox_admission_pins_worker_execution(
     assert journey.live_factory_calls == []
     assert nested_graphs == []
 
-    # The Copilot boundary on the same composed lane: a Copilot plan publishes
-    # and stops - the production worker creates no operation, no attempt and
-    # no input binding for it. The durable approval wait and its resume are
-    # the approval path's own doors (plan amendment: Task 6 owns them), so
-    # this round's composed coverage ends at the stop, and the stop is what
-    # this case asserts.
+    # The waiting-plan leg on the same composed lane: a Copilot plan lands its
+    # plan and stops at the approval boundary. The truthful safety claim this
+    # leg carries: WITHOUT a bound approval, zero operations, zero attempts and
+    # zero input bindings are created. The durable approval wait and its
+    # resume are the approval path's own doors (plan amendment: Task 6 owns
+    # them), so this round's composed coverage ends at the stop, and the stop
+    # is exactly what this case asserts.
     copilot_id = journey.create_conversation(title="Composed copilot")
     journey.upload_csv("wages.csv", wages)
     # The account's preference is already 'auto' at revision 2 from the auto
@@ -257,3 +274,36 @@ def test_v6_inbox_admission_pins_worker_execution(
         ), "the Copilot stop bound no input"
         assert copilot_run.status == "completed"
         assert copilot_task.status == "planned"
+
+    # The re-claim leg on the CURRENT contract: a completed run's command
+    # generation cannot be claimed a second time - the maintained command door
+    # disposes it with its honest refusal - and the refused re-claim moves no
+    # ledger row anywhere.
+    from src.openship.messaging.models import MessageTransportState
+    from src.openship.runs.models import Outbox
+    from src.openship.runs.queue import claim_run
+
+    before_reclaim = journey.ledger()
+    with scope.sessions() as db:
+        transport = db.get(MessageTransportState, 1)
+        command = (
+            db.query(Outbox)
+            .filter(
+                Outbox.destination == "command",
+                Outbox.type == "run.execute",
+                Outbox.conversation_id == uuid.UUID(conversation_id),
+            )
+            .one()
+        )
+        re_claim = claim_run(
+            db,
+            run_id=command.run_id,
+            generation=command.dispatch_generation,
+            epoch=transport.transport_epoch,
+            worker_id="native-lane-reclaim",
+            lease_seconds=600,
+        )
+    assert re_claim.kind == "disposed", "the completed run refuses a second claim"
+    assert re_claim.code == "run_not_executable"
+    after_reclaim = journey.ledger()
+    assert after_reclaim == before_reclaim, "the refused re-claim moved no ledger row"

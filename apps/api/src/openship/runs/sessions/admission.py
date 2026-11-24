@@ -463,49 +463,83 @@ def admit_session_input(
     pinned_deadline = None
     if pinned_episode:
         # R10: a pinned-episode turn admits its exact ceilings in the pre-claim
-        # snapshot itself. EVERY proposed pinned ceiling - the generation
-        # attempts, the per-request output cap and the run timeout - is
-        # checked here against BOTH authorities that bound it: the operator's
-        # deployment settings and the resolved profile snapshot. A proposed
-        # cap above either authority is refused, never silently lowered; the
+        # snapshot itself. EVERY proposed pinned ceiling - steps, tool calls,
+        # model turns, generation attempts, per-request and total output, and
+        # the run deadline - is checked here BEFORE any ceiling is written,
+        # against every authority that bounds it: the contract ceiling (the
+        # :class:`TaskLimits` defaults double as its upper bounds), the
+        # operator's deployment settings where they name a bound, and the
+        # resolved profile snapshot where it does. A proposed cap above any
+        # authority that bounds it is refused, never silently lowered; the
         # maintained lowering door below still narrows, but only ceilings
         # this check already admitted. No Run is widened, no authority
         # function is replaced.
+        pinned_steps = 8
+        pinned_tool_calls = 16
         pinned_turns = 16
         pinned_attempts = 16
         pinned_output = 4_000
+        pinned_total_output = 48_000
         pinned_deadline = 1_800
         profile_limits = model_config.limits
+        contract_ceiling = TaskLimits()
+        # (proposed, contract ceiling, operator ceiling, profile ceiling) -
+        # a ``None`` bound means that authority names no ceiling for the
+        # dimension, so it cannot refuse this proposal.
         if any(
             proposed > bound
-            for proposed, operator_bound, profile_bound in (
+            for _name, proposed, contract_bound, operator_bound, profile_bound in (
+                ("steps", pinned_steps, contract_ceiling.max_steps, None, None),
+                ("tool_calls", pinned_tool_calls, contract_ceiling.max_tool_calls, None, None),
+                ("model_turns", pinned_turns, contract_ceiling.max_model_turns, None, None),
                 (
-                    pinned_attempts,
-                    settings.agentic_max_generation_attempts,
                     # The per-cycle attempt ceiling is the loop door's lowering
                     # below; the attempts AUTHORITY is the operator's.
+                    "generation_attempts",
+                    pinned_attempts,
+                    contract_ceiling.max_generation_attempts,
                     settings.agentic_max_generation_attempts,
+                    None,
                 ),
                 (
+                    "output_per_request",
                     pinned_output,
+                    contract_ceiling.max_output_tokens_per_request,
                     settings.model_max_tokens,
                     profile_limits.max_output_tokens,
                 ),
                 (
+                    # The profile's total-token budget covers inputs too, so
+                    # it is not an OUTPUT ceiling authority; the contract
+                    # bound is, and the maintained lowering door below still
+                    # narrows against the profile where it applies.
+                    "total_output",
+                    pinned_total_output,
+                    contract_ceiling.max_total_output_tokens,
+                    None,
+                    None,
+                ),
+                (
+                    "deadline_seconds",
                     pinned_deadline,
+                    None,
                     int(settings.workflow_run_timeout_seconds),
                     int(profile_limits.run_timeout_seconds),
                 ),
             )
-            for bound in (operator_bound, profile_bound)
+            for bound in (contract_bound, operator_bound, profile_bound)
+            if bound is not None
         ):
             raise SessionAdmissionError(
                 "pinned-episode ceilings exceed the admitted profile or operator limits"
             )
         declared_ceilings = TaskLimits(
+            max_steps=pinned_steps,
+            max_tool_calls=pinned_tool_calls,
             max_model_turns=pinned_turns,
             max_generation_attempts=pinned_attempts,
             max_output_tokens_per_request=pinned_output,
+            max_total_output_tokens=pinned_total_output,
         )
     ceilings = (
         task_ceilings(declared_ceilings, profile_limits=model_config.limits)
@@ -558,11 +592,11 @@ def admit_session_input(
         profile_catalog_digest=catalog_digest(catalog),
         episode_limits=(
             ConversationEpisodeLimits(
-                max_plan_steps=8,
-                max_tool_calls=16,
-                max_model_turns=16,
-                max_generation_attempts=16,
-                max_output_tokens=48_000,
+                max_plan_steps=pinned_steps,
+                max_tool_calls=pinned_tool_calls,
+                max_model_turns=pinned_turns,
+                max_generation_attempts=pinned_attempts,
+                max_output_tokens=pinned_total_output,
             )
             if pinned_episode
             else ConversationEpisodeLimits(

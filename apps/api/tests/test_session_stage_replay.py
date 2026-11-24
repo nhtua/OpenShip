@@ -548,8 +548,11 @@ def test_overflow_is_refused_without_publication():
     assert db.query(SessionEntry).filter(SessionEntry.session_id == session.id).count() == 0
     assert (
         db.query(SessionStageRecord).filter(SessionStageRecord.session_id == session.id).count()
-        == 1
-    ), "only the committed admitted receipt stays: the overflow refused before any stage result"
+        == 0
+    ), (
+        "the overflow refuses while building the stage context, so not even the "
+        "stage-input receipt is committed: the refusal lands no stage row at all"
+    )
     assert _generation_stage_rows(db, session.id) == []
     db.close()
 

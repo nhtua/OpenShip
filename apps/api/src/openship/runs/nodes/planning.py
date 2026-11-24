@@ -19,12 +19,10 @@ from pydantic import ValidationError
 
 from ...providers.contracts import ChatMessage, ModelRequest
 from ...providers.errors import ProviderError
-from ..sessions.context import build_session_context
+from ..sessions.context import build_session_context, build_stage_context
 from ..sessions.eligibility import STATE_VERSION
 from ..sessions.evidence import (
     EvidenceCatalog,
-    build_stage_catalog,
-    commit_stage_input,
     render_stage_prompt,
 )
 from ..sessions.runtime import SessionRuntime
@@ -120,13 +118,40 @@ def build_nodes(
         ledger = session_factory()
         if ledger is None:
             raise ProviderError("configuration_error")
-        with ledger as db:
-            catalog = build_stage_catalog(
-                db,
-                session_id=runtime.execution.session_id,
-                run_id=runtime.run_id,
-                execution=runtime.execution,
+        # The planning stage replays the interpretation stage's admitted
+        # receipt instead of re-deriving its own: the reference is the one
+        # interpretation committed, and the replayed digests must match this
+        # admission, so a plan can never be drafted over records the turn it
+        # interprets was never shown.
+        input_ref = (state.get("cursor") or {}).get("stage_input_ref")
+        if input_ref is None:
+            raise ProviderError(
+                "configuration_error",
+                safe_message=(
+                    "this stage was not handed the admitted receipt its "
+                    "interpretation committed."
+                ),
             )
+        conversation_state = ConversationState(
+            session_id=runtime.execution.session_id,
+            conversation_id=runtime.execution.task_context.conversation_id,
+            project_id=runtime.execution.task_context.project_id,
+            epoch=runtime.execution.session_epoch,
+            graph_version=6,
+            state_version=STATE_VERSION,
+            entries=entries,
+            input_frontier=runtime.execution.input_frontier,
+            artifact_refs=runtime.execution.selected_artifacts,
+        )
+        with ledger as db:
+            stage_context = build_stage_context(
+                db,
+                state=conversation_state,
+                runtime=runtime,
+                purpose="plan",
+                input_ref=input_ref,
+            )
+        catalog = stage_context.catalog
         # Task identity: only the publication of a validated canonical plan
         # creates the task row, and its id is this admitted message's.
         task_id = uuid.uuid5(
@@ -134,7 +159,6 @@ def build_nodes(
             f"task:{catalog.admitted_message_ids[0]}",
         )
         prompt = _draft_prompt(runtime, catalog)
-        input_key = _stage_key(entries, runtime, catalog, purpose="stage-input", surface=prompt)
         stage_key = _stage_key(entries, runtime, catalog, purpose="draft_plan", surface=prompt)
         committed = None
         with session_factory() as db:
@@ -142,20 +166,6 @@ def build_nodes(
         if committed is not None:
             payload = committed.payload
         else:
-            with session_factory() as db:
-                commit_stage_input(db, key=input_key, receipt=catalog)
-                db.commit()
-            conversation_state = ConversationState(
-                session_id=runtime.execution.session_id,
-                conversation_id=runtime.execution.task_context.conversation_id,
-                project_id=runtime.execution.task_context.project_id,
-                epoch=runtime.execution.session_epoch,
-                graph_version=6,
-                state_version=STATE_VERSION,
-                entries=entries,
-                input_frontier=runtime.execution.input_frontier,
-                artifact_refs=runtime.execution.selected_artifacts,
-            )
             base = build_session_context(
                 conversation_state,
                 execution=runtime.execution,

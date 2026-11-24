@@ -20,13 +20,11 @@ from pydantic import ValidationError
 from ...capabilities.contracts import FrozenModel
 from ...providers.contracts import ChatMessage, ModelRequest
 from ...providers.errors import ProviderError
-from ..sessions.context import build_session_context
+from ..sessions.context import build_session_context, build_stage_context
 from ..sessions.eligibility import STATE_VERSION
 from ..sessions.evidence import (
     EvidenceCatalog,
     EvidenceReferenceError,
-    build_stage_catalog,
-    commit_stage_input,
     render_stage_prompt,
     require_citations,
 )
@@ -34,6 +32,7 @@ from ..sessions.runtime import SessionRuntime
 from ..sessions.stages import (
     StageKey,
     StageResult,
+    commit_stage_input,
     commit_stage_result,
     load_committed_stage,
 )
@@ -229,24 +228,32 @@ def build_nodes(*, runtime_factory: Callable[[], SessionRuntime]) -> dict[str, C
         if durable_session is None:
             raise ProviderError("configuration_error")
         with durable_session as db:
-            catalog = build_stage_catalog(
+            stage_context = build_stage_context(
                 db,
-                session_id=session_id,
-                run_id=runtime.run_id,
-                execution=runtime.execution,
+                state=conversation_state,
+                runtime=runtime,
+                purpose="interpret",
             )
+        catalog = stage_context.catalog
         stage_key = _interpretation_stage_key(conversation_state.entries, runtime, catalog)
-        input_key = _interpretation_stage_key(
-            conversation_state.entries,
-            runtime,
-            catalog,
+        input_key = StageKey(
+            session_id=session_id,
+            epoch=runtime.execution.session_epoch,
+            run_id=runtime.run_id,
             purpose="stage-input",
+            plan_revision=0,
+            step_id=None,
+            attempt=None,
+            input_digest=stage_context.input_digest,
+            evidence_digest=stage_context.evidence_digest,
+            model_binding=stage_context.model_binding,
         )
+        input_ref = input_key.identity
         committed = None
         with session_factory() as db:
             committed = load_committed_stage(db, stage_key)
             if committed is None:
-                commit_stage_input(db, key=input_key, receipt=catalog)
+                input_ref = commit_stage_input(db, key=input_key, context=stage_context)
                 db.commit()
         if committed is not None:
             payload = committed.payload
@@ -300,7 +307,14 @@ def build_nodes(*, runtime_factory: Callable[[], SessionRuntime]) -> dict[str, C
         }[classification]
         return {
             "interpretation": payload,
-            "cursor": {"stage": routing, "run_id": str(runtime.run_id)},
+            "cursor": {
+                "stage": routing,
+                "run_id": str(runtime.run_id),
+                # The receipt this stage committed: planning replays exactly
+                # this admission instead of re-deriving - and drifting - its
+                # own, and refuses if the digests no longer match.
+                "stage_input_ref": input_ref,
+            },
         }
 
     def refusal(state: dict) -> dict:

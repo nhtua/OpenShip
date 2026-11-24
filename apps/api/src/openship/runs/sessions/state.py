@@ -42,6 +42,7 @@ class ExecutionCursor(FrozenModel):
     stage: str
     stage_key: str | None = None
     decision_id: UUID | None = None
+    stage_input_ref: str | None = None
 
 
 class ConversationState(FrozenModel):
