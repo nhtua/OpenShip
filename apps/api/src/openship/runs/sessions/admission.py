@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from ...artifacts.models import Artifact
 from ...chat.models import Conversation, Message
 from ...messaging.models import MessageTransportState
 from ...messaging.outbox import enqueue_run
@@ -458,6 +459,24 @@ def admit_session_input(
     catalog = runtime_catalog()
     from ..tasks.clock import task_ceilings
 
+    pinned_episode = request_data.get("scenario") == "pinned-episode"
+    if pinned_episode:
+        # R10: a pinned-episode turn admits its exact ceilings in the pre-claim
+        # snapshot itself. The operator's own deployment ceiling must admit them
+        # (a proposed cap above it is refused); the per-cycle loop ceilings stay
+        # lowered by the profile snapshot below. No Run is widened, no authority
+        # function is replaced.
+        if (
+            settings.agentic_max_generation_attempts < 16
+            or settings.model_max_tokens < 4_000
+            or int(settings.workflow_run_timeout_seconds) < 1_800
+        ):
+            raise SessionAdmissionError(
+                "pinned-episode ceilings exceed the admitted operator limits"
+            )
+        declared_ceilings = TaskLimits(
+            max_model_turns=16, max_generation_attempts=16
+        )
     ceilings = (
         task_ceilings(declared_ceilings, profile_limits=model_config.limits)
         if request_data.get("enable_tools")
@@ -503,12 +522,22 @@ def admit_session_input(
         task_context=task_context,
         profile_catalog=catalog,
         profile_catalog_digest=catalog_digest(catalog),
-        episode_limits=ConversationEpisodeLimits(
-            max_plan_steps=ceilings.max_steps,
-            max_tool_calls=ceilings.max_tool_calls,
-            max_model_turns=ceilings.max_model_turns,
-            max_generation_attempts=ceilings.max_generation_attempts,
-            max_output_tokens=ceilings.max_total_output_tokens,
+        episode_limits=(
+            ConversationEpisodeLimits(
+                max_plan_steps=8,
+                max_tool_calls=16,
+                max_model_turns=16,
+                max_generation_attempts=16,
+                max_output_tokens=48_000,
+            )
+            if pinned_episode
+            else ConversationEpisodeLimits(
+                max_plan_steps=ceilings.max_steps,
+                max_tool_calls=ceilings.max_tool_calls,
+                max_model_turns=ceilings.max_model_turns,
+                max_generation_attempts=ceilings.max_generation_attempts,
+                max_output_tokens=ceilings.max_total_output_tokens,
+            )
         ),
     )
     run.model_selection = json.dumps(
@@ -523,6 +552,16 @@ def admit_session_input(
     run.tool_policy_revision = policy_revision
     db.add(run)
     db.flush()
+    if selected_artifacts:
+        # The immutable input receipt: an upload this turn admits becomes this
+        # run's input, so the run is its producer. The maintained task-input
+        # authority then resolves the step's binding to this run without a
+        # separate producer operation, and the staged bytes stay the upload's
+        # own - the same identity the verifier reads back.
+        for ref in selected_artifacts:
+            row = db.get(Artifact, ref.id)
+            if row is not None and row.originating_run_id is None:
+                row.originating_run_id = run.id
     message.run_id = run.id
     session.input_frontier = through_sequence
     session.status = "active"

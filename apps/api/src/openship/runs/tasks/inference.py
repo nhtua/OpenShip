@@ -38,6 +38,14 @@ from .contracts import (
     TaskProgress,
     TaskStep,
 )
+from .v6_contracts import (
+    EvidenceBinding,
+    NumericValueCriterion,
+    PlannedInput,
+    StepOutputRef,
+    TaskPlanV2,
+    TaskStepV2,
+)
 
 #: What one inference stage may ask the model for after a refusal. Each
 #: correction is a real generation attempt; the root budget bounds the total.
@@ -750,3 +758,307 @@ def plan_task(
     raise ProviderError(
         "invalid_response", safe_message="The planning stage ran out of corrections."
     )
+
+
+#: The canonical draft envelope the v6 planning stage shows. The model names
+#: a capability by id only, inputs by admitted name, and reviewed checks by the
+#: fields it may choose; the server rebuilds every identity, digest and numeric
+#: expectation from the snapshot it pinned, so a model can never smuggle a
+#: foreign capability, an un-admitted input, or a target that matches its own
+#: output rather than the requested goal.
+_DRAFT_KEYS = frozenset({"goal", "summary", "constraints", "steps"})
+_DRAFT_STEP_KEYS = frozenset(
+    {
+        "id",
+        "title",
+        "capability",
+        "profile_id",
+        "dependencies",
+        "input_names",
+        "input_selectors",
+        "output_aliases",
+        "reviewed_checks",
+    }
+)
+_DRAFT_CHECK_KEYS = frozenset(
+    {
+        "criterion_id",
+        "kind",
+        "required",
+        "csv_input",
+        "csv_column",
+        "csv_operation",
+        "json_path",
+        "output_alias",
+        "target",
+    }
+)
+
+
+def validate_plan_draft(
+    draft: dict,
+    *,
+    task_id,
+    revision: int,
+    execution,
+    catalog=None,
+) -> TaskPlanV2:
+    """Rebuild one canonical :class:`TaskPlanV2` from a model draft or refuse it.
+
+    The single executable plan contract: the planning stage's draft is
+    validated here, written by the maintained writer, read by every v6 reader
+    and verified by the verifier - all over the same canonical bytes. A step
+    may only select a model-selectable capability the run was admitted (a
+    foreign, operator-only or non-admitted capability is refused); inputs
+    resolve only against the admitted selected artifacts; and a numeric
+    expectation is rebuilt from the goal's exact input bytes, never from a
+    target the model chose to match its own output.
+    """
+    if not isinstance(draft, dict) or not set(draft) <= _DRAFT_KEYS:
+        raise ProviderError(
+            "invalid_response",
+            safe_message="The plan draft declares fields this stage does not.",
+        )
+    goal = draft.get("goal")
+    summary = draft.get("summary")
+    if not isinstance(goal, str) or not goal or not isinstance(summary, str) or not summary:
+        raise ProviderError(
+            "invalid_response", safe_message="The plan draft states no goal or summary."
+        )
+    constraints = draft.get("constraints")
+    if constraints is None:
+        constraints = []
+    if not isinstance(constraints, list) or any(not isinstance(c, str) for c in constraints):
+        raise ProviderError(
+            "invalid_response", safe_message="The plan draft declares malformed constraints."
+        )
+    steps = draft.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ProviderError("invalid_response", safe_message="The plan draft carries no steps.")
+    if len(steps) > execution.episode_limits.max_plan_steps:
+        raise ProviderError(
+            "invalid_response",
+            safe_message="The plan exceeds this run's admitted step allowance.",
+        )
+
+    pinned = {ref.id: ref for ref in execution.allowed_capabilities}
+    profiles = tuple(sorted(execution.profile_catalog.profiles))
+    selected = sorted(execution.selected_artifacts, key=lambda item: str(item.id))
+    declared_names = sorted(
+        {
+            name
+            for step in steps
+            if isinstance(step, dict)
+            for name in (step.get("input_names") or ())
+            if isinstance(name, str)
+        }
+    )
+    if len(declared_names) > len(selected):
+        raise ProviderError(
+            "invalid_response",
+            safe_message="The plan draft names more inputs than the run admitted.",
+        )
+    name_to_artifact = dict(zip(declared_names, selected))
+
+    built: list[TaskStepV2] = []
+    seen: set[str] = set()
+    for item in steps:
+        if not isinstance(item, dict) or not set(item) <= _DRAFT_STEP_KEYS:
+            raise ProviderError(
+                "invalid_response", safe_message="A plan step declares fields this stage does not."
+            )
+        step_id = item.get("id")
+        title = item.get("title")
+        if not isinstance(step_id, str) or not isinstance(title, str) or not title:
+            raise ProviderError("invalid_response", safe_message="A plan step names no id or title.")
+
+        named = item.get("capability")
+        capability = None
+        if named is not None:
+            if not isinstance(named, str):
+                raise ProviderError(
+                    "invalid_response", safe_message="A plan step restates a capability identity."
+                )
+            ref = pinned.get(named)
+            if ref is None:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=f"The plan named capability {named} this run was not given.",
+                )
+            capability = ref
+        profile_id = item.get("profile_id")
+        if profile_id is not None and profile_id not in profiles:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"The plan named sandbox profile {profile_id} this run was not given.",
+            )
+
+        dependencies = item.get("dependencies")
+        if dependencies is None:
+            dependencies = []
+        if not isinstance(dependencies, list) or any(not isinstance(d, str) for d in dependencies):
+            raise ProviderError("invalid_response", safe_message="A plan step declares malformed dependencies.")
+        if any(dependency not in seen for dependency in dependencies):
+            raise ProviderError(
+                "invalid_response",
+                safe_message="A step depends on something the plan does not order earlier.",
+            )
+
+        input_names = item.get("input_names")
+        if input_names is None:
+            input_names = []
+        if not isinstance(input_names, list) or any(not isinstance(n, str) for n in input_names):
+            raise ProviderError("invalid_response", safe_message="A plan step declares malformed input names.")
+        if not set(input_names) <= set(name_to_artifact):
+            raise ProviderError(
+                "invalid_response", safe_message="A plan step names an input the run was not admitted."
+            )
+
+        input_bindings: list[PlannedInput] = []
+        for name in input_names:
+            artifact = name_to_artifact[name]
+            input_bindings.append(
+                PlannedInput(
+                    binding_id=_binding_id(task_id, step_id, "artifact", name),
+                    kind="artifact",
+                    ref=artifact.id,
+                    expected_sha256=artifact.sha256,
+                )
+            )
+        selectors = item.get("input_selectors")
+        if selectors is None:
+            selectors = []
+        if not isinstance(selectors, list):
+            raise ProviderError("invalid_response", safe_message="A plan step declares malformed selectors.")
+        for selector in selectors:
+            if not isinstance(selector, dict) or set(selector) != {"step_id", "alias"}:
+                raise ProviderError("invalid_response", safe_message="A plan step declares a malformed selector.")
+            producer = selector.get("step_id")
+            alias = selector.get("alias")
+            if not isinstance(producer, str) or not isinstance(alias, str) or producer not in seen:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="A step_output selector must name an earlier producer step.",
+                )
+            input_bindings.append(
+                PlannedInput(
+                    binding_id=_binding_id(task_id, step_id, "step_output", f"{producer}:{alias}"),
+                    kind="step_output",
+                    selector=StepOutputRef(step_id=producer, alias=alias),
+                )
+            )
+
+        output_aliases = item.get("output_aliases")
+        if output_aliases is None:
+            output_aliases = []
+        if not isinstance(output_aliases, list) or any(not isinstance(a, str) for a in output_aliases):
+            raise ProviderError("invalid_response", safe_message="A plan step declares malformed output aliases.")
+
+        checks = item.get("reviewed_checks")
+        if checks is None:
+            checks = []
+        if not isinstance(checks, list):
+            raise ProviderError("invalid_response", safe_message="A plan step declares malformed checks.")
+        criteria = []
+        for check in checks:
+            criteria.append(_rebuild_criterion(check, name_to_artifact, step_id, output_aliases))
+
+        seen.add(step_id)
+        built.append(
+            TaskStepV2(
+                id=step_id,
+                title=title,
+                dependencies=tuple(dependencies),
+                capability=capability,
+                profile_id=profile_id,
+                input_bindings=tuple(input_bindings),
+                output_aliases=tuple(output_aliases),
+                completion_criteria=tuple(criteria),
+            )
+        )
+
+    if len({step.id for step in built}) != len(built):
+        raise ProviderError("invalid_response", safe_message="Plan step identifiers must be distinct.")
+
+    try:
+        return TaskPlanV2(
+            schema_version=2,
+            task_id=task_id,
+            revision=revision,
+            goal=goal,
+            summary=summary,
+            constraints=tuple(constraints),
+            steps=tuple(built),
+        )
+    except (KeyError, TypeError, ValidationError) as invalid:
+        raise ProviderError("invalid_response", cause=invalid) from invalid
+
+
+def _binding_id(task_id, step_id: str, kind: str, key: str):
+    """A stable input-binding identity the server derives, never the model."""
+    import uuid as _uuid
+
+    return _uuid.uuid5(task_id, f"input:{step_id}:{kind}:{key}")
+
+
+def _rebuild_criterion(check, name_to_artifact, step_id: str, output_aliases) -> NumericValueCriterion:
+    """Rebuild one reviewed numeric criterion from the goal's exact input bytes.
+
+    The model may name the CSV input, column, operation and JSON path; the
+    server supplies the artifact identity, the expected digest and the
+    resolved output selector, and refuses any model-selected literal target on
+    a CSV-derived criterion - the expectation comes from the admitted bytes.
+    """
+    if not isinstance(check, dict) or not set(check) <= _DRAFT_CHECK_KEYS:
+        raise ProviderError(
+            "invalid_response", safe_message="A reviewed check declares fields this stage does not."
+        )
+    kind = check.get("kind")
+    if kind != "numeric_value":
+        raise ProviderError(
+            "invalid_response", safe_message="This stage admits only the reviewed numeric criterion."
+        )
+    if "target" in check:
+        raise ProviderError(
+            "invalid_response",
+            safe_message="A CSV-derived numeric expectation may not carry a model-selected target.",
+        )
+    criterion_id = check.get("criterion_id")
+    csv_input = check.get("csv_input")
+    csv_column = check.get("csv_column")
+    csv_operation = check.get("csv_operation")
+    json_path = check.get("json_path")
+    output_alias = check.get("output_alias")
+    required = check.get("required", True)
+    if not isinstance(criterion_id, str) or not isinstance(csv_input, str) or csv_input not in name_to_artifact:
+        raise ProviderError("invalid_response", safe_message="A reviewed check names an un-admitted CSV input.")
+    if not isinstance(csv_column, str) or csv_operation not in ("count", "sum", "mean", "min", "max"):
+        raise ProviderError("invalid_response", safe_message="A reviewed check declares an unreviewed numeric operation.")
+    if not isinstance(json_path, list) or not json_path or any(not isinstance(k, str) for k in json_path):
+        raise ProviderError("invalid_response", safe_message="A reviewed check declares a malformed JSON path.")
+    if not isinstance(output_alias, str) or output_alias not in output_aliases:
+        raise ProviderError("invalid_response", safe_message="A reviewed check names an undeclared output alias.")
+    artifact = name_to_artifact[csv_input]
+    try:
+        return NumericValueCriterion(
+            criterion_id=criterion_id,
+            kind="numeric_value",
+            required=bool(required),
+            evidence_bindings=(
+                EvidenceBinding(
+                    kind="step_output",
+                    selector=StepOutputRef(step_id=step_id, alias=output_alias),
+                ),
+                EvidenceBinding(
+                    kind="artifact",
+                    ref=artifact.id,
+                    expected_sha256=artifact.sha256,
+                ),
+            ),
+            csv_operation=csv_operation,
+            csv_column=csv_column,
+            csv_artifact_ref=artifact.id,
+            json_path=tuple(json_path),
+        )
+    except ValidationError as invalid:
+        raise ProviderError("invalid_response", cause=invalid) from invalid

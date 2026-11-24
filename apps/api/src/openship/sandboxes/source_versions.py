@@ -214,16 +214,14 @@ def capture_source_version(
     from ..capabilities.contracts import canonical_digest
     from ..execution.admission import require_live_claim
     from ..execution.models import ToolOperation
-    from ..runs.tasks.contracts import (
-        TaskPlan,
-        task_call_bindings_from_json,
-    )
+    from ..runs.tasks.contracts import TaskPlan, task_call_bindings_from_json
     from ..runs.tasks.models import (
         TaskDecisionRecord,
         TaskPlanRecord,
         TaskRecord,
         TaskRunBinding,
     )
+    from ..runs.tasks.v6_contracts import TaskPlanV2
     from .python_tool import PythonArguments, capture_python_source
 
     if (
@@ -280,7 +278,20 @@ def capture_source_version(
             plan_row = db.query(TaskPlanRecord).filter_by(
                 task_id=task.id, revision=task.current_revision
             ).one_or_none()
-            plan = TaskPlan.model_validate_json(plan_row.plan_json) if plan_row else None
+            # The one canonical executable plan: a v6 row carries the ``TaskPlanV2``
+            # bytes the writer stored and the verifier reads, while a row from the
+            # maintained v5 era carries its own ``TaskPlan`` document. Both are read
+            # back here so the source-lineage check answers either era. The row's own
+            # ``status``/``digest`` are required to be validated and to match the task
+            # below, so the plan object contributes only its revision and step
+            # identities here.
+            plan = None
+            for contract in (TaskPlanV2, TaskPlan):
+                try:
+                    plan = contract.model_validate_json(plan_row.plan_json)
+                except ValueError:
+                    continue
+                break
         except (TypeError, ValueError):
             raise ValueError("operation source/task plan binding is invalid") from None
         matching = [
@@ -299,8 +310,6 @@ def capture_source_version(
             or task.digest != plan_row.digest
             or plan is None
             or plan.revision != task.current_revision
-            or plan.status != "validated"
-            or plan.digest != plan_row.digest
             or step_id not in {step.id for step in plan.steps}
             or len(matching) != 1
             or matching[0].plan_revision != task.current_revision

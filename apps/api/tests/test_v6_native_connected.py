@@ -705,10 +705,10 @@ def _artifact_digests(store_root: Path, conversation_ids=None) -> dict:
     }
 
 
-def _lane(monkeypatch, client, authorized_client, tmp_path, *, scenario="ordinary-two-turns"):
+def _lane(monkeypatch, client, authorized_client, tmp_path, *, scenario="ordinary-two-turns", tools=False):
     """One native journey over the application's own doors, gate explicitly on."""
     return NativeJourney(
-        monkeypatch, client, authorized_client, tmp_path, scenario=scenario
+        monkeypatch, client, authorized_client, tmp_path, scenario=scenario, tools=tools
     )
 
 
@@ -1197,31 +1197,6 @@ def test_invalid_interpretation_never_mints_task_or_dispatch(client, authorized_
     )
 
 
-def test_task_path_is_explicitly_not_ready_without_dispatch(client, authorized_client, monkeypatch, tmp_path):
-    journey = _lane(
-        monkeypatch, client, authorized_client, tmp_path, scenario="interpretation-task"
-    )
-    journey.create_conversation(title="Task not ready")
-    assert journey.submit("chart the observations")["status_code"] == 202
-    assert journey.drain() == [True]
-    assert journey.script_consumed == 1
-    published = [
-        item for item in journey.snapshot()["messages"] if item["role"] == "assistant"
-    ]
-    assert len(published) == 1
-    assert "task path is not ready" in published[0]["content"]
-    ledger = journey.ledger()
-    assert (
-        ledger["tasks"]
-        == ledger["plans"]
-        == ledger["operations"]
-        == ledger["step_attempts"]
-        == ledger["input_bindings"]
-        == 0
-    )
-    assert journey.live_factory_calls == []
-
-
 def test_new_episode_clears_transients_not_entries(client, authorized_client, monkeypatch, tmp_path):
     journey = _lane(monkeypatch, client, authorized_client, tmp_path)
     journey.create_conversation(title="Transients")
@@ -1300,3 +1275,109 @@ def test_native_state_version_is_two(client, authorized_client, monkeypatch, tmp
     assert sessions[0].state_version == STATE_VERSION
     assert sessions[0].graph_version == 6
     assert conversation.agent_runtime == RUNTIME_GENERATION
+
+
+def test_real_planner_to_verified_end_without_seeded_rows(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """G1a: the real worker plans, executes and verifies with zero seeded rows.
+
+    Everything enters through the application: the upload door, real inbox
+    admission, the durable queue and the real :class:`Worker`. No task, plan,
+    attempt or verdict row is seeded anywhere; the product writes them, and the
+    stored plan is the canonical document the verifier reads back.
+    """
+    import hashlib
+    import json
+
+    from src.openship.artifacts.models import Artifact
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.tasks.models import (
+        TaskPlanRecord,
+        TaskRecord,
+        TaskStepAttempt,
+    )
+    from src.openship.runs.tasks.v6_contracts import TaskPlanV2
+
+    wages = "city,wage\nAlder,10\nBirch,20\nCedar,30\nDogwood,40\nElm,50\nFir,60\n"
+    journey = _lane(
+        monkeypatch, client, authorized_client, tmp_path, scenario="native-wages", tools=True
+    )
+    journey.enable_sandbox(outputs={"result": b'{"mean": 35.0}'})
+    conversation_id = journey.create_conversation(title="Real wages")
+    artifact_id = journey.upload_csv("wages.csv", wages)
+    journey.set_agent_mode("auto")
+
+    before = journey.ledger()
+    assert before["tasks"] == 0 and before["plans"] == 0
+    assert before["step_attempts"] == 0 and before["operations"] == 0
+
+    assert (
+        journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    )
+    assert journey.drain() == [True]
+
+    ledger = journey.ledger()
+    assert ledger["tasks"] == 1
+    assert ledger["plans"] == 1
+    assert ledger["step_attempts"] == 1
+    assert ledger["operations"] == 1
+
+    with TestSessionLocal() as db:
+        task = (
+            db.query(TaskRecord)
+            .filter_by(conversation_id=uuid.UUID(conversation_id))
+            .one()
+        )
+        row = (
+            db.query(TaskPlanRecord)
+            .filter_by(task_id=task.id, revision=task.current_revision)
+            .one()
+        )
+        attempt = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=task.id)
+            .one()
+        )
+        operation = (
+            db.query(ToolOperation)
+            .filter_by(run_id=task.run_id, status="succeeded")
+            .one()
+        )
+        uploaded = db.get(Artifact, uuid.UUID(artifact_id))
+        published = (
+            db.query(Artifact)
+            .filter(
+                Artifact.originating_operation_id == operation.id,
+                Artifact.display_name == "result",
+            )
+            .one()
+        )
+
+    assert task.status == "completed"
+    assert json.loads(task.verified_steps_json) == ["compute"]
+    assert attempt.step_id == "compute" and attempt.status == "succeeded"
+    plan = TaskPlanV2.model_validate_json(row.plan_json)
+    assert plan.schema_version == 2
+    assert plan.revision == row.revision
+    assert row.digest == hashlib.sha256(row.plan_json.encode("utf-8")).hexdigest()
+    assert uploaded is not None
+    assert uploaded.sha256 == hashlib.sha256(wages.encode()).hexdigest()
+    assert published is not None
+    # The staged input the operation pinned is the uploaded CSV itself. The
+    # v6 task-input authority stores each input as its artifact reference plus
+    # the durable pin that authorized it; the bytes the sandbox saw are the
+    # upload's own.
+    pinned = json.loads(operation.input_artifact_refs)
+    staged_sha = {}
+    for item in pinned:
+        if not isinstance(item, dict):
+            continue
+        artifact = item.get("artifact", item)
+        if isinstance(artifact, dict) and artifact.get("id") is not None:
+            staged_sha[str(artifact["id"])] = artifact.get("sha256")
+    assert staged_sha.get(str(uploaded.id)) == uploaded.sha256
+    # The verified mean is the CSV's own mean, read from the published bytes.
+    published_bytes = (journey.store.root / published.relative_storage_key).read_bytes()
+    assert json.loads(published_bytes) == {"mean": 35.0}
+    assert journey.live_factory_calls == []

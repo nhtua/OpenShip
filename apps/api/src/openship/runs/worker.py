@@ -421,6 +421,12 @@ class Worker:
                 stop=supervision.stop,
             )
 
+            # The v6 task path dispatches plan steps through the same gateway
+            # and tool-invocation authority the v5 agent lane uses; the
+            # conversation graph owns which call it asks for.
+            tool_context = self._tool_context(claim, run, conversation, execution)
+            gateway = ToolGateway(self.Session)
+
             class Clients:
                 last_attempt_id = None
 
@@ -430,6 +436,41 @@ class Worker:
                     # reasoning turn over the admitted history. The node, not
                     # this client, decides what a turn means; nothing here
                     # builds another graph or another saver.
+                    pinned = model_config.model_copy(update={"fallbacks": ()})
+                    result = asyncio.run(
+                        run_model_turn(
+                            request,
+                            pinned,
+                            control,
+                            recorder,
+                            authorize_profile=authorize_current_profile,
+                        )
+                    )
+                    Clients.last_attempt_id = recorder.last_attempt_id
+                    return result
+
+                @staticmethod
+                def draft_plan(request):
+                    # The planning leg: one bounded turn that drafts the plan
+                    # the node then validates; the client decides nothing about
+                    # what the draft means.
+                    pinned = model_config.model_copy(update={"fallbacks": ()})
+                    result = asyncio.run(
+                        run_model_turn(
+                            request,
+                            pinned,
+                            control,
+                            recorder,
+                            authorize_profile=authorize_current_profile,
+                        )
+                    )
+                    Clients.last_attempt_id = recorder.last_attempt_id
+                    return result
+
+                @staticmethod
+                def step_turn(request):
+                    # The step leg: one bounded tool-enabled turn. The node
+                    # decides whether the call it names is the step's own.
                     pinned = model_config.model_copy(update={"fallbacks": ()})
                     result = asyncio.run(
                         run_model_turn(
@@ -471,6 +512,33 @@ class Worker:
                         )
                         db.commit()
                         return entry
+
+                @staticmethod
+                def dispatch(
+                    *,
+                    logical_call_id,
+                    ref,
+                    arguments,
+                    inputs,
+                    task_step_context=None,
+                ):
+                    # The one effect door for a plan step: the maintained
+                    # gateway under this run's live fence. The node owns which
+                    # call it asks for; nothing here admits a capability the
+                    # pinned snapshot lacks.
+                    published = asyncio.run(
+                        gateway.execute_tool(
+                            claim=claim,
+                            context=tool_context,
+                            logical_call_id=logical_call_id,
+                            ref=ref,
+                            arguments=arguments,
+                            inputs=inputs,
+                            task_step_context=task_step_context,
+                            control=control,
+                        )
+                    )
+                    return published.model_dump(mode="json")
 
             return SessionRuntime(
                 owner=SessionOwner(session.id, session.epoch, claim.run_id, claim.fence),

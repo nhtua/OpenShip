@@ -31,10 +31,16 @@ import hashlib
 import json
 from uuid import UUID
 
+from ...artifacts.models import Artifact
 from ...runs.queue import Claim
 from .checks import evaluate_criterion
 from .models import TaskPlanRecord, TaskRecord, TaskRunBinding, TaskStepAttempt
-from .v6_contracts import CriterionOutcomeV2, TaskPlanV2, VerificationReportV2
+from .v6_contracts import (
+    CriterionOutcomeV2,
+    EvidenceBinding,
+    TaskPlanV2,
+    VerificationReportV2,
+)
 from .verification import (
     VerificationError,
     _artifact_covers,
@@ -103,6 +109,103 @@ def _skipped_steps(task: TaskRecord) -> set[str]:
             "state_corrupt", "the durable skip state is not readable"
         ) from None
     return {str(step) for step in skipped} if isinstance(skipped, list) else set()
+
+
+def _producer_alias(db, *, task, task_id: UUID, producer_id: str, skipped: set[str]) -> dict[str, UUID]:
+    """Map one producer's published output aliases to artifact identities.
+
+    Only a producer whose latest attempt really succeeded and was not skipped
+    contributes: its published rows are keyed by display name (the alias the
+    plan declared), so a dependent or a criterion resolves a :class:`StepOutputRef`
+    to a concrete artifact only after committed publication. A failed or skipped
+    producer maps to nothing.
+    """
+    if producer_id in skipped:
+        return {}
+    attempts = _step_attempts(db, task_id, producer_id)
+    if not attempts or attempts[-1].status != "succeeded":
+        return {}
+    operation = _operation_row(db, attempts[-1].operation_id)
+    if (
+        operation is None
+        or operation.status != "succeeded"
+        or operation.project_id != task.project_id
+        or operation.conversation_id != task.conversation_id
+    ):
+        return {}
+    aliases: dict[str, UUID] = {}
+    for row in _published_rows(db, operation):
+        if not _artifact_covers(row, operation):
+            continue
+        data = _stored_bytes(row)
+        if data is not None and row.display_name:
+            aliases[row.display_name] = row.id
+    return aliases
+
+
+def resolve_step_outputs(
+    db,
+    *,
+    task: TaskRecord,
+    task_id: UUID,
+    plan: TaskPlanV2,
+    step,
+    skipped: set[str],
+    pool: dict[UUID, bytes],
+) -> dict:
+    """Resolve a step's declared inputs and criterion selectors into evidence.
+
+    Returns ``{"evidence": {artifact_id: bytes}, "selectors": {(step_id, alias):
+    artifact_id}}``. An admitted upload is read from storage; a producer's
+    published alias resolves only once that producer really succeeded. A
+    selector that resolves to nothing stays absent, so the dependent criterion
+    that depends on it stays ``needs_input`` rather than passing on a guess.
+    """
+    evidence: dict[UUID, bytes] = {}
+    selectors: dict[tuple[str, str], UUID] = {}
+
+    def _alias_map(producer_id: str) -> dict[str, UUID]:
+        return _producer_alias(db, task=task, task_id=task_id, producer_id=producer_id, skipped=skipped)
+
+    # The step's own published aliases (a criterion may cite its own output).
+    own = _alias_map(step.id)
+    for alias, artifact_id in own.items():
+        selectors[(step.id, alias)] = artifact_id
+    # Each declared dependency's published aliases.
+    for dependency in step.dependencies:
+        for alias, artifact_id in _alias_map(dependency).items():
+            selectors[(dependency, alias)] = artifact_id
+
+    # Declared artifact inputs (an admitted upload) are read from storage; a
+    # declared step_output input resolves only through a producer that really
+    # succeeded.
+    for binding in step.input_bindings:
+        if binding.kind == "artifact" and binding.ref is not None:
+            row = db.get(Artifact, binding.ref)
+            if row is not None:
+                data = _stored_bytes(row)
+                if data is not None:
+                    evidence[row.id] = data
+        elif binding.kind == "step_output" and binding.selector is not None:
+            artifact_id = _alias_map(binding.selector.step_id).get(binding.selector.alias)
+            if artifact_id is not None:
+                selectors[(binding.selector.step_id, binding.selector.alias)] = artifact_id
+
+    # A criterion never reaches storage on its own: the only bytes that enter
+    # the pool are the step's own published rows, a dependency that really
+    # succeeded, the inputs the step itself declared and the selectors those
+    # inputs resolved through - so a failed or skipped producer leaves its
+    # dependent criterion ``needs_input`` rather than evaluating bytes it
+    # was never entitled to read.
+    for (_producer, alias), artifact_id in selectors.items():
+        if artifact_id not in pool and artifact_id not in evidence:
+            row = db.get(Artifact, artifact_id)
+            if row is not None:
+                data = _stored_bytes(row)
+                if data is not None:
+                    evidence[artifact_id] = data
+
+    return {"evidence": evidence, "selectors": selectors}
 
 
 def verify_step_v6(
@@ -192,28 +295,67 @@ def verify_step_v6(
                     )
                 )
 
-    outcomes = [
-        evaluate_criterion(
-            criterion,
-            evidence={
-                binding.ref: evidence_pool[binding.ref]
-                for binding in criterion.evidence_bindings
-                if binding.ref in evidence_pool
-            },
+    # Widen the pool with the step's declared verified inputs: an admitted
+    # upload the backend reads from storage, and a producer's published output
+    # resolved through its :class:`StepOutputRef` selector. Nothing is invented
+    # - a failed or skipped producer resolves to nothing, so a dependent stays
+    # unverified.
+    resolved = resolve_step_outputs(
+        db,
+        task=task,
+        task_id=task_id,
+        plan=plan,
+        step=step,
+        skipped=skipped,
+        pool=evidence_pool,
+    )
+    evidence_pool.update(resolved["evidence"])
+    selector_ids = resolved["selectors"]
+
+    outcomes = []
+    for criterion in step.completion_criteria:
+        bindings = []
+        for binding in criterion.evidence_bindings:
+            if binding.kind == "step_output" and binding.selector is not None:
+                artifact_id = selector_ids.get((binding.selector.step_id, binding.selector.alias))
+                if artifact_id is not None and artifact_id in evidence_pool:
+                    bindings.append(
+                        EvidenceBinding(
+                            kind="artifact",
+                            ref=artifact_id,
+                            expected_sha256=hashlib.sha256(evidence_pool[artifact_id]).hexdigest(),
+                        )
+                    )
+                else:
+                    bindings.append(binding)
+            else:
+                bindings.append(binding)
+        resolved_criterion = criterion.model_copy(
+            update={"evidence_bindings": tuple(bindings)}
         )
-        for criterion in step.completion_criteria
-    ]
+        outcomes.append(
+            evaluate_criterion(
+                resolved_criterion,
+                evidence={
+                    binding.ref: evidence_pool[binding.ref]
+                    for binding in resolved_criterion.evidence_bindings
+                    if binding.ref is not None and binding.ref in evidence_pool
+                },
+            )
+        )
 
     required = [
         result
         for result, criterion in zip(outcomes, step.completion_criteria)
         if criterion.required
     ]
-    if not step.completion_criteria:
+    if not step.completion_criteria or not required:
+        # A step with no required criterion is never covered by its verdict: an
+        # optional check that happens to pass cannot stand in for a required one.
         status = "needs_input"
     elif any(result.status == "failed" for result in required):
         status = "failed"
-    elif outcomes and all(result.status == "passed" for result in outcomes):
+    elif all(result.status == "passed" for result in required):
         status = "passed"
     else:
         status = "needs_input"

@@ -10,6 +10,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from src.openship.providers.contracts import ChatMessage, RunLimits, ToolCall
+from src.openship.providers.errors import ProviderError
 from src.openship.runs.conversation_graph import (
     InvocationMode,
     build_conversation_graph,
@@ -189,17 +190,20 @@ def test_v6_task_turn_uses_runtime_task_lifecycle():
     graph = build_conversation_graph(
         InMemorySaver(), runtime_factory=_runtime_factory(clients)
     )
-    result = graph.invoke(
-        {"new_input": _input("prepare a report", 0)},
-        config={"configurable": {"thread_id": str(uuid4())}},
-        durability="sync",
-    )
-    # The bridge is gone: a task-classified turn never reaches a task lifecycle
-    # and never reaches the answer stage; it ends at the truthful not-ready end.
+    # The bridge is gone: a task-classified turn enters the runtime's own
+    # planning stage - never the bridge's task turn and never the answer
+    # stage. This unit runtime carries no durable session for that stage to
+    # read, so the stage refuses before any model call; the executed
+    # lifecycle through the real worker is the connected G1a node's claim.
+    with pytest.raises(ProviderError) as refused:
+        graph.invoke(
+            {"new_input": _input("prepare a report", 0)},
+            config={"configurable": {"thread_id": str(uuid4())}},
+            durability="sync",
+        )
     assert task_calls == []
     assert clients.requests == []
-    assert "task path is not ready" in result["assistant_response"]
-    assert result["finish_reason"] == "not_ready"
+    assert refused.value.code == "configuration_error"
 
 
 def test_interrupt_is_not_final_answer():

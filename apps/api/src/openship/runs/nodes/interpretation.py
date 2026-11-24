@@ -247,7 +247,7 @@ def build_nodes(*, runtime_factory: Callable[[], SessionRuntime]) -> dict[str, C
         routing = {
             "informational": "answer",
             "clarification": "not_ready",
-            "task": "not_ready",
+            "task": "task",
             "blocked": "not_ready",
         }[classification]
         return {

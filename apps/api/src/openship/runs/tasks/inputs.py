@@ -39,6 +39,7 @@ from .models import (
     TaskRunBinding,
     TaskStepAttempt,
 )
+from .v6_contracts import TaskPlanV2
 
 
 def _refused(code: str, message: str) -> HTTPException:
@@ -279,17 +280,23 @@ def require_current_plan_step(
             "task_input_step_unapproved",
             "The current task plan is not validated",
         )
-    try:
-        plan = TaskPlan.model_validate_json(row.plan_json)
-    except ValueError:
-        plan = None
-    if (
-        plan is None
-        or plan.status != "validated"
-        or plan.revision != row.revision
-        or plan.digest != row.digest
-        or step_id not in {step.id for step in plan.steps}
-    ):
+    # The one canonical executable plan: a v6 row carries the ``TaskPlanV2``
+    # bytes the writer stored and the verifier reads, while a row from the
+    # maintained v5 era carries its own ``TaskPlan`` document. Both are read
+    # back here so the current-step check answers either era; the row's own
+    # ``status``/``digest`` were already required to be validated and to match
+    # the task above, so the plan object contributes only its revision and its
+    # step identities here.
+    plan = None
+    for contract in (TaskPlanV2, TaskPlan):
+        try:
+            plan = contract.model_validate_json(row.plan_json)
+        except ValueError:
+            continue
+        break
+    if plan is None or plan.revision != row.revision or step_id not in {
+        step.id for step in plan.steps
+    }:
         raise _refused(
             "task_input_step_unapproved",
             "Task input step is not in the current validated plan",

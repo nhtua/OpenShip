@@ -54,7 +54,7 @@ from .models import (
 )
 from .projections import TaskProgressProjection, TaskStepProgress, read_task_summary
 from .task_context import TaskExecutionContext
-from .v6_contracts import ExecutionConfigV6, TaskPlanV2
+from .v6_contracts import ExecutionConfigV6, TaskPlanV2, canonical_plan_bytes
 from .v6_decisions import TaskDecisionError, consume_repair_cycle_grant
 from .v6_state import TaskCycleError, task_for_run, validate_attempt_cycle
 
@@ -797,10 +797,18 @@ def _save_plan(
     expected_revision: int,
     context: TaskExecutionContext | None = None,
 ) -> TaskProgressProjection:
-    """Persist one validated plan revision, refusing stale or rewritten plans."""
-    if not isinstance(plan, TaskPlan):
+    """Persist one validated plan revision, refusing stale or rewritten plans.
+
+    The canonical v6 document is the single executable plan contract: a
+    :class:`TaskPlanV2` is stored as its canonical bytes and its digest is the
+    SHA-256 of exactly those bytes, so approval, execution and verification
+    share one identity. The v5 branch stays only for inventoried maintained
+    manual callers, never as an agent fallback.
+    """
+    canonical = isinstance(plan, TaskPlanV2)
+    if not isinstance(plan, (TaskPlan, TaskPlanV2)):
         raise TaskStateError("invalid_plan", "a strict task plan is required")
-    if plan.status != "validated":
+    if not canonical and plan.status != "validated":
         raise TaskStateError(
             "plan_not_validated", "only a server-validated plan can be saved"
         )
@@ -811,7 +819,12 @@ def _save_plan(
 
     state = _claim_state(db, claim, context)
     task = state.task
-    digest = plan.digest
+    if canonical:
+        stored = canonical_plan_bytes(plan)
+        digest = _stored_plan_digest(stored.decode("utf-8"))
+    else:
+        stored = None
+        digest = plan.digest
     if context is not None:
         max_steps = context.max_plan_steps
     elif (state.run.graph_version or 1) == 5 and state.run.execution_configuration:
@@ -835,6 +848,7 @@ def _save_plan(
             )
         task_defaults = _default_context(state.run, claim)
         task = TaskRecord(
+            id=(plan.task_id if canonical else None),
             run_id=state.run.id,
             project_id=state.run.project_id,
             conversation_id=state.run.conversation_id,
@@ -872,10 +886,8 @@ def _save_plan(
         )
         if existing is not None:
             existing_plan = _load_plan(existing)
-            existing_digest = (
-                existing_plan.digest
-                if isinstance(existing_plan, TaskPlan)
-                else _stored_plan_digest(existing.plan_json)
+            existing_digest = _stored_plan_digest(existing.plan_json) if canonical else (
+                existing_plan.digest if isinstance(existing_plan, TaskPlan) else _stored_plan_digest(existing.plan_json)
             )
             if existing_digest == digest and (
                 plan.revision == expected_revision + 1
@@ -897,6 +909,7 @@ def _save_plan(
                 "recovery_history_conflict",
                 "a new plan cannot remove steps referenced by recovery history",
             )
+        _invalidate_revision_verdicts(db, task, plan)
 
     db.add(
         TaskPlanRecord(
@@ -904,8 +917,8 @@ def _save_plan(
             run_id=claim.run_id,
             revision=plan.revision,
             digest=digest,
-            status=plan.status,
-            plan_json=plan.model_dump_json(),
+            status="validated",
+            plan_json=(stored.decode("utf-8") if canonical else plan.model_dump_json()),
         )
     )
     task.current_revision = plan.revision
@@ -933,8 +946,8 @@ def _save_plan(
             "steps": [
                 {
                     "id": step.id,
-                    "intent": step.intent,
-                    "depends_on": list(step.depends_on),
+                    "intent": (step.title if canonical else step.intent),
+                    "depends_on": list(step.dependencies if canonical else step.depends_on),
                 }
                 for step in plan.steps
             ],
@@ -942,6 +955,84 @@ def _save_plan(
     )
     db.flush()
     return _commit_projection(db, task)
+
+
+def _invalidate_revision_verdicts(db, task: TaskRecord, plan) -> None:
+    """Drop verdicts a new revision invalidates, keeping unaffected ones.
+
+    A step's durable verdict stays current only when its own definition is
+    byte-identical to the prior revision, every one of its ancestors is too,
+    and the plan-level goal/summary/constraints did not move. A changed step
+    invalidates itself and its descendants; verified outputs a still-current
+    producer owns are retained.
+    """
+    prior = _current_plan(db, task)
+    if prior is None:
+        return
+    prior_plan = _load_plan(prior)
+    if not isinstance(plan, TaskPlanV2) or not isinstance(prior_plan, TaskPlanV2):
+        return
+    plan_level_changed = (
+        plan.goal != prior_plan.goal
+        or plan.summary != prior_plan.summary
+        or plan.constraints != prior_plan.constraints
+    )
+    prior_steps = {step.id: step for step in prior_plan.steps}
+    new_steps = {step.id: step for step in plan.steps}
+
+    def _step_changed(step_id: str) -> bool:
+        if plan_level_changed:
+            return True
+        new = new_steps.get(step_id)
+        old = prior_steps.get(step_id)
+        if new is None or old is None:
+            return True
+        return canonical_plan_bytes(new) != canonical_plan_bytes(old)
+
+    def _ancestor_changed(step_id: str) -> bool:
+        step = new_steps.get(step_id)
+        if step is None:
+            return True
+        return any(_step_changed(dep) or _ancestor_changed(dep) for dep in step.dependencies)
+
+    verified = [s for s in _json(task.verified_steps_json, []) if isinstance(s, str) and s in new_steps]
+    kept = [
+        s
+        for s in verified
+        if not _step_changed(s) and not _ancestor_changed(s)
+    ]
+    task.verified_steps_json = json.dumps(kept)
+
+    # A verified output stays only while the step that produced it stays current.
+    kept_set = set(kept)
+    outputs = _json(task.verified_outputs_json, [])
+    if isinstance(outputs, list):
+        survivors = []
+        for entry in outputs:
+            owner = entry.get("owner_step_id") if isinstance(entry, dict) else None
+            if owner is None and isinstance(entry, dict) and entry.get("id"):
+                owner = _producing_step(db, task, entry["id"])
+            if owner is None or owner in kept_set:
+                survivors.append(entry)
+        task.verified_outputs_json = json.dumps(survivors)
+
+
+def _producing_step(db, task: TaskRecord, artifact_id) -> str | None:
+    """The step whose committed attempt published this verified output."""
+    if isinstance(artifact_id, str):
+        artifact_id = uuid.UUID(artifact_id)
+    row = db.get(Artifact, artifact_id)
+    if row is None:
+        return None
+    operation = db.get(ToolOperation, row.originating_operation_id) if row.originating_operation_id else None
+    if operation is None:
+        return None
+    attempt = (
+        db.query(TaskStepAttempt)
+        .filter_by(task_id=task.id, operation_id=operation.id)
+        .one_or_none()
+    )
+    return attempt.step_id if attempt is not None else None
 
 
 def save_plan(

@@ -24,7 +24,9 @@ from pydantic import ValidationError
 from typing_extensions import TypedDict
 
 from ..providers.errors import ProviderError
+from .nodes.execution import build_nodes as build_execution_nodes
 from .nodes.interpretation import build_nodes as build_interpretation_nodes
+from .nodes.planning import build_nodes as build_planning_nodes
 from .nodes.publication import build_nodes as build_publication_nodes
 from .sessions.context import build_session_context
 from .sessions.eligibility import STATE_VERSION
@@ -54,6 +56,9 @@ class ConversationGraphState(TypedDict, total=False):
     refusal_code: str | None
     error: str | None
     draft: Any
+    task_id: str | None
+    plan: dict[str, Any] | None
+    task_cursor: dict[str, Any] | None
     cursor: dict[str, Any] | None
     usage: dict[str, Any] | None
     published_entry_id: str
@@ -188,6 +193,9 @@ def build_conversation_graph(
                 refusal_code=None,
                 assistant_response="",
                 usage=None,
+                task_id=None,
+                plan=None,
+                task_cursor=None,
                 active_run_id=str(runtime.run_id),
                 model_binding=runtime.model_binding,
             )
@@ -225,6 +233,8 @@ def build_conversation_graph(
             return "refusal"
         if stage == "not_ready":
             return "not_ready"
+        if stage == "task":
+            return "plan"
         return "answer"
 
     def after_answer(state: ConversationGraphState) -> str:
@@ -339,9 +349,36 @@ def build_conversation_graph(
 
     interpretation_nodes = build_interpretation_nodes(runtime_factory=runtime_factory)
     publication_nodes = build_publication_nodes(runtime_factory=runtime_factory)
+    planning_nodes = build_planning_nodes(runtime_factory=runtime_factory)
+    execution_nodes = build_execution_nodes(runtime_factory=runtime_factory)
     refuse = interpretation_nodes["refusal"]
     not_ready = interpretation_nodes["not_ready"]
     publish = publication_nodes["publish"]
+    draft_plan = planning_nodes["draft_plan"]
+    publish_plan = planning_nodes["publish_plan"]
+    task_step = execution_nodes["task_step"]
+    dispatch = execution_nodes["dispatch"]
+    verify = execution_nodes["verify"]
+    finish_task = execution_nodes["finish_task"]
+
+    def after_draft(state: ConversationGraphState) -> str:
+        return "refusal" if (state.get("cursor") or {}).get("stage") == "refusal" else "publish_plan"
+
+    def after_step(state: ConversationGraphState) -> str:
+        stage = (state.get("cursor") or {}).get("stage")
+        if stage == "dispatch":
+            return "dispatch"
+        if stage == "finish_task":
+            return "finish_task"
+        return "not_ready"
+
+    def after_verify(state: ConversationGraphState) -> str:
+        stage = (state.get("cursor") or {}).get("stage")
+        if stage == "task_step":
+            return "task_step"
+        if stage == "finish_task":
+            return "finish_task"
+        return "not_ready"
 
     builder = StateGraph(ConversationGraphState)
     builder.add_node("entry_reconcile", entry_reconcile)
@@ -350,6 +387,12 @@ def build_conversation_graph(
     builder.add_node("wait", wait)
     builder.add_node("refusal", refuse)
     builder.add_node("not_ready", not_ready)
+    builder.add_node("draft_plan", draft_plan)
+    builder.add_node("publish_plan", publish_plan)
+    builder.add_node("task_step", task_step)
+    builder.add_node("dispatch", dispatch)
+    builder.add_node("verify", verify)
+    builder.add_node("finish_task", finish_task)
     builder.add_node("publish", publish)
     builder.set_entry_point("entry_reconcile")
     builder.add_edge("entry_reconcile", "interpret")
@@ -361,13 +404,32 @@ def build_conversation_graph(
             "wait": "wait",
             "refusal": "refusal",
             "not_ready": "not_ready",
+            "plan": "draft_plan",
         },
     )
     builder.add_conditional_edges(
         "answer", after_answer, {"publish": "publish", "end": END}
     )
+    builder.add_conditional_edges(
+        "draft_plan",
+        after_draft,
+        {"publish_plan": "publish_plan", "refusal": "refusal"},
+    )
+    builder.add_edge("publish_plan", "task_step")
+    builder.add_conditional_edges(
+        "task_step",
+        after_step,
+        {"dispatch": "dispatch", "finish_task": "finish_task", "not_ready": "not_ready"},
+    )
+    builder.add_edge("dispatch", "verify")
+    builder.add_conditional_edges(
+        "verify",
+        after_verify,
+        {"task_step": "task_step", "finish_task": "finish_task", "not_ready": "not_ready"},
+    )
     builder.add_edge("wait", "answer")
     builder.add_edge("refusal", "publish")
     builder.add_edge("not_ready", "publish")
+    builder.add_edge("finish_task", "publish")
     builder.add_edge("publish", END)
     return builder.compile(checkpointer=checkpointer)

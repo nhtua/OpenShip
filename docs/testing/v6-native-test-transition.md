@@ -416,12 +416,62 @@ Per-node re-pins inside those families (the retained safety assertion named):
   045 then head with grant/decision columns, uniqueness indexes and CHECK
   constraints exactly as pinned.
 
+### Task 2 addendum (the canonical executable plan contract)
+
+Task 2 replaces the split executable plan contract with one canonical
+`TaskPlanV2` the planner writes and the verifier reads back, wires the real
+planning → execution → verification slice into the one graph, and closes the
+R10 pinned-episode admission gap. The map receives an entry for every
+affected node ID before the change lands.
+
+| module | nodes | credential-free | classification | owner |
+| --- | --- | --- | --- | --- |
+| `tests/test_v6_native_plan.py` | 10 | 10 | new (canonical draft/writer/verifier identity, draft refusals, revision invalidation) | Task 2 |
+| `tests/test_v6_native_plan_verification.py` | 7 | 7 | new (verifier reads the canonical bytes; criterion families preserved) | Task 2 |
+| `tests/test_v6_native_tasks.py` | 1 | 1 | new (stage catalog over real admitted records, same prompt tokens) | Task 2 |
+| `tests/test_session_admission.py` | 33 | 33 | rewrite-current (one new pinned-episode node; amends the Task 1 row above - ordinary defaults stay pinned unchanged) | Task 2 (R10 admission gap) |
+| `tests/test_v6_native_connected.py` | 14 | 14 | rewrite-current (one new G1a node; one retirement named below) | Task 2 |
+| `tests/test_conversation_graph.py` | 11 | 11 | rewrite-current (one node re-pinned; amends the Task 1 row above) | Task 2 (task turn enters the planning stage) |
+| `tests/test_v6_native_graph.py` | 6 | 6 | rewrite-current (three nodes re-pinned to the graph's current topology; amends no Task 1 row - the module keeps its Task 1 credential-free classification) | Task 2 (the planning/execution/verification stage vocabulary lands in the one graph) |
+| `tests/integration/test_v6_composed_worker_postgres.py` | 1 | 0 | rewrite-current (fixture/runtime reads the current contract; the production-worker door and every original assertion stay; amends the PG-identity retain row below) | Task 2 (the preserved `plan_invalid` leg now passes through product integration) |
+
+Per-node re-pins inside those families (the retained safety assertion named):
+
+- `tests/test_conversation_graph.py::test_v6_task_turn_uses_runtime_task_lifecycle`
+  - node ID RETAINED, **rewrite-current**, owner Task 2. Replacement: the same
+    node ID asserting a task-classified turn enters the runtime's own planning
+    stage. Retained safety assertions: zero bridge task-turn calls (`task_calls
+    == []`) and zero answer-stage model requests (`clients.requests == []`) -
+    the bridge stays gone and the answer stage is never the task path. Replaced
+    pin (Task 1 transitional): the truthful `not_ready` end, which the current
+    contract supersedes once planning lands; the executed lifecycle through the
+    real worker is `tests/test_v6_native_connected.py::test_real_planner_to_verified_end_without_seeded_rows`'s
+    claim, observed green before this re-pin landed.
+- `tests/test_session_admission.py::test_pinned_episode_is_admitted_before_claim_without_run_rewrite`
+  (new) and the ordinary-default pins: the pinned-episode scenario resolves its
+  exact 8/16/16/16 ceilings, 4000/48000 tokens and 1800 seconds through the
+  maintained pre-claim admission under a lane-owned operator/profile snapshot,
+  with no post-admission `Run` widening and no replaced authority function;
+  every ordinary-default node keeps its Task 1 pin byte for byte.
+- `tests/test_v6_native_graph.py::test_one_graph_holds_the_whole_stage_vocabulary`,
+  `tests/test_v6_native_graph.py::test_interpretation_routes_every_stage_once`
+  and `tests/test_v6_native_graph.py::test_nothing_behind_the_graph_builds_a_second_engine`
+  (node IDs RETAINED, **rewrite-current**, owner Task 2). Replacement: the same
+  node IDs asserting the graph's current 13-node vocabulary, its `plan` route
+  into `draft_plan` and the static edges of the planning/execution chain.
+  Retained safety assertions: the module still reads the ONE compiled graph,
+  the bridge-symbol scan over the composing modules stays empty (`_bridge_symbols()
+  == []`) and exactly one `StateGraph` is built - the second execution engine
+  stays gone. Replaced pin: the 7-node pre-planning vocabulary, which the current
+  contract supersedes once the planning stage lands.
+
 ### PG identity modules (retain)
 
 The seven `PG7` modules keep their identity; the `plan_invalid` failure stays
 until Task 2 makes the real composed path pass. Never `xfail`, deselect,
 replace or retire: `tests/integration/test_v6_composed_worker_postgres.py::test_v6_inbox_admission_pins_worker_execution`
-is the real composed-worker `plan_invalid` regression.
+is the real composed-worker `plan_invalid` regression. Task 2 keeps that node
+ID and makes it pass through product integration (see the addendum row above).
 
 | module | nodes | credential-free | classification | owner |
 | --- | --- | --- | --- | --- |
@@ -449,13 +499,29 @@ the module as runnable.
 
 ### Retirements
 
-None. This plan retires no node ID: every current safety test is kept, and
-the gate ruling forbids skipping, deselecting or replacing a connected case
-until its owner lands. Should a later task need to retire a
-compatibility-only test, it must add an entry here first naming: the old
-node ID, the replacement node ID, the owning task, and the safety assertion
-the replacement keeps. A retirement without a reviewed entry is not allowed,
-and the composed-worker `plan_invalid` regression above is never retired.
+One retirement, landed by Task 2 under the rule stated here (the entry was
+added in the same change as the removal):
+
+- old node ID `tests/test_v6_native_connected.py::test_task_path_is_explicitly_not_ready_without_dispatch`
+  → replacement node ID `tests/test_v6_native_connected.py::test_real_planner_to_verified_end_without_seeded_rows`
+  (observed green before the removal), owner Task 2. The retired node was
+  Task 1's transitional compatibility case: it pinned that a task-classified
+  turn ends at the truthful `not_ready` refusal with zero task/plan/attempt/
+  operation/input-binding rows and zero live model calls. The replacement
+  keeps the safety that still matters under the current contract - the same
+  admitted turn now produces product-created task, plan, attempt, operation
+  and verdict rows (nothing seeded), the stored plan is the canonical
+  `TaskPlanV2` bytes the verifier reads back, the staged input digest is the
+  uploaded CSV's own, and the verified mean is the independently parsed 35.0
+  - and it keeps the zero-live-factory-call pin (`journey.live_factory_calls
+  == []`). The `not_ready` end itself stays pinned for the classifications
+  that still stop there (`clarification`/`blocked`) by the interpretation
+  routing and the graph unit family above.
+
+No other node ID is retired: every current safety test is kept, and the gate
+ruling forbids skipping, deselecting or replacing a connected case until its
+owner lands. A retirement without a reviewed entry is not allowed, and the
+composed-worker `plan_invalid` regression above is never retired.
 
 ### Excluded from lane discovery by contract
 

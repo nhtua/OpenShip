@@ -1,424 +1,225 @@
-"""Composed v6 worker lifecycle on a test-owned schema inside ``openship_test``."""
+"""Composed v6 worker lifecycle on a test-owned schema inside ``openship_test``.
+
+The one composed-worker case the plan keeps (the preserved ``plan_invalid``
+regression's node ID, never retired): the admitted v6 session plans, executes
+and verifies through the PRODUCTION worker on the authorized PostgreSQL lane,
+with no saver injected - the worker builds its own :class:`GuardedPostgresSaver`
+on its own connection to the one owned schema, so application ledger and
+checkpoint guard share the same database.
+
+Everything enters through the application's own doors: auth, the server's
+conversation-creation door, the artifact upload door, real inbox admission,
+the maintained queue claim and ``Worker.process_job``. No task, plan, attempt,
+operation or verdict row is seeded anywhere; the product writes them, and the
+stored plan is the canonical :class:`TaskPlanV2` bytes the verifier reads back
+- the historical ``plan_invalid`` refusal is what the older split contract
+produced here, and this case now answers with the unified one. The only
+replaced edges are external: the model SDK transport (pre-generated static
+script) and the sandbox transport (the maintained synthetic replay), exactly
+as in the credential-free G1a half.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import uuid
-from datetime import UTC, datetime
 
-import httpx
 import pytest
 
-from src.openship.artifacts.filesystem import LocalArtifactStore
-from src.openship.auth.models import User
-from src.openship.chat.models import Conversation
 from src.openship.config import settings
-from src.openship.events.service import append_event
-from src.openship.execution.models import ToolOperation
-from src.openship.messaging.models import MessageTransportState
-from src.openship.providers.registry import _adapter_factories
-from src.openship.runs.inbox.admission import submit_message
-from src.openship.runs.inbox.contracts import MessageAdmissionRequest
-from src.openship.runs.inbox.promotion import promote_next_message
-from src.openship.runs.models import Event, Outbox, Run, RunJob
-from src.openship.runs.queue import claim_run
-from src.openship.runs.sessions.models import ConversationSession
-from src.openship.runs.task_graph import _committed_steps, _pending_step
-from src.openship.runs.tasks.contracts import TaskAssessment, TaskDecisionCommand
-from src.openship.runs.tasks.decisions import apply_decision
-from src.openship.runs.tasks.models import TaskDecisionRecord, TaskRecord
-from src.openship.runs.tasks.state import read_plan, read_progress
-from src.openship.runs.tasks.task_context import TaskExecutionContext
-from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
-from src.openship.runs.tasks.verification import verify_step
-from src.openship.runs.worker import Worker
-from src.openship.workspace.models import Project
+from src.openship.runs.task_graph import build_task_graph
+from src.openship.runs.tasks.models import (
+    TaskPlanRecord,
+    TaskRecord,
+    TaskStepAttempt,
+)
+from src.openship.runs.tasks.v6_contracts import TaskPlanV2
 from tests.conftest import configure_profiles, profile_spec
+from tests.fixtures.planning_v2.native_journey import NativeJourney
 from tests.fixtures.planning_v2.pg_scope import (
     PG_LANE_SELECTOR,
     open_pg_scope,
     require_lane,
 )
-from tests.providers.conftest import (
-    make_adapter,
-    provider_stream,
-    sdk_tool_chunk,
-)
+
+#: Maintained fixture-reuse surface: ``tests/test_task8_end_to_end.py`` imports
+#: these profile doors from this module, so the names stay exported even though
+#: this case's own journey now configures profiles through the native-journey
+#: fixture.
+__all__ = [
+    "configure_profiles",
+    "profile_spec",
+    "test_v6_inbox_admission_pins_worker_execution",
+    "v6_pg",
+]
 
 pytestmark = pytest.mark.postgres
 
+
 @pytest.fixture
 def v6_pg(tmp_path, monkeypatch):
-    """One owned schema in ``openship_test``; the factory is scope-owned."""
+    """One owned schema holding the application AND the guarded saver."""
     if not require_lane(os.environ, PG_LANE_SELECTOR):
         pytest.skip("the PostgreSQL planning-v2 lane is not selected")
     with open_pg_scope(os.environ.get("TEST_POSTGRES_URL", ""), workdir=tmp_path) as scope:
         monkeypatch.setattr(settings, "database_url", scope.sql_url)
-        yield scope.sessions
+        #: The application's doors resolve their session factory at call time,
+        #: so the whole journey - auth, creation, admission, snapshot - lands
+        #: in the one owned schema.
+        monkeypatch.setattr("src.openship.database.session.SessionLocal", scope.sessions)
+        monkeypatch.setattr("src.openship.runs.routes.SessionLocal", scope.sessions)
+        monkeypatch.setattr("src.openship.events.fanout.SessionLocal", scope.sessions)
+        yield scope
 
 
-def test_v6_inbox_admission_pins_worker_execution(v6_pg, monkeypatch, tmp_path):
-    """The admitted v6 session plans and parks through the production worker."""
-    monkeypatch.setattr(settings, "planning_v2_enabled", True)
-    monkeypatch.setattr(settings, "agentic_tasks_enabled", True)
-    monkeypatch.setattr(settings, "tool_enabled_ids", "brave_web_search")
-    monkeypatch.setattr(settings, "agentic_task_profile_ids", "primary-fixture")
-    monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 8)
-    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "synthetic-search-provider-key")
-    artifact_root = tmp_path / "artifacts"
-    artifact_root.mkdir()
-    storage_id = uuid.uuid4()
-    LocalArtifactStore(artifact_root, storage_id).initialize()
-    monkeypatch.setattr(settings, "artifact_root", artifact_root)
-    monkeypatch.setattr(settings, "artifact_storage_id", storage_id)
-    profile = profile_spec("primary-fixture")
-    profile["capabilities"]["tool_calls"] = True
-    profile["limits"] = {"max_attempts": 12}
-    configure_profiles(monkeypatch, [profile], "primary-fixture")
+def test_v6_inbox_admission_pins_worker_execution(
+    v6_pg, client, authorized_client, monkeypatch, tmp_path
+):
+    """The admitted v6 session plans, executes and verifies through the real worker."""
+    scope = v6_pg
+    wages = (
+        "city,wage\n"
+        "Alder,10\n"
+        "Birch,20\n"
+        "Cedar,30\n"
+        "Dogwood,40\n"
+        "Elm,50\n"
+        "Fir,60\n"
+    )
+    #: The bridge stays gone on this lane too: a nested task-graph build is a
+    #: regression, counted here through the maintained door.
+    nested_graphs: list[str] = []
+    maintained_build = build_task_graph
 
-    assessment = {
-        "classification": "task",
-        "explanation": "A bounded search can answer this request.",
-        "evidence_refs": [],
-        "missing_information": [],
-        "failure": "none",
-        "step_id": None,
-        "unknowns": [],
-        "risks": [],
-        "recommended_recovery_action": None,
-    }
-    plan_answer = {
-        "assessment": assessment,
-        "plan": {
-            "intent": "Find and summarize a source.",
-            "constraints": [],
-            "steps": [
-                {
-                    "id": "search",
-                    "intent": "Find a relevant source.",
-                    "depends_on": [],
-                    "capability": "brave_web_search",
-                    "profile_id": None,
-                    "expected_outputs": [],
-                    "completion_checks": ["A source result is committed."],
-                }
-            ],
-        },
-    }
-
-    model_calls = []
-
-    class SyntheticModelTransport:
-        async def create(self, **kwargs):
-            choices = kwargs.get("tool_choice")
-            prompt = kwargs["messages"][-1]["content"]
-            model_calls.append(
-                (
-                    choices,
-                    tuple(tool["function"]["name"] for tool in kwargs.get("tools", ())),
-                )
-            )
-            if kwargs.get("tools"):
-                chunks = [
-                    sdk_tool_chunk(
-                        fragments=[
-                            {
-                                "index": 0,
-                                "id": "search-call-1",
-                                "type": "function",
-                                "name": "brave_web_search",
-                                "arguments": json.dumps(
-                                    {
-                                        "query": "bounded worker session lifecycle",
-                                        "max_results": 1,
-                                    }
-                                ),
-                            }
-                        ],
-                        finish_reason="tool_calls",
-                    )
-                ]
-            elif "Stage: assessment_and_plan." in prompt:
-                chunks = provider_stream("openai", text=(json.dumps(plan_answer),))
-            elif "Stage: assessment." in prompt:
-                chunks = provider_stream(
-                    "openai",
-                    text=(json.dumps({"assessment": assessment}),),
-                )
-            else:
-                chunks = provider_stream(
-                    "openai",
-                    text=("A relevant source was found and verified.",),
-                )
-
-            class Stream:
-                def __init__(self, items):
-                    self.items = iter(items)
-
-                def __aiter__(self):
-                    return self
-
-                async def __anext__(self):
-                    try:
-                        return next(self.items)
-                    except StopIteration:
-                        raise StopAsyncIteration from None
-
-                async def aclose(self):
-                    return None
-
-            return Stream(chunks)
-
-    def adapter_factory(_profile):
-        return make_adapter("openai", SyntheticModelTransport())
-
-    monkeypatch.setitem(_adapter_factories, "openai", adapter_factory)
-
-    search_requests = []
-
-    class SyntheticSearchTransport(httpx.AsyncBaseTransport):
-        def __init__(self, _endpoint):
-            pass
-
-        async def handle_async_request(self, request):
-            search_requests.append(str(request.url))
-
-            class JsonBody(httpx.AsyncByteStream):
-                async def __aiter__(self):
-                    yield json.dumps(
-                        {
-                            "web": {
-                                "results": [
-                                    {
-                                        "title": "Lifecycle reference",
-                                        "url": "https://example.test/lifecycle",
-                                        "description": "A synthetic committed search result.",
-                                    }
-                                ]
-                            }
-                        }
-                    ).encode()
-
-                async def aclose(self):
-                    return None
-
-            return httpx.Response(
-                200,
-                headers={"content-type": "application/json"},
-                stream=JsonBody(),
-                request=request,
-            )
+    def counting_build_task_graph(*args, **kwargs):
+        nested_graphs.append("nested")
+        return maintained_build(*args, **kwargs)
 
     monkeypatch.setattr(
-        "src.openship.tools.search.http.PinnedHttpTransport",
-        SyntheticSearchTransport,
+        "src.openship.runs.task_graph.build_task_graph", counting_build_task_graph
     )
 
-    with v6_pg() as db:
-        suffix = uuid.uuid4().hex
-        user = User(
-            username=f"v6_worker_{suffix}",
-            email=f"v6_worker_{suffix}@example.test",
-            password_hash="test-only",
-        )
-        db.add(user)
-        db.flush()
-        project = Project(owner_user_id=user.id, name="v6 worker integration")
-        db.add(project)
-        db.flush()
-        conversation = Conversation(
-            user_id=user.id, project_id=project.id, title="v6 worker integration"
-        )
-        db.add(conversation)
-        db.flush()
-        append_event(
-            db,
-            conversation.id,
-            None,
-            "conversation.created",
-            {"schema_version": 1},
-            actor_id=user.id,
-        )
-        admission = submit_message(
-            db,
-            user_id=user.id,
-            conversation_id=conversation.id,
-            request=MessageAdmissionRequest(
-                content="Find and summarize a source.",
-                client_request_id=str(uuid.uuid4()),
-                enable_tools=True,
-                provider_profile_id="primary-fixture",
-            ),
-        )
-        db.flush()
-        run = (
-            db.get(Run, admission.run_id)
-            if admission.run_id is not None
-            else promote_next_message(db, conversation_id=conversation.id)
-        )
-        assert run is not None, admission
-        execution = ExecutionConfigV6.model_validate_json(
-            run.execution_configuration or ""
-        )
-        assert execution.graph_version == 6
-        assert any(
-            ref.id == "brave_web_search" for ref in execution.allowed_capabilities
-        )
-        run_id = run.id
-        session_id = execution.session_id
-        db.commit()
-        command = (
-            db.query(Outbox)
-            .filter_by(run_id=run_id, destination="command", type="run.execute")
+    journey = NativeJourney(
+        monkeypatch,
+        client,
+        authorized_client,
+        tmp_path,
+        scenario="native-wages",
+        tools=True,
+        session_factory=scope.sessions,
+        #: No saver injected: the production worker builds the guarded saver.
+        checkpointer=None,
+    )
+    journey.enable_sandbox(outputs={"result": b'{"mean": 35.0}'})
+    conversation_id = journey.create_conversation(title="Composed worker")
+    artifact_id = journey.upload_csv("wages.csv", wages)
+    journey.set_agent_mode("auto")
+
+    before = journey.ledger()
+    assert (
+        before["tasks"]
+        == before["plans"]
+        == before["step_attempts"]
+        == before["operations"]
+        == 0
+    ), "the composed path seeds no task, plan, attempt or operation row"
+
+    assert journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    assert journey.drain() == [True], "the production worker processed the one queued command"
+
+    ledger = journey.ledger()
+    assert ledger["tasks"] == 1
+    assert ledger["plans"] == 1
+    assert ledger["step_attempts"] == 1
+    assert ledger["operations"] == 1
+
+    from src.openship.artifacts.models import Artifact
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.models import Run
+    from src.openship.runs.sessions.models import ConversationSession
+
+    with scope.sessions() as db:
+        task = (
+            db.query(TaskRecord)
+            .filter_by(conversation_id=uuid.UUID(conversation_id))
             .one()
         )
-        transport = db.query(MessageTransportState).filter_by(id=1).one()
-        transport.active = True
-        transport.execution_open = True
-        db.flush()
-        decision = claim_run(
-            db,
-            run_id=run_id,
-            generation=command.dispatch_generation,
-            epoch=transport.transport_epoch,
-            worker_id="v6-lifecycle-worker",
-            lease_seconds=120,
+        row = (
+            db.query(TaskPlanRecord)
+            .filter_by(task_id=task.id, revision=task.current_revision)
+            .one()
         )
-        claim = decision.claim
-        assert decision.kind == "claimed" and claim is not None, decision
-        db.refresh(run)
-        session_row = db.get(ConversationSession, session_id)
-        assert (
-            run.status,
-            run.fence,
-            session_row.owner_run_id,
-            session_row.owner_fence,
-        ) == ("running", claim.fence, run_id, claim.fence)
-
-    worker = Worker(worker_id=claim.worker_id, session_factory=v6_pg)
-    try:
-        assert worker.process_job(claim)
-    finally:
-        worker.close()
-
-    with v6_pg() as waiting_session:
-        waiting = waiting_session.get(Run, run_id)
-        assert waiting.status == "waiting_plan"
-        task = waiting_session.query(TaskRecord).filter_by(run_id=run_id).one()
-        waiting_context = TaskExecutionContext.from_admitted(
-            run_id=run_id,
-            execution=execution,
-            task_id=task.id,
-            plan_revision=task.current_revision,
-            plan_digest=task.digest,
+        attempt = db.query(TaskStepAttempt).filter_by(task_id=task.id).one()
+        operation = (
+            db.query(ToolOperation)
+            .filter_by(run_id=task.run_id, status="succeeded")
+            .one()
         )
-        waiting_plan = read_plan(waiting_session, context=waiting_context)
-        waiting_projection = read_progress(waiting_session, context=waiting_context)
-        assert waiting_projection.pending_decision is not None
-        assert _pending_step(
-            waiting_plan,
-            {},
-            waiting_projection,
-            _committed_steps(waiting_projection),
-        ) == (0, "search")
-
-    with v6_pg() as db:
-        task = db.query(TaskRecord).filter_by(run_id=run_id).one()
-        request = (
-            db.query(TaskDecisionRecord).filter_by(task_id=task.id, state="open").one()
-        )
-        apply_decision(
-            db,
-            principal_id=claim.user_id,
-            run_id=run_id,
-            command=TaskDecisionCommand(
-                client_request_id=uuid.uuid4(),
-                request_id=request.request_id,
-                plan_revision=request.plan_revision,
-                expected_digest=request.expected_digest,
-                action="confirm",
-            ),
-            now=datetime.now(UTC),
-        )
-        db.commit()
-        job = db.query(RunJob).filter_by(run_id=run_id).one()
-        command = (
-            db.query(Outbox)
-            .filter_by(
-                run_id=run_id,
-                destination="command",
-                type="run.execute",
-                dispatch_generation=job.dispatch_generation,
+        uploaded = db.get(Artifact, uuid.UUID(artifact_id))
+        published = (
+            db.query(Artifact)
+            .filter(
+                Artifact.originating_operation_id == operation.id,
+                Artifact.display_name == "result",
             )
             .one()
         )
-        transport = db.query(MessageTransportState).filter_by(id=1).one()
-        next_claim = claim_run(
-            db,
-            run_id=run_id,
-            generation=command.dispatch_generation,
-            epoch=transport.transport_epoch,
-            worker_id="v6-lifecycle-worker",
-            lease_seconds=120,
-        )
-        assert next_claim.kind == "claimed" and next_claim.claim is not None
+        origin = db.get(Run, task.run_id)
+        sessions = db.query(ConversationSession).filter_by(
+            conversation_id=uuid.UUID(conversation_id)
+        ).all()
 
-    worker = Worker(worker_id=next_claim.claim.worker_id, session_factory=v6_pg)
-    try:
-        assert worker.process_job(next_claim.claim), model_calls
-    finally:
-        worker.close()
+    # The admission pinned the v6 execution the worker must honor.
+    from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
 
-    with v6_pg() as fresh:
-        completed = fresh.get(Run, run_id)
-        assert completed.status == "completed", completed.error_code
-        assert any("brave_web_search" in tools for _, tools in model_calls)
-        assert len(search_requests) == 1
-        task = fresh.query(TaskRecord).filter_by(run_id=run_id).one()
-        context = TaskExecutionContext.from_admitted(
-            run_id=run_id,
-            execution=execution,
-            task_id=task.id,
-            plan_revision=task.current_revision,
-            plan_digest=task.digest,
-        )
-        plan = read_plan(fresh, context=context)
-        projection = read_progress(fresh, context=context)
-        assert plan == waiting_plan
-        assert plan is not None and plan.intent == "Find and summarize a source."
-        assert projection.pending_decision is None
-        assert projection.verified_steps == ("search",), (
-            projection.model_dump(),
-            model_calls,
-        )
-        assert projection.attempts
-        assert projection.attempts[0].status == "succeeded"
-        assert projection.attempts[0].step_id == "search"
-        operation = (
-            fresh.query(ToolOperation)
-            .filter_by(run_id=run_id, status="succeeded")
-            .one()
-        )
-        assert json.loads(operation.result_json)["items"][0]["title"] == (
-            "Lifecycle reference"
-        )
-        verdict = verify_step(
-            fresh,
-            run_id=run_id,
-            step_id="search",
-            assessment=TaskAssessment(
-                classification="task",
-                explanation="The search result was committed and is readable.",
-            ),
-            context=context,
-        )
-        assert verdict.passed is True
-        assert verdict.evidence_refs
-        recorded = (
-            fresh.query(Event)
-            .filter_by(run_id=run_id, type="task.verification_recorded")
-            .one()
-        )
-        assert json.loads(recorded.payload)["passed"] is True
-        assert session_id == execution.session_id
+    pinned = ExecutionConfigV6.model_validate_json(origin.execution_configuration or "")
+    assert pinned.graph_version == 6
+    assert any(ref.id == "python_execute" for ref in pinned.allowed_capabilities)
+    assert len(sessions) == 1, "one session owns the whole composed journey"
+    session_row = sessions[0]
+    assert session_row.graph_version == 6 and session_row.state_version == 2
+    assert origin.graph_version == 6
+
+    # The product-created ledger: a completed task whose verdict landed.
+    assert task.status == "completed"
+    assert json.loads(task.verified_steps_json) == ["compute"]
+    assert attempt.step_id == "compute" and attempt.status == "succeeded"
+
+    # The stored plan is the canonical document the verifier read back: the
+    # historical ``plan_invalid`` refusal (a stored row that is not a valid
+    # v6 plan) cannot answer this revision, and the row's digest is the
+    # stored bytes' own.
+    plan = TaskPlanV2.model_validate_json(row.plan_json)
+    assert plan.schema_version == 2
+    assert plan.revision == row.revision == task.current_revision
+    assert row.digest == hashlib.sha256(row.plan_json.encode("utf-8")).hexdigest()
+    assert [step.id for step in plan.steps] == ["compute"]
+    step = plan.steps[0]
+    assert step.capability is not None and step.capability.id == "python_execute"
+    assert len(step.completion_criteria) == 1
+    criterion = step.completion_criteria[0]
+    assert criterion.required and criterion.kind == "numeric_value"
+    assert criterion.csv_operation == "mean" and criterion.csv_column == "wage"
+
+    # The staged input the operation pinned is the uploaded CSV's own bytes.
+    assert uploaded is not None
+    assert uploaded.sha256 == hashlib.sha256(wages.encode()).hexdigest()
+    pinned = json.loads(operation.input_artifact_refs)
+    staged_sha = {}
+    for item in pinned:
+        if not isinstance(item, dict):
+            continue
+        artifact = item.get("artifact", item)
+        if isinstance(artifact, dict) and artifact.get("id") is not None:
+            staged_sha[str(artifact["id"])] = artifact.get("sha256")
+    assert staged_sha.get(str(uploaded.id)) == uploaded.sha256
+
+    # The verified mean is the CSV's own mean, read from the published bytes.
+    published_bytes = (journey.store.root / published.relative_storage_key).read_bytes()
+    assert json.loads(published_bytes) == {"mean": 35.0}
+
+    # Nothing fell back anywhere: no live provider, no nested task graph.
+    assert journey.live_factory_calls == []
+    assert nested_graphs == []

@@ -940,3 +940,91 @@ def test_manual_outcome_is_imported_once_under_owner():
         assert first.id == replay.id
         assert first.session_id == owner.session_id
         db.commit()
+
+
+def test_pinned_episode_is_admitted_before_claim_without_run_rewrite(monkeypatch):
+    """The pinned ceilings land pre-claim; the queued Run carries no rewrite.
+
+    The lane configures only validated operator inputs: a profile snapshot that
+    admits the pinned ceilings and the inbox request's own scenario marker.
+    No admission function is replaced and no already-created Run is widened.
+    """
+    import json
+
+    from src.openship.config import Settings
+    from src.openship.providers.registry import load_profiles
+    from src.openship.runs import service
+    from src.openship.runs.inbox.models import ConversationInboxEntry
+    from src.openship.runs.sessions.admission import admit_session_input
+    from src.openship.runs.tasks.contracts import TaskLimits
+    from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+    from tests.conftest import TestSessionLocal, profile_spec
+
+    profile = profile_spec("admission_pinned")
+    profile["capabilities"]["tool_calls"] = True
+    profile["limits"] = {
+        "max_attempts": 16,
+        "max_output_tokens": 4_000,
+        "run_timeout_seconds": 1_800,
+    }
+    selected_model = load_profiles(
+        Settings(
+            _env_file=None,
+            model_profiles_json=json.dumps([profile]),
+            model_default_profile_id="admission_pinned",
+        )
+    ).pin_selection(None)
+    monkeypatch.setattr(service, "_resolve_task_selection", lambda *_args: selected_model)
+
+    with TestSessionLocal() as db:
+        user, _, conversation, prior_run, _, _session = _v6_identity(db)
+        prior_run.status = "completed"
+        message = Message(
+            conversation_id=conversation.id, role="user", content="Pinned episode."
+        )
+        db.add(message)
+        db.flush()
+        db.add(
+            ConversationInboxEntry(
+                conversation_id=conversation.id,
+                message_id=message.id,
+                client_request_id=f"pinned-{uuid.uuid4()}",
+                request_digest="b" * 64,
+                sequence=1,
+                disposition="queued",
+                status="queued",
+                request_json=json.dumps(
+                    {
+                        "enable_tools": True,
+                        "agent_mode": "auto",
+                        "artifact_ids": [],
+                        "connector_selections": {},
+                        "scenario": "pinned-episode",
+                    }
+                ),
+            )
+        )
+        db.commit()
+
+        run = admit_session_input(
+            db,
+            user_id=user.id,
+            conversation_id=conversation.id,
+            message_id=message.id,
+            through_sequence=1,
+        )
+        db.commit()
+        assert run.status == "queued"
+        execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
+        assert execution.episode_limits.max_plan_steps == 8
+        assert execution.episode_limits.max_tool_calls == 16
+        assert execution.episode_limits.max_model_turns == 16
+        assert execution.episode_limits.max_generation_attempts == 16
+        assert execution.loop_limits.max_output_tokens_per_request == 4_000
+        assert execution.loop_limits.max_total_output_tokens == 48_000
+        assert execution.loop_limits.deadline_seconds == 1_800
+        # No post-admission Run widening: the pinned snapshot is the Run's own
+        # bytes, and the ordinary defaults stay the maintained ones.
+        assert run.execution_configuration == execution.model_dump_json()
+        assert TaskLimits().max_model_turns == 20
+        assert execution.episode_limits.max_model_turns != TaskLimits().max_model_turns

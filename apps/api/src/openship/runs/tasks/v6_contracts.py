@@ -60,10 +60,38 @@ class ExecutionConfigV6(FrozenModel):
     episode_limits: ConversationEpisodeLimits
 
 
+class StepOutputRef(FrozenModel):
+    """A tagged selector for one producer step's published output alias.
+
+    The plan names a dependency's output by the (step id, alias) pair the
+    backend resolves after committed publication - never by a UUID the model
+    would have to invent for an output that does not exist yet. Resolution to
+    a real artifact identity happens only once the producer's latest attempt
+    really succeeded and published that alias.
+    """
+
+    step_id: str = Field(pattern=STEP_ID_PATTERN)
+    alias: str = Field(min_length=1, max_length=128)
+
+
 class EvidenceBinding(FrozenModel):
-    kind: Literal["artifact", "operation", "message"]
-    ref: UUID
+    kind: Literal["artifact", "operation", "message", "step_output"]
+    ref: UUID | None = None
+    selector: StepOutputRef | None = None
     expected_sha256: str | None = Field(default=None, pattern=SHA256_PATTERN)
+
+    @model_validator(mode="after")
+    def _tagged_evidence(self) -> EvidenceBinding:
+        if self.kind == "step_output":
+            if self.selector is None or self.ref is not None:
+                raise ValueError(
+                    "a step_output binding names a selector and no artifact identity"
+                )
+        elif self.selector is not None:
+            raise ValueError("only a step_output binding carries a selector")
+        elif self.ref is None:
+            raise ValueError("an artifact, operation or message binding names its identity")
+        return self
 
 
 class _CriterionBase(FrozenModel):
@@ -322,18 +350,66 @@ class TaskDecisionResultV2(FrozenModel):
     task: TaskSummaryV2
 
 
+class PlannedInput(FrozenModel):
+    """One backend-derived input binding a step declares on the plan.
+
+    ``binding_id`` is a stable identity the server derives (never model-
+    supplied), so a replay re-derives the same binding. A ``step_output``
+    binding names a producer's alias through a :class:`StepOutputRef` and
+    carries no artifact ``ref`` until the backend resolves it; an ``artifact``
+    binding names an admitted upload directly with its expected digest.
+    """
+
+    binding_id: UUID
+    kind: Literal["step_output", "artifact", "message"]
+    ref: UUID | None = None
+    selector: StepOutputRef | None = None
+    expected_sha256: str | None = Field(default=None, pattern=SHA256_PATTERN)
+
+    @model_validator(mode="after")
+    def _tagged_binding(self) -> PlannedInput:
+        if self.kind == "step_output":
+            if self.selector is None or self.ref is not None:
+                raise ValueError(
+                    "a step_output binding names a selector and no artifact identity"
+                )
+        elif self.selector is not None:
+            raise ValueError("only a step_output binding carries a selector")
+        if self.kind in ("artifact", "message") and self.ref is None:
+            raise ValueError("an artifact or message binding names its identity")
+        return self
+
+
 class TaskStepV2(FrozenModel):
     id: str = Field(pattern=STEP_ID_PATTERN)
     title: str = Field(min_length=1, max_length=512)
     dependencies: tuple[str, ...] = Field(default=(), max_length=64)
+    capability: CapabilityRef | None = None
+    profile_id: str | None = Field(default=None, min_length=1, max_length=128)
+    input_bindings: tuple[PlannedInput, ...] = Field(default=(), max_length=64)
+    output_aliases: tuple[str, ...] = Field(default=(), max_length=16)
     completion_criteria: tuple[CompletionCriterion, ...] = Field(default=(), max_length=16)
+
+    @model_validator(mode="after")
+    def _bounded_step(self) -> TaskStepV2:
+        if len({binding.binding_id for binding in self.input_bindings}) != len(
+            self.input_bindings
+        ):
+            raise ValueError("input bindings must be unique")
+        if len(set(self.output_aliases)) != len(self.output_aliases):
+            raise ValueError("output aliases must be unique")
+        if self.capability is None and self.profile_id is not None:
+            raise ValueError("a result-only step declares no profile")
+        return self
 
 
 class TaskPlanV2(FrozenModel):
     schema_version: Literal[2] = 2
+    task_id: UUID | None = None
     revision: int = Field(ge=1)
     goal: str = Field(min_length=1, max_length=10_000)
     summary: str = Field(min_length=1, max_length=2_000)
+    constraints: tuple[str, ...] = Field(default=(), max_length=32)
     steps: tuple[TaskStepV2, ...] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -346,8 +422,35 @@ class TaskPlanV2(FrozenModel):
                 raise ValueError("dependencies must be unique")
             if any(dependency not in seen for dependency in step.dependencies):
                 raise ValueError("dependencies must refer to earlier steps")
+            for binding in step.input_bindings:
+                if (
+                    binding.selector is not None
+                    and binding.selector.step_id not in seen
+                ):
+                    raise ValueError(
+                        "a step_output selector must name an earlier producer step"
+                    )
             seen.add(step.id)
         return self
+
+
+def canonical_plan_bytes(plan: TaskPlanV2) -> bytes:
+    """The one canonical byte form the writer stores and the verifier hashes.
+
+    A stable, key-sorted, non-ASCII-preserving JSON encoding of the validated
+    plan, with no computed digest folded in: the stored row's ``digest`` is the
+    SHA-256 of exactly these bytes, and re-validating them yields the same plan,
+    so approval, execution and verification all agree on one identity.
+    """
+
+    import json
+
+    return json.dumps(
+        plan.model_dump(mode="json"),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
 
 
 class TaskAttemptV2(FrozenModel):

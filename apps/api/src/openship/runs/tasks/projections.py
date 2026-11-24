@@ -284,11 +284,13 @@ def read_task_summary(db, run_id: UUID) -> TaskSummary | None:
             steps=tuple(
                 TaskPlanStepSummary(
                     id=step["id"],
-                    intent=step["intent"],
-                    depends_on=tuple(step.get("depends_on", [])),
+                    intent=step.get("intent") or step.get("title") or "",
+                    depends_on=tuple(step.get("depends_on") or step.get("dependencies") or ()),
                 )
                 for step in plan_steps
-                if isinstance(step, dict) and "id" in step and "intent" in step
+                if isinstance(step, dict)
+                and "id" in step
+                and ("intent" in step or "title" in step)
             ),
         )
 

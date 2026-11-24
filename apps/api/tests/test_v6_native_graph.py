@@ -73,18 +73,27 @@ def test_one_graph_holds_the_whole_stage_vocabulary():
     builder = _graph_builder()
     assert sorted(builder.nodes) == [
         "answer",
+        "dispatch",
+        "draft_plan",
         "entry_reconcile",
+        "finish_task",
         "interpret",
         "not_ready",
         "publish",
+        "publish_plan",
         "refusal",
+        "task_step",
+        "verify",
         "wait",
     ]
     assert {str(edge) for edge in builder.edges} == {
         "('__start__', 'entry_reconcile')",
+        "('dispatch', 'verify')",
         "('entry_reconcile', 'interpret')",
+        "('finish_task', 'publish')",
         "('not_ready', 'publish')",
         "('publish', '__end__')",
+        "('publish_plan', 'task_step')",
         "('refusal', 'publish')",
         "('wait', 'answer')",
     }
@@ -93,12 +102,13 @@ def test_one_graph_holds_the_whole_stage_vocabulary():
 def test_interpretation_routes_every_stage_once():
     builder = _graph_builder()
     ends = builder.branches["interpret"]["route"].ends
-    assert sorted(ends) == ["answer", "not_ready", "refusal", "wait"]
+    assert sorted(ends) == ["answer", "not_ready", "plan", "refusal", "wait"]
     assert ends == {
         "answer": "answer",
         "wait": "wait",
         "refusal": "refusal",
         "not_ready": "not_ready",
+        "plan": "draft_plan",
     }
     assert builder.branches["answer"]["after_answer"].ends == {
         "publish": "publish",
@@ -146,7 +156,7 @@ def test_nothing_behind_the_graph_builds_a_second_engine():
         InMemorySaver(), runtime_factory=lambda: None
     )
     assert graph.checkpointer is not None
-    assert sorted(graph.builder.nodes) and len(graph.builder.nodes) == 7
+    assert sorted(graph.builder.nodes) and len(graph.builder.nodes) == 13
     state_graphs = [
         node
         for node in ast.walk(ast.parse(_source_of("src/openship/runs/conversation_graph.py")))

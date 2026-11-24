@@ -41,6 +41,7 @@ _SCENARIO_SCRIPTS = (
     "ordinary-two-turns",
     "interpretation-invalid",
     "interpretation-task",
+    "native-wages",
 )
 
 #: Sentinel: the journey injects its credential-free saver stand-in. Passing
@@ -64,10 +65,16 @@ class _RecordingScriptTransport(StrictScriptTransport):
     this subclass only replays what the pre-generated answer already says.
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, uploads=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.observed_requests: list[tuple[str, ...]] = []
         self._observed_count = 0
+        #: The journey's uploads, by reference: a canned tool call names an
+        #: input by an ``@upload:<i>`` placeholder, and the real Chat
+        #: Completions answer would have carried the artifact id the browser
+        #: just uploaded. The transport replays that same answer, parameterized
+        #: by this run's upload identity - it never answers a stage itself.
+        self._uploads = uploads if uploads is not None else []
 
     async def create(self, **kwargs):
         self._observed_count += 1
@@ -79,6 +86,15 @@ class _RecordingScriptTransport(StrictScriptTransport):
 
         parts = answer.get("parts")
         if parts is None:
+            call = answer.get("tool_call")
+            if isinstance(call, dict) and isinstance(call.get("arguments"), dict):
+                answer = {
+                    **answer,
+                    "tool_call": {
+                        **call,
+                        "arguments": self._resolve_uploads(call["arguments"]),
+                    },
+                }
             return super()._chunks(answer)
         chunks = [sdk_chunk(content=part) for part in parts]
         usage = answer.get("usage")
@@ -89,6 +105,29 @@ class _RecordingScriptTransport(StrictScriptTransport):
             )
         )
         return chunks
+
+    def _resolve_uploads(self, arguments: dict) -> dict:
+        """Replay the canned answer with this run's upload identities.
+
+        A canned tool call names an input by ``@upload:<i>``; the real model
+        would have echoed the artifact id the browser just uploaded, so the
+        transport substitutes that identity here. It reads only the journey's
+        own uploads - it never decides which input a step takes.
+        """
+        resolved = {}
+        for key, value in arguments.items():
+            if isinstance(value, dict):
+                resolved[key] = {
+                    name: (
+                        self._uploads[int(token.split(":", 1)[1])]
+                        if isinstance(token, str) and token.startswith("@upload:")
+                        else token
+                    )
+                    for name, token in value.items()
+                }
+            else:
+                resolved[key] = value
+        return resolved
 
     @property
     def observed_requests_count(self) -> int:
@@ -151,6 +190,7 @@ class NativeJourney:
         tmp_path,
         *,
         scenario: str = "ordinary-two-turns",
+        tools: bool = False,
         session_factory=TestSessionLocal,
         checkpointer=_INJECT_STAND_IN,
     ):
@@ -162,6 +202,7 @@ class NativeJourney:
         self.headers = headers
         self.client = client
         self.tmp_path = Path(tmp_path)
+        self._monkeypatch = monkeypatch
         #: The application's session factory. Credential-free default: the
         #: shared SQLite lane. The authorized durable lane passes the session
         #: factory of its own test-owned PostgreSQL schema; nothing else about
@@ -170,8 +211,24 @@ class NativeJourney:
         #: The rollout gate this installation runs under. The deployment default
         #: stays False everywhere else; this lane names its own gate explicitly.
         monkeypatch.setattr(settings, "planning_v2_enabled", True)
+        self.tools = tools
+        #: Uploads this journey landed, in order: the client attaches the
+        #: uploads it just made to the turn it submits, as the browser does.
+        self.uploaded_ids: list[str] = []
+        if tools:
+            # A tool lane declares the installation the maintained chat-tool
+            # authority expects: one qualified OpenAI profile with sequential
+            # tool-call support and no fallback, and the capabilities this
+            # deployment enables.
+            from tests.conftest import configure_profiles, profile_spec
+
+            spec = profile_spec("primary-fixture")
+            spec["capabilities"].update({"tool_calls": True, "parallel_tool_calls": False})
+            configure_profiles(monkeypatch, [spec], "primary-fixture")
+            monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute")
         self.transport = _RecordingScriptTransport(
             load_script(scenario),
+            uploads=self.uploaded_ids,
             record_path=self.tmp_path / "model-transport-calls.jsonl",
         )
         #: The maintained adapter's SDK-client door is poisoned: an attempt to
@@ -242,17 +299,41 @@ class NativeJourney:
             },
         )
         assert response.status_code == 201, f"upload refused: {response.text}"
+        self.uploaded_ids.append(str(response.json()["id"]))
         return str(response.json()["id"])
+
+    def set_agent_mode(self, mode: str) -> None:
+        """Write this account's agent-mode preference through its own door.
+
+        The connected task lane runs under ``auto`` mode: the inbox freezes the
+        account's current preference into the admitted snapshot, so the lane
+        states its own mode the way the browser's preference dialog does - a
+        compare-and-swap from the creation default revision - rather than
+        smuggling a mode past admission.
+        """
+        response = self.client.patch(
+            "/api/auth/preferences",
+            json={"agent_mode": mode, "expected_revision": 1},
+            headers=self.headers,
+        )
+        assert response.status_code == 200, f"preference write refused: {response.text}"
 
     def submit(self, text: str) -> dict:
         """Admit one message through real inbox admission and return its reply."""
         assert self.conversation_id is not None, "no conversation to submit into"
+        payload = {
+            "content": text,
+            "client_request_id": str(uuid.uuid4()),
+        }
+        if self.tools:
+            # The tool lane submits the uploads it just landed, exactly as the
+            # browser client does; the ordinary lane keeps its plain shape.
+            payload["enable_tools"] = True
+            if self.uploaded_ids:
+                payload["artifact_ids"] = list(self.uploaded_ids)
         response = self.client.post(
             f"/api/runs/{self.conversation_id}/messages",
-            json={
-                "content": text,
-                "client_request_id": str(uuid.uuid4()),
-            },
+            json=payload,
             headers=self.headers,
         )
         return {
@@ -331,6 +412,54 @@ class NativeJourney:
         )
         assert response.status_code == 200, f"snapshot read refused: {response.text}"
         return {"messages": response.json()}
+
+    def enable_sandbox(self, *, outputs: dict[str, bytes]):
+        """Install the maintained synthetic sandbox transport over canned bytes.
+
+        The one external edge the connected task lane replaces: the OpenSandbox
+        client transport answers with the maintained ``Provider`` stand-in whose
+        command/listing/download replay this lane's declared output bytes.
+        Everything else - the gateway, publication, the ledger and the store -
+        stays the product's own.
+        """
+        import httpx
+
+        from tests.sandboxes.test_tool import Provider, enable_sandbox
+
+        enable_sandbox(self._monkeypatch, self.tmp_path)
+        # This lane runs the general Python capability, not the analysis one.
+        self._monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute")
+        provider = Provider()
+
+        def command_response(body):
+            # The maintained command route speaks NDJSON events: the terminal
+            # ``execution_complete`` frame is what marks the run observed, so
+            # the v6 boundary sees a real completion, not an availability gap.
+            return httpx.Response(
+                200,
+                content=b'{"type":"stdout","text":"lane program ran\\n"}\n'
+                b'{"type":"execution_complete","exit_code":0}\n',
+            )
+
+        def listing(outputs_dir):
+            return [
+                {
+                    "path": f"{outputs_dir}/{name}",
+                    "size": len(data),
+                    "type": "file",
+                }
+                for name, data in outputs.items()
+            ]
+
+        def download(path):
+            name = path.rsplit("/", 1)[-1]
+            return outputs.get(name)
+
+        provider.command_response = command_response
+        provider.listing = listing
+        provider.download = download
+        provider.install(self._monkeypatch)
+        self.sandbox_provider = provider
 
     @property
     def requests(self) -> int:
