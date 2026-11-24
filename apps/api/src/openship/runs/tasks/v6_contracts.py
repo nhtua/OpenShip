@@ -35,6 +35,12 @@ class ExecutionConfigV6(FrozenModel):
     schema_version: Literal[6] = 6
     graph_version: Literal[6] = 6
     graph_kind: Literal["chat"] = "chat"
+    #: The runtime generation this pinned snapshot belongs to, exactly the
+    # marker ``runs/sessions/eligibility.py`` assigns. Required with no default:
+    # an older graph-6 snapshot predates this runtime, carries no generation,
+    # and therefore fails to validate here instead of being admitted and
+    # guessed at.
+    runtime_generation: Literal["v6-native-1"]
     session_id: UUID
     session_epoch: int = Field(ge=1)
     input_frontier: int = Field(ge=0)

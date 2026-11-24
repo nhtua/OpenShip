@@ -2367,6 +2367,7 @@ def _repair_exhaustion_lane(
     db.flush()
     origin.session_id = session.id
     origin.execution_configuration = ExecutionConfigV6(
+        runtime_generation="v6-native-1",
         session_id=session.id,
         session_epoch=session.epoch,
         input_frontier=0,

@@ -547,6 +547,7 @@ def _v6_execution(lane):
     from src.openship.sandboxes.profile_schema import ProfileCatalog
 
     return ExecutionConfigV6(
+        runtime_generation="v6-native-1",
         session_id=uuid.uuid4(),
         session_epoch=1,
         input_frontier=0,

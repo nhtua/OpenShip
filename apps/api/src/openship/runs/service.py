@@ -57,6 +57,7 @@ from ..providers.errors import ProviderError
 from ..providers.registry import load_profiles
 from ..resources.models import ConnectorBlocker
 from ..runs.models import ACTIVE_RUN_STATUSES, Run, RunJob
+from ..runs.sessions.eligibility import RUNTIME_GENERATION
 from ..sandboxes.profile_schema import catalog_digest
 from ..sandboxes.profiles import runtime_catalog
 from ..workspace.lifecycle import (
@@ -506,15 +507,23 @@ def _legacy_search_ref(capability_id: str) -> CapabilityRef:
     )
 
 
-def _tool_chat_execution(
+def _chat_tool_authority(
     db: Session,
     project_id: uuid.UUID,
     model_config: RunModelConfig,
-    artifact_refs: tuple[ArtifactRef, ...],
     connector_selections: dict[str, uuid.UUID],
-    *,
-    task_context: TaskContext | None = None,
 ):
+    """Resolve the capability, connector and credential authority a chat
+    submission may hold, without pinning any execution snapshot.
+
+    Returns the authority (capabilities, connector refs, credential binding refs,
+    preferred search kind, policy revision) plus the two ceiling values an
+    episode charges against: the task ceilings this resolution declared and the
+    resolved snapshot caps lowered by the provider profile. The v6 agent door
+    builds its ``ExecutionConfigV6`` from this directly; only the manual (non-
+    agent) writer branch pins an older execution shape, and it pins it from this
+    same resolution.
+    """
     if model_config.fallbacks:
         raise HTTPException(
             status_code=422,
@@ -749,6 +758,68 @@ def _tool_chat_execution(
             )
             refs.sort(key=lambda ref: ref.id != preferred_id)
 
+    # The ceilings this episode may charge against, resolved where the authority
+    # is resolved: the door hands over the task ceilings it declared and the
+    # resolved snapshot caps, and admission lowers them once more by the profile
+    # snapshot. Nothing here pins an execution shape.
+    from .tasks.clock import task_ceilings
+
+    declared = TaskLimits()
+    base_deadline = min(
+        settings.workflow_run_timeout_seconds,
+        int(model_config.limits.run_timeout_seconds),
+    )
+    effective = task_ceilings(declared, profile_limits=model_config.limits)
+    return (
+        tuple(refs),
+        tuple(connector_refs),
+        tuple(binding_refs),
+        preferred_search_kind,
+        policy.revision,
+        declared,
+        LoopLimits(
+            deadline_seconds=base_deadline,
+            max_tool_calls=effective.max_tool_calls,
+            max_model_turns=effective.max_model_turns,
+            max_generation_attempts=effective.max_generation_attempts,
+            max_output_tokens_per_request=effective.max_output_tokens_per_request,
+            max_total_output_tokens=effective.max_total_output_tokens,
+        ),
+    )
+
+
+def _tool_chat_execution(
+    db: Session,
+    project_id: uuid.UUID,
+    model_config: RunModelConfig,
+    artifact_refs: tuple[ArtifactRef, ...],
+    connector_selections: dict[str, uuid.UUID],
+    *,
+    task_context: TaskContext | None = None,
+):
+    """Pin the manual (non-agent) chat execution snapshot.
+
+    The v6 agent door never passes through here: it resolves the same authority
+    through ``_chat_tool_authority`` and pins an ``ExecutionConfigV6``. This
+    writer branch stays for the manual chat and tool lanes only.
+    """
+    (
+        refs,
+        connector_refs,
+        binding_refs,
+        preferred_search_kind,
+        policy_revision,
+        _declared_ceilings,
+        _resolved_loop_limits,
+    ) = _chat_tool_authority(
+        db,
+        project_id,
+        model_config,
+        connector_selections,
+    )
+    search_connector_refs = [
+        item for item in connector_refs if item.kind in {"brave", "tavily"}
+    ]
     has_aws_discovery = any(
         ref.id in {"aws_read_catalog", "aws_read"} for ref in refs
     )
@@ -792,7 +863,7 @@ def _tool_chat_execution(
                     max_total_output_tokens=effective.max_total_output_tokens,
                 )
             }
-        ), policy.revision
+        ), policy_revision
     if has_aws_discovery:
         loop_limits = LoopLimits(
             deadline_seconds=min(
@@ -821,7 +892,7 @@ def _tool_chat_execution(
                 preferred_search_kind=preferred_search_kind,
                 aws_read_catalog_digest=load_aws_read_catalog().digest,
             ),
-            policy.revision,
+            policy_revision,
         )
 
     if search_connector_refs:
@@ -844,9 +915,9 @@ def _tool_chat_execution(
                     **execution_fields,
                     preferred_search_kind=preferred_search_kind,
                 ),
-                policy.revision,
+                policy_revision,
             )
-        return ExecutionConfigV2(**execution_fields), policy.revision
+        return ExecutionConfigV2(**execution_fields), policy_revision
 
     return (
         ExecutionConfig(
@@ -862,7 +933,7 @@ def _tool_chat_execution(
                 )
             ),
         ),
-        policy.revision,
+        policy_revision,
     )
 
 
@@ -922,6 +993,21 @@ def submit_turn(
         )
 
     conv = require_owned_conversation(db, user_id, conversation_id)
+    if conv.agent_runtime != RUNTIME_GENERATION:
+        # An older conversation is outside this runtime: the door refuses before
+        # it can write a Message, a run or a queue job, and changes nothing.
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": {
+                    "code": "conversation_runtime_unavailable",
+                    "message": (
+                        "That conversation belongs to an earlier runtime; this "
+                        "one never executes or rewrites it"
+                    ),
+                }
+            },
+        )
     if resource_binding_selections:
         raise HTTPException(
             status_code=422,
@@ -1347,6 +1433,12 @@ def submit_tool_run(
             raise _tool_command_error(
                 404, "conversation_not_found", "Conversation not found"
             )
+        if existing_conversation.agent_runtime != RUNTIME_GENERATION:
+            raise _tool_command_error(
+                409,
+                "conversation_runtime_unavailable",
+                "That conversation belongs to an earlier runtime",
+            )
         if existing.conversation_id != conversation_uuid:
             raise _tool_command_error(
                 409,
@@ -1372,6 +1464,15 @@ def submit_tool_run(
         raise _tool_command_error(
             404, "conversation_not_found", "Conversation not found"
         ) from None
+
+    if conversation.agent_runtime != RUNTIME_GENERATION:
+        # An older conversation is outside this runtime: the door refuses before
+        # it can admit a tool command, and changes nothing.
+        raise _tool_command_error(
+            409,
+            "conversation_runtime_unavailable",
+            "That conversation belongs to an earlier runtime",
+        )
 
     # Recheck after locking the conversation. On PostgreSQL this serializes
     # chat/tool admission for the same conversation across both command paths.

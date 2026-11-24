@@ -31,6 +31,7 @@ from ..chat.models import Conversation
 from ..config import settings
 from ..runs.models import Run, RunJob
 from ..runs.queue import Claim
+from ..runs.sessions.eligibility import RUNTIME_GENERATION
 from ..runs.tasks.v6_state import task_for_run
 from .errors import CapabilityError
 from .models import ExecutionSlot, ToolOperation
@@ -69,6 +70,16 @@ def require_live_claim(db: Session, claim: Claim, *, lock: bool = True) -> Run:
         or _utc(job.lease_until) <= now
     ):
         raise _refused(409, "lease_lost", "This worker no longer owns the active run")
+    if run.conversation_id is not None:
+        conversation = db.get(Conversation, run.conversation_id)
+        if conversation is not None and conversation.agent_runtime != RUNTIME_GENERATION:
+            # A request or job bound to an older conversation is refused here
+            # rather than becoming a back door into modifying it.
+            raise _refused(
+                409,
+                "conversation_runtime_unavailable",
+                "That conversation belongs to an earlier runtime",
+            )
     return run
 
 

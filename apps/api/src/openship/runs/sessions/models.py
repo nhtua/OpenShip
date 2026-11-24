@@ -50,7 +50,7 @@ class ConversationSession(Base):
         Index("ix_conversation_sessions_project_id", "project_id"),
         CheckConstraint("epoch >= 1", name="ck_conversation_sessions_epoch"),
         CheckConstraint("graph_version = 6", name="ck_conversation_sessions_graph_version"),
-        CheckConstraint("state_version = 1", name="ck_conversation_sessions_state_version"),
+        CheckConstraint("state_version IN (1, 2)", name="ck_conversation_sessions_state_version"),
         CheckConstraint("input_frontier >= 0", name="ck_conversation_sessions_input_frontier"),
     )
 

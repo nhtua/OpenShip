@@ -33,6 +33,7 @@ def _v6_payload():
         original_intent="Inspect the supplied data.",
     )
     return ExecutionConfigV6(
+        runtime_generation="v6-native-1",
         session_id=uuid4(),
         session_epoch=1,
         input_frontier=0,
@@ -87,6 +88,7 @@ def test_v6_module_lazy_attribute_exposes_execution_config():
 
 def test_execution_config_v6_is_frozen_and_forbids_extra_fields():
     config = ExecutionConfigV6(
+        runtime_generation="v6-native-1",
         aws_read_catalog_digest="a" * 64,
         session_id=uuid4(),
         session_epoch=1,
@@ -119,6 +121,7 @@ def test_execution_config_v6_is_frozen_and_forbids_extra_fields():
         config.session_epoch = 2
     with pytest.raises(ValidationError):
         ExecutionConfigV6(
+            runtime_generation="v6-native-1",
             session_id=uuid4(),
             session_epoch=1,
             input_frontier=0,

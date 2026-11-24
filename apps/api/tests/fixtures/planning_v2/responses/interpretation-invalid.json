@@ -1,0 +1,16 @@
+[
+  {
+    "expects": {
+      "contains": [
+        "Stage: interpret the admitted conversation turn"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "The model answered the interpretation question twice, so this runtime could not read one assessment out of it."
+      ],
+      "finish_reason": "stop",
+      "usage": [300, 20, 320]
+    }
+  }
+]

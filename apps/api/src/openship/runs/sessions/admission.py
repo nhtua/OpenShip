@@ -19,6 +19,7 @@ from ...workspace.models import Project
 from ..inbox.models import ConversationInboxEntry
 from ..models import ACTIVE_RUN_STATUSES, Run, RunJob
 from ..queue import Claim
+from .eligibility import RUNTIME_GENERATION, STATE_VERSION
 from .models import ConversationSession, SessionEntry
 from .ownership import SessionOwner
 
@@ -237,6 +238,10 @@ def admit_session_input(
     conversation, project = _locked_scope(
         db, user_id=user_id, conversation_id=conversation_id
     )
+    if conversation.agent_runtime != RUNTIME_GENERATION:
+        # An older conversation is outside this runtime: the door refuses before
+        # it can create a session, a run or a command, and writes nothing.
+        raise SessionAdmissionError("conversation runtime generation unavailable")
     message = (
         db.query(Message)
         .filter(
@@ -320,7 +325,7 @@ def admit_session_input(
             project_id=project.id,
             epoch=epoch,
             graph_version=6,
-            state_version=1,
+            state_version=STATE_VERSION,
             status="active",
             input_frontier=0,
         )
@@ -400,9 +405,9 @@ def admit_session_input(
     from ...sandboxes.profile_schema import catalog_digest
     from ...sandboxes.profiles import runtime_catalog
     from ..service import (
+        _chat_tool_authority,
         _owned_artifact_refs,
         _resolve_task_selection,
-        _tool_chat_execution,
     )
     from ..tasks.contracts import TaskContext, TaskLimits
     from ..tasks.v6_contracts import ConversationEpisodeLimits, ExecutionConfigV6
@@ -411,92 +416,99 @@ def admit_session_input(
         request_data.get("provider_profile_id"),
         request_data.get("fallback_profile_ids"),
     )
-    v5_context = TaskContext(
+    task_context = TaskContext(
         root_run_id=run.id,
         project_id=project.id,
         conversation_id=conversation.id,
         initiator_id=user_id,
         scope="conversation",
         mode=request_data.get("agent_mode") or "auto",
-        graph_version=5,
+        graph_version=6,
         original_intent=message.content,
     )
-    execution_v5 = None
+    allowed_capabilities = ()
+    selected_artifacts = ()
+    connector_refs = ()
+    credential_binding_refs = ()
+    preferred_search_kind = None
     policy_revision = None
+    declared_ceilings = TaskLimits()
+    resolved_loop_limits = None
     if request_data.get("enable_tools"):
+        # The authority the episode may use resolves through the same door the
+        # manual writer branch uses; the snapshot itself is pinned as v6 below.
         artifact_refs = _owned_artifact_refs(
             db, conversation, request_data.get("artifact_ids") or ()
         )
-        execution_v5, policy_revision = _tool_chat_execution(
+        (
+            allowed_capabilities,
+            connector_refs,
+            credential_binding_refs,
+            preferred_search_kind,
+            policy_revision,
+            declared_ceilings,
+            resolved_loop_limits,
+        ) = _chat_tool_authority(
             db,
             project.id,
             model_config,
-            artifact_refs,
             request_data.get("connector_selections") or {},
-            task_context=v5_context,
         )
+        selected_artifacts = artifact_refs
     catalog = runtime_catalog()
-    from ..tasks.clock import effective_loop_limits
+    from ..tasks.clock import task_ceilings
 
-    task_limits = (
-        effective_loop_limits(
-            execution_v5,
-            profile_limits=model_config.limits,
-        )
-        if execution_v5 is not None
+    ceilings = (
+        task_ceilings(declared_ceilings, profile_limits=model_config.limits)
+        if request_data.get("enable_tools")
         else TaskLimits()
     )
     resolved_deadline = min(
         settings.workflow_run_timeout_seconds,
         int(model_config.limits.run_timeout_seconds),
     )
-    effective_loop = LoopLimits(
-        deadline_seconds=resolved_deadline,
-        max_tool_calls=task_limits.max_tool_calls,
-        max_model_turns=task_limits.max_model_turns,
-        max_generation_attempts=task_limits.max_generation_attempts,
-        max_output_tokens_per_request=task_limits.max_output_tokens_per_request,
-        max_total_output_tokens=task_limits.max_total_output_tokens,
-    )
-    resolved_loop_limits = (
-        execution_v5.loop_limits if execution_v5 is not None else effective_loop
-    )
+    if resolved_loop_limits is None:
+        # An episode without tools still charges against one declared ceiling
+        # set, never against generic LoopLimits defaults.
+        resolved_loop_limits = LoopLimits(
+            deadline_seconds=resolved_deadline,
+            max_tool_calls=ceilings.max_tool_calls,
+            max_model_turns=ceilings.max_model_turns,
+            max_generation_attempts=ceilings.max_generation_attempts,
+            max_output_tokens_per_request=ceilings.max_output_tokens_per_request,
+            max_total_output_tokens=ceilings.max_total_output_tokens,
+        )
     v6_loop_limits = _admitted_v6_loop_limits(
-        task_limits, resolved_loop_limits, deadline_seconds=resolved_deadline
+        ceilings, resolved_loop_limits, deadline_seconds=resolved_deadline
     )
     if v6_loop_limits.max_tool_calls == 0:
         raise SessionAdmissionError(
             "v6 admission cannot represent a task with zero tool calls"
         )
     execution = ExecutionConfigV6(
+        runtime_generation=RUNTIME_GENERATION,
         session_id=session.id,
         session_epoch=session.epoch,
         input_frontier=through_sequence,
-        allowed_capabilities=execution_v5.allowed_capabilities if execution_v5 else (),
-        selected_artifacts=execution_v5.selected_artifacts if execution_v5 else (),
-        connector_refs=execution_v5.connector_refs if execution_v5 else (),
-        credential_binding_refs=execution_v5.credential_binding_refs
-        if execution_v5
-        else (),
+        allowed_capabilities=allowed_capabilities,
+        selected_artifacts=selected_artifacts,
+        connector_refs=connector_refs,
+        credential_binding_refs=credential_binding_refs,
         admitted_context_message_ids=(),
-        conversation_artifacts=execution_v5.conversation_artifacts
-        if execution_v5
-        else (),
-        preferred_search_kind=execution_v5.preferred_search_kind
-        if execution_v5
-        else None,
+        conversation_artifacts=(),
+        preferred_search_kind=preferred_search_kind,
         aws_read_catalog_digest=load_aws_read_catalog().digest,
-        limits=execution_v5.limits if execution_v5 else ExecutionLimits(),
+        limits=ExecutionLimits(),
         loop_limits=v6_loop_limits,
-        task_context=v5_context.model_copy(update={"graph_version": 6}),
+        task_context=task_context,
         profile_catalog=catalog,
         profile_catalog_digest=catalog_digest(catalog),
         episode_limits=ConversationEpisodeLimits(
-            max_plan_steps=task_limits.max_steps,
-            max_tool_calls=task_limits.max_tool_calls,
-            max_model_turns=task_limits.max_model_turns,
-            max_generation_attempts=task_limits.max_generation_attempts,
-            max_output_tokens=task_limits.max_total_output_tokens,
+            max_plan_steps=ceilings.max_steps,
+            max_tool_calls=ceilings.max_tool_calls,
+            max_model_turns=ceilings.max_model_turns,
+            max_generation_attempts=ceilings.max_generation_attempts,
+            max_output_tokens=ceilings.max_total_output_tokens,
         ),
     )
     run.model_selection = json.dumps(

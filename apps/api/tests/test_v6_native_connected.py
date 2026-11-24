@@ -1,0 +1,944 @@
+"""G0: the connected v6-native walking skeleton (one credential-free gate).
+
+Every leg enters through the application: real HTTP auth, the conversation
+creation door, real inbox message admission, the durable queue and the real
+:class:`Worker`. The only replaced edges are external - the model SDK transport
+(the maintained static script transport over pre-generated response JSON) and
+the artifact store's local root. The worker's saver is its declared fixture
+injection edge: a CREDENTIAL-FREE IN-MEMORY SAVER STAND-IN for the guarded
+durable :class:`GuardedPostgresSaver`, whose durable half of this journey is
+OPEN until the PostgreSQL lane is authorized. A recording subclass only notes
+the root threads it drove.
+
+Boundary cases seed OLD data only - a conversation with no runtime marker, and
+where a case names it an older experimental graph-6 session at state version 1
+with its queued command - and prove the new runtime leaves every row, lease and
+file byte-identical. Spine cases create fresh conversations through the
+application and prove one root thread, one continuing transcript, an
+interpretation that cannot mint a task, and no nested in-memory task graph
+anywhere.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+from langgraph.checkpoint.memory import InMemorySaver
+
+from src.openship.artifacts.models import Artifact
+from src.openship.auth.models import User
+from src.openship.chat.models import Conversation, Message
+from src.openship.config import settings
+from src.openship.events.retention import dry_run_retention, run_retention
+from src.openship.messaging.models import MessageTransportState
+from src.openship.messaging.outbox import enqueue_run
+from src.openship.messaging.relay import claim_outbox_batch
+from src.openship.runs.inbox.admission import submit_message
+from src.openship.runs.inbox.contracts import MessageAdmissionRequest
+from src.openship.runs.models import Event, Outbox, Run, RunJob
+from src.openship.runs.queue import claim_run
+from src.openship.runs.sessions.eligibility import (
+    RUNTIME_GENERATION,
+    STATE_VERSION,
+    native_conversation_predicate,
+)
+from src.openship.runs.sessions.models import ConversationSession, SessionEntry
+from src.openship.workspace.models import Project
+from tests.conftest import TestSessionLocal
+from tests.fixtures.planning_v2.native_journey import NativeJourney
+
+#: The public answer the lane's static script gives the first turn, restated
+#: here so a case can name the text the SECOND model request must carry.
+_FIRST_ANSWER = "first public answer"
+
+#: The source symbols the v6-native runtime must no longer contain anywhere:
+#: the bridge to the run-local in-memory task graph.
+_BRIDGE_SOURCE_FILES = (
+    "src/openship/runs/worker.py",
+    "src/openship/runs/conversation_graph.py",
+    "src/openship/runs/sessions/runtime.py",
+)
+_BRIDGE_SYMBOLS = ("task_turn", "invoke_task_lifecycle", "InMemorySaver")
+
+
+def _bridge_symbols() -> list[str]:
+    """Every bridge symbol still present in the native runtime's own sources.
+
+    The graph and its workers never build a nested task graph, so the names the
+    bridge used cannot appear in the modules that compose it.
+    """
+    found: list[str] = []
+    for path in _BRIDGE_SOURCE_FILES:
+        source = _source_of(path)
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return [f"{path}: unreadable"]
+        names = {
+            node.attr if isinstance(node, ast.Attribute) else node.id
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Name, ast.Attribute))
+        }
+        names |= {
+            alias.asname or alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in node.names
+        }
+        for symbol in _BRIDGE_SYMBOLS:
+            if symbol in names:
+                found.append(f"{path}:{symbol}")
+    return found
+
+
+def _source_of(path: str) -> str:
+    from pathlib import Path
+
+    return (Path(__file__).parents[1] / path).read_text(encoding="utf-8")
+
+
+def _fingerprint(db, conversation_ids=None) -> dict:
+    """Every durable row this runtime must leave untouched, keyed by row.
+
+    With ``conversation_ids`` the same shapes are read for those
+    conversations only: the native lanes legitimately move their own rows, so
+    an exclusion proof scopes its comparison to the rows it claims about.
+    """
+    scope = None
+    run_ids = None
+    session_ids = None
+    if conversation_ids is not None:
+        scope = [uuid.UUID(value) for value in conversation_ids]
+        run_ids = [
+            row[0]
+            for row in db.query(Run.id).filter(Run.conversation_id.in_(scope)).all()
+        ]
+        session_ids = [
+            row[0]
+            for row in db.query(ConversationSession.id)
+            .filter(ConversationSession.conversation_id.in_(scope))
+            .all()
+        ]
+
+    def rows(model, fields) -> list[str]:
+        columns = [getattr(model, name) for name in fields]
+        query = db.query(*columns)
+        if scope is not None:
+            if model is Conversation:
+                query = query.filter(model.id.in_(scope))
+            elif model is ConversationSession:
+                query = query.filter(model.conversation_id.in_(scope))
+            elif model is SessionEntry:
+                query = query.filter(model.session_id.in_(session_ids))
+            elif model is RunJob:
+                query = query.filter(model.run_id.in_(run_ids))
+            else:
+                query = query.filter(model.conversation_id.in_(scope))
+        return sorted(
+            json.dumps([str(value) for value in record]) for record in query.all()
+        )
+
+    return {
+        "conversations": rows(
+            Conversation,
+            (
+                "id",
+                "user_id",
+                "project_id",
+                "title",
+                "agent_runtime",
+                "next_event_sequence",
+                "archived_at",
+            ),
+        ),
+        "messages": rows(
+            Message,
+            ("id", "conversation_id", "role", "content", "run_id", "created_at"),
+        ),
+        "sessions": rows(
+            ConversationSession,
+            (
+                "id",
+                "conversation_id",
+                "project_id",
+                "epoch",
+                "graph_version",
+                "state_version",
+                "status",
+                "input_frontier",
+                "owner_run_id",
+                "owner_fence",
+            ),
+        ),
+        "session_entries": rows(
+            SessionEntry,
+            ("id", "session_id", "sequence", "stable_id", "provenance", "reference_id"),
+        ),
+        "runs": rows(
+            Run,
+            (
+                "id",
+                "conversation_id",
+                "kind",
+                "graph_version",
+                "status",
+                "fence",
+                "session_id",
+                "execution_configuration",
+                "ended_at",
+            ),
+        ),
+        "jobs": rows(
+            RunJob,
+            (
+                "run_id",
+                "owner_id",
+                "fence",
+                "lease_until",
+                "dispatch_generation",
+                "available_at",
+            ),
+        ),
+        "outbox": rows(
+            Outbox,
+            (
+                "id",
+                "destination",
+                "type",
+                "conversation_id",
+                "run_id",
+                "processed_at",
+                "dispatch_generation",
+                "transport_epoch",
+                "publish_attempts",
+                "next_attempt_at",
+                "publisher_claim_id",
+                "publisher_lease_until",
+            ),
+        ),
+        "artifacts": rows(
+            Artifact,
+            (
+                "id",
+                "conversation_id",
+                "project_id",
+                "sha256",
+                "size_bytes",
+                "relative_storage_key",
+                "status",
+            ),
+        ),
+    }
+
+
+@pytest.fixture
+def owner():
+    """One owner the boundary cases seed old work for."""
+    suffix = uuid.uuid4().hex[:8]
+    with TestSessionLocal() as db:
+        user = User(
+            username=f"native_old_lane_{suffix}",
+            email=f"native_old_lane_{suffix}@example.test",
+            password_hash="hash",
+        )
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name=f"old-lane-{suffix}")
+        db.add(project)
+        db.commit()
+        return user.id
+
+
+def _seed_old_conversation(owner_id, title: str, *, agent_runtime: str | None = None) -> str:
+    """One conversation this runtime does not own, in a shape it never assigns.
+
+    Written through a raw table insert: the creation door assigns this
+    runtime's marker, so an existing row can only arrive unmarked (the
+    migration's NULL) or marked with some other generation - both shapes stay
+    outside every durable door this runtime runs.
+    """
+    from sqlalchemy import insert
+
+    conversation_id = uuid.uuid4()
+    with TestSessionLocal() as db:
+        db.execute(
+            insert(Conversation).values(
+                id=conversation_id,
+                user_id=owner_id,
+                project_id=_project_id_of(db, owner_id),
+                title=title,
+                agent_runtime=agent_runtime,
+            )
+        )
+        db.commit()
+    return str(conversation_id)
+
+
+def _project_id_of(db, owner_id) -> uuid.UUID:
+    return (
+        db.query(Project)
+        .filter(Project.owner_user_id == owner_id)
+        .with_for_update()
+        .first()
+        .id
+    )
+
+
+def _seed_old_graph6_job(owner_id, conversation_id: str) -> uuid.UUID:
+    """An older experimental graph-6 session, run and queued command under it."""
+    with TestSessionLocal() as db:
+        session = ConversationSession(
+            id=uuid.uuid4(),
+            conversation_id=uuid.UUID(conversation_id),
+            project_id=_project_id_of(db, owner_id),
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="active",
+            input_frontier=1,
+        )
+        db.add(session)
+        db.flush()
+        run = Run(
+            conversation_id=uuid.UUID(conversation_id),
+            project_id=_project_id_of(db, owner_id),
+            session_id=session.id,
+            kind="chat",
+            graph_version=6,
+            status="queued",
+            fence=0,
+        )
+        db.add(run)
+        db.flush()
+        db.add(
+            RunJob(
+                run_id=run.id,
+                fence=0,
+                dispatch_generation=1,
+                available_at=datetime.now(UTC) - timedelta(seconds=5),
+            )
+        )
+        db.flush()
+        transport = db.get(MessageTransportState, 1)
+        transport.active = True
+        transport.execution_open = True
+        db.flush()
+        enqueue_run(db, run.id, 1, epoch=transport.transport_epoch)
+        db.commit()
+        return session.id
+
+
+def _seed_terminal_episode(
+    owner_id: uuid.UUID, conversation_id: str, *, days_old: int, store_root: Path
+) -> dict:
+    """One terminal run, its events, a due publication and artifact bytes.
+
+    The shape the retention doors (expiry metrics and the actual prune) and
+    the relay scan read: a terminal run with no session link, its events, one
+    publishable envelope that is due, and an artifact whose bytes live under
+    the artifact store root. Seeded for every marker shape so the sweep's
+    MEMBERSHIP - not its existence - is what a case proves.
+    """
+    conversation_uuid = uuid.UUID(conversation_id)
+    old = datetime.now(UTC) - timedelta(days=days_old)
+    artifact_body = f"old artifact bytes {conversation_uuid}".encode()
+    artifact_key = f"old-lane/{conversation_uuid}/content"
+    artifact_path = store_root / artifact_key
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+    with artifact_path.open("wb") as handle:
+        handle.write(artifact_body)
+    with TestSessionLocal() as db:
+        project_id = _project_id_of(db, owner_id)
+        run = Run(
+            conversation_id=conversation_uuid,
+            project_id=project_id,
+            kind="chat",
+            graph_version=6,
+            status="completed",
+            ended_at=old,
+            session_id=None,
+        )
+        db.add(run)
+        db.flush()
+        db.add_all(
+            Event(
+                conversation_id=conversation_uuid,
+                project_id=project_id,
+                run_id=run.id,
+                sequence=sequence,
+                type="step.observed",
+                payload="{}",
+                created_at=old,
+            )
+            for sequence in (1, 2)
+        )
+        db.flush()
+        db.add(
+            RunJob(
+                run_id=run.id,
+                fence=0,
+                dispatch_generation=1,
+                available_at=old,
+                lease_until=old + timedelta(minutes=5),
+            )
+        )
+        db.flush()
+        transport = db.get(MessageTransportState, 1)
+        db.add(
+            Outbox(
+                conversation_id=conversation_uuid,
+                type="run.observe",
+                payload="{}",
+                destination="command",
+                run_id=run.id,
+                message_id=uuid.uuid4(),
+                subject=f"openship.{transport.installation_id.hex}.v1.command.run-observe",
+                created_at=old,
+                next_attempt_at=old,
+                dispatch_generation=1,
+                transport_epoch=transport.transport_epoch,
+            )
+        )
+        db.flush()
+        artifact = Artifact(
+            conversation_id=conversation_uuid,
+            project_id=project_id,
+            kind="upload",
+            media_type="text/plain",
+            display_name="old-artifact",
+            size_bytes=len(artifact_body),
+            sha256=hashlib.sha256(artifact_body).hexdigest(),
+            relative_storage_key=str(artifact_path.relative_to(store_root)),
+            source="seeded",
+            created_at=old,
+        )
+        db.add(artifact)
+        db.commit()
+        return {
+            "run_id": run.id,
+            "artifact_id": artifact.id,
+            "artifact_path": artifact_path,
+        }
+
+
+def _artifact_digests(store_root: Path, conversation_ids=None) -> dict:
+    """Every artifact file's content hash, keyed by its storage key."""
+    with TestSessionLocal() as db:
+        query = db.query(Artifact).filter(
+            Artifact.relative_storage_key.is_not(None)
+        )
+        if conversation_ids is not None:
+            query = query.filter(
+                Artifact.conversation_id.in_(
+                    [uuid.UUID(value) for value in conversation_ids]
+                )
+            )
+        rows = query.all()
+    return {
+        row.relative_storage_key: (
+            hashlib.sha256((store_root / row.relative_storage_key).read_bytes()).hexdigest()
+            if (store_root / row.relative_storage_key).exists()
+            else "<absent>"
+        )
+        for row in rows
+    }
+
+
+def _lane(monkeypatch, client, authorized_client, tmp_path, *, scenario="ordinary-two-turns"):
+    """One native journey over the application's own doors, gate explicitly on."""
+    return NativeJourney(
+        monkeypatch, client, authorized_client, tmp_path, scenario=scenario
+    )
+
+
+# --- boundary: the generation door and the exclusion proof ---
+
+
+def test_new_conversation_gets_server_generation(client, authorized_client):
+    response = client.post(
+        "/api/conversations", json={"title": "Native generation"}, headers=authorized_client
+    )
+    assert response.status_code == 201, response.text
+    conversation_id = response.json()["id"]
+    read = client.get(
+        f"/api/conversations/{conversation_id}", headers=authorized_client
+    )
+    assert read.status_code == 200, read.text
+    assert read.json()["agent_runtime"] == RUNTIME_GENERATION
+    with TestSessionLocal() as db:
+        conversation = db.get(Conversation, uuid.UUID(conversation_id))
+        assert conversation.agent_runtime == RUNTIME_GENERATION
+
+
+def test_old_submission_writes_nothing(client, authorized_client, owner):
+    old_id = _seed_old_conversation(owner, "Written before this runtime")
+    before = _fingerprint(TestSessionLocal())
+    with TestSessionLocal() as db:
+        with pytest.raises(HTTPException) as refused:
+            submit_message(
+                db,
+                user_id=owner,
+                conversation_id=uuid.UUID(old_id),
+                request=MessageAdmissionRequest(
+                    content="run this conversation for me",
+                    client_request_id=str(uuid.uuid4()),
+                ),
+            )
+        detail = refused.value.detail
+        assert refused.value.status_code == 409
+    assert detail["error"]["code"] == "conversation_runtime_unavailable"
+    after = _fingerprint(TestSessionLocal())
+    assert after == before
+    with TestSessionLocal() as db:
+        assert (
+            db.query(Message)
+            .filter_by(conversation_id=uuid.UUID(old_id))
+            .count()
+            == 0
+        )
+
+
+def test_old_graph6_session_is_not_native(client, authorized_client, owner):
+    old_id = _seed_old_conversation(owner, "Older graph-6 lane")
+    session_id = _seed_old_graph6_job(owner, old_id)
+    before = _fingerprint(TestSessionLocal())
+    with TestSessionLocal() as db:
+        with pytest.raises(HTTPException) as refused:
+            submit_message(
+                db,
+                user_id=owner,
+                conversation_id=uuid.UUID(old_id),
+                request=MessageAdmissionRequest(
+                    content="continue the old lane",
+                    client_request_id=str(uuid.uuid4()),
+                ),
+            )
+        assert refused.value.status_code == 409
+        assert refused.value.detail["error"]["code"] == "conversation_runtime_unavailable"
+    with TestSessionLocal() as db:
+        held = db.get(ConversationSession, session_id)
+        assert held.state_version == 1
+        assert held.graph_version == 6
+    after = _fingerprint(TestSessionLocal())
+    assert after == before
+
+
+def test_disabled_new_submission_has_no_v5_fallback(
+    client, authorized_client, monkeypatch
+):
+    """A closed rollout gate refuses a new agent submission before any write.
+
+    The v6 door refuses with its coded 503 before a Message, inbox entry,
+    event or job row exists: nothing lands on the inbox, nothing is claimed,
+    and the deleted task bridge plus the manual writer branch stay unreachable
+    for agent submissions - the runtime never falls back to an older engine.
+    """
+    monkeypatch.setattr(settings, "planning_v2_enabled", False)
+    creation = client.post(
+        "/api/conversations", json={"title": "Gate closed"}, headers=authorized_client
+    )
+    assert creation.status_code == 201, creation.text
+    conversation_id = creation.json()["id"]
+    before = _fingerprint(TestSessionLocal())
+    response = client.post(
+        f"/api/runs/{conversation_id}/messages",
+        json={"content": "start", "client_request_id": str(uuid.uuid4())},
+        headers=authorized_client,
+    )
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "planning_v2_disabled"
+    after = _fingerprint(TestSessionLocal())
+    assert after == before
+    with TestSessionLocal() as db:
+        assert (
+            db.query(Message)
+            .filter_by(conversation_id=uuid.UUID(conversation_id))
+            .count()
+            == 0
+        ), "the refusal wrote no Message row"
+        assert (
+            db.query(Run)
+            .filter_by(conversation_id=uuid.UUID(conversation_id))
+            .count()
+            == 0
+        ), "the refusal wrote no Run of any generation"
+
+
+def test_old_pending_jobs_are_not_claimed_relayed_or_expired(
+    owner, monkeypatch, tmp_path
+):
+    """Nothing this runtime owns is claimed, relayed, expired or pruned.
+
+    Every door runs, not a stand-in predicate: the exact command claim
+    (:func:`claim_run`), the relay's own selection scan
+    (:func:`claim_outbox_batch`), the retention expiry metrics
+    (:func:`dry_run_retention`) and the actual prune (:func:`run_retention`
+    with ``dry_run=False``). The comparison covers related rows, leases,
+    status, outbox attempt fields and the artifact's file bytes, and the
+    native lane's own rows are the only movement.
+    """
+    store_root = tmp_path / "artifacts"
+    store_root.mkdir()
+    old_id = _seed_old_conversation(owner, "Old pending work")
+    session_id = _seed_old_graph6_job(owner, old_id)
+    unknown_id = _seed_old_conversation(
+        owner, "Unknown marker lane", agent_runtime="v5-legacy-1"
+    )
+    _seed_terminal_episode(owner, old_id, days_old=60, store_root=store_root)
+    _seed_terminal_episode(
+        owner, unknown_id, days_old=60, store_root=store_root
+    )
+    old_lane = _fingerprint(
+        TestSessionLocal(), conversation_ids=[old_id, unknown_id]
+    )
+    old_digests = _artifact_digests(
+        store_root, conversation_ids=[old_id, unknown_id]
+    )
+    with TestSessionLocal() as db:
+        run_id = _run_of(db, session_id)
+        metrics_before = dry_run_retention(db)
+        relayed_old = claim_outbox_batch(
+            TestSessionLocal, conversation_id=uuid.UUID(old_id), limit=10
+        )
+        relayed_unknown = claim_outbox_batch(
+            TestSessionLocal, conversation_id=uuid.UUID(unknown_id), limit=10
+        )
+        assert relayed_old == [] and relayed_unknown == [], (
+            "the relay scan leases, publishes and rewrites nothing bound to a "
+            "conversation this runtime does not own"
+        )
+    # The native lane's own work, so a sweep that swept nothing at all could
+    # not pass: this runtime's expired rows DO move, and only its own.
+    native_id = _seed_old_conversation(
+        owner, "Native terminal lane", agent_runtime=RUNTIME_GENERATION
+    )
+    _seed_terminal_episode(
+        owner, native_id, days_old=60, store_root=store_root
+    )
+    with TestSessionLocal() as db:
+        relayed_native = claim_outbox_batch(
+            TestSessionLocal, conversation_id=uuid.UUID(native_id), limit=10
+        )
+    assert len(relayed_native) == 1, "the same scan claims this runtime's own work"
+    with TestSessionLocal() as db:
+        native_rows = (
+            db.query(Outbox)
+            .filter(Outbox.conversation_id == uuid.UUID(native_id))
+            .all()
+        )
+    assert all(
+        row.publish_attempts == 1 and row.publisher_claim_id is not None
+        for row in native_rows
+    ), "the native lane's own envelope paid exactly one attempt and leased"
+    with TestSessionLocal() as db:
+        decision = claim_run(
+            db,
+            run_id=run_id,
+            generation=1,
+            epoch=db.get(MessageTransportState, 1).transport_epoch,
+            worker_id="native-boundary",
+            lease_seconds=600,
+        )
+    assert decision.kind == "disposed"
+    assert decision.code == "session_generation_unavailable"
+    with TestSessionLocal() as db:
+        selected = (
+            db.query(Outbox)
+            .join(Conversation)
+            .filter(
+                Outbox.run_id == run_id,
+                native_conversation_predicate(),
+            )
+            .count()
+        )
+        assert selected == 0
+    with TestSessionLocal() as db:
+        events_before = {
+            conversation_id: db.query(Event).filter_by(
+                conversation_id=uuid.UUID(conversation_id)
+            ).count()
+            for conversation_id in (old_id, unknown_id, native_id)
+        }
+        metrics_after = dry_run_retention(db)
+        retention = run_retention(db)
+        events_after = {
+            conversation_id: db.query(Event).filter_by(
+                conversation_id=uuid.UUID(conversation_id)
+            ).count()
+            for conversation_id in (old_id, unknown_id, native_id)
+        }
+        after = _fingerprint(db, conversation_ids=[old_id, unknown_id])
+        held = db.get(ConversationSession, session_id)
+        assert (
+            held.state_version == 1
+            and held.graph_version == 6
+            and held.status == "active"
+        )
+    assert after == old_lane
+    assert (
+        _artifact_digests(store_root, conversation_ids=[old_id, unknown_id])
+        == old_digests
+    ), "no artifact byte moved"
+    assert events_after[old_id] == events_before[old_id] == 2
+    assert events_after[unknown_id] == events_before[unknown_id] == 2
+    assert events_after[native_id] == 0, "the native lane's own expired events pruned"
+    assert events_before[native_id] == 2
+    assert retention["pruned_events"] >= 2
+    eligible_delta = {
+        key: metrics_after[key] - metrics_before[key]
+        for key in metrics_after
+        if key.startswith("eligible_")
+    }
+    assert eligible_delta == {
+        "eligible_events": 2,
+        "eligible_checkpoints": 1,
+        "eligible_runs": 1,
+    } | {
+        key: 0
+        for key in eligible_delta
+        if key
+        not in {"eligible_events", "eligible_checkpoints", "eligible_runs"}
+    }, (
+        "the expiry set gained exactly the native lane's own two events, run "
+        "and checkpoint thread: no old row entered it"
+    )
+    with TestSessionLocal() as db:
+        old_outbox = (
+            db.query(Outbox)
+            .filter(
+                Outbox.conversation_id.in_(
+                    [uuid.UUID(old_id), uuid.UUID(unknown_id)]
+                )
+            )
+            .all()
+        )
+    assert all(
+        row.publish_attempts == 0
+        and row.publisher_claim_id is None
+        and row.publisher_lease_until is None
+        for row in old_outbox
+    ), "no old envelope paid an attempt or took a publisher lease"
+
+
+def _run_of(db, session_id) -> uuid.UUID:
+    run = (
+        db.query(Run)
+        .filter(Run.session_id == session_id, Run.graph_version == 6)
+        .one()
+    )
+    return run.id
+
+
+# --- spine and G0: one graph, one thread, no bridge, truthful ends ---
+
+
+def test_new_conversation_two_turns_share_one_thread(client, authorized_client, monkeypatch, tmp_path):
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path)
+    conversation_id = journey.create_conversation(title="One thread")
+    assert journey.submit("first turn")["status_code"] == 202
+    assert journey.drain() == [True]
+    assert journey.submit("second turn")["status_code"] == 202
+    assert journey.drain() == [True]
+    with TestSessionLocal() as db:
+        sessions = db.query(ConversationSession).filter_by(
+            conversation_id=uuid.UUID(conversation_id)
+        ).all()
+    assert len(sessions) == 1
+    assert journey.threads == [str(sessions[0].id)]
+    assert journey.live_factory_calls == []
+
+
+def test_first_answer_appears_in_second_request(client, authorized_client, monkeypatch, tmp_path):
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path)
+    journey.create_conversation(title="Continuity")
+    assert journey.submit("first turn")["status_code"] == 202
+    assert journey.drain() == [True]
+    assert journey.submit("second turn")["status_code"] == 202
+    assert journey.drain() == [True]
+    assert journey.script_consumed == 4
+    assert journey.requests == 4
+    second_interpretation = journey.transport.observed_requests[2]
+    second_answer = journey.transport.observed_requests[3]
+    assert any(_FIRST_ANSWER in content for content in second_interpretation)
+    assert any(_FIRST_ANSWER in content for content in second_answer)
+
+
+def test_native_worker_never_builds_inmemory_saver(client, authorized_client, monkeypatch, tmp_path):
+    built: list[str] = []
+    maintained_saver = InMemorySaver
+
+    def counting_saver(*args, **kwargs):
+        built.append("in-memory")
+        return maintained_saver(*args, **kwargs)
+
+    monkeypatch.setattr("langgraph.checkpoint.memory.InMemorySaver", counting_saver)
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path)
+    conversation_id = journey.create_conversation(title="No bridge")
+    assert journey.submit("first turn")["status_code"] == 202
+    assert journey.drain() == [True]
+    assert journey.threads == [_session_id_of(conversation_id)]
+    assert built == []
+    assert _bridge_symbols() == []
+
+
+def _session_id_of(conversation_id: str) -> str:
+    with TestSessionLocal() as db:
+        sessions = db.query(ConversationSession).filter_by(
+            conversation_id=uuid.UUID(conversation_id)
+        ).all()
+    assert len(sessions) == 1
+    return str(sessions[0].id)
+
+
+def test_worker_never_calls_task_turn(client, authorized_client, monkeypatch, tmp_path):
+    bridge_calls: list[str] = []
+
+    def counting_build_task_graph(*args, **kwargs):
+        bridge_calls.append("task-turn")
+        raise AssertionError("the bridge is gone: nothing may build it")
+
+    monkeypatch.setattr("src.openship.runs.task_graph.build_task_graph", counting_build_task_graph)
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path)
+    journey.create_conversation(title="No task turn")
+    assert journey.submit("first turn")["status_code"] == 202
+    assert journey.drain() == [True]
+    assert bridge_calls == []
+    assert _bridge_symbols() == []
+    assert journey.script_consumed == 2
+    assert journey.live_factory_calls == []
+
+
+def test_invalid_interpretation_never_mints_task_or_dispatch(client, authorized_client, monkeypatch, tmp_path):
+    journey = _lane(
+        monkeypatch, client, authorized_client, tmp_path, scenario="interpretation-invalid"
+    )
+    journey.create_conversation(title="Invalid interpretation")
+    assert journey.submit("what does this mean?")["status_code"] == 202
+    assert journey.drain() == [True]
+    assert journey.script_consumed == 1
+    published = [
+        item for item in journey.snapshot()["messages"] if item["role"] == "assistant"
+    ]
+    assert len(published) == 1
+    assert "started no task" in published[0]["content"]
+    ledger = journey.ledger()
+    assert (
+        ledger["tasks"]
+        == ledger["plans"]
+        == ledger["operations"]
+        == ledger["step_attempts"]
+        == ledger["input_bindings"]
+        == 0
+    )
+
+
+def test_task_path_is_explicitly_not_ready_without_dispatch(client, authorized_client, monkeypatch, tmp_path):
+    journey = _lane(
+        monkeypatch, client, authorized_client, tmp_path, scenario="interpretation-task"
+    )
+    journey.create_conversation(title="Task not ready")
+    assert journey.submit("chart the observations")["status_code"] == 202
+    assert journey.drain() == [True]
+    assert journey.script_consumed == 1
+    published = [
+        item for item in journey.snapshot()["messages"] if item["role"] == "assistant"
+    ]
+    assert len(published) == 1
+    assert "task path is not ready" in published[0]["content"]
+    ledger = journey.ledger()
+    assert (
+        ledger["tasks"]
+        == ledger["plans"]
+        == ledger["operations"]
+        == ledger["step_attempts"]
+        == ledger["input_bindings"]
+        == 0
+    )
+    assert journey.live_factory_calls == []
+
+
+def test_new_episode_clears_transients_not_entries(client, authorized_client, monkeypatch, tmp_path):
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path)
+    journey.create_conversation(title="Transients")
+    assert journey.submit("first turn")["status_code"] == 202
+    assert journey.drain() == [True]
+    assert journey.submit("second turn")["status_code"] == 202
+    assert journey.drain() == [True]
+    with TestSessionLocal() as db:
+        entries = (
+            db.query(SessionEntry)
+            .filter_by(session_id=uuid.UUID(_session_id_of(journey.conversation_id)))
+            .all()
+        )
+    inputs = [item for item in entries if item.stable_id.startswith("input:")]
+    assert len(inputs) == 2
+    assert len(entries) == 4
+    transcript = journey.snapshot()["messages"]
+    roles = [item["role"] for item in transcript]
+    assert roles == ["user", "assistant", "user", "assistant"]
+
+
+def test_gate_off_never_calls_legacy_factory(client, authorized_client, monkeypatch):
+    """Gate-closed submissions refuse at the v6 door and touch no writer.
+
+    The maintained chat writer branch (the only pre-Task-10 v5 writer that
+    stays for manual non-agent callers) is the counted evidence: a closed-gate
+    agent submission must not reach it, and the refusal lands before any row.
+    """
+    monkeypatch.setattr(settings, "planning_v2_enabled", False)
+    legacy_calls: list[str] = []
+    maintained_writer = __import__(
+        "src.openship.runs.service", fromlist=["submit_turn"]
+    ).submit_turn
+
+    def counting_writer(*args, **kwargs):
+        legacy_calls.append("submit-turn")
+        return maintained_writer(*args, **kwargs)
+
+    monkeypatch.setattr("src.openship.runs.service.submit_turn", counting_writer)
+    creation = client.post(
+        "/api/conversations", json={"title": "Closed gate"}, headers=authorized_client
+    )
+    assert creation.status_code == 201, creation.text
+    conversation_id = creation.json()["id"]
+    before = _fingerprint(TestSessionLocal())
+    response = client.post(
+        f"/api/runs/{conversation_id}/messages",
+        json={"content": "start", "client_request_id": str(uuid.uuid4())},
+        headers=authorized_client,
+    )
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "planning_v2_disabled"
+    after = _fingerprint(TestSessionLocal())
+    assert after == before
+    assert legacy_calls == []
+    with TestSessionLocal() as db:
+        assert (
+            db.query(Run)
+            .filter_by(conversation_id=uuid.UUID(conversation_id))
+            .count()
+            == 0
+        )
+
+
+def test_native_state_version_is_two(client, authorized_client, monkeypatch, tmp_path):
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path)
+    conversation_id = journey.create_conversation(title="State two")
+    assert journey.submit("first turn")["status_code"] == 202
+    assert journey.drain() == [True]
+    with TestSessionLocal() as db:
+        sessions = db.query(ConversationSession).filter_by(
+            conversation_id=uuid.UUID(conversation_id)
+        ).all()
+        conversation = db.get(Conversation, uuid.UUID(conversation_id))
+    assert len(sessions) == 1
+    assert sessions[0].state_version == STATE_VERSION
+    assert sessions[0].graph_version == 6
+    assert conversation.agent_runtime == RUNTIME_GENERATION

@@ -1,0 +1,16 @@
+[
+  {
+    "expects": {
+      "contains": [
+        "Stage: interpret the admitted conversation turn"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [\"the plan this runtime has not built yet\"], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+      ],
+      "finish_reason": "stop",
+      "usage": [320, 50, 370]
+    }
+  }
+]

@@ -96,7 +96,25 @@ def effective_loop_limits(
             max_repairs_per_step=max(0, attempts - 1),
             decision_expiry_hours=24,
         )
-    ceilings = execution.task_limits
+    return task_ceilings(
+        execution.task_limits,
+        profile_limits=profile_limits,
+        max_generation_attempts=max_generation_attempts,
+    )
+
+
+def task_ceilings(
+    ceilings: TaskLimits,
+    *,
+    profile_limits: RunLimits | None = None,
+    max_generation_attempts: int | None = None,
+) -> TaskLimits:
+    """One lowering of declared task ceilings: caps narrow, never widen.
+
+    This is the single ceiling arithmetic both runtime shapes share: the v6
+    admission door has no execution snapshot to read ceilings out of, so it
+    lowers the task ceilings it resolved itself through this same body.
+    """
     attempts = ceilings.max_generation_attempts
     per_request = ceilings.max_output_tokens_per_request
     if max_generation_attempts is not None:

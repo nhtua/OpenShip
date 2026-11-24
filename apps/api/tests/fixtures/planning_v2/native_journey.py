@@ -1,0 +1,382 @@
+# The v6-native connected lane fixture (Task 1 of the v6-native completion plan).
+#
+# Everything enters through the application: HTTP auth, the conversation
+# creation door, real inbox message admission, the durable queue and the real
+# ``Worker``. The only replaced edges are external: the model SDK transport
+# (the maintained static script transport over pre-generated response JSON) and
+# the artifact store's local root. The worker's saver stands in for the guarded
+# PostgreSQL saver at the worker's declared injection edge, and a recording
+# subclass of the maintained transport adds observation only - it never answers.
+#
+# Setup data is allowed data only: users, projects, conversations, uploaded
+# input bytes, static scripts. No task, plan, attempt, operation or verdict row
+# is ever seeded here; the connected cases read what the product wrote.  # rayloc:ignore
+from __future__ import annotations
+
+import base64
+import hashlib
+import uuid
+from pathlib import Path
+
+from langgraph.checkpoint.memory import InMemorySaver
+
+from src.openship.artifacts.filesystem import LocalArtifactStore
+from src.openship.config import settings
+from src.openship.messaging.models import MessageTransportState
+from src.openship.runs.models import Outbox, ProviderAttempt, Run
+from src.openship.runs.queue import Claim, claim_run
+from src.openship.runs.worker import Worker
+from tests.conftest import TestSessionLocal
+from tests.fixtures.planning_v2.model_transport import (
+    StrictScriptTransport,
+    _request_facts,
+    install_static_model,
+    load_script,
+)
+
+#: The scenario scripts the lane's model turns answer from. Static
+#: pre-generated response JSON only: no live model traffic and no refresh
+#: during setup or run.
+_SCENARIO_SCRIPTS = (
+    "ordinary-two-turns",
+    "interpretation-invalid",
+    "interpretation-task",
+)
+
+
+class _RecordingScriptTransport(StrictScriptTransport):
+    """The maintained static transport plus read-only request observation.
+
+    ``create`` stays the maintained one: this subclass records the same
+    bounded request facts the transport already computes, so a case can name
+    what a later model request actually carried instead of trusting a copy.
+
+    The one addition a connected lane needs is the SDK's terminal chunk: the
+    maintained static script answers a stage with content parts, while the real
+    Chat Completions stream closes with a finish reason and a usage report. The
+    script declares both (``finish_reason`` and ``usage`` next to its parts), so
+    this subclass only replays what the pre-generated answer already says.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.observed_requests: list[tuple[str, ...]] = []
+        self._observed_count = 0
+
+    async def create(self, **kwargs):
+        self._observed_count += 1
+        self.observed_requests.append(tuple(_request_facts(kwargs)["contents"]))
+        return await super().create(**kwargs)
+
+    def _chunks(self, answer: dict) -> list:
+        from tests.providers.conftest import sdk_chunk
+
+        parts = answer.get("parts")
+        if parts is None:
+            return super()._chunks(answer)
+        chunks = [sdk_chunk(content=part) for part in parts]
+        usage = answer.get("usage")
+        chunks.append(
+            sdk_chunk(
+                finish_reason=str(answer.get("finish_reason") or "stop"),
+                usage=tuple(usage) if usage is not None else None,
+            )
+        )
+        return chunks
+
+    @property
+    def observed_requests_count(self) -> int:
+        return self._observed_count
+
+
+class ThreadRecordingSaver(InMemorySaver):
+    """CREDENTIAL-FREE IN-MEMORY SAVER STAND-IN for the guarded durable saver.
+
+    The production saver is :class:`GuardedPostgresSaver`
+    (:mod:`src.openship.runs.sessions.checkpointer`), PostgreSQL-backed, so no
+    credential-free lane can drive it: this stand-in covers the credential-free
+    HALF of the connected journey only, and the guarded-durable-saver half of
+    G0 stays OPEN until the user authorizes the PostgreSQL lane. It is injected
+    at the worker's declared checkpointer edge (never built inside the worker),
+    and the maintained in-memory checkpoint code answers unchanged; this
+    subclass only notes the thread ids it was driven under, which is what the
+    connected continuity cases read back.
+
+    The maintained in-memory checkpoint code answers unchanged; this subclass
+    only notes the thread ids it was driven under, which is what the connected
+    continuity cases read back.
+    """
+
+    def __init__(self, *, observed_threads: list[str]):
+        super().__init__()
+        self._observed_threads = observed_threads
+
+    def _observed(self, config) -> None:
+        configurable = (config or {}).get("configurable") or {}
+        thread_id = configurable.get("thread_id")
+        if thread_id is not None and str(thread_id) not in self._observed_threads:
+            self._observed_threads.append(str(thread_id))
+
+    def get_tuple(self, config):
+        self._observed(config)
+        return super().get_tuple(config)
+
+    def get_state(self, config):
+        self._observed(config)
+        return super().get_state(config)
+
+    def put(self, config, *args, **kwargs):
+        self._observed(config)
+        return super().put(config, *args, **kwargs)
+
+    def put_writes(self, config, *args, **kwargs):
+        self._observed(config)
+        return super().put_writes(config, *args, **kwargs)
+
+
+class NativeJourney:
+    """One credential-free native journey over the application's own doors."""
+
+    def __init__(
+        self,
+        monkeypatch,
+        client,
+        headers: dict,
+        tmp_path,
+        *,
+        scenario: str = "ordinary-two-turns",
+    ):
+        if scenario not in _SCENARIO_SCRIPTS:
+            raise AssertionError(
+                f"no native scenario script {scenario!r}: the lane answers only "
+                "from its pre-generated scenarios"
+            )
+        self.headers = headers
+        self.client = client
+        self.tmp_path = Path(tmp_path)
+        #: The rollout gate this installation runs under. The deployment default
+        #: stays False everywhere else; this lane names its own gate explicitly.
+        monkeypatch.setattr(settings, "planning_v2_enabled", True)
+        self.transport = _RecordingScriptTransport(
+            load_script(scenario),
+            record_path=self.tmp_path / "model-transport-calls.jsonl",
+        )
+        #: The maintained adapter's SDK-client door is poisoned: an attempt to
+        #: build a real provider client records and raises, so the lane can
+        #: prove nothing fell back to a live provider anywhere.
+        self.live_factory_calls: list[str] = []
+        install_static_model(
+            monkeypatch, self.transport, poison_factory_calls=self.live_factory_calls
+        )
+        self.threads: list[str] = []
+        #: Credential-free in-memory saver stand-in at the worker's declared
+        #: injection edge; the guarded durable GuardedPostgresSaver half of the
+        #: journey stays OPEN until the PostgreSQL lane is authorized.
+        self.saver = ThreadRecordingSaver(observed_threads=self.threads)
+        self.storage_root = self.tmp_path / "artifacts"
+        self.storage_id = uuid.uuid4()
+        monkeypatch.setattr(settings, "artifact_root", self.storage_root)
+        monkeypatch.setattr(settings, "artifact_storage_id", self.storage_id)
+        store = LocalArtifactStore(self.storage_root, self.storage_id)
+        store.initialize()
+        self.store = store
+        monkeypatch.setattr(
+            "src.openship.artifacts.routes.configured_store", lambda: store
+        )
+        self.conversation_id: str | None = None
+        self.worker_restarts = 0
+
+    def open_transport_gates(self) -> None:
+        """Open this installation's own transport gates, as a deployment does."""
+        with TestSessionLocal() as db:
+            transport = db.get(MessageTransportState, 1)
+            assert transport is not None, "the migration seeds the transport gate"
+            transport.active = True
+            transport.execution_open = True
+            db.commit()
+
+    def create_conversation(self, title: str = "Native lane") -> str:
+        """Create one conversation through the application's creation door."""
+        response = self.client.post(
+            "/api/conversations", json={"title": title}, headers=self.headers
+        )
+        assert response.status_code == 201, f"creation refused: {response.text}"
+        self.conversation_id = str(response.json()["id"])
+        self.open_transport_gates()
+        return self.conversation_id
+
+    def upload_csv(self, name: str, data: str) -> str:
+        """Land input bytes through the artifact upload door; bytes only."""
+        assert self.conversation_id is not None, "no conversation to upload into"
+        body = data.encode()
+        digest = hashlib.sha256(body).digest()
+        response = self.client.post(
+            f"/api/conversations/{self.conversation_id}/artifacts",
+            content=body,
+            headers={
+                **self.headers,
+                "Idempotency-Key": str(uuid.uuid4()),
+                "Digest": "sha-256=" + base64.b64encode(digest).decode(),
+                "X-Artifact-Name": name,
+                "Content-Type": "text/plain",
+            },
+        )
+        assert response.status_code == 201, f"upload refused: {response.text}"
+        return str(response.json()["id"])
+
+    def submit(self, text: str) -> dict:
+        """Admit one message through real inbox admission and return its reply."""
+        assert self.conversation_id is not None, "no conversation to submit into"
+        response = self.client.post(
+            f"/api/runs/{self.conversation_id}/messages",
+            json={
+                "content": text,
+                "client_request_id": str(uuid.uuid4()),
+            },
+            headers=self.headers,
+        )
+        return {
+            "status_code": response.status_code,
+            "body": response.json() if response.status_code == 202 else None,
+        }
+
+    def drain(self) -> list[bool]:
+        """Run the real worker over every queued command this installation holds."""
+        processed: list[bool] = []
+        while True:
+            claim = self._next_claim()
+            if claim is None:
+                return processed
+            worker = self.restart_worker()
+            try:
+                processed.append(worker.process_job(claim))
+            finally:
+                worker.engine.dispose()
+
+    def _next_claim(self) -> Claim | None:
+        """Claim the next queued v6 command through the maintained command door."""
+        with TestSessionLocal() as db:
+            transport = db.get(MessageTransportState, 1)
+            if transport is None or not transport.active or self.conversation_id is None:
+                return None
+            command = (
+                db.query(Outbox)
+                .join(Run)
+                .filter(
+                    Outbox.destination == "command",
+                    Outbox.type == "run.execute",
+                    Outbox.conversation_id == uuid.UUID(self.conversation_id),
+                    Run.status == "queued",
+                    Run.graph_version == 6,
+                )
+                .order_by(Outbox.created_at)
+                .first()
+            )
+            if command is None:
+                return None
+            decision = claim_run(
+                db,
+                run_id=command.run_id,
+                generation=command.dispatch_generation,
+                epoch=transport.transport_epoch,
+                worker_id=f"native-lane-{self.worker_restarts + 1}",
+                lease_seconds=600,
+            )
+            db.commit()
+            if decision.kind != "claimed":
+                raise AssertionError(
+                    f"the queue refused its own command: {decision.kind} "
+                    f"code={decision.code}"
+                )
+            return decision.claim
+
+    def restart_worker(self) -> Worker:
+        """A fresh worker over the same installation: the restart boundary."""
+        self.worker_restarts += 1
+        return Worker(
+            worker_id=f"native-lane-{self.worker_restarts}",
+            session_factory=TestSessionLocal,
+            checkpointer=self.saver,
+        )
+
+    def snapshot(self) -> dict:
+        """The public view the browser reloads: the conversation's own messages."""
+        assert self.conversation_id is not None, "no conversation to read back"
+        response = self.client.get(
+            f"/api/conversations/{self.conversation_id}/messages",
+            headers=self.headers,
+        )
+        assert response.status_code == 200, f"snapshot read refused: {response.text}"
+        return {"messages": response.json()}
+
+    @property
+    def requests(self) -> int:
+        """Model requests the maintained transport actually served."""
+        return self.transport.observed_requests_count
+
+    @property
+    def script_consumed(self) -> int:
+        return self.transport.script_consumed
+
+    def ledger(self) -> dict:
+        """Row counts the product wrote for THIS lane, read back through the models.
+
+        Every count is scoped to the conversation this journey created: the
+        credential-free lane shares one database across modules, so a count that
+        swept the whole table would answer for someone else's lane. Scoping is by
+        the durable links only - task rows by their conversation, plan/step/
+        grant/decision/cycle/binding rows by the task they belong to, provider
+        attempts by their run and tool attempts by their operation - never by a
+        name prefix or a row this fixture wrote.
+        """
+        assert self.conversation_id is not None, "no conversation to count its ledger"
+        conversation_id = uuid.UUID(self.conversation_id)
+        from src.openship.execution.models import ToolAttempt, ToolOperation
+        from src.openship.runs.tasks.models import (
+            TaskDecisionRecord,
+            TaskGrantRecord,
+            TaskInputBinding,
+            TaskPlanRecord,
+            TaskRecord,
+            TaskRepairCycle,
+            TaskStepAttempt,
+        )
+
+        with TestSessionLocal() as db:
+            runs = [
+                row.id
+                for row in db.query(Run).filter(Run.conversation_id == conversation_id).all()
+            ]
+            tasks = [
+                row.id
+                for row in db.query(TaskRecord).filter(
+                    TaskRecord.conversation_id == conversation_id
+                ).all()
+            ]
+            operations = [
+                row.id
+                for row in db.query(ToolOperation).filter(
+                    ToolOperation.conversation_id == conversation_id
+                ).all()
+            ]
+
+            def _by_task(table):
+                return db.query(table).filter(table.task_id.in_(tasks)).count()
+
+            return {
+                "runs": len(runs),
+                "tasks": len(tasks),
+                "plans": _by_task(TaskPlanRecord),
+                "cycles": _by_task(TaskRepairCycle),
+                "step_attempts": _by_task(TaskStepAttempt),
+                "input_bindings": _by_task(TaskInputBinding),
+                "decisions": _by_task(TaskDecisionRecord),
+                "grants": _by_task(TaskGrantRecord),
+                "attempts": db.query(ProviderAttempt).filter(
+                    ProviderAttempt.run_id.in_(runs)
+                ).count(),
+                "tool_attempts": db.query(ToolAttempt).filter(
+                    ToolAttempt.operation_id.in_(operations)
+                ).count(),
+                "operations": len(operations),
+            }

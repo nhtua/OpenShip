@@ -13,15 +13,17 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import psycopg2
-from sqlalchemy import case, func
+from sqlalchemy import case, func, or_
 from sqlalchemy import select as sql_select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import aliased, sessionmaker
 
+from ..chat.models import Conversation
 from ..config import settings
 from ..database.session import SessionLocal
 from ..events.service import Event
 from ..runs.models import Outbox, Run, RunJob
+from ..runs.sessions.eligibility import RUNTIME_GENERATION
 from .connection import connect_nats
 from .failure import FailureHandoff
 from .models import (
@@ -261,6 +263,17 @@ def claim_outbox_batch(
                 Outbox.next_attempt_at <= claimed_at,
                 (Outbox.publisher_lease_until.is_(None))
                 | (Outbox.publisher_lease_until <= claimed_at),
+                # Old conversations never enter this scan: nothing here leases,
+                # publishes or rewrites a row bound to a conversation this
+                # runtime does not own. Conversation-less envelopes stay.
+                or_(
+                    Outbox.conversation_id.is_(None),
+                    Outbox.conversation_id.in_(
+                        sql_select(Conversation.id).where(
+                            Conversation.agent_runtime == RUNTIME_GENERATION
+                        )
+                    ),
+                ),
             )
             .filter(
                 (Outbox.destination != "event") | _earliest_unfinished_event_filter()

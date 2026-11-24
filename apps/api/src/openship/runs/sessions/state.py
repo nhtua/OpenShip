@@ -50,7 +50,7 @@ class ConversationState(FrozenModel):
     project_id: UUID
     epoch: int = Field(ge=1)
     graph_version: Literal[6]
-    state_version: Literal[1]
+    state_version: Literal[1, 2]
     entries: tuple[ConversationEntry, ...] = ()
     task_ids: tuple[UUID, ...] = ()
     artifact_refs: tuple[ArtifactRef, ...] = ()

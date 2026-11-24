@@ -55,6 +55,25 @@ def submit_message(
         ) from exc
 
     require_owned_conversation(db, user_id, str(conversation_id))
+    # The generation boundary is checked before any Message, inbox or event row
+    # exists: an old conversation is never scheduled, and a rollout-gate refusal
+    # never falls back to an older runtime.
+    from ..sessions.eligibility import require_native_conversation
+
+    require_native_conversation(db, conversation_id=conversation_id)
+    if not settings.planning_v2_enabled:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "code": "planning_v2_disabled",
+                    "message": (
+                        "Agent execution is not enabled for this installation; "
+                        "the submission is refused, not routed to an older runtime"
+                    ),
+                }
+            },
+        )
     # SQLite ignores FOR UPDATE; acquire its write lock before the replay and
     # routing reads. PostgreSQL already holds the row lock from scope admission.
     if db.get_bind().dialect.name == "sqlite":
@@ -139,7 +158,12 @@ def submit_message(
         message_id=message.id,
         client_request_id=request.client_request_id,
         request_digest=digest,
-        sequence=event.sequence,
+        # The inbox entry carries the input's 1-based ordinal (the admitted
+        # message's event sequence plus one), the same number the v6 session
+        # door pins as its input frontier: the door refuses a frontier below
+        # one, and the very first input of a fresh conversation has event
+        # sequence zero. Order is unchanged; only the counting base is.
+        sequence=event.sequence + 1,
         disposition=disposition,
         status=status,
         run_id=None,

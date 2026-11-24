@@ -43,6 +43,7 @@ from src.openship.runs.sessions.models import (
     SessionEntry,
     SessionStageRecord,
 )
+from src.openship.runs.sessions.stages import StageResult
 from src.openship.runs.task_graph import build_task_graph
 from src.openship.runs.tasks.allowances import TaskAllowanceRecord
 from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
@@ -584,10 +585,19 @@ def test_restart_replays_committed_effects_without_generation():
             config=config,
             durability="sync",
         )
-        committed = (
+        # The one graph commits two stage identities per turn: the interpretation
+        # and the generation answer. "Committed exactly once" is a claim about the
+        # generation stage, so the rows are named by what their result carries.
+        stage_rows = (
             db.query(SessionStageRecord).filter_by(session_id=session.id).all()
         )
+        committed = [
+            row
+            for row in stage_rows
+            if "text" in StageResult.model_validate_json(row.result_reference).payload
+        ]
         assert len(committed) == 1, "the stage was committed exactly once"
+        assert len(stage_rows) == 2, "both stage identities stayed committed"
         assert committed[0].stage_key == committed[0].digest
         assert clients.calls == 1, (
             "the restart reused the committed stage: no second generation"

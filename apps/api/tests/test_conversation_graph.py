@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import get_args
 from uuid import uuid4
@@ -19,12 +20,34 @@ from src.openship.runs.tasks.v6_contracts import (
     ConversationEpisodeLimits,
     ExecutionConfigV6,
 )
+from src.openship.sandboxes.profile_schema import ProfileCatalog, catalog_digest
 
 
 class FakeClients:
-    def __init__(self, answers):
+    def __init__(self, answers, *, classification: str = "informational"):
         self.answers = iter(answers)
         self.requests = []
+        self.classification = classification
+
+    def interpret(self, request):
+        # The interpretation leg of the one graph answers with the maintained
+        # assessment envelope; the stage, not this client, decides what a turn
+        # means. Nothing here builds another graph or another saver.
+        return json.dumps(
+            {
+                "assessment": {
+                    "classification": self.classification,
+                    "explanation": "fixture assessment",
+                    "evidence_refs": [],
+                    "missing_information": [],
+                    "failure": "none",
+                    "step_id": None,
+                    "unknowns": [],
+                    "risks": [],
+                    "recommended_recovery_action": None,
+                }
+            }
+        )
 
     def answer(self, request):
         self.requests.append(request)
@@ -44,14 +67,26 @@ def _runtime(
     conversation_id=None,
     project_id=None,
 ):
+    catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
     execution = ExecutionConfigV6.model_construct(
+        runtime_generation="v6-native-1",
         session_id=session_id or uuid4(),
         session_epoch=1,
         input_frontier=0,
+        allowed_capabilities=(),
         selected_artifacts=(),
+        profile_catalog=catalog,
+        profile_catalog_digest=catalog_digest(catalog),
+        aws_read_catalog_digest="a" * 64,
         task_context=SimpleNamespace(
             conversation_id=conversation_id or uuid4(),
             project_id=project_id or uuid4(),
+            original_intent="fixture intent",
+            scope="conversation",
+            mode="auto",
+            graph_version=6,
+            root_run_id=run_id or uuid4(),
+            initiator_id=uuid4(),
         ),
         episode_limits=ConversationEpisodeLimits(
             max_plan_steps=1,
@@ -139,7 +174,7 @@ def test_end_then_new_input_keeps_messages():
 
 
 def test_v6_task_turn_uses_runtime_task_lifecycle():
-    clients = FakeClients(["ordinary answer must not be used"])
+    clients = FakeClients(["ordinary answer must not be used"], classification="task")
     task_calls = []
 
     def task_turn(conversation_state):
@@ -159,9 +194,12 @@ def test_v6_task_turn_uses_runtime_task_lifecycle():
         config={"configurable": {"thread_id": str(uuid4())}},
         durability="sync",
     )
-    assert result["assistant_response"] == "task lifecycle completed"
-    assert len(task_calls) == 1
+    # The bridge is gone: a task-classified turn never reaches a task lifecycle
+    # and never reaches the answer stage; it ends at the truthful not-ready end.
+    assert task_calls == []
     assert clients.requests == []
+    assert "task path is not ready" in result["assistant_response"]
+    assert result["finish_reason"] == "not_ready"
 
 
 def test_interrupt_is_not_final_answer():

@@ -12,10 +12,10 @@ from ...config import settings
 from ...events.service import append_event
 from ...workspace.models import Project
 from ..models import ACTIVE_RUN_STATUSES, Run
-from ..service import _lock_active_conversation_scope, submit_turn
+from ..service import _lock_active_conversation_scope
 from ..sessions.admission import SessionAdmissionError
+from ..sessions.eligibility import RUNTIME_GENERATION, native_conversation_predicate
 from .assignment import assign_next_message
-from .contracts import MessageAdmissionRequest
 from .models import ConversationInboxEntry
 
 
@@ -35,6 +35,10 @@ def promote_next_message(db: Session, *, conversation_id: uuid.UUID) -> Run | No
         .one_or_none()
     )
     if conv is None:
+        return None
+    if conv.agent_runtime != RUNTIME_GENERATION:
+        # An older conversation stays outside this runtime: the scan neither
+        # assigns nor promotes its entries, so no row and no lease moves.
         return None
     try:
         _lock_active_conversation_scope(
@@ -63,7 +67,6 @@ def promote_next_message(db: Session, *, conversation_id: uuid.UUID) -> Run | No
     )
     if entry is None:
         return None
-    request = MessageAdmissionRequest.model_validate_json(entry.request_json)
     try:
         with db.begin_nested():
             if settings.planning_v2_enabled:
@@ -77,13 +80,7 @@ def promote_next_message(db: Session, *, conversation_id: uuid.UUID) -> Run | No
                     through_sequence=entry.sequence,
                 )
             else:
-                run = submit_turn(
-                    db,
-                    user_id=conv.user_id,
-                    conversation_id=str(conv.id),
-                    **request.model_dump(),
-                    _inbox_entry=entry,
-                )
+                raise SessionAdmissionError("planning v2 execution is disabled")
             entry.run_id = run.id
             entry.status = "promoted"
             db.flush()
@@ -161,6 +158,9 @@ def reconcile_queued_messages(db: Session, *, batch_size: int = 100) -> int:
             ),
             Conversation.archived_at.is_(None),
             Project.archived_at.is_(None),
+            # Old conversations never enter a scan: nothing here assigns,
+            # promotes or rewrites their entries.
+            native_conversation_predicate(),
             ~active_run,
         )
         .distinct()

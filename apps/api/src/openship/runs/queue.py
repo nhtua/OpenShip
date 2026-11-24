@@ -18,6 +18,7 @@ from ..chat.models import Conversation
 from ..config import settings
 from ..workspace.models import Project
 from .models import Outbox, Run, RunJob
+from .sessions.eligibility import RUNTIME_GENERATION, STATE_VERSION
 from .sessions.models import ConversationSession
 
 
@@ -176,6 +177,14 @@ def _claim_run_exact(
             .populate_existing()
             .one_or_none()
         )
+        if session is not None and session.state_version != STATE_VERSION:
+            # A session from an older state schema is never driven by this
+            # graph: its command is released, and no row or lease moves.
+            return ClaimDecision("disposed", code="session_generation_unavailable")
+    if conversation is not None and conversation.agent_runtime != RUNTIME_GENERATION:
+        # Old conversations stay outside this runtime's execution boundary: its
+        # commands are released, never claimed, finalized or expired.
+        return ClaimDecision("disposed", code="conversation_runtime_unavailable")
     run = (
         db.query(Run)
         .filter(Run.id == run_id)
@@ -526,6 +535,10 @@ def reconcile_expired(db: Session) -> int:
             .with_for_update()
             .first()
         )
+        if conversation is None or conversation.agent_runtime != RUNTIME_GENERATION:
+            # An older conversation's leases are never reconciled, failed or
+            # rewritten by this runtime: its rows stay exactly as they are.
+            continue
         run = (
             db.query(Run)
             .filter(Run.id == run_id)

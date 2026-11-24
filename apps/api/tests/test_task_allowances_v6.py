@@ -315,6 +315,7 @@ def _v6_dispatch_lane(monkeypatch, *, episode_limits=None, cycle_total_attempts=
         }
         ceilings.update(episode_limits or {})
         run.execution_configuration = ExecutionConfigV6(
+            runtime_generation="v6-native-1",
             session_id=session.id,
             session_epoch=session.epoch,
             input_frontier=0,

@@ -29,6 +29,7 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg import Connection, Cursor
 from psycopg.rows import DictRow, dict_row
 
+from .eligibility import RUNTIME_GENERATION
 from .ownership import SessionOwner
 
 
@@ -78,8 +79,8 @@ class GuardedPostgresSaver(PostgresSaver):
 
         cur.execute(
             "SELECT id FROM conversations WHERE id=%s AND project_id=%s "
-            "AND archived_at IS NULL FOR UPDATE",
-            (conversation_id, project_id),
+            "AND archived_at IS NULL AND agent_runtime=%s FOR UPDATE",
+            (conversation_id, project_id, RUNTIME_GENERATION),
         )
         if cur.fetchone() is None:
             raise OwnershipError("conversation is archived or outside session scope")
@@ -95,7 +96,7 @@ class GuardedPostgresSaver(PostgresSaver):
                    graph_version, status
               FROM conversation_sessions
              WHERE id=%s AND epoch=%s AND owner_run_id=%s AND owner_fence=%s
-               AND status='active' AND graph_version=6
+               AND status='active' AND graph_version=6 AND state_version=2
              FOR UPDATE
             """,
             (

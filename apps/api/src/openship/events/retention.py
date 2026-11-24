@@ -28,6 +28,7 @@ from ..messaging.models import (
     RetentionTask,
 )
 from ..runs.models import Event, Outbox, Run
+from ..runs.sessions.eligibility import RUNTIME_GENERATION
 from ..runs.tasks.models import TaskRecord
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,26 @@ def _event_has_unpublished_outbox(event_id):
         select(Outbox.id)
         .where(Outbox.event_id == event_id, Outbox.processed_at.is_(None))
         .exists()
+    )
+
+
+def _owned_conversation(run_column=Run.conversation_id):
+    """Predicate: this run belongs to a conversation this runtime may sweep.
+
+    A conversation created outside this runtime keeps its rows byte-identically:
+    no retention sweep here prunes, finalizes or rewrites anything bound to it.
+
+    Membership is POSITIVE on purpose: only conversations explicitly carrying
+    this runtime's marker may be swept. SQL three-valued logic makes a
+    ``!=`` exclusion useless for the NULL-generation rows every older
+    conversation has - they would match neither side - so an unmarked or
+    unknown-marker row must never land inside the sweep set.
+    """
+    return or_(
+        run_column.is_(None),
+        run_column.in_(
+            select(Conversation.id).where(Conversation.agent_runtime == RUNTIME_GENERATION)
+        ),
     )
 
 
@@ -155,6 +176,9 @@ def prune_events(db: Session, conversation_id: str | uuid.UUID, keep_count: int 
 
     conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
     if not conv:
+        return 0
+    if conv.agent_runtime != RUNTIME_GENERATION:
+        # An older conversation's history is never a prune candidate here.
         return 0
 
     # Find the cutoff sequence (oldest to keep)
@@ -234,6 +258,7 @@ def dry_run_retention(
                     _v6_task_origin_exists(Event.run_id),
                 )
             ),
+            _owned_conversation(Run.conversation_id),
         )
         .count()
     )
@@ -250,6 +275,7 @@ def dry_run_retention(
             Run.ended_at < checkpoint_cutoff,
             Run.session_id.is_(None),
             not_(_v6_task_origin_exists(Run.id)),
+            _owned_conversation(Run.conversation_id),
         )
         .count()
     )
@@ -262,6 +288,7 @@ def dry_run_retention(
             Run.ended_at < cutoff,
             Run.session_id.is_(None),
             ~_v6_task_origin_exists(Run.id),
+            _owned_conversation(Run.conversation_id),
         )
         .count()
     )
@@ -437,6 +464,7 @@ def run_retention(
                     _v6_task_origin_exists(Event.run_id),
                 )
             ),
+            _owned_conversation(Run.conversation_id),
         )
         .order_by(Event.created_at.asc(), Event.id.asc())
     )
@@ -459,6 +487,7 @@ def run_retention(
             # origin run's session thread is never deleted, even once the
             # session link is gone.
             not_(_v6_task_origin_exists(Run.id)),
+            _owned_conversation(Run.conversation_id),
         )
         .order_by(Run.ended_at.asc(), Run.id.asc())
     )

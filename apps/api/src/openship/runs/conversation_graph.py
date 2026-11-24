@@ -1,4 +1,14 @@
-"""Fixed, conversation-scoped v6 graph for ordinary chat continuity."""
+"""The one continuing conversation graph for the v6-native runtime.
+
+One factory, one fixed topology and one guarded saver: the worker invokes this
+graph on the session's root thread, and every stage of an episode - reconcile,
+interpret, answer, wait, publish - runs inside it. There is no nested task
+graph, no run-local in-memory saver and no older runtime behind any node.
+
+Nodes are the named stage services in ``runs/nodes``: each performs its owned
+ledger transitions and returns only serializable deltas, so the checkpoint
+never carries a client, a credential or a live claim.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +16,6 @@ import hashlib
 import json
 from collections.abc import Callable
 from typing import Annotated, Any, Literal, get_args
-from uuid import UUID, uuid4
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, StateGraph
@@ -15,7 +24,10 @@ from pydantic import ValidationError
 from typing_extensions import TypedDict
 
 from ..providers.errors import ProviderError
+from .nodes.interpretation import build_nodes as build_interpretation_nodes
+from .nodes.publication import build_nodes as build_publication_nodes
 from .sessions.context import build_session_context
+from .sessions.eligibility import STATE_VERSION
 from .sessions.runtime import SessionRuntime
 from .sessions.state import ConversationEntry, ConversationState, merge_entries
 
@@ -36,8 +48,10 @@ class ConversationGraphState(TypedDict, total=False):
     state_version: int
     input_frontier: int
     model_binding: tuple[str, str, str]
+    interpretation: dict[str, Any] | None
     assistant_response: str
     finish_reason: str | None
+    refusal_code: str | None
     error: str | None
     draft: Any
     cursor: dict[str, Any] | None
@@ -92,9 +106,9 @@ def _generation_stage_key(entries, runtime):
             json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
         ).hexdigest()
 
-    # Ordinary answers have one purpose/step/attempt. The input digest binds
-    # the admitted context while excluding this run's own public assistant
-    # materialization, which may appear after resume or recovery.
+    # Ordinary answers have one purpose/step/attempt. The input digest binds the
+    # admitted context while excluding this run's own public assistant
+    # materialization, which may appear after a resume or a recovery.
     bound_entries = [
         entry.model_dump(mode="json")
         for entry in entries
@@ -124,7 +138,7 @@ def build_conversation_graph(
     *,
     runtime_factory: Callable[[], SessionRuntime],
 ):
-    """Build a fixed entry/reconcile → interpret → answer/wait → publish graph."""
+    """Build the fixed entry/reconcile -> interpret -> answer/wait -> publish graph."""
 
     def entry_reconcile(state: ConversationGraphState) -> dict:
         runtime = runtime_factory()
@@ -135,7 +149,7 @@ def build_conversation_graph(
             "project_id": str(runtime.execution.task_context.project_id),
             "epoch": runtime.execution.session_epoch,
             "graph_version": 6,
-            "state_version": 1,
+            "state_version": STATE_VERSION,
             "input_frontier": runtime.execution.input_frontier,
         }
         for key in (
@@ -170,6 +184,8 @@ def build_conversation_graph(
                 parked=None,
                 draft=None,
                 cursor=None,
+                interpretation=None,
+                refusal_code=None,
                 assistant_response="",
                 usage=None,
                 active_run_id=str(runtime.run_id),
@@ -185,22 +201,31 @@ def build_conversation_graph(
         if state.get("active_run_id") == str(runtime.run_id):
             saved_binding = state.get("model_binding")
             if saved_binding is not None and tuple(saved_binding) != runtime.model_binding:
-                raise ProviderError("unsupported_capability", safe_message="The active conversation episode is pinned to another model configuration.")
+                raise ProviderError(
+                    "unsupported_capability",
+                    safe_message="The active conversation episode is pinned to another model configuration.",
+                )
         updates["invocation_mode"] = mode
         return updates
 
     def interpret(state: ConversationGraphState) -> dict:
-        runtime = runtime_factory()
         committed = state.get("committed_request")
         if committed:
             request_id = committed.get("request_id")
             if not request_id:
                 raise ProviderError("invalid_request")
             return {"cursor": {"stage": "wait", "request_id": request_id}}
-        return {"cursor": {"stage": "answer", "run_id": str(runtime.run_id)}}
+        return interpretation_nodes["interpret"](state)
 
     def route(state: ConversationGraphState) -> str:
-        return "wait" if (state.get("cursor") or {}).get("stage") == "wait" else "answer"
+        stage = (state.get("cursor") or {}).get("stage")
+        if stage == "wait":
+            return "wait"
+        if stage == "refusal":
+            return "refusal"
+        if stage == "not_ready":
+            return "not_ready"
+        return "answer"
 
     def after_answer(state: ConversationGraphState) -> str:
         return "end" if state.get("parked") else "publish"
@@ -226,6 +251,7 @@ def build_conversation_graph(
             "active_run_id": str(runtime.run_id),
             "assistant_response": "",
             "finish_reason": None,
+            "interpretation": None,
         }
 
     def answer(state: ConversationGraphState) -> dict:
@@ -241,37 +267,18 @@ def build_conversation_graph(
                 project_id=runtime.execution.task_context.project_id,
                 epoch=runtime.execution.session_epoch,
                 graph_version=6,
-                state_version=1,
+                state_version=STATE_VERSION,
                 entries=entries,
                 input_frontier=runtime.execution.input_frontier,
                 artifact_refs=runtime.execution.selected_artifacts,
             )
         except (TypeError, ValueError, ValidationError) as invalid:
             raise ProviderError("invalid_request", cause=invalid) from invalid
-        task_turn = getattr(runtime.clients, "task_turn", None)
-        if task_turn is not None:
-            task_result = runtime.invoke_task_lifecycle(conversation_state)
-            text, finish_reason, usage = _text_result(task_result)
-            return {
-                "assistant_response": text,
-                "finish_reason": finish_reason,
-                "usage": usage,
-                "parked": (
-                    task_result.get("parked")
-                    if isinstance(task_result, dict)
-                    else getattr(task_result, "parked", None)
-                ),
-            }
-        try:
-            request = build_session_context(
-                conversation_state,
-                execution=runtime.execution,
-                model_config=runtime.model_config,
-            )
-        except ProviderError as refused:
-            if refused.code != "context_limit_exceeded":
-                raise
-            raise
+        request = build_session_context(
+            conversation_state,
+            execution=runtime.execution,
+            model_config=runtime.model_config,
+        )
         client = runtime.clients
         answer_call = getattr(client, "answer", None)
         if answer_call is None:
@@ -299,16 +306,14 @@ def build_conversation_graph(
             if db is not None:
                 with db:
                     mark_uncommitted_generation_dispositions(
-                        db, session_id=runtime.execution.session_id, run_id=runtime.run_id
+                        db,
+                        session_id=runtime.execution.session_id,
+                        run_id=runtime.run_id,
                     )
                     db.commit()
             generated = answer_call(request)
             text, finish_reason, usage = _text_result(generated)
-            payload = {
-                "text": text,
-                "finish_reason": finish_reason,
-                "usage": usage,
-            }
+            payload = {"text": text, "finish_reason": finish_reason, "usage": usage}
             references = {}
             attempt_id = getattr(client, "last_attempt_id", None)
             if attempt_id is not None:
@@ -332,66 +337,37 @@ def build_conversation_graph(
             "usage": usage,
         }
 
-    def publish(state: ConversationGraphState) -> dict:
-        response = state.get("assistant_response", "")
-        if not response:
-            raise ProviderError("invalid_response")
-        runtime = runtime_factory()
-        publisher = getattr(runtime.clients, "publish", None)
-        if publisher is not None:
-            entry = publisher(response)
-            if entry is not None:
-                published = (
-                    entry
-                    if isinstance(entry, ConversationEntry)
-                    else _entry(entry)
-                )
-                return {
-                    "entries": [published.model_dump(mode="json")],
-                    "published_entry_id": str(published.id),
-                }
-        # Framework-only invocation still writes the answer to persistent state.
-        user_sequence = max(
-            (item.get("sequence", -1) for item in state.get("entries", ())),
-            default=-1,
-        )
-        generated = ConversationEntry(
-            id=uuid4(),
-            sequence=user_sequence + 1,
-            provenance={
-                "kind": "transcript",
-                "record_id": UUID(int=0),
-                "run_id": runtime.run_id,
-                "operation_id": None,
-            },
-            message={"role": "assistant", "content": response},
-        )
-        generated = generated.model_copy(
-            update={
-                "provenance": generated.provenance.model_copy(
-                    update={"record_id": generated.id}
-                )
-            }
-        )
-        return {
-            "entries": [generated.model_dump(mode="json")],
-            "published_entry_id": str(generated.id),
-            "cursor": None,
-            "draft": None,
-        }
+    interpretation_nodes = build_interpretation_nodes(runtime_factory=runtime_factory)
+    publication_nodes = build_publication_nodes(runtime_factory=runtime_factory)
+    refuse = interpretation_nodes["refusal"]
+    not_ready = interpretation_nodes["not_ready"]
+    publish = publication_nodes["publish"]
 
     builder = StateGraph(ConversationGraphState)
     builder.add_node("entry_reconcile", entry_reconcile)
     builder.add_node("interpret", interpret)
     builder.add_node("answer", answer)
     builder.add_node("wait", wait)
+    builder.add_node("refusal", refuse)
+    builder.add_node("not_ready", not_ready)
     builder.add_node("publish", publish)
     builder.set_entry_point("entry_reconcile")
     builder.add_edge("entry_reconcile", "interpret")
-    builder.add_conditional_edges("interpret", route, {"answer": "answer", "wait": "wait"})
+    builder.add_conditional_edges(
+        "interpret",
+        route,
+        {
+            "answer": "answer",
+            "wait": "wait",
+            "refusal": "refusal",
+            "not_ready": "not_ready",
+        },
+    )
     builder.add_conditional_edges(
         "answer", after_answer, {"publish": "publish", "end": END}
     )
     builder.add_edge("wait", "answer")
+    builder.add_edge("refusal", "publish")
+    builder.add_edge("not_ready", "publish")
     builder.add_edge("publish", END)
     return builder.compile(checkpointer=checkpointer)

@@ -81,7 +81,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, insert, text
+from sqlalchemy import (
+    MetaData,
+    Table,
+    create_engine,
+    insert,
+    text,
+)
+from sqlalchemy import (
+    inspect as schema_inspect,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -98,6 +107,7 @@ from src.openship.runs.sessions.admission import (
     SessionAdmissionError,
     admit_session_input,
 )
+from src.openship.runs.sessions.eligibility import RUNTIME_GENERATION
 from src.openship.runs.sessions.models import (
     ConversationSession,
     SessionCheckpointReceipt,
@@ -130,6 +140,13 @@ REPO_ROOT = API_ROOT.parents[1]
 #: 18-D's BASE: 18-A/18-B/18-C are closed and the head is this commit.
 BASE_COMMIT = "596296c"
 HEAD_REVISION = "planning047"
+#: The head the installed schema tree reports: Task 1's runtime-generation
+#: migration added ``planning048`` over this evidence's ``planning047``. Legs
+#: that walk the chain to ``head`` stamp here; legs pinned to the single
+#: ``planning047`` step keep ``HEAD_REVISION``.
+INSTALLED_HEAD_REVISION = "planning048"
+#: Revisions the installed tree holds (47 maintained plus this generation step).
+INSTALLED_REVISION_COUNT = 48
 SEGMENT_START = "inbox038"
 #: The segment in order; each step is one alembic ``upgrade`` command.
 SEGMENT_STEPS = (
@@ -164,8 +181,10 @@ SCOPE_REFUSAL = "session scope is foreign or archived"
 #: head already carrying a duplicate exhaustion pair refuses before the
 #: index lands, every row survives and the stamp stays at ``planning046``.
 PREFLIGHT_REFUSAL = "planning047_duplicate_repair_exhausted_events"
-#: The ONLY revision delta at this unit: 46 BASE files plus this new one.
+#: The revision delta at this unit: 46 BASE files plus the planning047 file
+#: this evidence added, plus Task 1's runtime-generation step.
 NEW_REVISION_FILE = "apps/api/alembic/versions/047_repair_exhausted_event_uniqueness.py"
+THIS_GENERATION_REVISION_FILE = "apps/api/alembic/versions/048_v6_native_runtime_generation.py"
 #: The narrow identity index ``planning047`` owns (key
 #: ``(conversation_id, run_id, type)``, predicate
 #: ``type = 'task.repair_exhausted' AND run_id IS NOT NULL``).
@@ -275,7 +294,9 @@ def _plan_json() -> str:
     ).model_dump_json()
 
 
-def _seed_legacy_durable_rows(db: Session, seeded: dict) -> None:
+def _seed_legacy_durable_rows(
+    db: Session, seeded: dict, *, agent_runtime: str | None = None
+) -> None:
     """Durable rows written through the ``inbox038`` surface only.
 
     ``Run``/``TaskDecision*`` carry head-only columns (``session_id``,
@@ -294,17 +315,48 @@ def _seed_legacy_durable_rows(db: Session, seeded: dict) -> None:
     project = Project(owner_user_id=user.id, name=f"chain {suffix}")
     db.add(project)
     db.flush()
-    conversation = Conversation(
-        user_id=user.id, project_id=project.id, title="chain seed"
+    # The chain legs build the schema at a pre-048 revision, where the
+    # conversations table has no agent_runtime column at all: the row is
+    # written over the model's own columns MINUS the generation marker -
+    # the column types carry the same UUID wire the maintained reads expect,
+    # and an older generation's row really carries no marker. The same
+    # insert stays valid once the generation column lands: the marker
+    # column is nullable and this write never names it.
+    conversation_id = uuid_module.uuid4()
+    pre_generation_columns = [
+        column.copy()
+        for column in Conversation.__table__.columns
+        if column.name != "agent_runtime"
+    ]
+    era_values = {
+        "id": conversation_id,
+        "user_id": user.id,
+        "project_id": project.id,
+        "title": "chain seed",
+    }
+    if agent_runtime is not None:
+        # Seeding at the installed head: this generation's own lane carries
+        # the marker the creation door would have written.
+        pre_generation_columns.append(
+            Conversation.__table__.c.agent_runtime.copy()
+        )
+        era_values["agent_runtime"] = agent_runtime
+    db.execute(
+        insert(Table("conversations", MetaData(), *pre_generation_columns)).values(
+            **era_values
+        )
     )
-    db.add(conversation)
     db.flush()
-    seeded["user"], seeded["project"], seeded["conversation"] = user.id, project.id, conversation.id
+    seeded["user"], seeded["project"], seeded["conversation"] = (
+        user.id,
+        project.id,
+        conversation_id,
+    )
 
     db.execute(
         insert(Run.__table__).values(
             id=(legacy_run := uuid_module.uuid4()),
-            conversation_id=conversation.id,
+            conversation_id=conversation_id,
             project_id=project.id,
             status="completed",
             attempt=1,
@@ -318,7 +370,7 @@ def _seed_legacy_durable_rows(db: Session, seeded: dict) -> None:
     task = TaskRecord(
         run_id=legacy_run,
         project_id=project.id,
-        conversation_id=conversation.id,
+        conversation_id=conversation_id,
         initiator_id=user.id,
         graph_version=5,
         status="completed",
@@ -600,9 +652,26 @@ def _seed_exhaustion_rows(db: Session, seeded: dict, *, count: int = 1) -> None:
 
 
 def _seed_v6_population(db: Session) -> dict:
-    """The full v6 durable population on a database already at head."""
+    """The full v6 durable population on a database already at head.
+
+    Head now means 048: the population's conversation carries the runtime
+    marker because these rows ARE this generation's durable lane - the
+    maintained doors below (promotion, admission, restore) only drive
+    marked conversations, and an unmarked row stays outside them. Legs that
+    rebuild at a pre-048 revision keep the row unmarked: the column does
+    not exist yet, and the generation belongs to an older era.
+    """
     seeded: dict = {}
-    _seed_legacy_durable_rows(db, seeded)
+
+    marker = (
+        RUNTIME_GENERATION
+        if any(
+            column["name"] == "agent_runtime"
+            for column in schema_inspect(db.get_bind()).get_columns("conversations")
+        )
+        else None
+    )
+    _seed_legacy_durable_rows(db, seeded, agent_runtime=marker)
     _seed_session_rows(db, seeded)
     _seed_task_rows(db, seeded)
     _seed_allowance_rows(db, seeded)
@@ -612,16 +681,15 @@ def _seed_v6_population(db: Session) -> dict:
     return seeded
 
 
-def _promote_queued_turn(db: Session, seeded: dict) -> Run:
-    """Queue one durable turn and let the MAINTAINED promotion door promote it.
+def _promote_queued_turn(db: Session, seeded: dict) -> Run | None:
+    """Queue one durable turn and let the MAINTAINED promotion door answer.
 
-    With ``planning_v2_enabled`` False the door at ``runs/inbox/promotion.py:65``
-    (``if settings.planning_v2_enabled:``) must take the ``else`` branch -
-    legacy ``submit_turn`` - so the promoted run is a legacy run (graph_version
-    1, the submit_turn default without a pinned ExecutionConfigV5 snapshot,
-    runs/service.py:1216), never the v6 ``admit_session_input`` branch, and
-    nothing in the v6 surface moves. Calling the real door, not a wrapper, is
-    the pin (18-D review N1: the gate-off half is carried by maintained doors).
+    With ``planning_v2_enabled`` False the door at ``runs/inbox/promotion.py``
+    must refuse for this runtime's conversations: no ``admit_session_input``
+    and - Task 1's boundary - never a legacy ``submit_turn`` fallback either.
+    The entry is marked failed and the door promotes nothing. Calling the
+    real door, not a wrapper, is the pin (18-D review N1: the gate-off half
+    is carried by maintained doors).
     """
     client_request_id = uuid_module.uuid4()
     late = Message(
@@ -653,7 +721,7 @@ def _promote_queued_turn(db: Session, seeded: dict) -> Run:
     db.commit()
     promoted = promote_next_message(db, conversation_id=seeded["conversation"])
     db.commit()
-    assert promoted is not None, "the queued turn must promote through the door"
+    assert promoted is None, "the closed gate must refuse, never promote"
     return promoted
 
 
@@ -687,7 +755,7 @@ def test_chain_rerun_fresh_on_postgres(pg_fresh_lane):
     # alembic walks the stamped ``inbox038`` to head - exactly the segment.
     segment = _alembic(work, bounded_lane, "upgrade", "head")
     assert segment.returncode == 0, segment.stderr
-    assert _stamped(lane_url) == HEAD_REVISION
+    assert _stamped(lane_url) == INSTALLED_HEAD_REVISION
     with engine.connect() as connection:
         for table in V6_TABLES:
             assert connection.execute(
@@ -920,7 +988,7 @@ def test_chain_rerun_fresh_on_sqlite(tmp_path):
     assert _stamped(url) == SEGMENT_START
     segment = _alembic(tmp_path, url, "upgrade", "head")
     assert segment.returncode == 0, segment.stderr
-    assert _stamped(url) == HEAD_REVISION
+    assert _stamped(url) == INSTALLED_HEAD_REVISION
     with create_engine(url).connect() as connection:
         for table in V6_TABLES:
             assert connection.execute(
@@ -982,15 +1050,16 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
         for entry in alembic_root.rglob("*")
         if entry.is_file() and not entry.name.endswith(".pyc")
     }
-    # 19B-N3: the set proof is 46 BASE files PLUS exactly the one new head file.
-    assert on_disk == set(base_paths) | {NEW_REVISION_FILE}, (
-        f"revision-file set is not BASE plus exactly {NEW_REVISION_FILE}: "
-        f"{sorted(on_disk ^ (set(base_paths) | {NEW_REVISION_FILE}))}"
+    # 19B-N3, era-updated for Task 1: the set proof is 46 BASE files PLUS the
+    # planning047 file plus this generation's planning048 file.
+    assert on_disk == set(base_paths) | {NEW_REVISION_FILE, THIS_GENERATION_REVISION_FILE}, (
+        f"revision-file set is not BASE plus exactly the two delta files: "
+        f"{sorted(on_disk ^ (set(base_paths) | {NEW_REVISION_FILE, THIS_GENERATION_REVISION_FILE}))}"
     )
     base_version_files = [line for line in base_paths if "/versions/" in line]
     on_disk_version_files = [line for line in on_disk if "/versions/" in line]
     assert len(base_version_files) == 46, sorted(base_version_files)
-    assert len(on_disk_version_files) == 47, sorted(on_disk_version_files)
+    assert len(on_disk_version_files) == 48, sorted(on_disk_version_files)
     for path in base_paths:
         blob = _git_bytes("show", f"{BASE_COMMIT}:{path}")
         assert blob.returncode == 0, blob.stderr
@@ -1022,18 +1091,25 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
     addition_statuses = ("??", "A ", "AM")
     assert all(line[:2] in addition_statuses for line in status_lines), status.stdout
     added_names = {line[3:].strip() for line in status_lines}
-    assert tracked_names | added_names == {NEW_REVISION_FILE}, (
+    assert tracked_names | added_names == {
+        NEW_REVISION_FILE,
+        THIS_GENERATION_REVISION_FILE,
+    }, (
         f"the tracked delta plus staged-or-untracked additions under apps/api/alembic must "
-        f"be exactly {NEW_REVISION_FILE}: got {sorted(tracked_names | added_names)}"
+        f"be exactly the planning047 and planning048 revision files: got "
+        f"{sorted(tracked_names | added_names)}"
     )
 
     _, lane_url, work, _engine = pg_populated_lane
     heads = _alembic(work, lane_url, "heads")
     assert heads.returncode == 0, heads.stderr
-    assert heads.stdout.strip() == "planning047 (head)", heads.stdout
+    assert heads.stdout.strip() == f"{INSTALLED_HEAD_REVISION} (head)", heads.stdout
     chain = _alembic(work, lane_url, "history")
     assert chain.returncode == 0, chain.stderr
-    assert len([line for line in chain.stdout.splitlines() if line.strip()]) == 47
+    assert (
+        len([line for line in chain.stdout.splitlines() if line.strip()])
+        == INSTALLED_REVISION_COUNT
+    )
 
 
 def test_downgrade_with_v6_rows_refuses_on_postgres(pg_populated_lane):
@@ -1052,7 +1128,7 @@ def test_downgrade_with_v6_rows_refuses_on_postgres(pg_populated_lane):
     refused = _alembic(work, bounded_lane, "downgrade", "planning045")
     assert refused.returncode != 0
     assert DOWNGRADE_REFUSAL in refused.stderr, refused.stderr
-    assert _stamped(lane_url) == HEAD_REVISION
+    assert _stamped(lane_url) == INSTALLED_HEAD_REVISION
     assert EXHAUSTION_INDEX_NAME in _event_index_names(lane_url), (
         "the refused walk rolled back whole: its index is still in place"
     )
@@ -1063,7 +1139,7 @@ def _seed_v6_population_on_pg(bounded_lane: str, lane_url: str, work: Path, engi
     """Bring the PostgreSQL lane to head and seed the v6 durable population."""
     built = _alembic(work, bounded_lane, "upgrade", "head")
     assert built.returncode == 0, built.stderr
-    assert _stamped(lane_url) == HEAD_REVISION
+    assert _stamped(lane_url) == INSTALLED_HEAD_REVISION
     with Session(engine) as db:
         return _seed_v6_population(db)
 
@@ -1241,7 +1317,7 @@ def test_planning047_downgrade_drops_index_only_on_postgres(pg_populated_lane):
     again - this time as its own step, so the stamp stays at ``planning046``.
     """
     bounded_lane, lane_url, work, _engine = pg_populated_lane
-    assert _stamped(lane_url) == HEAD_REVISION
+    assert _stamped(lane_url) == INSTALLED_HEAD_REVISION
     before = _row_counts_with_events(lane_url)
     back = _alembic(work, bounded_lane, "downgrade", "planning046")
     assert back.returncode == 0, back.stderr
@@ -1284,7 +1360,7 @@ def test_planning047_index_is_narrow_on_postgres(pg_populated_lane):
     exactly-once authority is durable, not just the emitter's recheck.
     """
     _bounded_lane, lane_url, _work, _engine = pg_populated_lane
-    assert _stamped(lane_url) == HEAD_REVISION
+    assert _stamped(lane_url) == INSTALLED_HEAD_REVISION
     with Session(create_engine(lane_url)) as db:
         seeded = _seed_narrow_index_proof_rows(db)
     assert EXHAUSTION_INDEX_NAME in _event_index_names(lane_url)
@@ -1354,7 +1430,7 @@ def test_two_emitter_processes_land_one_event_lock_boundary_gate_open(
     Reproducers: this file's pytest run and ``run_selected_tests.py --full-lane``.
     """
     bounded_lane, lane_url, work, engine = pg_populated_lane
-    assert _stamped(lane_url) == HEAD_REVISION
+    assert _stamped(lane_url) == INSTALLED_HEAD_REVISION
     seeded = _seed_v6_population_on_pg(bounded_lane, lane_url, work, engine)
     barrier = work / "exhaustion-race-barrier"
     barrier.mkdir()
@@ -1491,15 +1567,14 @@ def test_gate_off_rollout_reads_v6_and_pins_maintained_doors_on_sqlite(tmp_path)
         assert blocked.value.args == ("planning v2 is disabled",)
         assert _row_counts(url) == before
 
-        # Door 2: inbox promotion (promotion.py:65 `if settings.planning_v2_enabled`)
-        # takes the ELSE branch - legacy submit_turn - never v6 admission,
-        # so the promoted turn lands as a legacy run (graph_version 1: the
-        # submit_turn default without a pinned ExecutionConfigV5 snapshot,
-        # runs/service.py:1216), and no v6 row moves.
+        # Door 2: inbox promotion (``runs/inbox/promotion.py``) under a closed
+        # gate never falls back to the v5 writer for this runtime's
+        # conversations - the maintained door admits nothing, marks the entry
+        # failed, and lands no run of any generation. No v6 row moves and the
+        # seeded session stays exactly one.
         promoted = _promote_queued_turn(db, seeded)
-        assert promoted.graph_version == 1, "promotion must take the legacy branch"
-        assert promoted.graph_version < 6, "the v6 admission branch never ran"
-        assert _row_counts(url) == before, "the legacy branch moved a v6 row"
+        assert promoted is None, "the closed gate promotes nothing - never a v5 fallback"
+        assert _row_counts(url) == before, "the refusal moved a v6 row"
         assert (
             db.query(ConversationSession)
             .filter_by(conversation_id=seeded["conversation"])
@@ -1539,12 +1614,12 @@ def test_gate_off_rollout_reads_v6_and_pins_maintained_doors_on_postgres(
             == 2
         )
 
-        # Door 2 on PG: inbox promotion (promotion.py:65) takes the legacy
-        # submit_turn branch while the gate is off; no v6 row moves.
+        # Door 2 on PG: inbox promotion under a closed gate admits nothing for
+        # this runtime's conversations and never falls back to the v5 writer;
+        # the door promotes nothing and no v6 row moves.
         promoted = _promote_queued_turn(db, seeded)
-        assert promoted.graph_version == 1, "promotion must take the legacy branch"
-        assert promoted.graph_version < 6, "the v6 admission branch never ran"
-    assert _row_counts(lane_url) == before, "the legacy branch moved a v6 row"
+        assert promoted is None, "the closed gate promotes nothing - never a v5 fallback"
+    assert _row_counts(lane_url) == before, "the refusal moved a v6 row"
     # Door 1: the execution resolver refuses graph 6 before dispatch.
     with pytest.raises(UnsupportedGraphVersion) as blocked:
         resolve_graph("chat", 6, None)
@@ -1564,7 +1639,7 @@ def test_planning047_duplicate_preflight_preserves_rows_and_stamp_on_postgres(
     never replayed.
     """
     bounded_lane, lane_url, work, _engine = pg_populated_lane
-    assert _stamped(lane_url) == HEAD_REVISION
+    assert _stamped(lane_url) == INSTALLED_HEAD_REVISION
     back = _alembic(work, bounded_lane, "downgrade", "planning046")
     assert back.returncode == 0, back.stderr
     assert _stamped(lane_url) == "planning046"

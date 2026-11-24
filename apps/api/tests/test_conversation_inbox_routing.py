@@ -23,6 +23,22 @@ from tests.test_task_decisions import _pinned_execution
 from tests.test_task_state import _identity
 
 
+@pytest.fixture(autouse=True)
+def _rollout_gate_open_for_inbox_lane(monkeypatch):
+    """The inbox door now belongs to this runtime's native generation.
+
+    Task 1 put the agent door behind the rollout gate and the generation
+    marker: a closed gate refuses a new submission before any Message, inbox
+    or event row exists (its own evidence lives in
+    ``tests/test_v6_native_connected.py::test_disabled_new_submission_has_no_v5_fallback``),
+    and an older-generation conversation stays outside the door entirely.
+    Every inbox mechanism below - replay, ordering, clarification, promotion,
+    recovery, snapshots - is therefore pinned as an open-gate native scenario:
+    node IDs, fixtures and safety assertions are unchanged.
+    """
+    from src.openship.config import settings
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
 def test_admission_can_report_an_unassigned_message():
     response = MessageAdmissionResponse(
         message_id=uuid4(), disposition=None, status="awaiting"

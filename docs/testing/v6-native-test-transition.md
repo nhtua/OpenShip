@@ -136,6 +136,112 @@ Shared fixture code (no collected node IDs; rewrite-current by Task 1):
 `tests/fixtures/planning_v2/journey.py` (pinned `ExecutionConfigV6` reads).
 `tests/fixtures/` changes force the full lane in the selector by design.
 
+### Families outside the frozen inventory, re-pinned by Task 1 (addendum)
+
+These modules were not inventoried above; the Task 1 boundary (inbox door
+behind the generation marker and the rollout gate, one native graph,
+migration 048) replaced the contract they pin. Per the controller ruling the
+map receives an entry for each before the rewrite lands. None of these node
+IDs is retired: every entry is **rewrite-current** - the node ID stays, the
+fixture adapts, and the named safety assertion stays carried.
+
+| module | nodes | credential-free | classification | owner |
+| --- | --- | --- | --- | --- |
+| `tests/test_conversation_inbox_admission.py` | 14 | 14 | rewrite-current | Task 1 (inbox door) |
+| `tests/test_conversation_inbox_assignment.py` | 1 | 1 | rewrite-current | Task 1 (inbox door) |
+| `tests/test_conversation_inbox_clarification.py` | 19 | 19 | rewrite-current | Task 1 (inbox door) |
+| `tests/test_conversation_inbox_promotion.py` | 24 | 24 | rewrite-current | Task 1 (inbox door) |
+| `tests/test_conversation_inbox_routing.py` | 8 | 8 | rewrite-current | Task 1 (inbox door) |
+| `tests/test_conversation_inbox_snapshot.py` | 4 | 4 | rewrite-current | Task 1 (inbox door) |
+| `tests/test_v6_checkpoint_b_qualification.py` | 2 | 2 | rewrite-current | Task 1 (bridge removal) |
+| `tests/test_task_state.py` | 40 | 40 | rewrite-current | Task 1 (one head-pin node; the rest unchanged) |
+| `tests/integration/test_planning_v2_migration_postgres.py` | 20 | 10 | rewrite-current (amends the retain row above) | Task 1 (head pins; PG legs rerun by Task 2) |
+| `tests/test_conversation_session_models.py` | 4 | 4 | rewrite-current (one node; plus one new evidence node) | Task 1 (migration 048 era contract) |
+
+Per-node re-pins inside those families (the retained safety assertion named):
+
+- `tests/test_conversation_session_models.py::test_upgrade_preserves_legacy_rows`
+  - node ID RETAINED, **rewrite-current**, owner Task 1. Replacement: the same
+  node ID running its real Alembic chain (`downgrade inbox038` then `upgrade
+  head`) on an ISOLATED SQLite database (the case's own `tmp_path` database
+  through the maintained scoped leg) instead of the shared per-process session
+  database. Retained safety assertions, byte for byte: the legacy run's
+  `execution_configuration` and `usage` survive the real downgrade/upgrade
+  unchanged, and the run keeps `session_id is None` (the chain fabricates no
+  session link). Why the shared database had to go: under the one-graph
+  runtime other modules legitimately leave native state_version 2 rows there,
+  and planning048's downgrade refuses (refusing is correct product behavior -
+  the source guard stays byte-identical) rather than rewriting durable data,
+  so a chain leg on the shared database answers for another module's rows and
+  depends on test order. The refusal half of the contract now has its own
+  named evidence node, `test_downgrade_is_refused_while_native_sessions_exist`
+  (new, credential-free): on its own database seeded with one state_version 1
+  session and one state_version 2 session, `downgrade inbox038` exits non-zero
+  with `planning048_cannot_downgrade_native_sessions`, and both session rows
+  stay at their own state versions.
+
+- `test_conversation_inbox_*` (all six modules): a module-scoped autouse
+  fixture pins the lane as an open-gate native scenario (`planning_v2_enabled
+  True`) - under the boundary a closed gate refuses a new submission with its
+  coded 503 before any Message/inbox/event row, pinned by
+  `tests/test_v6_native_connected.py::test_disabled_new_submission_has_no_v5_fallback`
+  and `::test_gate_off_never_calls_legacy_factory`, and an older generation
+  stays outside the door, pinned by
+  `tests/test_v6_native_connected.py::test_old_submission_writes_nothing`.
+  Every inbox mechanism below (replay, ordering, clarification, promotion,
+  recovery, snapshots) keeps its node ID, fixtures and safety assertions.
+- `tests/test_conversation_inbox_promotion.py::test_promotion_preserves_captured_mode_when_preferences_change`
+  - retained safety assertion: promotion admits with the mode captured at
+  submission even when the preference changes after it; the pin moves from the
+  v5 `model_selection["agent_mode"]` to the native
+  `execution_configuration.task_context.mode` because the v6 snapshot is the
+  durable carrier of the pin.
+- `tests/test_conversation_inbox_promotion.py::test_queued_message_does_not_enter_active_run_context`
+  - retained: the queued input never enters the ACTIVE run's model context;
+  the promoted execution is a distinct queued execution and its model context
+  carries the queued input as its latest turn, claimed and processed through
+  the maintained command door (`claim_run`) and the maintained worker.
+  Replaced pin (bridge-era): the v5 writer chain-continuity ("the prior
+  writer answer inside the next request") - the v6 session admits only its
+  own marked history; the native continuity claim is pinned by
+  `tests/test_v6_native_connected.py::test_first_answer_appears_in_second_request`.
+- `tests/test_v6_checkpoint_b_qualification.py::test_v6_worker_reconciles_unsettled_dispatch_without_redispatch`
+  - retained: the worker consumes the dispatch disposition through the
+  maintained reconcile doors (`operation_dispatch_status`,
+  `reconcile_pending_dispatch`); `automatic_executions == 0`; the one admitted
+  unsettled operation reads uncertain, never repeated or repaired; the ledger
+  shape (one `admitted` operation, no open charge, no settled attempt, no live
+  tool attempt or slot, consumed charge accounted exactly once) survives
+  untouched and the run fails `execution_interrupted`. The bridge-era crashed
+  sandbox leg no longer produces this ledger shape; the fixture seeds it
+  directly because Task 1's task path returns `task_path_not_ready` with zero
+  dispatch.
+- `tests/test_v6_checkpoint_b_qualification.py::test_v6_admission_draws_bounded_history_only`
+  - retained: model requests draw ONLY the public user/assistant transcript -
+  never a system, tool or private row - each public line exactly once; the
+  unreadable interpretation stops the episode at its first request; the
+  maintained `_conversation_context` admission-bound pins are unchanged.
+  Replaced pins (bridge-era): the exact step-request shape over an empty
+  recorded transcript; natively the stage request is the prior transcript
+  plus the admitted turn plus the stage instruction. The lane transport
+  attaches to the maintained `src.openship.providers.runner.run_model_turn`
+  instead of the deleted bridge module.
+- `tests/test_session_stage_replay.py::test_unsettled_dispatch_becomes_uncertain`
+  (module already rewrite-current above) - the unsettled ledger situation is
+  seeded directly for the same reason; every claim stays carried by the
+  maintained reconcile doors.
+- `tests/test_task_state.py::test_upgrade_keeps_old_history_without_fabricating_tasks`
+  - retained: the upgrade keeps old history and fabricates no tasks; the
+  alembic head pin moves `planning047 -> planning048` because 048 landed.
+- `tests/integration/test_planning_v2_migration_postgres.py` - retained:
+  every chain-leg, preflight, downgrade-refusal and durable-read claim; the
+  head pins now name `planning048`/48 revisions, the chain seed writes the
+  era's own columns (pre-048 revisions have no generation column), and the
+  gate-off promotion leg re-pins the boundary: the closed gate admits nothing
+  for this runtime and promotes NOTHING - never a v5 fallback (the v5
+  `submit_turn` branch stays only for the manual non-agent writers until
+  Task 10). PG-gated legs rerun unchanged by Task 2.
+
 ### PG identity modules (retain)
 
 The seven `PG7` modules keep their identity; the `plan_invalid` failure stays

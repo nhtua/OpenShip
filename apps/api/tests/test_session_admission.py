@@ -20,7 +20,9 @@ def _v6_identity(db):
         project_id=project.id,
         epoch=1,
         graph_version=6,
-        state_version=1,
+        # A native v6 session carries state version 2; the claim door refuses
+        # any other pairing, so this helper states the native shape.
+        state_version=2,
         status="active",
         owner_run_id=None,
         owner_fence=None,
@@ -422,18 +424,40 @@ def test_tool_enabled_inbox_admits_effective_task_limits(
         service, "_resolve_task_selection", lambda *_args: selected_model
     )
     if strict_field not in (None, "profile_limits"):
-        original_resolve = service._tool_chat_execution
+        original_resolve = service._chat_tool_authority
 
-        def resolve_with_stricter_snapshot(*args, **kwargs):
-            resolved, revision = original_resolve(*args, **kwargs)
+        def resolve_with_stricter_ceilings(*args, **kwargs):
+            # The native door resolves the task ceilings and the resolved
+            # snapshot caps where it resolves the authority; a stricter door
+            # answer is what this case pins, and admission lowers them again
+            # by the provider snapshot - never widens them.
+            (
+                capabilities,
+                connectors,
+                bindings,
+                preferred,
+                revision,
+                declared,
+                resolved_loop,
+            ) = original_resolve(*args, **kwargs)
             if strict_field == "task_limits":
-                limits = resolved.task_limits.model_copy(update=strict_value)
-                return resolved.model_copy(update={"task_limits": limits}), revision
-            limits = resolved.loop_limits.model_copy(update={strict_field: strict_value})
-            return resolved.model_copy(update={"loop_limits": limits}), revision
+                declared = declared.model_copy(update=strict_value)
+            else:
+                resolved_loop = resolved_loop.model_copy(
+                    update={strict_field: strict_value}
+                )
+            return (
+                capabilities,
+                connectors,
+                bindings,
+                preferred,
+                revision,
+                declared,
+                resolved_loop,
+            )
 
         monkeypatch.setattr(
-            service, "_tool_chat_execution", resolve_with_stricter_snapshot
+            service, "_chat_tool_authority", resolve_with_stricter_ceilings
         )
 
     with TestSessionLocal() as db:
@@ -527,16 +551,30 @@ def test_tool_enabled_admission_refuses_valid_zero_task_tool_call_ceiling(
         )
     ).pin_selection(None)
     monkeypatch.setattr(service, "_resolve_task_selection", lambda *_args: selected)
-    original = service._tool_chat_execution
+    original = service._chat_tool_authority
 
     def resolve_zero_tool_ceiling(*args, **kwargs):
-        resolved, revision = original(*args, **kwargs)
-        task_limits = resolved.task_limits.model_copy(
-            update={"max_tool_calls": 0}
+        (
+            capabilities,
+            connectors,
+            bindings,
+            preferred,
+            revision,
+            declared,
+            resolved_loop,
+        ) = original(*args, **kwargs)
+        declared = declared.model_copy(update={"max_tool_calls": 0})
+        return (
+            capabilities,
+            connectors,
+            bindings,
+            preferred,
+            revision,
+            declared,
+            resolved_loop,
         )
-        return resolved.model_copy(update={"task_limits": task_limits}), revision
 
-    monkeypatch.setattr(service, "_tool_chat_execution", resolve_zero_tool_ceiling)
+    monkeypatch.setattr(service, "_chat_tool_authority", resolve_zero_tool_ceiling)
 
     with TestSessionLocal() as db:
         user, _, conversation, prior_run, _, _ = _v6_identity(db)
@@ -589,6 +627,7 @@ def test_promotion_records_session_admission_refusal(monkeypatch):
 
     with TestSessionLocal() as db:
         user, _, conversation, run, _ = _identity(db)
+        monkeypatch.setattr(settings, "planning_v2_enabled", True)
         response = submit_message(
             db,
             user_id=user.id,
@@ -599,7 +638,6 @@ def test_promotion_records_session_admission_refusal(monkeypatch):
         )
         run.status = "completed"
         db.commit()
-        monkeypatch.setattr(settings, "planning_v2_enabled", True)
 
         def refused(*args, **kwargs):
             raise SessionAdmissionError("busy")

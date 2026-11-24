@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -46,6 +47,25 @@ class _Clients:
         self.calls = 0
         self.answer_text = answer
         self.publish_call = publish
+
+    def interpret(self, request):
+        # The interpretation leg answers with the maintained assessment
+        # envelope; the stage decides what the turn means.
+        return json.dumps(
+            {
+                "assessment": {
+                    "classification": "informational",
+                    "explanation": "fixture assessment",
+                    "evidence_refs": [],
+                    "missing_information": [],
+                    "failure": "none",
+                    "step_id": None,
+                    "unknowns": [],
+                    "risks": [],
+                    "recommended_recovery_action": None,
+                }
+            }
+        )
 
     def answer(self, request):
         self.calls += 1
@@ -102,6 +122,24 @@ def _input(content="hello"):
     return {"id": str(uuid4()), "sequence": 0, "provenance": {"kind": "message",
         "record_id": str(uuid4()), "run_id": None, "operation_id": None},
         "message": {"role": "user", "content": content}}
+
+
+def _generation_stage_rows(db, session_id):
+    """The committed generation-stage rows for one session.
+
+    The one graph commits two stage identities per turn now: the interpretation
+    and the generation answer. The generation leg is named by what its result
+    carries - the answer text - never by a row count that would answer for the
+    interpretation stage too.
+    """
+    rows = []
+    for row in db.query(SessionStageRecord).filter(
+        SessionStageRecord.session_id == session_id
+    ).all():
+        payload = StageResult.model_validate_json(row.result_reference).payload
+        if "text" in payload:
+            rows.append(row)
+    return rows
 
 
 def _database_session():
@@ -226,7 +264,12 @@ def test_committed_stage_survives_injected_failure(monkeypatch):
     config = {"configurable": {"thread_id": str(session.id)}}
     with pytest.raises(RuntimeError, match="publication injected"):
         graph.invoke({"new_input": _input()}, config=config, durability="sync")
-    assert db.query(SessionStageRecord).filter(SessionStageRecord.session_id == session.id).count() == 1
+    assert len(_generation_stage_rows(db, session.id)) == 1, (
+        "the committed generation stage survived the injected publication failure"
+    )
+    assert db.query(SessionStageRecord).filter(
+        SessionStageRecord.session_id == session.id
+    ).count() == 2, "the turn's two stage identities (interpretation, generation) both stayed"
     assert clients.calls == 1
     db.close()
 
@@ -353,6 +396,25 @@ def test_provider_response_commit_failure_disposes_charged_attempt(monkeypatch):
     class RecorderClient:
         last_attempt_id = None
 
+        def interpret(self, request):
+            # The interpretation leg answers the stage's own question; it pays
+            # no attempt, so the attempt accounting below stays the generation's.
+            return json.dumps(
+                {
+                    "assessment": {
+                        "classification": "informational",
+                        "explanation": "fixture assessment",
+                        "evidence_refs": [],
+                        "missing_information": [],
+                        "failure": "none",
+                        "step_id": None,
+                        "unknowns": [],
+                        "risks": [],
+                        "recommended_recovery_action": None,
+                    }
+                }
+            )
+
         def answer(self, request):
             self.last_attempt_id = recorder.start(
                 pin_profile(profile_spec("primary-fixture")), reason="initial"
@@ -365,7 +427,7 @@ def test_provider_response_commit_failure_disposes_charged_attempt(monkeypatch):
 
     def fail_provider_response_commit(*args, **kwargs):
         nonlocal fail_once
-        if fail_once:
+        if fail_once and kwargs["key"].purpose == "generation":
             fail_once = False
             raise RuntimeError("provider response commit injected")
         return original_commit(*args, **kwargs)
@@ -398,7 +460,7 @@ def test_provider_response_commit_failure_disposes_charged_attempt(monkeypatch):
         assert attempts[0].error_code == "response_not_committed"
         assert attempts[0].usage is None
         assert attempts[1].outcome == "succeeded"
-        stage = verify.query(SessionStageRecord).filter_by(session_id=session_id).one()
+        [stage] = _generation_stage_rows(verify, session_id)
         assert StageResult.model_validate_json(stage.result_reference).references[
             "attempt_id"
         ] == str(attempts[1].id)
@@ -520,6 +582,25 @@ def test_database_attempt_reference_is_persisted_in_generation_stage():
     class RecorderClient:
         last_attempt_id = None
 
+        def interpret(self, request):
+            # The interpretation leg pays no attempt: the attempt this case pins
+            # is the generation's, and it stays the only one charged.
+            return json.dumps(
+                {
+                    "assessment": {
+                        "classification": "informational",
+                        "explanation": "fixture assessment",
+                        "evidence_refs": [],
+                        "missing_information": [],
+                        "failure": "none",
+                        "step_id": None,
+                        "unknowns": [],
+                        "risks": [],
+                        "recommended_recovery_action": None,
+                    }
+                }
+            )
+
         def answer(self, request):
             self.last_attempt_id = recorder.start(
                 pin_profile(profile_spec("primary-fixture")), reason="initial"
@@ -535,7 +616,7 @@ def test_database_attempt_reference_is_persisted_in_generation_stage():
         durability="sync",
     )
     with SessionLocal() as verify:
-        stage = verify.query(SessionStageRecord).filter_by(session_id=session_id).one()
+        [stage] = _generation_stage_rows(verify, session_id)
         attempt = verify.query(ProviderAttempt).filter_by(run_id=run_id).one()
         assert StageResult.model_validate_json(stage.result_reference).references[
             "attempt_id"
@@ -558,11 +639,12 @@ def test_malformed_committed_stage_fails_closed():
 def test_unsettled_dispatch_becomes_uncertain(monkeypatch):
     """A dispatch the ledger never settled is uncertainty, never a re-dispatch.
 
-    The operation, the charges and the attempt come only from the maintained
-    task graph's own node bodies and the real admission door; the fixture
-    supplies the sandbox transport a killed process leaves unreturned. The
-    reconciliation then reads exactly those ledger rows and keeps the charged
-    attempt accounted without paying for it again.
+    Task 1 removes the bridge whose crashed sandbox leg used to commit this
+    operation; the unsettled ledger situation is seeded directly - one
+    admitted operation with no live claim. Every claim below is carried by
+    the maintained reconcile doors, which read only what this seeding wrote:
+    the reconciliation keeps the charged attempt accounted without paying
+    for it again, and nothing new joins the ledger.
     """
     from src.openship.execution.models import ToolOperation
     from src.openship.runs.sessions.reconcile import (
@@ -578,13 +660,37 @@ def test_unsettled_dispatch_becomes_uncertain(monkeypatch):
         _v6_worker_lane,
     )
 
-    lane, gateway, _seen, worker = _v6_worker_lane(monkeypatch, crash=True)
+    lane, _gateway, _seen, worker = _v6_worker_lane(monkeypatch, crash=True)
+    # Task 1 removes the bridge whose crashed sandbox leg used to commit this
+    # operation; the unsettled ledger situation is seeded directly - one
+    # admitted operation with no live claim. Every claim below is carried by
+    # the maintained reconcile doors, which read only what this seeding wrote.
+    dispatch = uuid4()
+    with TestSessionLocal() as db:
+        db.add(
+            ToolOperation(
+                id=dispatch,
+                run_id=lane["run_id"],
+                project_id=lane["project_id"],
+                conversation_id=lane["conversation_id"],
+                principal_id=lane["user_id"],
+                logical_call_id="analyze-1",
+                capability_id="python_execute",
+                capability_version="1",
+                manifest_digest="0" * 64,
+                arguments_json="{}",
+                arguments_digest="0" * 64,
+                request_digest="0" * 64,
+                configuration_revision="0" * 64,
+                execution_bundle_digest="0" * 64,
+                status="admitted",
+            )
+        )
+        db.commit()
     try:
         worker.process_job(lane["claim"])
     finally:
         worker.engine.dispose()
-    assert gateway.operations, "the maintained admission really dispatched"
-    dispatch = gateway.operations[0]
 
     with TestSessionLocal() as before:
         rows = before.query(ToolOperation).filter_by(run_id=lane["run_id"]).all()

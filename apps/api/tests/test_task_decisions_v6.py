@@ -131,6 +131,7 @@ def _seed_v6_lane(
     run.session_id = session.id
     catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
     run.execution_configuration = ExecutionConfigV6(
+        runtime_generation="v6-native-1",
         session_id=session.id,
         session_epoch=1,
         input_frontier=0,

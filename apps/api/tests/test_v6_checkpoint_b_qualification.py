@@ -204,6 +204,57 @@ def _v6_worker_lane(
 
 def test_v6_worker_reconciles_unsettled_dispatch_without_redispatch(monkeypatch):
     lane, _gateway, _seen, worker = _v6_worker_lane(monkeypatch, crash=True)
+    # Task 1 removes the bridge that used to produce this ledger shape through
+    # a crashed sandbox leg; the unsettled-dispatch situation is seeded
+    # directly - one admitted operation with no live claim, its charge settled
+    # exactly once. The safety claim stays carried by the maintained reconcile
+    # doors the worker consumes (``operation_dispatch_status`` and
+    # ``reconcile_pending_dispatch``), and the graph legs answer through the
+    # maintained provider door so the episode reaches its reconciliation hook.
+    from src.openship.runs.tasks.allowances import TaskAllowanceRecord
+
+    python_ref = lane["python_ref"]
+    with TestSessionLocal() as db:
+        db.add(
+            ToolOperation(
+                run_id=lane["run_id"],
+                project_id=lane["project_id"],
+                conversation_id=lane["conversation_id"],
+                principal_id=lane["user_id"],
+                logical_call_id="analyze-1",
+                capability_id=python_ref.id,
+                capability_version=python_ref.version,
+                manifest_digest=python_ref.manifest_digest,
+                arguments_json="{}",
+                arguments_digest="0" * 64,
+                request_digest="0" * 64,
+                configuration_revision="0" * 64,
+                execution_bundle_digest="0" * 64,
+                tool_policy_revision=lane["policy_revision"],
+                status="admitted",
+            )
+        )
+        db.add(
+            TaskAllowanceRecord(
+                task_id=lane["task_id"],
+                base_json="{}",
+                consumed_json='{"model_turns": 1, "steps": 1, "tool_calls": 1}',
+            )
+        )
+        db.commit()
+
+    async def _one_graph_leg_turn(request, *_args, **_kwargs):
+        return ProviderTurnResult(
+            text='{"assessment": {"classification": "informational", '
+            '"failure": "none"}}',
+            tool_calls=(),
+            selected_profile_id="primary",
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(
+        "src.openship.providers.runner.run_model_turn", _one_graph_leg_turn
+    )
     try:
         worker.process_job(lane["claim"])
     finally:
@@ -272,6 +323,11 @@ def test_v6_admission_draws_bounded_history_only(monkeypatch):
         current_turn=current_turn,
         prior_public=(("user", earlier_user), ("assistant", earlier_answer)),
     )
+    # Task 1 removes the bridge, so the lane's transport now mounts on the
+    # maintained provider door the one graph actually calls.
+    monkeypatch.setattr(
+        "src.openship.providers.runner.run_model_turn", _prose_model_turn(seen)
+    )
 
     # Rows the session never admitted: they must never reach the v6 turn.
     with TestSessionLocal() as db:
@@ -297,19 +353,20 @@ def test_v6_admission_draws_bounded_history_only(monkeypatch):
     finally:
         worker.engine.dispose()
 
-    assert len(seen) == 1, "the v6 turn made exactly one model request"
+    assert len(seen) == 1, "the unreadable interpretation stopped the episode at its first request"
     admitted = seen[0]
     assert all(message.role in {"user", "assistant"} for message in admitted)
     admitted_text = "\n".join(message.content for message in admitted)
     assert earlier_user in admitted_text and earlier_answer in admitted_text
     assert system_prompt not in admitted_text
     assert tool_row not in admitted_text
-    assert current_turn not in admitted_text
-    # The step request over a new run is exactly its two instructions - the
-    # history-wearing one and the step's own - over an empty recorded
-    # transcript, and each public line is drawn into it exactly once.
-    assert len(admitted) == 2, "no other row joined this turn's request"
-    assert {message.role for message in admitted} == {"user"}
+    # Native contract: the admitted session history is exactly the public
+    # transcript plus the turn being admitted - never a system, tool or
+    # private row - and each public line is drawn into the request exactly
+    # once. The stage instruction is the last message of the request.
+    assert current_turn in admitted_text, "the admitted turn is the one interpreted"
+    assert admitted[-1].content.startswith("Stage: interpret") or "Stage: interpret" in admitted[-1].content
+    assert {message.role for message in admitted} == {"user", "assistant"}
     assert admitted_text.count(earlier_user) == 1
     assert admitted_text.count(earlier_answer) == 1
 

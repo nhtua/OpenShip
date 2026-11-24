@@ -19,6 +19,7 @@ from ..chat.lifecycle import (
 from ..chat.models import Conversation, Message
 from ..chat.schemas import ConversationResponse, conversation_response
 from ..database.session import get_db
+from ..runs.sessions.eligibility import RUNTIME_GENERATION
 from ..workspace.lifecycle import ArchiveStateError, archive_http_error
 from ..workspace.projects import ProjectLifecycleError, select_project_for_conversation
 
@@ -82,6 +83,9 @@ async def create_conversation(
         user_id=user.id,
         project_id=project.id,
         title=req.title,
+        # The creation door assigns this runtime's generation. Clients carry no
+        # such field, so an existing (older) conversation is never relabeled.
+        agent_runtime=RUNTIME_GENERATION,
     )
     db.add(conv)
     db.commit()

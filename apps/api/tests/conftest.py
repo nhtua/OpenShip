@@ -53,6 +53,12 @@ def setup_db(request):
     """
     test_path = request.node.fspath.strpath
     if (
+        # Native lane modules declare their owned schema explicitly with the
+        # registered ``owned_planning_v2_scope`` marker: the autouse Alembic
+        # subprocess must never run for them. The marker is the contract, so an
+        # unmarked module still gets the global SQLite schema.
+        request.node.get_closest_marker("owned_planning_v2_scope") is not None
+        or
         # Planning-v2 lane selection file: its PG modules manage their own
         # scopes, so the autouse Alembic subprocess must never run for it.
         "test_planning_v2_lane_selection" in test_path

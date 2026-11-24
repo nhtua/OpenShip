@@ -59,6 +59,7 @@ def _execution(*, run_id, project_id, conversation_id, user_id):
     from src.openship.runs.tasks.contracts import TaskContext
 
     return ExecutionConfigV6(
+        runtime_generation="v6-native-1",
         session_id=uuid.uuid4(),
         session_epoch=3,
         input_frontier=2,
@@ -659,6 +660,7 @@ def test_current_plan_limit_comes_from_admitted_episode_allowance():
     )
     catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
     execution = ExecutionConfigV6(
+        runtime_generation="v6-native-1",
         session_id=uuid.uuid4(),
         session_epoch=1,
         input_frontier=0,
@@ -1630,6 +1632,7 @@ def test_invalid_capability_and_profile_drafts_are_still_refused():
 
     catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
     execution = ExecutionConfigV6(
+        runtime_generation="v6-native-1",
         session_id=uuid.uuid4(),
         session_epoch=1,
         input_frontier=0,

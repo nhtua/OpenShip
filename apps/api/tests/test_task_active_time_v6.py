@@ -79,6 +79,7 @@ def _sqlite_clock_case(*, deadline_offset: timedelta):
         db.flush()
         catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
         run.execution_configuration = ExecutionConfigV6(
+            runtime_generation="v6-native-1",
             session_id=uuid.uuid4(), session_epoch=1, input_frontier=0,
             aws_read_catalog_digest="a" * 64,
             task_context=TaskContext(
