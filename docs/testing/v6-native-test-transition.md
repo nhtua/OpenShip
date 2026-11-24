@@ -270,6 +270,26 @@ Per-node re-pins inside those families (the retained safety assertion named):
   `(exhaustion_events, exhaustion_notices) == (1, 1)` through the
   maintained rows - no child authors or reads an Outbox row, and the
   second door mints no duplicate moment. Displaced behavior: none.
+- `tests/test_v6_native_connected.py::test_old_pending_jobs_are_not_claimed_relayed_or_expired`
+  (module already rewrite-current above) - node ID RETAINED, **rewrite-current**,
+  owner Task 1. Replacement: the lane now seeds the messaging-retention set
+  with real `processed_at` stamps past the messaging cutoff - processed
+  `command`/`control`/`event` envelopes tied to the terminal run, a settled
+  disposition, a resolved exhaustion, a quarantined failure with its failure
+  notice and a conflict sharing the failure's source key - so the exclusion
+  proof is NON-VACUOUS: an unscoped `processed_at < cutoff` deletion query
+  would now really move these rows. Retained safety assertions: the exact
+  command claim still refuses the old job (`session_generation_unavailable`),
+  the relay scan still leases/publishes/rewrites nothing for an unowned
+  conversation, the expiry metrics keep every old row out (`eligible_*` stays
+  0 for the outbox and messaging keys before the native lane seeds), the
+  actual prune leaves the old lanes byte-identically (fingerprint now also
+  covers dispositions, exhaustions, failures and conflicts), no old envelope
+  pays an attempt or takes a publisher lease, artifact bytes unchanged. The
+  native lane seeds the SAME shape and every one of its rows really moves
+  (`pruned_*` >= 1 for each category, no native processed messaging row
+  survives), so a sweep that swept nothing could not pass. Displaced
+  behavior: none - messaging retention scoping is Task 1's own era contract.
 
 ### PG identity modules (retain)
 

@@ -122,6 +122,7 @@ def _message_disposition_retention_filter(cutoff):
             MessageDisposition.disposition.in_(
                 ("completed", "disposed", "quarantined")
             ),
+            _owned_conversation(Run.conversation_id),
         )
         .exists()
     )
@@ -146,6 +147,7 @@ def _message_disposition_retention_filter(cutoff):
             MessageDisposition.disposition.in_(
                 ("completed", "disposed", "quarantined")
             ),
+            _owned_conversation(Outbox.conversation_id),
         )
         .exists()
     )
@@ -157,6 +159,54 @@ def _message_disposition_retention_filter(cutoff):
             acknowledged_maintenance_exists,
             settled_event_notice_exists,
         ),
+    )
+
+
+def _exhaustion_attribution_filter():
+    """Sweep an exhaustion only when its run's conversation is this runtime's.
+
+    Audited columns: ``MessageExhaustion`` carries ``run_id`` and ``message_id``
+    but no ``conversation_id``, so attribution goes through ``Run``. A row with
+    ``run_id IS NULL`` is not conversation-attributable and keeps its
+    historical sweepability - the same unlinked branch semantics as
+    :func:`_owned_conversation`.
+    """
+    return or_(
+        MessageExhaustion.run_id.is_(None),
+        select(Run.id)
+        .where(
+            Run.id == MessageExhaustion.run_id,
+            _owned_conversation(Run.conversation_id),
+        )
+        .exists(),
+    )
+
+
+def _failure_conflict_attribution_filter():
+    """Sweep a conflict only when its attribution does not name an old lane.
+
+    Audited columns: ``MessageFailureConflict`` carries no conversation/run
+    column; its only conversation linkage is the shared MessageFailure source
+    key set ``(installation_id, source_transport_epoch, source_stream,
+    source_sequence)``. A conflict with no matching failure row is not
+    conversation-attributable and stays sweepable; one whose matching failure
+    belongs to a conversation outside this runtime must survive.
+    """
+    matching = (
+        MessageFailure.installation_id == MessageFailureConflict.installation_id,
+        MessageFailure.source_transport_epoch
+        == MessageFailureConflict.source_transport_epoch,
+        MessageFailure.source_stream == MessageFailureConflict.source_stream,
+        MessageFailure.source_sequence == MessageFailureConflict.source_sequence,
+    )
+    return or_(
+        not_(select(MessageFailure.id).where(*matching).exists()),
+        select(MessageFailure.id)
+        .where(
+            *matching,
+            _owned_conversation(MessageFailure.conversation_id),
+        )
+        .exists(),
     )
 
 
@@ -306,12 +356,16 @@ def dry_run_retention(
                 MessageExhaustion.resolved_at, MessageExhaustion.updated_at
             )
             < messaging_cutoff,
+            _exhaustion_attribution_filter(),
         )
         .count()
     )
     eligible_message_failure_conflicts = (
         db.query(MessageFailureConflict)
-        .filter(MessageFailureConflict.created_at < messaging_cutoff)
+        .filter(
+            MessageFailureConflict.created_at < messaging_cutoff,
+            _failure_conflict_attribution_filter(),
+        )
         .count()
     )
     eligible_message_failures = (
@@ -321,6 +375,7 @@ def dry_run_retention(
             Outbox.destination == "failure",
             Outbox.processed_at < messaging_cutoff,
             MessageFailure.created_at < messaging_cutoff,
+            _owned_conversation(MessageFailure.conversation_id),
         )
         .count()
     )
@@ -344,6 +399,8 @@ def dry_run_retention(
             Outbox.processed_at < messaging_cutoff,
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < messaging_cutoff,
+            _owned_conversation(Run.conversation_id),
+            _owned_conversation(Outbox.conversation_id),
         )
         .count()
     )
@@ -352,6 +409,7 @@ def dry_run_retention(
         .filter(
             Outbox.destination == "event",
             Outbox.processed_at < messaging_cutoff,
+            _owned_conversation(Outbox.conversation_id),
         )
         .count()
     )
@@ -531,12 +589,14 @@ def run_retention(
             MessageExhaustion.resolved_at, MessageExhaustion.updated_at
         )
         < messaging_cutoff,
+        _exhaustion_attribution_filter(),
         order_by=(MessageExhaustion.updated_at, MessageExhaustion.id),
     )
     conflicts_pruned = delete_limited(
         MessageFailureConflict.id,
         MessageFailureConflict,
         MessageFailureConflict.created_at < messaging_cutoff,
+        _failure_conflict_attribution_filter(),
         order_by=(MessageFailureConflict.created_at, MessageFailureConflict.id),
     )
 
@@ -547,6 +607,7 @@ def run_retention(
             Outbox.destination == "failure",
             Outbox.processed_at < messaging_cutoff,
             MessageFailure.created_at < messaging_cutoff,
+            _owned_conversation(MessageFailure.conversation_id),
         )
         .order_by(MessageFailure.created_at, MessageFailure.id)
     )
@@ -561,6 +622,7 @@ def run_retention(
                 delete(Outbox).where(
                     Outbox.destination == "failure",
                     Outbox.failure_id.in_(failure_ids),
+                    _owned_conversation(Outbox.conversation_id),
                 )
             ).rowcount
             or 0
@@ -580,6 +642,8 @@ def run_retention(
             Outbox.processed_at < messaging_cutoff,
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < messaging_cutoff,
+            _owned_conversation(Run.conversation_id),
+            _owned_conversation(Outbox.conversation_id),
         )
         .order_by(Outbox.processed_at, Outbox.id)
     )
@@ -598,6 +662,7 @@ def run_retention(
         .where(
             Outbox.destination == "event",
             Outbox.processed_at < messaging_cutoff,
+            _owned_conversation(Outbox.conversation_id),
         )
         .order_by(Outbox.processed_at, Outbox.id)
     )

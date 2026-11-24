@@ -31,13 +31,20 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 from langgraph.checkpoint.memory import InMemorySaver
+from sqlalchemy import and_, or_
 
 from src.openship.artifacts.models import Artifact
 from src.openship.auth.models import User
 from src.openship.chat.models import Conversation, Message
 from src.openship.config import settings
 from src.openship.events.retention import dry_run_retention, run_retention
-from src.openship.messaging.models import MessageTransportState
+from src.openship.messaging.models import (
+    MessageDisposition,
+    MessageExhaustion,
+    MessageFailure,
+    MessageFailureConflict,
+    MessageTransportState,
+)
 from src.openship.messaging.outbox import enqueue_run
 from src.openship.messaging.relay import claim_outbox_batch
 from src.openship.runs.inbox.admission import submit_message
@@ -126,6 +133,25 @@ def _fingerprint(db, conversation_ids=None) -> dict:
             .filter(ConversationSession.conversation_id.in_(scope))
             .all()
         ]
+        # Messaging rows carry no conversation column of their own; the
+        # scope follows the linkage each one actually has: an envelope's
+        # message id, a run id, the failure's own conversation, and the
+        # failure source key set a conflict shares.
+        envelope_ids = [
+            row[0]
+            for row in db.query(Outbox.message_id)
+            .filter(Outbox.conversation_id.in_(scope))
+            .all()
+        ]
+        scoped_failures = db.query(
+            MessageFailure.id,
+            MessageFailure.installation_id,
+            MessageFailure.source_transport_epoch,
+            MessageFailure.source_stream,
+            MessageFailure.source_sequence,
+        ).filter(MessageFailure.conversation_id.in_(scope)).all()
+        scoped_failure_ids = [row[0] for row in scoped_failures]
+        scoped_failure_keys = [row[1:] for row in scoped_failures]
 
     def rows(model, fields) -> list[str]:
         columns = [getattr(model, name) for name in fields]
@@ -139,6 +165,38 @@ def _fingerprint(db, conversation_ids=None) -> dict:
                 query = query.filter(model.session_id.in_(session_ids))
             elif model is RunJob:
                 query = query.filter(model.run_id.in_(run_ids))
+            elif model is Outbox:
+                # Failure/maintenance envelopes carry a NULL conversation
+                # (their model constraint forces it); they belong to a
+                # scoped conversation through the failure they name.
+                query = query.filter(
+                    or_(
+                        model.conversation_id.in_(scope),
+                        model.failure_id.in_(scoped_failure_ids),
+                    )
+                )
+            elif model is MessageDisposition:
+                query = query.filter(model.message_id.in_(envelope_ids))
+            elif model is MessageExhaustion:
+                query = query.filter(model.run_id.in_(run_ids))
+            elif model is MessageFailure:
+                query = query.filter(model.conversation_id.in_(scope))
+            elif model is MessageFailureConflict:
+                if not scoped_failure_keys:
+                    return []
+                query = query.filter(
+                    or_(
+                        *(
+                            and_(
+                                model.installation_id == key[0],
+                                model.source_transport_epoch == key[1],
+                                model.source_stream == key[2],
+                                model.source_sequence == key[3],
+                            )
+                            for key in scoped_failure_keys
+                        )
+                    )
+                )
             else:
                 query = query.filter(model.conversation_id.in_(scope))
         return sorted(
@@ -233,6 +291,62 @@ def _fingerprint(db, conversation_ids=None) -> dict:
                 "size_bytes",
                 "relative_storage_key",
                 "status",
+            ),
+        ),
+        "dispositions": rows(
+            MessageDisposition,
+            (
+                "message_id",
+                "disposition",
+                "payload_digest",
+                "handler_version",
+                "error_code",
+                "observed_at",
+            ),
+        ),
+        "exhaustions": rows(
+            MessageExhaustion,
+            (
+                "id",
+                "installation_id",
+                "source_transport_epoch",
+                "source_stream",
+                "source_sequence",
+                "state",
+                "delivery_count",
+                "updated_at",
+                "resolved_at",
+                "run_id",
+                "dispatch_generation",
+            ),
+        ),
+        "failures": rows(
+            MessageFailure,
+            (
+                "id",
+                "conversation_id",
+                "installation_id",
+                "source_transport_epoch",
+                "source_stream",
+                "source_sequence",
+                "classification",
+                "error_code",
+                "created_at",
+            ),
+        ),
+        "conflicts": rows(
+            MessageFailureConflict,
+            (
+                "id",
+                "installation_id",
+                "source_transport_epoch",
+                "source_stream",
+                "source_sequence",
+                "conflict_code",
+                "observed_digest",
+                "observed_classification",
+                "observed_error_code",
+                "created_at",
             ),
         ),
     }
@@ -336,7 +450,13 @@ def _seed_old_graph6_job(owner_id, conversation_id: str) -> uuid.UUID:
 
 
 def _seed_terminal_episode(
-    owner_id: uuid.UUID, conversation_id: str, *, days_old: int, store_root: Path
+    owner_id: uuid.UUID,
+    conversation_id: str,
+    *,
+    days_old: int,
+    store_root: Path,
+    published: bool = False,
+    source_sequence: int,
 ) -> dict:
     """One terminal run, its events, a due publication and artifact bytes.
 
@@ -345,6 +465,16 @@ def _seed_terminal_episode(
     publishable envelope that is due, and an artifact whose bytes live under
     the artifact store root. Seeded for every marker shape so the sweep's
     MEMBERSHIP - not its existence - is what a case proves.
+
+    The lane also gets the messaging-retention set already PAYING for its
+    publications: processed ``command``/``control``/``event`` envelopes tied
+    to the terminal run past the messaging cutoff - the only rows the
+    ``processed_at < cutoff`` deletion queries can target - plus the
+    settled disposition, the resolved exhaustion, the quarantined failure
+    and its failure notice, and the conflict that shares the failure's
+    source key. A lane seeded this way is inside every messaging deletion
+    query's reach, so a missing generation predicate moves its rows and
+    fails the proof instead of passing vacuously.
     """
     conversation_uuid = uuid.UUID(conversation_id)
     old = datetime.now(UTC) - timedelta(days=days_old)
@@ -367,7 +497,7 @@ def _seed_terminal_episode(
         )
         db.add(run)
         db.flush()
-        db.add_all(
+        episode_events = [
             Event(
                 conversation_id=conversation_uuid,
                 project_id=project_id,
@@ -378,7 +508,8 @@ def _seed_terminal_episode(
                 created_at=old,
             )
             for sequence in (1, 2)
-        )
+        ]
+        db.add_all(episode_events)
         db.flush()
         db.add(
             RunJob(
@@ -404,6 +535,129 @@ def _seed_terminal_episode(
                 next_attempt_at=old,
                 dispatch_generation=1,
                 transport_epoch=transport.transport_epoch,
+            )
+        )
+        db.flush()
+        # Already-published envelopes: ``processed_at`` past the messaging
+        # cutoff is what the deletion queries (and their metrics) target, so
+        # these rows are inside their reach for every lane seeded here.
+        published_envelopes = [
+            Outbox(
+                conversation_id=conversation_uuid,
+                type="run.observe",
+                payload="{}",
+                destination="command",
+                run_id=run.id,
+                message_id=uuid.uuid4(),
+                subject=f"openship.{transport.installation_id.hex}"
+                ".v1.command.run-observe",
+                created_at=old,
+                processed_at=old,
+                # the already-published dispatch: a later generation, so it
+                # does not collide with the due envelope above
+                dispatch_generation=2,
+                transport_epoch=transport.transport_epoch,
+                publish_attempts=1 if published else 0,
+                publisher_claim_id=uuid.uuid4() if published else None,
+                publisher_lease_until=old if published else None,
+            ),
+            Outbox(
+                conversation_id=conversation_uuid,
+                type="run.settle",
+                payload="{}",
+                destination="control",
+                run_id=run.id,
+                message_id=uuid.uuid4(),
+                subject=f"openship.{transport.installation_id.hex}"
+                ".v1.control.settle",
+                created_at=old,
+                processed_at=old,
+                dispatch_generation=2,
+                transport_epoch=transport.transport_epoch,
+                publish_attempts=1 if published else 0,
+                publisher_claim_id=uuid.uuid4() if published else None,
+                publisher_lease_until=old if published else None,
+            ),
+            Outbox(
+                conversation_id=conversation_uuid,
+                type="step.observed",
+                payload="{}",
+                destination="event",
+                run_id=run.id,
+                event_id=episode_events[0].id,
+                message_id=uuid.uuid4(),
+                subject=f"openship.{transport.installation_id.hex}"
+                ".v1.event.observed",
+                created_at=old,
+                processed_at=old,
+                publish_attempts=1 if published else 0,
+                publisher_claim_id=uuid.uuid4() if published else None,
+                publisher_lease_until=old if published else None,
+            ),
+        ]
+        db.add_all(published_envelopes)
+        db.flush()
+        settled = MessageDisposition(
+            message_id=published_envelopes[0].message_id,
+            disposition="completed",
+            payload_digest=hashlib.sha256(b"settled envelope").hexdigest(),
+            handler_version=1,
+            observed_at=old,
+        )
+        exhausted = MessageExhaustion(
+            id=uuid.uuid4(),
+            installation_id=transport.installation_id,
+            source_transport_epoch=transport.transport_epoch,
+            source_stream="OS_RUNS",
+            source_sequence=source_sequence,
+            source_timestamp=old,
+            consumer_name="run-v1",
+            delivery_count=1,
+            state="resolved",
+            resolved_at=old,
+            updated_at=old,
+            run_id=run.id,
+            dispatch_generation=1,
+        )
+        quarantined = MessageFailure(
+            id=uuid.uuid4(),
+            installation_id=transport.installation_id,
+            source_transport_epoch=transport.transport_epoch,
+            source_stream="OS_RUNS",
+            source_sequence=source_sequence,
+            source_timestamp=old,
+            body_digest=hashlib.sha256(b"refused envelope").hexdigest(),
+            classification="quarantine",
+            error_code="relay_refused",
+            conversation_id=conversation_uuid,
+            created_at=old,
+        )
+        conflict = MessageFailureConflict(
+            id=uuid.uuid4(),
+            installation_id=transport.installation_id,
+            source_transport_epoch=transport.transport_epoch,
+            source_stream="OS_RUNS",
+            source_sequence=source_sequence,
+            source_timestamp=old,
+            observed_digest=hashlib.sha256(b"conflicting envelope").hexdigest(),
+            observed_classification="quarantine",
+            observed_error_code="relay_refused",
+            conflict_code="failure_row_mismatch",
+            created_at=old,
+        )
+        db.add_all([settled, exhausted, quarantined, conflict])
+        db.flush()
+        db.add(
+            Outbox(
+                type="failure.observe",
+                payload="{}",
+                destination="failure",
+                failure_id=quarantined.id,
+                created_at=old,
+                processed_at=old,
+                publish_attempts=1 if published else 0,
+                publisher_claim_id=uuid.uuid4() if published else None,
+                publisher_lease_until=old if published else None,
             )
         )
         db.flush()
@@ -583,6 +837,13 @@ def test_old_pending_jobs_are_not_claimed_relayed_or_expired(
     with ``dry_run=False``). The comparison covers related rows, leases,
     status, outbox attempt fields and the artifact's file bytes, and the
     native lane's own rows are the only movement.
+
+    Non-vacuous both ways: the old lanes' envelopes carry real ``processed_at``
+    stamps past the messaging cutoff - the only form the deletion queries
+    target - alongside a settled disposition, a resolved exhaustion, a
+    quarantined failure with its failure notice and a conflict sharing the
+    failure's source key; the native lane seeds the same shape and every one
+    of those rows really moves.
     """
     store_root = tmp_path / "artifacts"
     store_root.mkdir()
@@ -591,9 +852,20 @@ def test_old_pending_jobs_are_not_claimed_relayed_or_expired(
     unknown_id = _seed_old_conversation(
         owner, "Unknown marker lane", agent_runtime="v5-legacy-1"
     )
-    _seed_terminal_episode(owner, old_id, days_old=60, store_root=store_root)
+    # Baseline BEFORE either old lane's episode is seeded, so the delta below
+    # speaks only about the rows THIS case seeds - no global count to be
+    # polluted by another module's legitimate rows.
+    with TestSessionLocal() as db:
+        metrics_base = dry_run_retention(db)
     _seed_terminal_episode(
-        owner, unknown_id, days_old=60, store_root=store_root
+        owner, old_id, days_old=60, store_root=store_root, source_sequence=701
+    )
+    _seed_terminal_episode(
+        owner,
+        unknown_id,
+        days_old=60,
+        store_root=store_root,
+        source_sequence=702,
     )
     old_lane = _fingerprint(
         TestSessionLocal(), conversation_ids=[old_id, unknown_id]
@@ -604,6 +876,31 @@ def test_old_pending_jobs_are_not_claimed_relayed_or_expired(
     with TestSessionLocal() as db:
         run_id = _run_of(db, session_id)
         metrics_before = dry_run_retention(db)
+        assert {
+            key: metrics_before[key] - metrics_base[key]
+            for key in metrics_before
+            if key.startswith("eligible_")
+        } == dict.fromkeys(
+            (
+                "eligible_events",
+                "eligible_checkpoints",
+                "eligible_runs",
+                "eligible_message_dispositions",
+                "eligible_message_exhaustions",
+                "eligible_message_failures",
+                "eligible_message_failure_conflicts",
+                "eligible_retention_tasks",
+                "eligible_run_dispatch_outbox",
+                "eligible_event_outbox",
+            ),
+            0,
+        ), (
+            "seeding only the two old lanes moves NOTHING into any expiry set: "
+            "their published command/control/event envelopes, their settled "
+            "disposition, resolved exhaustion, quarantined failure and shared-"
+            "key conflict are all outside every messaging deletion query, so "
+            "an unscoped query would have counted them here"
+        )
         relayed_old = claim_outbox_batch(
             TestSessionLocal, conversation_id=uuid.UUID(old_id), limit=10
         )
@@ -619,8 +916,13 @@ def test_old_pending_jobs_are_not_claimed_relayed_or_expired(
     native_id = _seed_old_conversation(
         owner, "Native terminal lane", agent_runtime=RUNTIME_GENERATION
     )
-    _seed_terminal_episode(
-        owner, native_id, days_old=60, store_root=store_root
+    native_episode = _seed_terminal_episode(
+        owner,
+        native_id,
+        days_old=60,
+        store_root=store_root,
+        published=True,
+        source_sequence=703,
     )
     with TestSessionLocal() as db:
         relayed_native = claim_outbox_batch(
@@ -700,15 +1002,71 @@ def test_old_pending_jobs_are_not_claimed_relayed_or_expired(
         "eligible_events": 2,
         "eligible_checkpoints": 1,
         "eligible_runs": 1,
+        "eligible_message_dispositions": 1,
+        "eligible_message_exhaustions": 1,
+        "eligible_message_failures": 1,
+        "eligible_message_failure_conflicts": 1,
+        "eligible_run_dispatch_outbox": 2,
+        "eligible_event_outbox": 1,
     } | {
         key: 0
         for key in eligible_delta
         if key
-        not in {"eligible_events", "eligible_checkpoints", "eligible_runs"}
+        not in {
+            "eligible_events",
+            "eligible_checkpoints",
+            "eligible_runs",
+            "eligible_message_dispositions",
+            "eligible_message_exhaustions",
+            "eligible_message_failures",
+            "eligible_message_failure_conflicts",
+            "eligible_run_dispatch_outbox",
+            "eligible_event_outbox",
+        }
     }, (
-        "the expiry set gained exactly the native lane's own two events, run "
-        "and checkpoint thread: no old row entered it"
+        "the expiry set gained exactly the native lane's own events, run, "
+        "checkpoint thread, published envelopes and messaging rows: not one "
+        "old-lane row entered it"
     )
+    assert all(
+        retention[key] >= 1
+        for key in (
+            "pruned_message_dispositions",
+            "pruned_message_exhaustions",
+            "pruned_message_failures",
+            "pruned_message_failure_notices",
+            "pruned_message_failure_conflicts",
+            "pruned_run_dispatch_outbox",
+            "pruned_event_outbox",
+        )
+    ), (
+        "the same sweep really moves every one of the native lane's rows "
+        "its envelopes published - proof against a sweep that swept nothing"
+    )
+    with TestSessionLocal() as db:
+        native_processed = (
+            db.query(Outbox)
+            .filter(
+                Outbox.conversation_id == uuid.UUID(native_id),
+                Outbox.processed_at.is_not(None),
+            )
+            .count()
+        )
+        native_exhausted = (
+            db.query(MessageExhaustion)
+            .filter(MessageExhaustion.run_id == native_episode["run_id"])
+            .count()
+        )
+        native_failures = (
+            db.query(MessageFailure)
+            .filter(MessageFailure.conversation_id == uuid.UUID(native_id))
+            .count()
+        )
+    assert (
+        native_processed == 0
+        and native_exhausted == 0
+        and native_failures == 0
+    ), "no native-lane messaging or published-envelope row survived the sweep"
     with TestSessionLocal() as db:
         old_outbox = (
             db.query(Outbox)
