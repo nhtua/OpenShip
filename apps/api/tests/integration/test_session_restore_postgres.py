@@ -64,7 +64,12 @@ from tests.fixtures.planning_v2.pg_scope import (
 )
 
 pytestmark = pytest.mark.postgres
-HEAD_REVISION = "planning047"
+#: The installed Alembic head the chain replay stamps into the owned schema:
+#: Task 1's additive planning048 over Task 19B's planning047 - the same pin as
+#: ``test_planning_v2_migration_postgres.py``'s ``INSTALLED_HEAD_REVISION``.
+#: The restore/audit claims below are about behavior, not one revision, so the
+#: fixture lands at the CURRENT head and asserts this constant.
+INSTALLED_HEAD_REVISION = "planning048"
 BASE = datetime(2026, 10, 1, tzinfo=UTC)
 CHECKPOINT_TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
 #: Bytes that must never leave a public shape: a private continuation body and
@@ -88,7 +93,7 @@ def pg_lane(tmp_path_factory):
             stamped = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert stamped == HEAD_REVISION, stamped
+        assert stamped == INSTALLED_HEAD_REVISION, stamped
         yield scope.database_url, scope.engine
 
 

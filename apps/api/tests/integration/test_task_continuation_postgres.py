@@ -52,6 +52,13 @@ from tests.test_task_continuation_handoff import (
 
 pytestmark = pytest.mark.postgres
 
+#: The installed Alembic head and the revision-file count of the installed
+#: chain (Task 1's additive planning048 over planning047): the same pin as
+#: ``test_planning_v2_migration_postgres.py``. The chain and settled-stop
+#: claims below are about behavior at head, not about these literals.
+INSTALLED_HEAD_REVISION = "planning048"
+INSTALLED_REVISION_COUNT = 48
+
 
 def _run_alembic(api_root: Path, tmp_path: Path, url: str, *args: str):
     """One maintained Alembic leg; the scoped URL stays in the child env."""
@@ -76,13 +83,19 @@ def test_fresh_chain_to_046_settles_a_resolved_stop_on_pg(owned_schema, tmp_path
     live session authority, with no grant and no successor minted."""
     _, url, _ = owned_schema
     api_root = Path(__file__).parents[2]
-    assert len(list((api_root / "alembic" / "versions").glob("[0-9]*.py"))) == 47
+    #: Chain-file count and head tie to the INSTALLED chain (Task 1's additive
+    #: planning048): the claims below are about the chain landing head and the
+    #: settled-stop disposition, not about the revision count itself. Same pin
+    #: as ``test_planning_v2_migration_postgres.py``.
+    assert len(
+        list((api_root / "alembic" / "versions").glob("[0-9]*.py"))
+    ) == INSTALLED_REVISION_COUNT
     upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
     assert upgraded.returncode == 0, upgraded.stderr
     with create_engine(url).connect() as connection:
         assert (
             connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            == "planning047"
+            == INSTALLED_HEAD_REVISION
         )
     engine = create_engine(url)
     with Session(engine) as db:

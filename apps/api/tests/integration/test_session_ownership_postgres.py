@@ -52,12 +52,19 @@ def _identity(db, *, suffix=None, with_session=True):
     db.flush()
     session = None
     if with_session:
+        #: Task 1's 048-era admission surface: the maintained claim door
+        #: releases commands whose session is on an older state schema
+        #: (state_version != 2), and this owned lane is a new-conversation
+        #: lane, so its seed session is v6-era native. The seeded
+        #: conversation carries the generation marker through the maintained
+        #: ORM default - exactly as app-path creation stamps it at 048. The
+        #: ownership mechanics asserted below are unchanged.
         session = ConversationSession(
             conversation_id=conversation.id,
             project_id=project.id,
             epoch=1,
             graph_version=6,
-            state_version=1,
+            state_version=2,
             status="active",
         )
         db.add(session)

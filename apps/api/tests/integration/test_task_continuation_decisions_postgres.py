@@ -1,12 +1,12 @@
 """PostgreSQL qualification of the planning046 continuation-decision records.
 
 Three legs, mirroring the 045 module's PostgreSQL patterns: a fresh schema
-upgrades to ``planning045`` and then to the current head ``planning047``; a
+upgrades to ``planning045`` and then to the current head ``planning048``; a
 schema stamped at the real inbox038 surface carrying v5 decision rows upgrades
 through the whole chain with those rows intact; and a downgrade refuses while
 v6 decisions and grants exist - PostgreSQL runs the multi-revision walk in ONE
 transaction, so ``planning046``'s coded refusal unwinds the whole
-``planning047 -> planning045`` attempt and the head stays ``planning047`` with
+``planning048 -> planning045`` attempt and the head stays ``planning048`` with
 every row intact.
 Credentials are never written: the endpoint comes from the process environment
 only.
@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, insert, text
+from sqlalchemy import MetaData, Table, create_engine, insert, text
 from sqlalchemy.orm import Session
 
 from src.openship.auth.models import User
@@ -41,6 +41,13 @@ from tests.fixtures.planning_v2.pg_scope import (
 )
 
 pytestmark = pytest.mark.postgres
+
+#: The installed Alembic head and the installed chain's revision-file count
+#: (Task 1's additive planning048 over planning047): the same pin as
+#: ``test_planning_v2_migration_postgres.py``. The chain, preservation and
+#: refusal claims below are about behavior at head, not these literals.
+INSTALLED_HEAD_REVISION = "planning048"
+INSTALLED_REVISION_COUNT = 48
 
 
 def _run_alembic(api_root: Path, tmp_path: Path, url: str, *args: str):
@@ -85,8 +92,21 @@ def _seed_legacy_v5_rows(db: Session) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
     project = Project(owner_user_id=user.id, name=f"v5 {suffix}")
     db.add(project)
     db.flush()
-    conversation = Conversation(user_id=user.id, project_id=project.id, title="v5 seed")
-    db.add(conversation)
+    #: The inbox038-era schema has no ``agent_runtime`` column, so the head
+    #: ORM's marker default would reference a column the era lacks (the
+    #: ``50e3e2c`` leak precedent): this row lands through the live schema's
+    #: own reflection, which can only name columns that exist at inbox038.
+    era_conversation = Table("conversations", MetaData(), autoload_with=db.get_bind())
+    assert "agent_runtime" not in era_conversation.c
+    conversation_id = uuid.uuid4()
+    db.execute(
+        insert(era_conversation).values(
+            id=conversation_id,
+            user_id=user.id,
+            project_id=project.id,
+            title="v5 seed",
+        )
+    )
     db.flush()
     # ``Run``/``TaskDecisionRecord`` models carry head-only columns (session_id,
     # resuming_run_id, schema_version) absent at inbox038, so those rows are
@@ -94,7 +114,7 @@ def _seed_legacy_v5_rows(db: Session) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
     db.execute(
         insert(Run.__table__).values(
             id=(run_id := uuid.uuid4()),
-            conversation_id=conversation.id,
+            conversation_id=conversation_id,
             project_id=project.id,
             status="completed",
             attempt=1,
@@ -106,7 +126,7 @@ def _seed_legacy_v5_rows(db: Session) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
     task = TaskRecord(
         run_id=run_id,
         project_id=project.id,
-        conversation_id=conversation.id,
+        conversation_id=conversation_id,
         initiator_id=user.id,
         graph_version=5,
     )
@@ -147,7 +167,10 @@ def _seed_legacy_v5_rows(db: Session) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
 def test_fresh_schema_upgrades_to_planning045_then_046(owned_schema, tmp_path):
     _, url, _ = owned_schema
     api_root = Path(__file__).parents[2]
-    assert len(list((api_root / "alembic" / "versions").glob("[0-9]*.py"))) == 47
+    assert (
+        len(list((api_root / "alembic" / "versions").glob("[0-9]*.py")))
+        == INSTALLED_REVISION_COUNT
+    )
     to_045 = _run_alembic(api_root, tmp_path, url, "upgrade", "planning045")
     assert to_045.returncode == 0, to_045.stderr
     with create_engine(url).connect() as connection:
@@ -164,7 +187,7 @@ def test_fresh_schema_upgrades_to_planning045_then_046(owned_schema, tmp_path):
             connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-            == "planning047"
+            == INSTALLED_HEAD_REVISION
         )
         grant_columns = {
             item["name"]
@@ -233,7 +256,7 @@ def test_populated_upgrade_from_inbox038_preserves_v5_decisions(owned_schema, tm
             connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-            == "planning047"
+            == INSTALLED_HEAD_REVISION
         )
         assert connection.execute(
             text(
@@ -327,7 +350,7 @@ def test_downgrade_refuses_when_v6_decisions_exist(owned_schema, tmp_path):
             connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-            == "planning047"
+            == INSTALLED_HEAD_REVISION
         )
         assert (
             connection.execute(text("SELECT COUNT(*) FROM task_grants")).scalar_one()

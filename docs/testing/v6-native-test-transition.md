@@ -159,6 +159,10 @@ fixture adapts, and the named safety assertion stays carried.
 | `tests/test_conversation_session_models.py` | 4 | 4 | rewrite-current (one node; plus one new evidence node) | Task 1 (migration 048 era contract) |
 | `tests/integration/test_v6_native_durable_g0_postgres.py` | 1 | 0 | new (guarded-durable G0 half; PG lane authorized) | Task 1 |
 | `tests/integration/test_session_checkpoints_postgres.py` | 14 | 0 | rewrite-current (fixture era surface + head stamp; amends the PG-identity retain row below) | Task 1 (PG7 regression the installed-head move caused) |
+| `tests/integration/test_session_restore_postgres.py` | 7 | 0 | rewrite-current (installed-head stamp; amends the retain row below) | Task 1 (the same installed-head move errored all 7 nodes) |
+| `tests/integration/test_session_ownership_postgres.py` | 5 | 0 | rewrite-current (seed era surface; amends the retain row below) | Task 1 (generation enforcement disposed the old-era seed claim) |
+| `tests/integration/test_task_continuation_postgres.py` | 3 | 0 | rewrite-current (chain-count/head literals → constants; amends the retain row below) | Task 1 (installed-head move) |
+| `tests/integration/test_task_continuation_decisions_postgres.py` | 3 | 0 | rewrite-current (stamps/count + inbox038 seeding; amends the retain row below) | Task 1 (installed-head move + ORM marker leak at legacy eras) |
 
 Per-node re-pins inside those families (the retained safety assertion named):
 
@@ -366,6 +370,51 @@ Per-node re-pins inside those families (the retained safety assertion named):
   owned `planning_v2_test_<32 hex>` schema, Alembic chain replay only, never the
   `openship` QA DB, no database created or dropped, the dev DB never migrated.
   Displaced behavior: none - no node skipped, deselected or retired.
+- `tests/integration/test_session_restore_postgres.py` (module in the PG-identity
+  table below) - ALL 7 node IDs RETAINED, **rewrite-current** fixture adaptation,
+  owner Task 1. Why: at `fb36c17` all 7 nodes errored at the shared `pg_lane`
+  fixture stamp assert (`planning047` vs the installed `planning048`).
+  Replacement: the fixture asserts the module's `INSTALLED_HEAD_REVISION`
+  constant after chain replay to the CURRENT head (same pattern as the
+  checkpoint module's fix). Retained safety assertions, unchanged and re-
+  measured green: coordinated restore provenance, the P10 private continuation
+  body/payload never leaving a public shape, receipt digests and the accepted-
+  head digest staying receipt-internal in report and audit provenance.
+- `tests/integration/test_session_ownership_postgres.py` - ALL 5 node IDs
+  RETAINED, **rewrite-current** seed adaptation, owner Task 1. Why: the
+  maintained `claim_run` door (Task 1's generation enforcement) released the
+  old-era seed session's command (`disposed`, `session_generation_unavailable`)
+  because the lane's seed session pinned `state_version=1`. Replacement: the
+  owned-lane seed session adopts the 048-era admission surface `state_version=2`
+  (the new-conversation lane the owned schema is; the conversation already
+  carries the generation marker through the maintained ORM default, stamped
+  exactly as app-path creation does at 048). Retained safety assertions,
+  unchanged and green: ownership transfer is serialized and a stale claim
+  cannot acquire, the live owner defers a claim and the successor acquires
+  after release, fences/leases move only through the maintained doors.
+- `tests/integration/test_task_continuation_postgres.py` - ALL 3 node IDs
+  RETAINED, **rewrite-current** era-literal adaptation, owner Task 1.
+  Replacement: the chain-file count proxy and the post-`upgrade head` stamp
+  literal tie to the module's `INSTALLED_REVISION_COUNT`/`INSTALLED_HEAD_
+  REVISION` constants (same pin as the migration module). Retained: the chain
+  lands head with zero new revisions, and a settled stop consumed through the
+  apply door yields ONE deterministic receipt under the live session authority,
+  with no grant and no successor minted.
+- `tests/integration/test_task_continuation_decisions_postgres.py` - ALL 3 node
+  IDs RETAINED, **rewrite-current** fixture adaptation, owner Task 1.
+  Replacement: the chain-file count and the three head stamps (after `upgrade
+  head`, and the refused-downgrade's unchanged stamp) assert the module's
+  installed-head constants; `_seed_legacy_v5_rows` lands its conversation row
+  through a live-schema reflection (`Table(..., autoload_with=bind)`, the
+  `50e3e2c` leak precedent) so inbox038-era inserts only name columns that
+  exist there - the head ORM's marker default referenced an absent column
+  (`UndefinedColumn`). Retained safety assertions, unchanged and green: the
+  refused `downgrade planning045` while v6 decisions/grants exist keeps the
+  installed-head stamp UNMOVED with every row intact, the populated inbox038
+  upgrade through the whole chain preserves the v5 decision rows (schema_version/
+  resuming_run_id/kind/expected_digest intact), and the fresh chain lands
+  045 then head with grant/decision columns, uniqueness indexes and CHECK
+  constraints exactly as pinned.
 
 ### PG identity modules (retain)
 
@@ -377,11 +426,11 @@ is the real composed-worker `plan_invalid` regression.
 | module | nodes | credential-free | classification | owner |
 | --- | --- | --- | --- | --- |
 | `tests/integration/test_session_checkpoints_postgres.py` | 14 | 0 | rewrite-current (fixture adaptation; see the Task 1 addendum entry) | Task 1 (fixture), rerun green on the authorized lane |
-| `tests/integration/test_session_ownership_postgres.py` | 5 | 0 | retain | Task 2 reruns |
-| `tests/integration/test_task_continuation_postgres.py` | 3 | 0 | retain | Task 2 reruns |
-| `tests/integration/test_task_continuation_decisions_postgres.py` | 3 | 0 | retain | Task 2 reruns |
+| `tests/integration/test_session_ownership_postgres.py` | 5 | 0 | rewrite-current (seed era surface; see the Task 1 addendum entry) | Task 1 (fixture), rerun green on the authorized lane |
+| `tests/integration/test_task_continuation_postgres.py` | 3 | 0 | rewrite-current (era stamp/count constants; see the Task 1 addendum entry) | Task 1 (fixture), rerun green on the authorized lane |
+| `tests/integration/test_task_continuation_decisions_postgres.py` | 3 | 0 | rewrite-current (stamps/count + era-safe seeding; see the Task 1 addendum entry) | Task 1 (fixture), rerun green on the authorized lane |
 | `tests/integration/test_planning_v2_migration_postgres.py` | 20 | 0 | retain | Task 2 reruns |
-| `tests/integration/test_session_restore_postgres.py` | 7 | 0 | retain | Task 2 reruns |
+| `tests/integration/test_session_restore_postgres.py` | 7 | 0 | rewrite-current (installed-head stamp; see the Task 1 addendum entry) | Task 1 (fixture), rerun green on the authorized lane |
 | `tests/integration/test_v6_composed_worker_postgres.py` | 1 | 0 | retain - includes the preserved `plan_invalid`, never retired | Task 2 |
 
 ### Service-gated families with credential-free guards (retain; rerun by their owning task)
