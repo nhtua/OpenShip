@@ -101,7 +101,10 @@ from tests.fixtures.planning_v2.model_transport import (
     StrictScriptTransport,
     load_script,
 )
-from tests.test_conversation_graph import FakeClients, _runtime_factory
+from tests.test_conversation_graph import (
+    FakeClients,
+    _durable_runtime_factory,
+)
 from tests.test_conversation_graph import _input as _conversation_input
 from tests.test_planning_v2_integration_journeys import _v6_identity
 from tests.test_task_allowances_v6 import _dispatch_consumed, _v6_ledger
@@ -1106,7 +1109,9 @@ def test_context_overflow_preserves_input_without_dispatch(monkeypatch, tmp_path
     clients = FakeClients(["overflow reply"])
     graph = build_conversation_graph(
         InMemorySaver(),
-        runtime_factory=_runtime_factory(clients, context_bytes=80),
+        runtime_factory=_durable_runtime_factory(
+            clients, content="large " * 100, context_bytes=80
+        ),
     )
     config = {"configurable": {"thread_id": str(uuid.uuid4())}}
     with pytest.raises(ProviderError) as refused:

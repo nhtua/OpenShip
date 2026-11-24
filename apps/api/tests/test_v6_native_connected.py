@@ -1303,7 +1303,7 @@ def test_real_planner_to_verified_end_without_seeded_rows(
     journey = _lane(
         monkeypatch, client, authorized_client, tmp_path, scenario="native-wages", tools=True
     )
-    journey.enable_sandbox(outputs={"result": b'{"mean": 35.0}'})
+    journey.enable_sandbox(outputs={"result.json": b'{"mean": 35.0}'})
     conversation_id = journey.create_conversation(title="Real wages")
     artifact_id = journey.upload_csv("wages.csv", wages)
     journey.set_agent_mode("auto")
@@ -1349,7 +1349,7 @@ def test_real_planner_to_verified_end_without_seeded_rows(
             db.query(Artifact)
             .filter(
                 Artifact.originating_operation_id == operation.id,
-                Artifact.display_name == "result",
+                Artifact.display_name == "result.json",
             )
             .one()
         )
@@ -1377,7 +1377,99 @@ def test_real_planner_to_verified_end_without_seeded_rows(
         if isinstance(artifact, dict) and artifact.get("id") is not None:
             staged_sha[str(artifact["id"])] = artifact.get("sha256")
     assert staged_sha.get(str(uploaded.id)) == uploaded.sha256
-    # The verified mean is the CSV's own mean, read from the published bytes.
+    # The published product is checked against the STORED input, not a scripted
+    # constant: the CSV bytes this lane's upload door stored are parsed here
+    # independently, and the mean they carry is the mean the published result
+    # must name. A fixture that answered 35.0 without the CSV agreeing fails.
+    stored_csv = (journey.store.root / uploaded.relative_storage_key).read_bytes()
+    rows = stored_csv.decode("utf-8").splitlines()
+    header = rows[0].split(",")
+    wage_column = header.index("wage")
+    wages_values = [int(line.split(",")[wage_column]) for line in rows[1:] if line]
+    computed_mean = sum(wages_values) / len(wages_values)
     published_bytes = (journey.store.root / published.relative_storage_key).read_bytes()
-    assert json.loads(published_bytes) == {"mean": 35.0}
+    assert json.loads(published_bytes) == {"mean": computed_mean}
+    # The verdict the product created is durable: the step carries a passing
+    # verdict over the published evidence, and the graph ended at its verified
+    # END - the assistant answer names the verified plan, never a scripted line.
+    assert json.loads(task.verified_steps_json) == [step.id for step in plan.steps]
+    with TestSessionLocal() as db:
+        assistant = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == uuid.UUID(conversation_id),
+                Message.role == "assistant",
+            )
+            .one()
+        )
+    assert "verified" in assistant.content and "compute" in assistant.content
+    assert journey.live_factory_calls == []
+
+
+def test_copilot_plan_stops_before_any_dispatch(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """A Copilot plan stops at the approval boundary: no operation is created.
+
+    Publication on a Copilot run routes to the plan gate, which ends the
+    episode at the approval boundary. The durable ledger answers: the plan
+    landed, but no step attempt, operation or input binding exists - the
+    consent the account's Copilot mode asks for is what authorizes the
+    dispatch, and this turn never mints it.
+    """
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.models import Run
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.runs.tasks.models import (
+        TaskDecisionRecord,
+        TaskInputBinding,
+        TaskRecord,
+        TaskStepAttempt,
+    )
+
+    wages = "city,wage\nAlder,10\nBirch,20\nCedar,30\nDogwood,40\nElm,50\nFir,60\n"
+    journey = _lane(
+        monkeypatch, client, authorized_client, tmp_path, scenario="native-wages", tools=True
+    )
+    journey.enable_sandbox(outputs={"result.json": b'{"mean": 35.0}'})
+    conversation_id = journey.create_conversation(title="Copilot wages")
+    journey.upload_csv("wages.csv", wages)
+    journey.set_agent_mode("copilot")
+
+    assert (
+        journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    )
+    assert journey.drain() == [True], "the worker parked the wait and processed the command"
+
+    ledger = journey.ledger()
+    assert ledger["tasks"] == 1 and ledger["plans"] == 1
+    assert (
+        ledger["step_attempts"] == 0
+    ), "the parked Copilot plan dispatched nothing"
+    assert ledger["operations"] == 0, "the parked Copilot plan created no operation"
+
+    with TestSessionLocal() as db:
+        task = (
+            db.query(TaskRecord)
+            .filter_by(conversation_id=uuid.UUID(conversation_id))
+            .one()
+        )
+        run = db.get(Run, task.run_id)
+        session = db.get(ConversationSession, run.session_id)
+        assert (
+            db.query(TaskStepAttempt).filter_by(task_id=task.id).count() == 0
+        ), "no attempt row exists for the stopped plan"
+        assert (
+            db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+        ), "no input binding exists for the stopped plan"
+        assert (
+            db.query(ToolOperation).filter_by(run_id=run.id).count() == 0
+        ), "no operation exists for the stopped plan"
+        assert (
+            db.query(TaskDecisionRecord).filter_by(task_id=task.id).count() == 0
+        ), "this round stops at the boundary; the approval wait is the next round's door"
+
+    assert run.status == "completed"
+    assert task.status == "planned"
+    assert session.status == "active"
     assert journey.live_factory_calls == []

@@ -39,7 +39,7 @@ from .models import (
     TaskRunBinding,
     TaskStepAttempt,
 )
-from .v6_contracts import TaskPlanV2
+from .v6_contracts import read_canonical_plan
 
 
 def _refused(code: str, message: str) -> HTTPException:
@@ -280,21 +280,28 @@ def require_current_plan_step(
             "task_input_step_unapproved",
             "The current task plan is not validated",
         )
-    # The one canonical executable plan: a v6 row carries the ``TaskPlanV2``
-    # bytes the writer stored and the verifier reads, while a row from the
-    # maintained v5 era carries its own ``TaskPlan`` document. Both are read
-    # back here so the current-step check answers either era; the row's own
-    # ``status``/``digest`` were already required to be validated and to match
-    # the task above, so the plan object contributes only its revision and its
-    # step identities here.
-    plan = None
-    for contract in (TaskPlanV2, TaskPlan):
+    # The one canonical executable plan: a v6 row is read through the
+    # integrity-checked canonical reader, so the row's ``digest`` must be the
+    # SHA-256 of exactly the bytes its ``plan_json`` carries - matching the row
+    # digest to the task digest alone would not establish that either names the
+    # stored bytes. A row from the maintained v5 era keeps its own checks
+    # (``status``/``digest`` on the plan object) for the manual callers that
+    # still use that contract.
+    plan = read_canonical_plan(row)
+    if plan is not None:
+        era_checks = True
+    else:
         try:
-            plan = contract.model_validate_json(row.plan_json)
+            legacy = TaskPlan.model_validate_json(row.plan_json)
         except ValueError:
-            continue
-        break
-    if plan is None or plan.revision != row.revision or step_id not in {
+            legacy = None
+        era_checks = (
+            legacy is not None
+            and legacy.status == "validated"
+            and legacy.digest == row.digest
+        )
+        plan = legacy
+    if plan is None or not era_checks or plan.revision != row.revision or step_id not in {
         step.id for step in plan.steps
     }:
         raise _refused(

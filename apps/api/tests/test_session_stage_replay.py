@@ -184,7 +184,8 @@ def _key(session, run, **changes):
 
 def test_committed_generation_survives_checkpoint_lag():
     clients = _Clients()
-    db, session, run, _ = _database_session()
+    db, session, run, conversation = _database_session()
+    _seed_admitted(db, run, conversation)
     session_id, run_id = session.id, run.id
     db.close()
     runtime = _runtime(clients, session_id, run_id)
@@ -256,8 +257,20 @@ def test_final_publication_reconciles_both_commit_orders():
         db.close()
 
 
+def _seed_admitted(db, run, conversation):
+    """Land the admitted turn the shared stage catalog reads, as admission does.
+
+    The interpretation stage plans over the durable receipt, so a lane that
+    drives it seeds the run's user message the way inbox admission landed it.
+    """
+    db.add(Message(conversation_id=conversation.id, run_id=run.id,
+        role="user", content="hello"))
+    db.commit()
+
+
 def test_committed_stage_survives_injected_failure(monkeypatch):
-    db, session, run, _ = _database_session()
+    db, session, run, conversation = _database_session()
+    _seed_admitted(db, run, conversation)
     clients = _Clients(publish=_FailPublication())
     runtime = _runtime(clients, session.id, run.id)
     graph = build_conversation_graph(InMemorySaver(), runtime_factory=lambda: runtime)
@@ -267,9 +280,12 @@ def test_committed_stage_survives_injected_failure(monkeypatch):
     assert len(_generation_stage_rows(db, session.id)) == 1, (
         "the committed generation stage survived the injected publication failure"
     )
-    assert db.query(SessionStageRecord).filter(
-        SessionStageRecord.session_id == session.id
-    ).count() == 2, "the turn's two stage identities (interpretation, generation) both stayed"
+    assert (
+        db.query(SessionStageRecord)
+        .filter(SessionStageRecord.session_id == session.id)
+        .count()
+        == 3
+    ), "the turn's three stage identities (interpretation receipt, interpretation, generation) all stayed"
     assert clients.calls == 1
     db.close()
 
@@ -388,7 +404,8 @@ def test_provider_response_commit_failure_disposes_charged_attempt(monkeypatch):
     from src.openship.runs.sessions import stages
     from tests.conftest import profile_spec
 
-    db, session, run, _ = _database_session()
+    db, session, run, conversation = _database_session()
+    _seed_admitted(db, run, conversation)
     session_id, run_id = session.id, run.id
     db.close()
     recorder = DatabaseAttemptRecorder(SessionLocal, run_id, 1, commit_each=True)
@@ -514,6 +531,9 @@ def test_prior_committed_generation_attempt_is_not_relabelled():
 
 def test_overflow_is_refused_without_publication():
     db, session, run, conversation = _database_session()
+    # The admitted turn is durable before the stage runs; the overflow refusal
+    # is what lands nothing beyond it.
+    _seed_admitted(db, run, conversation)
     clients = _Clients()
     runtime = _runtime(clients, session.id, run.id, context_bytes=20)
     graph = build_conversation_graph(InMemorySaver(), runtime_factory=lambda: runtime)
@@ -522,9 +542,15 @@ def test_overflow_is_refused_without_publication():
             config={"configurable": {"thread_id": str(session.id)}}, durability="sync")
     assert raised.value.code == "context_limit_exceeded"
     assert clients.calls == 0
-    assert db.query(Message).filter(Message.conversation_id == conversation.id).count() == 0
+    assert (
+        db.query(Message).filter(Message.conversation_id == conversation.id).count() == 1
+    ), "only the admitted turn is on the ledger: the overflow published nothing"
     assert db.query(SessionEntry).filter(SessionEntry.session_id == session.id).count() == 0
-    assert db.query(SessionStageRecord).filter(SessionStageRecord.session_id == session.id).count() == 0
+    assert (
+        db.query(SessionStageRecord).filter(SessionStageRecord.session_id == session.id).count()
+        == 1
+    ), "only the committed admitted receipt stays: the overflow refused before any stage result"
+    assert _generation_stage_rows(db, session.id) == []
     db.close()
 
 
@@ -574,7 +600,8 @@ def test_generation_digest_stable_across_resume_and_recover():
 def test_database_attempt_reference_is_persisted_in_generation_stage():
     from tests.conftest import profile_spec
 
-    db, session, run, _ = _database_session()
+    db, session, run, conversation = _database_session()
+    _seed_admitted(db, run, conversation)
     session_id, run_id = session.id, run.id
     db.close()
     recorder = DatabaseAttemptRecorder(SessionLocal, run_id, 1, commit_each=True)

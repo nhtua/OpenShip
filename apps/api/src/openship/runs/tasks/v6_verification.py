@@ -111,19 +111,57 @@ def _skipped_steps(task: TaskRecord) -> set[str]:
     return {str(step) for step in skipped} if isinstance(skipped, list) else set()
 
 
-def _producer_alias(db, *, task, task_id: UUID, producer_id: str, skipped: set[str]) -> dict[str, UUID]:
-    """Map one producer's published output aliases to artifact identities.
+def _verified_steps(task: TaskRecord) -> set[str]:
+    """The steps this task's durable ledger currently carries a passing verdict for.
 
-    Only a producer whose latest attempt really succeeded and was not skipped
-    contributes: its published rows are keyed by display name (the alias the
-    plan declared), so a dependent or a criterion resolves a :class:`StepOutputRef`
-    to a concrete artifact only after committed publication. A failed or skipped
-    producer maps to nothing.
+    A verdict is current only while the plan revision that produced it is
+    current: the ledger keeps the list on the task row and a revision that
+    invalidated a step drops it, so a producer whose verdict was dropped
+    contributes nothing to a dependent.
+    """
+
+    try:
+        verified = json.loads(task.verified_steps_json)
+    except (TypeError, ValueError):
+        raise VerificationError(
+            "state_corrupt", "the durable verified-step state is not readable"
+        ) from None
+    return {str(step) for step in verified} if isinstance(verified, list) else set()
+
+
+def _producer_alias(
+    db,
+    *,
+    task,
+    task_id: UUID,
+    producer_id: str,
+    plan_revision: int,
+    verified: set[str],
+    skipped: set[str],
+    require_verified: bool = True,
+) -> dict[str, UUID]:
+    """Map one producer's published aliases to artifacts - only once verified.
+
+    Success alone is not coverage: a producer whose latest attempt merely
+    succeeded, with no current passing verdict for itself, exposes nothing.
+    The producer must carry a durable verdict at this plan revision, its
+    latest attempt must really have succeeded at that same revision, and it
+    must not have been skipped; its published rows then revalidate scope and
+    bytes. A failed, skipped, unverified or verdict-invalidated producer maps
+    to nothing, so a dependent criterion stays ``needs_input``.
+
+    ``require_verified`` is False only for the step being verified itself: its
+    own published output is the evidence its verdict is about, and demanding
+    that verdict before evaluating it would be circular.
     """
     if producer_id in skipped:
         return {}
+    if require_verified and producer_id not in verified:
+        return {}
     attempts = _step_attempts(db, task_id, producer_id)
     if not attempts or attempts[-1].status != "succeeded":
+        return {}
+    if attempts[-1].plan_revision != plan_revision:
         return {}
     operation = _operation_row(db, attempts[-1].operation_id)
     if (
@@ -151,24 +189,38 @@ def resolve_step_outputs(
     plan: TaskPlanV2,
     step,
     skipped: set[str],
+    verified: set[str],
     pool: dict[UUID, bytes],
 ) -> dict:
     """Resolve a step's declared inputs and criterion selectors into evidence.
 
     Returns ``{"evidence": {artifact_id: bytes}, "selectors": {(step_id, alias):
     artifact_id}}``. An admitted upload is read from storage; a producer's
-    published alias resolves only once that producer really succeeded. A
-    selector that resolves to nothing stays absent, so the dependent criterion
-    that depends on it stays ``needs_input`` rather than passing on a guess.
+    published alias resolves only once that producer carries a current passing
+    verdict at this plan revision. A selector that resolves to nothing stays
+    absent, so a dependent criterion that depends on it stays ``needs_input``
+    rather than passing on a guess.
     """
     evidence: dict[UUID, bytes] = {}
     selectors: dict[tuple[str, str], UUID] = {}
 
-    def _alias_map(producer_id: str) -> dict[str, UUID]:
-        return _producer_alias(db, task=task, task_id=task_id, producer_id=producer_id, skipped=skipped)
+    def _alias_map(producer_id: str, *, require_verified: bool = True) -> dict[str, UUID]:
+        return _producer_alias(
+            db,
+            task=task,
+            task_id=task_id,
+            producer_id=producer_id,
+            plan_revision=plan.revision,
+            verified=verified,
+            skipped=skipped,
+            require_verified=require_verified,
+        )
 
     # The step's own published aliases (a criterion may cite its own output).
-    own = _alias_map(step.id)
+    # Its own verdict is the one being decided now, so demanding it before
+    # evaluating it would be circular: the step's own bytes are evidence for
+    # its own verdict without that verdict.
+    own = _alias_map(step.id, require_verified=False)
     for alias, artifact_id in own.items():
         selectors[(step.id, alias)] = artifact_id
     # Each declared dependency's published aliases.
@@ -178,7 +230,7 @@ def resolve_step_outputs(
 
     # Declared artifact inputs (an admitted upload) are read from storage; a
     # declared step_output input resolves only through a producer that really
-    # succeeded.
+    # succeeded and was verified.
     for binding in step.input_bindings:
         if binding.kind == "artifact" and binding.ref is not None:
             row = db.get(Artifact, binding.ref)
@@ -193,10 +245,10 @@ def resolve_step_outputs(
 
     # A criterion never reaches storage on its own: the only bytes that enter
     # the pool are the step's own published rows, a dependency that really
-    # succeeded, the inputs the step itself declared and the selectors those
-    # inputs resolved through - so a failed or skipped producer leaves its
-    # dependent criterion ``needs_input`` rather than evaluating bytes it
-    # was never entitled to read.
+    # succeeded and was verified, the inputs the step itself declared and the
+    # selectors those inputs resolved through - so a failed, skipped or
+    # unverified producer leaves its dependent criterion ``needs_input``
+    # rather than evaluating bytes it was never entitled to read.
     for (_producer, alias), artifact_id in selectors.items():
         if artifact_id not in pool and artifact_id not in evidence:
             row = db.get(Artifact, artifact_id)
@@ -282,13 +334,17 @@ def verify_step_v6(
         )
 
     skipped = _skipped_steps(task)
+    verified = _verified_steps(task)
     evidence_pool: dict[UUID, bytes] = {}
     if step_id not in skipped:
         evidence_pool.update(
             _published_evidence(db, task=task, task_id=task_id, step_id=step_id)
         )
         for dependency in step.dependencies:
-            if dependency not in skipped:
+            # A dependency contributes only what its own verified verdict
+            # covers: an unverified producer's bytes never stand in for
+            # coverage this task never established.
+            if dependency not in skipped and dependency in verified:
                 evidence_pool.update(
                     _published_evidence(
                         db, task=task, task_id=task_id, step_id=dependency
@@ -297,8 +353,9 @@ def verify_step_v6(
 
     # Widen the pool with the step's declared verified inputs: an admitted
     # upload the backend reads from storage, and a producer's published output
-    # resolved through its :class:`StepOutputRef` selector. Nothing is invented
-    # - a failed or skipped producer resolves to nothing, so a dependent stays
+    # resolved through its :class:`StepOutputRef` selector - the latter only
+    # once that producer carries a current passing verdict. Nothing is invented:
+    # an unverified producer resolves to nothing, so a dependent stays
     # unverified.
     resolved = resolve_step_outputs(
         db,
@@ -307,6 +364,7 @@ def verify_step_v6(
         plan=plan,
         step=step,
         skipped=skipped,
+        verified=verified,
         pool=evidence_pool,
     )
     evidence_pool.update(resolved["evidence"])

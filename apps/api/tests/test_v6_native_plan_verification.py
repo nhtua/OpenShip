@@ -114,8 +114,13 @@ def _store(monkeypatch, tmp_path):
     return store
 
 
-def _lane(monkeypatch, tmp_path, *, producer_status="succeeded", upload=True):
-    """Seed one v6 lane: an admitted upload, a producer step, its publication."""
+def _lane(monkeypatch, tmp_path, *, producer_status="succeeded", upload=True, producer_verified=True):
+    """Seed one v6 lane: an admitted upload, a producer step, its publication.
+
+    ``producer_verified`` is the durable verdict state: the task's verified-
+    step ledger carries the producer's passing verdict only when it is True,
+    so a succeeded-but-unverified producer is a lane this module can ask about.
+    """
     store = _store(monkeypatch, tmp_path)
     with TestSessionLocal() as db:
         suffix = uuid.uuid4().hex[:8]
@@ -326,6 +331,9 @@ def _lane(monkeypatch, tmp_path, *, producer_status="succeeded", upload=True):
                 current_revision=1,
                 status="planned",
                 digest=digest,
+                verified_steps_json=(
+                    json.dumps(["produce"]) if producer_verified else "[]"
+                ),
             )
         )
         db.flush()
@@ -463,6 +471,37 @@ def test_dependency_output_binds_only_after_producer_verification(monkeypatch, t
     assert report.status == "needs_input"
 
 
+def test_succeeded_but_unverified_producer_exposes_nothing(monkeypatch, tmp_path):
+    """A producer whose latest attempt succeeded but carries no verdict abstains.
+
+    Success alone is not coverage: the dependent's criterion may only read the
+    producer's published bytes once the durable ledger carries a current
+    passing verdict for that producer at this plan revision.
+    """
+    lane = _lane(monkeypatch, tmp_path, producer_status="succeeded", producer_verified=False)
+    with TestSessionLocal() as db:
+        report = verify_step_v6(
+            db, claim=lane["claim"], task_id=lane["task_id"], step_id="consume"
+        )
+    assert report.status == "needs_input"
+    assert report.outcomes[0].status == "needs_input"
+
+
+def test_invalidated_producer_verdict_exposes_nothing(monkeypatch, tmp_path):
+    """A verdict dropped by the current revision does not stand for coverage."""
+    lane = _lane(monkeypatch, tmp_path, producer_status="succeeded")
+    with TestSessionLocal() as db:
+        task = db.get(TaskRecord, lane["task_id"])
+        # The revision invalidated the producer's verdict: the durable ledger
+        # no longer names it, so its published output is not evidence.
+        task.verified_steps_json = "[]"
+        report = verify_step_v6(
+            db, claim=lane["claim"], task_id=lane["task_id"], step_id="consume"
+        )
+    assert report.status == "needs_input"
+    assert report.outcomes[0].status == "needs_input"
+
+
 def test_result_only_step_requires_verified_declared_evidence(monkeypatch, tmp_path):
     """A result-only step resolves declared inputs without inventing an operation."""
     lane = _lane(monkeypatch, tmp_path, producer_status="succeeded")
@@ -486,6 +525,93 @@ def test_result_only_step_requires_verified_declared_evidence(monkeypatch, tmp_p
         )
     assert report.status == "passed"
     assert lane["published_id"] in report.evidence_refs
+
+
+def test_dispatch_binds_declared_inputs_through_the_maintained_door(monkeypatch, tmp_path):
+    """A verified producer's output binds; an unverified one resolves to nothing.
+
+    The dispatch stage resolves the step's declared inputs - an admitted upload
+    directly, a ``step_output`` selector only through a producer carrying a
+    current passing verdict - and binds them through the maintained task-input
+    door. Nothing is invented: the unverified lane binds nothing.
+    """
+    from src.openship.artifacts.models import Artifact
+    from src.openship.capabilities.contracts import ArtifactRef
+    from src.openship.config import settings
+    from src.openship.runs.tasks.inputs import bind_task_input
+    from src.openship.runs.tasks.models import (
+        TaskInputBinding,
+        TaskPlanRecord,
+        TaskRecord,
+    )
+    from src.openship.runs.tasks.v6_contracts import TaskPlanV2
+    from src.openship.runs.tasks.v6_verification import resolve_step_outputs
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    lane = _lane(monkeypatch, tmp_path, producer_status="succeeded")
+    with TestSessionLocal() as db:
+        task = db.get(TaskRecord, lane["task_id"])
+        row = db.query(TaskPlanRecord).filter_by(
+            task_id=lane["task_id"], revision=1
+        ).one()
+        plan = TaskPlanV2.model_validate_json(row.plan_json)
+        step = next(item for item in plan.steps if item.id == "consume")
+        resolved = resolve_step_outputs(
+            db,
+            task=task,
+            task_id=lane["task_id"],
+            plan=plan,
+            step=step,
+            skipped=set(),
+            verified={"produce"},
+            pool={},
+        )
+    assert resolved["selectors"][("produce", "result")] == lane["published_id"]
+
+    with TestSessionLocal() as db:
+        published_row = db.get(Artifact, lane["published_id"])
+        ref = ArtifactRef(
+            id=published_row.id,
+            sha256=published_row.sha256,
+            size_bytes=published_row.size_bytes,
+            media_type=published_row.media_type,
+        )
+        bind_task_input(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            plan_revision=1,
+            step_id="consume",
+            artifact=ref,
+            purpose="data",
+        )
+    with TestSessionLocal() as db:
+        assert (
+            db.query(TaskInputBinding)
+            .filter_by(task_id=lane["task_id"], step_id="consume")
+            .count()
+            == 1
+        )
+
+    unverified = _lane(monkeypatch, tmp_path, producer_status="succeeded", producer_verified=False)
+    with TestSessionLocal() as db:
+        task = db.get(TaskRecord, unverified["task_id"])
+        row = db.query(TaskPlanRecord).filter_by(
+            task_id=unverified["task_id"], revision=1
+        ).one()
+        plan = TaskPlanV2.model_validate_json(row.plan_json)
+        step = next(item for item in plan.steps if item.id == "consume")
+        resolved = resolve_step_outputs(
+            db,
+            task=task,
+            task_id=unverified["task_id"],
+            plan=plan,
+            step=step,
+            skipped=set(),
+            verified=set(),
+            pool={},
+        )
+    assert ("produce", "result") not in resolved["selectors"]
 
 
 def test_revision_preserves_history_and_invalidates_only_affected_descendants(monkeypatch, tmp_path):

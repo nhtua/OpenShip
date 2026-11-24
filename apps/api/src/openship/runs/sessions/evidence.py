@@ -34,7 +34,14 @@ class EvidenceReferenceError(ValueError):
 
 
 class EvidenceRef(FrozenModel):
-    """One admitted record a stage may cite: a message or an artifact."""
+    """One admitted record a stage may cite: a message or an artifact.
+
+    A message ref carries the text the admission landed, so every stage binds
+    its goal and its reviewed checks to the request the user actually approved
+    - not to a restatement the model invented. An artifact ref carries its
+    stored digest and the name the upload door recorded, so an input name
+    resolves to one admitted identity instead of a positional pairing.
+    """
 
     kind: Literal["message", "artifact"]
     id: UUID
@@ -42,11 +49,14 @@ class EvidenceRef(FrozenModel):
     size_bytes: int | None = Field(default=None, ge=0)
     media_type: str | None = Field(default=None, max_length=64)
     display_name: str | None = Field(default=None, max_length=255)
+    text: str | None = Field(default=None, max_length=8_000)
 
     @model_validator(mode="after")
     def _artifact_identity(self):
         if self.kind == "artifact" and self.sha256 is None:
             raise ValueError("an artifact citation names its stored digest")
+        if self.kind == "message" and self.text is None:
+            raise ValueError("a message citation names the text its admission landed")
         return self
 
 
@@ -56,13 +66,24 @@ class EvidenceCatalog(FrozenModel):
     session_id: UUID
     run_id: UUID
     admitted_message_ids: tuple[UUID, ...] = ()
+    message_refs: tuple[EvidenceRef, ...] = ()
     artifact_refs: tuple[EvidenceRef, ...] = ()
     digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
-    def _self_digest(self):
-        if self.digest != _catalog_digest(self.model_dump(mode="json", exclude={"digest"})):
+    def _receipt_identity(self):
+        if self.digest != _catalog_digest(
+            self.model_dump(mode="json", exclude={"digest"})
+        ):
             raise ValueError("the catalog digest does not name its own contents")
+        if tuple(ref.id for ref in self.message_refs) != tuple(
+            self.admitted_message_ids
+        ):
+            raise ValueError("the message receipt must name every admitted message")
+        if any(ref.kind != "message" for ref in self.message_refs):
+            raise ValueError("the message receipt carries only message records")
+        if any(ref.kind != "artifact" for ref in self.artifact_refs):
+            raise ValueError("the artifact receipt carries only artifact records")
         return self
 
 
@@ -81,6 +102,10 @@ def _catalog_digest(payload: dict) -> str:
         "session_id": str(payload["session_id"]),
         "run_id": str(payload["run_id"]),
         "admitted_message_ids": [str(item) for item in payload["admitted_message_ids"]],
+        "message_refs": [
+            item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+            for item in payload["message_refs"]
+        ],
         "artifact_refs": [
             item.model_dump(mode="json") if hasattr(item, "model_dump") else item
             for item in payload["artifact_refs"]
@@ -116,7 +141,8 @@ def build_stage_catalog(
         )
         .all()
     )
-    admitted_message_ids = tuple(sorted(str(item.id) for item in messages))
+    admitted = tuple(sorted(messages, key=lambda item: str(item.id)))
+    admitted_message_ids = tuple(str(item.id) for item in admitted)
     if not admitted_message_ids:
         raise EvidenceReferenceError("admitted_message_missing")
 
@@ -140,10 +166,15 @@ def build_stage_catalog(
                 display_name=row.display_name,
             )
         )
+    message_refs = tuple(
+        EvidenceRef(kind="message", id=item.id, text=item.content)
+        for item in admitted
+    )
     payload = {
         "session_id": session_id,
         "run_id": run_id,
         "admitted_message_ids": tuple(UUID(item) for item in admitted_message_ids),
+        "message_refs": message_refs,
         "artifact_refs": tuple(sorted(refs, key=lambda item: (str(item.id), item.kind))),
     }
     return EvidenceCatalog(
@@ -159,7 +190,7 @@ def render_stage_prompt(catalog: EvidenceCatalog, *, purpose: str) -> StagePromp
     stage's own question differs, and that question belongs to the stage, not
     to the evidence.
     """
-    tokens: list[str] = [f"message:{item}" for item in catalog.admitted_message_ids]
+    tokens: list[str] = [f"message:{ref.id}" for ref in catalog.message_refs]
     tokens.extend(
         f"artifact:{item.id}:{item.sha256}"
         for item in catalog.artifact_refs
@@ -173,6 +204,30 @@ def render_stage_prompt(catalog: EvidenceCatalog, *, purpose: str) -> StagePromp
         )
     )
     return StagePrompt(purpose=purpose, citation_tokens=tuple(tokens), prompt=surface)
+
+
+def require_citations(catalog: EvidenceCatalog, tokens: tuple[str, ...]) -> tuple[EvidenceRef, ...]:
+    """Validate the citation tokens one stage's answer named against this receipt.
+
+    Interpretation and planning share this door: a token the admitted records
+    do not carry is refused, so a stage can never cite evidence this scope's
+    admission did not land.
+    """
+
+    named = {
+        f"message:{ref.id}": ref for ref in catalog.message_refs
+    } | {
+        f"artifact:{ref.id}:{ref.sha256}": ref
+        for ref in catalog.artifact_refs
+        if ref.sha256 is not None
+    }
+    resolved = []
+    for token in tokens:
+        ref = named.get(token)
+        if ref is None:
+            raise EvidenceReferenceError("citation_not_admitted")
+        resolved.append(ref)
+    return tuple(resolved)
 
 
 def commit_stage_input(db, *, key: StageKey, receipt: EvidenceCatalog) -> EvidenceCatalog:

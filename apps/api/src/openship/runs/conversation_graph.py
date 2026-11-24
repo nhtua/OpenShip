@@ -62,6 +62,7 @@ class ConversationGraphState(TypedDict, total=False):
     cursor: dict[str, Any] | None
     usage: dict[str, Any] | None
     published_entry_id: str
+    parked: str | None
 
 
 def _merge_entry_dicts(left, right):
@@ -356,6 +357,7 @@ def build_conversation_graph(
     publish = publication_nodes["publish"]
     draft_plan = planning_nodes["draft_plan"]
     publish_plan = planning_nodes["publish_plan"]
+    plan_gate = planning_nodes["plan_gate"]
     task_step = execution_nodes["task_step"]
     dispatch = execution_nodes["dispatch"]
     verify = execution_nodes["verify"]
@@ -363,6 +365,16 @@ def build_conversation_graph(
 
     def after_draft(state: ConversationGraphState) -> str:
         return "refusal" if (state.get("cursor") or {}).get("stage") == "refusal" else "publish_plan"
+
+    def after_publish(state: ConversationGraphState) -> str:
+        # A Copilot run's published plan waits for the person's approval: the
+        # maintained plan-confirmation door parks it, and no step, operation or
+        # input binding is created until that decision exists. Auto runs, whose
+        # account preference already carries consent, continue to the step.
+        runtime = runtime_factory()
+        if runtime.execution.task_context.mode == "copilot":
+            return "plan_gate"
+        return "task_step"
 
     def after_step(state: ConversationGraphState) -> str:
         stage = (state.get("cursor") or {}).get("stage")
@@ -389,6 +401,7 @@ def build_conversation_graph(
     builder.add_node("not_ready", not_ready)
     builder.add_node("draft_plan", draft_plan)
     builder.add_node("publish_plan", publish_plan)
+    builder.add_node("plan_gate", plan_gate)
     builder.add_node("task_step", task_step)
     builder.add_node("dispatch", dispatch)
     builder.add_node("verify", verify)
@@ -415,11 +428,21 @@ def build_conversation_graph(
         after_draft,
         {"publish_plan": "publish_plan", "refusal": "refusal"},
     )
-    builder.add_edge("publish_plan", "task_step")
+    builder.add_conditional_edges(
+        "publish_plan",
+        after_publish,
+        {"task_step": "task_step", "plan_gate": "plan_gate"},
+    )
+    builder.add_edge("plan_gate", "publish")
     builder.add_conditional_edges(
         "task_step",
         after_step,
-        {"dispatch": "dispatch", "finish_task": "finish_task", "not_ready": "not_ready"},
+        {
+            "dispatch": "dispatch",
+            "finish_task": "finish_task",
+            "verify": "verify",
+            "not_ready": "not_ready",
+        },
     )
     builder.add_edge("dispatch", "verify")
     builder.add_conditional_edges(

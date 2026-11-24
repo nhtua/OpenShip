@@ -460,31 +460,65 @@ def admit_session_input(
     from ..tasks.clock import task_ceilings
 
     pinned_episode = request_data.get("scenario") == "pinned-episode"
+    pinned_deadline = None
     if pinned_episode:
         # R10: a pinned-episode turn admits its exact ceilings in the pre-claim
-        # snapshot itself. The operator's own deployment ceiling must admit them
-        # (a proposed cap above it is refused); the per-cycle loop ceilings stay
-        # lowered by the profile snapshot below. No Run is widened, no authority
+        # snapshot itself. EVERY proposed pinned ceiling - the generation
+        # attempts, the per-request output cap and the run timeout - is
+        # checked here against BOTH authorities that bound it: the operator's
+        # deployment settings and the resolved profile snapshot. A proposed
+        # cap above either authority is refused, never silently lowered; the
+        # maintained lowering door below still narrows, but only ceilings
+        # this check already admitted. No Run is widened, no authority
         # function is replaced.
-        if (
-            settings.agentic_max_generation_attempts < 16
-            or settings.model_max_tokens < 4_000
-            or int(settings.workflow_run_timeout_seconds) < 1_800
+        pinned_turns = 16
+        pinned_attempts = 16
+        pinned_output = 4_000
+        pinned_deadline = 1_800
+        profile_limits = model_config.limits
+        if any(
+            proposed > bound
+            for proposed, operator_bound, profile_bound in (
+                (
+                    pinned_attempts,
+                    settings.agentic_max_generation_attempts,
+                    # The per-cycle attempt ceiling is the loop door's lowering
+                    # below; the attempts AUTHORITY is the operator's.
+                    settings.agentic_max_generation_attempts,
+                ),
+                (
+                    pinned_output,
+                    settings.model_max_tokens,
+                    profile_limits.max_output_tokens,
+                ),
+                (
+                    pinned_deadline,
+                    int(settings.workflow_run_timeout_seconds),
+                    int(profile_limits.run_timeout_seconds),
+                ),
+            )
+            for bound in (operator_bound, profile_bound)
         ):
             raise SessionAdmissionError(
-                "pinned-episode ceilings exceed the admitted operator limits"
+                "pinned-episode ceilings exceed the admitted profile or operator limits"
             )
         declared_ceilings = TaskLimits(
-            max_model_turns=16, max_generation_attempts=16
+            max_model_turns=pinned_turns,
+            max_generation_attempts=pinned_attempts,
+            max_output_tokens_per_request=pinned_output,
         )
     ceilings = (
         task_ceilings(declared_ceilings, profile_limits=model_config.limits)
         if request_data.get("enable_tools")
         else TaskLimits()
     )
-    resolved_deadline = min(
-        settings.workflow_run_timeout_seconds,
-        int(model_config.limits.run_timeout_seconds),
+    resolved_deadline = (
+        pinned_deadline
+        if pinned_deadline is not None
+        else min(
+            settings.workflow_run_timeout_seconds,
+            int(model_config.limits.run_timeout_seconds),
+        )
     )
     if resolved_loop_limits is None:
         # An episode without tools still charges against one declared ceiling

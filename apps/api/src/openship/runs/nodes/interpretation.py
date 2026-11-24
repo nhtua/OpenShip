@@ -22,6 +22,14 @@ from ...providers.contracts import ChatMessage, ModelRequest
 from ...providers.errors import ProviderError
 from ..sessions.context import build_session_context
 from ..sessions.eligibility import STATE_VERSION
+from ..sessions.evidence import (
+    EvidenceCatalog,
+    EvidenceReferenceError,
+    build_stage_catalog,
+    commit_stage_input,
+    render_stage_prompt,
+    require_citations,
+)
 from ..sessions.runtime import SessionRuntime
 from ..sessions.stages import (
     StageKey,
@@ -50,9 +58,19 @@ class Interpretation(FrozenModel):
 
 
 def _interpretation_stage_key(
-    entries: tuple[ConversationEntry, ...], runtime: SessionRuntime
+    entries: tuple[ConversationEntry, ...],
+    runtime: SessionRuntime,
+    catalog: EvidenceCatalog,
+    *,
+    purpose: str = INTERPRETATION_PURPOSE,
+    attempt: int = 1,
 ) -> StageKey:
-    """The identity of this interpretation turn: the admitted context only."""
+    """The identity of one interpretation stage: the admitted context and its receipt.
+
+    The evidence digest is the shared catalog's own digest, so interpretation
+    and planning are pinned to the same admitted records: a stage cannot claim
+    a turn was interpreted over evidence the later planning stage does not see.
+    """
 
     def digest(value):
         return hashlib.sha256(
@@ -69,14 +87,12 @@ def _interpretation_stage_key(
         session_id=runtime.execution.session_id,
         epoch=runtime.execution.session_epoch,
         run_id=runtime.run_id,
-        purpose=INTERPRETATION_PURPOSE,
+        purpose=purpose,
         plan_revision=0,
-        step_id=INTERPRETATION_PURPOSE,
-        attempt=1,
+        step_id=purpose,
+        attempt=attempt,
         input_digest=digest(bound),
-        evidence_digest=digest(
-            [item.model_dump(mode="json") for item in runtime.execution.selected_artifacts]
-        ),
+        evidence_digest=catalog.digest,
         model_binding=json.dumps(runtime.model_binding, separators=(",", ":")),
     )
 
@@ -84,6 +100,7 @@ def _interpretation_stage_key(
 def _request_interpretation(
     state: ConversationState,
     runtime: SessionRuntime,
+    catalog: EvidenceCatalog,
 ) -> ModelRequest:
     """The bounded question this stage asks over the admitted history."""
     context = build_session_context(
@@ -91,7 +108,7 @@ def _request_interpretation(
         execution=runtime.execution,
         model_config=runtime.model_config,
     )
-    instruction = ChatMessage(role="user", content=_interpretation_prompt(runtime))
+    instruction = ChatMessage(role="user", content=_interpretation_prompt(runtime, catalog))
     return ModelRequest(
         messages=context.messages + (instruction,),
         max_output_tokens=min(
@@ -104,17 +121,19 @@ def _request_interpretation(
     )
 
 
-def _interpretation_prompt(runtime: SessionRuntime) -> str:
-    """The one question the interpretation stage asks, in the conversation shape.
+def _interpretation_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
+    """The one question the interpretation stage asks, over the shared receipt.
 
-    This stage owns its own prompt: the task-run prompt the maintained inference
-    module builds belongs to a run that has a plan, sandbox profiles and tool
-    allowances, and a conversation turn has none of those yet. Only the fields a
-    conversation runtime always carries appear here, so an unreadable answer is a
-    property of the model, never of a missing task contract.
+    The citation surface is the same one the planning stage renders: both
+    stages see the same admitted message and upload tokens, so an answer that
+    cites something outside that receipt is refused by the same door rather
+    than by a second, drifting list.
     """
     capabilities = (
         ", ".join(sorted({str(ref.id) for ref in runtime.execution.allowed_capabilities})) or "none"
+    )
+    citations = render_stage_prompt(
+        catalog, purpose="interpret the admitted conversation turn"
     )
     return "\n".join(
         (
@@ -123,7 +142,7 @@ def _interpretation_prompt(runtime: SessionRuntime) -> str:
                 "You have no tools: answer with text only, exactly one JSON object and "
                 "no prose around it."
             ),
-            "Stage: interpret the admitted conversation turn.",
+            citations.prompt,
             (
                 "classification is one of informational|clarification|task|blocked; "
                 "failure is one of none|known|material|uncertain|denied|policy|budget."
@@ -198,17 +217,41 @@ def build_nodes(*, runtime_factory: Callable[[], SessionRuntime]) -> dict[str, C
             )
         except (TypeError, ValueError, ValidationError) as invalid:
             raise ProviderError("invalid_request", cause=invalid) from invalid
-        stage_key = _interpretation_stage_key(conversation_state.entries, runtime)
         session_factory = runtime.session_factory
+        if session_factory is None:
+            raise ProviderError("configuration_error")
+        # The same admitted receipt the planning stage reads: one catalog, one
+        # digest, one citation surface. Interpretation commits it the way
+        # planning replays it, so neither stage can plan over records the
+        # other was never shown. A runtime that carries no durable session -
+        # the unit door's stand-in - refuses here, before any model call.
+        durable_session = session_factory()
+        if durable_session is None:
+            raise ProviderError("configuration_error")
+        with durable_session as db:
+            catalog = build_stage_catalog(
+                db,
+                session_id=session_id,
+                run_id=runtime.run_id,
+                execution=runtime.execution,
+            )
+        stage_key = _interpretation_stage_key(conversation_state.entries, runtime, catalog)
+        input_key = _interpretation_stage_key(
+            conversation_state.entries,
+            runtime,
+            catalog,
+            purpose="stage-input",
+        )
         committed = None
-        ledger = session_factory() if session_factory is not None else None
-        if ledger is not None:
-            with ledger as db:
-                committed = load_committed_stage(db, stage_key)
+        with session_factory() as db:
+            committed = load_committed_stage(db, stage_key)
+            if committed is None:
+                commit_stage_input(db, key=input_key, receipt=catalog)
+                db.commit()
         if committed is not None:
             payload = committed.payload
         else:
-            request = _request_interpretation(conversation_state, runtime)
+            request = _request_interpretation(conversation_state, runtime, catalog)
             interpret_call = getattr(runtime.clients, "interpret", None)
             if interpret_call is None:
                 raise ProviderError("configuration_error")
@@ -217,6 +260,7 @@ def build_nodes(*, runtime_factory: Callable[[], SessionRuntime]) -> dict[str, C
             try:
                 envelope = _envelope(text)
                 interpretation = _assessment_of(envelope)
+                require_citations(catalog, interpretation.citation_tokens)
             except ProviderError:
                 # An unreadable envelope ends the turn truthfully: the stage
                 # records no interpretation and the graph routes to the refusal
@@ -224,25 +268,29 @@ def build_nodes(*, runtime_factory: Callable[[], SessionRuntime]) -> dict[str, C
                 return {
                     "cursor": {"stage": "refusal", "run_id": str(runtime.run_id)},
                 }
+            except EvidenceReferenceError:
+                # A citation this scope's admission never landed is not this
+                # turn's evidence: the same refusal floor applies.
+                return {
+                    "cursor": {"stage": "refusal", "run_id": str(runtime.run_id)},
+                }
             payload = interpretation.model_dump(mode="json")
-            ledger = session_factory() if session_factory is not None else None
-            if ledger is not None:
-                with ledger as db:
-                    commit_stage_result(
-                        db,
-                        key=stage_key,
-                        result=StageResult(
-                            payload=payload,
-                            references={
-                                key: str(value)
-                                for key, value in (
-                                    ("attempt_id", getattr(runtime.clients, "last_attempt_id", None)),
-                                )
-                                if value is not None
-                            },
-                        ),
-                    )
-                    db.commit()
+            with session_factory() as db:
+                commit_stage_result(
+                    db,
+                    key=stage_key,
+                    result=StageResult(
+                        payload=payload,
+                        references={
+                            key: str(value)
+                            for key, value in (
+                                ("attempt_id", getattr(runtime.clients, "last_attempt_id", None)),
+                            )
+                            if value is not None
+                        },
+                    ),
+                )
+                db.commit()
         classification = payload["classification"]
         routing = {
             "informational": "answer",

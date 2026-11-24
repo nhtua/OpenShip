@@ -7,16 +7,24 @@ operation, the maintained recorder lands the attempt, and the verdict comes
 from ``verify_step_v6`` reading published evidence - never from the model's
 words. A step that cannot proceed ends the episode truthfully with the
 existing stop vocabulary; nothing here invents a result.
+
+The maintained work ledger is charged on this path too: opening the attempt's
+active interval, charging the model turn and the tool call before the call
+they authorize, and settling both when the attempt's outcome is committed are
+the same doors the v5 dispatch path uses, so a worker that dies mid-turn still
+owes that work and a replay of one attempt ordinal re-admits one tally.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from uuid import UUID
 
 from pydantic import ValidationError
 
+from ...artifacts.models import Artifact
 from ...capabilities.catalog import resolve_capability
 from ...capabilities.definitions import get_tool_definition
 from ...execution.errors import CapabilityError
@@ -27,14 +35,53 @@ from ..sessions.context import build_session_context
 from ..sessions.eligibility import STATE_VERSION
 from ..sessions.runtime import SessionRuntime
 from ..sessions.state import ConversationEntry, ConversationState
+from ..tasks.allowances import (
+    WorkCharge,
+    charge_dispatch_reservation,
+    settle_dispatch_reservations,
+)
 from ..tasks.contracts import TaskCallBinding
 from ..tasks.inputs import bind_task_input
-from ..tasks.models import TaskStepAttempt
+from ..tasks.models import TaskRecord, TaskStepAttempt
 from ..tasks.state import record_attempt_result, record_task_call
 from ..tasks.task_context import current_task_context
+from ..tasks.v6_clock import close_active_interval, open_active_interval
 from ..tasks.v6_contracts import TaskPlanV2
 from ..tasks.v6_state import record_v6_step_verification
-from ..tasks.v6_verification import verify_step_v6
+from ..tasks.v6_verification import resolve_step_outputs, verify_step_v6
+
+
+def _allowance_refusal(blocked: ValueError) -> ProviderError:
+    """Turn an exhausted allowance ledger into the honest task-level blocker."""
+
+    text = str(blocked)
+    for blocker, subject in (
+        ("task", "task allowance"),
+        ("episode", "episode allowance"),
+        ("hard", "request allowance"),
+    ):
+        marker = f"{blocker}_allowance_exhausted:"
+        if marker in text:
+            dimension = text.split(marker, 1)[1].split(",")[0].strip()
+            return ProviderError(
+                "budget_exceeded",
+                safe_message=(
+                    f"The {subject} for {dimension} is exhausted: this task "
+                    "cannot dispatch more work."
+                ),
+            )
+    return ProviderError(
+        "configuration_error",
+        safe_message="the task work allowance ledger is unavailable for this run.",
+    )
+
+
+def _close_attempt_interval(session_factory, claim, task_id) -> None:
+    """Close the attempt's active interval in its own short transaction."""
+
+    with session_factory() as db:
+        close_active_interval(db, claim=claim, task_id=task_id, now=datetime.now(UTC))
+        db.commit()
 
 
 def _step_instruction(plan: TaskPlanV2, step_id: str) -> str:
@@ -75,10 +122,6 @@ def build_nodes(
             model_turns = (
                 db.query(ProviderAttempt).filter_by(run_id=runtime.run_id).count()
             )
-        entries = tuple(
-            ConversationEntry.model_validate_json(json.dumps(item))
-            for item in state.get("entries") or ()
-        )
         for step in plan.steps:
             if step.id in verified:
                 continue
@@ -94,11 +137,17 @@ def build_nodes(
         attempt = attempts[step_now.id] + 1
         capability = step_now.capability
         if capability is None:
-            # A step that selects nothing is not executable work: the episode
-            # ends with the honest gap, never a silent skip.
+            # A result-only step declares no capability: its verified outputs
+            # come from its declared inputs, so the step is verified without
+            # inventing an operation or a model turn.
             return {
-                "task_cursor": {**cursor, "stopped": "step_not_selectable"},
-                "cursor": {"stage": "not_ready", "run_id": str(runtime.run_id)},
+                "task_cursor": {
+                    **cursor,
+                    "step_id": step_now.id,
+                    "attempt": attempt,
+                    "result_only": True,
+                },
+                "cursor": {"stage": "verify", "run_id": str(runtime.run_id)},
             }
         ref = next(
             (item for item in runtime.execution.allowed_capabilities if item.id == capability.id),
@@ -135,7 +184,7 @@ def build_nodes(
             epoch=runtime.execution.session_epoch,
             graph_version=6,
             state_version=STATE_VERSION,
-            entries=entries,
+            entries=entries_of(state),
             input_frontier=runtime.execution.input_frontier,
             artifact_refs=runtime.execution.selected_artifacts,
         )
@@ -157,6 +206,50 @@ def build_nodes(
         step_call = getattr(runtime.clients, "step_turn", None)
         if step_call is None:
             raise ProviderError("configuration_error")
+
+        # The attempt's active interval opens before any charge, in its own
+        # short transaction, so no ledger row lock spans the provider work
+        # that follows. A task whose own active allowance is already spent is
+        # refused here, before this attempt charges anything.
+        with session_factory() as db:
+            try:
+                open_active_interval(
+                    db,
+                    claim=runtime.claim,
+                    task_id=context.task_id,
+                    now=datetime.now(UTC),
+                )
+            except ValueError as blocked:
+                db.rollback()
+                raise _allowance_refusal(blocked) from blocked
+            db.commit()
+
+        # The step's model turn is charged to the task ledger before the
+        # provider call: a worker that dies mid-turn still owes that work,
+        # and a replay of the same attempt ordinal re-admits the same
+        # reservation key instead of adding a second tally. Only the first
+        # attempt of a step consumes the step itself - a repair attempt reruns
+        # the same plan step, so it charges the turn without a second step.
+        with session_factory() as db:
+            try:
+                charge_dispatch_reservation(
+                    db,
+                    claim=runtime.claim,
+                    task_id=context.task_id,
+                    step_id=step_now.id,
+                    attempt_ordinal=attempt,
+                    phase="model_turn",
+                    charge=WorkCharge(
+                        steps=1 if attempt == 1 else 0,
+                        model_turns=1,
+                    ),
+                )
+            except ValueError as blocked:
+                db.rollback()
+                _close_attempt_interval(session_factory, runtime.claim, context.task_id)
+                raise _allowance_refusal(blocked) from blocked
+            db.commit()
+
         generated = step_call(request)
         tool_calls = getattr(generated, "tool_calls", None) or (
             generated.get("tool_calls") if isinstance(generated, dict) else None
@@ -165,6 +258,7 @@ def build_nodes(
             # A step that answers in prose has not done its work: the episode
             # ends with the truthful stop the records support, and the
             # published failure keeps its whole evidence.
+            _close_attempt_interval(session_factory, runtime.claim, context.task_id)
             return {
                 "task_cursor": {**cursor, "stopped": "repair_not_ready"},
                 "cursor": {"stage": "not_ready", "run_id": str(runtime.run_id)},
@@ -173,6 +267,7 @@ def build_nodes(
         name = call.get("name") if isinstance(call, dict) else call.name
         arguments = call.get("arguments") if isinstance(call, dict) else call.arguments
         if len(tool_calls) != 1 or name != ref.id:
+            _close_attempt_interval(session_factory, runtime.claim, context.task_id)
             raise ProviderError(
                 "unsupported_capability",
                 safe_message="the model asked for a tool this plan step does not own.",
@@ -232,31 +327,97 @@ def build_nodes(
                 "unsupported_capability",
                 safe_message="the capability this step pinned is not in this run's snapshot.",
             )
-        by_id = {item.id: item for item in runtime.execution.selected_artifacts}
-        inputs = tuple(
-            by_id[binding.ref]
-            for binding in step.input_bindings
-            if binding.kind == "artifact" and binding.ref in by_id
-        )
-        # The v6 chat-tool input authority resolves each admitted upload to a
-        # durable task binding before the gateway admits the call: bind each
-        # artifact the step names, so the operation's pins carry the same
-        # canonical plan the writer stored and the verifier reads.
         session_factory = runtime.session_factory
         if session_factory is None:
             raise ProviderError("configuration_error")
+        by_id = {item.id: item for item in runtime.execution.selected_artifacts}
+        # The step's declared inputs materialize as durable authority before
+        # the gateway admits the call: an admitted upload binds directly, and
+        # a ``step_output`` selector resolves to the producer's published
+        # artifact only once that producer carries a current passing verdict.
+        # Nothing is invented - an unverified producer resolves to nothing, so
+        # the step dispatches without that input and the verifier abstains.
         with session_factory() as db:
+            context = current_task_context(db, run_id=runtime.run_id)
+            task = db.get(TaskRecord, plan.task_id)
+            if task is None:
+                raise ProviderError(
+                    "configuration_error",
+                    safe_message="this run's task is not in the ledger.",
+                )
+            verified_now = json.loads(task.verified_steps_json or "[]")
+            resolved = resolve_step_outputs(
+                db,
+                task=task,
+                task_id=plan.task_id,
+                plan=plan,
+                step=step,
+                skipped=set(
+                    json.loads(task.skipped_steps_json or "[]")
+                ),
+                verified={str(item) for item in verified_now},
+                pool={},
+            )
+            inputs = []
             for binding in step.input_bindings:
-                if binding.kind == "artifact" and binding.ref in by_id:
-                    bind_task_input(
-                        db,
-                        claim=runtime.claim,
-                        task_id=UUID(str(plan.task_id)),
-                        plan_revision=plan.revision,
-                        step_id=step_id,
-                        artifact=by_id[binding.ref],
-                        purpose="data",
+                artifact_id = None
+                if binding.kind == "artifact" and binding.ref is not None:
+                    artifact_id = binding.ref
+                elif (
+                    binding.kind == "step_output"
+                    and binding.selector is not None
+                ):
+                    artifact_id = resolved["selectors"].get(
+                        (binding.selector.step_id, binding.selector.alias)
                     )
+                if artifact_id is None:
+                    continue
+                artifact = by_id.get(artifact_id) or db.get(Artifact, artifact_id)
+                if artifact is None:
+                    continue
+                bind_task_input(
+                    db,
+                    claim=runtime.claim,
+                    task_id=plan.task_id,
+                    plan_revision=plan.revision,
+                    step_id=step_id,
+                    artifact=artifact,
+                    purpose="data",
+                )
+                inputs.append(artifact)
+            db.commit()
+
+        # The tool call is charged before the gateway runs, in its own short
+        # transaction: the ledger's row lock never spans sandbox work, and a
+        # worker that dies mid-call still shows the call it may have made.
+        with session_factory() as db:
+            try:
+                charge_dispatch_reservation(
+                    db,
+                    claim=runtime.claim,
+                    task_id=plan.task_id,
+                    step_id=step_id,
+                    attempt_ordinal=int(cursor["attempt"]),
+                    phase="tool_call",
+                    charge=WorkCharge(tool_calls=1),
+                )
+            except ValueError as blocked:
+                # The tool call was refused, so this attempt is over: the
+                # model turn it already paid for is released here, once,
+                # beside the refusal.
+                db.rollback()
+                settle_dispatch_reservations(
+                    db,
+                    claim=runtime.claim,
+                    task_id=plan.task_id,
+                    step_id=step_id,
+                    attempt_ordinal=int(cursor["attempt"]),
+                )
+                db.commit()
+                _close_attempt_interval(session_factory, runtime.claim, plan.task_id)
+                raise _allowance_refusal(blocked) from blocked
+            db.commit()
+
         dispatch_call = getattr(runtime.clients, "dispatch", None)
         if dispatch_call is None:
             raise ProviderError("configuration_error")
@@ -264,7 +425,7 @@ def build_nodes(
             logical_call_id=logical_call_id,
             ref=ref,
             arguments=json.loads(cursor.get("arguments_json") or "{}"),
-            inputs=inputs,
+            inputs=tuple(inputs),
             task_step_context={
                 "task_id": str(plan.task_id),
                 "plan_revision": plan.revision,
@@ -274,7 +435,6 @@ def build_nodes(
         operation_id = published.get("operation_id") if isinstance(published, dict) else published.operation_id
         if not operation_id:
             raise ProviderError("execution_interrupted")
-        session_factory = runtime.session_factory
         with session_factory() as db:
             context = current_task_context(db, run_id=runtime.run_id)
             record_attempt_result(
@@ -285,7 +445,19 @@ def build_nodes(
                 operation_id=UUID(str(operation_id)),
                 context=context,
             )
+            # The attempt's outcome is committed here, so its dispatch charges
+            # settle exactly once beside that outcome: the reservation row is
+            # the authority, and a second settlement site finds no row and
+            # stays a no-op.
+            settle_dispatch_reservations(
+                db,
+                claim=runtime.claim,
+                task_id=plan.task_id,
+                step_id=step_id,
+                attempt_ordinal=int(cursor["attempt"]),
+            )
             db.commit()
+        _close_attempt_interval(session_factory, runtime.claim, plan.task_id)
         return {
             "task_cursor": {**cursor, "operation_id": str(operation_id)},
             "cursor": {"stage": "verify", "run_id": str(runtime.run_id)},
@@ -325,6 +497,18 @@ def build_nodes(
                 )
         if report.status == "passed":
             verified.append(step_id)
+            remaining = [
+                step.id
+                for step in TaskPlanV2.model_validate_json(
+                    json.dumps(state.get("plan") or {})
+                ).steps
+                if step.id not in verified
+            ]
+            if not remaining:
+                return {
+                    "task_cursor": {**cursor, "verified": verified, "stage": "finish_task"},
+                    "cursor": {"stage": "finish_task", "run_id": str(runtime.run_id)},
+                }
             return {
                 "task_cursor": {**cursor, "verified": verified},
                 "cursor": {"stage": "task_step", "run_id": str(runtime.run_id)},
@@ -354,3 +538,18 @@ def build_nodes(
         }
 
     return {"task_step": task_step, "dispatch": dispatch, "verify": verify, "finish_task": finish_task}
+
+
+def entries_of(state: dict) -> tuple[ConversationEntry, ...]:
+    return tuple(
+        ConversationEntry.model_validate_json(json.dumps(item))
+        for item in state.get("entries") or ()
+    )
+
+
+def _text_of(result) -> str:
+    if isinstance(result, str):
+        return result
+    if isinstance(result, dict):
+        return str(result.get("text") or result.get("assistant_response") or "")
+    return str(getattr(result, "text", None) or getattr(result, "assistant_response", "") or "")

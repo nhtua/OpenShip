@@ -799,6 +799,14 @@ gateway or verification subsystem.
 - Task 2 uses auto mode for the first connected path; copilot approval waits are
   Task 6's scope. A failed step produces a truthful `repair_not_ready` stop until
   Task 5 wires repair; it is not a success and not a bridge fallback.
+  - PLAN AMENDMENT (fix round 1, finding 10): the composed-worker PG case keeps
+    its frozen node ID and covers the auto path to a verified end plus the
+    Copilot stop (no operation, attempt or input binding). The v5-era
+    waiting-plan/approval/re-claim/post-approval execution legs cannot be
+    restored here: the durable plan-confirmation wait and its graph resume are
+    Task 6's doors, so this round's composed coverage ends at the stop, and the
+    transition doc's "every original assertion stays" claim is corrected to
+    say so.
 - Replace Task 1's transitional
   `test_task_path_is_explicitly_not_ready_without_dispatch` with
   `test_real_planner_to_verified_end_without_seeded_rows` in the Task 0 map. The

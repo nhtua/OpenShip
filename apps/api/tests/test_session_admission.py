@@ -942,6 +942,91 @@ def test_manual_outcome_is_imported_once_under_owner():
         db.commit()
 
 
+def test_pinned_episode_refuses_ceilings_the_profile_snapshot_cannot_admit(monkeypatch):
+    """A lower-profile snapshot refuses the pinned ceilings instead of lowering.
+
+    The pinned branch validates EVERY proposed ceiling - attempts, per-request
+    output and timeout - against the resolved profile AND the operator limits.
+    A profile that cannot admit one of them never silently narrows the pinned
+    episode: admission refuses, and no Run or snapshot is written.
+    """
+    import json
+
+    from src.openship.config import Settings
+    from src.openship.providers.registry import load_profiles
+    from src.openship.runs import service
+    from src.openship.runs.inbox.models import ConversationInboxEntry
+    from src.openship.runs.sessions.admission import (
+        SessionAdmissionError,
+        admit_session_input,
+    )
+    from tests.conftest import TestSessionLocal, profile_spec
+
+    profile = profile_spec("admission_low")
+    profile["capabilities"]["tool_calls"] = True
+    profile["limits"] = {
+        # The snapshot cannot admit the pinned per-request output ceiling:
+        # refusal, not a silently narrowed episode.
+        "max_attempts": 16,
+        "max_output_tokens": 2_000,
+        "run_timeout_seconds": 1_800,
+    }
+    selected_model = load_profiles(
+        Settings(
+            _env_file=None,
+            model_profiles_json=json.dumps([profile]),
+            model_default_profile_id="admission_low",
+        )
+    ).pin_selection(None)
+    monkeypatch.setattr(service, "_resolve_task_selection", lambda *_args: selected_model)
+
+    with TestSessionLocal() as db:
+        user, _, conversation, prior_run, _, _session = _v6_identity(db)
+        prior_run.status = "completed"
+        message = Message(
+            conversation_id=conversation.id, role="user", content="Pinned episode."
+        )
+        db.add(message)
+        db.flush()
+        db.add(
+            ConversationInboxEntry(
+                conversation_id=conversation.id,
+                message_id=message.id,
+                client_request_id=f"pinned-{uuid.uuid4()}",
+                request_digest="b" * 64,
+                sequence=1,
+                disposition="queued",
+                status="queued",
+                request_json=json.dumps(
+                    {
+                        "enable_tools": True,
+                        "agent_mode": "auto",
+                        "artifact_ids": [],
+                        "connector_selections": {},
+                        "scenario": "pinned-episode",
+                    }
+                ),
+            )
+        )
+        db.commit()
+
+        with pytest.raises(SessionAdmissionError):
+            admit_session_input(
+                db,
+                user_id=user.id,
+                conversation_id=conversation.id,
+                message_id=message.id,
+                through_sequence=1,
+            )
+        assert (
+            db.query(ConversationInboxEntry)
+            .filter_by(message_id=message.id)
+            .one()
+            .status
+            == "queued"
+        ), "the refused pinned episode lands no Run"
+
+
 def test_pinned_episode_is_admitted_before_claim_without_run_rewrite(monkeypatch):
     """The pinned ceilings land pre-claim; the queued Run carries no rewrite.
 

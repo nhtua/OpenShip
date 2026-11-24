@@ -79,6 +79,7 @@ def test_one_graph_holds_the_whole_stage_vocabulary():
         "finish_task",
         "interpret",
         "not_ready",
+        "plan_gate",
         "publish",
         "publish_plan",
         "refusal",
@@ -92,8 +93,8 @@ def test_one_graph_holds_the_whole_stage_vocabulary():
         "('entry_reconcile', 'interpret')",
         "('finish_task', 'publish')",
         "('not_ready', 'publish')",
+        "('plan_gate', 'publish')",
         "('publish', '__end__')",
-        "('publish_plan', 'task_step')",
         "('refusal', 'publish')",
         "('wait', 'answer')",
     }
@@ -113,6 +114,12 @@ def test_interpretation_routes_every_stage_once():
     assert builder.branches["answer"]["after_answer"].ends == {
         "publish": "publish",
         "end": "__end__",
+    }
+    # The Copilot boundary: publishing a plan either continues the auto lane
+    # or stops at the gate that waits for the user's approval.
+    assert builder.branches["publish_plan"]["after_publish"].ends == {
+        "task_step": "task_step",
+        "plan_gate": "plan_gate",
     }
     assert builder.nodes["answer"] is not builder.nodes["publish"]
 
@@ -156,7 +163,7 @@ def test_nothing_behind_the_graph_builds_a_second_engine():
         InMemorySaver(), runtime_factory=lambda: None
     )
     assert graph.checkpointer is not None
-    assert sorted(graph.builder.nodes) and len(graph.builder.nodes) == 13
+    assert sorted(graph.builder.nodes) and len(graph.builder.nodes) == 14
     state_graphs = [
         node
         for node in ast.walk(ast.parse(_source_of("src/openship/runs/conversation_graph.py")))

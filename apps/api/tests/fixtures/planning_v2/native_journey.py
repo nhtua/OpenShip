@@ -279,6 +279,10 @@ class NativeJourney:
         )
         assert response.status_code == 201, f"creation refused: {response.text}"
         self.conversation_id = str(response.json()["id"])
+        # Uploads belong to the conversation they were landed into: a later
+        # conversation's submits carry only its own admitted ids. Clear in
+        # place - the recording transport holds this same list.
+        self.uploaded_ids.clear()
         self.open_transport_gates()
         return self.conversation_id
 
@@ -302,18 +306,19 @@ class NativeJourney:
         self.uploaded_ids.append(str(response.json()["id"]))
         return str(response.json()["id"])
 
-    def set_agent_mode(self, mode: str) -> None:
+    def set_agent_mode(self, mode: str, expected_revision: int = 1) -> None:
         """Write this account's agent-mode preference through its own door.
 
         The connected task lane runs under ``auto`` mode: the inbox freezes the
         account's current preference into the admitted snapshot, so the lane
         states its own mode the way the browser's preference dialog does - a
         compare-and-swap from the creation default revision - rather than
-        smuggling a mode past admission.
+        smuggling a mode past admission. A lane that restates the preference
+        again passes the revision its previous write landed.
         """
         response = self.client.patch(
             "/api/auth/preferences",
-            json={"agent_mode": mode, "expected_revision": 1},
+            json={"agent_mode": mode, "expected_revision": expected_revision},
             headers=self.headers,
         )
         assert response.status_code == 200, f"preference write refused: {response.text}"

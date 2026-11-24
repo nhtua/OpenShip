@@ -84,6 +84,25 @@ def test_initial_catalog_uses_real_admitted_upload_and_same_prompt_tokens(
     planning = render_stage_prompt(catalog, purpose="draft_plan")
     assert interpretation.citation_tokens == planning.citation_tokens
 
+    # The shared citation door: every token the surface names resolves against
+    # the receipt, and a token the receipt never carried is refused - the same
+    # refusal both stages answer to, so neither can cite beyond this admission.
+    from src.openship.runs.sessions.evidence import (
+        EvidenceReferenceError,
+        require_citations,
+    )
+
+    assert catalog.message_refs[0].text == message.content
+    resolved = require_citations(catalog, interpretation.citation_tokens)
+    assert [ref.kind for ref in resolved] == ["message", "artifact"]
+    import pytest
+
+    with pytest.raises(EvidenceReferenceError):
+        require_citations(
+            catalog,
+            (f"message:{uuid.UUID(int=0)}",),
+        )
+
     key = StageKey(
         session_id=session.id,
         epoch=session.epoch,

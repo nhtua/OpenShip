@@ -111,7 +111,10 @@ from src.openship.runs.tasks.v6_decisions import (
 )
 from src.openship.runs.tasks.v6_state import create_initial_repair_cycle
 from tests.conftest import TestSessionLocal
-from tests.test_conversation_graph import FakeClients, _runtime_factory
+from tests.test_conversation_graph import (
+    FakeClients,
+    _durable_runtime_factory,
+)
 from tests.test_conversation_graph import _input as _graph_input
 from tests.test_task_decisions_v6 import _displayed_command, _seed_v6_lane
 
@@ -1672,7 +1675,10 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work():
     # --- the maintained entry, STILL-OPEN leg: refused outright -------------
     clients = FakeClients(["answer after the decision", "answer for the new task"])
     graph = build_conversation_graph(
-        InMemorySaver(), runtime_factory=_runtime_factory(clients)
+        InMemorySaver(),
+        runtime_factory=_durable_runtime_factory(
+            clients, content="the old task waits for a decision"
+        ),
     )
     open_thread = {"configurable": {"thread_id": str(uuid.uuid4())}}
     open_request_id = str(uuid.uuid4())

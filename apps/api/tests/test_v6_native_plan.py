@@ -124,6 +124,25 @@ def _snapshot(
     )
 
 
+def _stage_catalog(lane):
+    """The one admitted receipt both stages share, read from the durable rows.
+
+    The validator binds a goal and a reviewed check to the request this run's
+    admission landed and to the artifact names that receipt carries, so a unit
+    lane hands it the real receipt rather than a stand-in list.
+    """
+
+    from src.openship.runs.sessions.evidence import build_stage_catalog
+
+    with TestSessionLocal() as db:
+        return build_stage_catalog(
+            db,
+            session_id=lane["session_id"],
+            run_id=lane["run_id"],
+            execution=lane["execution"],
+        )
+
+
 def _draft(*, steps=None, goal=_GOAL):
     return {
         "goal": goal,
@@ -153,11 +172,14 @@ def _compute_step(**overrides):
             }
         ],
     }
+    check_overrides = overrides.pop("reviewed_check", None)
+    if check_overrides is not None:
+        step["reviewed_checks"][0].update(check_overrides)
     step.update(overrides)
     return step
 
 
-def _lane(monkeypatch, tmp_path, *, with_upload=True):
+def _lane(monkeypatch, tmp_path, *, with_upload=True, second_upload=False):
     """Seed one v6 lane the maintained doors admit; nothing task-shaped is seeded."""
     with TestSessionLocal() as db:
         suffix = uuid.uuid4().hex[:8]
@@ -218,6 +240,7 @@ def _lane(monkeypatch, tmp_path, *, with_upload=True):
         db.add(message)
         db.flush()
         artifact = None
+        second = None
         if with_upload:
             artifact = Artifact(
                 id=uuid.uuid4(),
@@ -234,6 +257,25 @@ def _lane(monkeypatch, tmp_path, *, with_upload=True):
             )
             db.add(artifact)
             db.flush()
+            if second_upload:
+                # A second admitted upload carrying the SAME name: the name no
+                # longer resolves to one admitted identity, and a draft that
+                # names it must be refused, not paired by position.
+                second = Artifact(
+                    id=uuid.uuid4(),
+                    conversation_id=conversation.id,
+                    project_id=project.id,
+                    kind="upload",
+                    media_type="text/plain",
+                    display_name="wages.csv",
+                    size_bytes=len(WAGES_CSV),
+                    sha256=WAGES_SHA,
+                    relative_storage_key=f"uploads/{suffix}/wages-copy.csv",
+                    status="ready",
+                    source="upload",
+                )
+                db.add(second)
+                db.flush()
         selected = (
             (
                 ArtifactRef(
@@ -246,6 +288,15 @@ def _lane(monkeypatch, tmp_path, *, with_upload=True):
             if artifact is not None
             else ()
         )
+        if second is not None:
+            selected = selected + (
+                ArtifactRef(
+                    id=second.id,
+                    sha256=WAGES_SHA,
+                    size_bytes=len(WAGES_CSV),
+                    media_type="text/plain",
+                ),
+            )
         execution = _snapshot(
             session_id=session.id,
             run_id=run.id,
@@ -289,7 +340,7 @@ def test_draft_roundtrips_through_writer_executor_verifier(monkeypatch, tmp_path
         task_id=task_id,
         revision=1,
         execution=lane["execution"],
-        catalog=lane["execution"].profile_catalog,
+        catalog=_stage_catalog(lane),
     )
     assert plan.schema_version == 2
     assert plan.task_id == task_id
@@ -346,7 +397,7 @@ def test_writer_and_verifier_share_canonical_plan(monkeypatch, tmp_path):
         task_id=task_id,
         revision=1,
         execution=lane["execution"],
-        catalog=lane["execution"].profile_catalog,
+        catalog=_stage_catalog(lane),
     )
     stored = canonical_plan_bytes(plan)
     digest = hashlib.sha256(stored).hexdigest()
@@ -391,7 +442,7 @@ def test_output_alias_requires_no_future_uuid(monkeypatch, tmp_path):
         task_id=task_id,
         revision=1,
         execution=lane["execution"],
-        catalog=lane["execution"].profile_catalog,
+        catalog=_stage_catalog(lane),
     )
     binding = plan.steps[1].input_bindings[0]
     assert binding.selector.step_id == "compute"
@@ -411,7 +462,7 @@ def test_approval_digest_matches_execution(monkeypatch, tmp_path):
         task_id=task_id,
         revision=1,
         execution=lane["execution"],
-        catalog=lane["execution"].profile_catalog,
+        catalog=_stage_catalog(lane),
     )
     stored = canonical_plan_bytes(plan)
     digest = hashlib.sha256(stored).hexdigest()
@@ -425,9 +476,9 @@ def test_approval_digest_matches_execution(monkeypatch, tmp_path):
         projection = save_plan(db, lane["claim"], plan, expected_revision=0, context=context)
         db.commit()
         task = db.get(TaskRecord, task_id)
-        approved_digest = task.digest
+        approval_digest = task.digest
         row = db.query(TaskPlanRecord).filter_by(task_id=task_id, revision=1).one()
-        executed_digest = row.digest
+        stored_row_digest = row.digest
         read_back = read_plan(
             db,
             context=TaskExecutionContext.from_admitted(
@@ -439,7 +490,7 @@ def test_approval_digest_matches_execution(monkeypatch, tmp_path):
             ),
         )
     assert read_back == plan
-    assert approved_digest == executed_digest == digest
+    assert approval_digest == stored_row_digest == digest
     assert projection is not None
 
 
@@ -452,7 +503,7 @@ def test_referenced_step_cannot_disappear(monkeypatch, tmp_path):
         task_id=task_id,
         revision=1,
         execution=lane["execution"],
-        catalog=lane["execution"].profile_catalog,
+        catalog=_stage_catalog(lane),
     )
     stored = canonical_plan_bytes(plan)
     digest = hashlib.sha256(stored).hexdigest()
@@ -478,7 +529,7 @@ def test_referenced_step_cannot_disappear(monkeypatch, tmp_path):
         task_id=task_id,
         revision=2,
         execution=lane["execution"],
-        catalog=lane["execution"].profile_catalog,
+        catalog=_stage_catalog(lane),
     )
     with TestSessionLocal() as db:
         save_plan(db, lane["claim"], plan, expected_revision=0, context=first_context)
@@ -528,7 +579,7 @@ def test_plan_draft_rejects_foreign_capability(monkeypatch, tmp_path):
             task_id=task_id,
             revision=1,
             execution=lane["execution"],
-            catalog=lane["execution"].profile_catalog,
+            catalog=_stage_catalog(lane),
         )
     assert refused.value.code == "invalid_response"
 
@@ -562,7 +613,7 @@ def test_plan_draft_rejects_cyclic_dependencies(monkeypatch, tmp_path):
             task_id=task_id,
             revision=1,
             execution=lane["execution"],
-            catalog=lane["execution"].profile_catalog,
+            catalog=_stage_catalog(lane),
         )
     assert refused.value.code == "invalid_response"
 
@@ -578,9 +629,223 @@ def test_plan_draft_rejects_operator_only_capability(monkeypatch, tmp_path):
             task_id=task_id,
             revision=1,
             execution=lane["execution"],
-            catalog=lane["execution"].profile_catalog,
+            catalog=_stage_catalog(lane),
         )
     assert refused.value.code == "invalid_response"
+
+
+def test_plan_draft_rejects_operation_the_request_never_asked(monkeypatch, tmp_path):
+    """A reviewed check whose operation contradicts the request is refused.
+
+    The criterion is the plan's own definition of "correct", so it must be
+    bound to the admitted request: a draft that answers a sum when the user
+    asked for a mean is planning a different question, and the stage abstains
+    instead of validating it.
+    """
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    draft = _draft(steps=[_compute_step(reviewed_check={"csv_operation": "sum"})])
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=_stage_catalog(lane),
+        )
+    assert refused.value.code == "invalid_response"
+
+
+def test_plan_draft_rejects_column_the_request_never_named(monkeypatch, tmp_path):
+    """A criterion column absent from the admitted request is refused."""
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    draft = _draft(steps=[_compute_step(reviewed_check={"csv_column": "city"})])
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=_stage_catalog(lane),
+        )
+    assert refused.value.code == "invalid_response"
+
+
+def test_plan_draft_refuses_input_name_never_admitted(monkeypatch, tmp_path):
+    """An input name the admitted receipt never carried is refused."""
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    draft = _draft(steps=[_compute_step(input_names=["forged.csv"])])
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=_stage_catalog(lane),
+        )
+    assert refused.value.code == "invalid_response"
+
+
+def test_plan_draft_refuses_ambiguous_input_name(monkeypatch, tmp_path):
+    """Two admitted uploads sharing one name make that name ambiguous."""
+    lane = _lane(monkeypatch, tmp_path, second_upload=True)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    draft = _draft(steps=[_compute_step(input_names=["wages.csv"])])
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=_stage_catalog(lane),
+        )
+    assert refused.value.code == "invalid_response"
+
+
+def test_canonical_readers_refuse_a_row_whose_digest_disagrees(monkeypatch, tmp_path):
+    """A stored row whose digest is not the SHA-256 of its own bytes reads as nothing.
+
+    The canonical readers (the task-input door and the source-capture door)
+    share one integrity check: the row's ``digest`` must name exactly the
+    ``plan_json`` it carries, so a row that matched the task digest but
+    disagreed with its own bytes never authorizes a step.
+    """
+    from src.openship.runs.tasks.inputs import require_current_plan_step
+    from src.openship.runs.tasks.models import TaskPlanRecord, TaskRecord
+    from src.openship.runs.tasks.state import save_plan
+    from src.openship.runs.tasks.task_context import TaskExecutionContext
+
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    plan = validate_plan_draft(
+        _draft(),
+        task_id=task_id,
+        revision=1,
+        execution=lane["execution"],
+        catalog=_stage_catalog(lane),
+    )
+    with TestSessionLocal() as db:
+        context = TaskExecutionContext.from_admitted(
+            run_id=lane["run_id"],
+            execution=lane["execution"],
+            task_id=None,
+            plan_revision=0,
+        )
+        save_plan(db, lane["claim"], plan, expected_revision=0, context=context)
+        db.commit()
+
+    with TestSessionLocal() as db:
+        row = db.query(TaskPlanRecord).filter_by(task_id=task_id, revision=1).one()
+        # The row keeps the task-matching digest but its bytes no longer hash
+        # to it: the canonical reader answers nothing and the input door
+        # refuses.
+        row.plan_json = json.dumps(
+            {**json.loads(row.plan_json), "summary": "rewritten after the digest"}
+        )
+        db.commit()
+        task = db.get(TaskRecord, task_id)
+        with pytest.raises(Exception) as refused:
+            require_current_plan_step(db, task=task, plan_revision=1, step_id="compute")
+        assert "not in the current validated plan" in str(refused.value)
+
+
+def test_work_charge_replays_and_exhaustion_refuses(monkeypatch, tmp_path):
+    """The maintained ledger charges once and refuses past its bound.
+
+    The dispatch path charges the model turn and the tool call before the
+    calls they authorize. A replay of the same attempt ordinal re-admits the
+    same reservation key as a replay - never a second tally - and a charge
+    beyond the task's allowance refuses with the exhaustion word, which the
+    execution stage turns into the honest ``budget_exceeded`` stop.
+    """
+    from src.openship.runs.tasks.allowances import (
+        WorkCharge,
+        charge_dispatch_reservation,
+        settle_dispatch_reservations,
+    )
+    from src.openship.runs.tasks.state import save_plan
+    from src.openship.runs.tasks.task_context import TaskExecutionContext
+
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    plan = validate_plan_draft(
+        _draft(),
+        task_id=task_id,
+        revision=1,
+        execution=lane["execution"],
+        catalog=_stage_catalog(lane),
+    )
+    with TestSessionLocal() as db:
+        context = TaskExecutionContext.from_admitted(
+            run_id=lane["run_id"],
+            execution=lane["execution"],
+            task_id=None,
+            plan_revision=0,
+        )
+        save_plan(db, lane["claim"], plan, expected_revision=0, context=context)
+        db.commit()
+
+    with TestSessionLocal() as db:
+        first = charge_dispatch_reservation(
+            db,
+            claim=lane["claim"],
+            task_id=task_id,
+            step_id="compute",
+            attempt_ordinal=1,
+            phase="model_turn",
+            charge=WorkCharge(steps=1, model_turns=1),
+        )
+        db.commit()
+    assert not first.replayed
+
+    with TestSessionLocal() as db:
+        replay = charge_dispatch_reservation(
+            db,
+            claim=lane["claim"],
+            task_id=task_id,
+            step_id="compute",
+            attempt_ordinal=1,
+            phase="model_turn",
+            charge=WorkCharge(steps=1, model_turns=1),
+        )
+        db.commit()
+    assert replay.replayed, "one attempt ordinal re-admits one tally"
+
+    with TestSessionLocal() as db:
+        settle_dispatch_reservations(
+            db,
+            claim=lane["claim"],
+            task_id=task_id,
+            step_id="compute",
+            attempt_ordinal=1,
+        )
+        db.commit()
+
+    with TestSessionLocal() as db:
+        with pytest.raises(ValueError) as blocked:
+            charge_dispatch_reservation(
+                db,
+                claim=lane["claim"],
+                task_id=task_id,
+                step_id="compute",
+                attempt_ordinal=2,
+                phase="tool_call",
+                charge=WorkCharge(tool_calls=65),
+            )
+        assert "allowance_exhausted" in str(blocked.value)
+
+    with TestSessionLocal() as db:
+        from src.openship.runs.tasks.allowances import (
+            TaskAllowanceRecord,
+            run_usage_key,
+        )
+
+        ledger = db.query(TaskAllowanceRecord).filter_by(task_id=task_id).one()
+        usage = json.loads(ledger.usage_json or "{}")
+    run_totals = usage.get(run_usage_key(lane["run_id"]), {})
+    assert run_totals.get("model_turns") == 1
 
 
 def test_task_identity_derives_from_admitted_message():

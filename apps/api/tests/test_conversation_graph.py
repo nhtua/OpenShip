@@ -67,6 +67,7 @@ def _runtime(
     session_id=None,
     conversation_id=None,
     project_id=None,
+    session_factory=None,
 ):
     catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
     execution = ExecutionConfigV6.model_construct(
@@ -110,10 +111,88 @@ def _runtime(
         claim=object(),
         execution=execution,
         model_config=model_config,
-        session_factory=lambda: None,
+        session_factory=session_factory or (lambda: None),
         clients=clients,
         run_id=run_id or uuid4(),
     )
+
+
+def _durable_lane_rows(content: str):
+    """Seed the durable rows the shared stage catalog reads, as admission does.
+
+    The interpretation stage plans over the admitted receipt, so a unit lane
+    that drives it carries a real session: the run's user message is a durable
+    row landed the way inbox admission landed it - one admitted turn per run.
+    """
+    from src.openship.auth.models import User
+    from src.openship.chat.models import Conversation, Message
+    from src.openship.runs.models import Run
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.workspace.models import Project
+    from tests.conftest import TestSessionLocal
+
+    suffix = uuid4().hex[:8]
+    with TestSessionLocal() as db:
+        user = User(username=f"graph_{suffix}", email=f"graph_{suffix}@test", password_hash="x")
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name="Graph unit")
+        db.add(project)
+        db.flush()
+        conversation = Conversation(user_id=user.id, project_id=project.id, title="Graph")
+        db.add(conversation)
+        db.flush()
+        run = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            status="running",
+            kind="chat",
+            graph_version=6,
+            fence=1,
+        )
+        db.add(run)
+        db.flush()
+        session = ConversationSession(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=2,
+            owner_run_id=run.id,
+            owner_fence=1,
+        )
+        db.add(session)
+        db.flush()
+        db.add(
+            Message(
+                conversation_id=conversation.id,
+                run_id=run.id,
+                role="user",
+                content=content,
+            )
+        )
+        db.commit()
+        return session.id, run.id
+
+
+def _durable_runtime_factory(
+    clients,
+    *,
+    content: str = "hello",
+    context_bytes=1024,
+):
+    """A unit runtime over a real durable session, seeded through its own door."""
+    from tests.conftest import TestSessionLocal
+
+    session_id, run_id = _durable_lane_rows(content)
+    runtime = _runtime(
+        clients,
+        run_id=run_id,
+        context_bytes=context_bytes,
+        session_id=session_id,
+        session_factory=TestSessionLocal,
+    )
+    return lambda: runtime
 
 
 def _runtime_factory(
@@ -153,7 +232,8 @@ def _input(content, sequence):
 def test_end_then_new_input_keeps_messages():
     clients = FakeClients(["first reply", "second reply"])
     graph = build_conversation_graph(
-        InMemorySaver(), runtime_factory=_runtime_factory(clients)
+        InMemorySaver(),
+        runtime_factory=_durable_runtime_factory(clients, content="first"),
     )
     config = {"configurable": {"thread_id": str(uuid4())}}
 
@@ -233,7 +313,8 @@ def test_interrupt_is_not_final_answer():
 def test_new_episode_clears_cursor_not_history():
     clients = FakeClients(["first reply", "next reply"])
     graph = build_conversation_graph(
-        InMemorySaver(), runtime_factory=_runtime_factory(clients)
+        InMemorySaver(),
+        runtime_factory=_durable_runtime_factory(clients, content="first"),
     )
     thread = {"configurable": {"thread_id": str(uuid4())}}
     graph.invoke(
@@ -260,7 +341,10 @@ def test_new_episode_clears_cursor_not_history():
 def test_incompatible_provider_private_state_not_forwarded():
     clients = FakeClients(["reply"])
     graph = build_conversation_graph(
-        InMemorySaver(), runtime_factory=_runtime_factory(clients)
+        InMemorySaver(),
+        runtime_factory=_durable_runtime_factory(
+            clients, content="question"
+        ),
     )
     entries = [
         ConversationEntry(
@@ -377,13 +461,22 @@ def test_committed_decision_resumes_only_its_wait_interrupt():
 
 
 def test_provider_cannot_switch_inside_active_episode():
-    initial = _runtime(FakeClients(["reply"]), run_id=uuid4())
+    from tests.conftest import TestSessionLocal
+
+    session_id, run_id = _durable_lane_rows("first")
+    initial = _runtime(
+        FakeClients(["reply"]),
+        run_id=run_id,
+        session_id=session_id,
+        session_factory=TestSessionLocal,
+    )
     other = _runtime(
         FakeClients(["wrong provider"]),
         run_id=initial.run_id,
         session_id=initial.execution.session_id,
         conversation_id=initial.execution.task_context.conversation_id,
         project_id=initial.execution.task_context.project_id,
+        session_factory=TestSessionLocal,
     )
     other.model_config.primary = SimpleNamespace(
         id="provider-b", profile_revision="revision-2", model="other-model"
@@ -409,7 +502,9 @@ def test_context_overflow_retains_input_and_stops_before_generation():
     clients = FakeClients(["must not be used"])
     graph = build_conversation_graph(
         InMemorySaver(),
-        runtime_factory=_runtime_factory(clients, context_bytes=80),
+        runtime_factory=_durable_runtime_factory(
+            clients, content="large " * 100, context_bytes=80
+        ),
     )
     config = {"configurable": {"thread_id": str(uuid4())}}
 

@@ -453,6 +453,28 @@ def canonical_plan_bytes(plan: TaskPlanV2) -> bytes:
     ).encode("utf-8")
 
 
+def read_canonical_plan(row) -> TaskPlanV2 | None:
+    """The integrity-checked read of one stored plan row's canonical bytes.
+
+    A row only answers when its own ``digest`` is the SHA-256 of exactly the
+    ``plan_json`` it carries - matching a row digest to a task digest does not
+    establish that either names the stored bytes - and when those bytes
+    re-validate as the canonical :class:`TaskPlanV2`. Anything else is not a
+    canonical plan row and reads as nothing.
+    """
+
+    import hashlib
+
+    if row is None or not isinstance(getattr(row, "plan_json", None), str):
+        return None
+    if row.digest != hashlib.sha256(row.plan_json.encode("utf-8")).hexdigest():
+        return None
+    try:
+        return TaskPlanV2.model_validate_json(row.plan_json)
+    except ValueError:
+        return None
+
+
 class TaskAttemptV2(FrozenModel):
     schema_version: Literal[2] = 2
     attempt_id: UUID

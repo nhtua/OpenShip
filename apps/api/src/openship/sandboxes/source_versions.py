@@ -221,7 +221,7 @@ def capture_source_version(
         TaskRecord,
         TaskRunBinding,
     )
-    from ..runs.tasks.v6_contracts import TaskPlanV2
+    from ..runs.tasks.v6_contracts import read_canonical_plan
     from .python_tool import PythonArguments, capture_python_source
 
     if (
@@ -278,20 +278,27 @@ def capture_source_version(
             plan_row = db.query(TaskPlanRecord).filter_by(
                 task_id=task.id, revision=task.current_revision
             ).one_or_none()
-            # The one canonical executable plan: a v6 row carries the ``TaskPlanV2``
-            # bytes the writer stored and the verifier reads, while a row from the
-            # maintained v5 era carries its own ``TaskPlan`` document. Both are read
-            # back here so the source-lineage check answers either era. The row's own
-            # ``status``/``digest`` are required to be validated and to match the task
-            # below, so the plan object contributes only its revision and step
-            # identities here.
-            plan = None
-            for contract in (TaskPlanV2, TaskPlan):
+            # The one canonical executable plan: a v6 row is read through the
+            # integrity-checked canonical reader, so the row's own ``digest``
+            # must be the SHA-256 of exactly the bytes its ``plan_json`` carries.
+            # A row from the maintained v5 era keeps its own document and its own
+            # ``status``/``digest`` checks for the manual callers that still use
+            # that contract; the row's ``status``/``digest`` against the task are
+            # required in the check below either way.
+            plan = read_canonical_plan(plan_row)
+            if plan is None and plan_row is not None:
+                legacy = None
                 try:
-                    plan = contract.model_validate_json(plan_row.plan_json)
-                except ValueError:
-                    continue
-                break
+                    legacy = TaskPlan.model_validate_json(plan_row.plan_json)
+                except (TypeError, ValueError):
+                    legacy = None
+                if (
+                    legacy is None
+                    or legacy.status != "validated"
+                    or legacy.digest != plan_row.digest
+                ):
+                    raise ValueError("operation source/task plan binding is invalid") from None
+                plan = legacy
         except (TypeError, ValueError):
             raise ValueError("operation source/task plan binding is invalid") from None
         matching = [

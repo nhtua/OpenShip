@@ -247,7 +247,36 @@ def build_nodes(
             "cursor": {"stage": "task_step", "run_id": str(runtime.run_id)},
         }
 
-    return {"draft_plan": draft_plan, "publish_plan": publish_plan}
+    def plan_gate(state: dict) -> dict:
+        """A Copilot plan stops before any dispatch: approval is what authorizes work.
+
+        Publication never enters execution on a Copilot run. The plan is
+        published (the durable ledger carries it) and this stage ends the
+        episode at the approval boundary: no step, operation or input
+        binding is created, and nothing is dressed up as a result. The
+        durable plan-confirmation wait and its resume are the approval
+        path's own doors - this stage stops, it never mints consent.
+        """
+        raw_plan = state.get("plan")
+        if not raw_plan:
+            raise ProviderError("configuration_error")
+        plan = TaskPlanV2.model_validate_json(json.dumps(raw_plan))
+        steps = ", ".join(step.id for step in plan.steps)
+        return {
+            "assistant_response": (
+                f"The plan for {plan.goal} is published and waits for your "
+                f"approval: {steps} are named but no tool ran and nothing was "
+                "changed."
+            ),
+            "finish_reason": "copilot_plan_waits",
+            "cursor": None,
+        }
+
+    return {
+        "draft_plan": draft_plan,
+        "publish_plan": publish_plan,
+        "plan_gate": plan_gate,
+    }
 
 
 def _text_of(result) -> str:

@@ -433,7 +433,7 @@ affected node ID before the change lands.
 | `tests/test_v6_native_connected.py` | 14 | 14 | rewrite-current (one new G1a node; one retirement named below) | Task 2 |
 | `tests/test_conversation_graph.py` | 11 | 11 | rewrite-current (one node re-pinned; amends the Task 1 row above) | Task 2 (task turn enters the planning stage) |
 | `tests/test_v6_native_graph.py` | 6 | 6 | rewrite-current (three nodes re-pinned to the graph's current topology; amends no Task 1 row - the module keeps its Task 1 credential-free classification) | Task 2 (the planning/execution/verification stage vocabulary lands in the one graph) |
-| `tests/integration/test_v6_composed_worker_postgres.py` | 1 | 0 | rewrite-current (fixture/runtime reads the current contract; the production-worker door and every original assertion stay; amends the PG-identity retain row below) | Task 2 (the preserved `plan_invalid` leg now passes through product integration) |
+| `tests/integration/test_v6_composed_worker_postgres.py` | 1 | 0 | rewrite-current (fixture/runtime reads the current contract; the production-worker door stays; the v5-era waiting-plan/approval/re-claim/post-approval legs are replaced by the v6-native coverage - auto execution to a verified end plus the Copilot stop that creates no operation - and the post-approval execution leg moves to the approval path's own doors, a recorded plan amendment for Task 6; amends the PG-identity retain row below) | Task 2 (the preserved `plan_invalid` leg now passes through product integration) |
 
 Per-node re-pins inside those families (the retained safety assertion named):
 
@@ -464,6 +464,27 @@ Per-node re-pins inside those families (the retained safety assertion named):
   == []`) and exactly one `StateGraph` is built - the second execution engine
   stays gone. Replaced pin: the 7-node pre-planning vocabulary, which the current
   contract supersedes once the planning stage lands.
+- Fix round 1 (Task 2, shared stage catalog + producer-verdict requirement): the
+  interpretation stage now plans over the admitted receipt, so maintained unit
+  lanes that drive it carry a real durable session - the admitted turn is a
+  durable row landed through the maintained doors, not a fixture shortcut.
+  Re-pinned nodes (node IDs RETAINED, **rewrite-current**, owner Task 2):
+  `tests/test_conversation_graph.py` five nodes (`test_end_then_new_input_keeps_messages`,
+  `test_new_episode_clears_cursor_not_history`, `test_incompatible_provider_private_state_not_forwarded`,
+  `test_provider_cannot_switch_inside_active_episode`, `test_context_overflow_retains_input_and_stops_before_generation`)
+  now run over a seeded durable lane; `tests/test_session_stage_replay.py` four
+  nodes seed the admitted message and two re-pin the stage-row count to include
+  the committed admitted receipt (`test_committed_stage_survives_injected_failure`
+  2→3 identities, `test_overflow_is_refused_without_publication` keeps the
+  admitted row and the committed receipt, publishing nothing); `tests/test_planning_v2_journeys.py::test_context_overflow_preserves_input_without_dispatch`
+  and `tests/test_planning_v2_integration_journeys.py` two nodes run over the
+  admitted lane; `tests/test_task_continuation_handoff.py::test_stop_or_expiry_then_new_task_does_not_resume_old_work`
+  drives the wait over the durable lane. `tests/test_task_verification_v6.py`
+  lanes seed the durable verdict ledger (`verified_steps_json`) for a succeeded
+  producer, the same current-passing-verdict requirement the verifier now gates
+  dependency evidence on. Retained safety assertions stay named per node; the
+  replaced pins are the pre-catalog null-session unit runtimes and the
+  producer-success-without-verdict ledger, which the current contract supersedes.
 
 ### PG identity modules (retain)
 
@@ -481,7 +502,7 @@ ID and makes it pass through product integration (see the addendum row above).
 | `tests/integration/test_task_continuation_decisions_postgres.py` | 3 | 0 | rewrite-current (stamps/count + era-safe seeding; see the Task 1 addendum entry) | Task 1 (fixture), rerun green on the authorized lane |
 | `tests/integration/test_planning_v2_migration_postgres.py` | 20 | 0 | retain | Task 2 reruns |
 | `tests/integration/test_session_restore_postgres.py` | 7 | 0 | rewrite-current (installed-head stamp; see the Task 1 addendum entry) | Task 1 (fixture), rerun green on the authorized lane |
-| `tests/integration/test_v6_composed_worker_postgres.py` | 1 | 0 | retain - includes the preserved `plan_invalid`, never retired | Task 2 |
+| `tests/integration/test_v6_composed_worker_postgres.py` | 1 | 0 | retain - includes the preserved `plan_invalid`, never retired; its v5-era approval legs are replaced by the v6-native coverage above, with the post-approval execution leg a recorded plan amendment to Task 6 | Task 2 |
 
 ### Service-gated families with credential-free guards (retain; rerun by their owning task)
 

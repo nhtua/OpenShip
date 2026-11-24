@@ -31,6 +31,7 @@ import pytest
 from src.openship.config import settings
 from src.openship.runs.task_graph import build_task_graph
 from src.openship.runs.tasks.models import (
+    TaskInputBinding,
     TaskPlanRecord,
     TaskRecord,
     TaskStepAttempt,
@@ -112,7 +113,7 @@ def test_v6_inbox_admission_pins_worker_execution(
         #: No saver injected: the production worker builds the guarded saver.
         checkpointer=None,
     )
-    journey.enable_sandbox(outputs={"result": b'{"mean": 35.0}'})
+    journey.enable_sandbox(outputs={"result.json": b'{"mean": 35.0}'})
     conversation_id = journey.create_conversation(title="Composed worker")
     artifact_id = journey.upload_csv("wages.csv", wages)
     journey.set_agent_mode("auto")
@@ -162,7 +163,7 @@ def test_v6_inbox_admission_pins_worker_execution(
             db.query(Artifact)
             .filter(
                 Artifact.originating_operation_id == operation.id,
-                Artifact.display_name == "result",
+                Artifact.display_name == "result.json",
             )
             .one()
         )
@@ -223,3 +224,36 @@ def test_v6_inbox_admission_pins_worker_execution(
     # Nothing fell back anywhere: no live provider, no nested task graph.
     assert journey.live_factory_calls == []
     assert nested_graphs == []
+
+    # The Copilot boundary on the same composed lane: a Copilot plan publishes
+    # and stops - the production worker creates no operation, no attempt and
+    # no input binding for it. The durable approval wait and its resume are
+    # the approval path's own doors (plan amendment: Task 6 owns them), so
+    # this round's composed coverage ends at the stop, and the stop is what
+    # this case asserts.
+    copilot_id = journey.create_conversation(title="Composed copilot")
+    journey.upload_csv("wages.csv", wages)
+    # The account's preference is already 'auto' at revision 2 from the auto
+    # leg: the Copilot leg restates it through the same compare-and-swap door
+    # at the revision that write landed.
+    journey.set_agent_mode("copilot", expected_revision=2)
+    assert journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    assert journey.drain() == [True]
+    with scope.sessions() as db:
+        copilot_task = (
+            db.query(TaskRecord)
+            .filter_by(conversation_id=uuid.UUID(copilot_id))
+            .one()
+        )
+        copilot_run = db.get(Run, copilot_task.run_id)
+        assert (
+            db.query(ToolOperation).filter_by(run_id=copilot_run.id).count() == 0
+        ), "the Copilot stop dispatched nothing"
+        assert (
+            db.query(TaskStepAttempt).filter_by(task_id=copilot_task.id).count() == 0
+        ), "the Copilot stop created no attempt"
+        assert (
+            db.query(TaskInputBinding).filter_by(task_id=copilot_task.id).count() == 0
+        ), "the Copilot stop bound no input"
+        assert copilot_run.status == "completed"
+        assert copilot_task.status == "planned"

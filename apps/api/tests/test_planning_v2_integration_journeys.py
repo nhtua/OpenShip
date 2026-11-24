@@ -564,7 +564,11 @@ def test_restart_replays_committed_effects_without_generation():
     restart by reusing the committed stage/ledger rows - never a second
     generation (asserted at the ledger and session row level)."""
     clients = _Clients()
-    db, session, run, _conversation = _database_session()
+    db, session, run, conversation = _database_session()
+    # The admitted turn the shared stage catalog reads, landed as admission does.
+    db.add(Message(conversation_id=conversation.id, run_id=run.id,
+        role="user", content="summarize the workspace"))
+    db.commit()
     try:
         runtime = _runtime(clients, session.id, run.id)
         graph = build_conversation_graph(
@@ -597,7 +601,7 @@ def test_restart_replays_committed_effects_without_generation():
             if "text" in StageResult.model_validate_json(row.result_reference).payload
         ]
         assert len(committed) == 1, "the stage was committed exactly once"
-        assert len(stage_rows) == 2, "both stage identities stayed committed"
+        assert len(stage_rows) == 3, "the admitted receipt and both stage identities stayed committed"
         assert committed[0].stage_key == committed[0].digest
         assert clients.calls == 1, (
             "the restart reused the committed stage: no second generation"
@@ -970,7 +974,9 @@ def test_context_overflow_persists_input_and_blocks_dispatch():
         clients = FakeClients(["must not be used"])
         graph = build_conversation_graph(
             InMemorySaver(),
-            runtime_factory=_runtime_factory(clients, context_bytes=80),
+            runtime_factory=lambda: _runtime(
+                clients, session.id, admitted.id, context_bytes=80
+            ),
         )
         config = {"configurable": {"thread_id": str(uuid.uuid4())}}
         with pytest.raises(ProviderError) as refused:

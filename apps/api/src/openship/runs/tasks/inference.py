@@ -28,6 +28,7 @@ from ...providers.errors import ProviderError
 from ...providers.openai_schemas import unique_json_object
 from ...providers.runner import run_model_turn
 from ...sandboxes.profiles import MANAGED_PROFILE_IDS, eligible_profiles
+from ..sessions.evidence import EvidenceRef
 from ..transcript import append_transcript, read_transcript
 from .clock import effective_loop_limits
 from .contracts import (
@@ -807,12 +808,23 @@ def validate_plan_draft(
 
     The single executable plan contract: the planning stage's draft is
     validated here, written by the maintained writer, read by every v6 reader
-    and verified by the verifier - all over the same canonical bytes. A step
-    may only select a model-selectable capability the run was admitted (a
-    foreign, operator-only or non-admitted capability is refused); inputs
-    resolve only against the admitted selected artifacts; and a numeric
-    expectation is rebuilt from the goal's exact input bytes, never from a
-    target the model chose to match its own output.
+    and verified by the verifier - all over the same canonical bytes. The model
+    may only choose what the admitted request already authorized:
+
+    * its goal must restate the request this run's admission landed, so the
+      stage cannot plan a different wish than the one the user approved;
+    * a step may only select a model-selectable capability the run was
+      admitted (a foreign, operator-only or non-admitted capability is refused);
+    * an input name resolves against the admitted catalog identities the stage
+      committed - a name the catalog does not carry, or one two admitted
+      artifacts share, is refused, never paired by position;
+    * a reviewed numeric criterion may only ask the question the request asked:
+      its operation and column must be the ones the admitted request named, and
+      its expectation is rebuilt from the admitted bytes, never from a target
+      the model chose to match its own output.
+
+    When that binding cannot be established the stage abstains: it refuses
+    rather than planning something the request did not ask for.
     """
     if not isinstance(draft, dict) or not set(draft) <= _DRAFT_KEYS:
         raise ProviderError(
@@ -824,6 +836,17 @@ def validate_plan_draft(
     if not isinstance(goal, str) or not goal or not isinstance(summary, str) or not summary:
         raise ProviderError(
             "invalid_response", safe_message="The plan draft states no goal or summary."
+        )
+    # The goal is the admitted request restated, not a fresh wish: a draft whose
+    # goal is not drawn from what this run's admission landed cannot be bound
+    # to the request the user approved, so the stage abstains rather than
+    # planning something else.
+    request_text = _admitted_request_text(catalog)
+    request_words = _normalize_text(request_text) if request_text is not None else ""
+    if request_text is None or _normalize_text(goal) not in request_words:
+        raise ProviderError(
+            "invalid_response",
+            safe_message="The plan goal does not restate the admitted request.",
         )
     constraints = draft.get("constraints")
     if constraints is None:
@@ -843,22 +866,45 @@ def validate_plan_draft(
 
     pinned = {ref.id: ref for ref in execution.allowed_capabilities}
     profiles = tuple(sorted(execution.profile_catalog.profiles))
-    selected = sorted(execution.selected_artifacts, key=lambda item: str(item.id))
-    declared_names = sorted(
-        {
-            name
-            for step in steps
-            if isinstance(step, dict)
-            for name in (step.get("input_names") or ())
-            if isinstance(name, str)
-        }
+    # Input names resolve against the admitted catalog identities the stage
+    # committed, never against a positional pairing: a name the catalog does
+    # not carry is refused, and a name two admitted artifacts share is
+    # ambiguous and refused too. A citation token names one artifact exactly.
+    catalog_refs = tuple(
+        item
+        for item in (catalog.artifact_refs if catalog is not None else ())
+        if item.kind == "artifact"
     )
-    if len(declared_names) > len(selected):
-        raise ProviderError(
-            "invalid_response",
-            safe_message="The plan draft names more inputs than the run admitted.",
-        )
-    name_to_artifact = dict(zip(declared_names, selected))
+    by_name: dict[str, list[EvidenceRef]] = {}
+    for ref in catalog_refs:
+        if ref.display_name:
+            by_name.setdefault(ref.display_name, []).append(ref)
+    by_token = {
+        f"artifact:{ref.id}:{ref.sha256}": ref
+        for ref in catalog_refs
+        if ref.sha256 is not None
+    }
+
+    def _resolve_input_name(name: str) -> EvidenceRef:
+        exact = by_token.get(name)
+        if exact is not None:
+            return exact
+        candidates = by_name.get(name) or ()
+        if len(candidates) != 1:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=(
+                    f"The plan names input {name} this stage's admitted catalog "
+                    "does not name exactly once."
+                ),
+            )
+        return candidates[0]
+
+    # What the admitted request asked for, in the request's own words. A
+    # criterion may only ask that question: the operation and the column come
+    # from the request, never from the model.
+    requested_operations = _requested_operations(request_words)
+    request_tokens = request_words.split()
 
     built: list[TaskStepV2] = []
     seen: set[str] = set()
@@ -909,17 +955,19 @@ def validate_plan_draft(
             input_names = []
         if not isinstance(input_names, list) or any(not isinstance(n, str) for n in input_names):
             raise ProviderError("invalid_response", safe_message="A plan step declares malformed input names.")
-        if not set(input_names) <= set(name_to_artifact):
-            raise ProviderError(
-                "invalid_response", safe_message="A plan step names an input the run was not admitted."
-            )
 
         input_bindings: list[PlannedInput] = []
+        # Resolved once per name so a criterion names the same admitted identity
+        # the step's input binding does - a forged name never reaches storage.
+        resolved_names: dict[str, EvidenceRef] = {}
         for name in input_names:
-            artifact = name_to_artifact[name]
+            artifact = _resolve_input_name(name)
+            resolved_names[name] = artifact
             input_bindings.append(
                 PlannedInput(
-                    binding_id=_binding_id(task_id, step_id, "artifact", name),
+                    binding_id=_binding_id(
+                        task_id, step_id, "artifact", f"{artifact.id}:{artifact.sha256}"
+                    ),
                     kind="artifact",
                     ref=artifact.id,
                     expected_sha256=artifact.sha256,
@@ -961,7 +1009,17 @@ def validate_plan_draft(
             raise ProviderError("invalid_response", safe_message="A plan step declares malformed checks.")
         criteria = []
         for check in checks:
-            criteria.append(_rebuild_criterion(check, name_to_artifact, step_id, output_aliases))
+            criteria.append(
+                _rebuild_criterion(
+                    check,
+                    resolved_names,
+                    step_id,
+                    output_aliases,
+                    request_text=request_text,
+                    request_tokens=request_tokens,
+                    requested_operations=requested_operations,
+                )
+            )
 
         seen.add(step_id)
         built.append(
@@ -1001,13 +1059,66 @@ def _binding_id(task_id, step_id: str, kind: str, key: str):
     return _uuid.uuid5(task_id, f"input:{step_id}:{kind}:{key}")
 
 
-def _rebuild_criterion(check, name_to_artifact, step_id: str, output_aliases) -> NumericValueCriterion:
-    """Rebuild one reviewed numeric criterion from the goal's exact input bytes.
+def _normalize_text(value: str) -> str:
+    """Lower-case word form of a request, for the bindings drawn from it."""
+
+    return "".join(char if char.isalnum() else " " for char in value).lower()
+
+
+def _admitted_request_text(catalog) -> str | None:
+    """The request text this run's admission landed, from the stage receipt.
+
+    ``None`` when the stage cannot name it: a catalog without its admitted
+    message text cannot bind a goal or a criterion to the request the user
+    approved, so the caller abstains instead of guessing one.
+    """
+
+    if catalog is None:
+        return None
+    texts = [item.text for item in catalog.message_refs if item.text]
+    return " ".join(texts) if texts else None
+
+
+def _requested_operations(text: str) -> frozenset[str]:
+    """The numeric operations the admitted request named, in its own words."""
+
+    tokens = _normalize_text(text).split()
+    found: set[str] = set()
+    for token in tokens:
+        if token in ("mean", "average"):
+            found.add("mean")
+        elif token in ("sum", "total"):
+            found.add("sum")
+        elif token in ("min", "minimum", "lowest", "smallest"):
+            found.add("min")
+        elif token in ("max", "maximum", "highest", "largest"):
+            found.add("max")
+        elif token in ("count", "many"):
+            found.add("count")
+    return frozenset(found)
+
+
+def _rebuild_criterion(
+    check,
+    resolved_names: dict[str, EvidenceRef],
+    step_id: str,
+    output_aliases,
+    *,
+    request_text: str,
+    request_tokens: tuple[str, ...],
+    requested_operations: frozenset[str],
+) -> NumericValueCriterion:
+    """Rebuild one reviewed numeric criterion from the admitted request and bytes.
 
     The model may name the CSV input, column, operation and JSON path; the
     server supplies the artifact identity, the expected digest and the
     resolved output selector, and refuses any model-selected literal target on
     a CSV-derived criterion - the expectation comes from the admitted bytes.
+    The operation and the column are additionally bound to the admitted
+    request: a draft that answers a different question than the one the user
+    approved is refused here, so "correct" never means whatever the model
+    chose. When the request names no such operation, the binding cannot be
+    established and the stage abstains.
     """
     if not isinstance(check, dict) or not set(check) <= _DRAFT_CHECK_KEYS:
         raise ProviderError(
@@ -1030,15 +1141,44 @@ def _rebuild_criterion(check, name_to_artifact, step_id: str, output_aliases) ->
     json_path = check.get("json_path")
     output_alias = check.get("output_alias")
     required = check.get("required", True)
-    if not isinstance(criterion_id, str) or not isinstance(csv_input, str) or csv_input not in name_to_artifact:
+    if not isinstance(criterion_id, str) or not isinstance(csv_input, str) or csv_input not in resolved_names:
         raise ProviderError("invalid_response", safe_message="A reviewed check names an un-admitted CSV input.")
-    if not isinstance(csv_column, str) or csv_operation not in ("count", "sum", "mean", "min", "max"):
+    if not isinstance(csv_column, str) or not csv_column:
+        raise ProviderError("invalid_response", safe_message="A reviewed check names no CSV column.")
+    if not isinstance(csv_operation, str) or csv_operation not in (
+        "count",
+        "sum",
+        "mean",
+        "min",
+        "max",
+    ):
         raise ProviderError("invalid_response", safe_message="A reviewed check declares an unreviewed numeric operation.")
+    # The operation is the request's, not the model's: a request for a mean
+    # cannot be answered by a max, and a request that never named one cannot
+    # be bound at all.
+    if csv_operation not in requested_operations or len(requested_operations) != 1:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=(
+                "The reviewed check asks a numeric question the admitted request "
+                "did not ask, or one the request leaves ambiguous."
+            ),
+        )
+    # The column is one the request named, so the check measures the axis the
+    # user approved rather than any column the model happened to pick.
+    if _normalize_text(csv_column) not in request_tokens:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=(
+                "The reviewed check measures a column the admitted request never "
+                "named."
+            ),
+        )
     if not isinstance(json_path, list) or not json_path or any(not isinstance(k, str) for k in json_path):
         raise ProviderError("invalid_response", safe_message="A reviewed check declares a malformed JSON path.")
     if not isinstance(output_alias, str) or output_alias not in output_aliases:
         raise ProviderError("invalid_response", safe_message="A reviewed check names an undeclared output alias.")
-    artifact = name_to_artifact[csv_input]
+    artifact = resolved_names[csv_input]
     try:
         return NumericValueCriterion(
             criterion_id=criterion_id,

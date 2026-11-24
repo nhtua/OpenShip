@@ -365,6 +365,14 @@ def _lane(
             current_revision=1,
             status="planned",
             digest=plan_digest,
+            # The durable verdict ledger: a dependent's criterion may read the
+            # producer's published bytes only once the producer carries a
+            # current passing verdict at this plan revision.
+            verified_steps_json=(
+                json.dumps(["fetch"])
+                if not skip_dependency and not fail_dependency
+                else "[]"
+            ),
         )
         db.add(task)
         db.flush()
