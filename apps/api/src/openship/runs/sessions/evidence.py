@@ -211,8 +211,16 @@ def build_stage_catalog(
         output_ids = json.loads(operation.output_artifact_ids or "[]")
         if not output_ids:
             continue
+        # ``inspected`` means the bytes are really there and still prove the
+        # row's identity: the maintained reader rehashes what the store hands
+        # back, so a ready row whose bytes were swapped in, truncated or lost
+        # stays ``metadata`` - a later stage never cites bytes it cannot read.
+        from ..tasks.verification import _stored_bytes
+
         readable = all(
-            (row := db.get(Artifact, UUID(item))) is not None and row.status == "ready"
+            (row := db.get(Artifact, UUID(item))) is not None
+            and row.status == "ready"
+            and _stored_bytes(row) is not None
             for item in output_ids
         )
         result_refs.append(

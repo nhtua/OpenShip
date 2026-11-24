@@ -942,6 +942,45 @@ def test_manual_outcome_is_imported_once_under_owner():
         db.commit()
 
 
+def _task_pinned_snapshot(profile, **settings_overrides):
+    """The snapshot the real admission door freezes, for the pinned units.
+
+    ``service._resolve_task_selection`` pins the declared profile with the
+    deployment's task ceilings as defaults, lowered only by the caps the
+    profile actually declared - so the profile's own attempt cap is an
+    authority the admission check reads. The pinned-episode units resolve
+    their snapshot through the same arithmetic.
+    """
+    import json
+
+    from src.openship.config import Settings
+    from src.openship.providers.contracts import RunLimits
+    from src.openship.providers.registry import load_profiles
+    from src.openship.runs.tasks.contracts import TaskLimits
+
+    deployment = Settings(
+        _env_file=None,
+        model_profiles_json=json.dumps([profile]),
+        model_default_profile_id=profile["id"],
+        **settings_overrides,
+    )
+    ceilings = TaskLimits()
+    return load_profiles(deployment).resolve_task(
+        None,
+        (),
+        task_limits=RunLimits(
+            max_attempts=min(
+                ceilings.max_generation_attempts, deployment.agentic_max_generation_attempts
+            ),
+            max_output_tokens=min(
+                ceilings.max_output_tokens_per_request, deployment.model_max_tokens
+            ),
+            run_timeout_seconds=deployment.workflow_run_timeout_seconds,
+            max_context_bytes=deployment.model_max_context_bytes,
+        ),
+    )
+
+
 def test_pinned_episode_refuses_ceilings_the_profile_snapshot_cannot_admit(monkeypatch):
     """A lower-profile snapshot refuses the pinned ceilings instead of lowering.
 
@@ -952,8 +991,6 @@ def test_pinned_episode_refuses_ceilings_the_profile_snapshot_cannot_admit(monke
     """
     import json
 
-    from src.openship.config import Settings
-    from src.openship.providers.registry import load_profiles
     from src.openship.runs import service
     from src.openship.runs.inbox.models import ConversationInboxEntry
     from src.openship.runs.sessions.admission import (
@@ -971,13 +1008,85 @@ def test_pinned_episode_refuses_ceilings_the_profile_snapshot_cannot_admit(monke
         "max_output_tokens": 2_000,
         "run_timeout_seconds": 1_800,
     }
-    selected_model = load_profiles(
-        Settings(
-            _env_file=None,
-            model_profiles_json=json.dumps([profile]),
-            model_default_profile_id="admission_low",
+    selected_model = _task_pinned_snapshot(profile)
+    monkeypatch.setattr(service, "_resolve_task_selection", lambda *_args: selected_model)
+
+    with TestSessionLocal() as db:
+        user, _, conversation, prior_run, _, _session = _v6_identity(db)
+        prior_run.status = "completed"
+        message = Message(
+            conversation_id=conversation.id, role="user", content="Pinned episode."
         )
-    ).pin_selection(None)
+        db.add(message)
+        db.flush()
+        db.add(
+            ConversationInboxEntry(
+                conversation_id=conversation.id,
+                message_id=message.id,
+                client_request_id=f"pinned-{uuid.uuid4()}",
+                request_digest="b" * 64,
+                sequence=1,
+                disposition="queued",
+                status="queued",
+                request_json=json.dumps(
+                    {
+                        "enable_tools": True,
+                        "agent_mode": "auto",
+                        "artifact_ids": [],
+                        "connector_selections": {},
+                        "scenario": "pinned-episode",
+                    }
+                ),
+            )
+        )
+        db.commit()
+
+        with pytest.raises(SessionAdmissionError):
+            admit_session_input(
+                db,
+                user_id=user.id,
+                conversation_id=conversation.id,
+                message_id=message.id,
+                through_sequence=1,
+            )
+        assert (
+            db.query(ConversationInboxEntry)
+            .filter_by(message_id=message.id)
+            .one()
+            .status
+            == "queued"
+        ), "the refused pinned episode lands no Run"
+
+
+def test_pinned_episode_refuses_attempts_the_profile_snapshot_cannot_admit(monkeypatch):
+    """A profile whose attempt cap is lower refuses the pinned episode.
+
+    The maintained lowering door narrows task attempts against the resolved
+    profile's own cap (:func:`task_ceilings` caps by
+    ``profile_limits.max_attempts``), so the profile IS an attempts authority:
+    a profile that cannot admit the pinned generation-attempt ceiling is
+    refused outright - the pinned episode is never quietly lowered to the
+    profile's cap, and no Run or snapshot lands.
+    """
+    import json
+
+    from src.openship.runs import service
+    from src.openship.runs.inbox.models import ConversationInboxEntry
+    from src.openship.runs.sessions.admission import (
+        SessionAdmissionError,
+        admit_session_input,
+    )
+    from tests.conftest import TestSessionLocal, profile_spec
+
+    profile = profile_spec("admission_low_attempts")
+    profile["capabilities"]["tool_calls"] = True
+    profile["limits"] = {
+        # The snapshot cannot admit the pinned generation-attempt ceiling.
+        "max_attempts": 2,
+        "max_output_tokens": 4_000,
+        "run_timeout_seconds": 1_800,
+    }
+    selected_model = _task_pinned_snapshot(profile)
     monkeypatch.setattr(service, "_resolve_task_selection", lambda *_args: selected_model)
 
     with TestSessionLocal() as db:
@@ -1039,8 +1148,6 @@ def test_pinned_episode_refuses_ceilings_the_operator_authority_cannot_admit(
     """
     import json
 
-    from src.openship.config import Settings
-    from src.openship.providers.registry import load_profiles
     from src.openship.runs import service
     from src.openship.runs.inbox.models import ConversationInboxEntry
     from src.openship.runs.sessions.admission import (
@@ -1056,16 +1163,9 @@ def test_pinned_episode_refuses_ceilings_the_operator_authority_cannot_admit(
         "max_output_tokens": 4_000,
         "run_timeout_seconds": 1_800,
     }
-    selected_model = load_profiles(
-        Settings(
-            _env_file=None,
-            model_profiles_json=json.dumps([profile]),
-            model_default_profile_id="admission_low_operator",
-            # The operator's run timeout is below the pinned deadline: the
-            # pinned ceiling exceeds an authority that bounds it.
-            workflow_run_timeout_seconds=900,
-        )
-    ).pin_selection(None)
+    selected_model = _task_pinned_snapshot(
+        profile, workflow_run_timeout_seconds=900
+    )
     monkeypatch.setattr(service, "_resolve_task_selection", lambda *_args: selected_model)
 
     with TestSessionLocal() as db:
@@ -1124,8 +1224,6 @@ def test_pinned_episode_is_admitted_before_claim_without_run_rewrite(monkeypatch
     """
     import json
 
-    from src.openship.config import Settings
-    from src.openship.providers.registry import load_profiles
     from src.openship.runs import service
     from src.openship.runs.inbox.models import ConversationInboxEntry
     from src.openship.runs.sessions.admission import admit_session_input
@@ -1140,13 +1238,7 @@ def test_pinned_episode_is_admitted_before_claim_without_run_rewrite(monkeypatch
         "max_output_tokens": 4_000,
         "run_timeout_seconds": 1_800,
     }
-    selected_model = load_profiles(
-        Settings(
-            _env_file=None,
-            model_profiles_json=json.dumps([profile]),
-            model_default_profile_id="admission_pinned",
-        )
-    ).pin_selection(None)
+    selected_model = _task_pinned_snapshot(profile)
     monkeypatch.setattr(service, "_resolve_task_selection", lambda *_args: selected_model)
 
     with TestSessionLocal() as db:

@@ -1292,12 +1292,15 @@ def test_real_planner_to_verified_end_without_seeded_rows(
 
     from src.openship.artifacts.models import Artifact
     from src.openship.execution.models import ToolOperation
+    from src.openship.runs.models import Run
+    from src.openship.runs.queue import Claim
     from src.openship.runs.tasks.models import (
         TaskPlanRecord,
         TaskRecord,
         TaskStepAttempt,
     )
     from src.openship.runs.tasks.v6_contracts import TaskPlanV2
+    from src.openship.runs.tasks.v6_verification import verify_step_v6
 
     wages = "city,wage\nAlder,10\nBirch,20\nCedar,30\nDogwood,40\nElm,50\nFir,60\n"
     journey = _lane(
@@ -1407,11 +1410,35 @@ def test_real_planner_to_verified_end_without_seeded_rows(
     assert "verified" in assistant.content and "compute" in assistant.content
     assert journey.live_factory_calls == []
 
-    # The product-created verdict row: the attempt the product wrote carries
-    # the operation it ran, and the durable verified state names the step the
-    # passing verdict advanced - nothing here was seeded.
+    # The product-created verdict: the attempt the product wrote carries the
+    # operation it ran, and the maintained verifier door re-derives the
+    # report over the durable rows the product landed - its identity is the
+    # task, step and plan revision the product ran, and its verdict is the
+    # passing status the finish advanced on. Nothing here was seeded.
     assert str(attempt.operation_id) == str(operation.id)
     assert json.loads(task.verified_steps_json) == [step.id for step in plan.steps]
+    with TestSessionLocal() as db:
+        run_row = db.get(Run, task.run_id)
+        verdict = verify_step_v6(
+            db,
+            claim=Claim(
+                run_id=run_row.id,
+                fence=run_row.fence,
+                lease_until=datetime.now(UTC) + timedelta(minutes=5),
+                worker_id="v6-plan-worker",
+                user_id=task.initiator_id,
+            ),
+            task_id=task.id,
+            step_id="compute",
+        )
+    assert verdict.task_id == task.id
+    assert verdict.step_id == "compute"
+    assert verdict.plan_revision == row.revision
+    assert verdict.status == "passed"
+    assert verdict.outcomes and all(
+        outcome.status == "passed" for outcome in verdict.outcomes
+    )
+    assert published.id in verdict.evidence_refs
     # The graph's OWN verified END, read from the final checkpoint: the turn
     # stopped at the verified finish the product reached, not a scripted line.
     checkpoint = journey.saver.get_tuple(

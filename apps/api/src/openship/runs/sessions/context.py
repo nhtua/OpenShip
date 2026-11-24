@@ -109,6 +109,11 @@ def build_stage_context(
                     "the replayed stage input receipt does not match this admission."
                 ),
             )
+        # The replay answers with the COMMITTED snapshot itself, not a fresh
+        # derivation that happens to agree: the planning stage plans over
+        # exactly the admission the interpretation stage saw, and the digests
+        # above are what license reusing it.
+        return replayed
     request = build_session_context(
         state,
         execution=runtime.execution,

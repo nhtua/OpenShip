@@ -961,6 +961,7 @@ def validate_plan_draft(
             raise ProviderError("invalid_response", safe_message="A plan step declares malformed input names.")
 
         input_bindings: list[PlannedInput] = []
+        declared_selectors: list[tuple[str, str]] = []
         # Resolved once per name so a criterion names the same admitted identity
         # the step's input binding does - a forged name never reaches storage.
         resolved_names: dict[str, EvidenceRef] = {}
@@ -992,6 +993,7 @@ def validate_plan_draft(
                     "invalid_response",
                     safe_message="A step_output selector must name an earlier producer step.",
                 )
+            declared_selectors.append((producer, alias))
             input_bindings.append(
                 PlannedInput(
                     binding_id=_binding_id(task_id, step_id, "step_output", f"{producer}:{alias}"),
@@ -1020,6 +1022,8 @@ def validate_plan_draft(
                     step_id,
                     output_aliases,
                     request_binding=request_binding,
+                    capability=capability,
+                    input_selectors=tuple(declared_selectors),
                 )
             )
 
@@ -1081,14 +1085,30 @@ def _admitted_request_text(catalog) -> str | None:
     return " ".join(texts) if texts else None
 
 
-def _requested_operations(text: str) -> frozenset[str]:
-    """The numeric operations the admitted request named, in its own words."""
+def _requested_operations(text: str) -> tuple[frozenset[str], frozenset[str]]:
+    """The (affirmative, negated) numeric operations the request named.
 
-    return frozenset(
-        item
-        for item in (_operation_of_token(token) for token in _normalize_text(text).split())
-        if item is not None
-    )
+    Token presence alone ignored HOW the request framed the word: "do not
+    compute the mean wage" never asked for the mean - a negation marker
+    beside an operation word contradicts it, and a contradictory request
+    binds nothing. The affirmative set excludes every negated operation,
+    so "the mean wage, not the sum" still asks exactly one question while
+    "do not compute the mean wage" asks none.
+    """
+
+    tokens = _normalize_text(text).split()
+    named: set[str] = set()
+    negated: set[str] = set()
+    for index, token in enumerate(tokens):
+        operation = _operation_of_token(token)
+        if operation is None:
+            continue
+        window = tokens[max(0, index - 3) : index]
+        if any(marker in window for marker in _NEGATION_MARKERS):
+            negated.add(operation)
+        else:
+            named.add(operation)
+    return frozenset(named - negated), frozenset(negated)
 
 
 _OPERATION_WORDS: dict[str, frozenset[str]] = {
@@ -1109,8 +1129,13 @@ def _operation_of_token(token: str) -> str | None:
     return None
 
 
-def _request_binding(request_text: str, request_words: str) -> tuple[str, str, str] | None:
-    """The (operation, column, output) the admitted request named, or ``None``.
+#: Words that contradict an operation named right after them: the request
+#: asked the OPPOSITE of that operation, so the operation binds nothing.
+_NEGATION_MARKERS = frozenset({"not", "no", "never", "cannot", "without", "neither"})
+
+
+def _request_binding(request_text: str, request_words: str) -> tuple[str, str, str, str] | None:
+    """The (operation, column, output, key) the admitted request named, or ``None``.
 
     Token presence alone never established WHICH column the requested
     operation applies to: a request may name several columns and the model
@@ -1119,34 +1144,44 @@ def _request_binding(request_text: str, request_words: str) -> tuple[str, str, s
     other - and binds the criterion to exactly that pair. A request whose
     phrase names two candidate columns leaves the binding ambiguous and
     answers ``None``: the stage abstains rather than choosing for the user.
-    The output is the one file the request asked to write, and the value's
-    path inside it is the operation's own name - both derived here, never
-    selected by the model.
+    A negation marker beside an operation word contradicts the request, so
+    "do not compute the mean wage" binds nothing. The output is the one file
+    the request asked to write, and the value's path inside it is the request's
+    OWN word for the operation - "average wage" answers under ``average``, never
+    under a canonical name the door invented - all derived here, never selected
+    by the model.
     """
 
-    operations = _requested_operations(request_words)
-    if len(operations) != 1:
+    affirmative, _negated = _requested_operations(request_words)
+    if len(affirmative) != 1:
         return None
-    operation = next(iter(operations))
+    operation = next(iter(affirmative))
     tokens = request_words.split()
     columns: set[str] = set()
+    keys: set[str] = set()
     for index, token in enumerate(tokens):
         if _operation_of_token(token) != operation:
             continue
+        window = tokens[max(0, index - 3) : index]
+        if any(marker in window for marker in _NEGATION_MARKERS):
+            # This occurrence is contradicted; it governs no column and names
+            # no key.
+            continue
+        keys.add(token)
         for candidate in (
             tokens[index + 1] if index + 1 < len(tokens) else None,
             tokens[index - 1] if index > 0 else None,
         ):
             if candidate is not None and candidate not in _COLUMN_STOPWORDS:
                 columns.add(candidate)
-    if len(columns) != 1:
+    if len(columns) != 1 or len(keys) != 1:
         return None
     outputs = {
         item.group(0) for item in re.finditer(r"[A-Za-z0-9_-]+\.[A-Za-z]{2,}", request_text)
     }
     if len(outputs) != 1:
         return None
-    return (operation, next(iter(columns)), next(iter(outputs)))
+    return (operation, next(iter(columns)), next(iter(outputs)), next(iter(keys)))
 
 
 _COLUMN_STOPWORDS = frozenset(
@@ -1198,7 +1233,9 @@ def _rebuild_criterion(
     step_id: str,
     output_aliases,
     *,
-    request_binding: tuple[str, str, str] | None,
+    request_binding: tuple[str, str, str, str] | None,
+    capability,
+    input_selectors: tuple[tuple[str, str], ...],
 ) -> NumericValueCriterion:
     """Rebuild one reviewed numeric criterion from the admitted request and bytes.
 
@@ -1260,7 +1297,7 @@ def _rebuild_criterion(
                 "one output the criterion can bind to."
             ),
         )
-    bound_operation, bound_column, bound_output = request_binding
+    bound_operation, bound_column, bound_output, bound_key = request_binding
     if csv_operation != bound_operation:
         raise ProviderError(
             "invalid_response",
@@ -1277,17 +1314,15 @@ def _rebuild_criterion(
                 "operation never applied to."
             ),
         )
-    if not isinstance(json_path, list) or tuple(json_path) != (bound_operation,):
+    if not isinstance(json_path, list) or tuple(json_path) != (bound_key,):
         raise ProviderError(
             "invalid_response",
             safe_message=(
-                "The reviewed check names an output path the request's operation "
-                "never named."
+                "The reviewed check names an output path the admitted request "
+                "never named for its answer."
             ),
         )
-    if not isinstance(output_alias, str) or output_alias not in output_aliases:
-        raise ProviderError("invalid_response", safe_message="A reviewed check names an undeclared output alias.")
-    if output_alias != bound_output:
+    if not isinstance(output_alias, str) or output_alias != bound_output:
         raise ProviderError(
             "invalid_response",
             safe_message=(
@@ -1295,6 +1330,26 @@ def _rebuild_criterion(
                 "never asked to write."
             ),
         )
+    if capability is None:
+        # A result-only step publishes nothing of its own: its criterion can
+        # only cite a DECLARED verified input - exactly one of the step's
+        # selectors must name the output the request asked for, so the
+        # evidence is the producer's published alias, never an output this
+        # step would invent.
+        producers = [producer for producer, alias in input_selectors if alias == output_alias]
+        if output_alias in output_aliases or len(producers) != 1:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=(
+                    "A result-only step's check cites no single declared input "
+                    "output the request named."
+                ),
+            )
+        evidence_step_id = producers[0]
+    else:
+        if output_alias not in output_aliases:
+            raise ProviderError("invalid_response", safe_message="A reviewed check names an undeclared output alias.")
+        evidence_step_id = step_id
     artifact = resolved_names[csv_input]
     try:
         return NumericValueCriterion(
@@ -1304,7 +1359,7 @@ def _rebuild_criterion(
             evidence_bindings=(
                 EvidenceBinding(
                     kind="step_output",
-                    selector=StepOutputRef(step_id=step_id, alias=output_alias),
+                    selector=StepOutputRef(step_id=evidence_step_id, alias=output_alias),
                 ),
                 EvidenceBinding(
                     kind="artifact",

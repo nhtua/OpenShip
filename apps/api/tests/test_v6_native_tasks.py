@@ -157,6 +157,82 @@ def test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid(
     assert result.availability == "inspected"
 
 
+def test_tampered_result_bytes_never_reach_a_later_stage(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """``inspected`` means the bytes are really there and still prove identity.
+
+    The catalog names a committed result as evidence a later stage may reuse.
+    A ready row whose stored bytes were swapped in after publication must NOT
+    stay inspected: the maintained reader rehashes what the store hands back,
+    so the receipt downgrades to ``metadata`` - a later stage never cites
+    bytes it cannot read back intact.
+    """
+    from src.openship.artifacts.models import Artifact
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.sessions.evidence import build_stage_catalog
+
+    journey = NativeJourney(
+        monkeypatch, client, authorized_client, tmp_path, scenario="native-wages", tools=True
+    )
+    journey.enable_sandbox(outputs={"result.json": b'{"mean": 35.0}'})
+    conversation_id = journey.create_conversation(title="Tamper")
+    journey.upload_csv("wages.csv", WAGES_CSV)
+    journey.set_agent_mode("auto")
+    assert journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    assert journey.drain() == [True]
+
+    with TestSessionLocal() as db:
+        run = (
+            db.query(Run)
+            .filter_by(conversation_id=uuid.UUID(conversation_id))
+            .order_by(Run.id)
+            .first()
+        )
+        assert run is not None
+        session = db.get(ConversationSession, run.session_id)
+        assert session is not None
+        execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
+        operation = (
+            db.query(ToolOperation)
+            .filter_by(run_id=run.id)
+            .filter(ToolOperation.status == "succeeded")
+            .one()
+        )
+        published = (
+            db.query(Artifact)
+            .filter(
+                Artifact.originating_operation_id == operation.id,
+                Artifact.display_name == "result.json",
+            )
+            .one()
+        )
+        clean = build_stage_catalog(
+            db,
+            session_id=session.id,
+            run_id=run.id,
+            execution=execution,
+        )
+    assert len(clean.result_refs) == 1
+    assert clean.result_refs[0].availability == "inspected"
+
+    # Swap the stored bytes after publication: the row still says ready, but
+    # what the store hands back no longer proves the row's identity.
+    stored = journey.store.root / published.relative_storage_key
+    stored.write_bytes(b"tampered after publication")
+    with TestSessionLocal() as db:
+        tampered = build_stage_catalog(
+            db,
+            session_id=session.id,
+            run_id=run.id,
+            execution=execution,
+        )
+    assert len(tampered.result_refs) == 1
+    assert tampered.result_refs[0].availability == "metadata", (
+        "a ready row whose bytes no longer match its digest stays metadata"
+    )
+
+
 def test_replayed_receipt_refuses_a_reference_the_ledger_never_committed(
     client, authorized_client, monkeypatch, tmp_path
 ):
@@ -215,3 +291,136 @@ def test_replayed_receipt_refuses_a_reference_the_ledger_never_committed(
                 input_ref="0" * 64,
             )
         assert refused.value.code == "configuration_error"
+
+
+def test_replayed_stage_context_answers_with_the_committed_receipt(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """Replay returns the COMMITTED snapshot, and drift is refused before reuse.
+
+    The interpretation stage committed one input receipt for this turn.
+    Replayed with no drift, the door answers with exactly that committed
+    snapshot - the same catalog and input digests the ledger stored, not a
+    second derivation. Then a new message lands on the same run: a fresh
+    derivation would name two admitted messages, so the committed receipt
+    no longer matches this admission and the door refuses it - the digests
+    are checked before any reuse, and a drifted receipt never reaches a
+    model call.
+    """
+    from src.openship.chat.models import Message
+    from src.openship.providers.contracts import ChatMessage, RunModelConfig
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.sessions.context import build_stage_context
+    from src.openship.runs.sessions.models import SessionEntry, SessionStageRecord
+    from src.openship.runs.sessions.runtime import SessionRuntime
+    from src.openship.runs.sessions.stages import load_stage_input
+    from src.openship.runs.sessions.state import (
+        ConversationEntry,
+        ConversationState,
+        EntryProvenance,
+    )
+
+    journey = NativeJourney(
+        monkeypatch, client, authorized_client, tmp_path, scenario="ordinary-two-turns", tools=True
+    )
+    conversation_id = journey.create_conversation(title="Replay")
+    journey.upload_csv("wages.csv", WAGES_CSV)
+    assert journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    assert journey.drain() == [True]
+
+    with TestSessionLocal() as db:
+        run = (
+            db.query(Run)
+            .filter_by(conversation_id=uuid.UUID(conversation_id))
+            .order_by(Run.id)
+            .first()
+        )
+        assert run is not None
+        execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
+        stage_rows = db.query(SessionStageRecord).filter_by(session_id=run.session_id).all()
+        refs = []
+        for row in stage_rows:
+            try:
+                if load_stage_input(db, ref=row.stage_key) is not None:
+                    refs.append(row.stage_key)
+            except ValueError:
+                continue
+        assert len(refs) == 1, "exactly one committed input receipt for this turn"
+        message = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == uuid.UUID(conversation_id),
+                Message.run_id == run.id,
+                Message.role == "user",
+            )
+            .one()
+        )
+        current = (
+            db.query(SessionEntry)
+            .filter(
+                SessionEntry.session_id == run.session_id,
+                SessionEntry.stable_id == f"input:{message.id}",
+            )
+            .one()
+        )
+        # The state interpretation was shown: the admitted entry and frontier,
+        # so the replayed receipt's digests are checked against the same
+        # admission the committed snapshot came from.
+        state = ConversationState(
+            session_id=run.session_id,
+            conversation_id=uuid.UUID(conversation_id),
+            project_id=run.project_id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            entries=(
+                ConversationEntry(
+                    id=current.id,
+                    sequence=current.sequence,
+                    provenance=EntryProvenance(
+                        kind="message",
+                        record_id=message.id,
+                        run_id=run.id,
+                    ),
+                    message=ChatMessage(role="user", content=message.content),
+                ),
+            ),
+            input_frontier=execution.input_frontier,
+        )
+        runtime = SessionRuntime(
+            owner=None,
+            claim=None,
+            execution=execution,
+            model_config=RunModelConfig.model_validate_json(run.model_configuration),
+            session_factory=None,
+            clients=None,
+            run_id=run.id,
+        )
+        committed = load_stage_input(db, ref=refs[0])
+        replayed = build_stage_context(
+            db,
+            state=state,
+            runtime=runtime,
+            purpose="plan",
+            input_ref=refs[0],
+        )
+    assert replayed.catalog.digest == committed.catalog.digest
+    assert replayed.input_digest == committed.input_digest
+    assert replayed.model_binding == committed.model_binding
+
+    # The drift: the admitted record's durable bytes move. A fresh
+    # derivation now names different evidence, so the committed receipt
+    # no longer matches this admission - refused, not reused.
+    with TestSessionLocal() as db:
+        drifted = db.get(Message, message.id)
+        drifted.content = "Drifted after the turn."
+        db.commit()
+    with pytest.raises(ProviderError) as refused, TestSessionLocal() as db:
+        build_stage_context(
+            db,
+            state=state,
+            runtime=runtime,
+            purpose="plan",
+            input_ref=refs[0],
+        )
+    assert refused.value.code == "invalid_request"

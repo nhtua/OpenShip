@@ -493,13 +493,17 @@ def admit_session_input(
                 ("tool_calls", pinned_tool_calls, contract_ceiling.max_tool_calls, None, None),
                 ("model_turns", pinned_turns, contract_ceiling.max_model_turns, None, None),
                 (
-                    # The per-cycle attempt ceiling is the loop door's lowering
-                    # below; the attempts AUTHORITY is the operator's.
+                    # The maintained lowering door below narrows attempts
+                    # against the resolved profile too
+                    # (:func:`task_ceilings` caps by
+                    # ``profile_limits.max_attempts``), so the profile IS an
+                    # attempts authority here: a profile that cannot admit the
+                    # pinned ceiling is refused, never quietly lowered.
                     "generation_attempts",
                     pinned_attempts,
                     contract_ceiling.max_generation_attempts,
                     settings.agentic_max_generation_attempts,
-                    None,
+                    int(profile_limits.max_attempts),
                 ),
                 (
                     "output_per_request",

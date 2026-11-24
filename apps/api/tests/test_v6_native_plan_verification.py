@@ -708,6 +708,69 @@ def test_revision_preserves_history_and_invalidates_only_affected_descendants(mo
         assert {step.id for step in replacement.steps} == {"produce", "consume"}
 
 
+def test_fix_diff_revision_retains_unaffected_producer_output(monkeypatch, tmp_path):
+    """A fix-diff revision keeps a verified producer's output usable downstream.
+
+    Revision 2 rewrites only the step being checked: the producer's own
+    definition is byte-identical and the plan-level goal, summary and
+    constraints never moved, so the durable writer keeps the producer's
+    verdict and its verified output current. The maintained verifier then
+    resolves the producer's published alias across the revision - the
+    attempt is older, but the step it covers is unaffected - and the
+    dependent's criterion passes over the retained bytes.
+    """
+    lane = _lane(monkeypatch, tmp_path, producer_status="succeeded")
+    first = lane["plan"]
+    replacement = TaskPlanV2(
+        schema_version=2,
+        task_id=lane["task_id"],
+        revision=2,
+        goal=first.goal,
+        summary=first.summary,
+        constraints=first.constraints,
+        steps=(
+            first.steps[0],
+            TaskStepV2(
+                id="consume",
+                title="Check the published mean (revised wording)",
+                dependencies=("produce",),
+                input_bindings=first.steps[1].input_bindings,
+                completion_criteria=first.steps[1].completion_criteria,
+            ),
+        ),
+    )
+    context = TaskExecutionContext.from_admitted(
+        run_id=lane["run_id"],
+        execution=_execution_for(lane),
+        task_id=lane["task_id"],
+        plan_revision=1,
+        plan_digest=lane["digest"],
+    )
+    with TestSessionLocal() as db:
+        save_plan(
+            db,
+            lane["claim"],
+            replacement,
+            expected_revision=1,
+            context=context,
+        )
+        db.commit()
+        task = db.get(TaskRecord, lane["task_id"])
+        assert task.current_revision == 2
+        assert "produce" in json.loads(
+            task.verified_steps_json
+        ), "the unaffected producer's verdict stays current"
+        report = verify_step_v6(
+            db, claim=lane["claim"], task_id=lane["task_id"], step_id="consume"
+        )
+    assert report.plan_revision == 2
+    assert report.status == "passed"
+    assert report.outcomes and all(
+        outcome.status == "passed" for outcome in report.outcomes
+    )
+    assert lane["published_id"] in report.evidence_refs
+
+
 def test_model_selected_target_cannot_change_requested_goal(monkeypatch, tmp_path):
     """A target contradicting the goal's exact input bytes is refused."""
     lane = _lane(monkeypatch, tmp_path)

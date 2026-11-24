@@ -91,6 +91,7 @@ def _snapshot(
     conversation_id,
     user_id,
     selected_artifacts=(),
+    max_model_turns=16,
 ):
     """One synthetic admitted snapshot for the validator unit doors."""
     catalog = runtime_catalog()
@@ -122,7 +123,7 @@ def _snapshot(
         episode_limits=ConversationEpisodeLimits(
             max_plan_steps=8,
             max_tool_calls=16,
-            max_model_turns=16,
+            max_model_turns=max_model_turns,
             max_generation_attempts=16,
             max_output_tokens=48_000,
         ),
@@ -184,7 +185,15 @@ def _compute_step(**overrides):
     return step
 
 
-def _lane(monkeypatch, tmp_path, *, with_upload=True, second_upload=False, content=_GOAL):
+def _lane(
+    monkeypatch,
+    tmp_path,
+    *,
+    with_upload=True,
+    second_upload=False,
+    content=_GOAL,
+    max_model_turns=16,
+):
     """Seed one v6 lane the maintained doors admit; nothing task-shaped is seeded.
 
     ``content`` is the admitted request the inbox landed - the words the user
@@ -313,6 +322,7 @@ def _lane(monkeypatch, tmp_path, *, with_upload=True, second_upload=False, conte
             conversation_id=conversation.id,
             user_id=user.id,
             selected_artifacts=tuple(selected),
+            max_model_turns=max_model_turns,
         )
         run.execution_configuration = execution.model_dump_json()
         session.owner_run_id = run.id
@@ -462,20 +472,21 @@ def test_output_alias_requires_no_future_uuid(monkeypatch, tmp_path):
     assert plan.steps[0].output_aliases == ("result.json",)
 
 
-def test_approval_execution_and_verifier_identities_are_their_own(
-    monkeypatch, tmp_path
-):
-    """Each stage names ITS identity - none of them is the task row's digest.
+def test_approval_digest_matches_execution(monkeypatch, tmp_path):
+    """Approval, execution and verification each name THEIR own identity.
 
     The approval identity is the durable decision request the maintained
-    minting door opens: its ``expected_digest`` names the canonical request
-    payload the decision command must re-state. The execution identity is the
-    admitted context's ``plan_digest`` - the canonical plan bytes' own. The
-    verifier's is the stored plan row's digest, and reading the plan back
-    through the maintained reader answers the validated document. The task
-    row's digest is none of these: pinning it as the approval digest would
+    minting door opens for the task: its ``expected_digest`` is the canonical
+    request payload the decision command must re-state - never the task row's
+    digest. The execution identity is what the execution path actually reads:
+    the maintained current-context door resolves the admitted context whose
+    ``plan_digest`` is the stored canonical bytes' own. The verifier's is the
+    stored plan row's digest, and the maintained reader answers the validated
+    document. Pinning the task row's digest as the approval identity would
     label a task-wide tally as the document the later stages check.
     """
+    from src.openship.runs.tasks.task_context import current_task_context
+
     lane = _lane(monkeypatch, tmp_path)
     task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
     plan = validate_plan_draft(
@@ -497,6 +508,8 @@ def test_approval_execution_and_verifier_identities_are_their_own(
         projection = save_plan(db, lane["claim"], plan, expected_revision=0, context=context)
         db.commit()
         task = db.get(TaskRecord, task_id)
+        # The real approval path: the maintained minting door opens the task's
+        # one durable request, and the row carries its identity.
         approval = prepare_continuation_request(
             db,
             task_id=task_id,
@@ -507,20 +520,16 @@ def test_approval_execution_and_verifier_identities_are_their_own(
         approval_row = db.query(TaskDecisionRecord).filter_by(
             task_id=task_id, state="open"
         ).one()
+        # The real execution path reads its identity through the maintained
+        # current-context door - the same call the execution node makes.
+        executed = current_task_context(db, run_id=lane["run_id"])
         row = db.query(TaskPlanRecord).filter_by(task_id=task_id, revision=1).one()
-        execution_context = TaskExecutionContext.from_admitted(
-            run_id=lane["run_id"],
-            execution=lane["execution"],
-            task_id=task_id,
-            plan_revision=1,
-            plan_digest=digest,
-        )
-        read_back = read_plan(db, context=execution_context)
+        # The real verification path: the maintained reader answers the plan
+        # the stored row's digest names.
+        read_back = read_plan(db, context=executed)
     assert approval_row.expected_digest == approval.expected_digest
-    # The mislabel this case retires: the task row's digest is NOT the
-    # approval identity the decision command binds on.
     assert approval_row.expected_digest != task.digest
-    assert execution_context.plan_digest == digest
+    assert executed.plan_digest == digest
     assert row.digest == digest
     assert read_back == plan
     assert projection is not None
@@ -761,6 +770,124 @@ def test_plan_draft_refuses_a_model_selected_output_path(monkeypatch, tmp_path):
     assert refused.value.code == "invalid_response"
 
 
+def test_plan_draft_abstains_when_the_request_negates_the_operation(monkeypatch, tmp_path):
+    """A contradicted request binds nothing: "do not compute the mean wage".
+
+    Adjacency alone bound that phrase to mean/wage before: the negation
+    marker beside the operation word contradicts it, so the request asked
+    NO numeric question and the stage abstains rather than planning the
+    opposite of what the user approved.
+    """
+    request = "Do not compute the mean wage and write result.json"
+    lane = _lane(monkeypatch, tmp_path, content=request)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    draft = _draft(goal=request, steps=[_compute_step()])
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=_stage_catalog(lane),
+        )
+    assert refused.value.code == "invalid_response"
+
+
+def test_plan_draft_binds_the_key_the_request_itself_named(monkeypatch, tmp_path):
+    """The answer's JSON key is the request's own word, not the door's name.
+
+    "Average wage" answers under ``average``: the old door assumed the key
+    was the canonical operation name, so a request phrased with a synonym
+    could only be answered under a key the request never used. The draft
+    naming the canonical name is refused; the draft naming the request's
+    word validates.
+    """
+    request = "Compute the average wage and write result.json"
+    lane = _lane(monkeypatch, tmp_path, content=request)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+    for path, refused_ok in ((["mean"], True), (["average"], False)):
+        draft = _draft(
+            goal=request,
+            steps=[_compute_step(reviewed_check={"json_path": path})],
+        )
+        if refused_ok:
+            with pytest.raises(ProviderError) as refused:
+                validate_plan_draft(
+                    draft,
+                    task_id=task_id,
+                    revision=1,
+                    execution=lane["execution"],
+                    catalog=catalog,
+                )
+            assert refused.value.code == "invalid_response"
+        else:
+            plan = validate_plan_draft(
+                draft,
+                task_id=task_id,
+                revision=1,
+                execution=lane["execution"],
+                catalog=catalog,
+            )
+            assert plan.steps[0].completion_criteria[0].json_path == ("average",)
+
+
+def test_plan_draft_result_only_step_cites_declared_input(monkeypatch, tmp_path):
+    """A result-only step's check binds to a DECLARED input, never its own output.
+
+    A step with no capability publishes nothing of its own, so a criterion
+    aimed at the step's own output could never resolve: the draft's check
+    must cite one of the step's declared producer selectors, and the built
+    criterion's step_output binding names the PRODUCER's step - the durable
+    verifier then resolves exactly that declared, verified input.
+    """
+    produce = {
+        "id": "produce",
+        "title": "Publish result.json",
+        "capability": "python_execute",
+        "input_names": ["wages.csv"],
+        "output_aliases": ["result.json"],
+        "reviewed_checks": [],
+    }
+    consume = {
+        "id": "consume",
+        "title": "Check the published mean from its declared input",
+        "dependencies": ["produce"],
+        "input_names": ["wages.csv"],
+        "input_selectors": [{"step_id": "produce", "alias": "result.json"}],
+        "output_aliases": [],
+        "reviewed_checks": [
+            {
+                "criterion_id": "mean-wage",
+                "kind": "numeric_value",
+                "required": True,
+                "csv_input": "wages.csv",
+                "csv_column": "wage",
+                "csv_operation": "mean",
+                "json_path": ["mean"],
+                "output_alias": "result.json",
+            }
+        ],
+    }
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    plan = validate_plan_draft(
+        _draft(steps=[produce, consume]),
+        task_id=task_id,
+        revision=1,
+        execution=lane["execution"],
+        catalog=_stage_catalog(lane),
+    )
+    step = plan.steps[1]
+    assert step.capability is None, "the result-only step declares no capability"
+    assert step.input_bindings, "the producer selector landed as a declared input"
+    criterion = step.completion_criteria[0]
+    cited = [b for b in criterion.evidence_bindings if b.kind == "step_output"]
+    assert len(cited) == 1
+    assert cited[0].selector.step_id == "produce"
+    assert cited[0].selector.alias == "result.json"
+
+
 def test_plan_draft_refuses_input_name_never_admitted(monkeypatch, tmp_path):
     """An input name the admitted receipt never carried is refused."""
     lane = _lane(monkeypatch, tmp_path)
@@ -841,21 +968,30 @@ def test_canonical_readers_refuse_a_row_whose_digest_disagrees(monkeypatch, tmp_
 
 
 def test_work_charge_replays_and_exhaustion_refuses(monkeypatch, tmp_path):
-    """The maintained ledger charges once and refuses past its bound.
+    """The EXECUTION node charges once; a real revision re-admits; exhaustion stops.
 
-    The dispatch path charges the model turn and the tool call before the
-    calls they authorize. A replay of the same attempt ordinal re-admits the
-    same reservation key as a replay - never a second tally - and a charge
-    beyond the task's allowance refuses with the exhaustion word, which the
-    execution stage turns into the honest ``budget_exceeded`` stop.
+    Nothing here calls the ledger from the test: the charges happen under the
+    execution node through the maintained doors. The node's model turn pays
+    its step, its turn, a generation attempt and the request's output ceiling.
+    A real revision - revision 2 saved through the writer door - re-runs the
+    stable step: the reservation key is the logical step's, so the replay
+    re-admits the same tally and the ledger does not grow. And once the task
+    allowance is exhausted, the node's own charge refuses and the maintained
+    conversion door on the path turns that into the honest ``budget_exceeded``
+    stop - exhaustion decided on the execution path, not beside it.
     """
+    from src.openship.config import Settings
+    from src.openship.providers.contracts import RunLimits
+    from src.openship.providers.registry import load_profiles
+    from src.openship.runs.nodes.execution import build_nodes
+    from src.openship.runs.sessions.runtime import SessionRuntime
     from src.openship.runs.tasks.allowances import (
-        WorkCharge,
-        charge_dispatch_reservation,
-        settle_dispatch_reservations,
+        TaskWorkReservation,
+        dispatch_reservation_key,
     )
     from src.openship.runs.tasks.state import save_plan
     from src.openship.runs.tasks.task_context import TaskExecutionContext
+    from tests.conftest import profile_spec
 
     lane = _lane(monkeypatch, tmp_path)
     task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
@@ -867,131 +1003,217 @@ def test_work_charge_replays_and_exhaustion_refuses(monkeypatch, tmp_path):
         catalog=_stage_catalog(lane),
     )
     with TestSessionLocal() as db:
-        context = TaskExecutionContext.from_admitted(
-            run_id=lane["run_id"],
-            execution=lane["execution"],
-            task_id=None,
-            plan_revision=0,
-        )
-        save_plan(db, lane["claim"], plan, expected_revision=0, context=context)
-        db.commit()
-
-    # The charge the EXECUTION path makes: the model turn pays its step, its
-    # turn, a generation attempt and the output ceiling the request declared.
-    with TestSessionLocal() as db:
-        first = charge_dispatch_reservation(
+        save_plan(
             db,
-            claim=lane["claim"],
-            task_id=task_id,
-            step_id="compute",
-            attempt_ordinal=1,
-            phase="model_turn",
-            charge=WorkCharge(
-                steps=1,
-                model_turns=1,
-                generation_attempts=1,
-                output_tokens=4_000,
+            lane["claim"],
+            plan,
+            expected_revision=0,
+            context=TaskExecutionContext.from_admitted(
+                run_id=lane["run_id"],
+                execution=lane["execution"],
+                task_id=None,
+                plan_revision=0,
             ),
         )
         db.commit()
-    assert not first.replayed
 
-    with TestSessionLocal() as db:
-        replay = charge_dispatch_reservation(
-            db,
-            claim=lane["claim"],
-            task_id=task_id,
-            step_id="compute",
-            attempt_ordinal=1,
-            phase="model_turn",
-            charge=WorkCharge(
-                steps=1,
-                model_turns=1,
-                generation_attempts=1,
-                output_tokens=4_000,
-            ),
-        )
-        db.commit()
-    assert replay.replayed, "one attempt ordinal re-admits one tally"
+    profile = profile_spec("v6plan-exec")
+    profile["capabilities"]["tool_calls"] = True
+    deployment = Settings(
+        _env_file=None,
+        model_profiles_json=json.dumps([profile]),
+        model_default_profile_id="v6plan-exec",
+    )
+    model_config = load_profiles(deployment).resolve_task(
+        None,
+        (),
+        task_limits=RunLimits(
+            max_attempts=16,
+            max_output_tokens=4_000,
+            run_timeout_seconds=1_800,
+            max_context_bytes=2 * 1024 * 1024,
+        ),
+    )
 
-    # Unique logical-step charging ACROSS revisions: a revision preserves
-    # stable executed step IDs, so replaying the stable step's attempt after
-    # the revision advanced re-admits the same reservation - never a second
-    # tally for the same logical step.
-    with TestSessionLocal() as db:
-        across_revision = charge_dispatch_reservation(
-            db,
-            claim=lane["claim"],
-            task_id=task_id,
-            step_id="compute",
-            attempt_ordinal=1,
-            phase="model_turn",
-            charge=WorkCharge(
-                steps=1,
-                model_turns=1,
-                generation_attempts=1,
-                output_tokens=4_000,
-            ),
-        )
-        db.commit()
-    assert across_revision.replayed, "a revision does not re-charge a stable step"
+    class _ProseClients:
+        calls = 0
 
-    with TestSessionLocal() as db:
-        settle_dispatch_reservations(
-            db,
-            claim=lane["claim"],
-            task_id=task_id,
-            step_id="compute",
-            attempt_ordinal=1,
-        )
-        db.commit()
+        def step_turn(self, _request):
+            self.calls += 1
+            # A prose answer: the step charged its turn but dispatched nothing.
+            return {"text": "no tool call here"}
 
-    with TestSessionLocal() as db:
-        with pytest.raises(ValueError) as blocked:
-            charge_dispatch_reservation(
-                db,
-                claim=lane["claim"],
-                task_id=task_id,
-                step_id="compute",
-                attempt_ordinal=2,
-                phase="tool_call",
-                charge=WorkCharge(tool_calls=65),
+    clients = _ProseClients()
+    runtime = SessionRuntime(
+        owner=None,
+        claim=lane["claim"],
+        execution=lane["execution"],
+        model_config=model_config,
+        session_factory=lambda: TestSessionLocal(),
+        clients=clients,
+        run_id=lane["run_id"],
+    )
+    nodes = build_nodes(runtime_factory=lambda: runtime)
+    state = {
+        "plan": json.loads(plan.model_dump_json()),
+        "task_cursor": {},
+        "entries": [
+            {
+                "id": str(uuid.uuid4()),
+                "sequence": 0,
+                "provenance": {
+                    "kind": "message",
+                    "record_id": str(lane["message_id"]),
+                    "run_id": str(lane["run_id"]),
+                },
+                "message": {"role": "user", "content": _GOAL},
+            }
+        ],
+    }
+
+    stopped = nodes["task_step"](state)
+    assert stopped["cursor"]["stage"] == "not_ready"
+    assert stopped["task_cursor"]["stopped"] == "repair_not_ready"
+    assert clients.calls == 1
+
+    def _reservations():
+        with TestSessionLocal() as db:
+            rows = (
+                db.query(TaskWorkReservation)
+                .filter_by(task_id=task_id, run_id=lane["run_id"])
+                .all()
             )
-        assert "allowance_exhausted" in str(blocked.value)
+        return {row.reservation_key: json.loads(row.charge_json) for row in rows}
 
-    # Exhaustion on the dimensions the execution path now pays: a second
-    # attempt asking beyond the generation-attempt ceiling refuses, and the
-    # maintained conversion door on the execution path turns THAT refusal
-    # into the honest budget_exceeded stop - exhaustion decided on the path.
+    turn_key = dispatch_reservation_key("compute", 1, "model_turn")
+    after_first = _reservations()
+    assert set(after_first) == {turn_key}, "the node charged exactly its own turn"
+    assert after_first[turn_key] == {
+        "steps": 1,
+        "tool_calls": 0,
+        "model_turns": 1,
+        "generation_attempts": 1,
+        "output_tokens": 4_000,
+        "active_ms": 0,
+    }
+
+    # A REAL revision through the writer door, then the node re-runs the
+    # stable step: the reservation key is the logical step's, so the charge
+    # re-admits the same tally and the ledger does not grow.
+    revision_two = validate_plan_draft(
+        _draft(steps=[_compute_step(title="Recompute the mean wage into result.json")]),
+        task_id=task_id,
+        revision=2,
+        execution=lane["execution"],
+        catalog=_stage_catalog(lane),
+    )
     with TestSessionLocal() as db:
-        with pytest.raises(ValueError) as exhausted:
-            charge_dispatch_reservation(
-                db,
-                claim=lane["claim"],
+        save_plan(
+            db,
+            lane["claim"],
+            revision_two,
+            expected_revision=1,
+            context=TaskExecutionContext.from_admitted(
+                run_id=lane["run_id"],
+                execution=lane["execution"],
                 task_id=task_id,
-                step_id="compute",
-                attempt_ordinal=2,
-                phase="model_turn",
-                charge=WorkCharge(generation_attempts=64, output_tokens=1),
-            )
-        refusal_text = str(exhausted.value)
-    assert "generation_attempts" in refusal_text
-    from src.openship.runs.nodes.execution import _allowance_refusal
-
-    assert _allowance_refusal(ValueError(refusal_text)).code == "budget_exceeded"
-
-    with TestSessionLocal() as db:
-        from src.openship.runs.tasks.allowances import (
-            TaskAllowanceRecord,
-            run_usage_key,
+                plan_revision=1,
+                plan_digest=hashlib.sha256(canonical_plan_bytes(plan)).hexdigest(),
+            ),
         )
+        db.commit()
 
-        ledger = db.query(TaskAllowanceRecord).filter_by(task_id=task_id).one()
-        usage = json.loads(ledger.usage_json or "{}")
-    run_totals = usage.get(run_usage_key(lane["run_id"]), {})
-    assert run_totals.get("model_turns") == 1
-    assert run_totals.get("generation_attempts") == 1
-    assert run_totals.get("output_tokens") == 4_000
+    state_two = {**state, "plan": json.loads(revision_two.model_dump_json())}
+    stopped_two = nodes["task_step"](state_two)
+    assert stopped_two["cursor"]["stage"] == "not_ready"
+    after_revision = _reservations()
+    assert set(after_revision) == {turn_key}, (
+        "the revision re-admitted the stable step's reservation, never a second tally"
+    )
+    assert after_revision[turn_key] == {
+        "steps": 1,
+        "tool_calls": 0,
+        "model_turns": 1,
+        "generation_attempts": 1,
+        "output_tokens": 4_000,
+        "active_ms": 0,
+    }
+
+    # Exhaustion decided THROUGH the node on a tight lane: the episode's
+    # model-turn allowance admits ONE turn. The node's first attempt spends
+    # it; a real revision that replaces the step charges a NEW logical key,
+    # and the node's own charge refuses - the maintained conversion door on
+    # the path names it budget_exceeded, and no further provider call happens.
+    tight = _lane(monkeypatch, tmp_path, max_model_turns=1)
+    tight_task = uuid.uuid5(tight["session_id"], "task:" + str(tight["message_id"]))
+    tight_plan = validate_plan_draft(
+        _draft(),
+        task_id=tight_task,
+        revision=1,
+        execution=tight["execution"],
+        catalog=_stage_catalog(tight),
+    )
+    with TestSessionLocal() as db:
+        save_plan(
+            db,
+            tight["claim"],
+            tight_plan,
+            expected_revision=0,
+            context=TaskExecutionContext.from_admitted(
+                run_id=tight["run_id"],
+                execution=tight["execution"],
+                task_id=None,
+                plan_revision=0,
+            ),
+        )
+        db.commit()
+
+    tight_clients = _ProseClients()
+    tight_runtime = SessionRuntime(
+        owner=None,
+        claim=tight["claim"],
+        execution=tight["execution"],
+        model_config=model_config,
+        session_factory=lambda: TestSessionLocal(),
+        clients=tight_clients,
+        run_id=tight["run_id"],
+    )
+    tight_nodes = build_nodes(runtime_factory=lambda: tight_runtime)
+    tight_state = {**state, "plan": json.loads(tight_plan.model_dump_json())}
+    tight_stopped = tight_nodes["task_step"](tight_state)
+    assert tight_stopped["cursor"]["stage"] == "not_ready"
+    assert tight_clients.calls == 1
+
+    # The revision replaces the step: its new logical key cannot re-admit the
+    # spent turn's reservation, so the node's charge meets the exhausted
+    # episode allowance.
+    replacement = validate_plan_draft(
+        _draft(steps=[_compute_step(id="recompute")]),
+        task_id=tight_task,
+        revision=2,
+        execution=tight["execution"],
+        catalog=_stage_catalog(tight),
+    )
+    with TestSessionLocal() as db:
+        save_plan(
+            db,
+            tight["claim"],
+            replacement,
+            expected_revision=1,
+            context=TaskExecutionContext.from_admitted(
+                run_id=tight["run_id"],
+                execution=tight["execution"],
+                task_id=tight_task,
+                plan_revision=1,
+                plan_digest=hashlib.sha256(canonical_plan_bytes(tight_plan)).hexdigest(),
+            ),
+        )
+        db.commit()
+
+    with pytest.raises(ProviderError) as exhausted:
+        tight_nodes["task_step"]({**tight_state, "plan": json.loads(replacement.model_dump_json())})
+    assert exhausted.value.code == "budget_exceeded"
+    assert tight_clients.calls == 1, "the exhausted turn never reached the provider"
 
 
 def test_task_identity_derives_from_admitted_message():
