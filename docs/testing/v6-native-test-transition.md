@@ -249,6 +249,27 @@ Per-node re-pins inside those families (the retained safety assertion named):
   Displaced behavior: task-lifecycle EXECUTION - what this node no longer
   proves - which `test_real_planner_to_verified_end_without_seeded_rows`
   owns in Task 2 once that node is green.
+- `tests/integration/test_planning_v2_migration_postgres.py::test_planning047_index_is_narrow_on_postgres`
+  - node ID RETAINED, **rewrite-current**, owner Task 1. Replacement: the
+  stamp pin names the node's OWN era head `planning047` (the owned PG lane
+  replays the historical chain and waits at that era head here; the narrow
+  index is a planning047 surface), not this generation's installed
+  `planning048`. Retained safety assertion: repeats outside the predicate
+  land under the live index, and the constrained pair's second exhaustion
+  moment is refused BY THE INDEX itself - the IntegrityError names
+  `uq_events_repair_exhausted_run`, so the exactly-once authority is
+  durable, not just the emitter's recheck. Displaced behavior: none; the
+  installed-head claim stays with `test_migration_files_untouched_and_head_single`
+  and the chain-replay legs.
+- `tests/integration/test_planning_v2_migration_postgres.py::test_two_emitter_processes_land_one_event_lock_boundary_gate_open`
+  - node ID RETAINED, **rewrite-current**, owner Task 1. Replacement: same
+  era-head stamp pin (`planning047`) as above. Retained safety assertions,
+  unchanged: two separate processes drive the MAINTAINED emitter door for
+  one (conversation, run) pair, the children agree on ONE shared event
+  id and ONE shared DB-clock `created_at`, and the PARENT reads the final
+  `(exhaustion_events, exhaustion_notices) == (1, 1)` through the
+  maintained rows - no child authors or reads an Outbox row, and the
+  second door mints no duplicate moment. Displaced behavior: none.
 
 ### PG identity modules (retain)
 

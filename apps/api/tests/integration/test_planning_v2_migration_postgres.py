@@ -1360,7 +1360,12 @@ def test_planning047_index_is_narrow_on_postgres(pg_populated_lane):
     exactly-once authority is durable, not just the emitter's recheck.
     """
     _bounded_lane, lane_url, _work, _engine = pg_populated_lane
-    assert _stamped(lane_url) == INSTALLED_HEAD_REVISION
+    # This leg replays the historical chain and waits at its OWN era head,
+    # planning047 - the generation this node's claims are about. The
+    # installed head (planning048) is pinned by the chain-replay and
+    # head-single legs; asserting it here would name a stamp this era
+    # never reached.
+    assert _stamped(lane_url) == HEAD_REVISION
     with Session(create_engine(lane_url)) as db:
         seeded = _seed_narrow_index_proof_rows(db)
     assert EXHAUSTION_INDEX_NAME in _event_index_names(lane_url)
@@ -1430,7 +1435,9 @@ def test_two_emitter_processes_land_one_event_lock_boundary_gate_open(
     Reproducers: this file's pytest run and ``run_selected_tests.py --full-lane``.
     """
     bounded_lane, lane_url, work, engine = pg_populated_lane
-    assert _stamped(lane_url) == INSTALLED_HEAD_REVISION
+    # Same era rule: the emitter-boundary claims live on the planning047
+    # era chain; the installed head 048 is pinned elsewhere.
+    assert _stamped(lane_url) == HEAD_REVISION
     seeded = _seed_v6_population_on_pg(bounded_lane, lane_url, work, engine)
     barrier = work / "exhaustion-race-barrier"
     barrier.mkdir()
