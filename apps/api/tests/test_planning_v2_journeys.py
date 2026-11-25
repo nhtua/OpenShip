@@ -37,6 +37,7 @@ Composition rules carried from the plan:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -1223,13 +1224,38 @@ def test_manual_tool_import_serializes_once(monkeypatch, tmp_path):
     the session cleanly."""
     journey = PlanningJourney(monkeypatch, tmp_path, scenario="refusal-manual-import")
     with TestSessionLocal() as db:
-        outcome = Message(
+        # The outcome a maintained manual door really commits: a model-free
+        # tool run in this conversation and its one succeeded operation - the
+        # v6-native runtime never writes a tool Message row.
+        manual_run = Run(
             conversation_id=journey.conversation_id,
-            run_id=journey.run_id,
-            role="tool",
-            content='{"result":"ok"}',
+            project_id=journey.lane["project_id"],
+            status="completed",
+            kind="tool",
+            graph_version=3,
         )
-        db.add(outcome)
+        db.add(manual_run)
+        db.flush()
+        db.add(
+            ToolOperation(
+                run_id=manual_run.id,
+                project_id=journey.lane["project_id"],
+                conversation_id=journey.conversation_id,
+                principal_id=journey.lane["user_id"],
+                logical_call_id="manual:0:call:0",
+                capability_id="workspace_list_files",
+                capability_version="1.0.0",
+                manifest_digest="b" * 64,
+                arguments_json="{}",
+                arguments_digest="a" * 64,
+                request_digest="c" * 64,
+                configuration_revision="1",
+                execution_bundle_digest="d" * 64,
+                status="succeeded",
+                result_json='{"result": "ok"}',
+                result_digest=hashlib.sha256(b'{"result": "ok"}').hexdigest(),
+            )
+        )
         db.commit()
         with pytest.raises(SessionAdmissionError):
             import_manual_outcome(
@@ -1241,10 +1267,10 @@ def test_manual_tool_import_serializes_once(monkeypatch, tmp_path):
         db.rollback()
         owner = acquire_session_owner(db, claim=journey.claim)
         first = import_manual_outcome(
-            db, session_id=journey.session_id, claim=journey.claim, outcome_id=outcome.id
+            db, session_id=journey.session_id, claim=journey.claim, outcome_id=manual_run.id
         )
         replay = import_manual_outcome(
-            db, session_id=journey.session_id, claim=journey.claim, outcome_id=outcome.id
+            db, session_id=journey.session_id, claim=journey.claim, outcome_id=manual_run.id
         )
         assert first.id == replay.id
         assert first.session_id == owner.session_id
@@ -1256,7 +1282,7 @@ def test_manual_tool_import_serializes_once(monkeypatch, tmp_path):
             "the admission door's own frontier entry plus exactly one entry "
             "for the imported outcome: the replay serialized no second row"
         )
-        assert imported[0].stable_id == f"manual-outcome:{outcome.id}"
+        assert imported[0].stable_id == f"manual-outcome:{manual_run.id}"
         assert first.sequence == imported[0].sequence
 
         run = db.get(Run, journey.run_id)
@@ -1270,7 +1296,7 @@ def test_manual_tool_import_serializes_once(monkeypatch, tmp_path):
                 db,
                 session_id=journey.session_id,
                 claim=journey.claim,
-                outcome_id=outcome.id,
+                outcome_id=manual_run.id,
             )
         db.rollback()
 

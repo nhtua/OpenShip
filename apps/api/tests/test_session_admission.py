@@ -1,11 +1,14 @@
 """V6 session admission shares one fenced writer and preserves inbox boundaries."""
 
+import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from src.openship.chat.models import Message
+from src.openship.execution.models import ToolOperation
+from src.openship.runs.models import Run
 from src.openship.runs.queue import Claim
 from src.openship.runs.sessions.models import ConversationSession
 from tests.conftest import TestSessionLocal
@@ -328,16 +331,38 @@ def test_session_entry_sequence_is_independent_of_inbox_frontier():
         )
         db.flush()
         owner = acquire_session_owner(db, claim=claim)
-        outcome = Message(
+        manual_run = Run(
             conversation_id=conversation.id,
-            run_id=first_run.id,
-            role="tool",
-            content='{"result":"ok"}',
+            project_id=conversation.project_id,
+            status="completed",
+            kind="tool",
+            graph_version=3,
         )
-        db.add(outcome)
+        db.add(manual_run)
+        db.flush()
+        db.add(
+            ToolOperation(
+                run_id=manual_run.id,
+                project_id=conversation.project_id,
+                conversation_id=conversation.id,
+                principal_id=user.id,
+                logical_call_id="manual:0:call:0",
+                capability_id="workspace_list_files",
+                capability_version="1.0.0",
+                manifest_digest="b" * 64,
+                arguments_json="{}",
+                arguments_digest="a" * 64,
+                request_digest="c" * 64,
+                configuration_revision="1",
+                execution_bundle_digest="d" * 64,
+                status="succeeded",
+                result_json='{"result": "ok"}',
+                result_digest=hashlib.sha256(b'{"result": "ok"}').hexdigest(),
+            )
+        )
         db.flush()
         imported = import_manual_outcome(
-            db, session_id=session.id, claim=claim, outcome_id=outcome.id
+            db, session_id=session.id, claim=claim, outcome_id=manual_run.id
         )
         assert imported.sequence == 1
 
@@ -905,17 +930,47 @@ def test_manual_outcome_is_imported_once_under_owner():
         acquire_session_owner,
         import_manual_outcome,
     )
+    from src.openship.runs.sessions.models import SessionEntry
 
     with TestSessionLocal() as db:
-        _, _, conversation, run, claim, session = _v6_identity(db)
-        outcome = Message(
-            conversation_id=conversation.id,
-            run_id=run.id,
-            role="tool",
-            content='{"result":"ok"}',
-        )
-        db.add(outcome)
+        user, project, conversation, _run, claim, session = _v6_identity(db)
+        owner = acquire_session_owner(db, claim=claim)
         db.commit()
+
+        # The outcome a maintained manual door really commits: a model-free
+        # tool run in this conversation and the one succeeded operation it
+        # published - the v6-native runtime never writes a tool Message row.
+        manual_run = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            status="completed",
+            kind="tool",
+            graph_version=3,
+        )
+        db.add(manual_run)
+        db.flush()
+        db.add(
+            ToolOperation(
+                run_id=manual_run.id,
+                project_id=project.id,
+                conversation_id=conversation.id,
+                principal_id=user.id,
+                logical_call_id="manual:0:call:0",
+                capability_id="workspace_list_files",
+                capability_version="1.0.0",
+                manifest_digest="b" * 64,
+                arguments_json="{}",
+                arguments_digest="a" * 64,
+                request_digest="c" * 64,
+                configuration_revision="1",
+                execution_bundle_digest="d" * 64,
+                status="succeeded",
+                result_json='{"item_count": 2}',
+                result_digest=hashlib.sha256(b'{"item_count": 2}').hexdigest(),
+            )
+        )
+        db.commit()
+
         with pytest.raises(SessionAdmissionError):
             import_manual_outcome(
                 db,
@@ -924,22 +979,31 @@ def test_manual_outcome_is_imported_once_under_owner():
                 outcome_id=uuid.uuid4(),
             )
         db.rollback()
-        owner = acquire_session_owner(db, claim=claim)
+
         first = import_manual_outcome(
             db,
             session_id=session.id,
             claim=claim,
-            outcome_id=outcome.id,
+            outcome_id=manual_run.id,
         )
         replay = import_manual_outcome(
             db,
             session_id=session.id,
             claim=claim,
-            outcome_id=outcome.id,
+            outcome_id=manual_run.id,
         )
         assert first.id == replay.id
         assert first.session_id == owner.session_id
         db.commit()
+        assert first.provenance == "operation"
+        assert first.reference_type == "operation"
+        assert first.stable_id == f"manual-outcome:{manual_run.id}"
+        assert (
+            db.query(SessionEntry)
+            .filter_by(session_id=session.id, stable_id=first.stable_id)
+            .count()
+            == 1
+        )
 
 
 def _task_pinned_snapshot(profile, **settings_overrides):

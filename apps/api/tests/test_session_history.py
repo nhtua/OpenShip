@@ -1,3 +1,4 @@
+import hashlib
 import json
 import uuid
 
@@ -51,7 +52,7 @@ def _session(db):
     return session, conversation, run
 
 
-def _operation(db, session, conversation, run, operation_id=None):
+def _operation(db, session, conversation, run, operation_id=None, result_json=None):
     operation = ToolOperation(
         id=operation_id or uuid.uuid4(),
         run_id=run.id,
@@ -67,6 +68,12 @@ def _operation(db, session, conversation, run, operation_id=None):
         request_digest="a" * 64,
         configuration_revision="a" * 64,
         execution_bundle_digest="a" * 64,
+        result_json=result_json,
+        result_digest=(
+            hashlib.sha256(result_json.encode("utf-8")).hexdigest()
+            if result_json is not None
+            else None
+        ),
     )
     db.add(operation)
     db.flush()
@@ -225,7 +232,7 @@ def test_foreign_operation_reference_is_integrity_error():
         db.close()
 
 
-def test_operation_reference_without_message_reference_is_integrity_error():
+def test_operation_reference_without_committed_result_is_integrity_error():
     db = SessionLocal()
     try:
         session, conversation, run = _session(db)
@@ -235,8 +242,40 @@ def test_operation_reference_without_message_reference_is_integrity_error():
             provenance="operation", reference_type="operation", reference_id=operation.id,
         )
         db.commit()
-        with pytest.raises(ConversationIntegrityError, match="message-bearing"):
+        with pytest.raises(ConversationIntegrityError, match="no committed result"):
             read_session_delta(db, session_id=session.id, after_sequence=-1, through_sequence=0)
+    finally:
+        db.close()
+
+
+def test_operation_reference_with_committed_result_reads_as_tool_message():
+    """The maintained manual door's committed operation result is readable.
+
+    An operation entry whose row carries the committed result and digest
+    reads back as the tool message the manual outcome delivered - the same
+    authority the import door wrote.
+    """
+    db = SessionLocal()
+    try:
+        session, conversation, run = _session(db)
+        operation = _operation(
+            db,
+            session,
+            conversation,
+            run,
+            result_json='{"result": "ok"}',
+        )
+        append_session_entry(
+            db, session_id=session.id, stable_id="manual-outcome",
+            provenance="operation", reference_type="operation", reference_id=operation.id,
+        )
+        db.commit()
+        delta = read_session_delta(
+            db, session_id=session.id, after_sequence=-1, through_sequence=0
+        )
+        assert len(delta) == 1
+        assert delta[0].message.role == "tool"
+        assert delta[0].message.content == '{"result": "ok"}'
     finally:
         db.close()
 

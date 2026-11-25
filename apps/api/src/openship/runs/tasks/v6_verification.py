@@ -32,6 +32,7 @@ import json
 from uuid import UUID
 
 from ...artifacts.models import Artifact
+from ...config import settings
 from ...runs.queue import Claim
 from .checks import evaluate_criterion
 from .models import TaskPlanRecord, TaskRecord, TaskRunBinding, TaskStepAttempt
@@ -63,6 +64,72 @@ def _step_attempts(db, task_id: UUID, step_id: str) -> list[TaskStepAttempt]:
         .order_by(TaskStepAttempt.ordinal)
         .all()
     )
+
+
+def _committed_observation(
+    db,
+    *,
+    task: TaskRecord,
+    task_id: UUID,
+    step_id: str,
+    plan_revision: int,
+    skipped: set[str],
+) -> tuple[UUID, bytes, str] | None:
+    """The operation's committed observation payload, when it published no rows.
+
+    An observation-only capability (workspace discovery/read, AWS catalog
+    discovery) publishes no artifact rows: the payload the handler returned is
+    committed on the operation row itself, with the digest the publisher
+    recorded there. This door returns those bytes under the OPERATION's
+    identity - the provenance the product already recorded - and revalidates
+    every eligibility the the published-evidence door relies on before it
+    reads a byte: the step is not durably skipped, its latest attempt really
+    succeeded and is current at this plan revision (or the step's canonical
+    bytes are unchanged across the revisions, the same currency rule the
+    producer door uses), the operation belongs to a run bound to this task
+    inside this task's project and conversation, and no artifact row was
+    published for it. The payload then rehashes against the recorded digest,
+    so a tampered or missing one resolves to nothing and fails closed. A step
+    whose operation published artifact rows keeps using ``_published_evidence``
+    and never resolves through here.
+    """
+    if step_id in skipped:
+        return None
+    attempts = _step_attempts(db, task_id, step_id)
+    if not attempts or attempts[-1].status != "succeeded":
+        return None
+    if attempts[-1].plan_revision != plan_revision and not _stable_step_across_revisions(
+        db,
+        task_id=task_id,
+        step_id=step_id,
+        from_revision=attempts[-1].plan_revision,
+        to_revision=plan_revision,
+    ):
+        return None
+    operation = _operation_row(db, attempts[-1].operation_id)
+    if (
+        operation is None
+        or operation.status != "succeeded"
+        or operation.project_id != task.project_id
+        or operation.conversation_id != task.conversation_id
+        or operation.result_json is None
+        or operation.result_digest is None
+    ):
+        return None
+    binding = db.query(TaskRunBinding).filter_by(run_id=operation.run_id).one_or_none()
+    if (binding is None and operation.run_id != task.run_id) or (
+        binding is not None and binding.task_id != task_id
+    ):
+        return None
+    if _published_rows(db, operation):
+        return None
+    data = operation.result_json.encode("utf-8")
+    if (
+        hashlib.sha256(data).hexdigest() != operation.result_digest
+        or len(data) > settings.artifact_upload_max_bytes
+    ):
+        return None
+    return operation.id, data, operation.result_digest
 
 
 def _published_evidence(
@@ -427,6 +494,27 @@ def verify_step_v6(
     evidence_pool.update(resolved["evidence"])
     selector_ids = resolved["selectors"]
 
+    # An observation-only capability publishes no artifact rows: its committed
+    # payload lives on the operation row, with the digest the publisher recorded
+    # there and mirrored onto the attempt. A criterion that cites the step's
+    # declared output alias resolves to THAT payload under the operation's own
+    # identity - the provenance the product recorded - and the digest the
+    # binding carries is the recorded one, so ``_bound_bytes`` rehashes the
+    # stored payload and a tampered or missing one fails closed. A step that
+    # published artifacts keeps using those rows and never reaches here.
+    observation = (
+        _committed_observation(
+            db,
+            task=task,
+            task_id=task_id,
+            step_id=step_id,
+            plan_revision=plan.revision,
+            skipped=skipped,
+        )
+        if step_id not in skipped
+        else None
+    )
+
     outcomes = []
     for criterion in step.completion_criteria:
         bindings = []
@@ -439,6 +527,20 @@ def verify_step_v6(
                             kind="artifact",
                             ref=artifact_id,
                             expected_sha256=hashlib.sha256(evidence_pool[artifact_id]).hexdigest(),
+                        )
+                    )
+                elif (
+                    observation is not None
+                    and binding.selector.step_id == step_id
+                    and binding.selector.alias in step.output_aliases
+                ):
+                    payload_id, payload, payload_digest = observation
+                    evidence_pool[payload_id] = payload
+                    bindings.append(
+                        EvidenceBinding(
+                            kind="operation",
+                            ref=payload_id,
+                            expected_sha256=payload_digest,
                         )
                     )
                 else:

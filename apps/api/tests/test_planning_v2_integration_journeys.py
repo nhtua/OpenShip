@@ -1004,13 +1004,38 @@ def test_manual_tool_outcome_imported_once_under_owner():
     and the owner release closes the session cleanly."""
     with TestSessionLocal() as db:
         _user, _project, conversation, run, claim, session = _v6_identity(db)
-        outcome = Message(
+        # The outcome a maintained manual door really commits: a model-free
+        # tool run in this conversation and its one succeeded operation - the
+        # v6-native runtime never writes a tool Message row.
+        manual_run = Run(
             conversation_id=conversation.id,
-            run_id=run.id,
-            role="tool",
-            content='{"result":"ok"}',
+            project_id=conversation.project_id,
+            status="completed",
+            kind="tool",
+            graph_version=3,
         )
-        db.add(outcome)
+        db.add(manual_run)
+        db.flush()
+        db.add(
+            ToolOperation(
+                run_id=manual_run.id,
+                project_id=conversation.project_id,
+                conversation_id=conversation.id,
+                principal_id=_user.id,
+                logical_call_id="manual:0:call:0",
+                capability_id="workspace_list_files",
+                capability_version="1.0.0",
+                manifest_digest="b" * 64,
+                arguments_json="{}",
+                arguments_digest="a" * 64,
+                request_digest="c" * 64,
+                configuration_revision="1",
+                execution_bundle_digest="d" * 64,
+                status="succeeded",
+                result_json='{"result": "ok"}',
+                result_digest=hashlib.sha256(b'{"result": "ok"}').hexdigest(),
+            )
+        )
         db.commit()
         with pytest.raises(SessionAdmissionError):
             import_manual_outcome(
@@ -1022,10 +1047,10 @@ def test_manual_tool_outcome_imported_once_under_owner():
         db.rollback()
         owner = acquire_session_owner(db, claim=claim)
         first = import_manual_outcome(
-            db, session_id=session.id, claim=claim, outcome_id=outcome.id
+            db, session_id=session.id, claim=claim, outcome_id=manual_run.id
         )
         replay = import_manual_outcome(
-            db, session_id=session.id, claim=claim, outcome_id=outcome.id
+            db, session_id=session.id, claim=claim, outcome_id=manual_run.id
         )
         assert first.id == replay.id
         assert first.session_id == owner.session_id
@@ -1042,7 +1067,7 @@ def test_manual_tool_outcome_imported_once_under_owner():
         assert session.owner_fence is None
         with pytest.raises(SessionAdmissionError, match="session is unavailable"):
             import_manual_outcome(
-                db, session_id=session.id, claim=claim, outcome_id=outcome.id
+                db, session_id=session.id, claim=claim, outcome_id=manual_run.id
             )
         db.rollback()
 

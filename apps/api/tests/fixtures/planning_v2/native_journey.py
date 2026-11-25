@@ -631,6 +631,23 @@ class NativeJourney:
             db.commit()
             return str(run.id)
 
+    def manual_tool_command(self, command) -> dict:
+        """Submit one manual tool command through the real manual API route.
+
+        The maintained browser door: ``POST /api/runs/{conversation_id}/tools``
+        lands a model-free tool run the real worker then executes.
+        """
+        assert self.conversation_id is not None, "no conversation to run a manual tool under"
+        response = self.client.post(
+            f"/api/runs/{self.conversation_id}/tools",
+            json=json.loads(command.model_dump_json()),
+            headers=self.headers,
+        )
+        return {
+            "status_code": response.status_code,
+            "body": response.json() if response.status_code == 202 else None,
+        }
+
     def drain_tool_runs(self) -> list[bool]:
         """Run the real worker over the queued model-free tool commands."""
         processed: list[bool] = []
@@ -693,6 +710,44 @@ class NativeJourney:
                 processed.append(worker.process_job(claim))
             finally:
                 worker.engine.dispose()
+
+    def claim_live_writer(self) -> Claim | None:
+        """Claim the next queued v6 command and leave its writer LIVE.
+
+        The maintained queue door decides the acquisition; the journey keeps
+        the claim instead of running it, so a second writer can be pointed at
+        the same session while this one still holds it.
+        """
+        return self._next_claim()
+
+    def claim_live_tool_writer(self) -> Claim | None:
+        """Claim the next queued model-free tool command and leave it LIVE.
+
+        The maintained queue door decides the acquisition; the journey keeps
+        the claim instead of running it, so a second live writer exists while
+        another writer still holds its own lease.
+        """
+        return self._next_tool_claim()
+
+    def settle_live_writer(self, claim: Claim) -> bool:
+        """Run the real worker over one live claim this lane already holds.
+
+        The worker presents the claim's own worker identity: the lease door
+        compares the persisted job owner against the worker driving it, so a
+        claim held across other restarts settles only under its holder.
+        """
+        self.worker_restarts += 1
+        fields: dict = {
+            "worker_id": claim.worker_id,
+            "session_factory": self.db_factory,
+        }
+        if self.saver is not None:
+            fields["checkpointer"] = self.saver
+        worker = Worker(**fields)
+        try:
+            return worker.process_job(claim)
+        finally:
+            worker.engine.dispose()
 
     def _import_pending_manual_outcomes(self, claim: Claim) -> None:
         """Drive the maintained session import door under a live claim.
@@ -966,10 +1021,10 @@ class NativeJourney:
             self._monkeypatch, content=content, calls=self.download_calls
         )
 
-    def enable_aws(self, *, responses: dict) -> None:
+    def enable_aws(self, *, responses: dict, identity_account: str | None = None) -> None:
         """Enable the AWS read abilities over the maintained connector double."""
         from tests.fixtures.planning_v2.ability_transports import (
-            install_aws_role_access,
+            install_aws_transport,
         )
 
         self.seed_connector("aws")
@@ -982,9 +1037,12 @@ class NativeJourney:
             db.merge(ToolPolicyOverride(capability_id="aws_read_catalog", enabled=True))
             db.merge(ToolPolicyOverride(capability_id="aws_read", enabled=True))
             db.commit()
-        self.aws_accesses: list = []
-        install_aws_role_access(
-            self._monkeypatch, responses=responses, accesses=self.aws_accesses
+        self.aws_requests: list = []
+        install_aws_transport(
+            self._monkeypatch,
+            responses=responses,
+            requests=self.aws_requests,
+            identity_account=identity_account,
         )
 
     def enable_workspace(self) -> None:

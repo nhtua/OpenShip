@@ -1128,4 +1128,294 @@ def test_unchecked_operation_output_is_never_a_verified_output(monkeypatch, tmp_
     exposed = {str(item.id) for item in summary.verified_outputs}
     assert unchecked_id not in exposed
     assert str(lane["published_id"]) in exposed
+
+
+def _observation_lane(monkeypatch, tmp_path, *, tampered=False, skipped=False, foreign=False):
+    """Seed one v6 lane whose step published NO rows and left its payload on the operation.
+
+    The observation-only shape the maintained verifier door resolves: the
+    operation carries the committed payload and its recorded digest, the
+    attempt links the step to it, and the criterion cites the step's own
+    declared output alias. ``tampered`` corrupts the payload against its
+    recorded digest, ``skipped`` carries the durable skip state, ``foreign``
+    moves the operation onto a run the task never bound - each must resolve
+    to nothing and keep the criterion unverified.
+    """
+    store = _store(monkeypatch, tmp_path)
+    payload = {"mean": 35.0}
+    payload_bytes = json.dumps(payload).encode()
+    with TestSessionLocal() as db:
+        suffix = uuid.uuid4().hex[:8]
+        user = User(username=f"v6obs_{suffix}", email=f"v6obs_{suffix}@test", password_hash="x")
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name=suffix)
+        db.add(project)
+        db.flush()
+        conversation = Conversation(user_id=user.id, project_id=project.id, title="v6-observe")
+        db.add(conversation)
+        db.flush()
+        session = ConversationSession(
+            id=uuid.uuid4(),
+            conversation_id=conversation.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="active",
+            input_frontier=1,
+        )
+        db.add(session)
+        db.flush()
+        run = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            session_id=session.id,
+            graph_thread_id=str(session.id),
+            status="running",
+            kind="chat",
+            graph_version=6,
+            fence=1,
+            attempt=1,
+            execution_configuration="{}",
+        )
+        db.add(run)
+        db.flush()
+        db.add(
+            RunJob(
+                run_id=run.id,
+                fence=1,
+                owner_id="v6-observe-worker",
+                lease_until=datetime.now(UTC) + timedelta(minutes=5),
+            )
+        )
+        db.flush()
+        upload_id = uuid.uuid4()
+        uploaded = Artifact(
+            id=upload_id,
+            conversation_id=conversation.id,
+            project_id=project.id,
+            kind="upload",
+            media_type="text/plain",
+            display_name="wages.csv",
+            size_bytes=len(WAGES_CSV),
+            sha256=WAGES_SHA,
+            relative_storage_key=f"{upload_id}/content",
+            status="ready",
+            source="upload",
+            originating_run_id=run.id,
+        )
+        db.add(uploaded)
+        db.flush()
+        staged = store.stage(
+            upload_id,
+            (WAGES_CSV,),
+            ArtifactRef(
+                id=upload_id,
+                sha256=WAGES_SHA,
+                size_bytes=len(WAGES_CSV),
+                media_type="text/plain",
+            ),
+            project_id=project.id,
+            conversation_id=conversation.id,
+        )
+        store.publish_file(staged, f"{upload_id}/content")
+        db.flush()
+
+        task_id = uuid.uuid5(session.id, "task:" + str(run.id))
+        plan = TaskPlanV2(
+            schema_version=2,
+            task_id=task_id,
+            revision=1,
+            goal=_GOAL,
+            summary="One observation-only step leaves its payload on the operation.",
+            constraints=(),
+            steps=(
+                TaskStepV2(
+                    id="observe",
+                    title="Observe the mean",
+                    capability=_python_ref(),
+                    output_aliases=("observation",),
+                    input_bindings=(
+                        PlannedInput(
+                            binding_id=uuid.uuid5(session.id, "input:observe:wages"),
+                            kind="artifact",
+                            ref=uploaded.id,
+                        ),
+                    ),
+                    completion_criteria=(
+                        NumericValueCriterion(
+                            criterion_id="observed-mean",
+                            kind="numeric_value",
+                            required=True,
+                            evidence_bindings=(
+                                EvidenceBinding(
+                                    kind="step_output",
+                                    ref=None,
+                                    selector=StepOutputRef(step_id="observe", alias="observation"),
+                                ),
+                                EvidenceBinding(
+                                    kind="artifact",
+                                    ref=uploaded.id,
+                                    expected_sha256=WAGES_SHA,
+                                ),
+                            ),
+                            csv_operation="mean",
+                            csv_column="wage",
+                            csv_artifact_ref=uploaded.id,
+                            json_path=("mean",),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        stored = canonical_plan_bytes(plan)
+        digest = hashlib.sha256(stored).hexdigest()
+        db.add(
+            TaskRecord(
+                id=task_id,
+                run_id=run.id,
+                project_id=project.id,
+                conversation_id=conversation.id,
+                initiator_id=user.id,
+                scope="conversation",
+                mode="auto",
+                graph_version=6,
+                current_revision=1,
+                status="planned",
+                digest=digest,
+                verified_steps_json="[]",
+            )
+        )
+        db.flush()
+        db.add(
+            TaskPlanRecord(
+                task_id=task_id,
+                run_id=run.id,
+                revision=1,
+                digest=digest,
+                status="validated",
+                plan_json=stored.decode("utf-8"),
+            )
+        )
+        db.flush()
+
+        operation = ToolOperation(
+            run_id=uuid.uuid4() if foreign else run.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            principal_id=user.id,
+            logical_call_id="model:0:call:0",
+            capability_id="python_execute",
+            capability_version="1.0.0",
+            manifest_digest="b" * 64,
+            arguments_json='{"source": "pass"}',
+            arguments_digest="a" * 64,
+            request_digest=uuid.uuid4().hex + "0" * 32,
+            input_artifact_refs="[]",
+            configuration_revision="1",
+            execution_bundle_digest="f" * 64,
+            status="succeeded",
+            result_json=payload_bytes.decode(),
+            result_digest=(
+                hashlib.sha256(b'{"mean": 34.0}').hexdigest()
+                if tampered
+                else hashlib.sha256(payload_bytes).hexdigest()
+            ),
+            output_artifact_ids="[]",
+        )
+        db.add(operation)
+        db.flush()
+        db.add(
+            TaskStepAttempt(
+                task_id=task_id,
+                run_id=run.id,
+                plan_revision=1,
+                step_id="observe",
+                ordinal=1,
+                graph_version=6,
+                status="succeeded",
+                operation_id=operation.id,
+                result_digest=operation.result_digest,
+            )
+        )
+        db.flush()
+        if skipped:
+            task_row = db.get(TaskRecord, task_id)
+            task_row.skipped_steps_json = json.dumps(["observe"])
+        db.commit()
+        claim = Claim(
+            run_id=run.id,
+            fence=1,
+            lease_until=datetime.now(UTC) + timedelta(minutes=5),
+            worker_id="v6-observe-worker",
+            user_id=user.id,
+        )
+        return {
+            "task_id": task_id,
+            "run_id": run.id,
+            "claim": claim,
+            "operation_id": operation.id,
+            "uploaded_id": uploaded.id,
+        }
+
+
+def test_committed_observation_resolves_under_the_operation_identity(monkeypatch, tmp_path):
+    """The observation door resolves the step's own payload and the verdict passes.
+
+    The criterion cites the step's declared output alias; the step published
+    no rows, so the maintained door returns the operation's committed payload
+    under the OPERATION's identity, rehashed against the recorded digest. The
+    report cites the operation row - the provenance the product recorded - and
+    the independently expected mean over the stored CSV agrees with it.
+    """
+    from src.openship.runs.tasks.v6_verification import verify_step_v6
+
+    lane = _observation_lane(monkeypatch, tmp_path)
+    with TestSessionLocal() as db:
+        report = verify_step_v6(db, claim=lane["claim"], task_id=lane["task_id"], step_id="observe")
+    assert report.status == "passed"
+    (outcome,) = report.outcomes
+    assert outcome.status == "passed"
+    assert outcome.evidence_refs == (lane["operation_id"],), (
+        "the verdict cites something other than the operation's own payload"
+    )
+    assert report.evidence_refs == (lane["operation_id"],)
+
+
+def test_tampered_observation_fails_closed(monkeypatch, tmp_path):
+    """A payload that does not match its recorded digest resolves to nothing."""
+    from src.openship.runs.tasks.v6_verification import verify_step_v6
+
+    lane = _observation_lane(monkeypatch, tmp_path, tampered=True)
+    with TestSessionLocal() as db:
+        report = verify_step_v6(db, claim=lane["claim"], task_id=lane["task_id"], step_id="observe")
+    assert report.status == "needs_input"
+    (outcome,) = report.outcomes
+    assert outcome.status == "needs_input"
+    assert outcome.evidence_refs == ()
+
+
+def test_skipped_step_observation_resolves_nothing(monkeypatch, tmp_path):
+    """The durable skip state keeps the step's payload out of every criterion."""
+    from src.openship.runs.tasks.v6_verification import verify_step_v6
+
+    lane = _observation_lane(monkeypatch, tmp_path, skipped=True)
+    with TestSessionLocal() as db:
+        report = verify_step_v6(db, claim=lane["claim"], task_id=lane["task_id"], step_id="observe")
+    assert report.status == "needs_input"
+    (outcome,) = report.outcomes
+    assert outcome.status == "needs_input"
+
+
+def test_foreign_run_operation_observation_resolves_nothing(monkeypatch, tmp_path):
+    """An operation on a run the task never bound is not this task's evidence."""
+    from src.openship.runs.tasks.v6_verification import verify_step_v6
+
+    lane = _observation_lane(monkeypatch, tmp_path, foreign=True)
+    with TestSessionLocal() as db:
+        report = verify_step_v6(db, claim=lane["claim"], task_id=lane["task_id"], step_id="observe")
+    assert report.status == "needs_input"
+    (outcome,) = report.outcomes
+    assert outcome.status == "needs_input"
     

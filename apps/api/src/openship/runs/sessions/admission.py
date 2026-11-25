@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from ...artifacts.models import Artifact
 from ...chat.models import Conversation, Message
+from ...execution.models import ToolOperation
 from ...messaging.models import MessageTransportState
 from ...messaging.outbox import enqueue_run
 from ...workspace.lifecycle import ArchiveStateError, assert_active_conversation
@@ -786,21 +787,37 @@ def release_session_owner(
 def import_manual_outcome(
     db: Session, *, session_id: UUID, claim: Claim, outcome_id: UUID
 ) -> SessionEntry:
-    """Import one committed tool message into the owned session by stable identity."""
+    """Import one committed manual tool outcome into the owned session by stable identity.
+
+    The outcome a maintained manual door really commits is the succeeded
+    operation its tool run published - the v6-native runtime never writes a
+    tool ``Message`` row - so the door names that run and resolves its one
+    succeeded operation inside the session's conversation. The entry carries
+    the OPERATION's identity as provenance, the same authority the verifier
+    reads back. A run that is not a manual tool run in this conversation, or
+    one the live claim itself owns, resolves to nothing.
+    """
     session, run, _ = _claim_rows(db, claim=claim, require_owner=True)
     if session.id != session_id:
         raise SessionAdmissionError("manual outcome belongs to another session")
-    message = (
-        db.query(Message)
+    outcome_run = db.get(Run, outcome_id)
+    if (
+        outcome_run is None
+        or outcome_run.kind != "tool"
+        or outcome_run.conversation_id != session.conversation_id
+        or outcome_run.id == run.id
+    ):
+        raise SessionAdmissionError("manual outcome is not committed under this run")
+    operation = (
+        db.query(ToolOperation)
         .filter(
-            Message.id == outcome_id,
-            Message.conversation_id == session.conversation_id,
-            Message.run_id == run.id,
-            Message.role == "tool",
+            ToolOperation.run_id == outcome_id,
+            ToolOperation.conversation_id == session.conversation_id,
+            ToolOperation.status == "succeeded",
         )
         .one_or_none()
     )
-    if message is None:
+    if operation is None:
         raise SessionAdmissionError("manual outcome is not committed under this run")
     stable_id = f"manual-outcome:{outcome_id}"
     existing = (
@@ -823,8 +840,8 @@ def import_manual_outcome(
         stable_id=stable_id,
         sequence=(last + 1 if last is not None else 0),
         provenance="operation",
-        reference_type="message",
-        reference_id=str(message.id),
+        reference_type="operation",
+        reference_id=str(operation.id),
     )
     db.add(entry)
     db.flush()

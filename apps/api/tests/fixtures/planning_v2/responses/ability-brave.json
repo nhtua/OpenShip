@@ -27,7 +27,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"Search the web for wages survey\", \"summary\": \"One Brave search step over the admitted turn.\", \"constraints\": [], \"steps\": [{\"id\": \"survey\", \"title\": \"Search the web\", \"capability\": \"brave_web_search\"}]}}"
+    "{\"plan\": {\"goal\": \"Count the returned results and write wages_survey.json under key returned_count\", \"summary\": \"One Brave search step whose returned tally is checked over the stored CSV.\", \"constraints\": [], \"steps\": [{\"id\": \"survey\", \"title\": \"Search the web\", \"capability\": \"brave_web_search\", \"input_names\": [\"search-rows.csv\"], \"output_aliases\": [\"wages_survey.json\"], \"reviewed_checks\": [{\"criterion_id\": \"returned-count\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"search-rows.csv\", \"csv_column\": \"returned\", \"csv_operation\": \"count\", \"json_path\": [\"returned_count\"], \"output_alias\": \"wages_survey.json\"}]}]}}"
    ],
    "finish_reason": "stop",
    "usage": [

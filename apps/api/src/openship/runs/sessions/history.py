@@ -175,11 +175,20 @@ def read_session_delta(
                     raise ConversationIntegrityError(
                         f"operation reference {reference_id} belongs to another conversation"
                     )
-                # The operation is valid, but operation-only entries do not
-                # carry a message-bearing reference into conversation state.
-                raise ConversationIntegrityError(
-                    f"operation reference {reference_id} has no message-bearing reference"
+                # A manual-import entry names the operation its maintained
+                # manual door committed: the operation's own result is the
+                # message-bearing reference into conversation state.
+                if operation.result_json is None:
+                    raise ConversationIntegrityError(
+                        f"operation reference {reference_id} has no committed result"
+                    )
+                message = ChatMessage(
+                    role="tool",
+                    content=operation.result_json,
+                    name=operation.capability_id,
+                    tool_call_id=operation.logical_call_id,
                 )
+                run_id = operation.run_id
             else:
                 raise ConversationIntegrityError(
                     f"unsupported reference type {row.reference_type!r}"

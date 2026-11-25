@@ -27,7 +27,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"Read the saved wages file in this conversation\", \"summary\": \"One bounded workspace read over the real store.\", \"constraints\": [], \"steps\": [{\"id\": \"reading\", \"title\": \"Read the saved file\", \"capability\": \"workspace_read_file\", \"input_names\": [\"wages.csv\"]}]}}"
+    "{\"plan\": {\"goal\": \"Sum bytes and write workspace-read.json under key size_bytes\", \"summary\": \"One bounded workspace read whose committed size is checked over the stored CSV.\", \"constraints\": [], \"steps\": [{\"id\": \"reading\", \"title\": \"Read the saved file\", \"capability\": \"workspace_read_file\", \"input_names\": [\"wages.csv\", \"read-bytes.csv\"], \"output_aliases\": [\"workspace-read.json\"], \"reviewed_checks\": [{\"criterion_id\": \"size-check\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"read-bytes.csv\", \"csv_column\": \"bytes\", \"csv_operation\": \"sum\", \"json_path\": [\"size_bytes\"], \"output_alias\": \"workspace-read.json\"}]}]}}"
    ],
    "finish_reason": "stop",
    "usage": [

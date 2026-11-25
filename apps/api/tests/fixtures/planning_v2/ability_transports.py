@@ -2,7 +2,7 @@
 #
 # Capability-specific doubles for the credential-free ability lane. Each one
 # replaces ONLY an external I/O edge: the search HTTP payload, the download
-# HTTP payload, the AWS STS role acquisition and the AWS SDK client, and the
+# HTTP payload, the AWS STS/S3 wire beneath the real role broker, and the
 # connector-key materialization. Admission, the graph, plan validation, the
 # gateway, publication and verification always answer unchanged.  # rayloc:ignore
 from __future__ import annotations
@@ -10,16 +10,13 @@ from __future__ import annotations
 import base64
 import json
 import uuid
-from datetime import UTC, datetime
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs
+
+import httpx
 
 from src.openship.config import settings
 from src.openship.connectors.aws.broker import AwsRoleBroker
-from src.openship.connectors.aws.clients import AwsRoleAccess
-from src.openship.connectors.aws.read_catalog import (
-    AwsReadCatalogError,
-    require_read_operation,
-)
 from src.openship.connectors.service import (
     create_connector,
     create_project_aws_connector,
@@ -30,6 +27,10 @@ SEARCH_API_KEY = "synthetic-ability-lane-search-key"  # rayloc:ignore
 AWS_REGION = "us-east-1"
 AWS_ACCOUNT_ID = "123456789012"
 AWS_ROLE_ARN = "arn:aws:iam::123456789012:role/openship-basic-role"
+AWS_ROLE_NAME = "openship-basic-role"
+ROLE_ACCESS = "synthetic-role-access-key"  # rayloc:ignore
+ROLE_SECRET = "synthetic-role-secret-key"  # rayloc:ignore
+ROLE_TOKEN = "synthetic-role-session-token"  # rayloc:ignore
 
 
 def install_connector_keys(monkeypatch, tmp_path) -> None:
@@ -166,98 +167,129 @@ def install_search_http(monkeypatch, *, kind, payload, calls):
     monkeypatch.setattr(f"{module}.BoundedSearchHttp", _fake)
 
 
-class _SdkContext:
-    """The maintained AWS SDK double: canned client responses, no network."""
+def _aws_http_transport(requests, *, responses, identity_account=None):
+    """The maintained AWS double: canned STS/S3 HTTP BENEATH the real SDK.
 
-    def __init__(self, responses):
-        self.responses = responses
-        self.calls = []
-        self.client_requests = []
+    The real :class:`AwsRoleBroker` keeps its validation, session usability
+    and role-exchange behaviour; the real boto client signs, serializes and
+    parses. Only the wire is canned: every STS and service request answers
+    from a static XML payload the same way the maintained cloud-observation
+    lane does, so no credential-free leg reaches the network. ``identity_account``
+    lets the negative witness make the canned caller-identity lie about its
+    account so the REAL broker's verification - not the double - decides.
+    """
 
-    def client(self, service, *, region=None):
-        self.client_requests.append((service, region))
-        api_names = {}
-        for (want_service, operation) in self.responses:
-            if want_service != service:
-                continue
-            try:
-                api_names[operation] = require_read_operation(service, operation).api_name
-            except AwsReadCatalogError:
-                # The read catalog only classifies the packaged read surface;
-                # the SDK double still names a non-read operation the way the
-                # client itself does.
-                api_names[operation] = operation
-        client = SimpleNamespace(
-            meta=SimpleNamespace(
-                method_to_api_mapping=dict(api_names),
-                service_model=SimpleNamespace(operation_names=set(api_names.values())),
-            ),
-        )
-        for want_service, operation in self.responses:
-            if want_service != service:
-                continue
+    class _BodyStream(httpx.AsyncByteStream):
+        def __init__(self, body: bytes):
+            self.body = body
 
-            def _answer(response=self.responses[(want_service, operation)],
-                        **parameters):
-                return response
+        async def __aiter__(self):
+            yield self.body
 
-            setattr(client, operation, _answer)
-        return client
+        async def aclose(self):
+            return None
 
-    async def run(self, method, **parameters):
-        self.calls.append(parameters)
-        return method(**parameters)
+    def _xml(tag, inner):
+        return (
+            f'<{tag}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+            f"<{tag}Result>{inner}</{tag}Result>"
+            f"<ResponseMetadata><RequestId>synthetic-request</RequestId>"
+            f"</ResponseMetadata></{tag}Response>"
+        ).encode()
 
-    async def aclose(self):
-        return None
+    session_state = {"name": None}
 
-
-class _BrokerStub:
-    """Stands in for the broker half the credential-free lane cannot drive:
-    the STS assume-role HTTP. The connector rows and their validation stay
-    real; only the external role exchange is replaced."""
-
-    def _validate_before_dispatch(self, **_kwargs):
-        return None
-
-    def _usable(self, _session, _now):
-        return True
-
-    def _now(self):
-        return datetime.now(UTC)
-
-
-def install_aws_role_access(monkeypatch, *, responses, accesses):
-    """Replace only the AWS role acquisition + SDK client edges."""
-
-    class _Acquiring(_BrokerStub):
-        def __init__(self):
-            self._sdk = _SdkContext(responses)
-            self._accesses = accesses
-
-        async def acquire(self, **kwargs):
-            access = AwsRoleAccess(
-                broker=self,
-                project_id=kwargs["project_id"],
-                reference=kwargs["reference"],
-                run_id=kwargs["run_id"],
-                control=kwargs["control"],
-                request_budget=kwargs["request_budget"],
-                configuration=SimpleNamespace(
-                    region=AWS_REGION,
-                    expected_account_id=AWS_ACCOUNT_ID,
-                    basic_role_arn=AWS_ROLE_ARN,
-                ),
-                session=None,
-                sdk_context=self._sdk,
-                capability_id=kwargs["capability_id"],
-                allowed_operations=kwargs["allowed_operations"],
+    async def respond(request):
+        requests.append(request)
+        if request.url.host.startswith("sts."):
+            parameters = parse_qs(request.content.decode("ascii"))
+            action = parameters.get("Action", [None])[0]
+            if action == "AssumeRole":
+                session_state["name"] = parameters["RoleSessionName"][0]
+                expiration = (datetime.now(UTC) + timedelta(seconds=900)).isoformat()
+                inner = (
+                    f"<Credentials><AccessKeyId>{ROLE_ACCESS}</AccessKeyId>"
+                    f"<SecretAccessKey>{ROLE_SECRET}</SecretAccessKey>"
+                    f"<SessionToken>{ROLE_TOKEN}</SessionToken>"
+                    f"<Expiration>{expiration}</Expiration></Credentials>"
+                    f"<AssumedRoleUser><AssumedRoleId>synthetic-role-id:"
+                    f"{session_state['name']}</AssumedRoleId>"
+                    f"<Arn>arn:aws:sts::{AWS_ACCOUNT_ID}:assumed-role/"
+                    f"{AWS_ROLE_NAME}/{session_state['name']}</Arn></AssumedRoleUser>"
+                )
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/xml"},
+                    stream=_BodyStream(_xml("AssumeRole", inner)),
+                )
+            assert action == "GetCallerIdentity"
+            session_name = session_state["name"] or "openship-lane"
+            account = identity_account or AWS_ACCOUNT_ID
+            inner = (
+                f"<UserId>synthetic-role-id:{session_name}</UserId>"
+                f"<Account>{account}</Account>"
+                f"<Arn>arn:aws:sts::{account}:assumed-role/"
+                f"{AWS_ROLE_NAME}/{session_name}</Arn>"
             )
-            self._accesses.append(access)
-            return access
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/xml"},
+                stream=_BodyStream(_xml("GetCallerIdentity", inner)),
+            )
+        if request.url.host.startswith("s3."):
+            assert request.method == "GET"
+            query = request.url.query.decode()
+            if "list" in request.url.path or query in {"", "max-buckets=20"}:
+                buckets = responses.get(("s3", "list_buckets"))
+                names = (buckets or {}).get("Buckets", [{"Bucket": "synthetic"}])
+                inner = (
+                    f"<Owner><ID>{AWS_ACCOUNT_ID}</ID><DisplayName>synthetic</DisplayName></Owner>"
+                    f"<Buckets>"
+                    + "".join(
+                        f"<Bucket><Name>{item['Bucket']}</Name>"
+                        f"<CreationDate>2025-01-01T00:00:00.000Z</CreationDate></Bucket>"
+                        for item in names
+                    )
+                    + "</Buckets>"
+                )
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/xml"},
+                    stream=_BodyStream(
+                        
+                            b'<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                            + inner.encode()
+                            + b"</ListAllMyBucketsResult>"
+                        
+                    ),
+                )
+            raise AssertionError(f"unexpected S3 request: {request.url.path}?{query}")
+        raise AssertionError(f"unexpected AWS request host: {request.url.host}")
 
-    monkeypatch.setattr(AwsRoleBroker, "acquire", _Acquiring().acquire)
-    return accesses
+    return lambda _endpoint: httpx.MockTransport(respond)
+
+
+def install_aws_transport(monkeypatch, *, responses, requests, identity_account=None):
+    """Inject the canned transport into the REAL broker at every door.
+
+    The broker itself - its connector validation, session usability and
+    role-exchange verification - stays untouched; only the SDK's HTTP seam
+    is canned, exactly as the maintained cloud-observation lane injects it.
+    """
+    transport = _aws_http_transport(requests, responses=responses, identity_account=identity_account)
+    real = AwsRoleBroker
+
+    def _broker(session_factory):
+        return real(session_factory, transport_factory=transport)
+
+    for module in (
+        "src.openship.connectors.aws.broker",
+        "src.openship.execution.gateway",
+        "src.openship.connectors.readiness",
+        "src.openship.connectors.blockers",
+    ):
+        monkeypatch.setattr(f"{module}.AwsRoleBroker", _broker)
+    return requests
 
 
 def install_download_http(monkeypatch, *, content, calls):

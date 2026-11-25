@@ -1506,3 +1506,56 @@ revalidation stay intact; no artifact byte is read while any session is open.
   owner Task 4): external-transport doubles only (search/download HTTP, the
   AWS role exchange and SDK client, sandbox process); admission, the graph,
   plan validation, gateway dispatch, publication and verification stay real.
+
+### Task 4 fix round 1 (ability witnesses and manual-import races)
+
+- `src/openship/runs/tasks/v6_verification.py` (boundary, owner Task 4 fix 1/5):
+  `_committed_observation` resolves an observation-only step's committed payload
+  on the OPERATION row under the operation's own identity, revalidating every
+  eligibility the published-evidence door relies on first - durable skip, latest
+  attempt currency at this plan revision, run-to-task binding, scope, published
+  rows and a rehash against the recorded digest - so a tampered, skipped or
+  foreign resolution yields nothing and fails closed.
+- `src/openship/runs/sessions/admission.py` and `history.py` (boundary, owner
+  Task 4 fix 2/3): `import_manual_outcome` names the outcome the maintained
+  manual door really commits - the one succeeded operation under a `kind="tool"`
+  run in the session's conversation (the v6-native runtime never writes a tool
+  `Message` row) - and the durable entry carries the operation's identity as
+  provenance. The read door now resolves such operation entries through the
+  operation's committed result as a tool message; an entry without one stays
+  an integrity error.
+- `tests/fixtures/planning_v2/native_journey.py` (fixture rework, owner Task 4
+  fix 2/3): the manual lane now enters through the real manual API route
+  (`manual_tool_command`, `POST /api/runs/{conversation_id}/tools`); `claim_live_tool_writer`
+  leaves a real queue-door claim LIVE for the writer-race witness, and
+  `settle_live_writer` settles a held claim under its own worker identity.
+  `install_live_writer_witness` (the monkeypatched attempt edge) was retired:
+  the race runs on genuine claims with deterministic barriers.
+- `tests/fixtures/planning_v2/ability_transports.py` (fixture rework, owner
+  Task 4 fix 4): the AWS double injects a canned STS/S3 HTTP transport BENEATH
+  the real `AwsRoleBroker` through its own `transport_factory` seam - connector
+  validation, session usability and the role-exchange identity check all run -
+  and `identity_account` lets the canned caller-identity lie so the real
+  broker's refusal, not the fixture, decides.
+- `responses/ability-{brave,tavily,workspace-read}.json` (scenario rework, owner
+  Task 4 fix 1): the draft_plan scripts now carry reviewed numeric criteria over
+  the EXISTING committed result shapes (`returned_count`, `size_bytes`); no
+  handler field was added.
+- `tests/test_v6_native_abilities.py` (40 nodes): six capabilities earn
+  evidence-backed passing witnesses (published artifact bytes or the operation's
+  committed observation payload, expectation recomputed from stored CSV bytes);
+  `workspace_list_files` and `aws_read_catalog` keep honest abstentions at the
+  request-to-plan compiler boundary (their committed payload names no numeric
+  key this stage rebuilds). The manual-import nodes drive the real manual API
+  outcome, duplicate delivery and a real foreign committed outcome; the race
+  node exercises two live claims with the session door deciding.
+- Maintained nodes updated at the boundary (same node IDs unless noted):
+  `test_session_admission.py::test_manual_outcome_is_imported_once_under_owner`,
+  `test_planning_v2_journeys.py::test_manual_tool_import_serializes_once`,
+  `test_planning_v2_integration_journeys.py::test_manual_tool_outcome_imported_once_under_owner`
+  (real manual run + committed operation, not a fabricated tool Message);
+  `test_session_history.py::test_operation_reference_without_message_reference_is_integrity_error`
+  renamed to `test_operation_reference_without_committed_result_is_integrity_error`
+  with a new positive read node. `test_v6_native_plan_verification.py` adds the
+  observation-door lanes (resolve-under-operation-identity, tampered, skipped,
+  foreign-run - all fail closed).
