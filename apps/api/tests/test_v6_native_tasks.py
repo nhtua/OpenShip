@@ -160,20 +160,21 @@ def test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid(
 def test_tampered_result_bytes_never_reach_a_later_stage(
     client, authorized_client, monkeypatch, tmp_path
 ):
-    """The byte door, outside any session, never hands out swapped bytes.
+    """A record whose stored bytes no longer prove its identity is never ``inspected``.
 
     The catalog names a committed result as evidence a later stage may reuse,
-    and its receipt marks how far the DURABLE ROW proves the pinned identity.
-    A ready row whose stored bytes were swapped in after publication still
-    proves its identity, so the receipt keeps naming it - but the byte door
-    that decides what actually reaches a stage rehashes what the store hands
-    back, drops the record from the projection, and the prompt renders it as
-    named, never read: a later stage never cites bytes it cannot read back
-    intact.
+    and its receipt marks how far the stage CHECKED the record: ``inspected``
+    only when the stored bytes were actually read through the store door and
+    rehashed against the recorded digest. A ready row whose stored bytes were
+    swapped in after publication proves nothing about its bytes, so the
+    receipt names it at most - ``metadata`` - and the projection window, the
+    prompt surface and the receipt's ``require(..., inspected=True)`` door
+    all agree: the swapped record's bytes never reach a later stage.
     """
     from src.openship.artifacts.models import Artifact
     from src.openship.execution.models import ToolOperation
     from src.openship.runs.sessions.evidence import (
+        EvidenceReferenceError,
         build_stage_catalog,
         read_projected_bytes,
         resolve_inspected_projection,
@@ -236,17 +237,21 @@ def test_tampered_result_bytes_never_reach_a_later_stage(
         )
         window = resolve_inspected_projection(db, tampered, max_refs=8)
     assert len(tampered.result_refs) == 1
-    assert tampered.result_refs[0].availability == "inspected", (
-        "the durable row still proves the pinned identity the receipt names"
+    assert tampered.result_refs[0].availability == "metadata", (
+        "the receipt stamps ``inspected`` only from the byte door: the swapped "
+        "bytes fail the rehash, so the record is named at most"
     )
     token = tampered.result_refs[0].token
-    assert token in {ref.token for ref, _row in window}, (
-        "the identity window covers the record the row still proves"
+    assert token not in {ref.token for ref, _row in window}, (
+        "the projection windows only records the receipt stamped inspected, "
+        "and this one never got that stamp"
     )
+    with pytest.raises(EvidenceReferenceError):
+        tampered.require(token, inspected=True)
     excerpts = read_projected_bytes(window)
     assert token not in excerpts, (
-        "the byte door rehashes what the store hands back and drops the "
-        "swapped record: its bytes never reach a later stage"
+        "the byte door never hands out swapped bytes: the record is not even "
+        "in the window it would have to pass through"
     )
 
 

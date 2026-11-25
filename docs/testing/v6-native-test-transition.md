@@ -1412,3 +1412,55 @@ attempt, operation, verdict or summary row as fixture success.
 - `tests/test_task_continuation_handoff.py` (rewrite-current, one case): the
   two canned answers and the pinned `assistant_response` re-pinned with the
   basis line.
+
+## Task 3 fix round 5 (scoped re-review of cb67979)
+
+The same rules apply: every entry below keeps the case's original safety claim
+and only re-pins it onto the current product shape. Nothing was weakened,
+xfailed, deselected or deleted; no connected case composes a task, plan,
+attempt, operation, verdict or summary row as fixture success.
+
+- `src/openship/runs/sessions/evidence.py` (product doors): `EvidenceRef.availability`
+  defaults to `metadata`, and `build_stage_catalog` stamps `inspected` ONLY from
+  the byte door - the stored bytes read through the store and rehashed against
+  the recorded digest (a plain identity triple, so the read session closes
+  before any byte is asked for); missing, unreadable or tampered bytes stamp
+  `metadata` at most. `resolve_catalog_pointers` now hands out the storage keys
+  and output-row identities the byte door needs. The receipt's `require(...,
+  inspected=True)`, the projection window and the prompt surface all agree with
+  the stamp.
+- `src/openship/runs/conversation_graph.py` (answer stage): the basis contract's
+  artifact side now requires at least one ARTIFACT or OPERATION citation from the
+  projected evidence set - message citations name conversation, never record
+  bytes, so `Basis: artifact` behind message citations alone refuses.
+- `tests/fixtures/planning_v2/responses/native-artifact-basis-message-cite.json`
+  (new): the chart leg plus an answer declaring `Basis: artifact` whose only
+  citation is the conversation's own admitted turn.
+- `tests/test_v6_native_followups.py::test_artifact_basis_citing_only_a_message_ref_refuses`
+  (new, owner Task 3): the readable chart is rendered in the projection, but the
+  answer cites only the message token with `Basis: artifact` - the stage refuses
+  its own answer, no assistant message lands, the run ends short of completed.
+- `tests/test_v6_native_followups.py::test_axis_answer_uses_inspected_evidence_without_plan`
+  (rewrite-current): asserts the basis contract's publish side - the artifact-basis
+  answer citing the in-projection artifact ref publishes.
+- `tests/test_v6_native_followups.py::test_missing_axis_evidence_is_read_or_reported_missing`
+  and `test_metadata_only_citation_refuses_unreadable_backing` (revert to the
+  metadata contract): the receipt stamps the unreadable record `metadata` - the
+  byte door read nothing that proves the identity - the projection window never
+  covers it, and `require(..., inspected=True)` refuses; the round-4 re-pins that
+  kept the record receipt-inspected encoded the wrong expectation and are gone.
+- `tests/test_v6_native_tasks.py::test_tampered_result_bytes_never_reach_a_later_stage`
+  (revert to the metadata contract): the swapped bytes fail the rehash, so the
+  receipt names the record at most (`metadata`), the window excludes it and the
+  inspection door refuses.
+- `tests/test_v6_native_followups.py::test_default_ceilings_admit_the_full_eight_step_plan`
+  (new, owner Task 3): DEFAULT ceilings only (no profile override): the largest
+  VALID plan - eight steps, exactly the default plan-step and step ceiling - runs
+  and verifies, and the product's dispatch-charge door admits every charge; the
+  ledger settles the steps dimension exactly at the default ceiling, the boundary
+  where its own arithmetic refuses the NEXT charge. The case never calls the
+  accounting door. Reachability record: under DEFAULT ceilings no valid plan can
+  need one more charge than the ceilings allow (the plan cap equals the step
+  ceiling, graph 6 runs one attempt per step, so tool calls 8/16, model turns
+  8/20, attempts 8/24 and reserved output stay inside), which is why the
+  dispatch-charge REFUSAL case keeps the profile-declared narrowed ceiling.

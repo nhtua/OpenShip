@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID
 
@@ -32,6 +33,29 @@ from .models import ConversationSession
 
 class EvidenceReferenceError(ValueError):
     """A stage asked for evidence this scope's admission did not land."""
+
+
+def _verified_bytes(
+    storage_key: str, *, size_bytes: int, sha256: str
+) -> bytes | None:
+    """The stored bytes for one plain identity, only if they still prove it.
+
+    The store door rehashes what it reads, so bytes swapped in after
+    publication - or a file no longer on the shelf - never vouch for the
+    identity they carry. The identity is a plain triple, so this door runs
+    with no session open: the catalog's read session closes before any
+    byte is asked for.
+    """
+
+    from ..tasks.verification import _stored_bytes
+
+    return _stored_bytes(
+        SimpleNamespace(
+            relative_storage_key=storage_key,
+            size_bytes=size_bytes,
+            sha256=sha256,
+        )
+    )
 
 
 #: The only token shapes this catalog can name, as they appear inside prose.
@@ -59,7 +83,10 @@ class EvidenceRef(FrozenModel):
     already published instead of paying for it again. ``availability`` says
     how far this stage checked the record: ``inspected`` cross-checked the
     durable bytes, ``metadata`` names the identity only, ``missing`` marks
-    a record this scope admitted but can no longer read.
+    a record this scope admitted but can no longer read. ``inspected`` is
+    stamped ONLY by the byte door, after the stored bytes were actually read
+    and rehashed against the recorded digest - a record whose bytes are
+    missing, unreadable or tampered is never more than ``metadata``.
     """
 
     kind: Literal["message", "artifact", "operation", "report"]
@@ -69,7 +96,7 @@ class EvidenceRef(FrozenModel):
     media_type: str | None = Field(default=None, max_length=64)
     display_name: str | None = Field(default=None, max_length=255)
     text: str | None = Field(default=None, max_length=8_000)
-    availability: Literal["metadata", "inspected", "missing"] = "inspected"
+    availability: Literal["metadata", "inspected", "missing"] = "metadata"
     operation_id: UUID | None = None
 
     @model_validator(mode="after")
@@ -237,7 +264,14 @@ def resolve_catalog_pointers(
         ):
             raise EvidenceReferenceError("admitted_artifact_unreadable")
         selected.append(
-            (str(row.id), row.sha256, str(row.size_bytes), row.media_type, row.display_name)
+            (
+                str(row.id),
+                row.sha256,
+                str(row.size_bytes),
+                row.media_type,
+                row.display_name,
+                row.relative_storage_key,
+            )
         )
     # Earlier-task artifacts are shared CONTEXT, never inherited authority:
     # the admission pinned their identities into this run's snapshot, and this
@@ -258,7 +292,14 @@ def resolve_catalog_pointers(
         ):
             raise EvidenceReferenceError("conversation_artifact_unreadable")
         conversation.append(
-            (str(row.id), row.sha256, str(row.size_bytes), row.media_type, row.display_name)
+            (
+                str(row.id),
+                row.sha256,
+                str(row.size_bytes),
+                row.media_type,
+                row.display_name,
+                row.relative_storage_key,
+            )
         )
     operations: list[tuple[str, ...]] = []
     for operation in sorted(
@@ -270,13 +311,17 @@ def resolve_catalog_pointers(
         output_ids = json.loads(operation.output_artifact_ids or "[]")
         if not output_ids:
             continue
+        output_rows: list[tuple[str, int, str]] = []
         for item in output_ids:
             row = db.get(Artifact, UUID(item))
             if row is None or row.status != "ready":
                 # A committed result whose output row is gone cannot be named
                 # as evidence at all - the identity itself drifted.
                 raise EvidenceReferenceError("committed_result_unreadable")
-        operations.append((str(operation.id), operation.result_digest))
+            output_rows.append(
+                (row.relative_storage_key, int(row.size_bytes), row.sha256)
+            )
+        operations.append((str(operation.id), operation.result_digest, tuple(output_rows)))
     return admitted, selected, conversation, operations
 
 
@@ -292,11 +337,14 @@ def build_stage_catalog(
     The read session resolves only identities and pointers - rows, digests,
     sizes - and no artifact byte is read while any session is open: the
     pointers come back as plain values and the catalog is finished outside
-    the transaction. ``inspected`` here means the durable row still proves
-    the pinned identity; whether a record's bytes actually reach a stage is
-    the projection's byte door, asked outside any session - a record whose
-    stored bytes no longer prove its identity is never projected, and the
-    prompt renders it as named, never read.
+    the transaction, the byte door asking for each record's stored bytes
+    only after the read session's queries are done. ``inspected`` here is
+    the byte door's own verdict: the stored bytes were actually read through
+    the store and rehashed against the recorded digest. A record whose
+    bytes are missing, unreadable or tampered is named at most - ``metadata``
+    - so the receipt's :meth:`require` with ``inspected=True`` refuses it,
+    the projection never windows it, and the prompt renders it as named,
+    never read.
     """
 
     admitted, selected, conversation, operations = resolve_catalog_pointers(
@@ -307,7 +355,8 @@ def build_stage_catalog(
     )
     refs: list[EvidenceRef] = []
     for item in selected + conversation:
-        artifact_id, digest, size, media, name = item
+        artifact_id, digest, size, media, name, storage_key = item
+        read = _verified_bytes(storage_key, size_bytes=int(size), sha256=digest)
         refs.append(
             EvidenceRef(
                 kind="artifact",
@@ -316,10 +365,15 @@ def build_stage_catalog(
                 size_bytes=int(size),
                 media_type=media,
                 display_name=name,
+                availability="inspected" if read is not None else "metadata",
             )
         )
     message_refs = tuple(
-        EvidenceRef(kind="message", id=item.id, text=item.content) for item in admitted
+        # The admission read the durable row, so the message's text is the
+        # landed content itself: its bytes were read, no store door rehash
+        # applies to a row's own text.
+        EvidenceRef(kind="message", id=item.id, text=item.content, availability="inspected")
+        for item in admitted
     )
     # Committed-result evidence: the outputs the operations this run already
     # committed published. A later stage's receipt therefore names the results
@@ -332,8 +386,16 @@ def build_stage_catalog(
             id=UUID(operation_id),
             sha256=digest,
             operation_id=UUID(operation_id),
+            availability=(
+                "inspected"
+                if all(
+                    _verified_bytes(key, size_bytes=size, sha256=digest_row) is not None
+                    for key, size, digest_row in output_rows
+                )
+                else "metadata"
+            ),
         )
-        for operation_id, digest in operations
+        for operation_id, digest, output_rows in operations
     )
     payload = {
         "session_id": session_id,

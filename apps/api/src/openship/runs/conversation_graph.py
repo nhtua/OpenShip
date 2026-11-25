@@ -518,7 +518,9 @@ def build_conversation_graph(
             # rendered, artifact or operation alike: a record the receipt
             # marked inspected but the bounded window never reached is named,
             # not read, and a claim resting on it is refused. An artifact-
-            # basis claim with no such citation behind it is refused; a
+            # basis claim must cite at least one record whose bytes this turn
+            # rendered - message citations name conversation, never record
+            # bytes, so artifact basis behind messages alone is refused; a
             # conversational-basis answer cites no record bytes at all and
             # publishes whatever record names its prose happens to mention.
             projected = frozenset(excerpts)
@@ -542,12 +544,14 @@ def build_conversation_graph(
                     ),
                 ) from invalid
             if basis == "artifact":
-                if not cited:
+                if not any(ref.kind in ("artifact", "operation") for ref in cited):
                     raise ProviderError(
                         "invalid_response",
                         safe_message=(
                             "The answer declared its claim resting on record "
-                            "bytes but cited no admitted record this turn read."
+                            "bytes but cited no record this turn's projection "
+                            "rendered - a message citation names conversation, "
+                            "never record bytes."
                         ),
                     )
             elif any(ref.kind in ("artifact", "operation") for ref in cited):

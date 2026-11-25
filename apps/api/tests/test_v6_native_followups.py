@@ -486,6 +486,10 @@ def test_axis_answer_uses_inspected_evidence_without_plan(
     admitted = catalog.require(token)
     assert admitted.availability == "inspected"
     assert "city" in answer.content
+    assert "Basis: artifact" in answer.content, (
+        "the basis contract's publish side: an artifact-basis answer whose "
+        "citation names a record this turn's projection rendered publishes"
+    )
 
     # What the provider actually received: the answer's own instruction carried
     # the citation surface AND the bytes the receipt marked inspected - the
@@ -504,14 +508,14 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
 
     The chart's stored object loses its bytes after the chart task published
     it (the store is this lane's own external edge), so the row still names
-    the identity and the receipt keeps the record - but the byte door that
-    decides what reaches a stage, run outside any session, drops it from the
-    projection: the request names the record and carries no projection of it.
-    The script is the SAME one the inspected leg ran: its request-keyed pair
-    carries the inspected answer and the abstain answer, and this leg's own
-    request - which named the record without projecting it - selects the
-    abstain one. The honest answer declares a conversational basis and cites
-    nothing, so it publishes.
+    the identity - but the receipt stamps ``inspected`` only from the byte
+    door, and the file is gone: the record is named at most (``metadata``),
+    the projection window never covers it, and the request names the record
+    and carries no projection of it. The script is the SAME one the inspected
+    leg ran: its request-keyed pair carries the inspected answer and the
+    abstain answer, and this leg's own request - which named the record
+    without projecting it - selects the abstain one. The honest answer
+    declares a conversational basis and cites nothing, so it publishes.
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-axis")
@@ -555,13 +559,16 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
         window = resolve_inspected_projection(db, catalog, max_refs=8)
     assert token not in answer.content, "the honest abstain cites no record at all"
     admitted = catalog.require(token)
-    assert admitted.availability == "inspected", (
-        "the durable row still proves the identity the receipt names"
+    assert admitted.availability == "metadata", (
+        "the receipt stamps ``inspected`` only when the byte door read and "
+        "rehashed the stored bytes: the file is gone, so the record is named"
     )
-    # The byte door, outside any session, is what keeps the bytes out: the
-    # identity window covers the record, the store read drops it.
-    assert token in {ref.token for ref, _row in window}, (
-        "the identity window covers the record the row still proves"
+    with pytest.raises(EvidenceReferenceError):
+        catalog.require(token, inspected=True)
+    # The window covers only records the receipt stamped inspected, so the
+    # unreadable record never enters it and its bytes never reach the stage.
+    assert token not in {ref.token for ref, _row in window}, (
+        "the projection windows only byte-verified records, never this one"
     )
     excerpts = read_projected_bytes(window)
     assert token not in excerpts, (
@@ -585,11 +592,12 @@ def test_metadata_only_citation_refuses_unreadable_backing(
     """A claim resting on a record whose bytes were never read is refused.
 
     Same unreadable chart, but this script's answer rests its axis claim on
-    the record, cites it and declares an artifact basis: the byte door - run
-    outside any session - refused to project that record's bytes, so the
-    citation names bytes this turn never read. The stage refuses its own
-    answer: no assistant message lands, the admitted turn and the session
-    stay as they are, and the run ends short of completed.
+    the record, cites it and declares an artifact basis: the receipt never
+    stamped that record ``inspected`` - the byte door read nothing that
+    proves the identity, so the record is named at most - and the citation
+    door refuses a claim resting on bytes this turn never read. The stage
+    refuses its own answer: no assistant message lands, the admitted turn
+    and the session stay as they are, and the run ends short of completed.
     """
 
     journey = _lane(
@@ -644,6 +652,101 @@ def test_metadata_only_citation_refuses_unreadable_backing(
     served = "\n".join(item for item in journey.transport.observed_contents[-1] if item)
     assert f"{token} [metadata]" in served
     assert f"{token} [inspected]" not in served
+    assert journey.live_factory_calls == []
+
+    # The receipt itself carries the refusal's cause: the unreadable record
+    # was never stamped inspected, so the receipt's inspection door refuses
+    # any claim resting on it.
+    from src.openship.runs.sessions.evidence import build_stage_catalog
+
+    with TestSessionLocal() as db:
+        run = db.get(Run, UUID(run_id))
+        catalog = build_stage_catalog(
+            db,
+            session_id=run.session_id,
+            run_id=run.id,
+            execution=ExecutionConfigV6.model_validate_json(
+                run.execution_configuration
+            ),
+        )
+    assert catalog.require(token).availability == "metadata"
+    with pytest.raises(EvidenceReferenceError):
+        catalog.require(token, inspected=True)
+
+
+def test_artifact_basis_citing_only_a_message_ref_refuses(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """``Basis: artifact`` behind message citations alone is refused.
+
+    The chart is admitted with readable bytes - the projection renders it -
+    but this script's answer names only the conversation's own turn as its
+    citation and declares its claim resting on record bytes. A message
+    citation names conversation, never record bytes, so the basis contract
+    refuses the answer: no assistant message lands, the admitted turn and
+    the session stay as they are, and the run ends short of completed.
+    """
+
+    journey = _lane(
+        monkeypatch,
+        client,
+        authorized_client,
+        tmp_path,
+        "native-artifact-basis-message-cite",
+    )
+    leg = _chart_leg(journey, WAGES)
+    conversation_id = UUID(leg["conversation_id"])
+    chart = leg["chart"]
+    token = f"artifact:{chart.id}:{chart.sha256}"
+
+    run_id = journey.submit_turn(AXIS_REQUEST)
+    with TestSessionLocal() as db:
+        turn = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "user",
+                Message.run_id == UUID(run_id),
+            )
+            .one()
+        )
+    #: The canned answer cites the conversation's own admitted turn: the
+    # transport replays the placeholder with this run's message token.
+    journey.evidence_tokens.append(f"message:{turn.id}")
+    assert journey.drain() == [True]
+
+    with TestSessionLocal() as db:
+        answers = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "assistant",
+                Message.run_id == UUID(run_id),
+            )
+            .all()
+        )
+        run = db.get(Run, UUID(run_id))
+        admitted_turn = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "user",
+                Message.run_id == UUID(run_id),
+            )
+            .one()
+        )
+    assert answers == [], (
+        "an artifact basis behind message citations alone cites no record "
+        "bytes: the stage refused its own answer"
+    )
+    assert run.status not in ("completed", "queued")
+    assert admitted_turn.content == AXIS_REQUEST, "the admitted turn stays as it was"
+
+    # The refusal's cause is the citation shape, not the evidence: the request
+    # carried the chart's rendered bytes, and the answer still cited only the
+    # conversation's own turn.
+    served = "\n".join(item for item in journey.transport.observed_contents[-1] if item)
+    assert f"{token} [inspected] bytes read:" in served
     assert journey.live_factory_calls == []
 
 
@@ -1051,6 +1154,86 @@ def test_default_episode_ceiling_refuses_next_dispatch_at_the_door(
     assert journey.transport.script_consumed == 5, (
         "the fourth step's scripted answer was never consumed"
     )
+    assert journey.live_factory_calls == []
+
+
+def test_default_ceilings_admit_the_full_eight_step_plan(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """DEFAULT ceilings, no profile override: the charge door admits every
+    charge of the largest valid plan, and the ledger names the ceiling it
+    enforced.
+
+    The plan is the biggest VALID one the admission can admit - eight steps,
+    exactly the default plan-step and step ceiling - and every step verifies,
+    so the episode pays one model turn, one generation attempt and one tool
+    call per step and nothing else. The product's own dispatch-charge door
+    admits all of it: the run reaches its verified END. The ledger then
+    settles the steps dimension at exactly the default ceiling, which is
+    where the door's arithmetic (used + reserved + amount > limit) would
+    refuse the NEXT charge - a ninth step's charge - and no VALID plan can
+    reach that refusal: the plan cap equals the step ceiling and graph 6
+    runs one attempt per step, so tool calls (8 of 16), model turns (8 of
+    20), attempts (8 of 24) and reserved output (8 requests under 48,000)
+    all stay inside their default ceilings. The reachable dispatch-charge
+    refusal is the narrowed-ceiling shape the case above drives.
+    """
+
+    from src.openship.runs.tasks.allowances import TaskAllowanceRecord
+
+    journey = _lane(
+        monkeypatch,
+        client,
+        authorized_client,
+        tmp_path,
+        "native-eight-step",
+        pinned=False,
+    )
+    journey.enable_sandbox()
+    conversation_id = journey.create_conversation(title="Default ceilings")
+    uploaded = journey.upload_csv("wages.csv", WAGES)
+    run_id = journey.submit_turn(TWO_PASS_REQUEST, artifact_ids=[uploaded])
+    assert journey.drain() == [True]
+
+    with TestSessionLocal() as db:
+        run = db.get(Run, UUID(run_id))
+        task = (
+            db.query(TaskRecord)
+            .filter_by(conversation_id=UUID(conversation_id))
+            .one()
+        )
+        attempts = (
+            db.query(TaskStepAttempt)
+            .filter_by(run_id=UUID(run_id))
+            .all()
+        )
+        operations = (
+            db.query(ToolOperation)
+            .filter_by(conversation_id=UUID(conversation_id))
+            .count()
+        )
+        allowance = db.get(TaskAllowanceRecord, task.id)
+        execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
+    assert (
+        execution.episode_limits.max_plan_steps == 8
+        and execution.episode_limits.max_tool_calls == 16
+        and execution.episode_limits.max_model_turns == 20
+        and execution.episode_limits.max_generation_attempts == 24
+        and execution.episode_limits.max_output_tokens == 48_000
+    ), "the episode runs on the DEFAULT ceilings: no profile override"
+    assert run.status == "completed", (
+        "the product's own charge door admitted every step's work"
+    )
+    assert len(attempts) == 8 and all(
+        row.status == "succeeded" and row.ordinal == 1 for row in attempts
+    ), "one attempt per step: no repair or retry stands in for the admission"
+    assert operations == 8 and len(journey.sandbox_provider.commands) == 8
+    consumed = json.loads(allowance.consumed_json)
+    assert consumed["steps"] == 8, (
+        "the steps dimension settled exactly at the default ceiling - the "
+        "door's own arithmetic refuses the NEXT charge at this boundary"
+    )
+    assert consumed["tool_calls"] == 8 and consumed["model_turns"] == 8
     assert journey.live_factory_calls == []
 
 
