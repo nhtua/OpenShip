@@ -84,7 +84,7 @@
     },
     "answer": {
       "parts": [
-        "The chart's X axis is the city, read from the admitted chart document.\nBacked by:"
+        "The chart's X axis is the city, read from the admitted chart document."
       ],
       "finish_reason": "stop",
       "usage": [

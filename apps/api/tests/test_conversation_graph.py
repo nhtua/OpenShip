@@ -235,7 +235,7 @@ def _input(content, sequence):
 
 
 def test_end_then_new_input_keeps_messages():
-    clients = FakeClients(["first reply", "second reply"])
+    clients = FakeClients(["first reply\nBasis: conversational", "second reply\nBasis: conversational"])
     graph = build_conversation_graph(
         InMemorySaver(),
         runtime_factory=_durable_runtime_factory(clients, content="first"),
@@ -245,17 +245,17 @@ def test_end_then_new_input_keeps_messages():
     first = graph.invoke({"new_input": _input("first", 0)}, config=config, durability="sync")
     second = graph.invoke({"new_input": _input("second", 2)}, config=config, durability="sync")
 
-    assert first["assistant_response"] == "first reply"
-    assert second["assistant_response"] == "second reply"
+    assert first["assistant_response"] == "first reply\nBasis: conversational"
+    assert second["assistant_response"] == "second reply\nBasis: conversational"
     assert [entry["message"]["content"] for entry in second["entries"]] == [
         "first",
-        "first reply",
+        "first reply\nBasis: conversational",
         "second",
-        "second reply",
+        "second reply\nBasis: conversational",
     ]
     assert len(clients.requests[1].messages) == 3
     assert clients.requests[1].messages[0].content == "first"
-    assert clients.requests[1].messages[1].content == "first reply"
+    assert clients.requests[1].messages[1].content == "first reply\nBasis: conversational"
     assert second["entries"][1]["id"] == second["entries"][1]["provenance"]["record_id"]
 
 
@@ -316,7 +316,7 @@ def test_interrupt_is_not_final_answer():
 
 
 def test_new_episode_clears_cursor_not_history():
-    clients = FakeClients(["first reply", "next reply"])
+    clients = FakeClients(["first reply\nBasis: conversational", "next reply\nBasis: conversational"])
     graph = build_conversation_graph(
         InMemorySaver(),
         runtime_factory=_durable_runtime_factory(clients, content="first"),
@@ -344,11 +344,11 @@ def test_new_episode_clears_cursor_not_history():
 
 
 def test_incompatible_provider_private_state_not_forwarded():
-    clients = FakeClients(["reply"])
+    clients = FakeClients(["reply\nBasis: conversational"])
     graph = build_conversation_graph(
         InMemorySaver(),
         runtime_factory=_durable_runtime_factory(
-            clients, content="question", input_frontier=4
+            clients, content="question", input_frontier=4, context_bytes=2_048
         ),
     )
     entries = [
@@ -477,7 +477,7 @@ def test_provider_cannot_switch_inside_active_episode():
 
     session_id, run_id = _durable_lane_rows("first")
     initial = _runtime(
-        FakeClients(["reply"]),
+        FakeClients(["reply\nBasis: conversational"]),
         run_id=run_id,
         session_id=session_id,
         session_factory=TestSessionLocal,

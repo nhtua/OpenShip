@@ -43,7 +43,7 @@ from src.openship.workspace.models import Project
 
 
 class _Clients:
-    def __init__(self, answer="saved answer", publish=None):
+    def __init__(self, answer="saved answer\nBasis: conversational", publish=None):
         self.calls = 0
         self.answer_text = answer
         self.publish_call = publish
@@ -437,7 +437,7 @@ def test_provider_response_commit_failure_disposes_charged_attempt(monkeypatch):
                 pin_profile(profile_spec("primary-fixture")), reason="initial"
             )
             recorder.finish(self.last_attempt_id, "succeeded")
-            return "answer"
+            return "answer\nBasis: conversational"
 
     original_commit = stages.commit_stage_result
     fail_once = True
@@ -636,7 +636,7 @@ def test_database_attempt_reference_is_persisted_in_generation_stage():
                 pin_profile(profile_spec("primary-fixture")), reason="initial"
             )
             recorder.finish(self.last_attempt_id, "succeeded")
-            return "answer"
+            return "answer\nBasis: conversational"
 
     runtime = _runtime(RecorderClient(), session_id, run_id)
     graph = build_conversation_graph(InMemorySaver(), runtime_factory=lambda: runtime)
@@ -808,7 +808,7 @@ def test_checkpoint_lag_between_operation_and_publication_publishes_once(monkeyp
             published.append(entry.id)
             return entry
 
-    clients = _Clients(answer="saved answer", publish=publish)
+    clients = _Clients(answer="saved answer\nBasis: conversational", publish=publish)
     runtime = _runtime(clients, session_id, run_id)
     saver = _FailAfterStageSaver(session_id)
     episode = build_conversation_graph(saver, runtime_factory=lambda: runtime)

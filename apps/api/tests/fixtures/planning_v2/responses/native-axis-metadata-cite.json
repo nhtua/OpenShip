@@ -85,7 +85,7 @@
     },
     "answer": {
       "parts": [
-        "The chart's X axis is the city, read from the admitted chart document. @evidence:0"
+        "The chart's X axis is the city, read from the admitted chart document. @evidence:0\nBasis: artifact"
       ],
       "finish_reason": "stop",
       "usage": [

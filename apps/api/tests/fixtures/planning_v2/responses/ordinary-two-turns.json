@@ -10,7 +10,11 @@
         "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The turn asks about the conversation itself, so nothing needs a task.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
       ],
       "finish_reason": "stop",
-      "usage": [310, 42, 352]
+      "usage": [
+        310,
+        42,
+        352
+      ]
     }
   },
   {
@@ -21,10 +25,14 @@
     },
     "answer": {
       "parts": [
-        "first public answer"
+        "first public answer\nBasis: conversational"
       ],
       "finish_reason": "stop",
-      "usage": [280, 6, 286]
+      "usage": [
+        280,
+        6,
+        286
+      ]
     }
   },
   {
@@ -38,7 +46,11 @@
         "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The follow-up still answers from the conversation already held.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
       ],
       "finish_reason": "stop",
-      "usage": [420, 44, 464]
+      "usage": [
+        420,
+        44,
+        464
+      ]
     }
   },
   {
@@ -49,10 +61,14 @@
     },
     "answer": {
       "parts": [
-        "second public answer"
+        "second public answer\nBasis: conversational"
       ],
       "finish_reason": "stop",
-      "usage": [390, 7, 397]
+      "usage": [
+        390,
+        7,
+        397
+      ]
     }
   }
 ]

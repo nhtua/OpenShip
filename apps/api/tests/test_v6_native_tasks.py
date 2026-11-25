@@ -160,17 +160,24 @@ def test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid(
 def test_tampered_result_bytes_never_reach_a_later_stage(
     client, authorized_client, monkeypatch, tmp_path
 ):
-    """``inspected`` means the bytes are really there and still prove identity.
+    """The byte door, outside any session, never hands out swapped bytes.
 
-    The catalog names a committed result as evidence a later stage may reuse.
-    A ready row whose stored bytes were swapped in after publication must NOT
-    stay inspected: the maintained reader rehashes what the store hands back,
-    so the receipt downgrades to ``metadata`` - a later stage never cites
-    bytes it cannot read back intact.
+    The catalog names a committed result as evidence a later stage may reuse,
+    and its receipt marks how far the DURABLE ROW proves the pinned identity.
+    A ready row whose stored bytes were swapped in after publication still
+    proves its identity, so the receipt keeps naming it - but the byte door
+    that decides what actually reaches a stage rehashes what the store hands
+    back, drops the record from the projection, and the prompt renders it as
+    named, never read: a later stage never cites bytes it cannot read back
+    intact.
     """
     from src.openship.artifacts.models import Artifact
     from src.openship.execution.models import ToolOperation
-    from src.openship.runs.sessions.evidence import build_stage_catalog
+    from src.openship.runs.sessions.evidence import (
+        build_stage_catalog,
+        read_projected_bytes,
+        resolve_inspected_projection,
+    )
 
     journey = NativeJourney(
         monkeypatch, client, authorized_client, tmp_path, scenario="native-wages", tools=True
@@ -227,9 +234,19 @@ def test_tampered_result_bytes_never_reach_a_later_stage(
             run_id=run.id,
             execution=execution,
         )
+        window = resolve_inspected_projection(db, tampered, max_refs=8)
     assert len(tampered.result_refs) == 1
-    assert tampered.result_refs[0].availability == "metadata", (
-        "a ready row whose bytes no longer match its digest stays metadata"
+    assert tampered.result_refs[0].availability == "inspected", (
+        "the durable row still proves the pinned identity the receipt names"
+    )
+    token = tampered.result_refs[0].token
+    assert token in {ref.token for ref, _row in window}, (
+        "the identity window covers the record the row still proves"
+    )
+    excerpts = read_projected_bytes(window)
+    assert token not in excerpts, (
+        "the byte door rehashes what the store hands back and drops the "
+        "swapped record: its bytes never reach a later stage"
     )
 
 

@@ -1331,3 +1331,84 @@ attempt, operation, verdict or summary row as fixture success.
   and `test_answer_excerpts_mark_their_cut_bytes` (new, owner Task 3): a claim
   citing a receipt-inspected record the projection window never reached is
   refused, and a projection cut at its bound renders `[truncated]`.
+
+## Task 3 fix round 4 (scoped re-review of 70c57d6)
+
+The same rules apply: every entry below keeps the case's original safety claim
+and only re-pins it onto the current product shape. Nothing was weakened,
+xfailed, deselected or deleted; no connected case composes a task, plan,
+attempt, operation, verdict or summary row as fixture success.
+
+- `src/openship/runs/sessions/evidence.py` (product doors): `build_stage_catalog`
+  split into `resolve_catalog_pointers` (the read session resolves identities and
+  pointers ONLY - rows, digests, sizes - and reads no bytes) plus pure catalog
+  construction outside any session; no artifact byte is read while a session is
+  open. `read_projected_bytes` DROPS a record whose stored bytes no longer prove
+  its identity (the prompt renders it named, never read; citations resting on it
+  refuse) instead of raising, and now vouches every output row of a committed
+  result. `require_citations` gained the `projected` door: the in-projection
+  membership rule applies to artifact AND operation citations alike. `answer_basis`
+  replaces `declared_backing`: the answer contract's final `Basis:` line names
+  `conversational` or `artifact`; omission declares nothing.
+- `src/openship/runs/conversation_graph.py` (answer stage): the basis contract
+  replaces the omission-as-proof rule - an answer declaring no basis refuses,
+  an artifact-basis claim must cite non-empty in-projection records, a
+  conversational-basis answer cites no record bytes and publishes whatever
+  record names its prose mentions; the stage instruction states the contract;
+  the receipt commit re-validates every projected artifact identity (all output
+  rows of a committed result included).
+- `tests/fixtures/planning_v2/native_journey.py` - `_SCENARIO_SCRIPTS` gained
+  `native-tool-charge` and dropped `native-nine-step`: the ceiling case moved
+  from the planning-door refusal to the dispatch-charge stop.
+- `tests/fixtures/planning_v2/responses/native-tool-charge.json` (new): a VALID
+  four-step plan (inside the admitted plan-step cap) whose execution needs more
+  generation attempts than the profile-declared cap admits.
+- `tests/fixtures/planning_v2/responses/native-nine-step.json` (deleted): its
+  nine-step planning-door shape no longer carries the ceiling claim; the
+  dispatch-charge shape above replaces it.
+- `tests/fixtures/planning_v2/responses/native-axis.json`,
+  `native-axis-metadata-cite.json`, `native-message-only.json`,
+  `native-window-cite.json`, `native-journey.json`, `ordinary-two-turns.json`
+  (fixture re-pins): answer entries gained the contract's `Basis:` line
+  (`artifact` where the claim cites in-projection records, `conversational`
+  elsewhere); `native-uncited-artifact-claim.json`'s answer declares NO basis -
+  the refusal is the omission door.
+- `tests/test_v6_native_followups.py::test_default_episode_ceiling_refuses_next_dispatch_at_the_door`
+  (rewrite, product-stop): the plan is VALID (four steps inside the cap); the
+  profile declares the operator attempt cap; three steps run fully, and the
+  fourth step's model-turn charge - the product's own accounting door on the
+  dispatch path - refuses BEFORE the provider call: run `timed_out`/`budget_exceeded`,
+  three succeeded attempts ordinal 1, three operations/commands, five requests
+  consumed, the fourth step's answer never consumed. The case never calls the
+  accounting door itself.
+- `tests/test_v6_native_followups.py::test_beyond_window_operation_citation_refuses_unread_backing`
+  (new, owner Task 3): the real chart leg's run catalog, a one-record window;
+  the committed result sorted past the window is receipt-inspected but never
+  rendered, and `require_citations(projected=...)` refuses the claim citing it.
+- `tests/test_v6_native_followups.py::test_missing_axis_evidence_is_read_or_reported_missing`
+  and `test_metadata_only_citation_refuses_unreadable_backing` (rewrite-current):
+  re-pinned from the catalog's byte-rehash `metadata` downgrade onto the current
+  doors - the receipt keeps naming the identity, the byte door outside any
+  session drops the record from the projection, and the citation rule refuses
+  claims resting on it.
+- `tests/test_v6_native_tasks.py::test_tampered_result_bytes_never_reach_a_later_stage`
+  (rewrite-current): the receipt keeps the record inspected (the durable row
+  still proves the pinned identity); the byte door rehashes and DROPS the
+  swapped record, so its bytes never reach a later stage.
+- `tests/test_conversation_graph.py` (rewrite-current, four cases): canned
+  answer legs re-pinned with the contract's `Basis: conversational` line; the
+  provider-private-state case also raised the unit runtime's context budget so
+  the longer answer keeps that case's own overflow shape.
+- `tests/test_v6_native_connected.py` (rewrite-current, two cases): the
+  `ordinary-two-turns` script's answer entries carry the basis line.
+- `tests/test_session_stage_replay.py` (rewrite-current, six cases): the
+  `_Clients` canned answer and the two recorder-client answer legs re-pinned
+  with the basis line the stage contract requires.
+- `tests/test_planning_v2_integration_journeys.py` (rewrite-current, one case):
+  inherits the `_Clients` re-pin above.
+- `tests/test_v6_checkpoint_b_qualification.py` (rewrite-current, one case): the
+  monkeypatched graph-leg turn is leg-aware - assessment envelope for
+  interpretation, basis-declaring answer for the answer stage.
+- `tests/test_task_continuation_handoff.py` (rewrite-current, one case): the
+  two canned answers and the pinned `assistant_response` re-pinned with the
+  basis line.

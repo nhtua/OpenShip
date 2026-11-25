@@ -248,10 +248,22 @@ def test_v6_worker_reconciles_unsettled_dispatch_without_redispatch(monkeypatch)
         )
         db.commit()
 
+    # The graph's two legs answer through the maintained provider door: the
+    # interpretation leg with the assessment envelope, the answer leg with a
+    # plain answer that declares its basis under the stage contract.
+    leg_texts = iter(
+        (
+            (
+                '{"assessment": {"classification": "informational", '
+                '"failure": "none"}}'
+            ),
+            "saved answer\nBasis: conversational",
+        )
+    )
+
     async def _one_graph_leg_turn(request, *_args, **_kwargs):
         return ProviderTurnResult(
-            text='{"assessment": {"classification": "informational", '
-            '"failure": "none"}}',
+            text=next(leg_texts, "saved answer\nBasis: conversational"),
             tool_calls=(),
             selected_profile_id="primary",
             finish_reason="stop",

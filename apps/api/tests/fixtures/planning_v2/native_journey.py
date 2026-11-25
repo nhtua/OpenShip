@@ -54,7 +54,7 @@ _SCENARIO_SCRIPTS = (
     "native-message-only",
     "native-uncited-artifact-claim",
     "native-window-cite",
-    "native-nine-step",
+    "native-tool-charge",
     "native-style",
     "native-journey",
     "native-two-pass-stop",

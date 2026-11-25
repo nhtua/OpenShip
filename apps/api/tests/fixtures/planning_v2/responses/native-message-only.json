@@ -84,7 +84,7 @@
     },
     "answer": {
       "parts": [
-        "You first asked me to draw the wage chart and the conversation records a chart.json among its uploads; that is what the conversation itself says, so no record's bytes are needed to answer it."
+        "You first asked me to draw the wage chart and the conversation records a chart.json among its uploads; that is what the conversation itself says, so no record's bytes are needed to answer it.\nBasis: conversational"
       ],
       "finish_reason": "stop",
       "usage": [

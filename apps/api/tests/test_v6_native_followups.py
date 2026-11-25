@@ -31,8 +31,12 @@ from src.openship.chat.models import Message
 from src.openship.execution.models import ToolOperation
 from src.openship.runs.models import Run
 from src.openship.runs.sessions.evidence import (
+    EvidenceReferenceError,
     build_stage_catalog,
     cited_tokens,
+    read_projected_bytes,
+    require_citations,
+    resolve_inspected_projection,
 )
 from src.openship.runs.sessions.models import SessionStageRecord
 from src.openship.runs.tasks.models import TaskRecord, TaskStepAttempt
@@ -498,13 +502,16 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
 ):
     """Unreadable bytes stay an explicit gap: the axis is never invented.
 
-    The chart's stored object loses its bytes after the chart task published it
-    (the store is this lane's own external edge), so the receipt labels the
-    record ``metadata`` and the answer says the axis was not read. The script
-    is the SAME one the inspected leg ran: its request-keyed pair carries the
-    inspected answer and the abstain answer, and the leg's own request - which
-    named the record without projecting it - selects the abstain one. The
-    honest shape cites nothing, so it publishes.
+    The chart's stored object loses its bytes after the chart task published
+    it (the store is this lane's own external edge), so the row still names
+    the identity and the receipt keeps the record - but the byte door that
+    decides what reaches a stage, run outside any session, drops it from the
+    projection: the request names the record and carries no projection of it.
+    The script is the SAME one the inspected leg ran: its request-keyed pair
+    carries the inspected answer and the abstain answer, and this leg's own
+    request - which named the record without projecting it - selects the
+    abstain one. The honest answer declares a conversational basis and cites
+    nothing, so it publishes.
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-axis")
@@ -545,11 +552,21 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
         catalog = build_stage_catalog(
             db, session_id=run.session_id, run_id=run.id, execution=execution
         )
+        window = resolve_inspected_projection(db, catalog, max_refs=8)
     assert token not in answer.content, "the honest abstain cites no record at all"
     admitted = catalog.require(token)
-    assert admitted.availability == "metadata"
-    with pytest.raises(ValueError):
-        catalog.require(token, inspected=True)
+    assert admitted.availability == "inspected", (
+        "the durable row still proves the identity the receipt names"
+    )
+    # The byte door, outside any session, is what keeps the bytes out: the
+    # identity window covers the record, the store read drops it.
+    assert token in {ref.token for ref, _row in window}, (
+        "the identity window covers the record the row still proves"
+    )
+    excerpts = read_projected_bytes(window)
+    assert token not in excerpts, (
+        "the byte door refuses to project bytes that no longer prove the row"
+    )
     assert "missing" in answer.content
     assert "dashed" not in answer.content
 
@@ -567,11 +584,12 @@ def test_metadata_only_citation_refuses_unreadable_backing(
 ):
     """A claim resting on a record whose bytes were never read is refused.
 
-    Same unreadable chart, but this script's answer rests its axis claim on the
-    record and cites it: the receipt marked that record ``metadata``, so the
-    citation names bytes this turn never read. The stage refuses its own answer
-    - no assistant message lands, the admitted turn and the session stay as
-    they are, and the run ends short of completed.
+    Same unreadable chart, but this script's answer rests its axis claim on
+    the record, cites it and declares an artifact basis: the byte door - run
+    outside any session - refused to project that record's bytes, so the
+    citation names bytes this turn never read. The stage refuses its own
+    answer: no assistant message lands, the admitted turn and the session
+    stay as they are, and the run ends short of completed.
     """
 
     journey = _lane(
@@ -636,7 +654,9 @@ def test_message_only_answer_publishes_without_citation(
 
     The conversation bears artifacts, so the old blanket rule refused any
     answer that named none; this one is honest about what it answered from -
-    the admitted messages - and publishes.
+    it DECLARES a conversational basis, an answer over the admitted messages
+    - and publishes, whatever record names happen to appear in its prose.
+    Naming a record is not backing: the basis line is the contract's proof.
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-message-only")
@@ -674,12 +694,12 @@ def test_message_only_answer_publishes_without_citation(
 def test_uncited_artifact_claim_refuses_unattributed_answer(
     client, authorized_client, monkeypatch, tmp_path
 ):
-    """A declared-backed answer that cites nothing is refused.
+    """An artifact-backed claim that never declared its basis is refused.
 
-    Artifact backing is part of the answer contract, not a guess over prose:
-    this script's answer DECLARES its claim backed - the contract's ``Backed
-    by:`` line - and names no record on it. A declared-backed claim with no
-    record this turn actually read behind it is refused by the stage, so no
+    The answer contract carries an EXPLICIT basis declaration: this script's
+    answer states its claim about the chart document without any ``Basis:``
+    line, so nothing proves what it rested on - omission is not proof of a
+    message-only basis. The stage refuses it instead of publishing, no
     assistant message lands, the admitted turn and the session stay as they
     are, and the run ends short of completed.
     """
@@ -715,11 +735,12 @@ def test_beyond_window_citation_refuses_unread_backing(
     The conversation bears more inspected records than the answer's bounded
     projection reads, so the receipt marks every one of them inspected while
     the window covers only part of them: a record past the window is named,
-    never read. The first turn answers about the conversation itself and
-    publishes; the request it actually paid names which records the window
-    left out. The next turn's answer rests its claim on exactly one of those
-    and cites it - the citation resolves, and the receipt really did mark
-    that record inspected - but its bytes were never in the projection the
+    never read. The first turn answers about the conversation itself - it
+    declares a conversational basis and publishes; the request it actually
+    paid names which records the window left out. The next turn's answer
+    declares an ARTIFACT basis and rests its claim on exactly one of those,
+    citing it: the citation resolves, and the receipt really did mark that
+    record inspected - but its bytes were never in the projection the
     provider was given, so the stage refuses its own answer.
     """
 
@@ -794,6 +815,53 @@ def test_beyond_window_citation_refuses_unread_backing(
     served = "\n".join(item for item in journey.transport.observed_contents[-1] if item)
     assert f"{token} [metadata]" in served
     assert f"{token} [inspected]" not in served
+    assert journey.live_factory_calls == []
+
+
+def test_beyond_window_operation_citation_refuses_unread_backing(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """A claim citing a committed RESULT past the window is refused too.
+
+    The chart episode's own run carries committed results beside its admitted
+    uploads, and the answer's bounded projection window covers only part of
+    the inspected records: an operation ref sorted past the window is named,
+    never read. The receipt really marked it inspected - the refusal is the
+    window, not an unreadable record - and the same in-projection rule that
+    ties artifact citations to the bytes the provider was given ties result
+    citations to them: a claim may cite only records (artifact OR operation)
+    whose bytes this call actually rendered.
+    """
+
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-chart")
+    leg = _chart_leg(journey, WAGES)
+    with TestSessionLocal() as db:
+        task = db.get(TaskRecord, UUID(leg["task_id"]))
+        run = db.get(Run, task.run_id)
+        execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
+        catalog = build_stage_catalog(
+            db, session_id=run.session_id, run_id=run.id, execution=execution
+        )
+        window = resolve_inspected_projection(db, catalog, max_refs=1)
+        operation = (
+            db.query(ToolOperation)
+            .filter_by(run_id=task.run_id, status="succeeded")
+            .one()
+        )
+    assert operation is not None
+    token = f"operation:{operation.id}:{operation.result_digest}"
+    admitted = catalog.require(token)
+    assert admitted.availability == "inspected", (
+        "the receipt really marked the committed result inspected"
+    )
+    assert token not in {ref.token for ref, _rows in window}, (
+        "the bounded window never reached the result: its bytes were never "
+        "rendered for this call"
+    )
+    excerpts = read_projected_bytes(window)
+    assert token not in excerpts, "the window never read the result's bytes"
+    with pytest.raises(EvidenceReferenceError):
+        require_citations(catalog, (token,), projected=frozenset(excerpts))
     assert journey.live_factory_calls == []
 
 
@@ -904,20 +972,34 @@ def test_answer_instruction_alone_crosses_the_context_door(
 def test_default_episode_ceiling_refuses_next_dispatch_at_the_door(
     client, authorized_client, monkeypatch, tmp_path
 ):
-    """The PRODUCT needs a ninth dispatch and its own door refuses it.
+    """The PRODUCT needs a next dispatch and its own charge door refuses it.
 
-    The plan the lane's model answers with genuinely asks for nine steps of
-    work - one more than the default episode's admitted step allowance can
-    dispatch. The refusal is the product's own, not a door the case calls:
-    the planning door evaluates the plan's step demand against the admitted
-    episode allowance, refuses it, and the episode ends at the truthful
-    refusal - no task row, no attempt, no operation, no sandbox command, and
-    the nine steps' scripted answers are never consumed. Nothing here is a
-    repair and no retry is involved.
+    The plan the lane's model answers with is VALID - four dependent steps,
+    inside the admitted plan-step cap - and every step that runs verifies,
+    so nothing here is a repair and no retry is involved. The profile
+    declares the generation-attempt cap the episode admits, the way an
+    operator declares caps; the three steps that ran have charged exactly
+    that many attempts to the maintained work ledger on the dispatch path.
+    The fourth step's model-turn charge - the same accounting door that
+    admits every dispatch, ``charge_dispatch_reservation`` over
+    ``reserve_task_work`` - refuses the NEXT charge BEFORE the provider
+    call: the product stops itself, the run ends on its own budget blocker,
+    the fourth step's scripted answer is never consumed and its tool call
+    is never dispatched. The case never calls the accounting door itself.
     """
 
     journey = _lane(
-        monkeypatch, client, authorized_client, tmp_path, "native-nine-step", pinned=False
+        monkeypatch,
+        client,
+        authorized_client,
+        tmp_path,
+        "native-tool-charge",
+        pinned=False,
+        profile_limits={
+            "max_attempts": 3,
+            "max_output_tokens": 4_000,
+            "run_timeout_seconds": 1_800,
+        },
     )
     journey.enable_sandbox()
     journey.create_conversation(title="Default episode ceiling")
@@ -932,37 +1014,43 @@ def test_default_episode_ceiling_refuses_next_dispatch_at_the_door(
             .filter_by(conversation_id=UUID(journey.conversation_id))
             .count()
         )
-        attempts = db.query(TaskStepAttempt).filter_by(run_id=UUID(run_id)).count()
+        attempts = (
+            db.query(TaskStepAttempt)
+            .filter_by(run_id=UUID(run_id))
+            .all()
+        )
         operations = (
-            db.query(ToolOperation).filter_by(conversation_id=UUID(journey.conversation_id)).count()
+            db.query(ToolOperation)
+            .filter_by(conversation_id=UUID(journey.conversation_id))
+            .count()
         )
         execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
-        refusal = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == UUID(journey.conversation_id),
-                Message.role == "assistant",
-                Message.run_id == UUID(run_id),
-            )
-            .one()
-        )
-    assert (
-        tasks == 0 and attempts == 0 and operations == 0
-    ), "the over-ceiling plan opened no task, no attempt and no operation"
+    assert tasks == 1, "the valid plan published: the stop is the dispatch charge"
     assert execution.episode_limits.max_plan_steps == 8, (
-        "the admitted episode ceiling is eight dispatchable steps"
+        "the four-step plan sits inside the admitted plan-step cap"
     )
-    assert not cited_tokens(refusal.content), "the published end cites no evidence"
-    assert "started no task and dispatched no tool" in refusal.content, (
-        "the product's own accounting door refused the ninth step and said so"
+    assert execution.episode_limits.max_generation_attempts == 3, (
+        "the admitted episode allowance carries the cap the profile declared"
     )
-    assert journey.transport.requests == 2, (
-        "interpret and the plan draft only: no step paid a provider call"
+    assert (
+        len(attempts) == 3
+        and all(row.status == "succeeded" and row.ordinal == 1 for row in attempts)
+    ), (
+        "one attempt per step: no repair and no retry stands in for the stop"
     )
-    assert journey.transport.script_consumed == 2, (
-        "the nine steps' scripted answers were never consumed"
+    assert {row.step_id for row in attempts} == {f"step-{n}" for n in range(1, 4)}
+    assert operations == 3 and len(journey.sandbox_provider.commands) == 3, (
+        "the fourth step's tool call was never dispatched"
     )
-    assert len(journey.sandbox_provider.commands) == 0, "no step ran in the sandbox"
+    assert run.status == "timed_out" and run.error_code == "budget_exceeded", (
+        "the product's own accounting door stopped the episode"
+    )
+    assert journey.transport.requests == 5, (
+        "interpret, the plan draft and three step turns: the fourth never paid"
+    )
+    assert journey.transport.script_consumed == 5, (
+        "the fourth step's scripted answer was never consumed"
+    )
     assert journey.live_factory_calls == []
 
 

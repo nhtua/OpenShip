@@ -1673,7 +1673,9 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work():
 
     # --- the maintained entry: parked wait + STILL-OPEN request ----------
     # --- the maintained entry, STILL-OPEN leg: refused outright -------------
-    clients = FakeClients(["answer after the decision", "answer for the new task"])
+    clients = FakeClients(
+        ["answer after the decision\nBasis: conversational", "answer for the new task\nBasis: conversational"]
+    )
     graph = build_conversation_graph(
         InMemorySaver(),
         runtime_factory=_durable_runtime_factory(
@@ -1737,7 +1739,7 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work():
         config=resolved_thread,
         durability="sync",
     )
-    assert new_task["assistant_response"] == "answer for the new task"
+    assert new_task["assistant_response"] == "answer for the new task\nBasis: conversational"
     assert len(clients.requests) == 2
 
     # --- the ledger legs: resolved stop, settled old cursor ONLY -----------

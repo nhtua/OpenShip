@@ -85,7 +85,7 @@
     },
     "answer": {
       "parts": [
-        "The chart's X axis is the city: every bar names one city from the wage data the chart was drawn from, and the Y axis is that city's wage. @evidence:0"
+        "The chart's X axis is the city: every bar names one city from the wage data the chart was drawn from, and the Y axis is that city's wage. @evidence:0\nBasis: artifact"
       ],
       "finish_reason": "stop",
       "usage": [
@@ -104,7 +104,7 @@
     },
     "answer": {
       "parts": [
-        "The chart is still admitted as this conversation's record, but its stored bytes are unavailable, so nothing here proves what its X axis says: the axis is reported missing rather than read."
+        "The chart is still admitted as this conversation's record, but its stored bytes are unavailable, so nothing here proves what its X axis says: the axis is reported missing rather than read.\nBasis: conversational"
       ],
       "finish_reason": "stop",
       "usage": [
