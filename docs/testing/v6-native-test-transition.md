@@ -1167,3 +1167,67 @@ safety claim and only re-pins it onto the current product shape):
   (rewrite-current): the promoted turn's request keeps "FUTURE MESSAGE" as its
   last PUBLIC line, followed by the answer stage's admitted citation
   instruction; the queued message still never enters the active run's context.
+
+## Task 3 fix round 1 (review c0f39a3..b24a60a)
+
+The same rules apply: every entry below keeps the case's original safety claim
+and only re-pins it onto the current product shape. Nothing was weakened,
+xfailed, deselected or deleted; no connected case composes a task, plan,
+attempt, operation, verdict or summary row as fixture success.
+
+- `tests/fixtures/planning_v2/native_journey.py` - `enable_sandbox()`
+  (fixture rewrite, execution-capable): the sandbox transport no longer takes
+  canned `outputs`/`per_step` expectations. It stages the bytes the gateway
+  uploaded (the multipart bodies the maintained client posts), RUNS the program
+  the step submitted under the submitted `cwd`/`envs`, and serves the real
+  `listing`/`download` of what that program wrote, so a published result is
+  whatever the submitted program computed over the staged bytes. Maintained
+  call sites re-pinned to the expectation-free door (each now reads the
+  published bytes back through the store and asks its own question of them):
+  `tests/test_v6_native_connected.py` (three legs: real wages, copilot wages,
+  result-only), `tests/test_v6_native_tasks.py` (stages, tamper),
+  `tests/test_v6_native_context.py` (shared history),
+  `tests/test_v6_native_followups.py` (journey legs),
+  `tests/integration/test_v6_composed_worker_postgres.py` (composed worker).
+- `tests/fixtures/planning_v2/native_journey.py` - `submit_pinned` →
+  `submit_turn` (fixture rewrite): a pinned leg's turn now goes through the
+  public admission door the browser uses, so the inbox entry, its request
+  digest and its ordinal are the ones the maintained admission door computes,
+  and the promotion door's response names the run. The ceilings the episode
+  runs under are the ones the lane's own profile declares. No lane hand-builds
+  a `Message`/`ConversationInboxEntry` row or a digest any more.
+- `tests/fixtures/planning_v2/native_journey.py` - `_RecordingScriptTransport`
+  (new read-only observation): beside the maintained bounded request facts, the
+  subclass records the untruncated message contents of the same request, so a
+  case can name WHICH admitted record's bytes the stage was actually shown
+  rather than a prefix of its own instruction. The maintained `create`, `seen`
+  and `expects` doors are unchanged.
+- `tests/test_v6_native_followups.py::test_axis_answer_uses_inspected_evidence_without_plan`
+  and `test_missing_axis_evidence_is_read_or_reported_missing` (rewrite-current,
+  owner Task 3): the canned axis answers now name the citation the stage's own
+  prompt carried, and each case asserts the request the provider ACTUALLY
+  received - the inspected leg's request carries that record's line with its
+  byte projection, the missing leg's carries the metadata marker and no
+  projection of that record. The claims (no task, no dispatch, the answer
+  names its record) are unchanged.
+- `tests/test_v6_native_followups.py::test_default_episode_stops_before_its_fourth_model_call`
+  (rewrite-current, owner Task 3): the episode now constructs a default-sized
+  episode that WANTS another model call - a two-pass plan whose first pass
+  publishes a document its own bytes do not prove - and asserts the product
+  stops before the dependent pass' model call: three requests served, the
+  fourth scripted answer never consumed, one attempt row, one operation, one
+  sandbox command, no verified steps, and the published end names the
+  verification door's own stop rather than a repair or a retry.
+- `tests/test_v6_native_followups.py::test_one_conversation_charts_ranks_answers_and_redraws`
+  (new, owner Task 3): one conversation, one ordered journey - chart, worker
+  restart, ranking, axis, style - where every later leg attaches the artifacts
+  the earlier legs PUBLISHED (the style leg attaches both), the ranking and the
+  redraw are re-derived from the stored bytes, and no leg re-downloads an
+  earlier artifact's path.
+- `tests/test_v6_native_connected.py`, `tests/test_v6_native_tasks.py`,
+  `tests/test_v6_native_context.py`, `tests/integration/test_v6_composed_worker_postgres.py`
+  (rewrite-current): the wages legs that previously declared the sandbox's
+  canned bytes now read the published bytes back and recompute their own
+  expectation from the stored CSV; the stage/tamper/shared-history/composed
+  claims (identical admitted receipt, tampered staged bytes refused, one
+  catalog identity, composed worker end-to-end) are unchanged.

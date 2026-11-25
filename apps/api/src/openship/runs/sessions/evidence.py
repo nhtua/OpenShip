@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Literal
 from uuid import UUID
 
@@ -31,6 +32,18 @@ from .models import ConversationSession
 
 class EvidenceReferenceError(ValueError):
     """A stage asked for evidence this scope's admission did not land."""
+
+
+#: The only token shapes this catalog can name, as they appear inside prose.
+#: A stage's answer is free text, so what it cited is decided by these shapes:
+#: a capability name, a bare UUID or a truncated digest matches nothing here.
+_TOKEN_PATTERNS = (
+    re.compile(r"message:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),
+    re.compile(
+        r"(?:artifact|operation|report):[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+        r":[0-9a-f]{64}"
+    ),
+)
 
 
 class EvidenceRef(FrozenModel):
@@ -318,19 +331,92 @@ def build_stage_catalog(
     )
 
 
-def render_stage_prompt(catalog: EvidenceCatalog, *, purpose: str) -> StagePrompt:
+def read_inspected_evidence(
+    db,
+    catalog: EvidenceCatalog,
+    *,
+    max_bytes_per_ref: int = 512,
+    max_refs: int = 8,
+) -> dict[str, bytes]:
+    """Read a bounded projection of the evidence this receipt actually inspected.
+
+    This is the answer stage's read path: a stage that claims a record's bytes
+    prove something is shown exactly the bytes the store hands back, and only
+    for records the receipt already marked ``inspected``. The store's own door
+    rehashes what it reads, so bytes swapped in after publication never reach a
+    stage - the receipt's identity is revalidated here, and a record that no
+    longer proves it is refused rather than quietly projected.
+
+    The projection is bounded on both sides (per record and per read) so a
+    stage's question stays inside its context budget: a stage that needs more
+    than this window asks for a narrower record, never for a bigger prompt.
+    """
+
+    from ..tasks.verification import _stored_bytes
+
+    projection: dict[str, bytes] = {}
+    for ref in catalog.refs:
+        if ref.availability != "inspected" or ref.kind == "message":
+            continue
+        if len(projection) >= max_refs:
+            break
+        data: bytes | None = None
+        if ref.kind == "artifact":
+            row = db.get(Artifact, ref.id)
+            if row is None or row.status != "ready" or row.sha256 != ref.sha256:
+                raise EvidenceReferenceError("inspected_evidence_drifted")
+            data = _stored_bytes(row)
+        else:
+            operation = db.get(ToolOperation, ref.operation_id)
+            if operation is None or operation.status != "succeeded":
+                raise EvidenceReferenceError("inspected_evidence_drifted")
+            outputs = json.loads(operation.output_artifact_ids or "[]")
+            if not outputs:
+                raise EvidenceReferenceError("inspected_evidence_drifted")
+            row = db.get(Artifact, UUID(outputs[0]))
+            if row is None or row.status != "ready":
+                raise EvidenceReferenceError("inspected_evidence_drifted")
+            data = _stored_bytes(row)
+        if data is None:
+            raise EvidenceReferenceError("inspected_evidence_unreadable")
+        projection[ref.token] = data[:max_bytes_per_ref]
+    return projection
+
+
+def render_stage_prompt(
+    catalog: EvidenceCatalog,
+    *,
+    purpose: str,
+    excerpts: dict[str, bytes] | None = None,
+) -> StagePrompt:
     """One catalog renders one citation surface: the same tokens every stage sees.
 
     Interpretation and planning cite the admitted records identically; only the
     stage's own question differs, and that question belongs to the stage, not
-    to the evidence.
+    to the evidence. Each line also names how far this stage checked the record
+    - ``[inspected]``, ``[metadata]`` or ``[missing]`` - so a stage can never
+    claim it read bytes the receipt says it only named. When the caller hands
+    over the bounded projection this door read (see :func:`read_inspected_evidence`),
+    the record's line carries the actual bytes: the answer is shown the evidence
+    it may cite, not only the identity of evidence it may cite.
     """
+
     tokens: list[str] = [ref.token for ref in catalog.refs]
+    lines: list[str] = []
+    for ref in catalog.refs:
+        line = f"{ref.token} [{ref.availability}]"
+        data = (excerpts or {}).get(ref.token)
+        if data:
+            line = f"{line} bytes read: {data.decode('utf-8', errors='replace')}"
+        lines.append(line)
     surface = "\n".join(
         (
             f"Stage: {purpose}.",
-            "Cite only these admitted records:",
-            *tokens,
+            (
+                "Cite only these admitted records (inspected=read bytes, "
+                "metadata=named only, missing=unreadable):"
+            ),
+            *lines,
         )
     )
     return StagePrompt(purpose=purpose, citation_tokens=tuple(tokens), prompt=surface)
@@ -341,17 +427,29 @@ def require_citations(catalog: EvidenceCatalog, tokens: tuple[str, ...]) -> tupl
 
     Interpretation and planning share this door: a token the admitted records
     do not carry is refused, so a stage can never cite evidence this scope's
-    admission did not land.
+    admission did not land. The resolution is the catalog's own :meth:`require`
+    - one door, so the prompt surface and the validator can never drift apart.
     """
 
-    named = {ref.token: ref for ref in catalog.refs}
-    resolved = []
-    for token in tokens:
-        ref = named.get(token)
-        if ref is None:
-            raise EvidenceReferenceError("citation_not_admitted")
-        resolved.append(ref)
-    return tuple(resolved)
+    return tuple(catalog.require(token) for token in tokens)
+
+
+def cited_tokens(text: str) -> tuple[str, ...]:
+    """Every catalog-shaped citation token one free-text answer named.
+
+    A stage's answer is prose, so the question of what it cited is a question
+    about shapes: only the token shapes this catalog can name count, and a
+    capability name, a bare UUID or a drifted digest is not one of them. What
+    comes back is handed straight to :func:`require_citations`, so a token the
+    stage invented is refused by the same door the prompt was rendered from.
+    """
+
+    found: list[str] = []
+    for pattern in _TOKEN_PATTERNS:
+        for token in pattern.findall(text):
+            if token not in found:
+                found.append(token)
+    return tuple(found)
 
 
 

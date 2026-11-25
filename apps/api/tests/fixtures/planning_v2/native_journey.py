@@ -15,6 +15,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import re
+import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -48,6 +52,8 @@ _SCENARIO_SCRIPTS = (
     "native-axis",
     "native-axis-missing",
     "native-style",
+    "native-journey",
+    "native-two-pass-stop",
 )
 
 #: Sentinel: the journey injects its credential-free saver stand-in. Passing
@@ -71,10 +77,17 @@ class _RecordingScriptTransport(StrictScriptTransport):
     this subclass only replays what the pre-generated answer already says.
     """
 
-    def __init__(self, *args, uploads=None, **kwargs):
+    def __init__(self, *args, uploads=None, evidence=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.observed_requests: list[tuple[str, ...]] = []
+        self.observed_contents: list[tuple[str, ...]] = []
         self._observed_count = 0
+        #: Citation tokens this journey's earlier turns admitted, by reference:
+        #: a canned answer names one by ``@evidence:<i>`` and the real model
+        #: would have echoed the token the stage's own prompt carried. The
+        #: transport replays that same answer with this run's token - it never
+        #: decides what a stage cited.
+        self._evidence = evidence if evidence is not None else []
         #: The journey's uploads, by reference: a canned tool call names an
         #: input by an ``@upload:<i>`` placeholder, and the real Chat
         #: Completions answer would have carried the artifact id the browser
@@ -85,6 +98,19 @@ class _RecordingScriptTransport(StrictScriptTransport):
     async def create(self, **kwargs):
         self._observed_count += 1
         self.observed_requests.append(tuple(_request_facts(kwargs)["contents"]))
+        # The maintained facts bound each content to a prefix; a stage's own
+        # instruction is longer than that prefix, so a case that asks what the
+        # provider ACTUALLY received - which record's bytes the receipt showed
+        # it and which it only named - reads this untruncated copy of the same
+        # messages the maintained transport was handed. It is the same read-only
+        # observation, bounded only to what the request carried.
+        self.observed_contents.append(
+            tuple(
+                str(item.get("content") or "")
+                for item in kwargs.get("messages") or ()
+                if isinstance(item, dict)
+            )
+        )
         return await super().create(**kwargs)
 
     def _chunks(self, answer: dict) -> list:
@@ -102,7 +128,7 @@ class _RecordingScriptTransport(StrictScriptTransport):
                     },
                 }
             return super()._chunks(answer)
-        chunks = [sdk_chunk(content=part) for part in parts]
+        chunks = [sdk_chunk(content=self._resolve_evidence(part)) for part in parts]
         usage = answer.get("usage")
         chunks.append(
             sdk_chunk(
@@ -134,6 +160,23 @@ class _RecordingScriptTransport(StrictScriptTransport):
             else:
                 resolved[key] = value
         return resolved
+
+    def _resolve_evidence(self, part) -> str:
+        """Replay a canned answer with the citation tokens this run admitted.
+
+        A canned answer names a citation by ``@evidence:<i>`` because the real
+        model would have echoed the token the stage's own prompt carried, and
+        that token names this run's identities. The transport substitutes that
+        same token here; it reads only the journey's own admitted tokens.
+        """
+
+        if not isinstance(part, str):
+            return part
+        return re.sub(
+            r"@evidence:(\d+)",
+            lambda match: self._evidence[int(match.group(1))],
+            part,
+        )
 
     @property
     def observed_requests_count(self) -> int:
@@ -240,9 +283,15 @@ class NativeJourney:
                 spec["limits"] = dict(profile_limits)
             configure_profiles(monkeypatch, [spec], "primary-fixture")
             monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute")
+        #: Citation tokens this journey's earlier turns admitted, in order: a
+        #: later canned answer names one by ``@evidence:<i>`` and the recording
+        #: transport replays it with this run's token. Cleared per conversation,
+        #: in place - the transport holds this same list.
+        self.evidence_tokens: list[str] = []
         self.transport = _RecordingScriptTransport(
             load_script(scenario),
             uploads=self.uploaded_ids,
+            evidence=self.evidence_tokens,
             record_path=self.tmp_path / "model-transport-calls.jsonl",
         )
         #: The maintained adapter's SDK-client door is poisoned: an attempt to
@@ -276,9 +325,6 @@ class NativeJourney:
         )
         self.conversation_id: str | None = None
         self.worker_restarts = 0
-        #: Inbox entries this journey admitted through the durable inbox door,
-        #: counted so each lands the next input ordinal of its conversation.
-        self.pinned_sequence = 0
 
     def open_transport_gates(self) -> None:
         """Open this installation's own transport gates, as a deployment does."""
@@ -300,7 +346,7 @@ class NativeJourney:
         # conversation's submits carry only its own admitted ids. Clear in
         # place - the recording transport holds this same list.
         self.uploaded_ids.clear()
-        self.pinned_sequence = 0
+        self.evidence_tokens.clear()
         self.open_transport_gates()
         return self.conversation_id
 
@@ -379,64 +425,31 @@ class NativeJourney:
         self.uploaded_ids.append(str(artifact_id))
         return len(self.uploaded_ids) - 1
 
-    def submit_pinned(self, text: str, *, artifact_ids=()) -> str:
-        """Admit one turn through the durable inbox door as a pinned episode.
+    def submit_turn(self, text: str, *, artifact_ids=()) -> str:
+        """Admit one tool turn through the product's own doors.
 
-        The pinned episode is the shape R10 admits: its exact ceilings land in
-        the pre-claim snapshot, and the request document that names the episode
-        lives on the inbox entry - the public message envelope forbids the field
-        (:class:`MessageAdmissionRequest` is closed), so the lane lands the
-        input the way the maintained inbox door does and lets the maintained
-        promotion door admit it. Same session, same frontier, same queued
-        command: nothing about the product is bypassed.
+        Nothing is written past the doors here: the turn goes through the same
+        public admission door the browser uses, so the inbox entry, its request
+        digest and its ordinal are the ones the maintained admission door
+        computes, and the maintained promotion door queues the command. The
+        ceilings the episode runs under are the ones the lane's own profile
+        declares - the pre-claim snapshot the promotion door pins carries
+        exactly those, which is the shape R10 admits. The account's agent-mode
+        preference is written through its own preference door before the turn
+        is sent, so the frozen mode the admission captures is the one this
+        lane stated.
         """
-        import json
-        from uuid import UUID as _UUID
 
-        from src.openship.chat.models import Conversation, Message
-        from src.openship.runs.inbox.models import ConversationInboxEntry
-        from src.openship.runs.inbox.promotion import promote_next_message
-
-        assert self.conversation_id is not None, "no conversation to submit into"
-        with self.db_factory() as db:
-            conversation = db.get(Conversation, _UUID(self.conversation_id))
-            assert conversation is not None, "the lane lost its conversation"
-            message = Message(
-                conversation_id=conversation.id,
-                role="user",
-                message_kind="primary",
-                content=text,
-            )
-            db.add(message)
-            db.flush()
-            self.pinned_sequence += 1
-            db.add(
-                ConversationInboxEntry(
-                    conversation_id=conversation.id,
-                    message_id=message.id,
-                    client_request_id=f"pinned-{uuid.uuid4()}",
-                    request_digest="a" * 64,
-                    sequence=self.pinned_sequence,
-                    disposition="queued",
-                    status="queued",
-                    request_json=json.dumps(
-                        {
-                            "content": text,
-                            "enable_tools": True,
-                            "agent_mode": "auto",
-                            "artifact_ids": [str(item) for item in artifact_ids],
-                            "connector_selections": {},
-                            "scenario": "pinned-episode",
-                        },
-                        sort_keys=True,
-                    ),
-                )
-            )
-            db.flush()
-            run = promote_next_message(db, conversation_id=conversation.id)
-            assert run is not None, "the inbox door refused to promote its input"
-            db.commit()
-            return str(run.id)
+        reply = self.submit(text, artifact_ids=list(artifact_ids))
+        assert reply["status_code"] == 202, (
+            f"the admission door refused its own turn: {reply['status_code']}"
+        )
+        body = reply["body"]
+        assert body is not None and body["status"] == "promoted", (
+            f"the promotion door left this turn unqueued: {body}"
+        )
+        assert body["run_id"] is not None, "the promoted turn has no run to claim"
+        return str(body["run_id"])
 
     def drain(self) -> list[bool]:
         """Run the real worker over every queued command this installation holds."""
@@ -510,18 +523,25 @@ class NativeJourney:
         assert response.status_code == 200, f"snapshot read refused: {response.text}"
         return {"messages": response.json()}
 
-    def enable_sandbox(self, *, outputs: dict[str, bytes], per_step=None):
-        """Install the maintained synthetic sandbox transport over canned bytes.
+    def enable_sandbox(self):
+        """Install the maintained sandbox transport over a real local execution.
 
-        The one external edge the connected task lane replaces: the OpenSandbox
-        client transport answers with the maintained ``Provider`` stand-in whose
-        command/listing/download replay this lane's declared output bytes.
-        Everything else - the gateway, publication, the ledger and the store -
-        stays the product's own. A multi-step plan declares one output set per
-        step: the maintained listing door only accepts exactly the outputs the
-        step being dispatched asked for, so the canned replay answers per
-        command, in plan order.
+        The one external edge the connected task lane replaces is the sandbox's
+        HTTP transport - nothing else. What the transport answers is no longer
+        canned bytes this lane declared: the transport stages exactly the bytes
+        the gateway uploaded, runs exactly the program the step submitted, and
+        lists and downloads exactly the files that execution produced. A published
+        output therefore only agrees when the SUBMITTED program computed it from
+        the STAGED bytes - a fixture that answered expected bytes without the
+        inputs agreeing cannot pass here.
+
+        The sandbox filesystem is a local directory under this lane's own
+        temporary root; the program runs with the same environment the client
+        asked for, so the step's own input/output doors are the ones exercised.
         """
+        from email import policy
+        from email.parser import BytesParser
+
         import httpx
 
         from tests.sandboxes.test_tool import Provider, enable_sandbox
@@ -530,37 +550,96 @@ class NativeJourney:
         # This lane runs the general Python capability, not the analysis one.
         self._monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute")
         provider = Provider()
-        sets = list(per_step) if per_step is not None else [outputs]
+        root = self.tmp_path / "sandbox-legs"
+        staged: dict[str, bytes] = {}
+
+        def _local(path: str) -> Path:
+            return root / path.removeprefix("/")
+
+        def _upload(request):
+            # The maintained client uploads the source, the parameters and every
+            # staged input as multipart; the transport records the bytes it was
+            # handed under the sandbox paths it was asked to write them at.
+            envelope = (
+                b"Content-Type: "
+                + request.headers["content-type"].encode()
+                + b"\r\nMIME-Version: 1.0\r\n\r\n"
+                + request.content
+            )
+            parts = [
+                part.get_payload(decode=True)
+                for part in BytesParser(policy=policy.default).parsebytes(envelope).iter_parts()
+            ]
+            metadata, content = parts[0], parts[1]
+            staged[json.loads(metadata)["path"]] = content
 
         def command_response(body):
-            # The maintained command route speaks NDJSON events: the terminal
-            # ``execution_complete`` frame is what marks the run observed, so
-            # the v6 boundary sees a real completion, not an availability gap.
-            return httpx.Response(
-                200,
-                content=b'{"type":"stdout","text":"lane program ran\\n"}\n'
-                b'{"type":"execution_complete","exit_code":0}\n',
+            # The command body names the sandbox directory, the program path and
+            # the environment the client staged the inputs under: the transport
+            # replays that request on a local filesystem, so the program runs
+            # over the staged bytes and the outputs are whatever it wrote.
+            directory = body["cwd"]
+            for path in (directory, body["envs"]["OPENSHIP_INPUT_DIR"], body["envs"]["OPENSHIP_OUTPUT_DIR"]):
+                _local(path).mkdir(parents=True, exist_ok=True)
+            for path, content in staged.items():
+                target = _local(path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+            argv = list(body["argv"])
+            argv[0] = sys.executable
+            argv[1:] = [str(_local(item)) for item in argv[1:]]
+            envs = {key: str(_local(value)) for key, value in body["envs"].items()}
+            completed = subprocess.run(
+                argv,
+                cwd=str(_local(directory)),
+                env=envs,
+                capture_output=True,
+                timeout=60,
+                check=False,
             )
+            staged.clear()
+            frames = []
+            for stream, kind in ((completed.stdout, "stdout"), (completed.stderr, "stderr")):
+                text = stream.decode(errors="replace")
+                if text:
+                    frames.append(json.dumps({"type": kind, "text": text}))
+            frames.append(json.dumps({"type": "execution_complete", "exit_code": completed.returncode}))
+            return httpx.Response(200, content=("\n".join(frames) + "\n").encode())
 
         def listing(outputs_dir):
-            declared = sets[min(len(provider.commands) - 1, len(sets) - 1)]
+            # The listing door answers with the files this leg's execution wrote.
+            directory = _local(outputs_dir)
+            if not directory.is_dir():
+                return []
             return [
                 {
-                    "path": f"{outputs_dir}/{name}",
-                    "size": len(data),
+                    "path": f"{outputs_dir}/{entry.name}",
+                    "size": entry.stat().st_size,
                     "type": "file",
                 }
-                for name, data in declared.items()
+                for entry in sorted(directory.iterdir())
+                if entry.is_file()
             ]
 
         def download(path):
-            name = path.rsplit("/", 1)[-1]
-            declared = sets[min(len(provider.commands) - 1, len(sets) - 1)]
-            return declared.get(name)
+            source = _local(path)
+            return source.read_bytes() if source.is_file() else None
+
+        def route(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path.endswith("/files/upload"):
+                _upload(request)
+            elif request.method == "POST" and request.url.path.endswith("/directories"):
+                for path in json.loads(request.content):
+                    _local(path).mkdir(parents=True, exist_ok=True)
+            return Provider.route(provider, request)
 
         provider.command_response = command_response
         provider.listing = listing
         provider.download = download
+        # The maintained Provider's own route answers every edge; this one adds
+        # the staging and directory edges the local execution needs, then hands
+        # over to the maintained route unchanged.
+        provider.route = route
         provider.install(self._monkeypatch)
         self.sandbox_provider = provider
 

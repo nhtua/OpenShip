@@ -113,7 +113,7 @@ def test_v6_inbox_admission_pins_worker_execution(
         #: No saver injected: the production worker builds the guarded saver.
         checkpointer=None,
     )
-    journey.enable_sandbox(outputs={"result.json": b'{"mean": 35.0}'})
+    journey.enable_sandbox()
     conversation_id = journey.create_conversation(title="Composed worker")
     artifact_id = journey.upload_csv("wages.csv", wages)
     journey.set_agent_mode("auto")

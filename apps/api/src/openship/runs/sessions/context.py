@@ -201,6 +201,21 @@ def build_session_context(
         tool_choice="none",
         required_capabilities=frozenset({"streaming"}),
     )
+    require_request_within_limits(request, model_config=model_config)
+    return request
+
+
+def require_request_within_limits(request: ModelRequest, *, model_config: RunModelConfig) -> None:
+    """Refuse a request whose complete canonical bytes exceed the run's budget.
+
+    The question is asked of the request as it will actually be sent - history,
+    stage instruction and citation surface together - never of a part of it. A
+    stage that appends anything to an admitted request re-asks this door on the
+    assembled result, so a history just under the limit plus an instruction that
+    crosses it still refuses before any provider object is built or called.
+    Nothing is trimmed: the input and the session stay exactly as they are.
+    """
+
     encoded = json.dumps(
         request.model_dump(mode="json", exclude_none=True),
         sort_keys=True,
@@ -216,4 +231,3 @@ def build_session_context(
                 "the message was retained and no model or tool work was dispatched"
             ),
         )
-    return request

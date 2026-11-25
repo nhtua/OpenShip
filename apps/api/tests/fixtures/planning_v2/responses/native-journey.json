@@ -1,0 +1,107 @@
+[
+  {
+    "answer": {
+      "parts": [
+        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for a chart drawn over the supplied wage observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+      ]
+    }
+  },
+  {
+    "answer": {
+      "parts": [
+        "{\"plan\": {\"goal\": \"Compute the mean wage and write chart.json under key mean\", \"summary\": \"One python step draws the wage chart: it restates the admitted CSV as the chart data and writes the chart document with its mean.\", \"constraints\": [], \"steps\": [{\"id\": \"chart\", \"title\": \"Draw the wage chart\", \"capability\": \"python_execute\", \"input_names\": [\"wages.csv\"], \"output_aliases\": [\"chart-data.csv\", \"chart.json\"], \"reviewed_checks\": [{\"criterion_id\": \"mean-wage\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"wages.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"mean\", \"json_path\": [\"mean\"], \"output_alias\": \"chart.json\"}]}]}}"
+      ]
+    }
+  },
+  {
+    "answer": {
+      "tool_call": {
+        "name": "python_execute",
+        "arguments": {
+          "source": "import csv\nimport json\nimport os\nfrom pathlib import Path\nrows = list(csv.DictReader((Path(os.environ['OPENSHIP_INPUT_DIR']) / 'wages.csv').read_text(encoding='utf-8').splitlines()))\nrows.sort(key=lambda row: int(row['wage']), reverse=True)\nout = Path(os.environ['OPENSHIP_OUTPUT_DIR'])\nwith (out / 'chart-data.csv').open('w', encoding='utf-8') as handle:\n    handle.write('city,wage\\n')\n    for row in rows:\n        handle.write(f\"{row['city']},{row['wage']}\\n\")\nvalues = [int(row['wage']) for row in rows]\n(out / 'chart.json').write_text(json.dumps({'mean': sum(values) / len(values), 'x_axis': 'city', 'y_axis': 'wage', 'cities': [row['city'] for row in rows], 'values': values}))\nprint('chart drawn')\n",
+          "input_ids": {
+            "wages.csv": "@upload:0"
+          },
+          "output_media": {
+            "chart-data.csv": "text/plain",
+            "chart.json": "application/json"
+          }
+        }
+      }
+    }
+  },
+  {
+    "answer": {
+      "parts": [
+        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for a ranking computed over the admitted chart data.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+      ]
+    }
+  },
+  {
+    "answer": {
+      "parts": [
+        "{\"plan\": {\"goal\": \"List the five cities with the highest wage, most first, into top-five.json under key highest\", \"summary\": \"One python step ranks the admitted chart data by wage, most first, and writes the top five with the highest wage it saw.\", \"constraints\": [], \"steps\": [{\"id\": \"rank\", \"title\": \"Rank the top five wages\", \"capability\": \"python_execute\", \"input_names\": [\"chart-data.csv\"], \"output_aliases\": [\"top-five.json\"], \"reviewed_checks\": [{\"criterion_id\": \"highest-wage\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"chart-data.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"max\", \"json_path\": [\"highest\"], \"output_alias\": \"top-five.json\"}]}]}}"
+      ]
+    }
+  },
+  {
+    "answer": {
+      "tool_call": {
+        "name": "python_execute",
+        "arguments": {
+          "source": "import csv\nimport json\nimport os\nfrom pathlib import Path\nrows = list(csv.DictReader((Path(os.environ['OPENSHIP_INPUT_DIR']) / 'chart-data.csv').read_text(encoding='utf-8').splitlines()))\nrows.sort(key=lambda row: int(row['wage']), reverse=True)\ntop = rows[:5]\nout = Path(os.environ['OPENSHIP_OUTPUT_DIR'])\n(out / 'top-five.json').write_text(json.dumps({'highest': int(top[0]['wage']), 'cities': [row['city'] for row in top]}))\nprint('top five ranked')\n",
+          "input_ids": {
+            "chart-data.csv": "@upload:1"
+          },
+          "output_media": {
+            "top-five.json": "application/json"
+          }
+        }
+      }
+    }
+  },
+  {
+    "answer": {
+      "parts": [
+        "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The turn asks what an earlier chart already shows: an answer over retained evidence, not new work.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+      ]
+    }
+  },
+  {
+    "answer": {
+      "parts": [
+        "The chart's X axis is the city: every bar names one city from the wage data the chart was drawn from, and the Y axis is that city's wage. @evidence:0"
+      ]
+    }
+  },
+  {
+    "answer": {
+      "parts": [
+        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for the chart redrawn in a new style over the admitted chart data.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+      ]
+    }
+  },
+  {
+    "answer": {
+      "parts": [
+        "{\"plan\": {\"goal\": \"Redraw the wage chart with dashed gridlines and compute the mean wage into chart-v2.json under key mean\", \"summary\": \"One python step redraws the admitted chart data in the requested style and writes the new chart document with its mean.\", \"constraints\": [], \"steps\": [{\"id\": \"redraw\", \"title\": \"Redraw the chart with dashed gridlines\", \"capability\": \"python_execute\", \"input_names\": [\"chart-data.csv\"], \"output_aliases\": [\"chart-v2.json\"], \"reviewed_checks\": [{\"criterion_id\": \"mean-wage\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"chart-data.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"mean\", \"json_path\": [\"mean\"], \"output_alias\": \"chart-v2.json\"}]}]}}"
+      ]
+    }
+  },
+  {
+    "answer": {
+      "tool_call": {
+        "name": "python_execute",
+        "arguments": {
+          "source": "import csv\nimport json\nimport os\nfrom pathlib import Path\nrows = list(csv.DictReader((Path(os.environ['OPENSHIP_INPUT_DIR']) / 'chart-data.csv').read_text(encoding='utf-8').splitlines()))\nvalues = [int(row['wage']) for row in rows]\nout = Path(os.environ['OPENSHIP_OUTPUT_DIR'])\n(out / 'chart-v2.json').write_text(json.dumps({'mean': sum(values) / len(values), 'style': 'dashed-gridlines', 'x_axis': 'city', 'y_axis': 'wage', 'cities': [row['city'] for row in rows], 'values': values}))\nprint('chart redrawn')\n",
+          "input_ids": {
+            "chart-data.csv": "@upload:2"
+          },
+          "output_media": {
+            "chart-v2.json": "application/json"
+          }
+        }
+      }
+    }
+  }
+]

@@ -1304,13 +1304,11 @@ def test_real_planner_to_verified_end_without_seeded_rows(
     journey = _lane(
         monkeypatch, client, authorized_client, tmp_path, scenario="native-wages", tools=True
     )
-    # The canned sandbox answer is not a scripted constant: the bytes it
-    # replays are derived from the very CSV this lane uploads, so a published
-    # result only matches when the STORED input agrees with it.
-    wage_values = [int(line.split(",")[1]) for line in wages.splitlines()[1:] if line]
-    journey.enable_sandbox(
-        outputs={"result.json": json.dumps({"mean": sum(wage_values) / len(wage_values)}).encode()}
-    )
+    # The sandbox transport is execution-capable: it stages the bytes this lane
+    # uploaded and runs the program the step submitted, so the published result
+    # is whatever that program computed - the mean below is what the lane asks
+    # of those bytes afterwards, never what the sandbox answers.
+    journey.enable_sandbox()
     conversation_id = journey.create_conversation(title="Real wages")
     artifact_id = journey.upload_csv("wages.csv", wages)
     journey.set_agent_mode("auto")
@@ -1476,7 +1474,7 @@ def test_copilot_plan_stops_before_any_dispatch(
     journey = _lane(
         monkeypatch, client, authorized_client, tmp_path, scenario="native-wages", tools=True
     )
-    journey.enable_sandbox(outputs={"result.json": b'{"mean": 35.0}'})
+    journey.enable_sandbox()
     conversation_id = journey.create_conversation(title="Copilot wages")
     journey.upload_csv("wages.csv", wages)
     journey.set_agent_mode("copilot")
@@ -1561,9 +1559,9 @@ def test_result_only_step_verifies_from_the_products_own_producer(
     )
     wage_values = [int(line.split(",")[1]) for line in wages.splitlines()[1:] if line]
     computed_mean = sum(wage_values) / len(wage_values)
-    journey.enable_sandbox(
-        outputs={"result.json": json.dumps({"mean": computed_mean}).encode()}
-    )
+    # Execution-capable sandbox: the published mean is what the submitted
+    # program computed over the staged CSV bytes, asked of the store below.
+    journey.enable_sandbox()
     conversation_id = journey.create_conversation(title="Result only")
     artifact_id = journey.upload_csv("wages.csv", wages)
     journey.set_agent_mode("auto")

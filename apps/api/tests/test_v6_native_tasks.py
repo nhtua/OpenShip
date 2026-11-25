@@ -52,7 +52,7 @@ def test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid(
     journey = NativeJourney(
         monkeypatch, client, authorized_client, tmp_path, scenario="native-wages", tools=True
     )
-    journey.enable_sandbox(outputs={"result.json": b'{"mean": 35.0}'})
+    journey.enable_sandbox()
     conversation_id = journey.create_conversation(title="Stages")
     artifact_id = uuid.UUID(journey.upload_csv("wages.csv", WAGES_CSV))
     journey.set_agent_mode("auto")
@@ -175,7 +175,7 @@ def test_tampered_result_bytes_never_reach_a_later_stage(
     journey = NativeJourney(
         monkeypatch, client, authorized_client, tmp_path, scenario="native-wages", tools=True
     )
-    journey.enable_sandbox(outputs={"result.json": b'{"mean": 35.0}'})
+    journey.enable_sandbox()
     conversation_id = journey.create_conversation(title="Tamper")
     journey.upload_csv("wages.csv", WAGES_CSV)
     journey.set_agent_mode("auto")

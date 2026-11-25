@@ -10,7 +10,6 @@ IDs reused across a restart pair only within their own origin.
 
 from __future__ import annotations
 
-import json
 from datetime import UTC
 from types import SimpleNamespace
 from uuid import uuid4
@@ -354,9 +353,11 @@ def test_all_reasoning_stages_receive_the_same_admitted_history(
         scenario="native-wages",
         tools=True,
     )
-    journey.enable_sandbox(
-        outputs={"result.json": json.dumps({"mean": 35.0}).encode()}
-    )
+    # The sandbox transport is execution-capable: it stages the bytes the
+    # gateway uploaded and runs the program the step submitted, so the published
+    # result is whatever that program computed over those staged bytes - this
+    # lane then reads those bytes back and asks the mean question itself.
+    journey.enable_sandbox()
     journey.create_conversation(title="Shared history")
     journey.upload_csv("wages.csv", wages)
     journey.set_agent_mode("auto")

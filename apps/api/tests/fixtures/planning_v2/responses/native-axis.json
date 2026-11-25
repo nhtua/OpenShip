@@ -84,7 +84,7 @@
     },
     "answer": {
       "parts": [
-        "The chart's X axis is the city: every bar names one city from the wage data the chart was drawn from, and the Y axis is that city's wage."
+        "The chart's X axis is the city: every bar names one city from the wage data the chart was drawn from, and the Y axis is that city's wage. @evidence:0"
       ],
       "finish_reason": "stop",
       "usage": [

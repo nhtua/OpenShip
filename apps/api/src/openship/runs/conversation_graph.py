@@ -29,9 +29,20 @@ from .nodes.execution import build_nodes as build_execution_nodes
 from .nodes.interpretation import build_nodes as build_interpretation_nodes
 from .nodes.planning import build_nodes as build_planning_nodes
 from .nodes.publication import build_nodes as build_publication_nodes
-from .sessions.context import build_session_context, build_stage_context
+from .sessions.context import (
+    build_session_context,
+    build_stage_context,
+    require_request_within_limits,
+)
 from .sessions.eligibility import STATE_VERSION
-from .sessions.evidence import render_stage_prompt
+from .sessions.evidence import (
+    EvidenceCatalog,
+    EvidenceReferenceError,
+    cited_tokens,
+    read_inspected_evidence,
+    render_stage_prompt,
+    require_citations,
+)
 from .sessions.runtime import SessionRuntime
 from .sessions.state import ConversationEntry, ConversationState, merge_entries
 
@@ -310,10 +321,14 @@ def build_conversation_graph(
         )
         # A runtime over a durable session is shown the same admitted receipt
         # the reasoning stages share: one catalog, one citation surface, one
-        # committed stage input before the stage pays. A unit-door runtime
-        # with no durable session keeps its plain shape - there is no receipt
-        # to share there.
+        # committed stage input before the stage pays. Reading the receipt and
+        # reading the evidence bytes it marks inspected happen OUTSIDE the
+        # transaction that owns the ledger row - the store's file I/O never
+        # spans a database transaction - and the receipt is then committed in a
+        # short transaction of its own, whose identity digests were computed
+        # over exactly the records that read just verified.
         stage_db = session_factory()
+        answer_catalog: EvidenceCatalog | None = None
         if stage_db is not None:
             with stage_db as db:
                 stage_context = build_stage_context(
@@ -322,22 +337,41 @@ def build_conversation_graph(
                     runtime=runtime,
                     purpose="answer",
                 )
-                input_key = StageKey(
-                    session_id=runtime.execution.session_id,
-                    epoch=runtime.execution.session_epoch,
-                    run_id=runtime.run_id,
-                    purpose="stage-input",
-                    plan_revision=0,
-                    step_id="answer",
-                    attempt=None,
-                    input_digest=stage_context.input_digest,
-                    evidence_digest=stage_context.evidence_digest,
-                    model_binding=stage_context.model_binding,
-                )
+                try:
+                    excerpts = read_inspected_evidence(
+                        db,
+                        stage_context.catalog,
+                        max_bytes_per_ref=512,
+                        max_refs=8,
+                    )
+                except EvidenceReferenceError as invalid:
+                    raise ProviderError(
+                        "invalid_request",
+                        safe_message=(
+                            "the evidence this answer was shown no longer proves the "
+                            "identity its receipt named."
+                        ),
+                    ) from invalid
+            answer_catalog = stage_context.catalog
+            input_key = StageKey(
+                session_id=runtime.execution.session_id,
+                epoch=runtime.execution.session_epoch,
+                run_id=runtime.run_id,
+                purpose="stage-input",
+                plan_revision=0,
+                step_id="answer",
+                attempt=None,
+                input_digest=stage_context.input_digest,
+                evidence_digest=stage_context.evidence_digest,
+                model_binding=stage_context.model_binding,
+            )
+            with session_factory() as db:
                 commit_stage_input(db, key=input_key, context=stage_context)
                 db.commit()
             citations = render_stage_prompt(
-                stage_context.catalog, purpose="answer from the admitted evidence"
+                stage_context.catalog,
+                purpose="answer from the admitted evidence",
+                excerpts=excerpts,
             )
             request = ModelRequest(
                 messages=request.messages
@@ -354,6 +388,13 @@ def build_conversation_graph(
                 tools=(),
                 tool_choice="none",
                 required_capabilities=request.required_capabilities,
+            )
+            # The size door asks about the request as it will actually be sent:
+            # the stage instruction and its citation surface are part of it, so
+            # a history just under the limit plus an instruction that crosses it
+            # refuses here - before any provider object is built or called.
+            require_request_within_limits(
+                request, model_config=runtime.model_config
             )
         client = runtime.clients
         answer_call = getattr(client, "answer", None)
@@ -398,6 +439,33 @@ def build_conversation_graph(
         text = result["text"]
         finish_reason = result["finish_reason"]
         usage = result["usage"]
+        if answer_catalog is not None:
+            # The answer is only as honest as the receipt it was shown: every
+            # citation token it names must resolve in that catalog, and a turn
+            # over admitted artifact evidence must name the record it answered
+            # from - an answer that names nothing is not backed by the evidence
+            # this turn was shown, so the stage refuses instead of publishing a
+            # guess. A record the receipt marked ``metadata`` or ``missing`` is
+            # still citable: naming it is how the stage reports the gap.
+            try:
+                cited = require_citations(answer_catalog, cited_tokens(text))
+            except EvidenceReferenceError as invalid:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=(
+                        "The answer cited a record this turn's admission never landed."
+                    ),
+                ) from invalid
+            if any(ref.kind == "artifact" for ref in answer_catalog.refs) and not any(
+                ref.kind == "artifact" for ref in cited
+            ):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=(
+                        "The answer named no admitted record, so nothing it says "
+                        "is backed by the evidence this turn was shown."
+                    ),
+                )
         return {
             "assistant_response": text,
             "finish_reason": finish_reason,

@@ -10,9 +10,12 @@ while its own ledger, grants and bindings stay its own, and a step whose staged
 bytes no longer prove the pinned digest refuses before the command is sent.
 
 Everything enters through the application: the upload door, the durable inbox
-door (the pinned episode names its ceilings in the pre-claim snapshot the
-maintained promotion door admits), the queue and the real worker. Only the
-external edges are replaced: the model transport and the sandbox client.
+door (the turn is admitted through the same public message door the browser
+uses, so the inbox entry, its request digest and its ordinal are the ones the
+maintained admission door computes), the queue and the real worker. Only the
+external edges are replaced: the model transport and the sandbox client - and
+the sandbox client now RUNS the submitted program over the staged bytes rather
+than replaying bytes this lane declared.
 """
 
 from __future__ import annotations
@@ -36,8 +39,9 @@ from tests.fixtures.planning_v2.native_journey import NativeJourney
 #: The wages fixture every leg of this journey reads.
 WAGES = "city,wage\nAlder,10\nBirch,20\nCedar,30\nDogwood,40\nElm,50\nFir,60\n"
 
-#: The ceilings the pinned-episode admission door admits, declared by the
-#: lane's own profile the way an operator declares caps.
+#: The ceilings the lane's own profile declares, the way an operator declares
+#: caps: the pre-claim snapshot the promotion door pins then carries exactly
+#: these, which is the shape R10 admits.
 PINNED_PROFILE_LIMITS = {
     "max_attempts": 16,
     "max_output_tokens": 4_000,
@@ -54,12 +58,23 @@ STYLE_REQUEST = (
     "into chart-v2.json under key mean"
 )
 AXIS_REQUEST = "What does the X axis of the chart represent?"
+#: The default-episode request: one named answer, drawn by a plan in two
+#: dependent passes. The first pass publishes a mean its own bytes do not prove,
+#: so the verification door refuses the dependent pass before it is ever asked.
+TWO_PASS_REQUEST = "Compute the mean wage and write result.json under key mean"
 
 
 def _lane(monkeypatch, client, authorized_client, tmp_path, scenario, *, pinned=True):
-    """One native journey, its profile declaring the ceilings a pinned leg needs."""
+    """One native journey, its profile declaring the ceilings a pinned leg needs.
 
-    return NativeJourney(
+    The account's agent-mode preference is written through its own preference
+    door before any turn is sent: the inbox freezes the account's current
+    preference into the admitted snapshot, so the lane states its own mode the
+    way the browser's preference dialog does rather than smuggling a mode past
+    admission.
+    """
+
+    journey = NativeJourney(
         monkeypatch,
         client,
         authorized_client,
@@ -68,13 +83,17 @@ def _lane(monkeypatch, client, authorized_client, tmp_path, scenario, *, pinned=
         tools=True,
         profile_limits=PINNED_PROFILE_LIMITS if pinned else None,
     )
+    journey.set_agent_mode("auto")
+    return journey
 
 
 def _chart_bytes(wages: str):
-    """The chart document and chart data the lane's canned sandbox replays.
+    """The chart document and chart data the lane's step program writes.
 
     Not constants: both are derived from the very CSV this lane uploaded, so a
-    published chart only agrees when the STORED input agrees with it.
+    published chart only agrees when the STORED input agrees with it. The
+    sandbox no longer answers these bytes - it runs the submitted program and
+    whatever it wrote is what the product publishes.
     """
 
     lines = [line for line in wages.splitlines() if line]
@@ -116,31 +135,38 @@ def _style_bytes(chart_csv: bytes):
     lines = [line for line in chart_csv.decode().splitlines() if line]
     columns = lines[0].split(",")
     wage_at = columns.index("wage")
-    values = [int(row.split(",")[wage_at]) for row in lines[1:]]
+    pairs = [(row.split(",")[0], int(row.split(",")[wage_at])) for row in lines[1:]]
+    values = [wage for _, wage in pairs]
     document = {
         "mean": sum(values) / len(values),
         "style": "dashed-gridlines",
         "x_axis": "city",
         "y_axis": "wage",
+        "cities": [city for city, _ in pairs],
+        "values": values,
     }
     return json.dumps(document).encode()
 
 
-def _chart_leg(journey, wages: str, *, per_step=None):
+def _csv_rows(stored: bytes) -> tuple[list[str], list[list[str]]]:
+    """Independent parse of a stored CSV: header and rows, no fixture help."""
+
+    lines = [line for line in stored.decode().splitlines() if line]
+    return lines[0].split(","), [line.split(",") for line in lines[1:]]
+
+
+def _chart_leg(journey, wages: str) -> dict:
     """Run the chart episode through the product and name what it published.
 
-    A follow-up lane passes ``per_step`` so the canned sandbox replay answers
-    the chart step AND the later follow-up step in plan order.
+    Nothing is declared to the sandbox: the transport stages the uploaded bytes
+    and runs the program the step submitted, so the published chart is whatever
+    that program computed from the staged CSV.
     """
 
-    chart_csv, chart_json = _chart_bytes(wages)
-    journey.enable_sandbox(
-        outputs={"chart-data.csv": chart_csv, "chart.json": chart_json},
-        per_step=per_step,
-    )
+    journey.enable_sandbox()
     conversation_id = journey.create_conversation(title="Chart journey")
     uploaded = journey.upload_csv("wages.csv", wages)
-    assert journey.submit_pinned(CHART_REQUEST, artifact_ids=[uploaded])
+    assert journey.submit_turn(CHART_REQUEST, artifact_ids=[uploaded])
     assert journey.drain() == [True]
     with TestSessionLocal() as db:
         task = (
@@ -181,14 +207,10 @@ def test_chart_task_reaches_verified_end_after_real_execution(
     with TestSessionLocal() as db:
         task = db.get(TaskRecord, UUID(leg["task_id"]))
         attempt = (
-            db.query(TaskStepAttempt)
-            .filter_by(task_id=task.id)
-            .one()
+            db.query(TaskStepAttempt).filter_by(task_id=task.id).one()
         )
         operation = (
-            db.query(ToolOperation)
-            .filter_by(run_id=task.run_id, status="succeeded")
-            .one()
+            db.query(ToolOperation).filter_by(run_id=task.run_id, status="succeeded").one()
         )
         uploaded = (
             db.query(Artifact)
@@ -205,19 +227,14 @@ def test_chart_task_reaches_verified_end_after_real_execution(
     assert uploaded.sha256 == hashlib.sha256(WAGES.encode()).hexdigest()
 
     # The chart data the step published is the CSV's own rows, restated: the
-    # bytes are read back from the store, not trusted from the script.
+    # bytes are read back from the store, not trusted from a script.
     stored = (journey.store.root / leg["chart_csv"].relative_storage_key).read_bytes()
     assert stored == _chart_bytes(WAGES)[0]
     assert leg["chart"].sha256 == hashlib.sha256(_chart_bytes(WAGES)[1]).hexdigest()
 
     # The graph's own verified END, read from the final checkpoint.
     checkpoint = journey.saver.get_tuple(
-        {
-            "configurable": {
-                "thread_id": journey.threads[-1],
-                "checkpoint_ns": "",
-            }
-        }
+        {"configurable": {"thread_id": journey.threads[-1], "checkpoint_ns": ""}}
     )
     assert checkpoint.checkpoint["channel_values"].get("finish_reason") == "verified"
     assert journey.live_factory_calls == []
@@ -233,22 +250,15 @@ def test_restart_then_style_follow_up_uses_exact_prior_chart_and_csv(
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-style")
-    chart_csv, chart_json = _chart_bytes(WAGES)
+    chart_csv, _ = _chart_bytes(WAGES)
     redraw = _style_bytes(chart_csv)
-    leg = _chart_leg(
-        journey,
-        WAGES,
-        per_step=[
-            {"chart-data.csv": chart_csv, "chart.json": chart_json},
-            {"chart-v2.json": redraw},
-        ],
-    )
+    leg = _chart_leg(journey, WAGES)
     prior = leg["chart_csv"]
 
     # The restart boundary: the next claim runs under a fresh worker over the
     # same installation.
     journey.attach_artifact(str(prior.id))
-    assert journey.submit_pinned(STYLE_REQUEST, artifact_ids=[str(prior.id)])
+    assert journey.submit_turn(STYLE_REQUEST, artifact_ids=[str(prior.id)])
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
@@ -316,20 +326,12 @@ def test_top_five_reads_exact_prior_csv_and_ranks_independently(
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-top-five")
-    chart_csv, chart_json = _chart_bytes(WAGES)
-    ranking = _top_five_bytes(chart_csv)
-    leg = _chart_leg(
-        journey,
-        WAGES,
-        per_step=[
-            {"chart-data.csv": chart_csv, "chart.json": chart_json},
-            {"top-five.json": ranking},
-        ],
-    )
+    chart_csv, _ = _chart_bytes(WAGES)
+    leg = _chart_leg(journey, WAGES)
     prior = leg["chart_csv"]
 
     journey.attach_artifact(str(prior.id))
-    assert journey.submit_pinned(TOP_FIVE_REQUEST, artifact_ids=[str(prior.id)])
+    assert journey.submit_turn(TOP_FIVE_REQUEST, artifact_ids=[str(prior.id)])
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
@@ -372,9 +374,9 @@ def test_top_five_reads_exact_prior_csv_and_ranks_independently(
     assert document["cities"] == ["Fir", "Elm", "Dogwood", "Cedar", "Birch"]
     # The verifier's own question, recomputed here over the stored CSV: the
     # published highest wage is the CSV's maximum, not a scripted constant.
-    lines = [line for line in stored_csv.decode().splitlines() if line]
-    wage_at = lines[0].split(",").index("wage")
-    wages_values = [int(line.split(",")[wage_at]) for line in lines[1:]]
+    header, rows = _csv_rows(stored_csv)
+    wage_at = header.index("wage")
+    wages_values = [int(row[wage_at]) for row in rows]
     assert document["highest"] == max(wages_values)
 
     prior_paths = {prior.display_name, leg["chart"].display_name}
@@ -392,21 +394,24 @@ def test_axis_answer_uses_inspected_evidence_without_plan(
     """P08: an axis question answers from the inspected receipt, no dummy plan.
 
     The chart is admitted as this turn's evidence with its bytes cross-checked,
-    and the turn creates no task and dispatches no tool.
+    and the turn creates no task and dispatches no tool. The answer stage is
+    SHOWN the bytes it may cite - the request it actually paid carries the
+    bounded projection - and every citation token it names resolves in the
+    receipt it was shown.
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-axis")
-    chart_csv, chart_json = _chart_bytes(WAGES)
-    leg = _chart_leg(
-        journey,
-        WAGES,
-        per_step=[{"chart-data.csv": chart_csv, "chart.json": chart_json}],
-    )
+    leg = _chart_leg(journey, WAGES)
     conversation_id = UUID(leg["conversation_id"])
+    chart = leg["chart"]
+    token = f"artifact:{chart.id}:{chart.sha256}"
+    #: The canned answer names the citation the stage's own prompt carried; the
+    # transport replays it with this run's token, never deciding what to cite.
+    journey.evidence_tokens.append(token)
 
     with TestSessionLocal() as db:
         before = db.query(TaskRecord).filter_by(conversation_id=conversation_id).count()
-    run_id = journey.submit_pinned(AXIS_REQUEST)
+    run_id = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
     with TestSessionLocal() as db:
         assert (
@@ -429,16 +434,20 @@ def test_axis_answer_uses_inspected_evidence_without_plan(
         run = db.get(Run, UUID(run_id))
         execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
         catalog = build_stage_catalog(
-            db,
-            session_id=run.session_id,
-            run_id=run.id,
-            execution=execution,
+            db, session_id=run.session_id, run_id=run.id, execution=execution
         )
-    assert "city" in answer.content
-    chart = leg["chart"]
-    token = f"artifact:{chart.id}:{chart.sha256}"
+    assert token in answer.content, "the answer names the record it answered from"
     admitted = catalog.require(token)
     assert admitted.availability == "inspected"
+    assert "city" in answer.content
+
+    # What the provider actually received: the answer's own instruction carried
+    # the citation surface AND the bytes the receipt marked inspected - the
+    # canned answer could only name an axis the request showed it.
+    served = "\n".join(
+        item for item in journey.transport.observed_contents[-1] if item
+    )
+    assert f"{token} [inspected] bytes read:" in served
     assert journey.live_factory_calls == []
 
 
@@ -453,14 +462,11 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-axis-missing")
-    chart_csv, chart_json = _chart_bytes(WAGES)
-    leg = _chart_leg(
-        journey,
-        WAGES,
-        per_step=[{"chart-data.csv": chart_csv, "chart.json": chart_json}],
-    )
+    leg = _chart_leg(journey, WAGES)
     conversation_id = UUID(leg["conversation_id"])
     chart = leg["chart"]
+    token = f"artifact:{chart.id}:{chart.sha256}"
+    journey.evidence_tokens.append(token)
 
     # The store's own object goes missing: the row still names the identity, so
     # the receipt keeps the record and marks that its bytes cannot prove it.
@@ -468,7 +474,7 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
 
     with TestSessionLocal() as db:
         before = db.query(TaskRecord).filter_by(conversation_id=conversation_id).count()
-    run_id = journey.submit_pinned(AXIS_REQUEST)
+    run_id = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
     with TestSessionLocal() as db:
         assert (
@@ -491,18 +497,22 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
         run = db.get(Run, UUID(run_id))
         execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
         catalog = build_stage_catalog(
-            db,
-            session_id=run.session_id,
-            run_id=run.id,
-            execution=execution,
+            db, session_id=run.session_id, run_id=run.id, execution=execution
         )
-    token = f"artifact:{chart.id}:{chart.sha256}"
+    assert token in answer.content, "the answer names the record whose gap it reports"
     admitted = catalog.require(token)
     assert admitted.availability == "metadata"
     with pytest.raises(ValueError):
         catalog.require(token, inspected=True)
     assert "missing" in answer.content
     assert "dashed" not in answer.content
+
+    # The same stage, the same doors, the shorter question: with the bytes
+    # unreadable the request names the record and carries no projection of it.
+    served = "\n".join(item for item in journey.transport.observed_contents[-1] if item)
+    assert f"{token} [metadata]" in served
+    assert f"{token} [inspected]" not in served
+    assert f"{token} bytes read:" not in served
     assert journey.live_factory_calls == []
 
 
@@ -517,19 +527,10 @@ def test_new_task_shares_context_not_authority(
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-top-five")
-    chart_csv, chart_json = _chart_bytes(WAGES)
-    ranking = _top_five_bytes(chart_csv)
-    leg = _chart_leg(
-        journey,
-        WAGES,
-        per_step=[
-            {"chart-data.csv": chart_csv, "chart.json": chart_json},
-            {"top-five.json": ranking},
-        ],
-    )
+    leg = _chart_leg(journey, WAGES)
     prior = leg["chart_csv"]
     journey.attach_artifact(str(prior.id))
-    assert journey.submit_pinned(TOP_FIVE_REQUEST, artifact_ids=[str(prior.id)])
+    assert journey.submit_turn(TOP_FIVE_REQUEST, artifact_ids=[str(prior.id)])
     assert journey.drain() == [True]
 
     from src.openship.runs.tasks.allowances import TaskAllowanceRecord
@@ -581,19 +582,14 @@ def test_changed_bytes_between_plan_and_dispatch_refuse(
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-top-five")
-    chart_csv, chart_json = _chart_bytes(WAGES)
-    leg = _chart_leg(
-        journey,
-        WAGES,
-        per_step=[{"chart-data.csv": chart_csv, "chart.json": chart_json}],
-    )
+    leg = _chart_leg(journey, WAGES)
     prior = leg["chart_csv"]
 
     # The bytes behind the identity change between the plan and the dispatch.
     (journey.store.root / prior.relative_storage_key).write_bytes(b"city,wage\nAlder,1\n")
 
     commands_before = len(journey.sandbox_provider.commands)
-    assert journey.submit_pinned(TOP_FIVE_REQUEST, artifact_ids=[str(prior.id)])
+    assert journey.submit_turn(TOP_FIVE_REQUEST, artifact_ids=[str(prior.id)])
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
@@ -619,39 +615,205 @@ def test_changed_bytes_between_plan_and_dispatch_refuse(
     assert journey.live_factory_calls == []
 
 
+def test_one_conversation_charts_ranks_answers_and_redraws(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """One conversation, one ordered journey: chart, restart, rank, axis, style.
+
+    Every leg runs in the same conversation over the artifacts the earlier legs
+    PUBLISHED - the style leg attaches both of them, so the step's own input
+    name resolves to the chart data and the answer's receipt names both. The
+    ranking and the redraw are re-derived here from the stored bytes, so a
+    canned order or a canned mean that the stored CSV disagrees with fails.
+    """
+
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-journey")
+    chart_csv, _ = _chart_bytes(WAGES)
+    leg = _chart_leg(journey, WAGES)
+    conversation_id = UUID(leg["conversation_id"])
+    prior_csv = leg["chart_csv"]
+    prior_chart = leg["chart"]
+
+    # Ranking leg, over the published chart data only.
+    journey.attach_artifact(str(prior_csv.id))
+    assert journey.submit_turn(TOP_FIVE_REQUEST, artifact_ids=[str(prior_csv.id)])
+    assert journey.drain() == [True]
+
+    # Axis leg: no artifact attached, the earlier chart is shared context.
+    journey.evidence_tokens.append(f"artifact:{prior_chart.id}:{prior_chart.sha256}")
+    axis_run = journey.submit_turn(AXIS_REQUEST)
+    assert journey.drain() == [True]
+
+    # Style leg: BOTH earlier artifacts are attached, and the step names one.
+    journey.attach_artifact(str(prior_csv.id))
+    journey.attach_artifact(str(prior_chart.id))
+    assert journey.submit_turn(STYLE_REQUEST, artifact_ids=[
+        str(prior_csv.id),
+        str(prior_chart.id),
+    ])
+    assert journey.drain() == [True]
+
+    with TestSessionLocal() as db:
+        tasks = {
+            str(row.id)
+            for row in db.query(TaskRecord)
+            .filter(TaskRecord.conversation_id == conversation_id)
+            .all()
+        }
+        runs = [
+            row.id
+            for row in db.query(Run).filter(Run.conversation_id == conversation_id).all()
+        ]
+        ranking = (
+            db.query(Artifact)
+            .filter(
+                Artifact.conversation_id == conversation_id,
+                Artifact.display_name == "top-five.json",
+            )
+            .one()
+        )
+        redrawn = (
+            db.query(Artifact)
+            .filter(
+                Artifact.conversation_id == conversation_id,
+                Artifact.display_name == "chart-v2.json",
+            )
+            .one()
+        )
+        axis_answer = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "assistant",
+                Message.run_id == UUID(axis_run),
+            )
+            .one()
+        )
+        axis_execution = ExecutionConfigV6.model_validate_json(
+            db.get(Run, UUID(axis_run)).execution_configuration
+        )
+        axis_catalog = build_stage_catalog(
+            db,
+            session_id=db.get(Run, UUID(axis_run)).session_id,
+            run_id=UUID(axis_run),
+            execution=axis_execution,
+        )
+        followup_operations = (
+            db.query(ToolOperation)
+            .filter_by(run_id=db.get(Run, UUID(axis_run)).id)
+            .count()
+        )
+    assert len(runs) == 4
+    assert len(tasks) == 3, "the axis turn created no task"
+    assert len({str(row) for row in tasks}) == 3
+    assert journey.worker_restarts == 4
+
+    stored_csv = (journey.store.root / prior_csv.relative_storage_key).read_bytes()
+    assert stored_csv == chart_csv
+    header, rows = _csv_rows(stored_csv)
+    wage_at = header.index("wage")
+    stored_wages = [int(row[wage_at]) for row in rows]
+    descending = sorted(
+        ((row[0], int(row[wage_at])) for row in rows), key=lambda item: item[1], reverse=True
+    )
+
+    ranking_bytes = (journey.store.root / ranking.relative_storage_key).read_bytes()
+    document = json.loads(ranking_bytes)
+    assert document["cities"] == [city for city, _ in descending[:5]]
+    assert document["highest"] == max(stored_wages)
+
+    redraw_bytes = (journey.store.root / redrawn.relative_storage_key).read_bytes()
+    assert redraw_bytes == _style_bytes(stored_csv)
+
+    # The axis answer cited the earlier chart, and that chart was admitted as
+    # this turn's evidence with its bytes still readable.
+    assert f"artifact:{prior_chart.id}:{prior_chart.sha256}" in axis_answer.content
+    assert axis_catalog.require(
+        f"artifact:{prior_chart.id}:{prior_chart.sha256}"
+    ).availability == "inspected"
+    assert followup_operations == 0, "the axis turn dispatched no tool"
+
+    # No leg re-downloaded an earlier artifact's path.
+    assert [
+        path
+        for path in journey.sandbox_provider.downloads[leg["downloads_before_followups"] :]
+        if path.rsplit("/", 1)[-1]
+        in {prior_csv.display_name, prior_chart.display_name}
+    ] == []
+    assert journey.live_factory_calls == []
+
+
 def test_default_episode_stops_before_its_fourth_model_call(
     client, authorized_client, monkeypatch, tmp_path
 ):
-    """Untouched deployment defaults: the episode ends at its third model call.
+    """Untouched deployment defaults: the episode stops before a call it wants.
 
     The profile declares no ceilings, so the episode runs on the defaults. The
-    chart task's own verified END is the stop: the transport's fourth canned
-    entry is never consumed, so no fourth model call is paid. Completing the
-    default-sized ranking through authenticated continuation stays Task 6's.
+    plan the lane's own model answers with draws the answer in two dependent
+    passes, and the first pass publishes a mean its own bytes do not prove -
+    the sandbox RAN the submitted program, so the published document is what
+    that program computed, and the criterion rebuilt from the admitted CSV
+    refuses it. The dependent pass is then refused by the verification door
+    BEFORE its model turn is paid: the transport's fourth scripted answer is
+    never consumed, no second attempt row exists, and no repair or retry
+    stands in for the stop. Completing a default-sized ranking through
+    authenticated continuation stays Task 6's.
     """
 
-    journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-wages", pinned=False)
-    journey.enable_sandbox(outputs={"result.json": json.dumps({"mean": 35.0}).encode()})
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-two-pass-stop", pinned=False)
+    journey.enable_sandbox()
     journey.create_conversation(title="Default episode")
-    journey.upload_csv("wages.csv", WAGES)
-    journey.set_agent_mode("auto")
-    assert (
-        journey.submit("Compute the mean wage and write result.json under key mean")
-    )["status_code"] == 202
+    uploaded = journey.upload_csv("wages.csv", WAGES)
+    assert journey.submit_turn(TWO_PASS_REQUEST, artifact_ids=[uploaded])
+
     assert journey.drain() == [True]
 
-    # Interpret, plan and one step turn: three model calls, no fourth.
+    # Interpret, plan and one step turn: the dependent pass' model call is
+    # never paid, and the scripted answer for it is never consumed.
     assert journey.requests == 3
+    assert journey.script_consumed == 3
     with TestSessionLocal() as db:
         task = (
-            db.query(TaskRecord)
+            db.query(TaskRecord).filter_by(conversation_id=UUID(journey.conversation_id)).one()
+        )
+        attempts = [
+            (row.step_id, row.status)
+            for row in db.query(TaskStepAttempt).filter_by(task_id=task.id).all()
+        ]
+        operations = (
+            db.query(ToolOperation)
             .filter_by(conversation_id=UUID(journey.conversation_id))
+            .all()
+        )
+        published = (
+            db.query(Artifact)
+            .filter(
+                Artifact.conversation_id == UUID(journey.conversation_id),
+                Artifact.display_name == "result.json",
+            )
             .one()
         )
-        attempts = {
-            row.step_id: row.status
-            for row in db.query(TaskStepAttempt).filter_by(task_id=task.id).all()
-        }
-    assert task.status == "completed"
-    assert len(attempts) == 1 and next(iter(attempts.values())) == "succeeded"
+        stop = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == UUID(journey.conversation_id),
+                Message.role == "assistant",
+            )
+            .one()
+        )
+    assert attempts == [("first-pass", "succeeded")], "the dependent pass never attempted"
+    assert len(operations) == 1
+    assert len(journey.sandbox_provider.commands) == 1
+    assert task.status != "completed"
+    assert json.loads(task.verified_steps_json) == []
+
+    # The published document is what the submitted program computed over the
+    # staged CSV - the sandbox ran it, nothing replayed these bytes - and it is
+    # exactly the document the criterion refused.
+    published_bytes = (journey.store.root / published.relative_storage_key).read_bytes()
+    assert json.loads(published_bytes) == {"mean": 1.0}
+
+    # The published end is the verification door's own stop, not a repair and
+    # not a retry: the turn says the dependent work was never ready.
+    assert "task path is not ready" in stop.content
     assert journey.live_factory_calls == []
