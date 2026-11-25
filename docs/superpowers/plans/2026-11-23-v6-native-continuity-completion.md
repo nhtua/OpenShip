@@ -47,6 +47,23 @@ the product-observed refusal must be demonstrated through **Task 5**'s repair
 accounting; default-episode continuation stays Task 6's and P27 process-restart
 evidence Task 7's. Task 4's BASE is the commit carrying this handoff.
 
+**Revision 4 mid-flight review amendment (2026-11-25 — Task 4 onward only):**
+Tasks 0, 1, 2, and 3 and their closed records above are **immutable** and
+unchanged. Task 4 is currently in progress on disk (round-1 ability matrix
+landed in `tests/test_v6_native_abilities.py`, `fixtures/planning_v2/ability_transports.py`,
+`v6_verification.py::_committed_observation`, and `sessions/{admission,history}.py`).
+A full codebase audit against the master plan's two ultimate goals—(1)
+persistent conversation continuity across the entire conversation lifecycle and
+(2) automatic, anytime invocation of reasoning and planning to judge evidence
+and decide next actions—exposed six concrete integration defects (**D7–D12**,
+recorded in [spec revision 3, §12](../specs/2026-11-23-v6-native-continuity-completion-design.md#12-revision-3-amendment-2026-11-25-full-continuity-and-anytime-autonomous-reasoning),
+which amends the revision-2 spec cited in the frozen header above).
+Revision 4 modifies **only Task 4 and later** (plus Task 4+ shared interfaces,
+cumulative gate manifests, crosswalk rows, and close checks) to wire every
+missing seam from the branch's 350+ historical commits before Task 4 closes and
+Tasks 5–12 proceed. No implementation, service run, or agent dispatch occurs
+during this plan/spec update.
+
 **Scope of qualification:** Tasks 2–12 close non-live continuity for newly
 created conversations only. Original Task 20 (authorized real-provider
 qualification and explicit human acceptance) remains a separate, named gate.
@@ -360,26 +377,148 @@ on a nonexistent Task 3 implementation or a fixture-built production catalog.
 - `build_stage_context(..., input_ref=...)` reconstructs exactly that admitted
   snapshot and checks its digests before reuse.
 
-### 4.4 Tasks 5-7: repair, waits, replay
+### 4.4 Tasks 4–7: unified runtime stage, anytime reasoning/re-planning, repair, waits, replay
 
-- Cursor vocabulary in `runs/sessions/state.py` names `run_id`, optional
-  `task_id`, `plan_revision`, `step_id`, `attempt`, `stage_key`, `decision_id`,
-  `stage`, `stage_input_ref`; no permission grants or database/client objects.
-- `no_progress_signature(report: PythonExecutionReportV1, *, input_digests: tuple[str, ...]) -> str | None`
-  in `runs/tasks/repair.py`. Hash task/step, input digests, outcome, exit code,
-  exception type and sanitized exception message; exclude source/version IDs,
-  filenames, line numbers and per-attempt identities. Missing diagnostic facts
-  return `None`. Use only for early stop, never for evidence reuse or authority.
-- Keep `failure_fingerprint` source-aware for freshness/integrity; add the
-  separate normalized no-progress identity for stopping.
-- Waits use the existing `TaskDecisionRequestV2`, `TaskDecisionCommandV2` and
-  `TaskDecisionResultV2`; resume supplies only the validated committed identity.
-- Keep `admit_task_successor`, `reconcile_session_resume`,
-  `reconcile_wait_to_end`; adapt runtime generation and plan digest without
-  reopening an origin or resetting allowance/cycle usage.
+- **Task 4 — generalized canonical planning & unified stage/history continuity:**
+  - `validate_plan_draft` in `runs/tasks/inference.py` supports drafting and
+    validating **all seven maintained criterion families** (`json_shape`,
+    `required_keys`, `numeric_value`, `row_count`, `date_coverage`,
+    `image_structure`, `semantic`) over both published artifacts (`StepOutputRef`)
+    and committed observation payloads (`operation`), without requiring an
+    artificial `"under key X"` regex or fake sidecar CSVs for non-CSV criteria.
+    CSV-derived `numeric_value` expectations still recompute from admitted bytes
+    (never a model-supplied target), unsupported semantic predicates still
+    abstain (`needs_input`), `validate_plan_draft` directly enforces
+    `definition.model_selectable`, and `SemanticCriterion._bounded_reviewed_predicate`
+    deduplicates evidence bindings by `(binding.kind, binding.ref, binding.selector)`
+    so two future `StepOutputRef` bindings (`ref=None`) do not collide.
+    `TaskStepV2` gains optional `intent: str | None = None` (omitted from
+    `canonical_plan_bytes` when `None` so existing canonical plan digests stay
+    byte-identical).
+  - `SessionRuntime.run_stage(context: StageContext, *, key: StageKey, ...) -> StageResult`
+    in `runs/sessions/runtime.py` becomes the single model-invocation door for
+    every reasoning/planning/execution/diagnosis/synthesis stage: wires
+    `RunBudget` and `model_turn_ordinal` into `run_model_turn`, enforces
+    post-prompt `require_request_within_limits` and
+    `loop_limits.max_output_tokens_per_request`, runs
+    `mark_uncommitted_generation_dispositions`, and handles distinct input vs
+    result stage keys via `load_committed_stage` / `commit_stage_result`
+    (staged boundary: Task 4 wires `run_stage` over existing `stages.py`
+    receipts; Task 7 compacts `commit_stage_input` to drop serialized
+    `ModelRequest` payloads and hardens post-response replay reconstruction).
+  - `EvidenceCatalog` (`runs/sessions/evidence.py`) includes prior-run admitted
+    messages/operations, observation-only succeeded operations
+    (`output_artifact_ids == []`), failed operations and `report` refs, and
+    marks missing/unreadable prior artifacts `availability="missing"` without
+    aborting unrelated work; `sessions/admission.py` removes the silent
+    16-artifact truncation; `render_stage_prompt` preserves `[inspected]` on
+    message refs.
+  - `runs/nodes/execution.py` persists normalized assistant tool calls and
+    committed tool results to `RunTranscriptRecord`, `SessionEntry`, and
+    `ConversationGraphState.entries`, passes `StageContext` (with prior tool
+    outputs, `EvidenceCatalog`, `step.title`/`intent`, bindings, aliases, and
+    connectors) to `task_step`, wires `bind_workspace_reads_for_step` and
+    `_project_gateway_refusal`, enforces live tool policy (`_policy_enabled_ids`)
+    and `task_tool_definitions`, and fixes v6 `profile_id` selection in
+    `sandboxes/python_tool.py` and `execution/admission.py`.
+  - `runs/sessions/history.py::read_session_delta` preserves assistant
+    `tool_calls` messages paired with origin-qualified `tool` results and strips
+    provider-private `continuation` safely outside checkpoint state.
+    `runs/sessions/context.py::build_session_context` separates inbox
+    `input_frontier` from `SessionEntry.sequence` (`applied_entry_sequence`) so
+    active-episode tool outputs stay included while later queued user messages
+    stay excluded without sequence-space collisions, and callers pass
+    `active_run_id=runtime.run_id` explicitly.
+  - Terminal run completion/failure/timeout (`worker.py`), cancellation
+    (`service.py::request_cancel`, also updated to resolve bound tasks via
+    `task_for_run`), and terminal lease expiry (`queue.py::reconcile_expired`,
+    distinct from non-terminal undispatched re-queue) release the live
+    `SessionOwner` to `disposition="idle"` in canonical lock order
+    (`project -> conversation -> session -> run -> job`) **before** any fence
+    bump (no-op when `owner_run_id != run.id`). `import_manual_outcome` is
+    invoked from production under session ownership and supports multi-operation
+    and failed manual runs.
+- **Task 5 — anytime post-step reasoning, dynamic re-planning, synthesis and bounded repair:**
+  - `assess_next` (and `switch` router) in `runs/nodes/reasoning.py` (or
+    `runs/nodes/repair.py`) runs after `verify` over `StageContext` and
+    deterministic v6 `select_action` to choose `execute | repair | revise | wait | finish | stop`.
+    Extend `StagePurpose` in `runs/sessions/context.py` with `"assess"` and
+    `"synthesize"`.
+  - `revise` routes back into `draft_plan` at `revision = current_revision + 1`
+    using a fresh `StageContext` (never replaying `interpret`'s stale
+    `stage_input_ref`) and `classify_revision` adapted to `TaskPlanV2`
+    (`repair | material | expanded_scope`), preserving unaffected verified
+    steps in `publish_plan` (`task.verified_steps_json`), invalidating only
+    affected descendants, and gating `material` (Copilot) and `expanded_scope`
+    (Auto and Copilot).
+  - `synthesize_answer` produces an evidence-backed final answer over committed
+    tool outputs (replay-guarded via `StageKey`), replacing `finish_task`'s
+    canned template. Unverified stops use `completion_stop_v6` (`TaskStopV6`).
+  - Bounded envelope correction (`_correction_prompt`, bounded by `corrections`
+    and task/run budget) applies to `interpret`, `draft_plan`, and `assess_next`,
+    with distinct truthful refusal codes (`interpretation_invalid`,
+    `evidence_reference_invalid`, `plan_invalid`).
+  - `_emit_repair_exhausted` and `_settled_failure_repair` are extracted out of
+    `runs/task_graph.py` into maintained v6 modules before Task 10 deletes
+    `task_graph.py`.
+  - Cursor vocabulary in `runs/sessions/state.py` names `run_id`, optional
+    `task_id`, `plan_revision`, `step_id`, `attempt`, `stage_key`, `decision_id`,
+    `stage`, `stage_input_ref`; no permission grants or database/client objects.
+  - `RepairDisposition` in `runs/tasks/v6_contracts.py` covers
+    `repair | revise | needs_input | repair_exhausted | repeated_failure_pair | allowance_wait | blocked | uncertain`.
+  - `no_progress_signature(report: PythonExecutionReportV1, *, input_digests: tuple[str, ...]) -> str | None`
+    in `runs/tasks/repair.py`. Hash task/step, input digests, outcome, exit
+    code, exception type and sanitized exception message; exclude source/version
+    IDs, filenames, line numbers and per-attempt identities. Missing diagnostic
+    facts return `None`. Use only for early stop, never for evidence reuse or
+    authority. Keep `failure_fingerprint` source-aware for freshness/integrity.
+- **Task 6 — full waits, 6-dimension grants, and real-checkpoint successor handoff:**
+  - Waits use extended `TaskDecisionRequestV2` (all 7 kinds:
+    `plan_confirmation | clarification | configuration | recovery | execution_continuation | repair_cycle | combined_continuation`,
+    plus optional safe `prompt`/`diagnosis`), `TaskDecisionCommandV2` (all 12
+    actions handled in `apply_task_decision_v2`), and `TaskDecisionResultV2`.
+    Resume supplies only the validated committed identity via `Command(resume=...)`.
+  - `runs/tasks/allowances.py` and `v6_clock.py` preserve the anti-tamper guard
+    against ungranted `row.count` mutation (rejecting any `row.count` exceeding
+    `1 + execution_continuation_grant_count` so `test_persisted_allowance_count_cannot_grant_continuations`
+    stays protected), compute effective execution capacity from
+    `TaskGrantRecord`s filtered strictly to `kind == "execution_continuation"`
+    (and stop `v6_decisions.py` from writing execution-dimension increments onto
+    `repair_cycle` grants), expand `GRANT_DIMENSIONS` to all 6 renewable
+    dimensions (`steps`, `tool_calls`, `model_turns`, `generation_attempts`,
+    `output_tokens`, `active_ms`), and separate pinned base allowances from
+    operator hard caps. Pre-task stages (`interpret`, revision-1 `draft_plan`)
+    charge `RunBudget`/episode limits only; every post-task stage (revision>1
+    `draft_plan`, `task_step`, `assess_next`, `diagnose_failure`,
+    `synthesize_answer`) also charges cumulative `TaskAllowance`.
+  - Keep `admit_task_successor`, `reconcile_session_resume`, and
+    `reconcile_wait_to_end`, but **never** write synthetic `accepted_checkpoint_id`
+    strings (`task-resume:...`, `task-wait-to-end:...`) lacking real LangGraph
+    `checkpoints` rows: `ConversationSession.accepted_checkpoint_id` advances
+    strictly through `GuardedPostgresSaver`. `admit_task_successor` preserves
+    `task_context.root_run_id == task.run_id` (passing `active_run_id=runtime.run_id`
+    to `build_session_context`), pins current `model_configuration`, and
+    enforces native generation, `session.status not in {"blocked", "archived"}`,
+    and unarchived conversation/project; `worker.py`, `evidence.py`, `inputs.py`,
+    `clarification.py`, `inbox/assignment.py`, and `messaging/delivery.py`
+    resolve tasks via `task_for_run` (`TaskRunBinding`) and handle successor runs
+    without requiring a new `user_msg`.
+- **Task 7 — fenced checkpointer and compact replay-safe receipts:**
+  - `GuardedPostgresSaver._inflight_put` is written and cleared strictly under
+    `self._guard_lock` with `try/finally` reset on error.
+  - `commit_stage_input` stores compact entry/evidence references, digests,
+    frontier, plan identity, and model binding (never a second serialized
+    `ModelRequest` transcript); `build_stage_context(..., input_ref=...)`
+    reconstructs exactly that admitted snapshot, excluding the stage's own later
+    response/operation on replay, with one canonical `evidence_digest` across
+    all stages.
 
-### 4.5 Task 11: native service stack
+### 4.5 Tasks 9–11: public projections, web recovery, and native service stack
 
+- `TaskSummaryV2` (`runs/tasks/v6_projections.py` and `apps/web/src/types/index.ts`)
+  projects canonical plan goal/summary/steps/per-step statuses and verdicts from
+  `read_canonical_plan()` (verifying canonical digest and raising coded refusal
+  on corruption) alongside all 7 `TaskDecisionRequestV2` wait kinds.
 - `NativeStack` exposes `api_url`, `web_url`, `scope`, `broker`,
   `artifact_root`, `call_log`; methods `start()`, `restart_worker()`,
   `run_browser() -> CompletedProcess`, `stop()`. Only lane-owned resources are
@@ -445,6 +584,9 @@ cgall() {
   (( task < 6 )) || files+=(tests/test_v6_native_waits.py tests/test_v6_native_continuation.py)
   (( task < 7 )) || files+=(tests/test_v6_native_replay.py)
   (( task < 8 )) || files+=(tests/test_v6_native_lifetime.py tests/test_v6_native_secrecy.py)
+  (( task < 9 )) || files+=(tests/test_v6_native_public_projection.py)
+  (( task < 10 )) || files+=(tests/test_v6_native_dispatch_removal.py)
+  (( task < 11 )) || files+=(tests/test_v6_native_stack_preflight.py)
   env -u TEST_POSTGRES_URL uv run pytest -q "${files[@]}" "$@"
 }
 pg() {
@@ -1053,20 +1195,82 @@ not default-episode continuation or final process qualification.
   P03 still needs later sweep/delivery proofs, P09 default-episode continuation
   is Task 6 and P27 process-restart evidence remains Task 7.
 
-#### Task 4: Every model-selectable ability through the one path
+#### Task 4: Every model-selectable ability, generalized canonical planning, and multi-step tool context through the one path
 
 **Depends on:** Task 3's complete context/evidence path.
-**Exit:** G2 plus serialized, once-only import of maintained manual outcomes.
+**Exit:** G2 with all 7 criterion families draftable over artifacts and
+observations, full normalized tool-exchange continuity, unified `run_stage` +
+`RunBudget`, idle session release, and serialized once-only production import
+of maintained manual outcomes.
+
+*In-progress note (2026-11-25):* Round 1 landed `tests/test_v6_native_abilities.py`,
+`fixtures/planning_v2/ability_transports.py`, `v6_verification.py::_committed_observation`,
+and `sessions/{admission,history}.py` manual-import updates. The mid-flight
+audit identified defects **D7–D9** (numeric-only draft compiler forcing fake
+sidecar CSVs and permanent `workspace_list_files`/`aws_read_catalog` abstention;
+dropped tool call/result entries and stripped assistant `tool_calls`; mixed
+inbox/entry sequence spaces; `EvidenceCatalog` dropping prior-run,
+observation-only, failed/`report` and `missing` refs; silent 16-artifact cap;
+unwired `SessionRuntime.run_stage`/`RunBudget`, `bind_workspace_reads_for_step`,
+and v6 `profile_id`; unreleased `SessionOwner` after END; unwired production
+`import_manual_outcome`). Task 4 remains **OPEN** until these seams close
+through the real doors below.
 
 **Files**
 
-- Create `apps/api/tests/test_v6_native_abilities.py`,
-  `apps/api/tests/fixtures/planning_v2/ability_transports.py`.
-- Extend `apps/api/tests/fixtures/planning_v2/native_journey.py`.
-- Modify `execution/admission.py`, `execution/gateway.py`,
-  `capabilities/catalog.py`, `capabilities/definitions.py` only for real v6
-  selection/dispatch defects found by the tests.
-- Do not modify capability handlers merely to make the matrix pass.
+- Extend `apps/api/tests/test_v6_native_abilities.py`,
+  `apps/api/tests/fixtures/planning_v2/ability_transports.py`,
+  `apps/api/tests/fixtures/planning_v2/native_journey.py`, and
+  `apps/api/tests/fixtures/planning_v2/responses/ability-*.json`.
+- Update `apps/api/tests/test_v6_native_connected.py` (re-pinning the post-END
+  `session.status == "active"` assertion to `"idle"` with an explicit entry in
+  `docs/testing/v6-native-test-transition.md`).
+- Modify `apps/api/src/openship/runs/tasks/{inference,v6_contracts,v6_verification}.py`
+  to generalize `validate_plan_draft` to all 7 maintained criterion families
+  over artifacts and committed observations, fix
+  `SemanticCriterion._bounded_reviewed_predicate` to deduplicate by
+  `(binding.kind, binding.ref, binding.selector)` (preventing `ref=None`
+  collisions on two `StepOutputRef` bindings), add optional
+  `TaskStepV2.intent: str | None = None` (omitted from `canonical_plan_bytes`
+  when `None` so existing digests stay unchanged), enforce
+  `definition.model_selectable`, and replace the brittle literal substring goal
+  check with admitted-turn/context grounding.
+- Modify `apps/api/src/openship/runs/sessions/{evidence,context,history,state,runtime,stages,admission}.py`
+  to implement `SessionRuntime.run_stage` (staged boundary: uses distinct
+  input/result stage keys over current `stages.py`; Task 7 compacts receipts),
+  separate inbox `input_frontier` from `SessionEntry.sequence`, pass
+  `active_run_id=runtime.run_id` into `build_session_context`, preserve paired
+  origin-qualified assistant `tool_calls` and `tool` results (stripping private
+  continuation safely), expose prior-run/observation-only/failed/`report`/
+  `missing` refs in `EvidenceCatalog`, remove the 16-artifact silent
+  truncation, and wire production `import_manual_outcome` (including multi-op
+  and failed manual runs).
+- Modify `apps/api/src/openship/runs/nodes/{interpretation,planning,execution}.py`,
+  `apps/api/src/openship/runs/{worker,service,queue}.py`,
+  `apps/api/src/openship/execution/{admission,gateway,publication}.py`,
+  `apps/api/src/openship/sandboxes/python_tool.py`, and
+  `apps/api/src/openship/capabilities/{catalog,definitions}.py` for:
+  - `RunBudget` + `model_turn_ordinal` + post-prompt `require_request_within_limits`
+    + `loop_limits.max_output_tokens_per_request` across all v6 stages;
+  - persisting normalized tool call/result entries in `RunTranscriptRecord`,
+    `SessionEntry`, and `ConversationGraphState.entries`, and feeding
+    `StageContext` (with prior tool outputs, `EvidenceCatalog`, step intent,
+    bindings, aliases, and connectors) into `task_step`;
+  - migrating `_selected_task_input_ids` / `bind_workspace_reads_for_step`,
+    `_project_gateway_refusal`, live policy check (`_policy_enabled_ids`),
+    `task_tool_definitions`, and `try/finally` interval-close + reservation
+    settlement (including prose-only stops) into `execution.py`;
+  - fixing v6 `profile_id` selection in `sandboxes/python_tool.py` and
+    `execution/admission.py`;
+  - releasing live `SessionOwner` to `disposition="idle"` on terminal END,
+    failure, timeout, cancellation (`service.py::request_cancel`, also resolving
+    tasks via `task_for_run`), and terminal lease expiry
+    (`queue.py::reconcile_expired`, distinct from non-terminal re-queue) in
+    canonical lock order (`project -> conversation -> session -> run -> job`)
+    **before** any fence bump (no-op when `owner_run_id != run.id`), and
+    honoring `session.status` plus `archived_at` in `submit_tool_run`.
+- Do not modify capability handler business logic merely to make the matrix
+  pass.
 
 **Interfaces**
 
@@ -1075,20 +1279,41 @@ not default-episode continuation or final process qualification.
   `python_execute`, `aws_read_catalog`, `aws_read`.
 - Operator/manual IDs: `sandbox_analysis`, `aws_check_connection`,
   `aws_s3_bucket_metadata`, `aws_s3_bucket_storage`.
-- Plan validation accepts only model-selectable admitted capabilities; operator
-  abilities remain reachable through their maintained manual/operator doors.
+- Plan validation accepts only model-selectable admitted capabilities (checked
+  both at admission and inside `validate_plan_draft`); operator abilities remain
+  reachable through their maintained manual/operator doors.
+- `validate_plan_draft` accepts all 7 maintained criterion families
+  (`json_shape`, `required_keys`, `numeric_value`, `row_count`, `date_coverage`,
+  `image_structure`, `semantic`) over artifacts and observation payloads.
+  CSV-derived `numeric_value` checks keep byte-recomputed expectations (never
+  model-supplied targets); unsupported semantic predicates keep abstaining to
+  `needs_input`.
 - No graph node calls a capability handler directly. Capability-specific test
   doubles are allowed only as external transport.
+- Every v6 model call routes through `SessionRuntime.run_stage` with `RunBudget`
+  and post-prompt context-size admission.
 
-- [ ] **1. RED — model-selectable matrix:**
+- [ ] **1. RED — model-selectable matrix & generalized 7-criterion planning:**
   `test_each_model_selectable_capability_is_plan_selectable` (parameterized over
   the eight IDs),
   `test_each_selected_capability_dispatches_through_gateway`,
-  `test_capability_result_publishes_evidence_token_and_is_citable`,
-  `test_each_capability_verifies_its_declared_result_kind`,
+  `test_capability_result_publishes_evidence_token_and_is_citable`
+  (parameterized over **all eight** model-selectable capabilities, including
+  observation-only `workspace_list_files`, `workspace_read_file`, and
+  `aws_read_catalog`),
+  `test_each_capability_verifies_its_declared_result_kind` (all eight earn real
+  evidence-backed witnesses over their actual artifact or observation payload
+  using `json_shape`/`required_keys`/`numeric_value`/`image_structure`/`semantic`
+  without fake sidecar CSVs),
+  `test_draft_plan_supports_all_seven_criterion_families_and_abstains_unsupported`,
   `test_unadmitted_capability_refused_at_plan_time`,
   `test_operator_only_capability_refused_as_plan_step`,
-  `test_no_graph_node_dispatches_a_handler_directly`.
+  `test_no_graph_node_dispatches_a_handler_directly`,
+  `test_python_execute_selects_admitted_v6_sandbox_profile`,
+  `test_multistep_workspace_read_binds_and_feeds_python_step_with_tool_pairs`,
+  `test_session_owner_releases_to_idle_after_end_and_failure`,
+  `test_evidence_catalog_retains_prior_ops_reports_and_missing_without_16_cap`,
+  `test_all_v6_stages_enforce_run_budget_and_post_prompt_context_limits`.
   For search/download/AWS use the maintained static HTTP/connector doubles; for
   workspace use the real store; for Python use the genuine `PythonArguments` and
   maintained publication path (synthetic sandbox transport only).
@@ -1098,64 +1323,91 @@ not default-episode continuation or final process qualification.
   assert gateway_dispatches == 1
   assert published_evidence_token in context.catalog.tokens
   assert direct_handler_calls == 0
+  assert session_after_end.status == "idle" and session_after_end.owner_run_id is None
+  assert paired_assistant_tool_calls == paired_tool_results
   ```
 
   For every capability choose an actually supported reviewed criterion over
-  its result kind: stored artifact bytes or the exact committed operation/
+  its real result kind: stored artifact bytes or the exact committed operation/
   observation payload. Assert verifier provenance/digest checks and an
   independently expected value, not merely a settled operation. Future
   operation evidence is resolved by the backend, never a scripted UUID.
-  Unsupported judgments must still abstain; they cannot count as the matrix's
-  successful verification witness.
+  Keep a dedicated case proving an observation with no/unsupported criterion
+  still abstains honestly (`needs_input`) and never fabricates a deliverable.
 
-- [ ] **2. RED — operator/manual abilities:**
+- [ ] **2. RED — operator/manual abilities & production serialization:**
   `test_sandbox_analysis_remains_reachable_through_manual_door`,
   `test_aws_readiness_abilities_remain_operator_only`,
   `test_operator_observation_evidence_is_citable_when_published`,
   `test_manual_tool_api_keeps_maintained_gateway_path`,
-  `test_manual_outcome_joins_native_history_once_under_session_owner`,
+  `test_manual_outcome_joins_native_history_once_under_session_owner`
+  (exercised through the real production import path—not a fixture helper—for
+  single-op, multi-op `sandbox_analysis`, and failed manual outcomes),
   `test_tool_disabled_chat_and_manual_import_cannot_race_native_writer`,
+  `test_manual_tool_refuses_restore_blocked_or_waiting_session`,
   `test_observation_only_capability_cannot_fabricate_verified_deliverables`.
   Drive the actual manual API, then native chat on the same new conversation;
   duplicate delivery adds one normalized evidence entry, no foreign authority,
   and no concurrent session writer. Use the maintained session import door.
-- [ ] **3. Verify RED:** CF ability module; take the collected node-ID snapshot
-  before touching capability definitions.
+- [ ] **3. Verify RED:** CF ability module plus `tests/test_v6_native_plan.py`,
+  `tests/test_v6_native_context.py`, `tests/test_v6_native_evidence.py`,
+  `tests/test_v6_native_history.py`, and `tests/test_session_admission.py`; take
+  the collected node-ID snapshot before touching capability definitions.
 - [ ] **4. Implement:** resolve capability manifest schema versions 1/2/3 for
-  plan selection, preserve `model_selectable=False`, and ensure the
-  gateway/publication path already used by manual tools is the same one the graph
-  uses. Add no per-ability graph branches.
-  For a reached manual-import defect, extend
-  `runs/sessions/{admission,history}.py` and the existing
-  `tests/test_session_admission.py` only at that boundary. Observation-only
-  result-resolution defects may extend `runs/tasks/v6_verification.py` and
-  `tests/test_v6_native_plan_verification.py` with a narrow test-first fix.
-  Observation results need an evidence-backed supported criterion or honest
-  unverified status; gateway settlement alone is not goal satisfaction.
+  plan selection, preserve `model_selectable=False`, generalize
+  `validate_plan_draft` to all 7 criterion families, implement
+  `SessionRuntime.run_stage` with `RunBudget` and post-prompt size checks,
+  persist paired origin-qualified tool exchanges into `SessionEntry` and
+  `ConversationGraphState.entries`, fix the `input_frontier` vs
+  `SessionEntry.sequence` mismatch, expand `EvidenceCatalog` to prior-run,
+  observation-only, failed/`report`, and `missing` refs without the 16-artifact
+  cap, wire `bind_workspace_reads_for_step`, live policy checks, v6 `profile_id`,
+  production `import_manual_outcome`, and idle `release_session_owner`. Add no
+  per-ability graph branches.
 - [ ] **5. GREEN:** CF, `CGALL(4)` (G1 and G2), `PGALL(4)`, LINT,
   API. Record any capability whose real service requires credentials as
   CF-with-double only; its real service leg is G4/authorization, not a closure
   claim.
 - [ ] **6. Commit/review:** `feat: route every model-selectable ability through one plan path`.
-  P10 is green at G2.
+  P10 is green at G2, and D7–D8 plus D9's stage/binding half are closed.
 
 ### Phase 3 — Repair, waits, recovery and lifecycle
 
-#### Task 5: Bounded evidence-backed repair
+#### Task 5: Bounded evidence-backed repair, anytime post-step reasoning, dynamic re-planning, and answer synthesis
 
-**Depends on:** Task 4's unified ability path and Task 2's admitted pinned
-scenario. **Exit:** evidence-backed same-step repair through the real worker,
-with a connected PostgreSQL companion; no automatic grant or paid escalation.
+**Depends on:** Task 4's unified ability path, 7-criterion planner, normalized
+tool history, and Task 2's admitted pinned scenario.
+**Exit:** evidence-backed same-step repair AND automatic post-step reasoning,
+dynamic canonical plan revision (`J02` at CF), evidence-grounded answer
+synthesis, and debt **D3** (default-ceiling dispatch-charge refusal) through
+the real worker, with a connected PostgreSQL companion; no automatic grant or
+paid escalation.
 
 **Files**
 
-- Create `apps/api/src/openship/runs/nodes/repair.py`; wire it in
+- Create `apps/api/src/openship/runs/nodes/repair.py` and
+  `apps/api/src/openship/runs/nodes/reasoning.py` (or colocate `assess_next`,
+  `switch`, and `synthesize_answer`); wire all fixed edges in
   `conversation_graph.py`.
-- Modify `runs/tasks/{repair,v6_clock,clock}.py`,
-  `sandboxes/{source_versions,reports}.py`,
+- Modify `runs/nodes/{interpretation,planning,execution}.py` under
+  `apps/api/src/openship` for bounded envelope correction (`_correction_prompt`),
+  truthful distinct refusal codes (`interpretation_invalid`,
+  `evidence_reference_invalid`, `plan_invalid`), dynamic revision drafting
+  (`revision = current_revision + 1` with a fresh `StageContext` rather than
+  replaying `interpret`'s stale `stage_input_ref`, and `publish_plan` preserving
+  unaffected `verified` steps from `task.verified_steps_json` instead of
+  resetting `verified: []`), `completion_stop_v6` stop reporting, and routing
+  into `assess_next` / `synthesize_answer`.
+- Modify `runs/tasks/{repair,routing,v6_contracts,v6_clock,clock}.py`,
+  `runs/sessions/{state,context}.py` (extending `StagePurpose` with `"assess"`
+  and `"synthesize"`), `sandboxes/{source_versions,reports}.py`,
   `execution/python_publication.py` under `apps/api/src/openship`.
+- Extract BOTH `_emit_repair_exhausted` and `_settled_failure_repair` out of
+  `runs/task_graph.py` into `runs/tasks/repair.py` (re-exporting temporarily
+  from `task_graph.py` until Task 10 removes `task_graph.py`).
 - Create `apps/api/tests/test_v6_native_repair.py`; extend `native_journey.py`
-  and static response/source fixtures only as needed for reached error paths.
+  and static response/source fixtures only as needed for reached error,
+  discovery/re-plan, and synthesis paths.
 - Create `apps/api/tests/integration/test_v6_native_repair_postgres.py` using
   NativeJourney with its owned PG session factory and production guarded saver,
   not hand-seeded task/attempt/report rows.
@@ -1164,7 +1416,42 @@ with a connected PostgreSQL companion; no automatic grant or paid escalation.
 
 **Interfaces**
 
-- Nodes: `diagnose_failure`, `prepare_repair`, `repair_stop`.
+- Nodes: `assess_next` (post-step reasoning + deterministic v6 `select_action`),
+  `diagnose_failure`, `prepare_repair`, `repair_stop`, `synthesize_answer`.
+- **Anytime automatic reasoning & re-planning (Ultimate Goal #2):**
+  - After every settled step (`dispatch -> verify -> assess_next`), invoke
+    bounded reasoning over `StageContext` (committed tool outputs, diagnostic
+    reports, verification outcomes, and prior history) paired with deterministic
+    v6 `select_action` to decide what to do next:
+    - `execute` -> next eligible `task_step`;
+    - `repair` -> `diagnose_failure -> prepare_repair -> task_step` (same
+      logical step, bounded by cycle attempts, `no_progress_signature`, and
+      allowances);
+    - `revise` -> route back to `draft_plan` at `revision = current_revision + 1`
+      when exploratory output (`workspace_list_files`, `workspace_read_file`,
+      search, AWS discovery) or a material obstacle requires updating steps,
+      inputs, capabilities, or approach. Adapt `classify_revision` in
+      `runs/tasks/routing.py` to `TaskPlanV2` (`repair | material | expanded_scope`),
+      preserving unaffected verified steps, invalidating only affected
+      descendants, gating `material` in Copilot and `expanded_scope` in **both**
+      Auto and Copilot (truthful approval stop until Task 6 wires the durable
+      wait interrupt);
+    - `wait` / `clarify` -> truthful stop until Task 6 wires `prepare_wait -> wait`;
+    - `finish` -> `synthesize_answer` (migrating `task_graph.py::_synthesize_answer`,
+      replay-guarded via `StageKey` and `SessionRuntime.run_stage`), producing
+      an evidence-grounded answer over committed outputs rather than a canned
+      template string;
+    - `stop` -> honest `completion_stop_v6` (`TaskStopV6`) naming the exact
+      blocking step, criterion, and evidence.
+- Restore bounded envelope correction (`_correction_prompt`, bounded by
+  `corrections` and run/task budget) in `interpret`, `draft_plan`, and
+  `assess_next`. Never mislabel a `draft_plan` refusal as
+  `interpretation_invalid`; emit `plan_invalid` or `evidence_reference_invalid`.
+- Extend `ExecutionCursor` (`runs/sessions/state.py`) with `plan_revision`,
+  `step_id`, `attempt`, `stage_key`, `decision_id`, `stage`, `stage_input_ref`
+  and `RepairDisposition` (`runs/tasks/v6_contracts.py`) with `repair | revise |
+  needs_input | repair_exhausted | repeated_failure_pair | allowance_wait |
+  blocked | uncertain`.
 - Preserve the source-aware `failure_fingerprint`, `RepairAssessmentKey` and
   `assessment_is_current_for_claim` as freshness/integrity checks, adapted to
   the canonical plan identity and the evidence digest.
@@ -1177,15 +1464,11 @@ with a connected PostgreSQL companion; no automatic grant or paid escalation.
   early stop. Do not add an identical-source replay mechanism.
 - A repair stop publishes retained structured diagnostics and its exact limiting
   dimension without another model call.
-- Preserve Task 2's revision rules: a changed objective, source data, profile,
-  capability or material approach routes to visible revision/approval, not
-  automatic source repair. Task 6 supplies that durable wait. Until then the
-  graph stops truthfully without executing the changed proposal.
 - Known `sys.exit(2)`, missing output and output-fetch failure keep their exact
   known completion category. Unavailable/redaction-failed diagnostics do not
   become infrastructure uncertainty or authorize another execution.
 
-- [ ] **1. RED:**
+- [ ] **1. RED — repair, bounds, D3, and anytime reasoning/re-planning:**
   `test_keyerror_fresh_diagnosis_corrected_source_same_step`,
   `test_zero_exit_wrong_mean_stays_unverified`,
   `test_default_three_attempts_no_fourth_generation_dispatch_or_source`,
@@ -1193,8 +1476,13 @@ with a connected PostgreSQL companion; no automatic grant or paid escalation.
   `test_no_inference_budget_uses_retained_report_without_model_call`,
   `test_uncertain_dispatch_never_enters_automatic_repair`,
   `test_material_change_requests_revision_not_automatic_repair`,
+  `test_expanded_scope_revision_gates_even_in_auto_mode`,
   `test_failed_satisfaction_blocks_dependent_dispatch`,
-  `test_unavailable_diagnostics_preserve_known_completion_and_bounds`.
+  `test_unavailable_diagnostics_preserve_known_completion_and_bounds`,
+  `test_default_ceiling_dispatch_charge_refusal_under_repair_accounting` (**closes debt D3**),
+  `test_bounded_envelope_correction_and_truthful_plan_refusal_code`,
+  `test_verified_task_synthesizes_evidence_grounded_answer_not_template`,
+  `test_unverified_stop_reports_exact_completion_stop_v6_criterion`.
   Assert default pinned total equals 3, source ancestry/digests, fresh stage
   evidence key, exact counts and no broad alternative refusal accepted.
   Assert changed-source evidence fingerprints differ while equal known
@@ -1209,57 +1497,80 @@ with a connected PostgreSQL companion; no automatic grant or paid escalation.
   assert early_stop_dispatches == 2 and exhaustion_events_after_early_stop == 0
   ```
 
-- [ ] **2. RED — connected G3:** `test_connected_keyerror_repair_same_step`;
-  start a new conversation, run a Python step that raises `KeyError`, obtain a
-  fresh diagnosis, write corrected source, execute and verify the same logical
-  step. Use the maintained synthetic sandbox transport. Add the wrong-result and
-  exhaustion variants. Multi-generation mechanics use the explicitly pinned
-  episode; default-sized work is tested at its stop and continued
-  in Task 6.
-  The new PG companion runs the same product-created KeyError/correction and
-  wrong-result/exhaustion cases, reading actual persisted source/report bytes,
-  attempt charges and verdicts back after worker replacement. It is not a
-  synthetic report inserted into a real database.
+- [ ] **2. RED — connected G3 & J02 (autonomous discovery -> re-plan -> verify -> synthesize):**
+  `test_connected_keyerror_repair_same_step` (including a real PNG chart via
+  `ImageStructureCriterion` as well as numeric JSON);
+  `test_connected_discovery_automatically_revises_plan_and_synthesizes_answer`
+  (**J02 CF leg**: Step 1 `workspace_list_files` / `workspace_read_file`
+  discovers exact data -> `assess_next` automatically invokes `draft_plan` at
+  `revision=2` -> unaffected Step 1 stays verified -> Step 2 binds discovered
+  artifact via `bind_workspace_reads_for_step` and executes `python_execute` ->
+  independent verification -> `synthesize_answer` produces an evidence-backed
+  answer, zero seeded task/plan/verdict rows).
+  Add the wrong-result and exhaustion variants. Multi-generation mechanics use
+  the explicitly pinned episode; default-sized work is tested at its stop and
+  continued in Task 6.
+  The new PG companion runs the same product-created KeyError/correction,
+  wrong-result/exhaustion, and discovery/re-plan cases, reading actual
+  persisted source/report bytes, revision rows, attempt charges and verdicts
+  back after worker replacement. It is not a synthetic report inserted into a
+  real database.
 - [ ] **3. Verify RED:** CF new repair and existing repair/exhaustion modules;
   selected `pg tests/integration/test_v6_native_repair_postgres.py`.
-- [ ] **4. Implement:** diagnose published failed report bytes through the shared
-  catalog; version corrected source and retry the same logical step inside
-  existing reservations/clock limits. Supported verification gates dependencies.
-  Preserve redaction and honest unavailable diagnostics without altering known
-  exit facts.
+- [ ] **4. Implement:** wire `assess_next` / `switch`, `draft_plan` revision
+  loop (`classify_revision` on `TaskPlanV2`), `synthesize_answer`,
+  `completion_stop_v6`, bounded envelope correction, truthful refusal codes,
+  and extracted `_emit_repair_exhausted`; diagnose published failed report bytes
+  through the shared catalog; version corrected source and retry the same
+  logical step inside existing reservations/clock limits. Supported verification
+  gates dependencies. Preserve redaction and honest unavailable diagnostics
+  without altering known exit facts.
 - [ ] **5. GREEN:** CF (including `tests/test_v6_native_repair.py`),
-  `CGALL(5)`, `PGALL(5)`, LINT, API. Count attempts, paid calls, source versions
-  and exhaustion events from their own ledgers.
-- [ ] **6. Commit/review:** `feat: repair native failures with bounded evidence`.
-  P12/P13 and P14's repair/stop half may close at G3. P14's authorized new
-  cycle/execution-grant behavior remains Task 6. Retain exactly-once
-  `task.repair_exhausted` publication without conflating early stop with cycle
-  exhaustion.
+  `CGALL(5)`, `PGALL(5)`, LINT, API. Count attempts, paid calls, source versions,
+  plan revisions, and exhaustion events from their own ledgers.
+- [ ] **6. Commit/review:** `feat: repair native failures and invoke anytime reasoning`.
+  P12/P13, P14's repair/stop half, **D3**, **D9**, and **J02** (CF leg) may
+  close on their evidence. P14's authorized new cycle/execution-grant behavior
+  remains Task 6. Retain exactly-once `task.repair_exhausted` publication
+  without conflating early stop with cycle exhaustion.
 
-#### Task 6: Connect clarification, revisions, waits, accounting and successors
+#### Task 6: Connect clarification, revisions, waits, 6-dimension grants, and real-checkpoint successors
 
-**Depends on:** Task 5's repair path and prior complete history.
-**Exit:** the original-master journey in §1.4 at connected CF, plus actual PG
-wait/restart/continuation and all independent allowance/grant behaviors.
+**Depends on:** Task 5's repair, anytime reasoning/re-planning, and prior complete history.
+**Exit:** the original-master journey in §1.4 (`J01`) at connected CF (with real
+PNG chart, FIFO clarification, plan approval, KeyError repair, END, restart,
+and exact-data follow-up without user re-attachment), actual PG wait/restart/
+continuation on real `GuardedPostgresSaver` checkpoints, all 7 wait kinds / 12
+actions, all 6 grant dimensions, and debt **D2** closed.
 
 **Files**
 
-- Create `apps/api/src/openship/runs/nodes/waits.py`; wire fixed wait edges.
-- Modify `runs/tasks/{v6_contracts,v6_decisions,decisions,clarification,continuation,allowances,v6_clock,routes}.py`,
-  `runs/{worker,queue}.py`, `runs/sessions/{runtime,admission}.py` under
-  `apps/api/src/openship`.
-- Extend `runs/nodes/planning.py` and
-  `runs/tasks/{state,v6_state,inference}.py` only for pre-plan clarification
-  ownership and the canonical revision/approval path defined below.
+- Create `apps/api/src/openship/runs/nodes/waits.py`; wire fixed wait/resume
+  edges in `conversation_graph.py`.
+- Modify `runs/tasks/{v6_contracts,v6_decisions,decisions,clarification,continuation,allowances,v6_clock,inputs,recovery,routes}.py`,
+  `runs/{worker,queue}.py`, `runs/inbox/{assignment,promotion}.py`,
+  `runs/sessions/{runtime,admission,evidence}.py`, and
+  `messaging/delivery.py` under `apps/api/src/openship`.
+- Extend `runs/nodes/{planning,execution}.py` and
+  `runs/tasks/{state,v6_state,inference}.py` for pre-plan clarification
+  ownership, replacing `plan_gate`'s terminal stop with durable `prepare_wait ->
+  wait (interrupt)`, and the canonical revision/approval path defined below.
 - Create `apps/api/tests/test_v6_native_waits.py`,
   `apps/api/tests/test_v6_native_continuation.py`.
 - Create `apps/api/tests/integration/test_v6_native_continuation_postgres.py`
   as the product-created companion; extend `test_v6_native_connected.py` with
-  the full original-master journey and revision branch.
-- Adapt `apps/api/tests/test_task_allowances_v6.py` and current
-  decision/continuation tests through Task 0's map.
-- Extend current PG continuation/decision modules from PG7 without changing
-  their ownership boundaries.
+  the full original-master journey (`J01`) and revision branch; rewrite
+  `tests/test_v6_native_plan.py::test_approval_digest_matches_execution`
+  (**closes debt D2**) against real approval → execution → verification doors.
+- Adapt `apps/api/tests/test_task_allowances_v6.py`,
+  `apps/api/tests/test_task_decisions_v6.py` (updating 2-dimension
+  `GRANT_DIMENSIONS` pins to 6 dimensions),
+  `apps/api/tests/test_task_continuation_handoff.py`, and
+  `apps/api/tests/integration/test_task_continuation_postgres.py` (re-pinning
+  the synthetic `task-resume:`/`task-wait-to-end:` checkpoint-ID assertions to
+  real `GuardedPostgresSaver` accepted checkpoints with explicit entries in
+  `docs/testing/v6-native-test-transition.md`), while preserving PG7 ownership
+  boundaries and `test_task_allowances_postgres.py::test_persisted_allowance_count_cannot_grant_continuations`.
 
 **Interfaces**
 
@@ -1268,22 +1579,76 @@ wait/restart/continuation and all independent allowance/grant behaviors.
   `interrupt({"request_id": ...})` only; no inference, ID allocation,
   publication or execution before the interrupt.
 - Public commands retain the existing authenticated `TaskDecisionCommandV2`
-  binding and actions. Resume supplies only the validated committed decision
-  identity.
-- Extend `TaskDecisionRequestV2` in place to represent the maintained
-  `plan_confirmation|clarification|configuration|recovery` kinds as well as
-  `execution_continuation|repair_cycle|combined_continuation`. The current
-  continuation-only kind literal cannot represent the full graph's waits.
-  Reuse the durable request records and normalized open/expired/consumed
-  projection; do not introduce another decision ledger or schema-1 adapter.
-- Keep `admit_task_successor`, `reconcile_session_resume`,
-  `reconcile_wait_to_end`; adapt runtime generation and plan digest without
-  reopening an origin or resetting allowance/cycle usage.
+  binding and all 12 actions. Implement handlers in `apply_task_decision_v2` for
+  **all 12 actions** (`confirm`, `reject`, `answer`, `resume_configuration`,
+  `abort`, `repeat_step`, `continue_next`, `continue_execution`,
+  `authorize_repair_cycle`, `continue_and_repair`, `stop_task`,
+  `provide_guidance`). Resume supplies only the validated committed decision
+  identity through real `Command(resume=committed_identity)` in `worker.py`
+  (replacing the broken `disposition == "interrupt"` re-park loop, wiring
+  `Clients.validate_decision`, supporting `resume_interrupt` in
+  `entry_reconcile`, and setting the exact `waiting_plan | waiting_input |
+  waiting_config` run status in `_park_v6_interrupt`).
+- Extend `TaskDecisionRequestV2` in place to represent all 7 kinds:
+  `plan_confirmation|clarification|configuration|recovery` as well as
+  `execution_continuation|repair_cycle|combined_continuation`, plus optional
+  safe `prompt`/`diagnosis` summary fields. Reuse the durable request records
+  and normalized open/expired/consumed projection; do not introduce another
+  decision ledger or schema-1 adapter.
+- **Fix grant & allowance wiring (D10):**
+  - Keep the anti-tamper guard in `runs/tasks/allowances.py` and
+    `runs/tasks/v6_clock.py` rejecting any `row.count` exceeding
+    `1 + execution_continuation_grant_count` (preserving
+    `test_persisted_allowance_count_cannot_grant_continuations`), and compute
+    effective execution capacity from `TaskGrantRecord`s filtered strictly to
+    `kind == "execution_continuation"` (note: minted with `state="open"`; stop
+    `runs/tasks/v6_decisions.py` from writing execution-dimension increments
+    onto `repair_cycle` grants so repairs never expand execution allowance and
+    `continue_and_repair` never double-grants).
+  - Expand `GRANT_DIMENSIONS` in `runs/tasks/v6_decisions.py` to all 6
+    renewable dimensions (`steps`, `tool_calls`, `model_turns`,
+    `generation_attempts`, `output_tokens`, `active_ms`), and separate pinned
+    `TaskBaseAllowance` from operator hard caps (`HARD_CAP_CARRIER_KEY`) so
+    initial base values never masquerade as hard caps blocking continuation.
+  - Charge pre-task turns (`interpret`, revision-1 `draft_plan`) against
+    `RunBudget`/episode limits only (since no `TaskRecord` exists yet), and
+    charge every post-task model turn (revision>1 `draft_plan`, `task_step`,
+    `assess_next`, `diagnose_failure`, `synthesize_answer`) against BOTH
+    `RunBudget` and cumulative `TaskAllowance`.
+- **Fix successor & real-checkpoint reconciliation (D10):**
+  - Keep `admit_task_successor`, `reconcile_session_resume`, and
+    `reconcile_wait_to_end`, but **eliminate synthetic `accepted_checkpoint_id`
+    writes** (`task-resume:...`, `task-wait-to-end:...`): `accepted_checkpoint_id`
+    must reference only real `GuardedPostgresSaver` checkpoints so `get_tuple()`,
+    `put()`, and `restore.py` stay consistent on real PostgreSQL! Fix
+    `reconcile_wait_to_end` to accept parked (`owner_run_id is None`) sessions
+    under the newly claimed live owner and transition `session.status` back to
+    `"idle"`.
+  - Update `admit_task_successor` to pin current `model_configuration` (never
+    `None`), keep `execution_configuration.task_context.root_run_id == task.run_id`
+    unchanged (so idempotency, `state.py`, and `task_context.py` stay intact;
+    context callers pass `active_run_id=runtime.run_id`), and enforce
+    `agent_runtime == RUNTIME_GENERATION`, `state_version == STATE_VERSION`,
+    `session.status not in {"blocked", "archived"}`, and unarchived
+    `Conversation.archived_at is None` / `Project.archived_at is None`.
+  - Update `worker.py` (no-`user_msg` / no-`input:{user_msg.id}` path for
+    successor and resumed waiting runs), `evidence.py` (resolve origin admitted
+    messages for successor runs), `runs/tasks/inputs.py::require_current_plan_step`
+    (validate `TaskPlanRecord.run_id` via `TaskRunBinding`, not `!= task.run_id`),
+    `runs/tasks/clarification.py`, `runs/inbox/assignment.py`, and
+    `messaging/delivery.py` (`durable_task_wait` + `resolved_wait_reconciliation`
+    covering all 7 wait kinds, `task_for_run`, and multi-wait tasks with >1
+    historical schema-2 decision row).
+  - Fix `runs/inbox/promotion.py` so transient `SessionAdmissionError`s (writer
+    busy, rollout gate off, restore blocked) keep inbox entries `queued` instead
+    of permanently marking them `failed`.
 - Clarification before a first valid plan must be reachable. Extend Task 2's
   publication-only initial-task rule narrowly here: for genuine actionable
   missing intent, the maintained backend writer may create the deterministic
   task shell to own its clarification request, with **no plan revision or
-  executable authority yet**. FIFO replies bind that same request/task and
+  executable authority yet**. Migrate `task_graph.py`'s FIFO clarification
+  assessment loop (`assess_clarification`, `apply_clarification_assessment`,
+  `release_clarification_claim`); FIFO replies bind that same request/task and
   complete the draft. Informational/invalid turns still create no task; never
   manufacture an empty executable plan to park a wait. Ordinary conversational
   clarification without task intent remains ordinary chat.
@@ -1296,7 +1661,8 @@ wait/restart/continuation and all independent allowance/grant behaviors.
   request. Plan-confirmation requests always bind real canonical bytes/digest.
 - `resume_decision` validates the committed command, reconciles successor owner
   and current plan digest, then selects the exact unfinished step. A plan
-  revision in Copilot returns to approval; the old digest cannot release it.
+  revision in Copilot (or an `expanded_scope` revision in Auto or Copilot)
+  returns to approval; the old digest cannot release it.
   Guidance alone is retained without allocation of a successor/grant or paid
   work; it is assessed only under independently valid authority.
 - Preserve the existing distinction among episode, task, repair-cycle and hard
@@ -1306,18 +1672,27 @@ wait/restart/continuation and all independent allowance/grant behaviors.
 - Stop/expiry deterministically settles an old parked cursor through
   `reconcile_wait_to_end` before new input is injected. That settlement grants
   no old work and performs no inference/tool dispatch; an unresolved decision
-  blocks new-input invocation. The session remains available afterward.
+  blocks new-input invocation. The session remains available (`idle`) afterward.
 - Preserve `abort|repeat_step|continue_next` through maintained uncertainty
-  decisions: repeat requires proven quiescence and distinct authorized
-  operation identity; skip is never verified success.
+  decisions (migrating `task_graph.py`'s `capture_recovery_evidence`,
+  `prepare_task_recovery`, and `_close_interrupted_calls` for closing dangling
+  assistant tool calls before `repeat_step`): repeat requires proven quiescence
+  and distinct authorized operation identity; skip is never verified success.
 
 - [ ] **1. RED:**
   `test_copilot_plan_approval_executes_exact_reviewed_digest`,
+  `test_approval_digest_matches_execution` (**rewritten for debt D2** to prove
+  approved == executed == verified through real approval/execution/verifier
+  doors),
   `test_clarification_fifo_wait_survives_worker_restart`,
   `test_typed_yes_cannot_grant_continuation`,
   `test_duplicate_ack_loss_creates_one_successor_and_grant`,
   `test_stale_expired_wrong_actor_command_dispatches_nothing`,
   `test_episode_successor_preserves_usage_and_source_history`,
+  `test_successor_runs_without_new_user_message_and_binds_revised_plan_inputs`,
+  `test_reconcile_resume_and_wait_to_end_preserve_real_pg_checkpoints`,
+  `test_multi_wait_task_delivery_reconciliation_succeeds`,
+  `test_transient_admission_refusal_keeps_inbox_entry_queued`,
   `test_long_wait_charges_no_active_time`,
   `test_default_sized_ranking_completes_via_bound_episode_continuation`,
   `test_preplan_clarification_creates_no_executable_plan`,
@@ -1325,7 +1700,7 @@ wait/restart/continuation and all independent allowance/grant behaviors.
   `test_preplan_clarification_cannot_be_confirmed_or_grant_execution`,
   `test_material_revision_requires_new_approval_and_preserves_unaffected_work`,
   `test_stop_or_expiry_then_new_task_does_not_resume_old_work`,
-  `test_quiescence_bound_repeat_and_skip_keep_verification_honest`.
+  `test_quiescence_bound_repeat_closes_dangling_tool_call_and_skip_stays_unverified`.
   Compare counters and live owner identity before/after actual commands; replay
   returns the same successor/grant IDs, not merely the same count.
 
@@ -1335,11 +1710,14 @@ wait/restart/continuation and all independent allowance/grant behaviors.
   assert origin_status_after == origin_status_before
   assert consumed_after_wait == consumed_before_wait
   assert typed_yes_dispatches == 0
+  assert session_after_wait_to_end.status == "idle"
   ```
 
 - [ ] **2. RED — connected grant/accounting matrix:** in the continuation
   module, add product-created task cases
-  `test_connected_continue_limits_grow_linearly`,
+  `test_connected_continue_limits_grow_linearly` (proving all 6 dimensions grow
+  linearly `base * (1 + approved_continuations)` and actually admit work beyond
+  base without hitting a `count != 1` refusal or base-as-hard-cap block),
   `test_connected_general_continue_does_not_grant_repairs`,
   `test_connected_repair_grant_does_not_expand_execution_allowance`,
   `test_connected_combined_request_displays_and_grants_both`,
@@ -1354,42 +1732,51 @@ wait/restart/continuation and all independent allowance/grant behaviors.
   output/active time through maintained charging, with admitted test clocks
   and bounded static transports. Do not mutate counters to manufacture an
   exhausted connected task; lower-level arithmetic tests remain separate.
-- [ ] **3. RED — original journey:** add
+- [ ] **3. RED — original journey (`J01`):** add
   `test_original_master_discuss_clarify_approve_repair_end_restart_followup`
   to `tests/test_v6_native_connected.py`, implementing the entire §1.4 sequence
   in one new conversation. Task 2's six-row CSV supplies the independent
-  expected mean/ranking; follow-up image inspection proves blue bars, not only
-  a PNG filename or model claim. Add a default-episode variant whose bound
-  command resumes exact remaining work after restart. Scripts bind only
-  runtime-produced IDs; the fixture cannot invoke task lifecycle functions
-  out of graph order to stitch together success.
+  expected mean/ranking; the chart step produces a real PNG verified by
+  `ImageStructureCriterion`, and the follow-up discovers/reuses the exact prior
+  CSV without user re-attachment and proves decoded blue bars (not only a PNG
+  filename or model claim). Add a default-episode variant whose bound command
+  resumes exact remaining work after restart. Scripts bind only runtime-produced
+  IDs; the fixture cannot invoke task lifecycle functions out of graph order to
+  stitch together success.
 - [ ] **4. Verify RED:** CF waits/continuation and `cg`; selected PG
-  continuation modules including the new connected companion. Kill/restart a
-  real child at approval/clarification/repair waits, consume through the
-  authenticated API with no browser, then inspect resumed product effects.
-  Freeze/advance an injected clock for expiry tests; never sleep.
-- [ ] **5. Implement:** use `Command(resume=committed_identity)` on the same root
-  thread for a valid interrupt; `None` only for unfinished recovery; dict delta
-  only at idle new input. Reconcile successor ownership before resuming the
-  interrupted node; preserve current decision-expiry and hard-cap semantics.
+  continuation modules including the new connected companion (proving real
+  `GuardedPostgresSaver` `get_tuple()`/`put()` across interrupt → resume →
+  successor → wait-to-END). Kill/restart a real child at
+  approval/clarification/repair waits, consume through the authenticated API
+  with no browser, then inspect resumed product effects. Freeze/advance an
+  injected clock for expiry tests; never sleep.
+- [ ] **5. Implement:** wire `Command(resume=committed_identity)` on the same
+  root thread for a valid interrupt; `None` only for unfinished recovery; dict
+  delta only at idle new input. Reconcile successor ownership without synthetic
+  checkpoint IDs before resuming the interrupted node; unlock 6-dimension
+  linear grant enforcement; preserve current decision-expiry and hard-cap
+  semantics; fix successor worker/catalog/input/delivery/promotion paths.
 - [ ] **6. GREEN:** CF (including waits/continuation and retained allowance/
   active-time/decision suites), `CGALL(6)`, `PGALL(6)`, LINT, API;
   assert request-before-interrupt durability, nonterminal parked runs
   release workers, stop preserves partial output, and a browser-independent
   duplicate command cannot add work.
 - [ ] **7. Commit/review:** `feat: resume native waits with task-owned authority`.
-  P05 approval, P09 default-episode continuation, P14 grants and P15 may close
-  at their required levels; P16's G3 half closes here, real delivery is Task 11.
-  The original journey's actual sandbox/browser proof remains Task 12.
+  P05 approval, **D2**, **D10**, P09 default-episode continuation, P14 grants,
+  and P15 may close at their required levels; P16's G3 half closes here, real
+  delivery is Task 11. The original journey's actual sandbox/browser proof
+  remains Task 12.
 
 #### Task 7: Crash reconciliation and actual PostgreSQL ownership
 
 **Depends on:** Task 6's connected master journey, decisions and successors.
-**Exit:** G3 process-boundary replay and ownership across that real path.
+**Exit:** G3 process-boundary replay and ownership across that real path, with
+compact replay-safe stage receipts and locked `_inflight_put` cleanup.
 
 **Files**
 
-- Modify `runs/sessions/{stages,reconcile,checkpointer}.py`,
+- Modify `runs/sessions/{stages,context,reconcile,checkpointer}.py`,
+  `runs/nodes/{interpretation,planning,execution,reasoning,repair}.py`,
   `runs/{worker,transcript,checkpoints}.py` only at current runtime boundaries.
 - Modify `execution/{publication,python_publication}.py` only if the reached
   contention/settlement tests expose a current-path once-only defect.
@@ -1402,7 +1789,35 @@ wait/restart/continuation and all independent allowance/grant behaviors.
 **Interfaces**
 
 - Existing `StageKey` fields remain exact replay identity; canonical input and
-  evidence digests originate in Task 3, never a second handwritten function.
+  evidence digests originate in `StageContext` (`catalog.digest`), unified
+  across every stage (`interpret`, `answer`, `draft_plan`, `task_step`,
+  `assess_next`, `diagnose_failure`, `synthesize_answer`)—never three divergent
+  handwritten digest functions.
+- **Compact replay-safe stage receipts (D11):**
+  - `commit_stage_input` (`runs/sessions/stages.py`) persists compact entry IDs,
+    evidence refs, digests, frontier, plan identity, and model binding—**never**
+    a second serialized `ModelRequest` transcript.
+  - `build_stage_context(..., input_ref=...)` (`runs/sessions/context.py`)
+    reconstructs exactly that admitted snapshot from the receipt's bound entry
+    and evidence IDs (excluding the stage's own subsequently appended response
+    or operation), verifying digests cleanly across checkpoint-lag replay.
+  - Every paid stage—including `task_step`, `assess_next`, `diagnose_failure`,
+    and `synthesize_answer`—commits its stage-input receipt, runs
+    `mark_uncommitted_generation_dispositions`, checks `load_committed_stage`
+    before calling the model, and commits `commit_stage_result` before
+    advancing.
+- **Unsettled call-binding uncertainty guard:** `task_step` checks durable
+  `TaskCallBinding` rows (`_bound_step` migrated from `task_graph.py`) before
+  asking the model, routing any unsettled binding directly to uncertainty
+  recovery instead of repeating a potentially dispatched call;
+  `worker.py::_v6_committed_operation_ids` reconciles against the operation
+  entries persisted in `ConversationGraphState.entries`.
+- **Fenced checkpointer `_inflight_put` safety (D11):**
+  `GuardedPostgresSaver.put` (`runs/sessions/checkpointer.py`) assigns and
+  clears `self._inflight_put` strictly inside `self._guard_lock` with a
+  `try/finally` reset so a rejected or failed `put()` can never leave a stale
+  `_inflight_put` allowing a later `put_writes()` to bypass the accepted-head
+  check.
 - Retain `load_committed_stage`/`commit_stage_result` and public response
   identity/outbox intent. Every side-effect boundary commits evidence before a
   checkpoint references it. Lost uncommitted output remains a charged explicit
@@ -1421,7 +1836,12 @@ wait/restart/continuation and all independent allowance/grant behaviors.
 
 - [ ] **1. RED:** parameterize
   `test_kill_after_commit_before_checkpoint_does_not_repeat_effect` over model
-  stage, tool publication, wait record and final response/outbox;
+  stage (`interpret`, `draft_plan`, `task_step`, `assess_next`,
+  `diagnose_failure`, `synthesize_answer`), tool publication, wait record and
+  final response/outbox;
+  `test_stage_input_receipt_is_compact_and_replays_after_response_commit`;
+  `test_failed_put_clears_inflight_put_and_blocks_stale_put_writes`;
+  `test_unsettled_call_binding_blocks_duplicate_task_step_generation`;
   `test_changed_evidence_or_model_binding_cannot_reuse_stage`;
   `test_stale_put_and_put_writes_after_lease_expiry_have_zero_effect`;
   `test_unsettled_dispatch_remains_uncertain_without_replay`;
@@ -1450,51 +1870,95 @@ wait/restart/continuation and all independent allowance/grant behaviors.
   checkpoint/ownership modules. Attribute the earlier intermittent pending-write
   `OwnershipError`; do not rerun it until green without preserving evidence.
 - [ ] **3. Implement:** reconcile authoritative committed deltas before any paid
-  call; guard both saver write paths transactionally. Use the already locked
-  saver interfaces, not a different checkpoint engine. Keep transactions short
-  and no row locks across network calls.
+  call; fix `_inflight_put` locking/cleanup, compact replay-safe stage receipts,
+  unified `evidence_digest`, and `_bound_step` uncertainty guard; guard both
+  saver write paths transactionally. Use the already locked saver interfaces,
+  not a different checkpoint engine. Keep transactions short and no row locks
+  across network calls.
 - [ ] **4. GREEN:** CF (including `tests/test_v6_native_replay.py`),
   `CGALL(7)`, `PGALL(7)`, LINT, API. Demonstrate one accepted lineage, exactly one
   committed effect per identity, unchanged uncertain dispatch count and no fresh
   model call for an already committed stage.
 - [ ] **5. Commit/review:** `fix: reconcile native stages under fenced ownership`.
-  P17/P18/P27's restart leg are green at G3.
+  P17/P18/P27's restart leg and D11's checkpointer/receipt half are green at G3.
 
 #### Task 8: Preserve new-session lifetime and prove secrecy on failure
 
 **Depends on:** Task 7's accepted lineage and crash reconciliation.
-**Exit:** native history/bytes survive lifecycle boundaries; actual inconsistent
-restore blocks admission; old generations remain untouched.
+**Exit:** native history/bytes/events survive lifecycle boundaries; actual
+inconsistent restore blocks admission across every door; archive/restore never
+silently unblocks `blocked`/`waiting` sessions; old generations remain untouched
+by every global sweep; credential/error leaks closed.
 
 **Files**
 
 - Modify `apps/api/src/openship/events/retention.py`,
   `apps/api/src/openship/workspace/maintenance.py`,
+  `apps/api/src/openship/artifacts/maintenance.py`,
   `apps/api/src/openship/chat/lifecycle.py`,
-  `apps/api/src/openship/runs/sessions/{restore,admission}.py`.
+  `apps/api/src/openship/runs/sessions/{restore,admission}.py`,
+  `apps/api/src/openship/runs/tasks/continuation.py`,
+  `apps/api/src/openship/runs/{queue,worker}.py`, and
+  `apps/api/src/openship/messaging/connection.py`.
 - Create `apps/api/tests/test_v6_native_lifetime.py`,
   `apps/api/tests/test_v6_native_secrecy.py`,
   `apps/api/tests/integration/test_v6_native_lifetime_postgres.py`.
-- Adapt `apps/api/tests/integration/test_planning_v2_qualification_postgres.py` and
-  the existing restore PG module with the new-generation case.
+- Adapt `apps/api/tests/integration/test_planning_v2_qualification_postgres.py`
+  (updating `HEAD_REVISION` to `planning048`, `state_version=2`, stamping
+  `Conversation.agent_runtime = RUNTIME_GENERATION` on seeded conversations so
+  `GuardedPostgresSaver._validate_owner` passes, adding
+  `owned_planning_v2_scope`, and importing `_emit_repair_exhausted` from its
+  Task 5 home rather than `runs/task_graph.py`),
+  `apps/api/tests/fixtures/planning_v2/broker.py` (19H credential-render
+  surfaces), and the existing restore PG module with the new-generation case.
 
 **Interfaces**
 
 - Retain `validate_restored_session(...) -> SessionConsistencyReport`,
-  `ensure_execution_allowed(...)` and maintained admission suspension.
-- Use Task 1's native predicates consistently in cleanup/recovery. Unknown/old
-  conversations are excluded; new native sessions protect full referenced
-  checkpoint/transcript/evidence/artifact lifetime after terminal runs.
+  `ensure_execution_allowed(...)` (wired into real `admit_session_input`,
+  `admit_task_successor`, and `submit_tool_run` doors), and maintained admission
+  suspension. Make `block_inconsistent_session` idempotent against
+  `uq_session_stage_key_digest`, and fix `_frontier_findings` so legitimately
+  queued (unadmitted) inbox entries do not false-positive as `frontier_mismatch`.
+- Use Task 1's `native_conversation_predicate()` / `native_session_predicate()`
+  consistently across **every** sweep and recovery surface:
+  `events/retention.py` (including `_message_disposition_retention_filter`'s
+  `~outbox_exists` branch and `prune_events` preserving `Event.run_id IS NULL`
+  conversation events for conversations with a live `ConversationSession`,
+  while keeping expired sessionless runs prunable so
+  `test_v6_native_connected.py`'s retention proof remains intact),
+  `workspace/maintenance.py` (`verify_restored_artifacts`, `plan_workspace_purge`,
+  `purge_workspace`), `artifacts/maintenance.py` (`reconcile_artifacts`,
+  `verify_restored_with_audit`), `runs/sessions/restore.py::audit_restored_sessions`,
+  `chat/lifecycle.py`, and `runs/queue.py::claim_next`. Unknown/old
+  conversations are strictly excluded.
+- Native session artifact protection (`workspace/maintenance.py`) protects ALL
+  session-referenced artifacts after terminal runs: uploaded inputs, published
+  `ToolOperation` deliverables, `PythonSourceVersion` artifacts, diagnostics,
+  and `TaskInputBinding`s—not only diagnostics and input bindings.
+- Archive/unarchive (`chat/lifecycle.py::_suspend_sessions` / `_resume_sessions`)
+  must **preserve** `blocked` (restore-suspended) and `waiting` dispositions
+  without adding any new DB column (§8.2): leave `"blocked"` and `"waiting"`
+  unchanged during archive (or restore `"blocked"` from restore audit records
+  and `"waiting"` from open `TaskDecisionRecord`s on unarchive), AND enforce
+  `Conversation.archived_at is None` and `Project.archived_at is None` inside
+  `admit_task_successor` and `submit_tool_run` so an archived waiting session
+  can never admit a successor or manual tool while archived.
 - Credential/privacy inventory explicitly covers config-text locals, connection
-  maps, auth parse/exception rendering, child environments and public responses.
-  Keep only named credential bindings, never credential values in durable state.
+  maps, auth parse/exception rendering (`messaging/connection.py::load_credentials`
+  stripping `json.JSONDecodeError` `from error` raw-doc chaining;
+  `worker.py` unhandled exception `finalize` avoiding raw `str(e)`), child
+  environments, and public responses. Keep only named credential bindings, never
+  credential values in durable state.
 
 - [ ] **1. RED:**
-  `test_terminal_run_retention_preserves_native_context_and_bytes`,
-  `test_archive_during_wait_preserves_thread_and_refuses_execution`,
-  `test_missing_restore_bytes_block_real_admission`,
-  `test_old_active_and_terminal_data_are_untouched_by_all_sweeps`,
-  `test_config_connect_auth_failure_renders_hide_sentinel`,
+  `test_terminal_run_retention_preserves_native_context_bytes_and_conv_events`,
+  `test_workspace_and_artifact_sweeps_protect_all_native_uploads_outputs_and_sources`,
+  `test_archive_and_unarchive_preserve_blocked_and_waiting_session_dispositions`,
+  `test_missing_restore_bytes_block_real_admission_and_successor_and_manual_tool`,
+  `test_block_inconsistent_session_is_idempotent_and_queued_inbox_is_not_mismatch`,
+  `test_old_active_and_terminal_data_are_untouched_by_all_sweeps_including_global_audits`,
+  `test_config_connect_auth_and_worker_failure_renders_hide_sentinel`,
   `test_incompatible_private_continuation_never_enters_request_or_public_json`,
   `test_running_session_retention_preserves_active_evidence`,
   `test_long_wait_expiry_retains_context_for_a_new_task`,
@@ -1502,10 +1966,11 @@ restore blocks admission; old generations remain untouched.
   Assert real file hashes/checkpoint data, not only row existence; use synthetic
   secret sentinels and inspect captured logs/exceptions without printing them.
   Run the original journey's created records through archive/restore and
-  retention, including source/report bytes and pending-write lineage. A
-  coordinated backup/restore of the lane's app/checkpoint/artifact stores must
-  restore one executable consistent session; an independently broken copy
-  fails actual admission. Do not seed the connected success after restoring.
+  retention, including source/report bytes, uploads, outputs, conversation-level
+  events, and pending-write lineage. A coordinated backup/restore of the lane's
+  app/checkpoint/artifact stores must restore one executable consistent session;
+  an independently broken copy fails actual admission (and stays blocked even
+  if archived and restored). Do not seed the connected success after restoring.
 
   ```python
   assert checkpoint_bytes_after == checkpoint_bytes_before
@@ -1516,75 +1981,125 @@ restore blocks admission; old generations remain untouched.
   assert old_rows_after == old_rows_before
   ```
 
-- [ ] **2. Verify RED:** CF lifetime/secrecy; selected owned-schema PG lifetime
-  and restore modules.
+- [ ] **2. Verify RED:** CF lifetime/secrecy; selected owned-schema PG lifetime,
+  qualification, and restore modules.
 - [ ] **3. Implement:** protection follows current session references, not last
-  run status. Restore reporting must cause actual admission refusal; explicit
-  rebuild remains audited and outside automatic recovery. Close each inventoried
-  failure-render leak rather than claiming blanket secrecy.
+  run status. Scope every global maintenance/audit/retention/claim sweep to
+  native predicates; preserve `blocked`/`waiting` across archive/unarchive; wire
+  `ensure_execution_allowed` into real admission doors; explicit rebuild remains
+  audited and outside automatic recovery. Close each inventoried failure-render
+  leak (`connection.py`, `worker.py`, `broker.py`) rather than claiming blanket
+  secrecy.
 - [ ] **4. GREEN:** CF (including lifetime/secrecy modules),
   `CGALL(8)`, `PGALL(8)`, LINT, API. Preserve the old governance/evidence ledger
   while recording exactly which hygiene/lifecycle residues are demonstrated.
 - [ ] **5. Commit/review:** `fix: retain native continuity through lifecycle boundaries`.
-  P20 and P21's reached G3 surfaces may close; child-env/browser surfaces stay
-  with Tasks 11/12. Record each 19F lifecycle/hygiene residue by exact ID and
-  evidence, not a blanket assertion that all credential surfaces are safe.
+  P20, D11's lifecycle/secrecy half, and P21's reached G3 surfaces may close;
+  child-env/browser surfaces stay with Tasks 11/12. Record each 19F
+  lifecycle/hygiene residue by exact ID and evidence, not a blanket assertion
+  that all credential surfaces are safe.
 
 ### Phase 4 — Presentation, removal, services and full qualification
 
-#### Task 9: Coherent projections and usable browser recovery
+#### Task 9: Coherent projections, full 7-kind wait UI, and usable browser recovery
 
 **Depends on:** Task 8 and the product-created canonical task/decision history.
-**Exit:** one honest public projection across events, mounted UI and snapshot;
-browser/process proof remains Task 12.
+**Exit:** one honest public projection across events, mounted UI, and snapshot
+(covering canonical plan steps/verdicts, all 7 wait kinds, coded corruption
+refusal, and post-reload lane-debt recovery); browser/process proof remains
+Task 12.
 
 **Files**
 
-- Modify `apps/api/src/openship/runs/tasks/{v6_projections,routes}.py`,
-  `runs/sessions/projections.py`, `events/{schemas,service,routes}.py`,
-  `execution/projections.py`.
-- Modify `apps/web/src/{types/index.ts,services/api.ts,stores/chat.ts}`,
-  `components/chat/{TaskDecision,TaskTimelineEntry,PythonOperation}.vue`,
-  `views/ChatView.vue`.
+- Modify `apps/api/src/openship/runs/tasks/{v6_projections,state,v6_state,v6_decisions,routes}.py`,
+  `runs/nodes/waits.py`, `runs/sessions/projections.py`,
+  `events/{schemas,service,routes}.py`, `execution/projections.py`.
+- Modify `apps/web/src/{types/index.ts,services/api.ts}`,
+  `apps/web/src/stores/{chat.ts,taskProgress.ts}`,
+  `apps/web/src/components/chat/{TaskDecision,TaskTimelineEntry,PythonOperation,SessionStatus}.vue`,
+  `apps/web/src/views/ChatView.vue`.
 - Extend `apps/web/tests/{ChatStore,PlanningV2Mount}.test.ts`;
-  create `apps/api/tests/test_v6_native_public_projection.py`.
+  create `apps/api/tests/test_v6_native_public_projection.py`;
+  update `apps/api/tests/test_planning_v2_public_api.py` and
+  `docs/testing/v6-native-test-transition.md` (explicit transition re-pin for
+  `test_alpha_seam_run_and_task_views_stay_task_consistent`, replacing silent
+  loss with coded refusal).
 
 **Interfaces**
 
-- Native public plan/step fields are projections of Task 2's canonical plan; no
+- Native public plan/step fields are projections of Task 2's canonical plan
+  loaded via `read_canonical_plan()` (verifying canonical digest and raising a
+  coded 409 refusal on tamper/corrupt bytes instead of an uncaught 500 or
+  silent omission). Extend `TaskSummaryV2` (`runs/tasks/v6_projections.py` and
+  `apps/web/src/types/index.ts`) to expose canonical plan `goal`, `summary`,
+  ordered `steps` (with per-step status/verdicts), and all 7
+  `TaskDecisionRequestV2` wait kinds (`plan_confirmation`, `clarification`,
+  `configuration`, `recovery`, `execution_continuation`, `repair_cycle`,
+  `combined_continuation`) plus optional safe `prompt`/`diagnosis`. No
   fixture-only command fields or legacy plan adapter.
 - Reconcile inherited projection residues explicitly: observed exit/completion
-  facts reach both event and reload, native runtime/task discriminators agree,
-  and corrupt current bindings return a coded refusal rather than disappearing
-  from both views or turning into verified success. No legacy execution
+  facts reach both event and reload, native runtime/task discriminators agree
+  (fixing `events/service.py` 17A-2 divergence so corrupt pairs return a coded
+  refusal rather than disappearing from both views or appearing in both), and
+  corrupt `request_json` in `project_task_decision_binding_v2` returns a coded
+  refusal rather than silently returning `None`. No legacy execution
   compatibility is required to preserve generic historical reads.
+- Extend `events/schemas.py` (`V6_EVENT_SCHEMAS`, where `task.repair_exhausted`
+  is already registered) and the v6 emitters in `runs/tasks/{state,v6_state,v6_decisions}.py`
+  and `runs/nodes/waits.py` to emit schema-2 plan/wait/verification events
+  backed by `TaskSummaryV2`, and update
+  `apps/web/src/stores/taskProgress.ts` (`V6_FOLDED_TASK_EVENTS`) to fold
+  `task.repair_exhausted` plus those schema-2 plan/wait/verification events;
+  clear `decisionBinding` when resolved (`pending_decision_id` changes/clears);
+  validate `action` against `binding.request.kind` in `v6CommandFor`; add
+  `markReadOnlyV2` synced from `ChatView.vue`.
+- Upgrade `TaskDecision.vue`, `TaskTimelineEntry.vue`, and `ChatView.vue` to
+  render and operate **all 7 v6 wait kinds** required for Task 12 browser J01:
+  - `plan_confirmation` (`confirm` / `reject` alongside canonical plan steps on
+    `TaskTimelineEntry.vue`);
+  - `clarification` (displaying the prompt and wiring `clarificationReplyContext`
+    for v6 FIFO replies via `submitMessage`);
+  - `configuration` (`resume_configuration`);
+  - `recovery` (`abort` / `repeat_step` / `continue_next` with diagnosis);
+  - continuation waits (`continue_execution` / `authorize_repair_cycle` /
+    `continue_and_repair` / `stop_task`, plus a real text input for
+    `provide_guidance` instead of emitting `null`).
+  Fix `chat.ts::submitMessage()` to forward `agent_mode` and
+  `agent_mode_revision` consistently with `sendMessage()`.
 - Preserve authenticated decision snapshot bindings and idempotent request IDs.
-- Reuse the existing `retryLaneRefresh(operationId: string)` and
-  `laneDebtForTask(taskId: string)`; add a task-scoped
-  `retryTaskLaneRefresh(taskId: string)` (or reuse `retryV6Refresh` after its
-  current `decisionPendingRefresh` early return no longer hides pure lane debt)
-  that re-arms only lanes attributed to that task. It uses the maintained
-  authenticated snapshot/lane reads and never authorizes task continuation or
-  sends a decision command.
-- Mount the task-scoped refresh control on `TaskTimelineEntry` when
-  `laneDebtForTask(taskId) > 0`, even when no decision is open and no last result
-  exists. Keep decision retry and lane-refresh semantics separate; no silent
-  automatic convergence promise.
+- Fix `chat.ts::retryV6Refresh(taskId)` and `foldSnapshotV2Surfaces()`:
+  populate `v6TaskConversation` on snapshot reload (not only live SSE events),
+  remove the `decisionPendingRefresh !== true` early return that hides pure
+  lane debt, and re-arm **only** lanes attributed to `taskId` via
+  `taskLaneFor(convId, runId) === taskId` (or expose `retryTaskLaneRefresh(taskId)`
+  over the same task-scoped filter). It uses the maintained authenticated
+  snapshot/lane reads and never authorizes task continuation or sends a
+  decision command.
+- Mount the task-scoped refresh control on `TaskTimelineEntry.vue` when
+  `laneDebtForTask(taskId) > 0`, even when no decision is open and no last
+  result exists. Keep decision retry and lane-refresh semantics separate; no
+  silent automatic convergence promise.
 
 - [ ] **1. RED:**
-  `test_event_snapshot_canonical_plan_parity`,
+  `test_event_snapshot_canonical_plan_parity` (including plan steps, revisions,
+  and all 7 wait kinds),
   `test_native_discriminator_corruption_is_coded_not_lossy`,
+  `test_corrupt_plan_bytes_or_decision_binding_refuse_with_coded_409`,
   `test_python_exit_source_report_and_revision_match_event_and_reload`
   at API level; web cases
-  `retained debt after reload has a working refresh control`,
+  `v6 plan confirmation renders canonical steps and approves exact digest`,
+  `v6 clarification binds composer FIFO reply and guidance carries text`,
+  `v6 task.repair_exhausted folds and clears resolved decision binding`,
+  `retained debt after reload has a working task-scoped refresh control`,
   `retained debt without an open decision is retryable`,
   `stale overlap cannot erase newer evidence`,
   `lost decision ack retries the same request id`,
   `a metadata-only chart never renders a verified axis claim`,
   `hostile diagnostics and internal envelopes stay inert/private`.
   Mount the real ChatView/card tree and trigger the actual control; assert the
-  authenticated read dispatched, debt covered by server evidence and no
-  decision/grant command issued by refresh alone.
+  authenticated read dispatched, debt covered by server evidence, only the
+  target task's lanes refreshed, and no decision/grant command issued by
+  refresh alone.
 
   ```typescript
   expect(retryPayload.client_request_id).toBe(firstPayload.client_request_id)
@@ -1597,42 +2112,96 @@ browser/process proof remains Task 12.
 - [ ] **2. Verify RED:** CF projection; from `apps/web`,
   `pnpm test:run tests/ChatStore.test.ts tests/PlanningV2Mount.test.ts`.
 - [ ] **3. Implement:** fold one current projection for streaming/reload, retain
-  task/run/operation linkage, bounded refresh recovery and honest status/copy.
-  Distinguish delivered run, partial task and verified task; no UI consent
-  inference.
-- [ ] **4. GREEN:** CF, `CGALL(9)`, `PGALL(9)`, LINT, API and WEB. Record new web
-  test counts against 46/506; mounted proof does not yet close browser P22.
+  task/run/operation/canonical-plan linkage, all 7 wait-kind UI controls,
+  bounded task-scoped refresh recovery (including after reload), and honest
+  status/copy. Distinguish delivered run, partial task and verified task; no UI
+  consent inference.
+- [ ] **4. GREEN:** CF, `CGALL(9)` (now including `test_v6_native_public_projection.py`),
+  `PGALL(9)`, LINT, API and WEB. Record new web test counts against 46/506;
+  mounted proof does not yet close browser P22.
 - [ ] **5. Commit/review:** `feat: present native continuity and recover retained refreshes`.
+  D12's API/web projection half closes here.
 
 #### Task 10: Remove obsolete agent execution paths without losing safety tests
 
 **Depends on:** Tasks 2–9 replacement coverage, including complete CF master
-journey. **Exit:** one current agent implementation with manual doors retained,
-not a second cleanup project or historical-data conversion.
+journey (`J01`) and autonomous re-plan journey (`J02`).
+**Exit:** one current agent implementation with manual doors retained,
+`/turns` v1–v5 bypass closed, non-mutating old-generation deliveries, and
+every `task_graph` caller cleanly migrated or retired through the reviewed map.
 
 **Files**
 
-- Modify `apps/api/src/openship/runs/{dispatch,service,worker}.py`,
-  `runs/tasks/{contracts,inference,state,routing,clock,projections}.py` and
-  current native consumers identified by import search.
-- Delete `apps/api/src/openship/runs/task_graph.py` after its algorithms are
-  covered in Tasks 1-8. Remove superseded chat-agent factories/modules only when
-  an import/caller inventory proves they serve agent execution alone.
-- Remove automatic legacy bootstrap callers, not existing data or migration
-  files. Preserve manual tool/analysis modules used by maintained tool APIs.
-- Update `docs/testing/v6-native-test-transition.md` and exact test files
-  approved there; create `apps/api/tests/test_v6_native_dispatch_removal.py`.
-- Retire `tests/fixtures/planning_v2/journey.py`,
-  `tests/test_planning_v2_journeys.py` and
-  `tests/test_planning_v2_integration_journeys.py` only after the connected
-  replacement covers their retained assertions. Keep the security/authority
-  assertions; do not delete a test merely because it imported the old graph.
+- Modify `apps/api/src/openship/runs/{dispatch,routes,service,worker,resume}.py`,
+  `runs/tasks/{contracts,inference,state,routing,clock,decisions,inputs,recovery,routes,projections}.py`,
+  `runs/sessions/contracts.py` (removing stale `state_version: Literal[1]` and
+  duplicate `SessionOwner`), `capabilities/catalog.py` (removing stale
+  `"runs/agent_graph.py"` references), `messaging/{command,delivery}.py`, and
+  current native consumers identified by import search. Relocate shared
+  `ModelResult` out of `runs/graph.py` (currently imported by `runs/worker.py`)
+  before deleting `runs/graph.py`.
+- Delete `apps/api/src/openship/runs/task_graph.py` (after Tasks 4–6 migrated
+  all 20 algorithms including `_bind_workspace_inputs_for_step`,
+  `_project_gateway_refusal`, `_emit_repair_exhausted`,
+  `_settled_failure_repair`, `_synthesize_answer`, `_close_interrupted_calls`,
+  `completion_stop_v6`, and `classify_revision`),
+  `runs/sessions/bootstrap.py` (superseded by new-conversation scope; zero
+  product callers), and superseded chat-agent factories (`runs/graph.py`,
+  `runs/agent_graph.py`) once an import/caller inventory proves they serve
+  legacy agent execution alone.
+- Close the legacy `POST /api/runs/{conversation_id}/turns` (`submit_turn`)
+  bypass for native conversations (and remove v1–v5 `_tool_chat_execution` /
+  `resume_chat_python` agent branches), remove unused legacy `_is_first_message`/
+  `_conversation_history`/`_chat_system_prompt`/`state["messages"]` and
+  `_v6_wait_commit_matches` from `worker.py`, and gate `worker.py`'s `finally`
+  `assign_next_message` by `native_conversation_predicate`.
+- Preserve manual tool/analysis modules (`submit_tool_run`, `_process_tool_job`,
+  `sandbox_analysis`, AWS operator tools) used by maintained tool APIs, and keep
+  all existing data and migration files untouched.
+- Update `docs/testing/v6-native-test-transition.md` with explicit
+  rewrite/retirement entries (naming replacement node IDs and retained safety
+  assertions) for **every** affected module before any deletion, including:
+  - PG7/PGALL & CGALL callers of `task_graph` (`test_planning_v2_qualification_postgres.py`
+    is already decoupled in Task 8):
+    `test_planning_v2_migration_postgres.py`,
+    `test_v6_composed_worker_postgres.py`,
+    `test_v6_native_durable_g0_postgres.py`,
+    `test_v6_native_connected.py`, `test_v6_native_worker.py`,
+    and `apps/api/tests/test_testselect.py` (selector mapping for `task_graph.py`);
+  - unit/integration callers of `task_graph`, `bootstrap`, `graph`, and
+    `agent_graph`: `tests/fixtures/planning_v2/journey.py`,
+    `tests/test_planning_v2_journeys.py`,
+    `tests/test_planning_v2_integration_journeys.py`,
+    `tests/test_planning_v2_public_api.py` (`_settled_failure_repair` re-pointed
+    to Task 5's home), `tests/test_session_stage_replay.py`,
+    `tests/test_task8_end_to_end.py`, `tests/test_task8_gateway_input_chain.py`,
+    `tests/test_task_active_time_v6.py`, `tests/test_python_repair_loop_v6.py`,
+    `tests/test_session_bootstrap_retention.py`,
+    `tests/test_task_graph.py`, `tests/test_task_recovery.py`,
+    `tests/test_task_current_lifecycle.py`,
+    `tests/test_conversation_inbox_clarification.py`,
+    `tests/test_planning_v2_exhaustion.py`, `tests/test_task_allowances_v6.py`,
+    `tests/test_task_verification_v6.py`,
+    `tests/test_v6_checkpoint_b_qualification.py`,
+    `tests/test_workspace_task_input_flow.py`, any remaining suites importing
+    `runs.graph` or `runs.agent_graph`, and integration tests
+    `test_task_graph_postgres.py`, `test_task_recovery_jetstream.py`,
+    `test_task_recovery_postgres.py`, `test_task_restore_postgres.py`.
+- Create `apps/api/tests/test_v6_native_dispatch_removal.py`. Keep every
+  security/authority assertion; do not delete a test merely because it imported
+  the old graph.
 
 **Interfaces**
 
 - Agent dispatch accepts only chat graph 6 plus matching runtime generation/
-  state schema. Old persisted agent runs receive a non-mutating unavailable
-  disposition **before claim**; they are not failed/finalized by a v6 worker.
+  state schema. `POST /api/runs/{conversation_id}/turns` refuses native
+  conversations rather than creating v1–v5 runs.
+- Old persisted agent runs receive a **non-mutating** unavailable disposition
+  **before claim** (`messaging/command.py` must not write a `MessageDisposition`
+  row on `session_generation_unavailable` / `conversation_runtime_unavailable`,
+  and `messaging/delivery.py::_unclaimed` must not fall through to
+  `"quarantine"` / `MessageFailure` / failure outbox creation); they are never
+  claimed, failed, quarantined, or finalized by a v6 worker.
 - Generic historical message/artifact reads need no execution compatibility.
 - No `ExecutionConfigV5` object is constructed by current agent admission,
   planning, execution, verification or recovery. Shared non-agent contracts
@@ -1641,7 +2210,8 @@ not a second cleanup project or historical-data conversion.
 - [ ] **1. RED:**
   `test_native_dispatch_imports_no_legacy_agent_factory`,
   `test_worker_has_no_nested_task_graph_or_inmemory_saver`,
-  `test_old_delivery_is_not_claimed_or_mutated`,
+  `test_legacy_turns_route_refuses_native_conversation_without_writes`,
+  `test_old_delivery_is_not_claimed_mutated_or_quarantined`,
   `test_manual_tool_command_keeps_maintained_gateway_path`.
   Include executable import/call tests, not grep alone; use source/import
   inventory only as supporting evidence.
@@ -1651,22 +2221,27 @@ not a second cleanup project or historical-data conversion.
   assert nested_graph_invocations == 0
   assert unmapped_retired_test_ids == set()
   assert old_rows_after_delivery == old_rows_before_delivery
+  assert old_message_dispositions_and_failures_added == 0
   ```
 
 - [ ] **2. Verify RED:** CF removal module plus Task 1/8 exclusion suites; take a
   collected node-ID snapshot and compare it to Task 0's retirement map before
   deletion.
-- [ ] **3. Implement:** remove obsolete routing and compatibility-only branches,
-  simplifying current consumers directly. For each retired test, record the exact
-  replacement node ID and observed assertion evidence in the same change.
-  Missing replacement coverage blocks removal; preserving a broken v5 test just
-  to hold a pass count is not the solution.
-- [ ] **4. GREEN:** CF, `CGALL(10)`, `PGALL(10)`,
-  LINT, API and WEB. All retained current safety tests pass; no unexpected
-  collection drop or service deselection. Update reconciled count floors and
-  measured code head without rewriting historical counts.
+- [ ] **3. Implement:** close `/turns` bypass and old-generation delivery
+  mutation/quarantine; remove obsolete routing, `task_graph.py`, legacy agent
+  factories, `bootstrap.py`, and compatibility-only branches, simplifying
+  current consumers directly. For each rewritten or retired test, record the
+  exact replacement node ID and observed assertion evidence in
+  `docs/testing/v6-native-test-transition.md` in the same change. Missing
+  replacement coverage blocks removal; preserving a broken v5 test just to hold
+  a pass count is not the solution.
+- [ ] **4. GREEN:** CF, `CGALL(10)` (including `test_v6_native_dispatch_removal.py`),
+  `PGALL(10)`, LINT, API and WEB. All retained current safety tests pass; no
+  unexpected collection drop or service deselection. Update reconciled count
+  floors and measured code head without rewriting historical counts.
 - [ ] **5. Commit/review:** `refactor: remove superseded agent execution paths`.
-  P24 closes only with the reviewed map, imports and actual dispatch proof.
+  P24, D11's `/turns`/delivery half, and D12's `task_graph` retirement close
+  only with the reviewed map, imports and actual dispatch proof.
 
 #### Task 11: Owned process lanes and actual broker recovery
 
@@ -1681,16 +2256,23 @@ processes/resources and actual ACK/recovery rather than fixture-worker proof.
   `apps/api/tests/integration/test_v6_native_jetstream.py`.
 - Extend `apps/api/tests/fixtures/planning_v2/{pg_scope,broker,model_transport}.py`,
   `apps/api/tests/test_planning_v2_lane_selection.py`, `apps/api/tests/conftest.py`.
-- Modify `apps/api/src/openship/{messaging/relay.py,runs/worker.py}` only if a
-  reached current-path recovery defect needs correction; keep its test first.
+- Modify `apps/api/src/openship/{messaging/{relay,command,delivery}.py,runs/worker.py}`
+  only if a reached current-path recovery/delivery defect needs correction; keep
+  its test first.
 - Add `apps/api/tests/test_v6_native_stack_preflight.py`.
+- Reconcile `apps/api/tests/integration/test_planning_v2_jetstream.py` in
+  `docs/testing/v6-native-test-transition.md` (currently stale with pre-048
+  `state_version=1`, missing `ExecutionConfigV6.runtime_generation`, and
+  fixture `LaneWorker`): either update it to current native contracts or retire
+  it with an explicit replacement mapping to `test_v6_native_jetstream.py`.
 
 **Interfaces**
 
 - `NativeStack` consumes the existing owned PG scope and construction-bound
   broker provisioner. Its worker/relay/API children use real entry points,
   native generation and static SDK transport. It must never import the old
-  full-stack helpers that CREATE/DROP databases.
+  full-stack helpers (`test_manual_search.py` / `archive_browser_stack.py`)
+  that CREATE/DROP databases.
 - `planning_v2_process.py --role api|worker|relay` parses only the declared role;
   constructs the lane's known environment before startup. No ambient database
   URL, model key/profile, fixed port or dev account is inherited.
@@ -1715,7 +2297,7 @@ processes/resources and actual ACK/recovery rather than fixture-worker proof.
   `test_successor_fetched_delivery_acks_once`,
   `test_failure_handoff_uses_maintained_relay`,
   `test_expired_lease_recovers_without_duplicate_effect`,
-  `test_duplicate_out_of_order_and_stale_generation_deliveries_do_not_execute`,
+  `test_duplicate_out_of_order_and_stale_generation_deliveries_do_not_execute_or_quarantine`,
   `test_final_answer_outbox_loss_and_wait_ack_recover_once`.
   Snapshot foreign resources before/after, identify connection ownership by
   credential exclusivity/nonce attestation, and inspect actual ACK ownership.
@@ -1732,11 +2314,12 @@ processes/resources and actual ACK/recovery rather than fixture-worker proof.
   with explicit service permission; otherwise record BLOCKED, never fake GREEN.
 - [ ] **3. Implement:** child environment allowlist, per-child DB/schema
   attestation, static model poison, runtime marker, bounded process lifecycle,
-  recorded resource cleanup and failure-safe claim release. Verify existing
+  recorded resource cleanup and failure-safe claim release. Reconcile
+  `test_planning_v2_jetstream.py` in the transition map. Verify existing
   sandbox service/image readiness read-only; bind-mount drift is a reported
   prerequisite blocker, not permission to rewrite secret mounts.
-- [ ] **4. GREEN:** CF, `CGALL(11)`, `PGALL(11)`, LINT, API and the selected
-  real broker command.
+- [ ] **4. GREEN:** CF, `CGALL(11)` (including `test_v6_native_stack_preflight.py`),
+  `PGALL(11)`, LINT, API and the selected real broker command.
   Assert no leaked lane process/broker resource; foreign resources/dev services
   unchanged. Record all credential surfaces actually exercised on failure.
 - [ ] **5. Commit/review:** `test: qualify native workers on owned service lanes`.
@@ -1745,8 +2328,9 @@ processes/resources and actual ACK/recovery rather than fixture-worker proof.
 #### Task 12: Prove the single agentic system on the actual sandbox and browser
 
 **Depends on:** Task 11 and every earlier cumulative gate.
-**Exit:** the complete original-master journey, not a collection of unrelated
-component successes, qualified non-live on lane-owned services.
+**Exit:** the complete original-master journey (`J01`) AND autonomous
+mid-execution reasoning/re-planning journey (`J02`), not a collection of
+unrelated component successes, qualified non-live on lane-owned services.
 
 **Files**
 
@@ -1770,15 +2354,20 @@ component successes, qualified non-live on lane-owned services.
   citation/record IDs through the transport fixture, never seed task/plan/
   operation/verdict rows.
 - Fixture expected top-five rows come from Task 2's six-row CSV; numeric checks
-  and decoded image content are independently inspected. Axis answer must cite
-  retained inspection, not merely say a plausible label.
-- Reuse the §1.4 scenario contract first introduced in Task 6. The browser
-  submits discussion, FIFO clarification and exact-plan approval, observes
-  actual KeyError/repair, waits for the graph's own verified END, then the
-  harness kills/restarts the worker and the browser reloads. The same browser
-  conversation requests blue bars with the exact retained CSV. Independently
-  decode the output and check bar color, data and requested result; merely
-  finding a valid PNG or an "all done" message fails the assertion.
+  and decoded PNG image content (`ImageStructureCriterion` + bar-color pixel
+  inspection) are independently inspected. Axis answer must cite retained
+  inspection, not merely say a plausible label.
+- Reuse the §1.4 scenario contract first introduced in Task 6 (`J01`). The
+  browser submits discussion, FIFO clarification and exact-plan approval
+  through the Task 9 v6 wait UI, observes actual KeyError/repair, waits for the
+  graph's own verified END and synthesized final answer (with session returning
+  to `idle`), then the harness kills/restarts the worker and the browser
+  reloads. The same browser conversation requests blue bars with the exact
+  retained CSV **without re-uploading or manually re-attaching it**—invoking
+  discovery/evidence binding and mid-execution reasoning/planning (`J02`).
+  Independently decode the PNG output and check bar color, data and requested
+  result; merely finding a valid PNG or an "all done" message fails the
+  assertion.
 - Keep one same-task continuation witness in this sequence: at an admitted
   episode boundary, the authenticated UI consumes the bound request after
   restart and a lost-ACK retry yields the same successor/result. No fixture
@@ -1786,18 +2375,24 @@ component successes, qualified non-live on lane-owned services.
   call may stitch together an otherwise unreachable graph edge.
 
 - [ ] **1. RED:**
-  `test_original_master_journey_actual_sandbox_and_browser`,
+  `test_original_master_journey_actual_sandbox_and_browser` (**J01 G4**),
+  `test_autonomous_discovery_replan_and_synthesis_actual_sandbox_and_browser`
+  (**J02 G4**: exploratory workspace read -> automatic `assess_next` ->
+  visible plan revision 2 -> approval/execution -> verified PNG/output ->
+  synthesized answer),
   `test_actual_chart_end_restart_ranking_axis_and_style_followup`,
   `test_actual_keyerror_repair_wrong_result_and_exhaustion`,
   `test_actual_uncertain_dispatch_has_no_automatic_replay`.
   Browser journeys:
   `discuss clarify approve repair END restart and blue-bars followup in one conversation`,
+  `discovery triggers automatic plan revision and evidence-backed answer`,
   `same conversation survives END restart and reload`,
   `lost decision acknowledgement yields one successor`,
   `lane debt recovery and hostile diagnostics stay honest`.
-  Assert stable root thread across runs, correct different-task membership,
-  actual old artifact staging bytes, graph's own verified `END`, exact
-  command/operation counts, and normalized stream==reload snapshots.
+  Assert stable root thread across runs, session `idle` between episodes,
+  paired tool exchanges retained across restarts, correct different-task
+  membership, actual old artifact staging bytes, graph's own verified `END`,
+  exact command/operation counts, and normalized stream==reload snapshots.
   The first Python test launches and requires the first Playwright journey;
   neither can pass by running only its API or mounted-component half. Compare
   request digests, task/run memberships, source ancestry, retained report bytes,
@@ -1829,11 +2424,11 @@ component successes, qualified non-live on lane-owned services.
   actual package/image identities, counts, live factory count zero and owned
   teardown proofs.
 - [ ] **5. Commit/review:** `test: prove native v6 continuity across sandbox and browser`.
-  P22/P23 and the original-master combined journey close only with the actual
-  G4 evidence. No narrowed-scope close if any mandatory service/browser leg is
-  unrun. Update §8.4 and the master ledger; explicitly hand original Task 20
-  its remaining live test/selection/human-acceptance obligations. Do not mark
-  the master plan accepted or resume Phase 7B.
+  P22/P23, `J01`, and `J02` close only with the actual G4 evidence. No
+  narrowed-scope close if any mandatory service/browser leg is unrun. Update
+  §8.4 and the master ledger; explicitly hand original Task 20 its remaining
+  live test/selection/human-acceptance obligations. Do not mark the master plan
+  accepted or resume Phase 7B.
 
 ## 7. Acceptance-to-task map
 
@@ -1843,35 +2438,36 @@ component successes, qualified non-live on lane-owned services.
 | P02 | Task 1/3/7 | CG0 two turns/no bridge; G3 restart |
 | P03 | Task 1/8/10/11 | Old-row/file fingerprints across migration, submission, scans and delivery |
 | P04 | Task 1/3 | CG0 invalid interpretation; G1 axis/citation behavior |
-| P05 | Task 2/6 | Canonical writer/reader/verifier and real PG composed worker; connected exact-digest approval in Task 6 |
-| P06 | Task 2 | CG1a: product-created plan → verify → END |
-| P07 | Task 3 | CG1 restart/style follow-up with exact artifact |
+| P05 | Task 2/4/6 | Canonical writer/reader/verifier and real PG composed worker (Task 2); generalized 7-criterion drafting over artifacts & observations (Task 4); connected exact-digest approval & D2 closure (Task 6) |
+| P06 | Task 2/5 | CG1a: product-created plan → verify → END (Task 2); evidence-grounded `synthesize_answer` and `completion_stop_v6` (Task 5) |
+| P07 | Task 3/4/6 | CG1 restart/style follow-up with exact artifact; dynamic `bind_workspace_reads_for_step` and no user re-attachment in J01 |
 | P08 | Task 3 | CG1 axis answer with inspected evidence/no plan |
 | P09 | Task 3/6 | G1 top-five + G3 default-episode continuation |
-| P10 | Task 4 | G2 model-selectable matrix and operator/manual doors |
+| P10 | Task 4 | G2 model-selectable matrix (all 8 citable & natively verified without fake sidecar CSVs, v6 `profile_id` working) and operator/manual doors with production `import_manual_outcome` |
 | P11 | Every connected task | No seeded task/plan/attempt/operation/verdict; final audit |
-| P12 | Task 5 | G3 KeyError → corrected source → verified same step |
-| P13 | Task 2/5 | Wrong result/zero exit/unsupported check unverified |
-| P14 | Task 5/6 | Exact attempt/early-stop/exhaustion counts; independent episode/execution/repair/combined grants and cumulative accounting |
-| P15 | Task 6/7 | Typed wait tests, PG restart, browser-absent resume |
-| P16 | Task 6/11 | Successor identity/accounting and real delivery |
-| P17 | Task 7 | Reached-barrier CF/PG kills and no uncertain replay |
-| P18 | Task 7 | PG process competition, both saver paths, stale pending writes |
-| P19 | Task 11 | Selected real JetStream worker/relay/ACK/lease expiry |
-| P20 | Task 8 | CF/PG lifetime/restore with real bytes and admission refusal |
-| P21 | Task 3/8/11/12 | Context/secrecy plus child-env/error-render/browser probes |
-| P22 | Task 9/12 | Mounted web and selected browser journeys |
+| P12 | Task 5 | G3 KeyError → corrected source → verified same step (including real PNG `ImageStructureCriterion`) |
+| P13 | Task 2/4/5 | Wrong result/zero exit/unsupported check unverified across all 7 criterion families |
+| P14 | Task 5/6 | Exact attempt/early-stop/exhaustion counts + D3 default-ceiling proof (Task 5); 6-dimension linear grants (`count != 1` unlocked), `RunBudget` across all stages, and independent episode/execution/repair/combined grants (Task 6) |
+| P15 | Task 6/7 | Typed wait tests across all 7 kinds / 12 actions, real `Command(resume=...)`, PG restart, browser-absent resume |
+| P16 | Task 6/11 | Successor identity/accounting on real `GuardedPostgresSaver` checkpoints (zero fake checkpoint IDs), no-`user_msg` successor execution, multi-wait delivery, and real JetStream delivery |
+| P17 | Task 7 | Reached-barrier CF/PG kills across all stages, compact replay-safe stage receipts, `_bound_step` uncertainty guard, and no uncertain replay |
+| P18 | Task 7 | PG process competition, both saver paths, locked `_inflight_put` cleanup, stale pending writes |
+| P19 | Task 11 | Selected real JetStream worker/relay/ACK/lease expiry and non-mutating/non-quarantining old-generation delivery |
+| P20 | Task 8 | CF/PG lifetime/restore across all maintenance/retention/audit doors with real bytes, preserved `blocked`/`waiting` archive dispositions, and admission refusal across all doors |
+| P21 | Task 3/8/11/12 | Context/secrecy (`connection.py`, `worker.py`, `broker.py`) plus child-env/error-render/browser probes |
+| P22 | Task 9/12 | Mounted web (canonical plan steps, all 7 wait kinds, post-reload task-scoped lane-debt recovery, coded discriminator refusal) and selected browser journeys |
 | P23 | Task 11/12 | Actual OpenSandbox/browser command, preflight and teardown |
-| P24 | Task 0/10 | Reviewed node-ID map, import/dispatch proof and full suites |
+| P24 | Task 0/10 | Reviewed node-ID map (including all `task_graph` callers), `/turns` bypass closed, import/dispatch proof and full suites |
 | P25 | Task 0 | Launcher executes real tests, all-empty fails, hook reproduced |
-| P26 | Task 3 | Overflow blocks before model dispatch |
-| P27 | Task 1/3/7 | Complete history/tool pairs across END/restart/provider change |
+| P26 | Task 3/4 | Overflow blocks before model dispatch across every reasoning/planning/execution stage (post-prompt check) |
+| P27 | Task 1/3/4/7 | Complete history and origin-qualified paired tool calls/results across END/restart/provider change; separated inbox frontier vs entry sequence; `idle` session release |
 | P28 | Separate | Explicitly authorized live-provider acceptance |
-| J01 (master Task 19) | Task 6/12 | One discuss → clarify → approve → KeyError → repair → verified END → restart/reload → exact-data blue-bars journey; CF first, actual sandbox/browser final |
+| J01 (master Task 19) | Task 6/12 | One discuss → clarify → approve → KeyError → repair → verified END + synthesized answer → restart/reload → exact-data blue-bars PNG journey without re-upload; CF first, actual sandbox/browser final |
+| J02 (Revision 4 autonomy) | Task 5/12 | One exploratory step → automatic `assess_next` reasoning → visible canonical plan revision 2 → dynamic workspace-read binding → verified deliverable → synthesized answer; CF/PG first (Task 5), actual sandbox/browser final (Task 12) |
 
 No row is checked off while only its lower-level half passes.
-J01 is a traceable original-master acceptance case, not a new product scope or
-a renumbering of the spec's P01–P28.
+J01 and J02 are traceable original-master acceptance cases, not a renumbering of
+the spec's P01–P28.
 
 ## 8. Test transition, schema and residue ledger
 
@@ -1935,6 +2531,17 @@ plan.
 These four files are explicit deliverables, not optional follow-ups. A final
 close that leaves any of them absent is not a complete qualification.
 
+#### Revision 4 mid-flight audit gaps (2026-11-25, Tasks 4–12 only)
+
+| Audited gap (spec §12) | Owner | Required closure |
+| --- | --- | --- |
+| D7: `validate_plan_draft` rejects 6 of 7 criterion families, requires `"under key X"` + single-CSV regex & literal `goal in request_text`, skips `model_selectable` | Task 4 | Generalize draft validator to all 7 families over artifacts & observations; remove fake sidecar CSVs in `test_v6_native_abilities.py`; keep byte-recomputed CSV checks & unsupported abstention |
+| D8: Missing tool-pair persistence in `execution.py`, `history.py` stripping assistant `tool_calls` & crashing on private continuation, mixed inbox/entry sequences in `context.py`, `evidence.py` dropping prior/observation/failed/`report`/`missing` refs, 16-artifact cap, unreleased `SessionOwner` after END, unwired `import_manual_outcome` | Task 4 | Persist & pair origin-qualified tool exchanges; separate `input_frontier` from `SessionEntry.sequence`; full `EvidenceCatalog`; remove 16-artifact cap; wire production `import_manual_outcome` and idle `release_session_owner` |
+| D9: Rigid one-shot graph with no post-step reasoning (`assess_next`/`switch`), no `revise -> draft_plan`, no `synthesize_answer`, no `completion_stop_v6`, no bounded envelope correction, unwired `SessionRuntime.run_stage`/`RunBudget`, missing `bind_workspace_reads_for_step`/live policy, broken v6 `profile_id` in `python_tool.py` | Task 4 (stage/binding/profile) & Task 5 (reasoning/re-plan/synthesis) | Implement `run_stage` + `RunBudget` + dynamic workspace-read binding + v6 `profile_id` (Task 4); wire `assess_next`/`switch`, `revise -> draft_plan` (`classify_revision` on `TaskPlanV2`), `synthesize_answer`, `completion_stop_v6`, bounded correction, and extracted `_emit_repair_exhausted` (Task 5) |
+| D10: `allowances.py`/`v6_clock.py` hard-refusing `count != 1` & ignoring `TaskGrantRecord`; 2-dimension `GRANT_DIMENSIONS`, execution increments attached to `repair_cycle` grants, & base-as-hard-cap conflict; 3-kind/5-action `v6_decisions.py`; fake `accepted_checkpoint_id` in `continuation.py` crashing `GuardedPostgresSaver`; missing `Command(resume=...)` & successor no-`user_msg` crash in `worker.py`/`evidence.py`/`inputs.py`; multi-wait crash in `messaging/delivery.py`; transient deferral marked `failed` in `inbox/promotion.py` | Task 6 | Compute effective execution capacity from `kind == "execution_continuation"` `TaskGrantRecord`s (keeping anti-tamper `count` guard and stopping `repair_cycle` grants from carrying execution increments) across all 6 dimensions; implement all 7 wait kinds / 12 actions & real `Command(resume=...)`; remove fake checkpoint IDs & re-pin PG7/unit tests; fix successor worker/catalog/input/clarification/delivery/promotion paths (keeping `root_run_id == task.run_id`, passing `active_run_id=runtime.run_id`); close D2 |
+| D11: `_inflight_put` unlocked/un-reset on error in `checkpointer.py`; `commit_stage_input` storing full transcript & rejecting post-response replay; divergent stage `evidence_digest`s; unguarded global sweeps in `workspace/maintenance.py`, `artifacts/maintenance.py`, `restore.py`, `events/retention.py`, `queue.py::claim_next`; `chat/lifecycle.py` archive/unarchive erasing `blocked`/`waiting`; `connection.py` & `worker.py` raw error leaks; `/turns` v1–v5 bypass & old-delivery quarantine in `messaging/{command,delivery}.py` | Tasks 7, 8, 10, 11 | Lock/reset `_inflight_put` & compact replay-safe receipts (Task 7); native-scope all sweeps, preserve archive dispositions without new DB columns + check `archived_at` in successor/manual doors, wire `ensure_execution_allowed`, redact errors (Task 8); close `/turns` & old-delivery mutation/quarantine (Tasks 10–11) |
+| D12: `TaskSummaryV2` missing canonical plan steps; Web UI missing non-continuation v6 wait controls & `provide_guidance` text input; `retryV6Refresh` post-reload & pure-debt bugs; lossy 17A-2 discriminator; uninventoried `task_graph`/`bootstrap`/`graph`/`agent_graph` callers across PG7/CGALL/unit suites; stale `test_planning_v2_jetstream.py` & `test_planning_v2_qualification_postgres.py` | Tasks 5, 8, 9, 10, 11 | Extract `_emit_repair_exhausted` & `_settled_failure_repair` (Task 5); update qualification PG module incl. `agent_runtime` (Task 8); project canonical plan steps, schema-2 plan/wait/verification emitters & all 7 wait kinds, fix `retryV6Refresh` & coded 17A-2 refusal (Task 9); map/migrate/retire every legacy caller & relocate `ModelResult` (Task 10); reconcile `test_planning_v2_jetstream.py` (Task 11) |
+
 ### 8.4 Original-master obligation crosswalk and close ledger
 
 Every row below is required unless explicitly superseded as stated. "Reuse"
@@ -1990,9 +2597,10 @@ review checks every inherited residue; no unnamed "follow-up" closes the parent.
 - [ ] Reconcile every original-master row in §8.4 and the residue ledger with
   current committed-tree evidence. Required rows without proof block close;
   P28/original Task 20 stays explicitly separate and OPEN.
-- [ ] Require J01's single complete combined journey at CF and actual G4.
-  Separate chart/repair/reload tests or a replay of fixture-created rows do
-  not satisfy it.
+- [ ] Require J01's single complete combined journey AND J02's autonomous
+  mid-execution discovery → re-plan → verify → synthesized-answer journey at
+  CF (Tasks 5–6) and actual G4 (Task 12). Separate chart/repair/reload tests or
+  a replay of fixture-created rows do not satisfy them.
 - [ ] Obtain whole-range review after Tasks 0-12. Critical/Important findings
   block qualification; preserve all previous RED/failure evidence.
 - [ ] Re-measure the final committed code head: API, WEB, PG7, new PG
@@ -2000,10 +2608,12 @@ review checks every inherited residue; no unnamed "follow-up" closes the parent.
   exact commands, selection state and owned cleanup, with zero live model calls.
 - [ ] Confirm one Alembic head 048 unless an approved amendment changed it,
   applied revisions unchanged, old records/files unchanged, rollout gate off,
-  no v5 fallback or runtime adapter and no unreviewed test retirement.
+  no v5 fallback, `/turns` bypass, or runtime adapter and no unreviewed test
+  retirement.
 - [ ] Run `CGALL(12)` and `PGALL(12)` with complete collected-node manifests;
-  confirm G1a/G1, the ability matrix at G2, all required PG cases at G3 and the real
-  sandbox/browser gates at G4.
+  confirm G1a/G1, the ability matrix at G2 (all 8 citable & verified without
+  fake sidecar CSVs), all required PG cases at G3 and the real sandbox/browser
+  gates at G4.
 - [ ] Confirm the four promised Task 19 files exist and their selected lanes ran.
 - [ ] Land one separate documentation close updating this plan, spec status,
   parent/master ledger, operations runbook and validations. Preserve the
@@ -2047,7 +2657,23 @@ in earlier idempotent stages. Execution tests must still qualify these behaviors
 against the locked versions above; current docs are not version-specific
 PostgreSQL/fencing proof. No product or service run occurred during rewriting.
 
-**Next gate:** user review of revision 3. The sequential subagent workflow and
-current model pins are preserved. After approval, reconcile the completed
-Task 1 handoff and dispatch **Task 2**. Do not restart Tasks 0/1, start live
-qualification or activate the runtime as a side effect of plan approval.
+### Revision-4 mid-flight review checklist (2026-11-25, Task 4 onward)
+
+- [x] Preserve completed Tasks 0, 1, 2, and 3 and their closed handoff records
+  and §4.1–§4.3 shared interfaces **byte-for-byte immutable**.
+- [x] Audit actual post-Task-3 codebase against both ultimate master-plan goals
+  (persistent conversation continuity + anytime automatic reasoning/planning)
+  and record defects D7–D12 in spec §12 and plan §8.3.
+- [x] Assign every uncovered continuity, reasoning/re-planning, 7-criterion
+  drafting, grant/allowance, real-checkpoint successor, checkpointer/receipt,
+  lifecycle/secrecy, 7-kind wait UI, `/turns` bypass, old-delivery quarantine,
+  and `task_graph`-caller gap to an exact owner in Tasks 4–12.
+- [x] Extend `cgall(N)` through Tasks 9–11 and add `J02` (autonomous
+  discovery → re-plan → verify → synthesize) alongside `J01` at CF and G4.
+- [x] Keep this revision strictly bounded to plan and spec documentation; no
+  product code, migrations, services, or implementation agents were executed.
+
+**Next gate:** user review of Revision 4 (plan + spec §12). Implementation
+resumes at **Task 4** (in progress) only when the user decides to continue. Do
+not restart Tasks 0–3, start live qualification, or activate the runtime as a
+side effect of plan review.

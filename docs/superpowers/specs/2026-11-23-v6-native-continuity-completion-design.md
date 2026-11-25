@@ -2,7 +2,7 @@
 type: spec
 summary: Complete the v6 agent by wiring the capabilities delivered across the last 321 commits into one continuing graph, one plan contract, one context/evidence catalog and one dispatch/verification path; the connected new-conversation journey is the controlling acceptance gate.
 date: 2026-11-23
-status: approved-for-planning (revision 2, integration audit)
+status: approved-for-planning (revision 3, mid-flight continuity & autonomous reasoning amendment — 2026-11-25)
 ---
 
 # V6-native agent completion — one continuing agent over the delivered foundations
@@ -586,3 +586,93 @@ That plan must show a walking skeleton early, a connected gate after every task,
 the exact reuse mapping, file-level ownership, RED/GREEN cases, service
 permissions and the retirement map. Implementation starts only after the plan is
 reviewed and its execution method confirmed.
+
+## 12. Revision 3 Amendment (2026-11-25): Full Continuity and Anytime Autonomous Reasoning
+
+### 12.1 Reaffirming the two ultimate master-plan goals
+
+Following completion of Tasks 0–3 and the mid-flight audit at Task 4 across the
+branch's 350+ commits, this amendment locks the remaining integration (Tasks
+4–12) strictly to the master plan's two ultimate goals without reopening or
+mutating completed Tasks 0–3:
+
+1. **Persistent conversation continuity:** Every admitted user message, public
+   assistant reply, normalized model tool call and tool result, failed
+   diagnostic report, manual tool outcome, and artifact/evidence reference
+   remains persistently available throughout a conversation across `END`,
+   successors, worker restarts, and browser reloads, without silent clipping,
+   dropped tool pairs, or broken checkpoint lineage.
+2. **Anytime automatic reasoning and planning:** The agent's bounded reasoning
+   and planning abilities can be invoked automatically at any decision point in
+   the single fixed graph—not only once at turn entry—to inspect committed
+   evidence, judge what happened, and decide what to do next (`execute`,
+   `repair`, `revise` into a new canonical plan revision, `clarify`/`wait`,
+   `synthesize_answer`, or honest `stop`), within pinned allowances, live tool
+   policy, and human-approval boundaries.
+
+### 12.2 Mid-flight integration defects closed in Tasks 4–12 (D7–D12)
+
+The audit of the post-Task-3 tree identified six concrete defects that would
+prevent the remaining tasks from fulfilling the two goals above even if every
+original Task 4–12 checklist item passed locally:
+
+| ID | Audited defect in current tree | Consequence if unfixed | Required contract & owner |
+| --- | --- | --- | --- |
+| D7 | `validate_plan_draft` (`runs/tasks/inference.py`) hard-rejects all 6 non-numeric criterion kinds (`kind != "numeric_value"`), requires a literal `"under key X"` + single-CSV regex in user prose, enforces literal substring `goal in request_text`, and skips `model_selectable` checks. | Non-CSV abilities (`workspace_list_files`, `aws_read_catalog`) permanently abstain; PNG charts (`image_structure`), rankings (`semantic`), and search/AWS observations cannot verify natively without fake sidecar CSVs. | Generalize `validate_plan_draft` to all 7 maintained criterion families over artifacts and committed observation payloads, preserving byte-recomputed CSV checks, abstaining unsupported predicates, and direct `model_selectable` enforcement (**Task 4**). |
+| D8 | `runs/nodes/execution.py` never writes tool calls/results to `RunTranscriptRecord`/`SessionEntry`/`entries`; `runs/sessions/history.py` strips assistant `tool_calls` and crashes on private continuation; `context.py` mixes inbox event sequences with 0-based `SessionEntry` sequences; `evidence.py` drops prior-run ops, observation-only ops, failed ops/`report` refs, and crashes on missing artifacts instead of marking `missing`; `sessions/admission.py` caps `conversation_artifacts` at 16; `worker.py`/cancel/expiry never release `SessionOwner` back to `idle`. | Multi-step plans are blind to Step 1's output; tool-call/result pairs vanish across turns/restarts; `SessionSummaryV1` stays `executing` forever after `END`; older files disappear past 16 artifacts; missing prior bytes abort unrelated work. | Persist and pair normalized tool exchanges with origin-qualified call IDs; separate inbox `input_frontier` from `SessionEntry` sequence; expose full conversation/observation/report/`missing` evidence in `EvidenceCatalog`; remove the 16-artifact silent cap; wire `import_manual_outcome` and `release_session_owner(..., disposition="idle")` (**Task 4**). |
+| D9 | `conversation_graph.py` is a rigid one-shot pipeline (`interpret -> draft_plan -> task_step -> dispatch -> verify -> finish_task`) with no post-step reasoning (`assess_next`/`switch`), no `revise -> draft_plan` loop (`planning.py` hardcodes `revision=1`), no `synthesize_answer` (`finish_task` returns a canned string), no dynamic `bind_workspace_reads_for_step`, no live policy/profile re-check, broken v6 `profile_id` in `python_tool.py`, no bounded envelope correction, and `SessionRuntime.run_stage` / `RunBudget` unwired. | The agent cannot reason or re-plan automatically after discovery/observation/partial steps, cannot answer from tool outputs, breaks dynamic workspace-read pipelines and sandbox profiles, mislabels plan refusals as `interpretation_invalid`, and bypasses `RunBudget`. | Implement `SessionRuntime.run_stage` with `RunBudget` and post-prompt size checks across all stages, restore dynamic workspace-read binding and v6 `profile_id` (**Task 4**); add fixed `assess_next`/`switch`, `revise -> draft_plan` (`classify_revision` on `TaskPlanV2`), `synthesize_answer`, `completion_stop_v6`, and bounded envelope correction (**Task 5**). |
+| D10 | `allowances.py` & `v6_clock.py` hard-refuse `row.count != 1` and ignore `TaskGrantRecord`; `v6_decisions.py` only grows 2 of 6 dimensions, attaches execution increments onto `repair_cycle` grants, and handles only 5 of 12 actions / 3 of 7 request kinds; `continuation.py` (`reconcile_session_resume`, `reconcile_wait_to_end`) writes fake `accepted_checkpoint_id`s (`task-resume:...`, `task-wait-to-end:...`) that crash `GuardedPostgresSaver` and fail `restore.py`; `worker.py` has no `Command(resume=...)` and crashes on successor runs (which lack a new `user_msg`); `inputs.py` rejects successor-run plan revisions; `messaging/delivery.py` fails on successor/multi-wait tasks; `inbox/promotion.py` permanently fails queued entries on transient admission errors. | Approved continuations grant no real execution capacity (and naive grant summing would double-grant or leak repairs into execution); every wait/successor crashes on PostgreSQL checkpoints and worker claim; Copilot approval, clarification, configuration, and recovery waits cannot resume end-to-end; multi-wait journeys fail. | Compute effective execution capacity from `kind == "execution_continuation"` `TaskGrantRecord`s (never `repair_cycle` grants, while preserving the anti-tamper guard rejecting arbitrary `row.count` without matching grants), expand to all 6 renewable dimensions, separate base from hard caps, implement all 7 request kinds / 12 actions, wire `Command(resume=...)` + successor worker/catalog/input/delivery support (passing `active_run_id=runtime.run_id` while keeping `task_context.root_run_id == task.run_id`), keep `accepted_checkpoint_id` strictly on real saver checkpoints, and keep transient promotion deferrals queued (**Task 6**). |
+| D11 | `checkpointer.py` assigns `_inflight_put` outside `_guard_lock` with no `try/finally` reset; `stages.py::commit_stage_input` stores a full second transcript and `context.py` rejects receipt replay after response commit; `workspace/maintenance.py`, `artifacts/maintenance.py`, `restore.py::audit_restored_sessions`, `events/retention.py`, and `queue.py::claim_next` leak across old conversations or prune native conversation-level events/artifacts; `chat/lifecycle.py` archive/unarchive silently resets `blocked`/`waiting` sessions to `idle`; `messaging/connection.py` & `worker.py` leak raw exception strings; `POST /api/runs/{id}/turns` remains a wide-open v1–v5 bypass on native conversations; `messaging/command.py`+`delivery.py` mutate/quarantine old-generation deliveries. | Failed checkpoint writes can weaken pending-write fencing; stage receipts break crash replay; sweeps mutate old data or silently unblock inconsistent restored sessions; legacy `/turns` bypasses v6 ownership; old deliveries get quarantined. | Fix `_inflight_put` locking/reset and compact replay-safe stage receipts (**Task 7**); enforce native predicates, complete artifact/event lifetime, archive disposition preservation, idempotent restore blocking, and credential/error redaction (**Task 8**); close `/turns` bypass and old-generation delivery mutation (**Task 10–11**). |
+| D12 | `TaskSummaryV2` omits canonical plan steps/verdicts; `TaskDecision.vue` / `TaskTimelineEntry.vue` / `ChatView.vue` / `taskProgress.ts` only render continuation actions (no v6 `plan_confirmation`, `clarification`, `configuration`, `recovery`, or `provide_guidance` text input); `chat.ts::retryV6Refresh` fails after reload and skips pure lane debt; `events/service.py` silently drops corrupt discriminator pairs instead of coded refusal; `runs/task_graph.py` has uninventoried callers across PG7/CGALL/unit suites; `test_planning_v2_jetstream.py` and `test_planning_v2_qualification_postgres.py` have stale pre-048 seeds. | Browser J01 cannot approve plans, reply to clarifications, or recover post-reload lane debt; deleting `task_graph.py` breaks PG7/CGALL/unit suites; corrupt bindings vanish silently. | Project canonical plan steps and all 7 wait kinds to API & Web UI, fix `retryV6Refresh` and coded discriminator refusals (**Task 9**); decouple/inventory every `task_graph` caller and reconcile stale service tests (**Tasks 5, 8, 10, 11**). |
+
+### 12.3 Amended fixed topology (still one graph, fixed edges)
+
+The single fixed graph topology in §4.1 is refined—without adding dynamic nodes,
+subgraphs, or parallel agents—so reasoning and planning are reachable after any
+step execution or verification outcome:
+
+```text
+entry_reconcile (admit new_input | resume_interrupt | recover; import manual outcomes)
+  -> interpret (with bounded correction over shared StageContext/EvidenceCatalog)
+     -> informational -> answer -> publish -> END
+     -> clarification -> prepare_wait -> wait (interrupt) -> resume_decision -> draft_plan / assess_next
+     -> blocked / refusal -> refusal -> publish -> END
+     -> task -> draft_plan (rev 1 or rev N+1, bounded correction, all 7 criterion families)
+        -> publish_plan (classify_revision on rev > 1)
+           -> approval required (Copilot, or Auto expanded_scope) -> prepare_wait -> wait (interrupt) -> resume_decision
+           -> task_step (shared StageContext + prior tool pairs + live policy + RunBudget + allowance charge)
+              -> dispatch (gateway + bind_workspace_reads_for_step + transcript/SessionEntry append)
+              -> verify (verify_step_v6 + completion_stop_v6)
+              -> assess_next / switch (automatic bounded reasoning + deterministic v6 select_action):
+                 -> next eligible step -> task_step
+                 -> known implementation failure -> diagnose_failure -> prepare_repair -> task_step
+                 -> discovery / material approach change -> draft_plan (rev N+1) -> publish_plan
+                 -> missing info / allowance / repair exhausted / uncertain recovery -> prepare_wait -> wait (interrupt)
+                 -> all required steps verified -> synthesize_answer -> publish -> END
+                 -> denied / hard limit / unverified stop -> repair_stop / honest TaskStopV6 -> publish -> END
+```
+
+Every model-assisted node (`interpret`, `answer`, `draft_plan`, `task_step`,
+`assess_next`, `diagnose_failure`, `synthesize_answer`) executes through the
+single `SessionRuntime.run_stage` boundary: stage-input receipt committed
+before the call (compacted in Task 7 to drop serialized transcripts),
+post-prompt `require_request_within_limits`, `RunBudget` enforcement (plus
+cumulative `TaskAllowance` enforcement on every post-task stage once a
+`TaskRecord` exists—pre-task `interpret` and revision-1 `draft_plan` charge
+`RunBudget`/episode limits only), `mark_uncommitted_generation_dispositions`,
+and `load_committed_stage` / `commit_stage_result` replay safety.
+
+### 12.4 Traceable addition to acceptance rules
+
+Existing properties `P01–P28` and `J01` keep their numbering and required gate
+levels. Tasks 4–12 additionally prove:
+
+- **J02 (autonomous mid-execution reasoning & re-planning, Tasks 5 and 12):** In
+  one native conversation, an exploratory step (`workspace_list_files` /
+  `workspace_read_file` or search/AWS observation) produces committed tool
+  evidence that automatically triggers `assess_next` and a visible canonical
+  plan revision (`revision=2`), preserves unaffected verified work, binds the
+  discovered artifact through maintained workspace-read authority, verifies the
+  deliverable against a non-numeric or real PNG/semantic criterion, and delivers
+  a model-synthesized evidence-backed answer—at connected CF (Task 5) and on the
+  actual sandbox/browser stack (Task 12).
