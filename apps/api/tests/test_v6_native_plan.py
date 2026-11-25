@@ -496,8 +496,6 @@ def test_approval_digest_matches_execution(monkeypatch, tmp_path):
         execution=lane["execution"],
         catalog=_stage_catalog(lane),
     )
-    stored = canonical_plan_bytes(plan)
-    digest = hashlib.sha256(stored).hexdigest()
     context = TaskExecutionContext.from_admitted(
         run_id=lane["run_id"],
         execution=lane["execution"],
@@ -529,8 +527,13 @@ def test_approval_digest_matches_execution(monkeypatch, tmp_path):
         read_back = read_plan(db, context=executed)
     assert approval_row.expected_digest == approval.expected_digest
     assert approval_row.expected_digest != task.digest
-    assert executed.plan_digest == digest
-    assert row.digest == digest
+    # The three paths name their own identities and AGREE where they share
+    # one document: the execution path's context digest is the stored plan
+    # row's digest, and the verification reader answers a document whose
+    # canonical bytes hash to exactly that digest - approval, execution and
+    # verification observed through their own doors, equality asserted.
+    assert executed.plan_digest == row.digest
+    assert hashlib.sha256(canonical_plan_bytes(read_back)).hexdigest() == executed.plan_digest
     assert read_back == plan
     assert projection is not None
 
@@ -791,6 +794,66 @@ def test_plan_draft_abstains_when_the_request_negates_the_operation(monkeypatch,
             catalog=_stage_catalog(lane),
         )
     assert refused.value.code == "invalid_response"
+
+
+def test_plan_draft_abstains_on_a_contracted_negation(monkeypatch, tmp_path):
+    """"Don't compute the mean wage" contradicts too: normalization keeps it whole.
+
+    The old normalization split "don't" into "don" and "t", so the marker
+    never reached the window and a contradictory request still bound mean.
+    The contraction is one negation word now, and the request asks no
+    numeric question at all - the stage abstains.
+    """
+    request = "Don't compute the mean wage and write result.json"
+    lane = _lane(monkeypatch, tmp_path, content=request)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    draft = _draft(goal=request, steps=[_compute_step()])
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=_stage_catalog(lane),
+        )
+    assert refused.value.code == "invalid_response"
+
+
+def test_plan_draft_binds_an_explicitly_named_key(monkeypatch, tmp_path):
+    """An explicit "under key X" is the answer key; the operation word never overrides it.
+
+    "Compute the average wage ... under key mean" explicitly names ``mean``:
+    the draft answering under the operation word's own synonym ``average``
+    refuses, and the draft answering under the named key validates.
+    """
+    request = "Compute the average wage and write result.json under key mean"
+    lane = _lane(monkeypatch, tmp_path, content=request)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+    for path, must_refuse in (["average"], True), (["mean"], False):
+        draft = _draft(
+            goal=request,
+            steps=[_compute_step(reviewed_check={"json_path": path})],
+        )
+        if must_refuse:
+            with pytest.raises(ProviderError) as refused:
+                validate_plan_draft(
+                    draft,
+                    task_id=task_id,
+                    revision=1,
+                    execution=lane["execution"],
+                    catalog=catalog,
+                )
+            assert refused.value.code == "invalid_response"
+        else:
+            plan = validate_plan_draft(
+                draft,
+                task_id=task_id,
+                revision=1,
+                execution=lane["execution"],
+                catalog=catalog,
+            )
+            assert plan.steps[0].completion_criteria[0].json_path == ("mean",)
 
 
 def test_plan_draft_binds_the_key_the_request_itself_named(monkeypatch, tmp_path):

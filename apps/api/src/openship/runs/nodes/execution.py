@@ -512,6 +512,7 @@ def build_nodes(
                     claim=runtime.claim,
                     task_id=UUID(str(state["task_id"])),
                     verified_step_ids=(*verified, step_id),
+                    report=report,
                 )
         if report.status == "passed":
             verified.append(step_id)

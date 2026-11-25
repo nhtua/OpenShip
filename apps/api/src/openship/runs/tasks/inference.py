@@ -1066,9 +1066,16 @@ def _binding_id(task_id, step_id: str, kind: str, key: str):
 
 
 def _normalize_text(value: str) -> str:
-    """Lower-case word form of a request, for the bindings drawn from it."""
+    """Lower-case word form of a request, for the bindings drawn from it.
 
-    return "".join(char if char.isalnum() else " " for char in value).lower()
+    Apostrophes stay INSIDE the word: "don't" is one negation word, not the
+    pair "don" and "t" - a request's framing must survive normalization or a
+    contradictory request can still bind.
+    """
+
+    return "".join(
+        char if char.isalnum() or char == "'" else " " for char in value
+    ).lower()
 
 
 def _admitted_request_text(catalog) -> str | None:
@@ -1131,7 +1138,27 @@ def _operation_of_token(token: str) -> str | None:
 
 #: Words that contradict an operation named right after them: the request
 #: asked the OPPOSITE of that operation, so the operation binds nothing.
-_NEGATION_MARKERS = frozenset({"not", "no", "never", "cannot", "without", "neither"})
+#: Contractions carry their apostrophe: normalization keeps "don't" whole.
+_NEGATION_MARKERS = frozenset(
+    {
+        "not",
+        "no",
+        "never",
+        "cannot",
+        "without",
+        "neither",
+        "don't",
+        "doesnt",
+        "doesn't",
+        "didn't",
+        "isn't",
+        "aren't",
+        "won't",
+        "can't",
+        "shouldn't",
+        "wouldn't",
+    }
+)
 
 
 def _request_binding(request_text: str, request_words: str) -> tuple[str, str, str, str] | None:
@@ -1146,10 +1173,11 @@ def _request_binding(request_text: str, request_words: str) -> tuple[str, str, s
     answers ``None``: the stage abstains rather than choosing for the user.
     A negation marker beside an operation word contradicts the request, so
     "do not compute the mean wage" binds nothing. The output is the one file
-    the request asked to write, and the value's path inside it is the request's
-    OWN word for the operation - "average wage" answers under ``average``, never
-    under a canonical name the door invented - all derived here, never selected
-    by the model.
+    the request asked to write, and the value's path inside it is the key the
+    request NAMED: an explicit "under key X" answers under X - the operation
+    word never overrides an explicit key - and only when the request names no
+    key does its own operation word stand as the key. Two different explicit
+    keys leave the binding ambiguous and answer ``None``.
     """
 
     affirmative, _negated = _requested_operations(request_words)
@@ -1158,7 +1186,7 @@ def _request_binding(request_text: str, request_words: str) -> tuple[str, str, s
     operation = next(iter(affirmative))
     tokens = request_words.split()
     columns: set[str] = set()
-    keys: set[str] = set()
+    named_keys: set[str] = set()
     for index, token in enumerate(tokens):
         if _operation_of_token(token) != operation:
             continue
@@ -1167,21 +1195,36 @@ def _request_binding(request_text: str, request_words: str) -> tuple[str, str, s
             # This occurrence is contradicted; it governs no column and names
             # no key.
             continue
-        keys.add(token)
+        named_keys.add(token)
         for candidate in (
             tokens[index + 1] if index + 1 < len(tokens) else None,
             tokens[index - 1] if index > 0 else None,
         ):
             if candidate is not None and candidate not in _COLUMN_STOPWORDS:
                 columns.add(candidate)
-    if len(columns) != 1 or len(keys) != 1:
+    if len(columns) != 1:
         return None
+    # An explicitly named key is the request's own answer key: "write the
+    # average wage to result.json under key mean" answers under ``mean``, and
+    # the operation word never overrides it. Two different explicit keys are
+    # ambiguous - the stage abstains instead of choosing.
+    explicit = {
+        item.group(1)
+        for item in re.finditer(r"\bkey[:\s]+[\"']?([a-z0-9_-]+)", request_words)
+    }
+    if len(explicit) > 1:
+        return None
+    if not explicit and len(named_keys) != 1:
+        # No explicit key and the request's own operation words disagree -
+        # ambiguous, so the stage abstains.
+        return None
+    bound_key = next(iter(explicit)) if explicit else next(iter(named_keys))
     outputs = {
         item.group(0) for item in re.finditer(r"[A-Za-z0-9_-]+\.[A-Za-z]{2,}", request_text)
     }
     if len(outputs) != 1:
         return None
-    return (operation, next(iter(columns)), next(iter(outputs)), next(iter(keys)))
+    return (operation, next(iter(columns)), next(iter(outputs)), bound_key)
 
 
 _COLUMN_STOPWORDS = frozenset(
@@ -1223,6 +1266,13 @@ _COLUMN_STOPWORDS = frozenset(
         "output",
         "json",
         "csv",
+        "key",
+        "keys",
+        "under",
+        "named",
+        "name",
+        "answer",
+        "answers",
     }
 )
 

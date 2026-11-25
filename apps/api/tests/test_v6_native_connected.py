@@ -1292,15 +1292,13 @@ def test_real_planner_to_verified_end_without_seeded_rows(
 
     from src.openship.artifacts.models import Artifact
     from src.openship.execution.models import ToolOperation
-    from src.openship.runs.models import Run
-    from src.openship.runs.queue import Claim
+    from src.openship.runs.models import Event
     from src.openship.runs.tasks.models import (
         TaskPlanRecord,
         TaskRecord,
         TaskStepAttempt,
     )
     from src.openship.runs.tasks.v6_contracts import TaskPlanV2
-    from src.openship.runs.tasks.v6_verification import verify_step_v6
 
     wages = "city,wage\nAlder,10\nBirch,20\nCedar,30\nDogwood,40\nElm,50\nFir,60\n"
     journey = _lane(
@@ -1411,34 +1409,34 @@ def test_real_planner_to_verified_end_without_seeded_rows(
     assert journey.live_factory_calls == []
 
     # The product-created verdict: the attempt the product wrote carries the
-    # operation it ran, and the maintained verifier door re-derives the
-    # report over the durable rows the product landed - its identity is the
-    # task, step and plan revision the product ran, and its verdict is the
-    # passing status the finish advanced on. Nothing here was seeded.
+    # operation it ran, and the verdict the finish advanced on landed as a
+    # durable ``task.verification_recorded`` event - the RECORD the product
+    # created, read back from the ledger, never re-derived here. Its identity
+    # is the task, step and plan revision the product ran, its verdict is the
+    # passing status, and its evidence names the published product. Nothing
+    # here was seeded.
     assert str(attempt.operation_id) == str(operation.id)
     assert json.loads(task.verified_steps_json) == [step.id for step in plan.steps]
     with TestSessionLocal() as db:
-        run_row = db.get(Run, task.run_id)
-        verdict = verify_step_v6(
-            db,
-            claim=Claim(
-                run_id=run_row.id,
-                fence=run_row.fence,
-                lease_until=datetime.now(UTC) + timedelta(minutes=5),
-                worker_id="v6-plan-worker",
-                user_id=task.initiator_id,
-            ),
-            task_id=task.id,
-            step_id="compute",
+        verdict_events = (
+            db.query(Event)
+            .filter(
+                Event.conversation_id == uuid.UUID(conversation_id),
+                Event.run_id == task.run_id,
+                Event.type == "task.verification_recorded",
+            )
+            .all()
         )
-    assert verdict.task_id == task.id
-    assert verdict.step_id == "compute"
-    assert verdict.plan_revision == row.revision
-    assert verdict.status == "passed"
-    assert verdict.outcomes and all(
-        outcome.status == "passed" for outcome in verdict.outcomes
+    assert len(verdict_events) == 1
+    verdict = json.loads(verdict_events[0].payload)
+    assert verdict["task_id"] == str(task.id)
+    assert verdict["step_id"] == "compute"
+    assert verdict["plan_revision"] == row.revision
+    assert verdict["status"] == "passed"
+    assert verdict["criterion_ids"] and all(
+        item == "mean-wage" for item in verdict["criterion_ids"]
     )
-    assert published.id in verdict.evidence_refs
+    assert str(published.id) in verdict["evidence_refs"]
     # The graph's OWN verified END, read from the final checkpoint: the turn
     # stopped at the verified finish the product reached, not a scripted line.
     checkpoint = journey.saver.get_tuple(
@@ -1519,4 +1517,137 @@ def test_copilot_plan_stops_before_any_dispatch(
     assert run.status == "completed"
     assert task.status == "planned"
     assert session.status == "active"
+    assert journey.live_factory_calls == []
+
+
+def test_result_only_step_verifies_from_the_products_own_producer(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """A result-only step verifies from the producer the PRODUCT executed and verified.
+
+    The whole episode runs through the application: the plan lands with a
+    python producer and a capability-free consume step whose only evidence is
+    the declared ``step_output`` selector; the worker executes the producer,
+    the verify edge lands the producer's verdict through the product, and the
+    consume step then verifies from that declared, verified producer input -
+    no seeded verdict, no hand-built plan, no test-side verifier call. The
+    durable records the product created carry the identities: the ledger
+    holds exactly one attempt (the producer's - the result-only step never
+    invents an operation), and each step's passing verdict lands as its own
+    ``task.verification_recorded`` event naming the task, step, plan revision,
+    verdict and the published evidence.
+    """
+    import hashlib
+    import json
+
+    from src.openship.artifacts.models import Artifact
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.models import Event
+    from src.openship.runs.tasks.models import (
+        TaskPlanRecord,
+        TaskRecord,
+        TaskStepAttempt,
+    )
+    from src.openship.runs.tasks.v6_contracts import TaskPlanV2
+
+    wages = "city,wage\nAlder,10\nBirch,20\nCedar,30\nDogwood,40\nElm,50\nFir,60\n"
+    journey = _lane(
+        monkeypatch,
+        client,
+        authorized_client,
+        tmp_path,
+        scenario="native-wages-result-only",
+        tools=True,
+    )
+    wage_values = [int(line.split(",")[1]) for line in wages.splitlines()[1:] if line]
+    computed_mean = sum(wage_values) / len(wage_values)
+    journey.enable_sandbox(
+        outputs={"result.json": json.dumps({"mean": computed_mean}).encode()}
+    )
+    conversation_id = journey.create_conversation(title="Result only")
+    artifact_id = journey.upload_csv("wages.csv", wages)
+    journey.set_agent_mode("auto")
+
+    before = journey.ledger()
+    assert before["tasks"] == 0 and before["plans"] == 0
+    assert before["step_attempts"] == 0 and before["operations"] == 0
+
+    assert (
+        journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    )
+    assert journey.drain() == [True]
+
+    ledger = journey.ledger()
+    # The producer executed once; the result-only step never charged an
+    # attempt of its own - its verdict comes from the declared input.
+    assert ledger["tasks"] == 1
+    assert ledger["plans"] == 1
+    assert ledger["step_attempts"] == 1
+    assert ledger["operations"] == 1
+
+    with TestSessionLocal() as db:
+        task = (
+            db.query(TaskRecord)
+            .filter_by(conversation_id=uuid.UUID(conversation_id))
+            .one()
+        )
+        row = (
+            db.query(TaskPlanRecord)
+            .filter_by(task_id=task.id, revision=task.current_revision)
+            .one()
+        )
+        attempts = (
+            db.query(TaskStepAttempt).filter_by(task_id=task.id).all()
+        )
+        operation = (
+            db.query(ToolOperation)
+            .filter_by(run_id=task.run_id, status="succeeded")
+            .one()
+        )
+        published = (
+            db.query(Artifact)
+            .filter(
+                Artifact.originating_operation_id == operation.id,
+                Artifact.display_name == "result.json",
+            )
+            .one()
+        )
+        verdict_events = (
+            db.query(Event)
+            .filter(
+                Event.conversation_id == uuid.UUID(conversation_id),
+                Event.run_id == task.run_id,
+                Event.type == "task.verification_recorded",
+            )
+            .all()
+        )
+
+    assert task.status == "completed"
+    assert json.loads(task.verified_steps_json) == ["produce", "consume"]
+    assert len(attempts) == 1
+    assert attempts[0].step_id == "produce" and attempts[0].status == "succeeded"
+    plan = TaskPlanV2.model_validate_json(row.plan_json)
+    assert [step.id for step in plan.steps] == ["produce", "consume"]
+    assert plan.steps[1].capability is None
+    assert plan.steps[1].input_bindings[1].kind == "step_output"
+    assert plan.steps[1].completion_criteria[0].evidence_bindings[0].selector.step_id == "produce"
+
+    with TestSessionLocal() as db:
+        uploaded = db.get(Artifact, uuid.UUID(artifact_id))
+    assert uploaded is not None
+    assert uploaded.sha256 == hashlib.sha256(wages.encode()).hexdigest()
+    published_bytes = (journey.store.root / published.relative_storage_key).read_bytes()
+    assert json.loads(published_bytes) == {"mean": computed_mean}
+
+    # The product-created verdict records: one per step, each naming its own
+    # identity and passing verdict over the published evidence.
+    by_step = {json.loads(event.payload)["step_id"]: event for event in verdict_events}
+    assert sorted(by_step) == ["consume", "produce"]
+    for step_id in ("produce", "consume"):
+        payload = json.loads(by_step[step_id].payload)
+        assert payload["task_id"] == str(task.id)
+        assert payload["step_id"] == step_id
+        assert payload["plan_revision"] == row.revision
+        assert payload["status"] == "passed"
+        assert str(published.id) in payload["evidence_refs"]
     assert journey.live_factory_calls == []

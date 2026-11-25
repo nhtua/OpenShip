@@ -1093,3 +1093,34 @@ and not full_stack and not jetstream'` marks the credential-free subset
   changes neither the decision nor the index.
 - `.pre-commit-config.yaml` unchanged: the tested repair lives inside the
   already-defined `api-tests` entry command; the hook needed no new arguments.
+
+## Fix round 4 addenda (Task 2)
+
+Node-ID transitions recorded by the Task 2 fix round 4 (all node IDs RETAINED
+or newly added; nothing retired):
+
+- `tests/test_v6_native_plan.py` new nodes `test_plan_draft_abstains_on_a_contracted_negation`
+  and `test_plan_draft_binds_an_explicitly_named_key`: the request binding now
+  keeps contractions whole ("don't" is one negation word) and an explicitly
+  named "under key X" is the answer key the operation word never overrides.
+- `tests/test_v6_native_plan.py::test_approval_digest_matches_execution`
+  (rewrite-current): approval, execution and verification digests are observed
+  through their own doors - the minting door, the current-context door and the
+  plan reader - with cross-path digest equality asserted.
+- `tests/test_v6_native_connected.py::test_real_planner_to_verified_end_without_seeded_rows`
+  (rewrite-current): the verdict assertion now reads the product-created
+  `task.verification_recorded` ledger RECORD (identity, verdict, evidence)
+  instead of re-deriving through the verifier door.
+- `tests/test_v6_native_connected.py::test_result_only_step_verifies_from_the_products_own_producer`
+  (new, owner Task 2): the end-to-end result-only pass - draft, publish, product
+  producer execution and verification, then the capability-free step verifies
+  from its declared verified producer input; the scenario script
+  `native-wages-result-only` is static pre-generated response JSON.
+- `tests/test_v6_native_plan_verification.py::test_fix_diff_revision_retains_unaffected_producer_output`
+  (rewrite-current): the producer's verdict and its verified-output ledger
+  entry are product-created (verifier door + verify writer), then retained
+  across an actual revision 2 fix-diff and usable by the dependent step.
+- `tests/test_v6_native_tasks.py::test_replayed_stage_context_answers_with_the_committed_receipt`
+  (rewrite-current): the replay checks now cover the stored REQUEST too - a
+  receipt whose request payload was edited in the ledger (digests untouched)
+  is refused before any reuse.

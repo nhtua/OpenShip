@@ -59,6 +59,18 @@ def _stage_input_digest(
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def _canonical_request(request) -> str:
+    """One canonical rendering of a stage request, for the replay checks."""
+
+    return json.dumps(
+        request.model_dump(mode="json", exclude_none=True),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
 def build_stage_context(
     db,
     *,
@@ -98,10 +110,21 @@ def build_stage_context(
                     "this stage was handed an input receipt the ledger never committed."
                 ),
             )
+        # The stored REQUEST is part of the receipt the next stage is shown,
+        # so it is covered too: the door rebuilds the request this admission
+        # would produce and compares it against the committed one, byte for
+        # byte. A receipt whose request payload was edited in the ledger -
+        # same digests, different prompt - is refused here, never handed on.
+        request = build_session_context(
+            state,
+            execution=runtime.execution,
+            model_config=runtime.model_config,
+        )
         if (
             replayed.catalog.digest != catalog.digest
             or replayed.input_digest != input_digest
             or replayed.model_binding != model_binding
+            or _canonical_request(replayed.request) != _canonical_request(request)
         ):
             raise ProviderError(
                 "invalid_request",
@@ -111,8 +134,9 @@ def build_stage_context(
             )
         # The replay answers with the COMMITTED snapshot itself, not a fresh
         # derivation that happens to agree: the planning stage plans over
-        # exactly the admission the interpretation stage saw, and the digests
-        # above are what license reusing it.
+        # exactly the admission the interpretation stage saw, and the checks
+        # above - catalog, input, model binding AND the stored request - are
+        # what license reusing it.
         return replayed
     request = build_session_context(
         state,

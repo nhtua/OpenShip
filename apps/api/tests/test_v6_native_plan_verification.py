@@ -67,6 +67,7 @@ from src.openship.runs.tasks.v6_contracts import (
     TaskStepV2,
     canonical_plan_bytes,
 )
+from src.openship.runs.tasks.v6_state import record_v6_step_verification
 from src.openship.runs.tasks.v6_verification import verify_step_v6
 from src.openship.sandboxes.profile_schema import catalog_digest
 from src.openship.sandboxes.profiles import runtime_catalog
@@ -187,6 +188,7 @@ def _lane(monkeypatch, tmp_path, *, producer_status="succeeded", upload=True, pr
                 relative_storage_key=f"{upload_id}/content",
                 status="ready",
                 source="upload",
+                originating_run_id=run.id,
             )
             db.add(uploaded)
             db.flush()
@@ -266,7 +268,38 @@ def _lane(monkeypatch, tmp_path, *, producer_status="succeeded", upload=True, pr
                     title="Publish result.json",
                     capability=_python_ref(),
                     output_aliases=("result",),
-                    completion_criteria=(),
+                    input_bindings=(
+                        PlannedInput(
+                            binding_id=uuid.uuid5(session.id, "input:produce:wages"),
+                            kind="artifact",
+                            ref=uploaded.id,
+                        ),
+                    ),
+                    completion_criteria=(
+                        NumericValueCriterion(
+                            criterion_id="mean-wage-produced",
+                            kind="numeric_value",
+                            required=True,
+                            evidence_bindings=(
+                                EvidenceBinding(
+                                    kind="step_output",
+                                    ref=None,
+                                    selector=StepOutputRef(
+                                        step_id="produce", alias="result"
+                                    ),
+                                ),
+                                EvidenceBinding(
+                                    kind="artifact",
+                                    ref=uploaded.id,
+                                    expected_sha256=WAGES_SHA,
+                                ),
+                            ),
+                            csv_operation="mean",
+                            csv_column="wage",
+                            csv_artifact_ref=uploaded.id,
+                            json_path=("mean",),
+                        ),
+                    ),
                 ),
                 TaskStepV2(
                     id="consume",
@@ -719,7 +752,8 @@ def test_fix_diff_revision_retains_unaffected_producer_output(monkeypatch, tmp_p
     attempt is older, but the step it covers is unaffected - and the
     dependent's criterion passes over the retained bytes.
     """
-    lane = _lane(monkeypatch, tmp_path, producer_status="succeeded")
+    lane = _lane(monkeypatch, tmp_path, producer_status="succeeded", producer_verified=False)
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
     first = lane["plan"]
     replacement = TaskPlanV2(
         schema_version=2,
@@ -747,6 +781,44 @@ def test_fix_diff_revision_retains_unaffected_producer_output(monkeypatch, tmp_p
         plan_digest=lane["digest"],
     )
     with TestSessionLocal() as db:
+        # The producer's declared input lands as durable task-input authority
+        # through the maintained binding door - the same pin the dispatch path
+        # makes - so the numeric criterion resolves its CSV from the admitted
+        # bytes, and the producer's verdict is the product's own.
+        from src.openship.artifacts.contracts import ArtifactRef
+        from src.openship.runs.tasks.inputs import bind_task_input
+
+        uploaded_row = db.get(Artifact, uuid.UUID(str(lane["uploaded_id"])))
+        bind_task_input(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            plan_revision=1,
+            step_id="produce",
+            artifact=ArtifactRef(
+                id=uploaded_row.id,
+                sha256=uploaded_row.sha256,
+                size_bytes=uploaded_row.size_bytes,
+                media_type=uploaded_row.media_type,
+            ),
+            purpose="data",
+        )
+        # The producer's verdict is the PRODUCT's: the maintained verifier
+        # door passes over the execution rows the product landed, and the
+        # verify writer lands both the verdict and the durable verified-output
+        # entry for the producer's published alias - no seeded verdict here.
+        producer_report = verify_step_v6(
+            db, claim=lane["claim"], task_id=lane["task_id"], step_id="produce"
+        )
+        assert producer_report.status == "passed"
+        record_v6_step_verification(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            verified_step_ids=("produce",),
+            report=producer_report,
+        )
+        db.commit()
         save_plan(
             db,
             lane["claim"],
@@ -760,6 +832,13 @@ def test_fix_diff_revision_retains_unaffected_producer_output(monkeypatch, tmp_p
         assert "produce" in json.loads(
             task.verified_steps_json
         ), "the unaffected producer's verdict stays current"
+        outputs = json.loads(task.verified_outputs_json or "[]")
+        assert str(lane["published_id"]) in [item["id"] for item in outputs], (
+            "the product's verified-output entry names the published alias"
+        )
+        owner = next(item for item in outputs if item["id"] == str(lane["published_id"]))
+        published_row = db.get(Artifact, uuid.UUID(str(lane["published_id"])))
+        assert owner["sha256"] == published_row.sha256
         report = verify_step_v6(
             db, claim=lane["claim"], task_id=lane["task_id"], step_id="consume"
         )

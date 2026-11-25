@@ -408,6 +408,36 @@ def test_replayed_stage_context_answers_with_the_committed_receipt(
     assert replayed.input_digest == committed.input_digest
     assert replayed.model_binding == committed.model_binding
 
+    # A receipt whose stored REQUEST was edited in the ledger - every digest
+    # left untouched - never reaches the later stage: the replay checks cover
+    # the stored request itself, so a drifted prompt is refused before reuse.
+    with TestSessionLocal() as db:
+        receipt_row = (
+            db.query(SessionStageRecord)
+            .filter(
+                SessionStageRecord.stage_key == refs[0],
+                SessionStageRecord.digest == refs[0],
+            )
+            .one()
+        )
+        import json
+
+        stored = json.loads(receipt_row.result_reference)
+        stored["payload"]["request"]["messages"][0]["content"] = (
+            "Compute the median wage and write result.json"
+        )
+        receipt_row.result_reference = json.dumps(stored)
+        db.commit()
+    with pytest.raises(ProviderError) as drifted, TestSessionLocal() as db:
+        build_stage_context(
+            db,
+            state=state,
+            runtime=runtime,
+            purpose="plan",
+            input_ref=refs[0],
+        )
+    assert drifted.value.code == "invalid_request"
+
     # The drift: the admitted record's durable bytes move. A fresh
     # derivation now names different evidence, so the committed receipt
     # no longer matches this admission - refused, not reused.

@@ -42,6 +42,7 @@ _SCENARIO_SCRIPTS = (
     "interpretation-invalid",
     "interpretation-task",
     "native-wages",
+    "native-wages-result-only",
 )
 
 #: Sentinel: the journey injects its credential-free saver stand-in. Passing

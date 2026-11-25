@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from ...config import settings
 from ..queue import Claim
 from .models import TaskPlanRecord, TaskRecord, TaskRepairCycle, TaskRunBinding
-from .v6_contracts import TaskPlanV2
+from .v6_contracts import TaskPlanV2, VerificationReportV2
 
 
 class TaskCycleError(ValueError):
@@ -74,6 +74,7 @@ def record_v6_step_verification(
     claim: Claim,
     task_id: UUID,
     verified_step_ids: tuple[str, ...],
+    report: VerificationReportV2 | None = None,
 ) -> None:
     """Land the durable v6 verification state for one step verdict.
 
@@ -81,8 +82,14 @@ def record_v6_step_verification(
     step's ``VerificationReportV2`` passed and the completion gate said the
     task may advance. It reuses the existing rows - no new storage - and
     commits only what the passing verdicts support: the step is recorded
-    verified, and the task reaches ``completed`` only once EVERY plan step
-    is verified, never before.
+    verified, its published outputs gain a durable verified-output entry
+    owned by the step (so a later revision can keep citing them while the
+    step stays current), and the verdict itself lands as a durable
+    ``task.verification_recorded`` event naming the report's identity -
+    task, step, plan revision, verdict and evidence - so a later reader
+    reads the RECORD the product created, not a re-derivation. The task
+    reaches ``completed`` only once EVERY plan step is verified, never
+    before.
     """
     task = db.get(TaskRecord, task_id)
     if task is None or task.graph_version != 6:
@@ -111,10 +118,76 @@ def record_v6_step_verification(
     if unknown:
         raise ValueError("verified steps must belong to the current plan")
     task.verified_steps_json = json.dumps(list(verified))
+    if report is not None:
+        _record_verified_outputs(db, task, report)
+        from ...events.service import append_event
+
+        append_event(
+            db,
+            conversation_id=task.conversation_id,
+            run_id=claim.run_id,
+            event_type="task.verification_recorded",
+            payload={
+                "task_id": str(task_id),
+                "run_id": str(claim.run_id),
+                "step_id": report.step_id,
+                "plan_revision": report.plan_revision,
+                "status": report.status,
+                "criterion_ids": [outcome.criterion_id for outcome in report.outcomes],
+                "evidence_refs": [str(item) for item in report.evidence_refs],
+                "task_status": task.status,
+            },
+        )
     if {step.id for step in plan.steps} <= set(verified):
         task.status = "completed"
     task.updated_at = datetime.now(UTC)
     db.commit()
+
+
+def _record_verified_outputs(db: Session, task: TaskRecord, report) -> None:
+    """Give the step's published outputs a durable verified-output entry.
+
+    The entry names the OWNING step so the revision writer can keep the
+    output current exactly while that step (and its ancestors) stay current
+    - the same rule ``_invalidate_revision_verdicts`` applies.
+    """
+    from ...artifacts.models import Artifact
+    from ...execution.models import ToolOperation
+    from ..tasks.models import TaskStepAttempt
+
+    attempt = (
+        db.query(TaskStepAttempt)
+        .filter_by(task_id=task.id, step_id=report.step_id)
+        .order_by(TaskStepAttempt.ordinal.desc())
+        .first()
+    )
+    if attempt is None or attempt.status != "succeeded":
+        return
+    operation = db.get(ToolOperation, attempt.operation_id)
+    if operation is None:
+        return
+    recorded = {
+        str(item["id"])
+        for item in json.loads(task.verified_outputs_json or "[]")
+        if isinstance(item, dict) and item.get("id")
+    }
+    entries = json.loads(task.verified_outputs_json or "[]")
+    if not isinstance(entries, list):
+        entries = []
+    for artifact_id in json.loads(operation.output_artifact_ids or "[]"):
+        row = db.get(Artifact, UUID(str(artifact_id)))
+        if row is None or row.status != "ready" or str(row.id) in recorded:
+            continue
+        entries.append(
+            {
+                "id": str(row.id),
+                "sha256": row.sha256,
+                "size_bytes": row.size_bytes,
+                "media_type": row.media_type,
+            }
+        )
+        recorded.add(str(row.id))
+    task.verified_outputs_json = json.dumps(entries)
 
 
 def bind_task_run(
