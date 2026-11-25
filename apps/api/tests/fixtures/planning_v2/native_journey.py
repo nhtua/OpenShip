@@ -50,10 +50,13 @@ _SCENARIO_SCRIPTS = (
     "native-chart",
     "native-top-five",
     "native-axis",
-    "native-axis-missing",
+    "native-axis-metadata-cite",
+    "native-message-only",
+    "native-uncited-artifact-claim",
     "native-style",
     "native-journey",
     "native-two-pass-stop",
+    "native-eight-step",
 )
 
 #: Sentinel: the journey injects its credential-free saver stand-in. Passing
@@ -97,21 +100,94 @@ class _RecordingScriptTransport(StrictScriptTransport):
 
     async def create(self, **kwargs):
         self._observed_count += 1
-        self.observed_requests.append(tuple(_request_facts(kwargs)["contents"]))
+        facts = _request_facts(kwargs)
+        self.observed_requests.append(tuple(facts["contents"]))
         # The maintained facts bound each content to a prefix; a stage's own
         # instruction is longer than that prefix, so a case that asks what the
         # provider ACTUALLY received - which record's bytes the receipt showed
         # it and which it only named - reads this untruncated copy of the same
         # messages the maintained transport was handed. It is the same read-only
         # observation, bounded only to what the request carried.
-        self.observed_contents.append(
-            tuple(
-                str(item.get("content") or "")
-                for item in kwargs.get("messages") or ()
-                if isinstance(item, dict)
-            )
+        received = tuple(
+            str(item.get("content") or "")
+            for item in kwargs.get("messages") or ()
+            if isinstance(item, dict)
         )
-        return await super().create(**kwargs)
+        self.observed_contents.append(received)
+        from tests.fixtures.planning_v2.model_transport import (
+            _seen_facts,
+            _Stream,
+            error_fixture,
+        )
+
+        super()._record(facts)
+        self._requests += 1
+        self._seen.append(_seen_facts(self._requests, facts))
+        index = self._consumed
+        if index < len(self._responses) and self._responses[index].get("request_keyed"):
+            # A request-keyed run: the canned answer is SELECTED by what the
+            # stage actually received, not by its position. Each candidate
+            # names the markers its answer was written for (with the same
+            # ``@evidence:<i>`` placeholders the answer itself carries, so a
+            # needle names this run's record identity); the first candidate
+            # whose markers are all present in the request answers it. A
+            # request no candidate describes is refused like the maintained
+            # door refuses an unexpected request - never answered from the
+            # tail, and an answer whose markers the stage never carried can
+            # never be the one served.
+            matched = None
+            while index < len(self._responses) and self._responses[index].get("request_keyed"):
+                if self._markers_match(self._responses[index], facts, received):
+                    matched = index
+                    break
+                index += 1
+            if matched is None:
+                raise AssertionError(
+                    "no request-keyed scripted answer matches the markers this "
+                    f"stage's request actually carried (request {self._requests})"
+                )
+            entry = self._responses[matched]
+            self._consumed = matched + 1
+        else:
+            if index >= len(self._responses):
+                raise AssertionError(
+                    "exhausted static script: the request beyond the script's "
+                    f"{len(self._responses)} entries gets no scripted answer "
+                    f"(request {self._requests})"
+                )
+            entry = self._responses[index]
+            self._check_expects(entry, facts)
+            self._consumed += 1
+        answer = entry.get("answer", {})
+        if answer.get("raises") is not None:
+            raise error_fixture("openai", str(answer["raises"]))
+        return _Stream(self._chunks(answer), self)
+
+    def _markers_match(self, entry: dict, facts: dict, received: tuple[str, ...]) -> bool:
+        """Whether every marker a request-keyed answer declares is in the request.
+
+        The needles are the maintained ``expects`` markers, with the journey's
+        own ``@evidence:<i>`` placeholders resolved to the citation tokens this
+        run admitted - so a needle can name WHICH record's markers it keys on,
+        and the fixture never decides what the stage cited, only which canned
+        answer the received markers fit. The needles are matched against the
+        complete contents the transport was handed, not the maintained bounded
+        prefix: a citation surface's markers sit past that prefix.
+        """
+
+        expects = entry.get("expects") or {}
+        for needle in expects.get("contains") or ():
+            resolved = re.sub(
+                r"@evidence:(\d+)",
+                lambda match: self._evidence[int(match.group(1))],
+                str(needle),
+            )
+            if not any(resolved in content for content in received):
+                return False
+        for name in expects.get("tools_include") or ():
+            if name not in facts["tools"]:
+                return False
+        return True
 
     def _chunks(self, answer: dict) -> list:
         from tests.providers.conftest import sdk_chunk
@@ -240,6 +316,7 @@ class NativeJourney:
         *,
         scenario: str = "ordinary-two-turns",
         tools: bool = False,
+        pinned_episode: bool = False,
         profile_limits: dict | None = None,
         session_factory=TestSessionLocal,
         checkpointer=_INJECT_STAND_IN,
@@ -265,6 +342,16 @@ class NativeJourney:
         #: Uploads this journey landed, in order: the client attaches the
         #: uploads it just made to the turn it submits, as the browser does.
         self.uploaded_ids: list[str] = []
+        #: The episode this journey's turns run under. A pinned leg names
+        #: ``scenario="pinned-episode"`` through the admission contract's own
+        #: field on every turn, so the pre-claim door resolves the exact pinned
+        #: ceilings from the submitted scenario - validated against the lane's
+        #: own profile snapshot, refused rather than lowered when it cannot
+        #: admit them. An ordinary leg names nothing and keeps the deployment's
+        #: defaults; a profile that declares caps without naming the scenario
+        #: stays an ordinary episode, because the scenario is what the door
+        #: reads, not the caps.
+        self.pinned_episode = pinned_episode
         if tools:
             # A tool lane declares the installation the maintained chat-tool
             # authority expects: one qualified OpenAI profile with sequential
@@ -387,13 +474,20 @@ class NativeJourney:
         )
         assert response.status_code == 200, f"preference write refused: {response.text}"
 
-    def submit(self, text: str, *, artifact_ids=None) -> dict:
-        """Admit one message through real inbox admission and return its reply."""
+    def submit(self, text: str, *, artifact_ids=None, scenario: str | None = None) -> dict:
+        """Admit one message through real inbox admission and return its reply.
+
+        A pinned leg names its scenario through the admission contract's own
+        field, so the inbox entry carries it exactly as a submission does and
+        the pre-claim admission door resolves the pinned ceilings from it.
+        """
         assert self.conversation_id is not None, "no conversation to submit into"
         payload = {
             "content": text,
             "client_request_id": str(uuid.uuid4()),
         }
+        if scenario is not None:
+            payload["scenario"] = scenario
         if self.tools:
             # The tool lane submits the uploads it just landed, exactly as the
             # browser client does; the ordinary lane keeps its plain shape.
@@ -413,6 +507,22 @@ class NativeJourney:
             "body": response.json() if response.status_code == 202 else None,
         }
 
+    def retune_profile_limits(self, limits: dict) -> None:
+        """Re-declare the installation's profile caps between turns.
+
+        An operator editing the profile is a real installation action: the NEXT
+        admission resolves its run ceilings from what the profile now declares,
+        and the profile pin is re-resolved for that turn. Nothing about the
+        product changes - the same door reads the same declaration.
+        """
+
+        from tests.conftest import configure_profiles, profile_spec
+
+        spec = profile_spec("primary-fixture")
+        spec["capabilities"].update({"tool_calls": True, "parallel_tool_calls": False})
+        spec["limits"] = dict(limits)
+        configure_profiles(self._monkeypatch, [spec], "primary-fixture")
+
     def attach_artifact(self, artifact_id: str) -> int:
         """Note an artifact this conversation already owns as this turn's input.
 
@@ -425,22 +535,25 @@ class NativeJourney:
         self.uploaded_ids.append(str(artifact_id))
         return len(self.uploaded_ids) - 1
 
-    def submit_turn(self, text: str, *, artifact_ids=()) -> str:
+    def submit_turn(self, text: str, *, artifact_ids=(), scenario: str | None = None) -> str:
         """Admit one tool turn through the product's own doors.
 
         Nothing is written past the doors here: the turn goes through the same
         public admission door the browser uses, so the inbox entry, its request
         digest and its ordinal are the ones the maintained admission door
-        computes, and the maintained promotion door queues the command. The
-        ceilings the episode runs under are the ones the lane's own profile
-        declares - the pre-claim snapshot the promotion door pins carries
-        exactly those, which is the shape R10 admits. The account's agent-mode
-        preference is written through its own preference door before the turn
-        is sent, so the frozen mode the admission captures is the one this
-        lane stated.
+        computes, and the maintained promotion door queues the command. A
+        pinned leg names ``scenario="pinned-episode"`` through that same door,
+        so the pre-claim admission resolves the episode's exact pinned ceilings
+        from the submitted scenario - validated against the lane's own profile
+        snapshot, refused rather than lowered when it cannot admit them. The
+        account's agent-mode preference is written through its own preference
+        door before the turn is sent, so the frozen mode the admission captures
+        is the one this lane stated.
         """
 
-        reply = self.submit(text, artifact_ids=list(artifact_ids))
+        if scenario is None and self.pinned_episode:
+            scenario = "pinned-episode"
+        reply = self.submit(text, artifact_ids=list(artifact_ids), scenario=scenario)
         assert reply["status_code"] == 202, (
             f"the admission door refused its own turn: {reply['status_code']}"
         )

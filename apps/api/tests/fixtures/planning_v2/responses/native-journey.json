@@ -84,7 +84,7 @@
   {
     "answer": {
       "parts": [
-        "{\"plan\": {\"goal\": \"Redraw the wage chart with dashed gridlines and compute the mean wage into chart-v2.json under key mean\", \"summary\": \"One python step redraws the admitted chart data in the requested style and writes the new chart document with its mean.\", \"constraints\": [], \"steps\": [{\"id\": \"redraw\", \"title\": \"Redraw the chart with dashed gridlines\", \"capability\": \"python_execute\", \"input_names\": [\"chart-data.csv\"], \"output_aliases\": [\"chart-v2.json\"], \"reviewed_checks\": [{\"criterion_id\": \"mean-wage\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"chart-data.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"mean\", \"json_path\": [\"mean\"], \"output_alias\": \"chart-v2.json\"}]}]}}"
+        "{\"plan\": {\"goal\": \"Redraw the wage chart with dashed gridlines and compute the mean wage into chart-v2.json under key mean\", \"summary\": \"One python step redraws the admitted chart data in the requested style and writes the new chart document with its mean.\", \"constraints\": [], \"steps\": [{\"id\": \"redraw\", \"title\": \"Redraw the chart with dashed gridlines\", \"capability\": \"python_execute\", \"input_names\": [\"chart-data.csv\", \"chart.json\"], \"output_aliases\": [\"chart-v2.json\"], \"reviewed_checks\": [{\"criterion_id\": \"mean-wage\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"chart-data.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"mean\", \"json_path\": [\"mean\"], \"output_alias\": \"chart-v2.json\"}]}]}}"
       ]
     }
   },
@@ -93,9 +93,10 @@
       "tool_call": {
         "name": "python_execute",
         "arguments": {
-          "source": "import csv\nimport json\nimport os\nfrom pathlib import Path\nrows = list(csv.DictReader((Path(os.environ['OPENSHIP_INPUT_DIR']) / 'chart-data.csv').read_text(encoding='utf-8').splitlines()))\nvalues = [int(row['wage']) for row in rows]\nout = Path(os.environ['OPENSHIP_OUTPUT_DIR'])\n(out / 'chart-v2.json').write_text(json.dumps({'mean': sum(values) / len(values), 'style': 'dashed-gridlines', 'x_axis': 'city', 'y_axis': 'wage', 'cities': [row['city'] for row in rows], 'values': values}))\nprint('chart redrawn')\n",
+          "source": "import csv\nimport json\nimport os\nfrom pathlib import Path\nrows = list(csv.DictReader((Path(os.environ['OPENSHIP_INPUT_DIR']) / 'chart-data.csv').read_text(encoding='utf-8').splitlines()))\nchart = json.loads((Path(os.environ['OPENSHIP_INPUT_DIR']) / 'chart.json').read_text(encoding='utf-8'))\nvalues = [int(row['wage']) for row in rows]\nout = Path(os.environ['OPENSHIP_OUTPUT_DIR'])\n(out / 'chart-v2.json').write_text(json.dumps({'mean': sum(values) / len(values), 'style': 'dashed-gridlines', 'x_axis': chart['x_axis'], 'y_axis': chart['y_axis'], 'cities': [row['city'] for row in rows], 'values': values}))\nprint('chart redrawn over both admitted records')\n",
           "input_ids": {
-            "chart-data.csv": "@upload:2"
+            "chart-data.csv": "@upload:2",
+            "chart.json": "@upload:3"
           },
           "output_media": {
             "chart-v2.json": "application/json"

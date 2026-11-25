@@ -321,25 +321,27 @@ def build_conversation_graph(
         )
         # A runtime over a durable session is shown the same admitted receipt
         # the reasoning stages share: one catalog, one citation surface, one
-        # committed stage input before the stage pays. Reading the receipt and
-        # reading the evidence bytes it marks inspected happen OUTSIDE the
-        # transaction that owns the ledger row - the store's file I/O never
-        # spans a database transaction - and the receipt is then committed in a
-        # short transaction of its own, whose identity digests were computed
-        # over exactly the records that read just verified.
-        stage_db = session_factory()
+        # committed stage input before the stage pays. The receipt read and the
+        # evidence-byte read happen over their own read-only session, closed
+        # before any ledger transaction opens - the store's file I/O never runs
+        # inside a transaction that owns a row. The receipt is then committed
+        # in a short transaction of its own that RE-CHECKS the session and run
+        # identities the read was taken over before it writes: a receipt for a
+        # session or run that changed while the bytes were being read is refused
+        # instead of committed over stale identities.
+        read_db = session_factory()
         answer_catalog: EvidenceCatalog | None = None
-        if stage_db is not None:
-            with stage_db as db:
+        if read_db is not None:
+            try:
                 stage_context = build_stage_context(
-                    db,
+                    read_db,
                     state=conversation_state,
                     runtime=runtime,
                     purpose="answer",
                 )
                 try:
                     excerpts = read_inspected_evidence(
-                        db,
+                        read_db,
                         stage_context.catalog,
                         max_bytes_per_ref=512,
                         max_refs=8,
@@ -352,6 +354,10 @@ def build_conversation_graph(
                             "identity its receipt named."
                         ),
                     ) from invalid
+            finally:
+                # The read transaction closes here, before the receipt commit
+                # opens its own: no ownership transaction spans the byte read.
+                read_db.close()
             answer_catalog = stage_context.catalog
             input_key = StageKey(
                 session_id=runtime.execution.session_id,
@@ -365,7 +371,26 @@ def build_conversation_graph(
                 evidence_digest=stage_context.evidence_digest,
                 model_binding=stage_context.model_binding,
             )
+            from .models import Run
+            from .sessions.models import ConversationSession
+
             with session_factory() as db:
+                session_row = db.get(ConversationSession, runtime.execution.session_id)
+                run_row = db.get(Run, runtime.run_id)
+                if (
+                    session_row is None
+                    or session_row.epoch != runtime.execution.session_epoch
+                    or session_row.graph_version != 6
+                    or run_row is None
+                    or run_row.graph_version != 6
+                ):
+                    raise ProviderError(
+                        "invalid_request",
+                        safe_message=(
+                            "the session or run this receipt names is no longer the "
+                            "admission the evidence was read over."
+                        ),
+                    )
                 commit_stage_input(db, key=input_key, context=stage_context)
                 db.commit()
             citations = render_stage_prompt(
@@ -440,13 +465,14 @@ def build_conversation_graph(
         finish_reason = result["finish_reason"]
         usage = result["usage"]
         if answer_catalog is not None:
-            # The answer is only as honest as the receipt it was shown: every
-            # citation token it names must resolve in that catalog, and a turn
-            # over admitted artifact evidence must name the record it answered
-            # from - an answer that names nothing is not backed by the evidence
-            # this turn was shown, so the stage refuses instead of publishing a
-            # guess. A record the receipt marked ``metadata`` or ``missing`` is
-            # still citable: naming it is how the stage reports the gap.
+            # The answer is only as honest as the receipt it was shown, and
+            # only about what it actually cites: every citation token it names
+            # must resolve in that catalog, and a claim it presents as backed
+            # by an admitted artifact must rest on a record the receipt marked
+            # inspected - naming a record whose bytes this turn never read as
+            # proof is refused, and the honest shape abstains instead. An
+            # answer that cites nothing is a message-only answer: the turn
+            # carries no artifact-backed claim, so it publishes as it stands.
             try:
                 cited = require_citations(answer_catalog, cited_tokens(text))
             except EvidenceReferenceError as invalid:
@@ -456,16 +482,35 @@ def build_conversation_graph(
                         "The answer cited a record this turn's admission never landed."
                     ),
                 ) from invalid
-            if any(ref.kind == "artifact" for ref in answer_catalog.refs) and not any(
-                ref.kind == "artifact" for ref in cited
-            ):
-                raise ProviderError(
-                    "invalid_response",
-                    safe_message=(
-                        "The answer named no admitted record, so nothing it says "
-                        "is backed by the evidence this turn was shown."
-                    ),
-                )
+            for ref in cited:
+                if ref.kind == "artifact" and ref.availability != "inspected":
+                    raise ProviderError(
+                        "invalid_response",
+                        safe_message=(
+                            "The answer rested a claim on a record whose bytes this "
+                            "turn never read, so the claim is not evidence-backed."
+                        ),
+                    )
+            if not cited:
+                # An answer that names an admitted record by the name its own
+                # receipt carries, and cites nothing, presents what only that
+                # record's bytes could show as its own: the claim is refused
+                # rather than published unattributed. An answer that names no
+                # record at all is a message-only answer about the conversation
+                # itself, and publishes as it stands.
+                for ref in answer_catalog.refs:
+                    if (
+                        ref.kind == "artifact"
+                        and ref.display_name
+                        and ref.display_name in text
+                    ):
+                        raise ProviderError(
+                            "invalid_response",
+                            safe_message=(
+                                "The answer named an admitted record without citing "
+                                "it, so its claim about that record is unattributed."
+                            ),
+                        )
         return {
             "assistant_response": text,
             "finish_reason": finish_reason,

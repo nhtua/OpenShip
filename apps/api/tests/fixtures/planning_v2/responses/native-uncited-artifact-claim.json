@@ -66,7 +66,7 @@
     },
     "answer": {
       "parts": [
-        "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The turn asks what an earlier chart shows, but its bytes are no longer readable.\", \"evidence_refs\": [], \"missing_information\": [\"the chart artifact's stored bytes\"], \"failure\": \"known\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+        "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The turn asks what an earlier chart shows: an answer over retained evidence, not new work.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
       ],
       "finish_reason": "stop",
       "usage": [
@@ -84,13 +84,13 @@
     },
     "answer": {
       "parts": [
-        "The chart is still admitted as this conversation's record, but its stored bytes are unavailable, so nothing here proves what its X axis says: the axis is reported missing rather than read. @evidence:0"
+        "The chart.json document shows the X axis is the city, read from the admitted chart record."
       ],
       "finish_reason": "stop",
       "usage": [
         600,
-        50,
-        650
+        40,
+        640
       ]
     }
   }

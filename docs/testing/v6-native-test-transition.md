@@ -1231,3 +1231,56 @@ attempt, operation, verdict or summary row as fixture success.
   expectation from the stored CSV; the stage/tamper/shared-history/composed
   claims (identical admitted receipt, tampered staged bytes refused, one
   catalog identity, composed worker end-to-end) are unchanged.
+
+## Task 3 fix round 2 (review 9b0a2b0)
+
+The same rules apply: every entry below keeps the case's original safety claim
+and only re-pins it onto the current product shape. Nothing was weakened,
+xfailed, deselected or deleted; no connected case composes a task, plan,
+attempt, operation, verdict or summary row as fixture success.
+
+- `tests/fixtures/planning_v2/native_journey.py` - `submit`/`submit_turn`
+  (fixture rewrite, current-door): a pinned leg now names `scenario="pinned-episode"`
+  through the admission contract's own field, so the pre-claim door resolves the
+  pinned ceilings from the submitted scenario instead of the lane leaning on its
+  profile caps. `retune_profile_limits` re-declares the installation's profile
+  between turns - the operator action the next admission reads - so one lane can
+  run an episode under one budget and the next turn under another.
+- `tests/fixtures/planning_v2/native_journey.py` - `_RecordingScriptTransport`
+  (fixture rewrite, request-keyed selection): a script entry may mark itself
+  `request_keyed`; such entries are SELECTED by the markers the stage's request
+  actually carried (the maintained `expects` needles, with the journey's own
+  `@evidence:<i>` placeholders resolved to this run's citation tokens), and a
+  request no candidate describes is refused like the maintained door refuses an
+  unexpected request. Position never decides which canned answer fits.
+- `tests/fixtures/planning_v2/responses/native-axis.json` (fixture rewrite): the
+  axis answer pair is request-keyed - one answer written for an inspected
+  projection, one abstain answer written for unreadable bytes - so the same
+  script serves both legs and the leg's own request selects which fits.
+- `tests/fixtures/planning_v2/responses/native-axis-metadata-cite.json`,
+  `native-message-only.json`, `native-uncited-artifact-claim.json`,
+  `native-eight-step.json` (new scenario scripts):
+  canned answers for the new doors; each is pre-generated JSON, no live traffic.
+- `tests/fixtures/planning_v2/responses/native-journey.json` (fixture rewrite):
+  the style leg's step consumes BOTH records the earlier legs published - the
+  chart data CSV and the chart document - so the redraw's axes come from the
+  chart document and its values from the stored CSV.
+- `tests/test_v6_native_followups.py::test_chart_task_reaches_verified_end_after_real_execution`
+  (rewrite-current): the leg now names the pinned-episode scenario through the
+  public admission door and asserts the admitted snapshot carries exactly the
+  pinned ceilings (8/16/16/16/48000) - non-default-episode evidence, with no
+  post-admission `Run` widening.
+- `tests/test_v6_native_followups.py::test_axis_answer_uses_inspected_evidence_without_plan`
+  and `test_missing_axis_evidence_is_read_or_reported_missing` (rewrite-current):
+  both legs run the SAME request-keyed script; each asserts which canned answer
+  the received markers fit, and the missing leg's honest answer now cites
+  nothing at all.
+- `tests/test_v6_native_followups.py::test_metadata_only_citation_refuses_unreadable_backing`,
+  `test_message_only_answer_publishes_without_citation`,
+  `test_uncited_artifact_claim_refuses_unattributed_answer`,
+  `test_answer_instruction_alone_crosses_the_context_door`,
+  `test_default_episode_ceiling_refuses_next_dispatch_at_the_door` (new, owner
+  Task 3): the citation rule's four shapes (inspected citation answers, metadata
+  citation refuses, message-only answer publishes, unattributed artifact claim
+  refuses), the size door's instruction-only crossing, and the default episode's
+  accounting door refusing the next dispatch charge.

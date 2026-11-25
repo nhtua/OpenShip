@@ -77,9 +77,10 @@
     }
   },
   {
+    "request_keyed": true,
     "expects": {
       "contains": [
-        "Stage: answer from the admitted evidence."
+        "@evidence:0 [inspected] bytes read:"
       ]
     },
     "answer": {
@@ -91,6 +92,25 @@
         600,
         40,
         640
+      ]
+    }
+  },
+  {
+    "request_keyed": true,
+    "expects": {
+      "contains": [
+        "@evidence:0 [metadata]"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "The chart is still admitted as this conversation's record, but its stored bytes are unavailable, so nothing here proves what its X axis says: the axis is reported missing rather than read."
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        600,
+        50,
+        650
       ]
     }
   }

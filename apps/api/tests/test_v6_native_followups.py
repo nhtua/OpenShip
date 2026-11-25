@@ -30,9 +30,21 @@ from src.openship.artifacts.models import Artifact
 from src.openship.chat.models import Message
 from src.openship.execution.models import ToolOperation
 from src.openship.runs.models import Run
-from src.openship.runs.sessions.evidence import build_stage_catalog
+from src.openship.runs.sessions.evidence import (
+    build_stage_catalog,
+    cited_tokens,
+)
+from src.openship.runs.sessions.models import SessionStageRecord
+from src.openship.runs.tasks.allowances import (
+    WorkCharge,
+    allowance_snapshot,
+    evaluate_allowance,
+)
 from src.openship.runs.tasks.models import TaskRecord, TaskStepAttempt
-from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+from src.openship.runs.tasks.v6_contracts import (
+    ConversationEpisodeLimits,
+    ExecutionConfigV6,
+)
 from tests.conftest import TestSessionLocal
 from tests.fixtures.planning_v2.native_journey import NativeJourney
 
@@ -64,14 +76,25 @@ AXIS_REQUEST = "What does the X axis of the chart represent?"
 TWO_PASS_REQUEST = "Compute the mean wage and write result.json under key mean"
 
 
-def _lane(monkeypatch, client, authorized_client, tmp_path, scenario, *, pinned=True):
+def _lane(
+    monkeypatch,
+    client,
+    authorized_client,
+    tmp_path,
+    scenario,
+    *,
+    pinned=True,
+    profile_limits: dict | None = None,
+):
     """One native journey, its profile declaring the ceilings a pinned leg needs.
 
     The account's agent-mode preference is written through its own preference
     door before any turn is sent: the inbox freezes the account's current
     preference into the admitted snapshot, so the lane states its own mode the
     way the browser's preference dialog does rather than smuggling a mode past
-    admission.
+    admission. A pinned leg declares the pinned ceilings the way an operator
+    declares caps, so the pre-claim snapshot the promotion door pins carries
+    exactly those - the shape R10 admits.
     """
 
     journey = NativeJourney(
@@ -81,7 +104,8 @@ def _lane(monkeypatch, client, authorized_client, tmp_path, scenario, *, pinned=
         tmp_path,
         scenario=scenario,
         tools=True,
-        profile_limits=PINNED_PROFILE_LIMITS if pinned else None,
+        pinned_episode=pinned,
+        profile_limits=PINNED_PROFILE_LIMITS if pinned else profile_limits,
     )
     journey.set_agent_mode("auto")
     return journey
@@ -197,7 +221,11 @@ def test_chart_task_reaches_verified_end_after_real_execution(
     """G1: the real worker plans, executes and verifies the chart to its own END.
 
     No task, plan, attempt or verdict row is seeded: the product writes them and
-    the stored plan is the canonical document the verifier reads back.
+    the stored plan is the canonical document the verifier reads back. This leg
+    is NON-DEFAULT-EPISODE evidence: the turn names ``scenario="pinned-episode"``
+    through the public admission door, so the pre-claim resolution carries the
+    exact pinned ceilings the lane's own profile snapshot admits - asserted here,
+    with no post-admission ``Run`` widening anywhere.
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-chart")
@@ -220,11 +248,23 @@ def test_chart_task_reaches_verified_end_after_real_execution(
             )
             .one()
         )
+        run = db.get(Run, task.run_id)
     assert task.status == "completed"
     assert json.loads(task.verified_steps_json) == ["chart"]
     assert attempt.step_id == "chart" and attempt.status == "succeeded"
     assert str(attempt.operation_id) == str(operation.id)
     assert uploaded.sha256 == hashlib.sha256(WAGES.encode()).hexdigest()
+
+    # The pinned scenario's ceilings, read back from the admitted snapshot:
+    # exactly the pinned values, admitted pre-claim through the real door.
+    admitted = ExecutionConfigV6.model_validate_json(run.execution_configuration)
+    assert admitted.episode_limits == ConversationEpisodeLimits(
+        max_plan_steps=8,
+        max_tool_calls=16,
+        max_model_turns=16,
+        max_generation_attempts=16,
+        max_output_tokens=48_000,
+    ), "the pinned-episode scenario admitted its exact ceilings pre-claim"
 
     # The chart data the step published is the CSV's own rows, restated: the
     # bytes are read back from the store, not trusted from a script.
@@ -397,7 +437,10 @@ def test_axis_answer_uses_inspected_evidence_without_plan(
     and the turn creates no task and dispatches no tool. The answer stage is
     SHOWN the bytes it may cite - the request it actually paid carries the
     bounded projection - and every citation token it names resolves in the
-    receipt it was shown.
+    receipt it was shown. The canned answer is SELECTED by what the stage
+    received: the same script also carries the abstain answer written for
+    unreadable bytes, and this leg's request proves the inspected one is the
+    answer that fits.
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-axis")
@@ -458,10 +501,14 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
 
     The chart's stored object loses its bytes after the chart task published it
     (the store is this lane's own external edge), so the receipt labels the
-    record ``metadata`` and the answer says the axis was not read.
+    record ``metadata`` and the answer says the axis was not read. The script
+    is the SAME one the inspected leg ran: its request-keyed pair carries the
+    inspected answer and the abstain answer, and the leg's own request - which
+    named the record without projecting it - selects the abstain one. The
+    honest shape cites nothing, so it publishes.
     """
 
-    journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-axis-missing")
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-axis")
     leg = _chart_leg(journey, WAGES)
     conversation_id = UUID(leg["conversation_id"])
     chart = leg["chart"]
@@ -499,7 +546,7 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
         catalog = build_stage_catalog(
             db, session_id=run.session_id, run_id=run.id, execution=execution
         )
-    assert token in answer.content, "the answer names the record whose gap it reports"
+    assert token not in answer.content, "the honest abstain cites no record at all"
     admitted = catalog.require(token)
     assert admitted.availability == "metadata"
     with pytest.raises(ValueError):
@@ -513,6 +560,267 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
     assert f"{token} [metadata]" in served
     assert f"{token} [inspected]" not in served
     assert f"{token} bytes read:" not in served
+    assert journey.live_factory_calls == []
+
+
+def test_metadata_only_citation_refuses_unreadable_backing(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """A claim resting on a record whose bytes were never read is refused.
+
+    Same unreadable chart, but this script's answer rests its axis claim on the
+    record and cites it: the receipt marked that record ``metadata``, so the
+    citation names bytes this turn never read. The stage refuses its own answer
+    - no assistant message lands, the admitted turn and the session stay as
+    they are, and the run ends short of completed.
+    """
+
+    journey = _lane(
+        monkeypatch, client, authorized_client, tmp_path, "native-axis-metadata-cite"
+    )
+    leg = _chart_leg(journey, WAGES)
+    conversation_id = UUID(leg["conversation_id"])
+    chart = leg["chart"]
+    token = f"artifact:{chart.id}:{chart.sha256}"
+    journey.evidence_tokens.append(token)
+
+    (journey.store.root / chart.relative_storage_key).unlink(missing_ok=True)
+
+    with TestSessionLocal() as db:
+        before = db.query(TaskRecord).filter_by(conversation_id=conversation_id).count()
+    run_id = journey.submit_turn(AXIS_REQUEST)
+    assert journey.drain() == [True]
+    with TestSessionLocal() as db:
+        assert (
+            db.query(TaskRecord).filter_by(conversation_id=conversation_id).count()
+            == before
+        ), "the refused answer turn created no task"
+        assert (
+            db.query(ToolOperation).filter_by(conversation_id=conversation_id).count()
+            == 1
+        ), "the refused answer turn dispatched no tool"
+        answers = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "assistant",
+                Message.run_id == UUID(run_id),
+            )
+            .all()
+        )
+        run = db.get(Run, UUID(run_id))
+        admitted_turn = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "user",
+                Message.run_id == UUID(run_id),
+            )
+            .one()
+        )
+    assert answers == [], "the refused answer was never published"
+    assert run.status not in ("completed", "queued")
+    assert admitted_turn.content == AXIS_REQUEST, "the admitted turn stays as it was"
+
+    # What the provider received is why the answer was refused: the request
+    # named the record and carried no projection of its bytes.
+    served = "\n".join(item for item in journey.transport.observed_contents[-1] if item)
+    assert f"{token} [metadata]" in served
+    assert f"{token} [inspected]" not in served
+    assert journey.live_factory_calls == []
+
+
+def test_message_only_answer_publishes_without_citation(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """A turn about the conversation itself answers with no citation, unpunished.
+
+    The conversation bears artifacts, so the old blanket rule refused any
+    answer that named none; this one is honest about what it answered from -
+    the admitted messages - and publishes.
+    """
+
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-message-only")
+    leg = _chart_leg(journey, WAGES)
+    conversation_id = UUID(leg["conversation_id"])
+    run_id = journey.submit_turn(AXIS_REQUEST)
+    assert journey.drain() == [True]
+    with TestSessionLocal() as db:
+        answer = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "assistant",
+                Message.run_id == UUID(run_id),
+            )
+            .one()
+        )
+        artifacts = (
+            db.query(Artifact)
+            .filter(
+                Artifact.conversation_id == conversation_id,
+                Artifact.originating_operation_id.is_(None),
+            )
+            .all()
+        )
+    assert artifacts, "the conversation this answer belongs to bears artifacts"
+    assert not cited_tokens(answer.content), "the answer cites no admitted record"
+    assert "chart" in answer.content
+    assert journey.live_factory_calls == []
+
+
+def test_uncited_artifact_claim_refuses_unattributed_answer(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """An answer that names an admitted record but cites nothing is refused.
+
+    Same unreadable-bytes conversation and same doors as the metadata leg, but
+    this script's answer states its claim about the chart document without any
+    citation: the claim is presented as backed by a record this turn was shown
+    and never attributed, so the stage refuses it instead of publishing.
+    """
+
+    journey = _lane(
+        monkeypatch, client, authorized_client, tmp_path, "native-uncited-artifact-claim"
+    )
+    leg = _chart_leg(journey, WAGES)
+    conversation_id = UUID(leg["conversation_id"])
+    run_id = journey.submit_turn(AXIS_REQUEST)
+    assert journey.drain() == [True]
+    with TestSessionLocal() as db:
+        answers = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "assistant",
+                Message.run_id == UUID(run_id),
+            )
+            .all()
+        )
+        run = db.get(Run, UUID(run_id))
+    assert answers == [], "the unattributed claim was never published"
+    assert run.status not in ("completed", "queued")
+    assert journey.live_factory_calls == []
+
+
+def test_answer_instruction_alone_crosses_the_context_door(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """The stage's own instruction is what crosses the limit, not the history.
+
+    The chart episode runs under the deployment's own budget; the operator then
+    re-declares the profile with a context budget this conversation's history
+    and the interpret stage's question both fit under. The answer stage's own
+    instruction - the citation surface over the records the chart episode
+    PUBLISHED - is what crosses: its base door passes (its input receipt lands
+    in the stage ledger), the re-check on the assembled request refuses, and no
+    provider object is ever built or called. The admitted turn and the session
+    stay exactly as they were.
+    """
+
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-message-only")
+    leg = _chart_leg(journey, WAGES)
+    conversation_id = UUID(leg["conversation_id"])
+
+    with TestSessionLocal() as db:
+        chart_task = (
+            db.query(TaskRecord).filter_by(conversation_id=conversation_id).one()
+        )
+        session_id = db.get(Run, chart_task.run_id).session_id
+        receipts_before = (
+            db.query(SessionStageRecord).filter_by(session_id=session_id).count()
+        )
+
+    journey.retune_profile_limits({"max_context_bytes": 1_800})
+    run_id = journey.submit_turn(AXIS_REQUEST)
+    assert journey.drain() == [True]
+
+    with TestSessionLocal() as db:
+        answers = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "assistant",
+                Message.run_id == UUID(run_id),
+            )
+            .all()
+        )
+        turn = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "user",
+                Message.run_id == UUID(run_id),
+            )
+            .one()
+        )
+        receipts = (
+            db.query(SessionStageRecord).filter_by(session_id=session_id).count()
+        )
+        run = db.get(Run, UUID(run_id))
+    assert answers == [], "the request was never sent"
+    assert turn.content == AXIS_REQUEST, "the admitted turn stays as it was"
+    assert run.status not in ("completed", "queued")
+    assert receipts == receipts_before + 3, (
+        "the interpret stage's input and result landed, and so did the answer "
+        "stage's own input receipt - its base door passed - but no answer result"
+    )
+    assert journey.transport.script_consumed == 4, "the answer stage never paid a call"
+    assert journey.live_factory_calls == []
+
+
+def test_default_episode_ceiling_refuses_next_dispatch_at_the_door(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """Untouched defaults: the accounting door refuses the dispatch it wants next.
+
+    The plan the lane's model answers with draws the work in eight steps - the
+    default episode's whole step ceiling, admitted as legal. Every step runs and
+    verifies, so nothing here is a repair and nothing is a retry: the ledger's
+    episode accounting now sits exactly at the ceiling, and the same door that
+    admits every dispatch (:func:`evaluate_allowance`, the one ``reserve_task_work``
+    and the repair routing share) refuses the next step's charge on the episode
+    dimension. The ninth model turn is never paid and its scripted answer is
+    never consumed.
+    """
+
+    journey = _lane(
+        monkeypatch, client, authorized_client, tmp_path, "native-eight-step", pinned=False
+    )
+    journey.enable_sandbox()
+    journey.create_conversation(title="Default episode ceiling")
+    uploaded = journey.upload_csv("wages.csv", WAGES)
+    assert journey.submit_turn(TWO_PASS_REQUEST, artifact_ids=[uploaded])
+    assert journey.drain() == [True]
+
+    with TestSessionLocal() as db:
+        task = (
+            db.query(TaskRecord).filter_by(conversation_id=UUID(journey.conversation_id)).one()
+        )
+        attempts = (
+            db.query(TaskStepAttempt)
+            .filter_by(task_id=task.id, run_id=task.run_id)
+            .all()
+        )
+        commands = len(journey.sandbox_provider.commands)
+        run = db.get(Run, task.run_id)
+        snapshot = allowance_snapshot(db, task_id=task.id, run=run)
+    next_step = evaluate_allowance(
+        snapshot,
+        WorkCharge(steps=1, model_turns=1, generation_attempts=1),
+    )
+    assert task.status == "completed"
+    assert len(attempts) == 8
+    assert {row.step_id for row in attempts} == {f"step-{n}" for n in range(1, 9)}
+    assert all(row.status == "succeeded" and row.ordinal == 1 for row in attempts), (
+        "one attempt per step: no repair stands in for the stop"
+    )
+    assert commands == 8, "every step ran once, and no ninth step ran"
+    assert snapshot.episode_limits["steps"] == 8 == snapshot.episode_used["steps"]
+    assert not next_step.allowed
+    assert next_step.blocker == "episode" and next_step.dimension == "steps"
+    assert journey.transport.script_consumed == 10, "the ninth step's answer was never consumed"
+    assert journey.transport.requests == 10
     assert journey.live_factory_calls == []
 
 

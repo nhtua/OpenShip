@@ -398,16 +398,32 @@ def render_stage_prompt(
     claim it read bytes the receipt says it only named. When the caller hands
     over the bounded projection this door read (see :func:`read_inspected_evidence`),
     the record's line carries the actual bytes: the answer is shown the evidence
-    it may cite, not only the identity of evidence it may cite.
+    it may cite, not only the identity of evidence it may cite. A record the
+    projection window never reached stays named as ``metadata`` even when the
+    receipt inspected it, and an excerpt cut at the projection bound says
+    ``[truncated]`` - the markers describe what the provider was actually given,
+    never what a wider read could have shown.
     """
 
     tokens: list[str] = [ref.token for ref in catalog.refs]
     lines: list[str] = []
     for ref in catalog.refs:
-        line = f"{ref.token} [{ref.availability}]"
         data = (excerpts or {}).get(ref.token)
-        if data:
-            line = f"{line} bytes read: {data.decode('utf-8', errors='replace')}"
+        if data is None:
+            # A record the projection never carried is named, not read: past
+            # the projection window an inspected identity still renders as
+            # metadata, so the prompt never claims bytes the provider was not
+            # actually given.
+            availability = (
+                "metadata"
+                if excerpts is not None and ref.availability == "inspected"
+                else ref.availability
+            )
+            line = f"{ref.token} [{availability}]"
+        else:
+            line = f"{ref.token} [inspected] bytes read: {data.decode('utf-8', errors='replace')}"
+            if ref.size_bytes is not None and len(data) < ref.size_bytes:
+                line += " [truncated]"
         lines.append(line)
     surface = "\n".join(
         (
