@@ -1,0 +1,49 @@
+[
+  {
+    "request_keyed": true,
+    "expects": {
+      "contains": [
+        "Generate one Python 3 source file",
+        "report.txt"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "import csv\nimport os\n\nwith open(os.path.join(os.environ[\"OPENSHIP_INPUT_DIR\"], \"wages.csv\")) as handle:\n    rows = list(csv.DictReader(handle))\nmean = sum(float(row[\"wage\"]) for row in rows) / len(rows)\nwith open(os.path.join(os.environ[\"OPENSHIP_OUTPUT_DIR\"], \"report.txt\"), \"w\") as handle:\n    handle.write(f\"mean wage: {mean}\\n\")\n"
+      ],
+      "finish_reason": "stop",
+      "usage": [640, 90, 730]
+    }
+  },
+  {
+    "request_keyed": true,
+    "expects": {
+      "contains": [
+        "Stage: interpret the admitted conversation turn",
+        "Summarize what you just produced"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The turn asks about the result this conversation already produced.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+      ],
+      "finish_reason": "stop",
+      "usage": [300, 40, 340]
+    }
+  },
+  {
+    "request_keyed": true,
+    "expects": {
+      "contains": [
+        "Summarize what you just produced"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "The sandbox analysis produced its report in this conversation."
+      ],
+      "finish_reason": "stop",
+      "usage": [120, 20, 140]
+    }
+  }
+]

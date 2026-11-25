@@ -1,0 +1,58 @@
+[
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    50,
+    370
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: draft_plan."
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"plan\": {\"goal\": \"List the AWS read operations available for this connector\", \"summary\": \"One AWS catalog discovery step over the connector double.\", \"constraints\": [], \"steps\": [{\"id\": \"catalog\", \"title\": \"List the AWS read operations\", \"capability\": \"aws_read_catalog\"}]}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    410,
+    120,
+    530
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "tools_include": [
+    "aws_read_catalog"
+   ]
+  },
+  "answer": {
+   "tool_call": {
+    "name": "aws_read_catalog",
+    "arguments": {
+     "service": "s3",
+     "limit": 5
+    }
+   },
+   "finish_reason": "tool_calls"
+  }
+ }
+]

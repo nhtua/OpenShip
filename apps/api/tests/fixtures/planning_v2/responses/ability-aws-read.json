@@ -1,0 +1,59 @@
+[
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    50,
+    370
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: draft_plan."
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"plan\": {\"goal\": \"Count the request entries and write aws-read-observation.json under key request_count\", \"summary\": \"One AWS read publishes its observation; the request tally is checked over the stored CSV.\", \"constraints\": [], \"steps\": [{\"id\": \"read\", \"title\": \"Read the AWS page\", \"capability\": \"aws_read\", \"input_names\": [\"aws-requests.csv\"], \"output_aliases\": [\"aws-read-observation.json\"], \"reviewed_checks\": [{\"criterion_id\": \"request-tally\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"aws-requests.csv\", \"csv_column\": \"request\", \"csv_operation\": \"count\", \"json_path\": [\"request_count\"], \"output_alias\": \"aws-read-observation.json\"}]}]}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    410,
+    120,
+    530
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "tools_include": [
+    "aws_read"
+   ]
+  },
+  "answer": {
+   "tool_call": {
+    "name": "aws_read",
+    "arguments": {
+     "connector_id": "@connector:0",
+     "service": "s3",
+     "operation": "list_buckets"
+    }
+   },
+   "finish_reason": "tool_calls"
+  }
+ }
+]

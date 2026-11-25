@@ -1487,3 +1487,22 @@ revalidation stay intact; no artifact byte is read while any session is open.
   the session and assert availability on the STAMPED receipt; the beyond-window
   claims now state the honest shape - a readable record the window never
   reached is named, never stamped, and the projection rule refuses the claim.
+
+## Task 4 (route every model-selectable ability through one plan path)
+
+- `tests/test_v6_native_abilities.py` (new, owner Task 4): the 35-node ability
+  matrix - 8 plan-selection params, 8 gateway-dispatch params, the citability
+  node, 8 declared-result-kind params, the unadmitted and operator plan-time
+  refusals, the no-direct-handler witness, and the 7 operator/manual door nodes.
+  No maintained node ID was rewritten or retired by Task 4.
+- `tests/fixtures/planning_v2/native_journey.py` (fixture extension, owner Task 4):
+  adds the manual tool door (`manual_tool_run`, `drain_tool_runs`), the
+  maintained session import door under a live claim (`pending_imports`,
+  `imported_outcomes`, `import_refusals`), connector seeding and the
+  `manual-sandbox` scenario script. Existing scenario scripts and drains stay
+  byte-identical in behavior for the maintained lanes.
+- `tests/fixtures/planning_v2/ability_transports.py` and the
+  `responses/ability-*.json` / `responses/manual-sandbox.json` scripts (new,
+  owner Task 4): external-transport doubles only (search/download HTTP, the
+  AWS role exchange and SDK client, sandbox process); admission, the graph,
+  plan validation, gateway dispatch, publication and verification stay real.

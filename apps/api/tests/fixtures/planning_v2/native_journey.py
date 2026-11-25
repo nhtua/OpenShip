@@ -60,6 +60,16 @@ _SCENARIO_SCRIPTS = (
     "native-journey",
     "native-two-pass-stop",
     "native-eight-step",
+    "ability-brave",
+    "ability-tavily",
+    "ability-workspace-list",
+    "ability-workspace-read",
+    "ability-download",
+    "ability-aws-catalog",
+    "ability-aws-read",
+    "ability-refusal-unadmitted",
+    "ability-refusal-operator",
+    "manual-sandbox",
 )
 
 #: Sentinel: the journey injects its credential-free saver stand-in. Passing
@@ -83,11 +93,15 @@ class _RecordingScriptTransport(StrictScriptTransport):
     this subclass only replays what the pre-generated answer already says.
     """
 
-    def __init__(self, *args, uploads=None, evidence=None, **kwargs):
+    def __init__(self, *args, uploads=None, evidence=None, connectors=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.observed_requests: list[tuple[str, ...]] = []
         self.observed_contents: list[tuple[str, ...]] = []
         self._observed_count = 0
+        #: Connectors this journey's submissions selected, in order: a canned
+        #: tool call names one by ``@connector:<i>`` and the real model would
+        #: have echoed the connector id the submission pinned.
+        self._connectors = connectors if connectors is not None else []
         #: Citation tokens this journey's earlier turns admitted, by reference:
         #: a canned answer names one by ``@evidence:<i>`` and the real model
         #: would have echoed the token the stage's own prompt carried. The
@@ -218,26 +232,33 @@ class _RecordingScriptTransport(StrictScriptTransport):
         return chunks
 
     def _resolve_uploads(self, arguments: dict) -> dict:
-        """Replay the canned answer with this run's upload identities.
+        """Replay the canned answer with this run's upload/connector identities.
 
-        A canned tool call names an input by ``@upload:<i>``; the real model
-        would have echoed the artifact id the browser just uploaded, so the
-        transport substitutes that identity here. It reads only the journey's
-        own uploads - it never decides which input a step takes.
+        A canned tool call names an input by ``@upload:<i>`` and a connector
+        by ``@connector:<i>``; the real model would have echoed the artifact
+        id the browser just uploaded or the connector id the submission
+        selected, so the transport substitutes that identity here. It reads
+        only the journey's own uploads and connectors - it never decides
+        which input a step takes or which connector serves.
         """
+
+        def _identity(token):
+            if not isinstance(token, str):
+                return token
+            if token.startswith("@upload:"):
+                return self._uploads[int(token.split(":", 1)[1])]
+            if token.startswith("@connector:"):
+                return self._connectors[int(token.split(":", 1)[1])]
+            return token
+
         resolved = {}
         for key, value in arguments.items():
             if isinstance(value, dict):
                 resolved[key] = {
-                    name: (
-                        self._uploads[int(token.split(":", 1)[1])]
-                        if isinstance(token, str) and token.startswith("@upload:")
-                        else token
-                    )
-                    for name, token in value.items()
+                    name: _identity(token) for name, token in value.items()
                 }
             else:
-                resolved[key] = value
+                resolved[key] = _identity(value)
         return resolved
 
     def _resolve_evidence(self, part) -> str:
@@ -345,6 +366,11 @@ class NativeJourney:
         #: Uploads this journey landed, in order: the client attaches the
         #: uploads it just made to the turn it submits, as the browser does.
         self.uploaded_ids: list[str] = []
+        #: Connectors this journey's submissions selected, in order: a canned
+        #: tool call names one by ``@connector:<i>`` and the transport replays
+        #: it with this run's connector identity.
+        self.connector_ids: list[str] = []
+        self.connector_selections: dict[str, str] = {}
         #: The episode this journey's turns run under. A pinned leg names
         #: ``scenario="pinned-episode"`` through the admission contract's own
         #: field on every turn, so the pre-claim door resolves the exact pinned
@@ -382,6 +408,7 @@ class NativeJourney:
             load_script(scenario),
             uploads=self.uploaded_ids,
             evidence=self.evidence_tokens,
+            connectors=self.connector_ids,
             record_path=self.tmp_path / "model-transport-calls.jsonl",
         )
         #: The maintained adapter's SDK-client door is poisoned: an attempt to
@@ -415,6 +442,12 @@ class NativeJourney:
         )
         self.conversation_id: str | None = None
         self.worker_restarts = 0
+        #: Manual outcomes this journey asks the maintained import door to
+        #: join into the NEXT native run's session, in order.
+        self.pending_imports: list[str] = []
+        self.imported_outcomes: list[str] = []
+        self.import_refusals: list[str] = []
+        self.live_claims: list[Claim] = []
 
     def open_transport_gates(self) -> None:
         """Open this installation's own transport gates, as a deployment does."""
@@ -423,6 +456,20 @@ class NativeJourney:
             assert transport is not None, "the migration seeds the transport gate"
             transport.active = True
             transport.execution_open = True
+            db.commit()
+
+    def close_transport_gates(self) -> None:
+        """Close this installation's own transport gates, as a cutover does.
+
+        A closed window pauses new publication accounting; durable submissions
+        still land in the outbox, and the lane re-opens the gates before it
+        claims the command, exactly as the maintained cutover legs do.
+        """
+        with self.db_factory() as db:
+            transport = db.get(MessageTransportState, 1)
+            assert transport is not None, "the migration seeds the transport gate"
+            transport.active = False
+            transport.execution_open = False
             db.commit()
 
     def create_conversation(self, title: str = "Native lane") -> str:
@@ -500,6 +547,10 @@ class NativeJourney:
             )
             if attached:
                 payload["artifact_ids"] = attached
+            # The ability lane relies on the installation's sole eligible
+            # connector per service: the maintained selection door resolves
+            # a sole eligible record without an explicit selection, exactly
+            # as a project that connected one service does.
         response = self.client.post(
             f"/api/runs/{self.conversation_id}/messages",
             json=payload,
@@ -567,11 +618,24 @@ class NativeJourney:
         assert body["run_id"] is not None, "the promoted turn has no run to claim"
         return str(body["run_id"])
 
-    def drain(self) -> list[bool]:
-        """Run the real worker over every queued command this installation holds."""
+    def manual_tool_run(self, command) -> str:
+        """Submit one manual tool command through the maintained service door."""
+        from src.openship.chat.models import Conversation
+        from src.openship.runs.service import submit_tool_run
+
+        assert self.conversation_id is not None, "no conversation to run a manual tool under"
+        with self.db_factory() as db:
+            conversation = db.get(Conversation, uuid.UUID(self.conversation_id))
+            assert conversation is not None
+            run = submit_tool_run(db, conversation.user_id, conversation.id, command)
+            db.commit()
+            return str(run.id)
+
+    def drain_tool_runs(self) -> list[bool]:
+        """Run the real worker over the queued model-free tool commands."""
         processed: list[bool] = []
         while True:
-            claim = self._next_claim()
+            claim = self._next_tool_claim()
             if claim is None:
                 return processed
             worker = self.restart_worker()
@@ -579,6 +643,92 @@ class NativeJourney:
                 processed.append(worker.process_job(claim))
             finally:
                 worker.engine.dispose()
+
+    def _next_tool_claim(self) -> Claim | None:
+        with self.db_factory() as db:
+            transport = db.get(MessageTransportState, 1)
+            if transport is None or not transport.active or self.conversation_id is None:
+                return None
+            command = (
+                db.query(Outbox)
+                .join(Run)
+                .filter(
+                    Outbox.destination == "command",
+                    Outbox.type == "run.execute",
+                    Outbox.conversation_id == uuid.UUID(self.conversation_id),
+                    Run.kind == "tool",
+                    Run.status == "queued",
+                )
+                .order_by(Outbox.created_at)
+                .first()
+            )
+            if command is None:
+                return None
+            decision = claim_run(
+                db,
+                run_id=command.run_id,
+                generation=command.dispatch_generation,
+                epoch=transport.transport_epoch,
+                worker_id=f"native-lane-{self.worker_restarts + 1}",
+                lease_seconds=600,
+            )
+            db.commit()
+            if decision.kind != "claimed":
+                raise AssertionError(
+                    f"the queue refused its own tool command: {decision.kind} code={decision.code}"
+                )
+            return decision.claim
+
+    def drain(self) -> list[bool]:
+        """Run the real worker over every queued command this installation holds."""
+        processed: list[bool] = []
+        while True:
+            claim = self._next_claim()
+            if claim is None:
+                return processed
+            self.live_claims.append(claim)
+            self._import_pending_manual_outcomes(claim)
+            worker = self.restart_worker()
+            try:
+                processed.append(worker.process_job(claim))
+            finally:
+                worker.engine.dispose()
+
+    def _import_pending_manual_outcomes(self, claim: Claim) -> None:
+        """Drive the maintained session import door under a live claim.
+
+        The fixture only hands the door its outcome; the door itself decides
+        ownership, once-only serialization and the session's writer state.
+        """
+        from src.openship.runs.models import Run
+        from src.openship.runs.sessions.admission import (
+            SessionAdmissionError,
+            acquire_session_owner,
+            import_manual_outcome,
+        )
+
+        while self.pending_imports:
+            outcome_id = uuid.UUID(self.pending_imports[0])
+            with self.db_factory() as db:
+                run = db.get(Run, claim.run_id)
+                if run is None or run.session_id is None:
+                    self.pending_imports.pop(0)
+                    continue
+                try:
+                    acquire_session_owner(db, claim=claim)
+                    import_manual_outcome(
+                        db,
+                        session_id=run.session_id,
+                        claim=claim,
+                        outcome_id=outcome_id,
+                    )
+                    db.commit()
+                    self.imported_outcomes.append(str(outcome_id))
+                    self.pending_imports.pop(0)
+                except SessionAdmissionError as refused:
+                    db.rollback()
+                    self.import_refusals.append(str(refused))
+                    return
 
     def _next_claim(self) -> Claim | None:
         """Claim the next queued v6 command through the maintained command door."""
@@ -758,6 +908,88 @@ class NativeJourney:
         provider.route = route
         provider.install(self._monkeypatch)
         self.sandbox_provider = provider
+
+    def enable_capabilities(self, *capability_ids: str) -> None:
+        """Enable more maintained capabilities on this installation.
+
+        The deployment's enablement door is the settings list the maintained
+        chat-tool authority reads; this only restates what the lane enables.
+        """
+        enabled = {item.strip() for item in str(settings.tool_enabled_ids or "").split(",") if item.strip()}
+        enabled.update(capability_ids)
+        self._monkeypatch.setattr(
+            settings, "tool_enabled_ids", ",".join(sorted(enabled))
+        )
+
+    def seed_connector(self, kind: str) -> str:
+        """Create one project connector through the maintained service door."""
+        from src.openship.auth.models import User
+        from src.openship.chat.models import Conversation
+        from tests.fixtures.planning_v2.ability_transports import (
+            install_connector_keys,
+            seed_connector,
+        )
+
+        install_connector_keys(self._monkeypatch, self.tmp_path)
+        with self.db_factory() as db:
+            conversation = db.get(Conversation, uuid.UUID(self.conversation_id))
+            assert conversation is not None, "no conversation to scope a connector for"
+            user = db.get(User, conversation.user_id)
+            assert user is not None, "the lane's conversation has no owner user"
+            connector_id = seed_connector(
+                db, user, kind=kind, conversation_id=self.conversation_id
+            )
+            db.commit()
+        self.connector_ids.append(str(connector_id))
+        self.connector_selections[kind] = str(connector_id)
+        return str(connector_id)
+
+    def enable_search(self, kind: str, *, payload: dict) -> None:
+        """Enable one maintained search capability with its static HTTP double."""
+        from tests.fixtures.planning_v2.ability_transports import install_search_http
+
+        self.seed_connector(kind)
+        capability = f"{kind}_web_search"
+        self.enable_capabilities(capability)
+        self.transport_calls: list[dict] = []
+        install_search_http(
+            self._monkeypatch, kind=kind, payload=payload, calls=self.transport_calls
+        )
+
+    def enable_download_http(self, *, content: bytes) -> None:
+        """Enable the maintained download capability with its static HTTP double."""
+        from tests.fixtures.planning_v2.ability_transports import install_download_http
+
+        self.enable_capabilities("download_file")
+        self.download_calls: list[str] = []
+        install_download_http(
+            self._monkeypatch, content=content, calls=self.download_calls
+        )
+
+    def enable_aws(self, *, responses: dict) -> None:
+        """Enable the AWS read abilities over the maintained connector double."""
+        from tests.fixtures.planning_v2.ability_transports import (
+            install_aws_role_access,
+        )
+
+        self.seed_connector("aws")
+        self.enable_capabilities("aws_read_catalog", "aws_read")
+        # The AWS reads are deployment-restricted by default: an operator
+        # enables them through the maintained policy override door.
+        from src.openship.capabilities.models import ToolPolicyOverride
+
+        with self.db_factory() as db:
+            db.merge(ToolPolicyOverride(capability_id="aws_read_catalog", enabled=True))
+            db.merge(ToolPolicyOverride(capability_id="aws_read", enabled=True))
+            db.commit()
+        self.aws_accesses: list = []
+        install_aws_role_access(
+            self._monkeypatch, responses=responses, accesses=self.aws_accesses
+        )
+
+    def enable_workspace(self) -> None:
+        """Enable the maintained workspace abilities over the real store."""
+        self.enable_capabilities("workspace_list_files", "workspace_read_file")
 
     @property
     def requests(self) -> int:
