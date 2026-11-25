@@ -26,6 +26,17 @@ sole red the preserved composed-worker gate owned by Task 2), the credential-fre
 lane stayed 2926/29/326/0, and natural hooks passed. The ledger carries the
 close line. Active work starts at **Task 2** against head `ca615ae`.
 
+Task 2 is **closed** at commit `a2dd5f1` (`refactor: unify the native executable
+plan contract`, five fix rounds): the controller measured API 2973/29/0 exit 0,
+CGALL(2) 16, PGALL(2) 56/0 on the committed tree. Two narrow residues are recorded
+debt, not silent acceptance: **D1** the goal-binding parser mis-binds a false
+"named X" output key and truncates hyphenated keys instead of preserving or
+abstaining — owner **Task 3**, which must close it in its first fix round while
+extending the same inference machinery; **D2** `test_approval_digest_matches_execution`
+still aliases `read_plan`'s digest instead of observing approval==executed==verified
+through the real doors — owner **Task 6**, which owns the plan-confirmation approval
+path and must rewrite that test against the real doors. Task 3's BASE is `a2dd5f1`.
+
 **Scope of qualification:** Tasks 2–12 close non-live continuity for newly
 created conversations only. Original Task 20 (authorized real-provider
 qualification and explicit human acceptance) remains a separate, named gate.
