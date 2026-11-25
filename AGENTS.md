@@ -64,6 +64,26 @@ For Git-related work (worktrees, commits, rebasing, PRs, cleanup), load the
 
 Use any available tools to complete tasks efficiently.
 
+## Test Execution Policy (mandatory for all agents, including subagents)
+
+Always run API test lanes through `apps/api/scripts/run_selected_tests.py` — it
+maps the staged files to exactly the test modules a change can affect and shards
+them, which is far faster than hand-picked or full sweeps.
+
+- Run it from `apps/api`: `cd apps/api && uv run python scripts/run_selected_tests.py [flags]`.
+- It reads the **staged index** (`git diff --cached`), so stage the change first, then run it.
+- Default mode: selection narrowed to affected modules (auto-sharded when >10 modules).
+- `--explain`: print the plan, per-module reasons and the exact command, run nothing.
+- `--full-lane`: the whole credential-free lane — reserve for the cumulative
+  acceptance/pre-push gate, not for per-fix covering runs.
+- `--shards auto|N`: auto shards the full lane up to 8 ways, selections >10 up to 4.
+- The lane is credential-free (`not postgres and not provider_live and not full_stack and not jetstream`);
+  an empty selection never passes silently (pytest exit 5 is reported as a failure).
+- PostgreSQL-marked gates (PGALL) are outside this script: keep using the dedicated
+  `pytest -m postgres` invocation with the dev-stack `TEST_POSTGRES_URL` door and the
+  inherited `PYTEST_ADDOPTS='--ignore=tests/integration/test_tool_admission_postgres.py'`.
+- Never run two full-lane sweeps concurrently.
+
 ## Privacy & Security
 
 **OpenShip is now public.** Protect sensitive information from accidental exposure:
