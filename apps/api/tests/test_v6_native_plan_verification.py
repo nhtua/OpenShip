@@ -1042,3 +1042,90 @@ def test_empty_required_checks_do_not_verify_output(monkeypatch, tmp_path):
     # A passing optional check must not stand in for a required one: the step
     # stays unverified until a required criterion covers its output.
     assert report.status == "needs_input"
+
+
+def test_unchecked_operation_output_is_never_a_verified_output(monkeypatch, tmp_path):
+    """Only artifacts a PASSING criterion checked become verified outputs.
+
+    The producer's operation publishes a second, ready artifact no criterion
+    ever checked. The product's verify writer records verified outputs for the
+    checked evidence only, so the unchecked artifact never lands in the
+    durable verified-output ledger and the maintained projection never
+    exposes it - a later stage cannot cite bytes the step never proved.
+    """
+    from src.openship.runs.tasks.inputs import bind_task_input
+    from src.openship.runs.tasks.v6_projections import project_task_summary_v2
+    from src.openship.runs.tasks.v6_state import record_v6_step_verification
+    from src.openship.runs.tasks.v6_verification import verify_step_v6
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    lane = _lane(monkeypatch, tmp_path, producer_status="succeeded", producer_verified=False)
+    with TestSessionLocal() as db:
+        task_row = db.get(TaskRecord, lane["task_id"])
+        operation = (
+            db.query(ToolOperation)
+            .filter_by(run_id=lane["run_id"], status="succeeded")
+            .one()
+        )
+        unchecked = Artifact(
+            id=uuid.uuid4(),
+            conversation_id=task_row.conversation_id,
+            project_id=task_row.project_id,
+            kind="analysis_output",
+            media_type="application/json",
+            display_name="side-effect.json",
+            size_bytes=2,
+            sha256=hashlib.sha256(b"{}").hexdigest(),
+            relative_storage_key=f"{lane['task_id']}/side",
+            status="ready",
+            source="tool",
+            originating_operation_id=operation.id,
+            originating_run_id=lane["run_id"],
+        )
+        db.add(unchecked)
+        unchecked_id = str(unchecked.id)
+        outputs = json.loads(operation.output_artifact_ids or "[]")
+        outputs.append(str(unchecked.id))
+        operation.output_artifact_ids = json.dumps(outputs)
+        db.commit()
+
+        uploaded_row = db.get(Artifact, lane["uploaded_id"])
+        bind_task_input(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            plan_revision=1,
+            step_id="produce",
+            artifact=ArtifactRef(
+                id=uploaded_row.id,
+                sha256=uploaded_row.sha256,
+                size_bytes=uploaded_row.size_bytes,
+                media_type=uploaded_row.media_type,
+            ),
+            purpose="data",
+        )
+        report = verify_step_v6(
+            db, claim=lane["claim"], task_id=lane["task_id"], step_id="produce"
+        )
+        assert report.status == "passed"
+        record_v6_step_verification(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            verified_step_ids=("produce",),
+            report=report,
+        )
+        db.commit()
+        task = db.get(TaskRecord, lane["task_id"])
+        recorded = [item["id"] for item in json.loads(task.verified_outputs_json or "[]")]
+        summary = project_task_summary_v2(db, task_id=lane["task_id"])
+
+    assert str(lane["published_id"]) in recorded
+    assert unchecked_id not in recorded, (
+        "an artifact no passing criterion checked is not a verified output"
+    )
+    assert summary is not None
+    exposed = {str(item.id) for item in summary.verified_outputs}
+    assert unchecked_id not in exposed
+    assert str(lane["published_id"]) in exposed
+    

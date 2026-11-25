@@ -166,15 +166,26 @@ def _record_verified_outputs(db: Session, task: TaskRecord, report) -> None:
     operation = db.get(ToolOperation, attempt.operation_id)
     if operation is None:
         return
-    recorded = {
-        str(item["id"])
-        for item in json.loads(task.verified_outputs_json or "[]")
-        if isinstance(item, dict) and item.get("id")
+    checked = {
+        str(item)
+        for outcome in report.outcomes
+        if outcome.status == "passed"
+        for item in outcome.evidence_refs
     }
     entries = json.loads(task.verified_outputs_json or "[]")
     if not isinstance(entries, list):
         entries = []
+    recorded = {
+        str(item["id"])
+        for item in entries
+        if isinstance(item, dict) and item.get("id")
+    }
     for artifact_id in json.loads(operation.output_artifact_ids or "[]"):
+        if str(artifact_id) not in checked:
+            # An artifact no passing criterion checked is not a verified
+            # output: it stays out of the ledger, so no later reader or
+            # revision can cite it as verified.
+            continue
         row = db.get(Artifact, UUID(str(artifact_id)))
         if row is None or row.status != "ready" or str(row.id) in recorded:
             continue

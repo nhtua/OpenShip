@@ -1186,16 +1186,13 @@ def _request_binding(request_text: str, request_words: str) -> tuple[str, str, s
     operation = next(iter(affirmative))
     tokens = request_words.split()
     columns: set[str] = set()
-    named_keys: set[str] = set()
     for index, token in enumerate(tokens):
         if _operation_of_token(token) != operation:
             continue
         window = tokens[max(0, index - 3) : index]
         if any(marker in window for marker in _NEGATION_MARKERS):
-            # This occurrence is contradicted; it governs no column and names
-            # no key.
+            # This occurrence is contradicted; it governs no column.
             continue
-        named_keys.add(token)
         for candidate in (
             tokens[index + 1] if index + 1 < len(tokens) else None,
             tokens[index - 1] if index > 0 else None,
@@ -1204,21 +1201,21 @@ def _request_binding(request_text: str, request_words: str) -> tuple[str, str, s
                 columns.add(candidate)
     if len(columns) != 1:
         return None
-    # An explicitly named key is the request's own answer key: "write the
-    # average wage to result.json under key mean" answers under ``mean``, and
-    # the operation word never overrides it. Two different explicit keys are
-    # ambiguous - the stage abstains instead of choosing.
+    # An explicitly named key is the request's own answer key, kept EXACTLY as
+    # spelled in the request (underscores and case survive): "under key avg_wage"
+    # answers under ``avg_wage``. The operation word never stands in as a key -
+    # a request that names no output key leaves the binding ambiguous and the
+    # stage abstains. Two different explicit keys are ambiguous too.
     explicit = {
         item.group(1)
-        for item in re.finditer(r"\bkey[:\s]+[\"']?([a-z0-9_-]+)", request_words)
+        for item in re.finditer(
+            r"\b(?:under[ \t]+key|key[:\s]|named[ \t]+)[\"']?([A-Za-z0-9_]+)",
+            request_text,
+        )
     }
-    if len(explicit) > 1:
+    if len(explicit) != 1:
         return None
-    if not explicit and len(named_keys) != 1:
-        # No explicit key and the request's own operation words disagree -
-        # ambiguous, so the stage abstains.
-        return None
-    bound_key = next(iter(explicit)) if explicit else next(iter(named_keys))
+    bound_key = next(iter(explicit))
     outputs = {
         item.group(0) for item in re.finditer(r"[A-Za-z0-9_-]+\.[A-Za-z]{2,}", request_text)
     }

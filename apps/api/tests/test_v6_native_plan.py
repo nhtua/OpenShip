@@ -69,7 +69,7 @@ WAGES_CSV = (
 )
 WAGES_SHA = hashlib.sha256(WAGES_CSV).hexdigest()
 
-_GOAL = "Compute the mean wage and write result.json"
+_GOAL = "Compute the mean wage and write result.json under key mean"
 
 
 def _python_ref():
@@ -505,7 +505,6 @@ def test_approval_digest_matches_execution(monkeypatch, tmp_path):
     with TestSessionLocal() as db:
         projection = save_plan(db, lane["claim"], plan, expected_revision=0, context=context)
         db.commit()
-        task = db.get(TaskRecord, task_id)
         # The real approval path: the maintained minting door opens the task's
         # one durable request, and the row carries its identity.
         approval = prepare_continuation_request(
@@ -521,19 +520,21 @@ def test_approval_digest_matches_execution(monkeypatch, tmp_path):
         # The real execution path reads its identity through the maintained
         # current-context door - the same call the execution node makes.
         executed = current_task_context(db, run_id=lane["run_id"])
-        row = db.query(TaskPlanRecord).filter_by(task_id=task_id, revision=1).one()
         # The real verification path: the maintained reader answers the plan
         # the stored row's digest names.
         read_back = read_plan(db, context=executed)
+    # The three doors name ONE document and agree on its digest: the approval
+    # record points at the plan revision it approves - read that row's digest
+    # through the approval record; the execution path's context digest is the
+    # same; and the verification reader answers a document whose canonical
+    # bytes hash to exactly that digest.
+    approved_row = db.query(TaskPlanRecord).filter_by(
+        task_id=task_id, revision=approval_row.plan_revision
+    ).one()
+    approval_digest = approved_row.digest
+    verified_digest = hashlib.sha256(canonical_plan_bytes(read_back)).hexdigest()
+    assert approval_digest == executed.plan_digest == verified_digest
     assert approval_row.expected_digest == approval.expected_digest
-    assert approval_row.expected_digest != task.digest
-    # The three paths name their own identities and AGREE where they share
-    # one document: the execution path's context digest is the stored plan
-    # row's digest, and the verification reader answers a document whose
-    # canonical bytes hash to exactly that digest - approval, execution and
-    # verification observed through their own doors, equality asserted.
-    assert executed.plan_digest == row.digest
-    assert hashlib.sha256(canonical_plan_bytes(read_back)).hexdigest() == executed.plan_digest
     assert read_back == plan
     assert projection is not None
 
@@ -857,24 +858,22 @@ def test_plan_draft_binds_an_explicitly_named_key(monkeypatch, tmp_path):
 
 
 def test_plan_draft_binds_the_key_the_request_itself_named(monkeypatch, tmp_path):
-    """The answer's JSON key is the request's own word, not the door's name.
+    """An explicit key binds EXACTLY as spelled; the operation word never stands in.
 
-    "Average wage" answers under ``average``: the old door assumed the key
-    was the canonical operation name, so a request phrased with a synonym
-    could only be answered under a key the request never used. The draft
-    naming the canonical name is refused; the draft naming the request's
-    word validates.
+    "under key avg_wage" answers under ``avg_wage`` - underscores and case
+    survive - and the draft naming the operation word's own synonym ``average``
+    refuses. The key comes from the request's explicit phrase only.
     """
-    request = "Compute the average wage and write result.json"
+    request = "Compute the average wage and write result.json under key avg_wage"
     lane = _lane(monkeypatch, tmp_path, content=request)
     task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
     catalog = _stage_catalog(lane)
-    for path, refused_ok in ((["mean"], True), (["average"], False)):
+    for path, must_refuse in (["average"], True), (["avg_wage"], False):
         draft = _draft(
             goal=request,
             steps=[_compute_step(reviewed_check={"json_path": path})],
         )
-        if refused_ok:
+        if must_refuse:
             with pytest.raises(ProviderError) as refused:
                 validate_plan_draft(
                     draft,
@@ -892,7 +891,35 @@ def test_plan_draft_binds_the_key_the_request_itself_named(monkeypatch, tmp_path
                 execution=lane["execution"],
                 catalog=catalog,
             )
-            assert plan.steps[0].completion_criteria[0].json_path == ("average",)
+            assert plan.steps[0].completion_criteria[0].json_path == ("avg_wage",)
+
+
+def test_plan_draft_abstains_when_the_request_names_no_key(monkeypatch, tmp_path):
+    """No explicit key means no binding: the stage abstains, it never infers.
+
+    "Compute the mean wage and write result.json" names an operation and an
+    output file but NO answer key. Inferring the operation word as the key
+    would let the door invent the contract the user never set, so the binding
+    is ambiguous and every draft - naming any key at all - is refused.
+    """
+    request = "Compute the mean wage and write result.json"
+    lane = _lane(monkeypatch, tmp_path, content=request)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+    for path in (["mean"], ["average"]):
+        draft = _draft(
+            goal=request,
+            steps=[_compute_step(reviewed_check={"json_path": path})],
+        )
+        with pytest.raises(ProviderError) as refused:
+            validate_plan_draft(
+                draft,
+                task_id=task_id,
+                revision=1,
+                execution=lane["execution"],
+                catalog=catalog,
+            )
+        assert refused.value.code == "invalid_response"
 
 
 def test_plan_draft_result_only_step_cites_declared_input(monkeypatch, tmp_path):

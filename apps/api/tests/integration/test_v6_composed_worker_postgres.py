@@ -127,7 +127,7 @@ def test_v6_inbox_admission_pins_worker_execution(
         == 0
     ), "the composed path seeds no task, plan, attempt or operation row"
 
-    assert journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    assert journey.submit("Compute the mean wage and write result.json under key mean")["status_code"] == 202
     assert journey.drain() == [True], "the production worker processed the one queued command"
 
     # The inbox-admission leg on the CURRENT contract: the submission lands
@@ -254,7 +254,7 @@ def test_v6_inbox_admission_pins_worker_execution(
     # leg: the Copilot leg restates it through the same compare-and-swap door
     # at the revision that write landed.
     journey.set_agent_mode("copilot", expected_revision=2)
-    assert journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    assert journey.submit("Compute the mean wage and write result.json under key mean")["status_code"] == 202
     assert journey.drain() == [True]
     with scope.sessions() as db:
         copilot_task = (

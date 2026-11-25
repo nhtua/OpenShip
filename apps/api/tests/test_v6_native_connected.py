@@ -1320,7 +1320,7 @@ def test_real_planner_to_verified_end_without_seeded_rows(
     assert before["step_attempts"] == 0 and before["operations"] == 0
 
     assert (
-        journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+        journey.submit("Compute the mean wage and write result.json under key mean")["status_code"] == 202
     )
     assert journey.drain() == [True]
 
@@ -1482,7 +1482,7 @@ def test_copilot_plan_stops_before_any_dispatch(
     journey.set_agent_mode("copilot")
 
     assert (
-        journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+        journey.submit("Compute the mean wage and write result.json under key mean")["status_code"] == 202
     )
     assert journey.drain() == [True], "the worker parked the wait and processed the command"
 
@@ -1573,7 +1573,7 @@ def test_result_only_step_verifies_from_the_products_own_producer(
     assert before["step_attempts"] == 0 and before["operations"] == 0
 
     assert (
-        journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+        journey.submit("Compute the mean wage and write result.json under key mean")["status_code"] == 202
     )
     assert journey.drain() == [True]
 

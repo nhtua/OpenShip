@@ -56,7 +56,7 @@ def test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid(
     conversation_id = journey.create_conversation(title="Stages")
     artifact_id = uuid.UUID(journey.upload_csv("wages.csv", WAGES_CSV))
     journey.set_agent_mode("auto")
-    assert journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    assert journey.submit("Compute the mean wage and write result.json under key mean")["status_code"] == 202
     assert journey.drain() == [True]
 
     # The requests this turn ACTUALLY paid, not a renderer this stage would
@@ -179,7 +179,7 @@ def test_tampered_result_bytes_never_reach_a_later_stage(
     conversation_id = journey.create_conversation(title="Tamper")
     journey.upload_csv("wages.csv", WAGES_CSV)
     journey.set_agent_mode("auto")
-    assert journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    assert journey.submit("Compute the mean wage and write result.json under key mean")["status_code"] == 202
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
@@ -249,7 +249,7 @@ def test_replayed_receipt_refuses_a_reference_the_ledger_never_committed(
     )
     conversation_id = journey.create_conversation(title="Drift")
     journey.upload_csv("wages.csv", WAGES_CSV)
-    assert journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    assert journey.submit("Compute the mean wage and write result.json under key mean")["status_code"] == 202
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
@@ -325,7 +325,7 @@ def test_replayed_stage_context_answers_with_the_committed_receipt(
     )
     conversation_id = journey.create_conversation(title="Replay")
     journey.upload_csv("wages.csv", WAGES_CSV)
-    assert journey.submit("Compute the mean wage and write result.json")["status_code"] == 202
+    assert journey.submit("Compute the mean wage and write result.json under key mean")["status_code"] == 202
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
