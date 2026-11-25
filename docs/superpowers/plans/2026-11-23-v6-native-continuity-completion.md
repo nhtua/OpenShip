@@ -37,6 +37,16 @@ still aliases `read_plan`'s digest instead of observing approval==executed==veri
 through the real doors — owner **Task 6**, which owns the plan-confirmation approval
 path and must rewrite that test against the real doors. Task 3's BASE is `a2dd5f1`.
 
+Task 3 is **closed** at commit `2632b43` (`fix: read stage evidence outside the
+ownership transaction`, five fix rounds plus one controller-endorsed convergence
+round): the controller measured CGALL(3) 35/0, PGALL(3) 56/0, API 3008/29/0 exit 0
+on the committed tree. One residue is recorded debt, not silent acceptance: **D3**
+the default-ceiling dispatch-charge refusal proof — under the one-attempt-per-step
+shape with plan cap equal to the step ceiling no default ceiling is exhaustible, so
+the product-observed refusal must be demonstrated through **Task 5**'s repair
+accounting; default-episode continuation stays Task 6's and P27 process-restart
+evidence Task 7's. Task 4's BASE is the commit carrying this handoff.
+
 **Scope of qualification:** Tasks 2–12 close non-live continuity for newly
 created conversations only. Original Task 20 (authorized real-provider
 qualification and explicit human acceptance) remains a separate, named gate.
