@@ -1464,3 +1464,26 @@ attempt, operation, verdict or summary row as fixture success.
   ceiling, graph 6 runs one attempt per step, so tool calls 8/16, model turns
   8/20, attempts 8/24 and reserved output stay inside), which is why the
   dispatch-charge REFUSAL case keeps the profile-declared narrowed ceiling.
+
+## Task 3 convergence round 6 (byte door outside the ownership transaction)
+
+One defect: the round-5 byte reads ran inside `build_stage_catalog` while the
+caller's read session was open. Integrated into the closed-session path:
+`build_stage_catalog` resolves identities/pointers ONLY (every record-kind ref
+named `metadata`), the read session closes before any byte read, and the new
+`EvidenceCatalog.stamp_inspection` door stamps `inspected` only from the
+outside-session byte half's verdict (bytes read through the store and rehashed
+against the recorded digest; missing/unreadable/tampered stay `metadata`). The
+answer stage's read path (`read_db.close()` before `read_projected_bytes`,
+then the stamp) and the receipt-commit transaction's artifact-row identity
+revalidation stay intact; no artifact byte is read while any session is open.
+
+- `tests/test_v6_native_tasks.py` (rewrite-current, two cases): the clean
+  committed-result case now runs the byte half after the session closed and
+  asserts the stamp; the committed-result naming case asserts the catalog
+  names identities (`metadata`) before any byte half.
+- `tests/test_v6_native_followups.py` (rewrite-current, five cases): the axis,
+  missing-axis, both beyond-window and journey legs run the byte half outside
+  the session and assert availability on the STAMPED receipt; the beyond-window
+  claims now state the honest shape - a readable record the window never
+  reached is named, never stamped, and the projection rule refuses the claim.

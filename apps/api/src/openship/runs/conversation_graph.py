@@ -371,7 +371,14 @@ def build_conversation_graph(
                         "proves its own bytes."
                     ),
                 ) from invalid
-            answer_catalog = stage_context.catalog
+            # The receipt's ``inspected`` stamp comes only from this byte half:
+            # the read session above closed before any file I/O ran, so the
+            # stamp is the store door's verdict - bytes read and rehashed -
+            # taken with no session open. Records the byte half dropped keep
+            # their ``metadata`` name and refuse an inspected citation.
+            answer_catalog = stage_context.catalog.stamp_inspection(
+                frozenset(excerpts)
+            )
             input_key = StageKey(
                 session_id=runtime.execution.session_id,
                 epoch=runtime.execution.session_epoch,
@@ -430,7 +437,7 @@ def build_conversation_graph(
                 commit_stage_input(db, key=input_key, context=stage_context)
                 db.commit()
             citations = render_stage_prompt(
-                stage_context.catalog,
+                answer_catalog,
                 purpose="answer from the admitted evidence",
                 excerpts=excerpts,
             )

@@ -154,7 +154,10 @@ def test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid(
     assert result.kind == "operation"
     assert result.id == operations[0].id
     assert result.sha256 == operations[0].result_digest
-    assert result.availability == "inspected"
+    assert result.availability == "metadata", (
+        "the catalog names identities only: the inspected stamp belongs to "
+        "the byte half, run after the read session closed"
+    )
 
 
 def test_tampered_result_bytes_never_reach_a_later_stage(
@@ -221,8 +224,15 @@ def test_tampered_result_bytes_never_reach_a_later_stage(
             run_id=run.id,
             execution=execution,
         )
+        clean_window = resolve_inspected_projection(db, clean, max_refs=8)
+    # The read session closed above; the byte half runs with no session
+    # open, and only its verdict stamps the receipt.
+    clean_excerpts = read_projected_bytes(clean_window)
+    clean = clean.stamp_inspection(frozenset(clean_excerpts))
     assert len(clean.result_refs) == 1
-    assert clean.result_refs[0].availability == "inspected"
+    assert clean.result_refs[0].availability == "inspected", (
+        "the stored bytes read back intact, so the byte door vouches them"
+    )
 
     # Swap the stored bytes after publication: the row still says ready, but
     # what the store hands back no longer proves the row's identity.
@@ -238,21 +248,26 @@ def test_tampered_result_bytes_never_reach_a_later_stage(
         window = resolve_inspected_projection(db, tampered, max_refs=8)
     assert len(tampered.result_refs) == 1
     assert tampered.result_refs[0].availability == "metadata", (
-        "the receipt stamps ``inspected`` only from the byte door: the swapped "
-        "bytes fail the rehash, so the record is named at most"
+        "the catalog names identities only: no byte was read while the read "
+        "session was open, so nothing is inspected yet"
     )
     token = tampered.result_refs[0].token
-    assert token not in {ref.token for ref, _row in window}, (
-        "the projection windows only records the receipt stamped inspected, "
-        "and this one never got that stamp"
+    assert token in {ref.token for ref, _row in window}, (
+        "the window covers record-kind identities; whether the bytes prove "
+        "them is the byte half's question, asked after the session closed"
     )
-    with pytest.raises(EvidenceReferenceError):
-        tampered.require(token, inspected=True)
     excerpts = read_projected_bytes(window)
     assert token not in excerpts, (
-        "the byte door never hands out swapped bytes: the record is not even "
-        "in the window it would have to pass through"
+        "the byte door rehashes what the store hands back and drops the "
+        "swapped record: its bytes never reach a later stage"
     )
+    stamped = tampered.stamp_inspection(frozenset(excerpts))
+    assert stamped.result_refs[0].availability == "metadata", (
+        "the stamp only covers bytes the outside-session half vouched: the "
+        "swapped record stays named at most"
+    )
+    with pytest.raises(EvidenceReferenceError):
+        stamped.require(token, inspected=True)
 
 
 def test_replayed_receipt_refuses_a_reference_the_ledger_never_committed(

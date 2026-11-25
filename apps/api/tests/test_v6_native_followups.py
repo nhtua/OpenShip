@@ -482,6 +482,11 @@ def test_axis_answer_uses_inspected_evidence_without_plan(
         catalog = build_stage_catalog(
             db, session_id=run.session_id, run_id=run.id, execution=execution
         )
+        window = resolve_inspected_projection(db, catalog, max_refs=8)
+    # The read session closed; the byte half runs outside it and its verdict
+    # is what stamps the receipt.
+    excerpts = read_projected_bytes(window)
+    catalog = catalog.stamp_inspection(frozenset(excerpts))
     assert token in answer.content, "the answer names the record it answered from"
     admitted = catalog.require(token)
     assert admitted.availability == "inspected"
@@ -560,20 +565,25 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
     assert token not in answer.content, "the honest abstain cites no record at all"
     admitted = catalog.require(token)
     assert admitted.availability == "metadata", (
-        "the receipt stamps ``inspected`` only when the byte door read and "
-        "rehashed the stored bytes: the file is gone, so the record is named"
+        "the catalog names identities only: no byte is read while the read "
+        "session is open, so nothing is inspected yet"
     )
-    with pytest.raises(EvidenceReferenceError):
-        catalog.require(token, inspected=True)
-    # The window covers only records the receipt stamped inspected, so the
-    # unreadable record never enters it and its bytes never reach the stage.
-    assert token not in {ref.token for ref, _row in window}, (
-        "the projection windows only byte-verified records, never this one"
+    # The window covers record-kind identities; the byte half - run after the
+    # session closed - is what refuses the unreadable record's bytes.
+    assert token in {ref.token for ref, _row in window}, (
+        "the identity window covers the record the row still names"
     )
     excerpts = read_projected_bytes(window)
     assert token not in excerpts, (
         "the byte door refuses to project bytes that no longer prove the row"
     )
+    stamped = catalog.stamp_inspection(frozenset(excerpts))
+    assert stamped.require(token).availability == "metadata", (
+        "the stamp only covers bytes the outside-session half vouched: the "
+        "gone record stays named at most"
+    )
+    with pytest.raises(EvidenceReferenceError):
+        stamped.require(token, inspected=True)
     assert "missing" in answer.content
     assert "dashed" not in answer.content
 
@@ -836,15 +846,15 @@ def test_beyond_window_citation_refuses_unread_backing(
     """Citing a record the projection window never reached is refused.
 
     The conversation bears more inspected records than the answer's bounded
-    projection reads, so the receipt marks every one of them inspected while
-    the window covers only part of them: a record past the window is named,
-    never read. The first turn answers about the conversation itself - it
+    projection reads, so the receipt names every one of them while the
+    window covers only part of them: a record past the window is named,
+    never read - the byte half never read it, so nothing stamps it
+    inspected. The first turn answers about the conversation itself - it
     declares a conversational basis and publishes; the request it actually
     paid names which records the window left out. The next turn's answer
     declares an ARTIFACT basis and rests its claim on exactly one of those,
-    citing it: the citation resolves, and the receipt really did mark that
-    record inspected - but its bytes were never in the projection the
-    provider was given, so the stage refuses its own answer.
+    citing it: the citation resolves - but its bytes were never in the
+    projection the provider was given, so the stage refuses its own answer.
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-window-cite")
@@ -912,9 +922,10 @@ def test_beyond_window_citation_refuses_unread_backing(
     assert answers == [], "the beyond-window citation was never published"
     assert run.status not in ("completed", "queued")
     assert admitted_turn.content == AXIS_REQUEST, "the admitted turn stays as it was"
-    # The receipt really marked the cited record inspected: the refusal is the
-    # projection window, not an unreadable record.
-    assert catalog.require(token).availability == "inspected"
+    # The cited record's bytes are intact but the bounded window never reached
+    # them: the byte half never read it, so the stamp never marks it inspected,
+    # and the projection rule refuses the claim resting on it.
+    assert catalog.require(token).availability == "metadata"
     served = "\n".join(item for item in journey.transport.observed_contents[-1] if item)
     assert f"{token} [metadata]" in served
     assert f"{token} [inspected]" not in served
@@ -929,11 +940,12 @@ def test_beyond_window_operation_citation_refuses_unread_backing(
     The chart episode's own run carries committed results beside its admitted
     uploads, and the answer's bounded projection window covers only part of
     the inspected records: an operation ref sorted past the window is named,
-    never read. The receipt really marked it inspected - the refusal is the
-    window, not an unreadable record - and the same in-projection rule that
-    ties artifact citations to the bytes the provider was given ties result
-    citations to them: a claim may cite only records (artifact OR operation)
-    whose bytes this call actually rendered.
+    never read. The record's bytes are intact - the refusal is the window,
+    not an unreadable record: the byte half never read it, so the stamp never
+    marks it, and the same in-projection rule that ties artifact citations to
+    the bytes the provider was given ties result citations to them: a claim
+    may cite only records (artifact OR operation) whose bytes this call
+    actually rendered.
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-chart")
@@ -954,8 +966,9 @@ def test_beyond_window_operation_citation_refuses_unread_backing(
     assert operation is not None
     token = f"operation:{operation.id}:{operation.result_digest}"
     admitted = catalog.require(token)
-    assert admitted.availability == "inspected", (
-        "the receipt really marked the committed result inspected"
+    assert admitted.availability == "metadata", (
+        "the catalog names the committed result; only the outside-session "
+        "byte half can stamp it inspected, and the window never reached it"
     )
     assert token not in {ref.token for ref, _rows in window}, (
         "the bounded window never reached the result: its bytes were never "
@@ -963,6 +976,12 @@ def test_beyond_window_operation_citation_refuses_unread_backing(
     )
     excerpts = read_projected_bytes(window)
     assert token not in excerpts, "the window never read the result's bytes"
+    assert catalog.stamp_inspection(frozenset(excerpts)).require(
+        token
+    ).availability == "metadata", (
+        "the stamp only covers bytes the byte half vouched: the beyond-window "
+        "result stays named, and the projection rule refuses the claim"
+    )
     with pytest.raises(EvidenceReferenceError):
         require_citations(catalog, (token,), projected=frozenset(excerpts))
     assert journey.live_factory_calls == []
@@ -1419,11 +1438,15 @@ def test_one_conversation_charts_ranks_answers_and_redraws(
             run_id=UUID(axis_run),
             execution=axis_execution,
         )
+        axis_window = resolve_inspected_projection(db, axis_catalog, max_refs=8)
         followup_operations = (
             db.query(ToolOperation)
             .filter_by(run_id=db.get(Run, UUID(axis_run)).id)
             .count()
         )
+    axis_catalog = axis_catalog.stamp_inspection(
+        frozenset(read_projected_bytes(axis_window))
+    )
     assert len(runs) == 4
     assert len(tasks) == 3, "the axis turn created no task"
     assert len({str(row) for row in tasks}) == 3

@@ -17,7 +17,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID
 
@@ -33,29 +32,6 @@ from .models import ConversationSession
 
 class EvidenceReferenceError(ValueError):
     """A stage asked for evidence this scope's admission did not land."""
-
-
-def _verified_bytes(
-    storage_key: str, *, size_bytes: int, sha256: str
-) -> bytes | None:
-    """The stored bytes for one plain identity, only if they still prove it.
-
-    The store door rehashes what it reads, so bytes swapped in after
-    publication - or a file no longer on the shelf - never vouch for the
-    identity they carry. The identity is a plain triple, so this door runs
-    with no session open: the catalog's read session closes before any
-    byte is asked for.
-    """
-
-    from ..tasks.verification import _stored_bytes
-
-    return _stored_bytes(
-        SimpleNamespace(
-            relative_storage_key=storage_key,
-            size_bytes=size_bytes,
-            sha256=sha256,
-        )
-    )
 
 
 #: The only token shapes this catalog can name, as they appear inside prose.
@@ -166,6 +142,32 @@ class EvidenceCatalog(FrozenModel):
         """Every record this receipt admitted, in one ordered surface."""
 
         return (*self.message_refs, *self.artifact_refs, *self.result_refs)
+
+    def stamp_inspection(self, verified_tokens: frozenset[str]) -> EvidenceCatalog:
+        """Stamp the records whose bytes the outside-session byte door vouched.
+
+        Only the byte half - run with no SQLAlchemy session open - may call
+        this: a record becomes ``inspected`` only when its stored bytes were
+        actually read through the store and rehashed against the recorded
+        digest, so ``verified_tokens`` is exactly the set that half vouched
+        for. A record whose bytes are missing, unreadable or tampered keeps
+        its ``metadata`` name and refuses ``require(..., inspected=True)``.
+        """
+
+        def stamp(ref: EvidenceRef) -> EvidenceRef:
+            if ref.kind != "message" and ref.token in verified_tokens:
+                return ref.model_copy(update={"availability": "inspected"})
+            return ref
+
+        payload = {
+            "session_id": self.session_id,
+            "run_id": self.run_id,
+            "admitted_message_ids": self.admitted_message_ids,
+            "message_refs": tuple(stamp(ref) for ref in self.message_refs),
+            "artifact_refs": tuple(stamp(ref) for ref in self.artifact_refs),
+            "result_refs": tuple(stamp(ref) for ref in self.result_refs),
+        }
+        return EvidenceCatalog(**payload, digest=_catalog_digest(payload))
 
     def require(self, token: str, *, inspected: bool = False) -> EvidenceRef:
         """Resolve one citation token against this receipt, or refuse.
@@ -336,15 +338,16 @@ def build_stage_catalog(
 
     The read session resolves only identities and pointers - rows, digests,
     sizes - and no artifact byte is read while any session is open: the
-    pointers come back as plain values and the catalog is finished outside
-    the transaction, the byte door asking for each record's stored bytes
-    only after the read session's queries are done. ``inspected`` here is
-    the byte door's own verdict: the stored bytes were actually read through
-    the store and rehashed against the recorded digest. A record whose
-    bytes are missing, unreadable or tampered is named at most - ``metadata``
-    - so the receipt's :meth:`require` with ``inspected=True`` refuses it,
-    the projection never windows it, and the prompt renders it as named,
-    never read.
+    pointers come back as plain values and the catalog is finished with
+    no byte read at all: this door resolves identities and pointers ONLY,
+    so no artifact byte is read while any session is open. Every record-
+    kind ref is named (``metadata``) here; ``inspected`` is stamped later,
+    OUTSIDE any session, by :meth:`stamp_inspection` over the byte door's
+    verdict - the stored bytes actually read through the store and rehashed
+    against the recorded digest. A record whose bytes are missing, unreada
+    bly stored or tampered is never stamped, so the receipt's :meth:`require`
+    ``inspected=True`` refuses it, the projection never reads it, and the
+    prompt renders it as named, never read.
     """
 
     admitted, selected, conversation, operations = resolve_catalog_pointers(
@@ -355,8 +358,7 @@ def build_stage_catalog(
     )
     refs: list[EvidenceRef] = []
     for item in selected + conversation:
-        artifact_id, digest, size, media, name, storage_key = item
-        read = _verified_bytes(storage_key, size_bytes=int(size), sha256=digest)
+        artifact_id, digest, size, media, name, _storage_key = item
         refs.append(
             EvidenceRef(
                 kind="artifact",
@@ -365,7 +367,6 @@ def build_stage_catalog(
                 size_bytes=int(size),
                 media_type=media,
                 display_name=name,
-                availability="inspected" if read is not None else "metadata",
             )
         )
     message_refs = tuple(
@@ -386,16 +387,8 @@ def build_stage_catalog(
             id=UUID(operation_id),
             sha256=digest,
             operation_id=UUID(operation_id),
-            availability=(
-                "inspected"
-                if all(
-                    _verified_bytes(key, size_bytes=size, sha256=digest_row) is not None
-                    for key, size, digest_row in output_rows
-                )
-                else "metadata"
-            ),
         )
-        for operation_id, digest, output_rows in operations
+        for operation_id, digest, _output_rows in operations
     )
     payload = {
         "session_id": session_id,
@@ -417,22 +410,24 @@ def resolve_inspected_projection(
     *,
     max_refs: int = 8,
 ) -> tuple[tuple[EvidenceRef, tuple[Artifact, ...]], ...]:
-    """Window of inspected records the projection will read, as identity pairs.
+    """Window of record-kind identities the projection will read, as pairs.
 
     This is the answer stage's read path in two halves. This half resolves
-    WHICH records the bounded projection covers - only records the receipt
-    already marked ``inspected``, and only ``max_refs`` of them - and names
-    each one's durable artifact rows, the identities whose bytes the next
-    half reads (a committed result names every output row its operation
-    published). A record past the window is not read at all: it stays named,
-    never inspected, for as far as the stage's claim is concerned. No bytes
-    are touched here, so the read session this runs over can close before
-    any file I/O begins.
+    WHICH records the bounded projection covers - the record-kind refs
+    (artifact or operation), up to ``max_refs`` of them - and names each
+    one's durable artifact rows, the identities whose bytes the next half
+    reads (a committed result names every output row its operation
+    published). A record past the window is not read at all: it stays
+    named, never inspected, for as far as the stage's claim is concerned.
+    No bytes are touched here, so the read session this runs over can
+    close before any file I/O begins - and must: the byte half runs only
+    after the session closed, and :meth:`stamp_inspection` marks the
+    records whose bytes that half actually read and rehashed.
     """
 
     projection: list[tuple[EvidenceRef, tuple[Artifact, ...]]] = []
     for ref in catalog.refs:
-        if ref.availability != "inspected" or ref.kind == "message":
+        if ref.kind == "message":
             continue
         if len(projection) >= max_refs:
             break
