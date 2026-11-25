@@ -43,6 +43,11 @@ _SCENARIO_SCRIPTS = (
     "interpretation-task",
     "native-wages",
     "native-wages-result-only",
+    "native-chart",
+    "native-top-five",
+    "native-axis",
+    "native-axis-missing",
+    "native-style",
 )
 
 #: Sentinel: the journey injects its credential-free saver stand-in. Passing
@@ -192,6 +197,7 @@ class NativeJourney:
         *,
         scenario: str = "ordinary-two-turns",
         tools: bool = False,
+        profile_limits: dict | None = None,
         session_factory=TestSessionLocal,
         checkpointer=_INJECT_STAND_IN,
     ):
@@ -225,6 +231,13 @@ class NativeJourney:
 
             spec = profile_spec("primary-fixture")
             spec["capabilities"].update({"tool_calls": True, "parallel_tool_calls": False})
+            if profile_limits is not None:
+                # A lane that needs more than the deployment's default task
+                # ceilings declares them the way an operator does: the profile
+                # itself carries the caps, so the admission door resolves a
+                # snapshot that can admit them - nothing about the product
+                # changes and no authority function is replaced.
+                spec["limits"] = dict(profile_limits)
             configure_profiles(monkeypatch, [spec], "primary-fixture")
             monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute")
         self.transport = _RecordingScriptTransport(
@@ -263,6 +276,9 @@ class NativeJourney:
         )
         self.conversation_id: str | None = None
         self.worker_restarts = 0
+        #: Inbox entries this journey admitted through the durable inbox door,
+        #: counted so each lands the next input ordinal of its conversation.
+        self.pinned_sequence = 0
 
     def open_transport_gates(self) -> None:
         """Open this installation's own transport gates, as a deployment does."""
@@ -284,6 +300,7 @@ class NativeJourney:
         # conversation's submits carry only its own admitted ids. Clear in
         # place - the recording transport holds this same list.
         self.uploaded_ids.clear()
+        self.pinned_sequence = 0
         self.open_transport_gates()
         return self.conversation_id
 
@@ -324,7 +341,7 @@ class NativeJourney:
         )
         assert response.status_code == 200, f"preference write refused: {response.text}"
 
-    def submit(self, text: str) -> dict:
+    def submit(self, text: str, *, artifact_ids=None) -> dict:
         """Admit one message through real inbox admission and return its reply."""
         assert self.conversation_id is not None, "no conversation to submit into"
         payload = {
@@ -335,8 +352,11 @@ class NativeJourney:
             # The tool lane submits the uploads it just landed, exactly as the
             # browser client does; the ordinary lane keeps its plain shape.
             payload["enable_tools"] = True
-            if self.uploaded_ids:
-                payload["artifact_ids"] = list(self.uploaded_ids)
+            attached = (
+                list(self.uploaded_ids) if artifact_ids is None else list(artifact_ids)
+            )
+            if attached:
+                payload["artifact_ids"] = attached
         response = self.client.post(
             f"/api/runs/{self.conversation_id}/messages",
             json=payload,
@@ -346,6 +366,77 @@ class NativeJourney:
             "status_code": response.status_code,
             "body": response.json() if response.status_code == 202 else None,
         }
+
+    def attach_artifact(self, artifact_id: str) -> int:
+        """Note an artifact this conversation already owns as this turn's input.
+
+        A follow-up turn names an EARLIER artifact instead of uploading it
+        again: the browser echoes the identity the conversation already carries,
+        and the canned tool call names that input by the same ``@upload:<i>``
+        placeholder the recording transport resolves. The index this returns is
+        the one the scenario script's placeholder names.
+        """
+        self.uploaded_ids.append(str(artifact_id))
+        return len(self.uploaded_ids) - 1
+
+    def submit_pinned(self, text: str, *, artifact_ids=()) -> str:
+        """Admit one turn through the durable inbox door as a pinned episode.
+
+        The pinned episode is the shape R10 admits: its exact ceilings land in
+        the pre-claim snapshot, and the request document that names the episode
+        lives on the inbox entry - the public message envelope forbids the field
+        (:class:`MessageAdmissionRequest` is closed), so the lane lands the
+        input the way the maintained inbox door does and lets the maintained
+        promotion door admit it. Same session, same frontier, same queued
+        command: nothing about the product is bypassed.
+        """
+        import json
+        from uuid import UUID as _UUID
+
+        from src.openship.chat.models import Conversation, Message
+        from src.openship.runs.inbox.models import ConversationInboxEntry
+        from src.openship.runs.inbox.promotion import promote_next_message
+
+        assert self.conversation_id is not None, "no conversation to submit into"
+        with self.db_factory() as db:
+            conversation = db.get(Conversation, _UUID(self.conversation_id))
+            assert conversation is not None, "the lane lost its conversation"
+            message = Message(
+                conversation_id=conversation.id,
+                role="user",
+                message_kind="primary",
+                content=text,
+            )
+            db.add(message)
+            db.flush()
+            self.pinned_sequence += 1
+            db.add(
+                ConversationInboxEntry(
+                    conversation_id=conversation.id,
+                    message_id=message.id,
+                    client_request_id=f"pinned-{uuid.uuid4()}",
+                    request_digest="a" * 64,
+                    sequence=self.pinned_sequence,
+                    disposition="queued",
+                    status="queued",
+                    request_json=json.dumps(
+                        {
+                            "content": text,
+                            "enable_tools": True,
+                            "agent_mode": "auto",
+                            "artifact_ids": [str(item) for item in artifact_ids],
+                            "connector_selections": {},
+                            "scenario": "pinned-episode",
+                        },
+                        sort_keys=True,
+                    ),
+                )
+            )
+            db.flush()
+            run = promote_next_message(db, conversation_id=conversation.id)
+            assert run is not None, "the inbox door refused to promote its input"
+            db.commit()
+            return str(run.id)
 
     def drain(self) -> list[bool]:
         """Run the real worker over every queued command this installation holds."""
@@ -419,14 +510,17 @@ class NativeJourney:
         assert response.status_code == 200, f"snapshot read refused: {response.text}"
         return {"messages": response.json()}
 
-    def enable_sandbox(self, *, outputs: dict[str, bytes]):
+    def enable_sandbox(self, *, outputs: dict[str, bytes], per_step=None):
         """Install the maintained synthetic sandbox transport over canned bytes.
 
         The one external edge the connected task lane replaces: the OpenSandbox
         client transport answers with the maintained ``Provider`` stand-in whose
         command/listing/download replay this lane's declared output bytes.
         Everything else - the gateway, publication, the ledger and the store -
-        stays the product's own.
+        stays the product's own. A multi-step plan declares one output set per
+        step: the maintained listing door only accepts exactly the outputs the
+        step being dispatched asked for, so the canned replay answers per
+        command, in plan order.
         """
         import httpx
 
@@ -436,6 +530,7 @@ class NativeJourney:
         # This lane runs the general Python capability, not the analysis one.
         self._monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute")
         provider = Provider()
+        sets = list(per_step) if per_step is not None else [outputs]
 
         def command_response(body):
             # The maintained command route speaks NDJSON events: the terminal
@@ -448,18 +543,20 @@ class NativeJourney:
             )
 
         def listing(outputs_dir):
+            declared = sets[min(len(provider.commands) - 1, len(sets) - 1)]
             return [
                 {
                     "path": f"{outputs_dir}/{name}",
                     "size": len(data),
                     "type": "file",
                 }
-                for name, data in outputs.items()
+                for name, data in declared.items()
             ]
 
         def download(path):
             name = path.rsplit("/", 1)[-1]
-            return outputs.get(name)
+            declared = sets[min(len(provider.commands) - 1, len(sets) - 1)]
+            return declared.get(name)
 
         provider.command_response = command_response
         provider.listing = listing

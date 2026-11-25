@@ -159,11 +159,34 @@ def build_session_context(
     *,
     execution: ExecutionConfigV6,
     model_config: RunModelConfig,
+    active_run_id: UUID | None = None,
 ) -> ModelRequest:
-    """Build an untrimmed request and reject overflow before provider dispatch."""
+    """Build an untrimmed request and reject overflow before provider dispatch.
+
+    The request is the admitted projection, not the whole ledger: entries up to
+    this episode's input frontier are history, and the active episode's own
+    committed material - a tool result landed after a later user message was
+    queued - stays included while that later message stays out. Nothing is
+    trimmed or windowed: an oversized projection refuses with
+    ``context_limit_exceeded`` before any provider work, preserving the input
+    and the session.
+    """
+
+    if active_run_id is None:
+        task_context = getattr(execution, "task_context", None)
+        active = getattr(task_context, "root_run_id", None)
+    else:
+        active = active_run_id
+    # A session that never admitted an input carries no frontier (-1): there
+    # is no later-queued boundary to honor, so every committed entry is
+    # history. Once a frontier exists, entries past it belong to a later
+    # queued input - except the active episode's own material.
     messages = tuple(
         ChatMessage.model_validate(entry.message.model_dump(mode="python"))
         for entry in sorted(state.entries, key=lambda item: (item.sequence, str(item.id)))
+        if state.input_frontier < 0
+        or entry.sequence <= state.input_frontier
+        or entry.provenance.run_id == active
     )
     if not messages:
         raise ProviderError("invalid_request")

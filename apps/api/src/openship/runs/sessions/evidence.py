@@ -71,6 +71,20 @@ class EvidenceRef(FrozenModel):
             raise ValueError("an operation citation names its result digest and its record")
         return self
 
+    @property
+    def token(self) -> str:
+        """The one citation token this record carries, in its kind's shape.
+
+        The prompt surface and the validator share this door: a stage prompt
+        renders exactly these tokens, and a stage answer may only cite them.
+        A capability name or a bare UUID is never a token - the shapes below
+        are the only ones this catalog can name.
+        """
+
+        if self.kind == "message":
+            return f"message:{self.id}"
+        return f"{self.kind}:{self.id}:{self.sha256}"
+
 
 class EvidenceCatalog(FrozenModel):
     """The immutable receipt of what one stage's scope admitted.
@@ -106,6 +120,31 @@ class EvidenceCatalog(FrozenModel):
         if any(ref.kind not in ("operation", "report") for ref in self.result_refs):
             raise ValueError("the result receipt carries only committed result records")
         return self
+
+    @property
+    def refs(self) -> tuple[EvidenceRef, ...]:
+        """Every record this receipt admitted, in one ordered surface."""
+
+        return (*self.message_refs, *self.artifact_refs, *self.result_refs)
+
+    def require(self, token: str, *, inspected: bool = False) -> EvidenceRef:
+        """Resolve one citation token against this receipt, or refuse.
+
+        The token a stage prompt rendered is the token its validator admits:
+        an unknown, malformed, foreign or changed-digest token never resolves,
+        and a capability name or bare UUID is not a token this catalog can
+        name. ``inspected=True`` asks the stronger question - the stage claims
+        the record's BYTES prove it - so a metadata-only or missing record
+        refuses there while still resolving as plain evidence.
+        """
+
+        named = {ref.token: ref for ref in self.refs}
+        ref = named.get(token)
+        if ref is None:
+            raise EvidenceReferenceError("citation_not_admitted")
+        if inspected and ref.availability != "inspected":
+            raise EvidenceReferenceError("citation_not_inspected")
+        return ref
 
 
 class StagePrompt(FrozenModel):
@@ -172,6 +211,7 @@ def build_stage_catalog(
         raise EvidenceReferenceError("admitted_message_missing")
 
     refs: list[EvidenceRef] = []
+    selected_ids: set[UUID] = set()
     for artifact_ref in execution.selected_artifacts:
         row = db.get(Artifact, artifact_ref.id)
         if (
@@ -181,6 +221,7 @@ def build_stage_catalog(
             or row.size_bytes != artifact_ref.size_bytes
         ):
             raise EvidenceReferenceError("admitted_artifact_unreadable")
+        selected_ids.add(row.id)
         refs.append(
             EvidenceRef(
                 kind="artifact",
@@ -189,6 +230,37 @@ def build_stage_catalog(
                 size_bytes=row.size_bytes,
                 media_type=row.media_type,
                 display_name=row.display_name,
+            )
+        )
+    # Earlier-task artifacts are shared CONTEXT, never inherited authority:
+    # the admission pinned their identities into this run's snapshot, and this
+    # door cross-checks each against the durable row. A record whose stored
+    # bytes still prove the row's identity is ``inspected`` - a later stage may
+    # cite what it can actually read - while a row that lost its bytes stays
+    # ``metadata``: naming a chart's existence is never proof its bytes were
+    # inspected, and a foreign or drifted identity refuses outright.
+    from ..tasks.verification import _stored_bytes
+
+    for artifact in execution.conversation_artifacts:
+        if artifact.id in selected_ids:
+            continue
+        row = db.get(Artifact, artifact.id)
+        if (
+            row is None
+            or row.status != "ready"
+            or row.sha256 != artifact.sha256
+            or row.size_bytes != artifact.size_bytes
+        ):
+            raise EvidenceReferenceError("conversation_artifact_unreadable")
+        refs.append(
+            EvidenceRef(
+                kind="artifact",
+                id=row.id,
+                sha256=row.sha256,
+                size_bytes=row.size_bytes,
+                media_type=row.media_type,
+                display_name=row.display_name,
+                availability="inspected" if _stored_bytes(row) is not None else "metadata",
             )
         )
     message_refs = tuple(
@@ -253,17 +325,7 @@ def render_stage_prompt(catalog: EvidenceCatalog, *, purpose: str) -> StagePromp
     stage's own question differs, and that question belongs to the stage, not
     to the evidence.
     """
-    tokens: list[str] = [f"message:{ref.id}" for ref in catalog.message_refs]
-    tokens.extend(
-        f"artifact:{item.id}:{item.sha256}"
-        for item in catalog.artifact_refs
-        if item.sha256 is not None
-    )
-    tokens.extend(
-        f"operation:{item.id}:{item.sha256}"
-        for item in catalog.result_refs
-        if item.sha256 is not None
-    )
+    tokens: list[str] = [ref.token for ref in catalog.refs]
     surface = "\n".join(
         (
             f"Stage: {purpose}.",
@@ -282,17 +344,7 @@ def require_citations(catalog: EvidenceCatalog, tokens: tuple[str, ...]) -> tupl
     admission did not land.
     """
 
-    named = {
-        f"message:{ref.id}": ref for ref in catalog.message_refs
-    } | {
-        f"artifact:{ref.id}:{ref.sha256}": ref
-        for ref in catalog.artifact_refs
-        if ref.sha256 is not None
-    } | {
-        f"operation:{ref.id}:{ref.sha256}": ref
-        for ref in catalog.result_refs
-        if ref.sha256 is not None
-    }
+    named = {ref.token: ref for ref in catalog.refs}
     resolved = []
     for token in tokens:
         ref = named.get(token)

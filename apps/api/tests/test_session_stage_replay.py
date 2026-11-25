@@ -284,8 +284,8 @@ def test_committed_stage_survives_injected_failure(monkeypatch):
         db.query(SessionStageRecord)
         .filter(SessionStageRecord.session_id == session.id)
         .count()
-        == 3
-    ), "the turn's three stage identities (interpretation receipt, interpretation, generation) all stayed"
+        == 4
+    ), "the turn's four stage identities (interpretation receipt, interpretation, answer receipt, generation) all stayed"
     assert clients.calls == 1
     db.close()
 

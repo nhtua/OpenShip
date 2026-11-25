@@ -495,7 +495,10 @@ def evidence_only_assessment(
     """
     refs = sorted(_allowed_refs(progress, observations))
     return TaskAssessment(
-        classification="task",
+        # The durable-evidence fallback is a blocker, never a defaulted task:
+        # a diagnosis the model did not produce must not stand in as executable
+        # work, so the run says what is blocked instead of claiming a task.
+        classification="blocked",
         explanation=(
             "Inference is unavailable or refused; only durable evidence is shown. "
             "The recorded attempt may have dispatched work, so it is not assumed settled."
@@ -1175,9 +1178,12 @@ def _request_binding(request_text: str, request_words: str) -> tuple[str, str, s
     "do not compute the mean wage" binds nothing. The output is the one file
     the request asked to write, and the value's path inside it is the key the
     request NAMED: an explicit "under key X" answers under X - the operation
-    word never overrides an explicit key - and only when the request names no
-    key does its own operation word stand as the key. Two different explicit
-    keys leave the binding ambiguous and answer ``None``.
+    word never overrides an explicit key - and a request that names no answer
+    key leaves the binding ambiguous and answers ``None``, because the stage
+    never stands in for a contract the user never set. Naming a FILE is not
+    naming a key: "write a file named result.json" binds nothing. The key is
+    kept exactly as spelled - underscores, hyphens and case survive. Two
+    different explicit keys leave the binding ambiguous too.
     """
 
     affirmative, _negated = _requested_operations(request_words)
@@ -1201,15 +1207,16 @@ def _request_binding(request_text: str, request_words: str) -> tuple[str, str, s
                 columns.add(candidate)
     if len(columns) != 1:
         return None
-    # An explicitly named key is the request's own answer key, kept EXACTLY as
-    # spelled in the request (underscores and case survive): "under key avg_wage"
-    # answers under ``avg_wage``. The operation word never stands in as a key -
-    # a request that names no output key leaves the binding ambiguous and the
+    # Only an explicit answer-key form binds: "under key X" or "key: X", kept
+    # EXACTLY as spelled - underscores, hyphens and case survive, so "avg-wage"
+    # never truncates to "avg". Naming a file ("a file named result.json") is
+    # not naming a key, and the operation word never stands in as one: a
+    # request that names no answer key leaves the binding ambiguous and the
     # stage abstains. Two different explicit keys are ambiguous too.
     explicit = {
         item.group(1)
         for item in re.finditer(
-            r"\b(?:under[ \t]+key|key[:\s]|named[ \t]+)[\"']?([A-Za-z0-9_]+)",
+            r"\b(?:under[ \t]+key|key[:\s])[\"']?([A-Za-z0-9_-]+)",
             request_text,
         )
     }

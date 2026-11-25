@@ -410,7 +410,7 @@ def admit_session_input(
         _owned_artifact_refs,
         _resolve_task_selection,
     )
-    from ..tasks.contracts import TaskContext, TaskLimits
+    from ..tasks.contracts import ConversationArtifact, TaskContext, TaskLimits
     from ..tasks.v6_contracts import ConversationEpisodeLimits, ExecutionConfigV6
 
     model_config = _resolve_task_selection(
@@ -576,6 +576,30 @@ def admit_session_input(
         raise SessionAdmissionError(
             "v6 admission cannot represent a task with zero tool calls"
         )
+    conversation_artifact_rows = (
+        db.query(Artifact)
+        .filter(
+            Artifact.conversation_id == conversation.id,
+            Artifact.project_id == project.id,
+            Artifact.status == "ready",
+            Artifact.mutability == "immutable",
+        )
+        .order_by(Artifact.created_at.desc())
+        .limit(16)
+        .all()
+    )
+    selected_ids = {ref.id for ref in selected_artifacts}
+    conversation_artifacts = tuple(
+        ConversationArtifact(
+            id=row.id,
+            name=row.display_name or "",
+            media_type=row.media_type or "application/octet-stream",
+            size_bytes=row.size_bytes,
+            sha256=row.sha256,
+        )
+        for row in conversation_artifact_rows
+        if row.id not in selected_ids
+    )
     execution = ExecutionConfigV6(
         runtime_generation=RUNTIME_GENERATION,
         session_id=session.id,
@@ -586,7 +610,7 @@ def admit_session_input(
         connector_refs=connector_refs,
         credential_binding_refs=credential_binding_refs,
         admitted_context_message_ids=(),
-        conversation_artifacts=(),
+        conversation_artifacts=conversation_artifacts,
         preferred_search_kind=preferred_search_kind,
         aws_read_catalog_digest=load_aws_read_catalog().digest,
         limits=ExecutionLimits(),

@@ -38,15 +38,29 @@ def append_session_entry(
     )
     if session is None:
         raise ConversationIntegrityError(f"session {session_id} does not exist")
-    if (
-        db.query(SessionEntry.id)
+    existing = (
+        db.query(SessionEntry)
         .filter(
             SessionEntry.session_id == session_id,
             SessionEntry.stable_id == stable_id,
         )
         .first()
-    ):
-        raise ConversationIntegrityError(f"session entry stable ID {stable_id!r} already exists")
+    )
+    if existing is not None:
+        # Replay is a no-op, conflict is an integrity error: a resumed worker
+        # re-appends the entry it already landed, and the same stable ID naming
+        # the SAME record answers with the committed row instead of paying a
+        # second sequence. The same ID naming a DIFFERENT record poisons the
+        # session and refuses, leaving the committed entry intact.
+        if (
+            existing.provenance == provenance
+            and existing.reference_type == reference_type
+            and str(existing.reference_id) == str(reference_id)
+        ):
+            return existing
+        raise ConversationIntegrityError(
+            f"session entry stable ID {stable_id!r} already names another record"
+        )
     last = (
         db.query(SessionEntry.sequence)
         .filter(SessionEntry.session_id == session_id)

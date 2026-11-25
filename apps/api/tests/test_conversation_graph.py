@@ -68,13 +68,14 @@ def _runtime(
     conversation_id=None,
     project_id=None,
     session_factory=None,
+    input_frontier=0,
 ):
     catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
     execution = ExecutionConfigV6.model_construct(
         runtime_generation="v6-native-1",
         session_id=session_id or uuid4(),
         session_epoch=1,
-        input_frontier=0,
+        input_frontier=input_frontier,
         allowed_capabilities=(),
         selected_artifacts=(),
         profile_catalog=catalog,
@@ -180,6 +181,7 @@ def _durable_runtime_factory(
     *,
     content: str = "hello",
     context_bytes=1024,
+    input_frontier=0,
 ):
     """A unit runtime over a real durable session, seeded through its own door."""
     from tests.conftest import TestSessionLocal
@@ -191,6 +193,7 @@ def _durable_runtime_factory(
         context_bytes=context_bytes,
         session_id=session_id,
         session_factory=TestSessionLocal,
+        input_frontier=input_frontier,
     )
     return lambda: runtime
 
@@ -203,6 +206,7 @@ def _runtime_factory(
     session_id=None,
     conversation_id=None,
     project_id=None,
+    input_frontier=0,
 ):
     runtime = _runtime(
         clients,
@@ -211,6 +215,7 @@ def _runtime_factory(
         session_id=session_id,
         conversation_id=conversation_id,
         project_id=project_id,
+        input_frontier=input_frontier,
     )
     return lambda: runtime
 
@@ -343,7 +348,7 @@ def test_incompatible_provider_private_state_not_forwarded():
     graph = build_conversation_graph(
         InMemorySaver(),
         runtime_factory=_durable_runtime_factory(
-            clients, content="question"
+            clients, content="question", input_frontier=4
         ),
     )
     entries = [
@@ -399,13 +404,20 @@ def test_incompatible_provider_private_state_not_forwarded():
     )
 
     sent = clients.requests[0].messages
-    assert [(message.role, message.content) for message in sent] == [
+    # The durable answer stage is shown its admitted citation surface after
+    # the full history: the stage instruction names the admitted tokens, and
+    # no provider-private continuation ever rides in a forwarded message.
+    sent_pairs = [(message.role, message.content) for message in sent]
+    assert sent_pairs[:5] == [
         ("user", "question"),
         ("assistant", ""),
         ("tool", '{"value": "y"}'),
         ("assistant", "normalized reply"),
         ("user", "next"),
     ]
+    assert len(sent_pairs) == 6
+    assert sent_pairs[5][0] == "user"
+    assert sent_pairs[5][1].startswith("Answer only from the admitted conversation")
     assert all(message.continuation is None for message in sent)
 
 

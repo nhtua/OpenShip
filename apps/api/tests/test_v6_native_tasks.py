@@ -345,7 +345,7 @@ def test_replayed_stage_context_answers_with_the_committed_receipt(
                     refs.append(row.stage_key)
             except ValueError:
                 continue
-        assert len(refs) == 1, "exactly one committed input receipt for this turn"
+        assert len(refs) == 2, "one committed input receipt per paid stage for this turn"
         message = (
             db.query(Message)
             .filter(

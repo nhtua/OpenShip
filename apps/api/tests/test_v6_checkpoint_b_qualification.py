@@ -135,7 +135,9 @@ def _v6_worker_lane(
     admitted before this turn.
     """
     monkeypatch.setattr(settings, "planning_v2_enabled", True)
-    lane = _v6_dispatch_lane(monkeypatch)
+    # The current turn's input lands right after the published history, so the
+    # episode's frontier is the sequence it lands on.
+    lane = _v6_dispatch_lane(monkeypatch, input_frontier=len(prior_public))
     worker = Worker(
         worker_id=lane["claim"].worker_id,
         session_factory=TestSessionLocal,

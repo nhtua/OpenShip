@@ -23,13 +23,15 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 from typing_extensions import TypedDict
 
+from ..providers.contracts import ChatMessage, ModelRequest
 from ..providers.errors import ProviderError
 from .nodes.execution import build_nodes as build_execution_nodes
 from .nodes.interpretation import build_nodes as build_interpretation_nodes
 from .nodes.planning import build_nodes as build_planning_nodes
 from .nodes.publication import build_nodes as build_publication_nodes
-from .sessions.context import build_session_context
+from .sessions.context import build_session_context, build_stage_context
 from .sessions.eligibility import STATE_VERSION
+from .sessions.evidence import render_stage_prompt
 from .sessions.runtime import SessionRuntime
 from .sessions.state import ConversationEntry, ConversationState, merge_entries
 
@@ -285,24 +287,78 @@ def build_conversation_graph(
             )
         except (TypeError, ValueError, ValidationError) as invalid:
             raise ProviderError("invalid_request", cause=invalid) from invalid
+        session_factory = runtime.session_factory
+        if session_factory is None:
+            raise ProviderError("configuration_error")
+        from .sessions.stages import (
+            StageKey,
+            StageResult,
+            commit_stage_input,
+            commit_stage_result,
+            load_committed_stage,
+            mark_uncommitted_generation_dispositions,
+        )
+
+        # The answer stage is shown the same admitted receipt the reasoning
+        # stages share: one catalog, one citation surface, one committed stage
+        # input before the stage pays. Its instruction names the admitted
+        # tokens; the stage's own later response never re-enters its own input.
         request = build_session_context(
             conversation_state,
             execution=runtime.execution,
             model_config=runtime.model_config,
         )
+        # A runtime over a durable session is shown the same admitted receipt
+        # the reasoning stages share: one catalog, one citation surface, one
+        # committed stage input before the stage pays. A unit-door runtime
+        # with no durable session keeps its plain shape - there is no receipt
+        # to share there.
+        stage_db = session_factory()
+        if stage_db is not None:
+            with stage_db as db:
+                stage_context = build_stage_context(
+                    db,
+                    state=conversation_state,
+                    runtime=runtime,
+                    purpose="answer",
+                )
+                input_key = StageKey(
+                    session_id=runtime.execution.session_id,
+                    epoch=runtime.execution.session_epoch,
+                    run_id=runtime.run_id,
+                    purpose="stage-input",
+                    plan_revision=0,
+                    step_id="answer",
+                    attempt=None,
+                    input_digest=stage_context.input_digest,
+                    evidence_digest=stage_context.evidence_digest,
+                    model_binding=stage_context.model_binding,
+                )
+                commit_stage_input(db, key=input_key, context=stage_context)
+                db.commit()
+            citations = render_stage_prompt(
+                stage_context.catalog, purpose="answer from the admitted evidence"
+            )
+            request = ModelRequest(
+                messages=request.messages
+                + (
+                    ChatMessage(
+                        role="user",
+                        content=(
+                            "Answer only from the admitted conversation and cite "
+                            "only these admitted records:\n" + citations.prompt
+                        ),
+                    ),
+                ),
+                max_output_tokens=request.max_output_tokens,
+                tools=(),
+                tool_choice="none",
+                required_capabilities=request.required_capabilities,
+            )
         client = runtime.clients
         answer_call = getattr(client, "answer", None)
         if answer_call is None:
             raise ProviderError("configuration_error")
-        session_factory = runtime.session_factory
-        if session_factory is None:
-            raise ProviderError("configuration_error")
-        from .sessions.stages import (
-            StageResult,
-            commit_stage_result,
-            load_committed_stage,
-            mark_uncommitted_generation_dispositions,
-        )
 
         stage_key = _generation_stage_key(entries, runtime)
         result = None

@@ -922,6 +922,74 @@ def test_plan_draft_abstains_when_the_request_names_no_key(monkeypatch, tmp_path
         assert refused.value.code == "invalid_response"
 
 
+def test_plan_draft_binds_a_hyphenated_key_exactly(monkeypatch, tmp_path):
+    """An explicit key keeps its hyphens: ``avg-wage`` never truncates to ``avg``.
+
+    "under key avg-wage" names the answer key with a hyphen in it. Truncating
+    the capture at the hyphen would bind ``avg`` and refuse the very key the
+    user named, so the key is kept EXACTLY as spelled: the draft answering
+    under the operation word's synonym refuses and the draft answering under
+    ``avg-wage`` validates with that whole key as its path.
+    """
+    request = "Compute the average wage and write result.json under key avg-wage"
+    lane = _lane(monkeypatch, tmp_path, content=request)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+    for path, must_refuse in (["average"], True), (["avg-wage"], False):
+        draft = _draft(
+            goal=request,
+            steps=[_compute_step(reviewed_check={"json_path": path})],
+        )
+        if must_refuse:
+            with pytest.raises(ProviderError) as refused:
+                validate_plan_draft(
+                    draft,
+                    task_id=task_id,
+                    revision=1,
+                    execution=lane["execution"],
+                    catalog=catalog,
+                )
+            assert refused.value.code == "invalid_response"
+        else:
+            plan = validate_plan_draft(
+                draft,
+                task_id=task_id,
+                revision=1,
+                execution=lane["execution"],
+                catalog=catalog,
+            )
+            assert plan.steps[0].completion_criteria[0].json_path == ("avg-wage",)
+
+
+def test_plan_draft_abstains_when_only_a_file_is_named(monkeypatch, tmp_path):
+    """Naming a FILE names no answer key: the stage abstains, it never borrows.
+
+    "write a file named result.json" names the output file and the word
+    ``named`` - but no answer key at all. Borrowing the file's name as the key
+    would invent a contract the user never set, so the binding is ambiguous
+    and every draft - naming the file's own word or the operation word - is
+    refused.
+    """
+    request = "Compute the mean wage and write a file named result.json"
+    lane = _lane(monkeypatch, tmp_path, content=request)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+    for path in (["result"], ["mean"]):
+        draft = _draft(
+            goal=request,
+            steps=[_compute_step(reviewed_check={"json_path": path})],
+        )
+        with pytest.raises(ProviderError) as refused:
+            validate_plan_draft(
+                draft,
+                task_id=task_id,
+                revision=1,
+                execution=lane["execution"],
+                catalog=catalog,
+            )
+        assert refused.value.code == "invalid_response"
+
+
 def test_plan_draft_result_only_step_cites_declared_input(monkeypatch, tmp_path):
     """A result-only step's check binds to a DECLARED input, never its own output.
 

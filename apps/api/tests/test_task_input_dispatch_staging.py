@@ -195,11 +195,18 @@ def test_session_context_honors_admitted_per_request_output_ceiling():
     model_config = SimpleNamespace(
         limits=SimpleNamespace(max_output_tokens=4000, max_context_bytes=100000)
     )
-    state = SimpleNamespace(entries=(SimpleNamespace(
-        sequence=1, id=uuid.uuid4(), message=SimpleNamespace(
-            model_dump=lambda **_: {"role": "user", "content": "hello"}
-        )
-    ),))
+    state = SimpleNamespace(
+        input_frontier=1,
+        entries=(
+            SimpleNamespace(
+                sequence=1,
+                id=uuid.uuid4(),
+                message=SimpleNamespace(
+                    model_dump=lambda **_: {"role": "user", "content": "hello"}
+                ),
+            ),
+        ),
+    )
     assert build_session_context(
         state, execution=execution, model_config=model_config
     ).max_output_tokens == 777

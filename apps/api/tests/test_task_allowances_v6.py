@@ -204,7 +204,7 @@ def test_each_dimension_checks_episode_boundary(dimension):
 # narration of what the code says.
 
 
-def _v6_dispatch_lane(monkeypatch, *, episode_limits=None, cycle_total_attempts=2):
+def _v6_dispatch_lane(monkeypatch, *, episode_limits=None, cycle_total_attempts=2, input_frontier=0):
     """One seeded v6 SQLite lane: pinned snapshot, saved plan, live cycle, lease.
 
     The lane is what a restarted worker sees: every authority the step and
@@ -318,7 +318,7 @@ def _v6_dispatch_lane(monkeypatch, *, episode_limits=None, cycle_total_attempts=
             runtime_generation="v6-native-1",
             session_id=session.id,
             session_epoch=session.epoch,
-            input_frontier=0,
+            input_frontier=input_frontier,
             allowed_capabilities=(python_ref,),
             aws_read_catalog_digest="a" * 64,
             task_context=TaskContext(

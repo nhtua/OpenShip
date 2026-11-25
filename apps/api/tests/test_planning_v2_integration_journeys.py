@@ -601,7 +601,7 @@ def test_restart_replays_committed_effects_without_generation():
             if "text" in StageResult.model_validate_json(row.result_reference).payload
         ]
         assert len(committed) == 1, "the stage was committed exactly once"
-        assert len(stage_rows) == 3, "the admitted receipt and both stage identities stayed committed"
+        assert len(stage_rows) == 4, "the admitted receipts and both stage identities stayed committed"
         assert committed[0].stage_key == committed[0].digest
         assert clients.calls == 1, (
             "the restart reused the committed stage: no second generation"

@@ -1124,3 +1124,46 @@ or newly added; nothing retired):
   (rewrite-current): the replay checks now cover the stored REQUEST too - a
   receipt whose request payload was edited in the ledger (digests untouched)
   is refused before any reuse.
+
+## Fix round 5 addenda (Task 3)
+
+Node-ID transitions recorded by the Task 3 fix round (all listed node IDs RETAINED
+or newly added; nothing retired; every rewrite below keeps the case's original
+safety claim and only re-pins it onto the current product shape):
+
+- `tests/test_v6_native_evidence.py`, `tests/test_v6_native_history.py`,
+  `tests/test_v6_native_context.py`, `tests/test_v6_native_followups.py` (new,
+  owner Task 3): the shared stage catalog, scoped evidence reads, the frontier
+  projection, the replay-safe transcript append and the restart follow-up
+  journey. The connected manifest grows from 16 to 24 nodes.
+- `tests/test_session_history.py::test_duplicate_stable_id_is_integrity_error_without_poisoning_transaction`
+  (rewrite-current): replaying the same stable_id with the SAME provenance and
+  reference is a no-op that returns the existing row; only a conflicting
+  binding raises the integrity error, so the transaction stays unpoisoned.
+- `tests/test_conversation_graph.py::test_incompatible_provider_private_state_not_forwarded`
+  (rewrite-current): the durable answer stage now names its admitted citation
+  surface after the full history, so the forwarded list keeps the five public
+  lines plus the trailing stage instruction; the provider-private continuation
+  is still refused in every forwarded message. The unit lane declares its
+  episode frontier (the new input's sequence) instead of pinning 0.
+- `tests/test_session_stage_replay.py::test_committed_stage_survives_injected_failure`
+  (rewrite-current): the turn's committed stage identities grow from three to
+  four - the answer stage commits its own admitted input receipt before it
+  pays - and the injected-failure replay still recovers every one of them.
+- `tests/test_planning_v2_integration_journeys.py::test_restart_replays_committed_effects_without_generation`
+  (rewrite-current): committed stage rows grow from three to four for the same
+  answer receipt; the restart still performs no second generation.
+- `tests/test_v6_native_tasks.py::test_replayed_stage_context_answers_with_the_committed_receipt`
+  (rewrite-current): committed input receipts grow from one to two (interpret
+  and answer); the replay still answers only from committed receipts.
+- `tests/test_task_input_dispatch_staging.py::test_session_context_honors_admitted_per_request_output_ceiling`
+  (rewrite-current): the unit state stand-in now carries its episode frontier
+  (1) beside its entries, the shape the projection reads.
+- `tests/test_v6_checkpoint_b_qualification.py::test_v6_admission_draws_bounded_history_only`
+  and the shared `_v6_dispatch_lane` (rewrite-current): the lane declares the
+  frontier its current input actually lands on (after the published history),
+  the shape admission writes; the bounded-history claim is unchanged.
+- `tests/test_conversation_inbox_promotion.py::test_queued_message_does_not_enter_active_run_context`
+  (rewrite-current): the promoted turn's request keeps "FUTURE MESSAGE" as its
+  last PUBLIC line, followed by the answer stage's admitted citation
+  instruction; the queued message still never enters the active run's context.

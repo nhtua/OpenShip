@@ -366,7 +366,11 @@ def test_queued_message_does_not_enter_active_run_context(
         worker.engine.dispose()
     messages = next_transport.seen_kwargs["messages"]
     assert any(message.get("content") == "FUTURE MESSAGE" for message in messages)
-    assert messages[-1]["content"] == "FUTURE MESSAGE"
+    # The durable answer stage names its admitted citation surface after the
+    # public transcript: the last PUBLIC line is still the turn being admitted.
+    assert messages[-2]["content"] == "FUTURE MESSAGE"
+    assert messages[-1]["role"] == "user"
+    assert messages[-1]["content"].startswith("Answer only from the admitted conversation")
 
 
 def test_queued_message_does_not_prevent_first_turn_title(monkeypatch):
