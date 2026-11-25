@@ -84,7 +84,7 @@
     },
     "answer": {
       "parts": [
-        "The chart.json document shows the X axis is the city, read from the admitted chart record."
+        "The chart's X axis is the city, read from the admitted chart document.\nBacked by:"
       ],
       "finish_reason": "stop",
       "usage": [

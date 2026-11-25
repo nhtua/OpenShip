@@ -1284,3 +1284,50 @@ attempt, operation, verdict or summary row as fixture success.
   citation refuses, message-only answer publishes, unattributed artifact claim
   refuses), the size door's instruction-only crossing, and the default episode's
   accounting door refusing the next dispatch charge.
+
+## Task 3 fix round 3 (scoped re-review of 94f3792)
+
+The same rules apply: every entry below keeps the case's original safety claim
+and only re-pins it onto the current product shape. Nothing was weakened,
+xfailed, deselected or deleted; no connected case composes a task, plan,
+attempt, operation, verdict or summary row as fixture success.
+
+- `src/openship/runs/sessions/evidence.py` (product doors): `read_inspected_evidence`
+  split into `resolve_inspected_projection` (identity window over the read
+  session) and `read_projected_bytes` (store read with no session open);
+  `render_stage_prompt` renders `[inspected]` only for refs whose bytes the
+  call actually carries and marks every cut excerpt - artifact and operation
+  alike - with `[truncated]` from the read's full size; `declared_backing`
+  reads the answer contract's `Backed by:` declaration.
+- `src/openship/runs/conversation_graph.py` (answer stage): the citation rule
+  now ties a cited artifact to the projection the provider actually received
+  (a receipt-marked `inspected` record past the window is named, not read),
+  validates the declared backing (a `Backed by:` line must name records this
+  turn read), and drops the display-name heuristic; the evidence read closes
+  its read session before the byte read, and the receipt commit re-validates
+  the artifact identities whose bytes were used.
+- `tests/fixtures/planning_v2/native_journey.py` - `_SCENARIO_SCRIPTS` gained
+  `native-window-cite` and `native-nine-step` (new pre-generated scripts).
+- `tests/fixtures/planning_v2/responses/native-uncited-artifact-claim.json`
+  (fixture rewrite): the declared-backed answer now carries the contract's
+  `Backed by:` line naming no record, so the refusal is the declaration door,
+  not a name match.
+- `tests/fixtures/planning_v2/responses/native-message-only.json` (fixture
+  rewrite): the message-only answer names the admitted `chart.json` file and
+  still declares nothing, so the case pins the publishing side of the new
+  contract.
+- `tests/test_v6_native_followups.py::test_uncited_artifact_claim_refuses_unattributed_answer`
+  and `test_message_only_answer_publishes_without_citation` (rewrite-current):
+  re-pinned onto the declared-backing contract (declaration naming nothing
+  refuses; naming a file with no declaration publishes).
+- `tests/test_v6_native_followups.py::test_default_episode_ceiling_refuses_next_dispatch_at_the_door`
+  (rewrite, product-stop): the lane's model now answers with a nine-step plan
+  - one more dispatch than the admitted episode allowance - and the case
+  observes the PRODUCT's stop at the planning door (truthful refusal, zero
+  task/attempt/operation rows, zero sandbox commands, the nine steps' scripted
+  answers never consumed); no case calls the accounting door itself any more.
+  `native-nine-step.json` is its pre-generated script.
+- `tests/test_v6_native_followups.py::test_beyond_window_citation_refuses_unread_backing`
+  and `test_answer_excerpts_mark_their_cut_bytes` (new, owner Task 3): a claim
+  citing a receipt-inspected record the projection window never reached is
+  refused, and a projection cut at its bound renders `[truncated]`.

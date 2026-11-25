@@ -35,11 +35,6 @@ from src.openship.runs.sessions.evidence import (
     cited_tokens,
 )
 from src.openship.runs.sessions.models import SessionStageRecord
-from src.openship.runs.tasks.allowances import (
-    WorkCharge,
-    allowance_snapshot,
-    evaluate_allowance,
-)
 from src.openship.runs.tasks.models import TaskRecord, TaskStepAttempt
 from src.openship.runs.tasks.v6_contracts import (
     ConversationEpisodeLimits,
@@ -50,6 +45,10 @@ from tests.fixtures.planning_v2.native_journey import NativeJourney
 
 #: The wages fixture every leg of this journey reads.
 WAGES = "city,wage\nAlder,10\nBirch,20\nCedar,30\nDogwood,40\nElm,50\nFir,60\n"
+
+#: A wage table whose chart document outgrows the projection's per-record
+#: bound, so the answer's excerpt is a cut one.
+BIG_WAGES = "city,wage\n" + "".join(f"Cityname{n:02d},{n}\n" for n in range(1, 41))
 
 #: The ceilings the lane's own profile declares, the way an operator declares
 #: caps: the pre-claim snapshot the promotion door pins then carries exactly
@@ -665,19 +664,24 @@ def test_message_only_answer_publishes_without_citation(
         )
     assert artifacts, "the conversation this answer belongs to bears artifacts"
     assert not cited_tokens(answer.content), "the answer cites no admitted record"
-    assert "chart" in answer.content
+    assert "chart.json" in answer.content, (
+        "naming a record is not backing: a message-only answer that merely "
+        "mentions an admitted file still publishes"
+    )
     assert journey.live_factory_calls == []
 
 
 def test_uncited_artifact_claim_refuses_unattributed_answer(
     client, authorized_client, monkeypatch, tmp_path
 ):
-    """An answer that names an admitted record but cites nothing is refused.
+    """A declared-backed answer that cites nothing is refused.
 
-    Same unreadable-bytes conversation and same doors as the metadata leg, but
-    this script's answer states its claim about the chart document without any
-    citation: the claim is presented as backed by a record this turn was shown
-    and never attributed, so the stage refuses it instead of publishing.
+    Artifact backing is part of the answer contract, not a guess over prose:
+    this script's answer DECLARES its claim backed - the contract's ``Backed
+    by:`` line - and names no record on it. A declared-backed claim with no
+    record this turn actually read behind it is refused by the stage, so no
+    assistant message lands, the admitted turn and the session stay as they
+    are, and the run ends short of completed.
     """
 
     journey = _lane(
@@ -700,6 +704,134 @@ def test_uncited_artifact_claim_refuses_unattributed_answer(
         run = db.get(Run, UUID(run_id))
     assert answers == [], "the unattributed claim was never published"
     assert run.status not in ("completed", "queued")
+    assert journey.live_factory_calls == []
+
+
+def test_beyond_window_citation_refuses_unread_backing(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """Citing a record the projection window never reached is refused.
+
+    The conversation bears more inspected records than the answer's bounded
+    projection reads, so the receipt marks every one of them inspected while
+    the window covers only part of them: a record past the window is named,
+    never read. The first turn answers about the conversation itself and
+    publishes; the request it actually paid names which records the window
+    left out. The next turn's answer rests its claim on exactly one of those
+    and cites it - the citation resolves, and the receipt really did mark
+    that record inspected - but its bytes were never in the projection the
+    provider was given, so the stage refuses its own answer.
+    """
+
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-window-cite")
+    journey.enable_sandbox()
+    journey.create_conversation(title="Projection window")
+    uploads = [
+        journey.upload_csv("wages.csv" if n == 1 else f"wages{n}.csv", WAGES)
+        for n in range(1, 9)
+    ]
+    assert journey.submit_turn(CHART_REQUEST, artifact_ids=uploads)
+    assert journey.drain() == [True]
+    conversation_id = UUID(journey.conversation_id)
+
+    first_turn = journey.submit_turn(AXIS_REQUEST)
+    assert journey.drain() == [True]
+    with TestSessionLocal() as db:
+        published = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "assistant",
+                Message.run_id == UUID(first_turn),
+            )
+            .one()
+        )
+    assert not cited_tokens(published.content), "the first answer cites nothing"
+
+    # The request the first answer actually paid names the records the window
+    # left out: they render as named, never read.
+    served = "\n".join(item for item in journey.transport.observed_contents[-1] if item)
+    beyond = [
+        line.split(" [")[0]
+        for line in served.splitlines()
+        if line.startswith("artifact:") and line.endswith(" [metadata]")
+    ]
+    assert beyond, "the window left admitted records named, not read"
+    token = beyond[0]
+
+    run_id = journey.submit_turn(AXIS_REQUEST)
+    assert journey.drain() == [True]
+    with TestSessionLocal() as db:
+        answers = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "assistant",
+                Message.run_id == UUID(run_id),
+            )
+            .all()
+        )
+        run = db.get(Run, UUID(run_id))
+        execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
+        catalog = build_stage_catalog(
+            db, session_id=run.session_id, run_id=run.id, execution=execution
+        )
+        admitted_turn = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "user",
+                Message.run_id == UUID(run_id),
+            )
+            .one()
+        )
+    assert answers == [], "the beyond-window citation was never published"
+    assert run.status not in ("completed", "queued")
+    assert admitted_turn.content == AXIS_REQUEST, "the admitted turn stays as it was"
+    # The receipt really marked the cited record inspected: the refusal is the
+    # projection window, not an unreadable record.
+    assert catalog.require(token).availability == "inspected"
+    served = "\n".join(item for item in journey.transport.observed_contents[-1] if item)
+    assert f"{token} [metadata]" in served
+    assert f"{token} [inspected]" not in served
+    assert journey.live_factory_calls == []
+
+
+def test_answer_excerpts_mark_their_cut_bytes(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """A projection cut at its bound says so: the record's line is marked.
+
+    The chart document this lane's program writes is longer than the
+    projection's per-record bound, so the answer is shown only its first
+    bytes - and the line that carries them carries ``[truncated]`` beside
+    them, so a stage can never pass a bound-limited read off as the whole
+    record. The answer still publishes: its citation names a record whose
+    bytes really were in the projection.
+    """
+
+    journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-axis")
+    leg = _chart_leg(journey, BIG_WAGES)
+    chart = leg["chart"]
+    token = f"artifact:{chart.id}:{chart.sha256}"
+    journey.evidence_tokens.append(token)
+    run_id = journey.submit_turn(AXIS_REQUEST)
+    assert journey.drain() == [True]
+    with TestSessionLocal() as db:
+        answer = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == UUID(leg["conversation_id"]),
+                Message.role == "assistant",
+                Message.run_id == UUID(run_id),
+            )
+            .one()
+        )
+    assert token in answer.content, "the answer cites the record it read"
+    served = "\n".join(item for item in journey.transport.observed_contents[-1] if item)
+    line = next(item for item in served.splitlines() if item.startswith(token))
+    assert "[inspected] bytes read:" in line
+    assert line.endswith("[truncated]"), "the excerpt cut at the projection bound says so"
     assert journey.live_factory_calls == []
 
 
@@ -772,55 +904,65 @@ def test_answer_instruction_alone_crosses_the_context_door(
 def test_default_episode_ceiling_refuses_next_dispatch_at_the_door(
     client, authorized_client, monkeypatch, tmp_path
 ):
-    """Untouched defaults: the accounting door refuses the dispatch it wants next.
+    """The PRODUCT needs a ninth dispatch and its own door refuses it.
 
-    The plan the lane's model answers with draws the work in eight steps - the
-    default episode's whole step ceiling, admitted as legal. Every step runs and
-    verifies, so nothing here is a repair and nothing is a retry: the ledger's
-    episode accounting now sits exactly at the ceiling, and the same door that
-    admits every dispatch (:func:`evaluate_allowance`, the one ``reserve_task_work``
-    and the repair routing share) refuses the next step's charge on the episode
-    dimension. The ninth model turn is never paid and its scripted answer is
-    never consumed.
+    The plan the lane's model answers with genuinely asks for nine steps of
+    work - one more than the default episode's admitted step allowance can
+    dispatch. The refusal is the product's own, not a door the case calls:
+    the planning door evaluates the plan's step demand against the admitted
+    episode allowance, refuses it, and the episode ends at the truthful
+    refusal - no task row, no attempt, no operation, no sandbox command, and
+    the nine steps' scripted answers are never consumed. Nothing here is a
+    repair and no retry is involved.
     """
 
     journey = _lane(
-        monkeypatch, client, authorized_client, tmp_path, "native-eight-step", pinned=False
+        monkeypatch, client, authorized_client, tmp_path, "native-nine-step", pinned=False
     )
     journey.enable_sandbox()
     journey.create_conversation(title="Default episode ceiling")
     uploaded = journey.upload_csv("wages.csv", WAGES)
-    assert journey.submit_turn(TWO_PASS_REQUEST, artifact_ids=[uploaded])
+    run_id = journey.submit_turn(TWO_PASS_REQUEST, artifact_ids=[uploaded])
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
-        task = (
-            db.query(TaskRecord).filter_by(conversation_id=UUID(journey.conversation_id)).one()
+        run = db.get(Run, UUID(run_id))
+        tasks = (
+            db.query(TaskRecord)
+            .filter_by(conversation_id=UUID(journey.conversation_id))
+            .count()
         )
-        attempts = (
-            db.query(TaskStepAttempt)
-            .filter_by(task_id=task.id, run_id=task.run_id)
-            .all()
+        attempts = db.query(TaskStepAttempt).filter_by(run_id=UUID(run_id)).count()
+        operations = (
+            db.query(ToolOperation).filter_by(conversation_id=UUID(journey.conversation_id)).count()
         )
-        commands = len(journey.sandbox_provider.commands)
-        run = db.get(Run, task.run_id)
-        snapshot = allowance_snapshot(db, task_id=task.id, run=run)
-    next_step = evaluate_allowance(
-        snapshot,
-        WorkCharge(steps=1, model_turns=1, generation_attempts=1),
+        execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
+        refusal = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == UUID(journey.conversation_id),
+                Message.role == "assistant",
+                Message.run_id == UUID(run_id),
+            )
+            .one()
+        )
+    assert (
+        tasks == 0 and attempts == 0 and operations == 0
+    ), "the over-ceiling plan opened no task, no attempt and no operation"
+    assert execution.episode_limits.max_plan_steps == 8, (
+        "the admitted episode ceiling is eight dispatchable steps"
     )
-    assert task.status == "completed"
-    assert len(attempts) == 8
-    assert {row.step_id for row in attempts} == {f"step-{n}" for n in range(1, 9)}
-    assert all(row.status == "succeeded" and row.ordinal == 1 for row in attempts), (
-        "one attempt per step: no repair stands in for the stop"
+    assert not cited_tokens(refusal.content), "the published end cites no evidence"
+    assert "started no task and dispatched no tool" in refusal.content, (
+        "the product's own accounting door refused the ninth step and said so"
     )
-    assert commands == 8, "every step ran once, and no ninth step ran"
-    assert snapshot.episode_limits["steps"] == 8 == snapshot.episode_used["steps"]
-    assert not next_step.allowed
-    assert next_step.blocker == "episode" and next_step.dimension == "steps"
-    assert journey.transport.script_consumed == 10, "the ninth step's answer was never consumed"
-    assert journey.transport.requests == 10
+    assert journey.transport.requests == 2, (
+        "interpret and the plan draft only: no step paid a provider call"
+    )
+    assert journey.transport.script_consumed == 2, (
+        "the nine steps' scripted answers were never consumed"
+    )
+    assert len(journey.sandbox_provider.commands) == 0, "no step ran in the sandbox"
     assert journey.live_factory_calls == []
 
 

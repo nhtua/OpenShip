@@ -39,9 +39,11 @@ from .sessions.evidence import (
     EvidenceCatalog,
     EvidenceReferenceError,
     cited_tokens,
-    read_inspected_evidence,
+    declared_backing,
+    read_projected_bytes,
     render_stage_prompt,
     require_citations,
+    resolve_inspected_projection,
 )
 from .sessions.runtime import SessionRuntime
 from .sessions.state import ConversationEntry, ConversationState, merge_entries
@@ -331,6 +333,7 @@ def build_conversation_graph(
         # instead of committed over stale identities.
         read_db = session_factory()
         answer_catalog: EvidenceCatalog | None = None
+        excerpts: dict[str, tuple[bytes, int]] = {}
         if read_db is not None:
             try:
                 stage_context = build_stage_context(
@@ -340,10 +343,9 @@ def build_conversation_graph(
                     purpose="answer",
                 )
                 try:
-                    excerpts = read_inspected_evidence(
+                    projection = resolve_inspected_projection(
                         read_db,
                         stage_context.catalog,
-                        max_bytes_per_ref=512,
                         max_refs=8,
                     )
                 except EvidenceReferenceError as invalid:
@@ -355,9 +357,20 @@ def build_conversation_graph(
                         ),
                     ) from invalid
             finally:
-                # The read transaction closes here, before the receipt commit
-                # opens its own: no ownership transaction spans the byte read.
+                # The read transaction closes here, before the byte read and
+                # long before the receipt commit opens its own: no transaction
+                # ever spans the store's file I/O.
                 read_db.close()
+            try:
+                excerpts = read_projected_bytes(projection, max_bytes_per_ref=512)
+            except EvidenceReferenceError as invalid:
+                raise ProviderError(
+                    "invalid_request",
+                    safe_message=(
+                        "a record this answer's receipt marked inspected no longer "
+                        "proves its own bytes."
+                    ),
+                ) from invalid
             answer_catalog = stage_context.catalog
             input_key = StageKey(
                 session_id=runtime.execution.session_id,
@@ -371,6 +384,7 @@ def build_conversation_graph(
                 evidence_digest=stage_context.evidence_digest,
                 model_binding=stage_context.model_binding,
             )
+            from ..artifacts.models import Artifact
             from .models import Run
             from .sessions.models import ConversationSession
 
@@ -391,6 +405,26 @@ def build_conversation_graph(
                             "admission the evidence was read over."
                         ),
                     )
+                for _projected_ref, identity in projection:
+                    # The receipt's evidence digests were computed over exactly
+                    # the records whose bytes this read resolved: re-check each
+                    # one's durable identity beside the commit, so a record
+                    # swapped or lost while the bytes were in flight cannot
+                    # leave a receipt claiming it was inspected.
+                    fresh = db.get(Artifact, identity.id)
+                    if (
+                        fresh is None
+                        or fresh.status != "ready"
+                        or fresh.sha256 != identity.sha256
+                        or fresh.size_bytes != identity.size_bytes
+                    ):
+                        raise ProviderError(
+                            "invalid_request",
+                            safe_message=(
+                                "a record whose bytes this answer read no longer "
+                                "proves the identity it was read for."
+                            ),
+                        )
                 commit_stage_input(db, key=input_key, context=stage_context)
                 db.commit()
             citations = render_stage_prompt(
@@ -406,6 +440,10 @@ def build_conversation_graph(
                         content=(
                             "Answer only from the admitted conversation and cite "
                             "only these admitted records:\n" + citations.prompt
+                            + "\nIf your answer rests on a record's bytes, declare "
+                            "it: end with 'Backed by: <token>' naming only records "
+                            "shown as [inspected]. A message-only answer carries no "
+                            "such line."
                         ),
                     ),
                 ),
@@ -468,11 +506,16 @@ def build_conversation_graph(
             # The answer is only as honest as the receipt it was shown, and
             # only about what it actually cites: every citation token it names
             # must resolve in that catalog, and a claim it presents as backed
-            # by an admitted artifact must rest on a record the receipt marked
-            # inspected - naming a record whose bytes this turn never read as
-            # proof is refused, and the honest shape abstains instead. An
-            # answer that cites nothing is a message-only answer: the turn
-            # carries no artifact-backed claim, so it publishes as it stands.
+            # by an admitted artifact must rest on a record whose BYTES this
+            # turn's projection actually carried - a record the receipt marked
+            # inspected but the bounded window never reached is named, not
+            # read, and citing it is refused. Artifact backing is declared,
+            # not guessed: an answer that declares its claim backed (the
+            # contract's ``Backed by:`` line) must name records this turn read;
+            # an answer that declares nothing is a message-only answer about
+            # the conversation itself and publishes as it stands, whatever
+            # record names happen to appear in its prose.
+            projected = frozenset(excerpts)
             try:
                 cited = require_citations(answer_catalog, cited_tokens(text))
             except EvidenceReferenceError as invalid:
@@ -483,7 +526,7 @@ def build_conversation_graph(
                     ),
                 ) from invalid
             for ref in cited:
-                if ref.kind == "artifact" and ref.availability != "inspected":
+                if ref.kind == "artifact" and ref.token not in projected:
                     raise ProviderError(
                         "invalid_response",
                         safe_message=(
@@ -491,26 +534,17 @@ def build_conversation_graph(
                             "turn never read, so the claim is not evidence-backed."
                         ),
                     )
-            if not cited:
-                # An answer that names an admitted record by the name its own
-                # receipt carries, and cites nothing, presents what only that
-                # record's bytes could show as its own: the claim is refused
-                # rather than published unattributed. An answer that names no
-                # record at all is a message-only answer about the conversation
-                # itself, and publishes as it stands.
-                for ref in answer_catalog.refs:
-                    if (
-                        ref.kind == "artifact"
-                        and ref.display_name
-                        and ref.display_name in text
-                    ):
-                        raise ProviderError(
-                            "invalid_response",
-                            safe_message=(
-                                "The answer named an admitted record without citing "
-                                "it, so its claim about that record is unattributed."
-                            ),
-                        )
+            declared = declared_backing(text)
+            if declared is not None and (
+                not declared or any(token not in projected for token in declared)
+            ):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=(
+                        "The answer declared its claim backed by a record but cited "
+                        "no admitted record this turn actually read."
+                    ),
+                )
         return {
             "assistant_response": text,
             "finish_reason": finish_reason,

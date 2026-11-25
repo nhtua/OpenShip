@@ -331,41 +331,34 @@ def build_stage_catalog(
     )
 
 
-def read_inspected_evidence(
+def resolve_inspected_projection(
     db,
     catalog: EvidenceCatalog,
     *,
-    max_bytes_per_ref: int = 512,
     max_refs: int = 8,
-) -> dict[str, bytes]:
-    """Read a bounded projection of the evidence this receipt actually inspected.
+) -> tuple[tuple[EvidenceRef, Artifact], ...]:
+    """Window of inspected records the projection will read, as identity pairs.
 
-    This is the answer stage's read path: a stage that claims a record's bytes
-    prove something is shown exactly the bytes the store hands back, and only
-    for records the receipt already marked ``inspected``. The store's own door
-    rehashes what it reads, so bytes swapped in after publication never reach a
-    stage - the receipt's identity is revalidated here, and a record that no
-    longer proves it is refused rather than quietly projected.
-
-    The projection is bounded on both sides (per record and per read) so a
-    stage's question stays inside its context budget: a stage that needs more
-    than this window asks for a narrower record, never for a bigger prompt.
+    This is the answer stage's read path in two halves. This half resolves
+    WHICH records the bounded projection covers - only records the receipt
+    already marked ``inspected``, and only ``max_refs`` of them - and names
+    each one's durable artifact row, the identity whose bytes the next half
+    reads. A record past the window is not read at all: it stays named, never
+    inspected, for as far as the stage's claim is concerned. No bytes are
+    touched here, so the read session this runs over can close before any
+    file I/O begins.
     """
 
-    from ..tasks.verification import _stored_bytes
-
-    projection: dict[str, bytes] = {}
+    projection: list[tuple[EvidenceRef, Artifact]] = []
     for ref in catalog.refs:
         if ref.availability != "inspected" or ref.kind == "message":
             continue
         if len(projection) >= max_refs:
             break
-        data: bytes | None = None
         if ref.kind == "artifact":
             row = db.get(Artifact, ref.id)
             if row is None or row.status != "ready" or row.sha256 != ref.sha256:
                 raise EvidenceReferenceError("inspected_evidence_drifted")
-            data = _stored_bytes(row)
         else:
             operation = db.get(ToolOperation, ref.operation_id)
             if operation is None or operation.status != "succeeded":
@@ -376,18 +369,41 @@ def read_inspected_evidence(
             row = db.get(Artifact, UUID(outputs[0]))
             if row is None or row.status != "ready":
                 raise EvidenceReferenceError("inspected_evidence_drifted")
-            data = _stored_bytes(row)
+        projection.append((ref, row))
+    return tuple(projection)
+
+
+def read_projected_bytes(
+    projection: tuple[tuple[EvidenceRef, Artifact], ...],
+    *,
+    max_bytes_per_ref: int = 512,
+) -> dict[str, tuple[bytes, int]]:
+    """Read the projection's bytes over the store door, with no session open.
+
+    The store rehashes what it reads, so bytes swapped in after publication
+    never reach a stage, and a record that no longer proves its identity is
+    refused rather than quietly projected. Each entry keeps the record's FULL
+    size beside the excerpt, so a cut excerpt says ``[truncated]`` for every
+    record kind - artifact and operation alike - and the stage's claim can
+    never pass off a bound-limited read as the whole record.
+    """
+
+    from ..tasks.verification import _stored_bytes
+
+    excerpts: dict[str, tuple[bytes, int]] = {}
+    for ref, row in projection:
+        data = _stored_bytes(row)
         if data is None:
             raise EvidenceReferenceError("inspected_evidence_unreadable")
-        projection[ref.token] = data[:max_bytes_per_ref]
-    return projection
+        excerpts[ref.token] = (data[:max_bytes_per_ref], len(data))
+    return excerpts
 
 
 def render_stage_prompt(
     catalog: EvidenceCatalog,
     *,
     purpose: str,
-    excerpts: dict[str, bytes] | None = None,
+    excerpts: dict[str, tuple[bytes, int]] | None = None,
 ) -> StagePrompt:
     """One catalog renders one citation surface: the same tokens every stage sees.
 
@@ -395,34 +411,30 @@ def render_stage_prompt(
     stage's own question differs, and that question belongs to the stage, not
     to the evidence. Each line also names how far this stage checked the record
     - ``[inspected]``, ``[metadata]`` or ``[missing]`` - so a stage can never
-    claim it read bytes the receipt says it only named. When the caller hands
-    over the bounded projection this door read (see :func:`read_inspected_evidence`),
-    the record's line carries the actual bytes: the answer is shown the evidence
-    it may cite, not only the identity of evidence it may cite. A record the
-    projection window never reached stays named as ``metadata`` even when the
-    receipt inspected it, and an excerpt cut at the projection bound says
-    ``[truncated]`` - the markers describe what the provider was actually given,
-    never what a wider read could have shown.
+    claim it read bytes the receipt says it only named. ``[inspected]`` is
+    rendered ONLY for records whose bytes this call actually carries: a caller
+    that hands over no projection at all names every record, never reads one,
+    and a record the projection window never reached stays ``metadata`` even
+    when the receipt inspected it. An excerpt cut at the projection bound says
+    ``[truncated]`` for every record kind - artifact and operation alike - so
+    the markers describe what the provider was actually given, never what a
+    wider read could have shown.
     """
 
     tokens: list[str] = [ref.token for ref in catalog.refs]
     lines: list[str] = []
     for ref in catalog.refs:
-        data = (excerpts or {}).get(ref.token)
-        if data is None:
-            # A record the projection never carried is named, not read: past
-            # the projection window an inspected identity still renders as
-            # metadata, so the prompt never claims bytes the provider was not
-            # actually given.
-            availability = (
-                "metadata"
-                if excerpts is not None and ref.availability == "inspected"
-                else ref.availability
-            )
+        read = (excerpts or {}).get(ref.token)
+        if read is None:
+            # A record whose bytes this call never carried is named, not read:
+            # even a receipt-marked ``inspected`` identity renders as metadata,
+            # so the prompt never claims bytes the provider was not given.
+            availability = "metadata" if ref.availability == "inspected" else ref.availability
             line = f"{ref.token} [{availability}]"
         else:
+            data, full_size = read
             line = f"{ref.token} [inspected] bytes read: {data.decode('utf-8', errors='replace')}"
-            if ref.size_bytes is not None and len(data) < ref.size_bytes:
+            if len(data) < full_size:
                 line += " [truncated]"
         lines.append(line)
     surface = "\n".join(
@@ -436,6 +448,25 @@ def render_stage_prompt(
         )
     )
     return StagePrompt(purpose=purpose, citation_tokens=tuple(tokens), prompt=surface)
+
+
+def declared_backing(text: str) -> tuple[str, ...] | None:
+    """The answer contract's explicit backing declaration, or ``None``.
+
+    Artifact backing is part of the answer contract, not a guess over prose:
+    an answer that rests a claim on a record's bytes declares it with a
+    ``Backed by:`` line naming citation tokens. This door reads THAT
+    declaration - a text without the line declares nothing and is a message-
+    only answer by contract, whatever record names happen to appear in it -
+    and hands the named tokens straight to the citation validator, so a
+    declared-backed claim that cites no record this turn actually read is
+    refused rather than published.
+    """
+
+    marker = re.search(r"(?m)^Backed by:(.*)$", text)
+    if marker is None:
+        return None
+    return cited_tokens(marker.group(1))
 
 
 def require_citations(catalog: EvidenceCatalog, tokens: tuple[str, ...]) -> tuple[EvidenceRef, ...]:

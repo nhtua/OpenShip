@@ -53,6 +53,8 @@ _SCENARIO_SCRIPTS = (
     "native-axis-metadata-cite",
     "native-message-only",
     "native-uncited-artifact-claim",
+    "native-window-cite",
+    "native-nine-step",
     "native-style",
     "native-journey",
     "native-two-pass-stop",
