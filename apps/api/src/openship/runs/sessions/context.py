@@ -23,7 +23,16 @@ from ..tasks.v6_contracts import ExecutionConfigV6
 from .runtime import SessionRuntime
 from .state import ConversationState
 
-StagePurpose = Literal["interpret", "answer", "plan", "execute", "verify", "diagnose"]
+StagePurpose = Literal[
+    "interpret",
+    "answer",
+    "plan",
+    "execute",
+    "verify",
+    "diagnose",
+    "assess",
+    "synthesize",
+]
 
 
 class StageContext(FrozenModel):

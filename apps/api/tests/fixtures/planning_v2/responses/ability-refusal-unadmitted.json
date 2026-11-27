@@ -36,5 +36,25 @@
     530
    ]
   }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: draft_plan.",
+    "The previous answer was refused:"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"plan\": {\"goal\": \"Search the web for wages survey\", \"summary\": \"The corrected draft still names a capability this run was not given.\", \"constraints\": [], \"steps\": [{\"id\": \"survey\", \"title\": \"Search the web\", \"capability\": \"brave_web_search\"}]}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    410,
+    120,
+    530
+   ]
+  }
  }
 ]

@@ -1719,3 +1719,119 @@ revalidation stay intact; no artifact byte is read while any session is open.
   to patch `src.openship.sandboxes.profiles._runtime_catalog` via `monkeypatch.setattr`
   so teardown restores the prior mount instead of leaking a populated `ProfileCatalog`
   into subsequent shard modules (`test_v6_native_plan.py::_snapshot()`).
+
+### Task 5 Slice 5B (post-step reasoning, repair graph, synthesize) re-pins (2026-11-26)
+
+- `tests/test_v6_native_graph.py::test_one_graph_holds_the_whole_stage_vocabulary`
+  (`rewrite-current`, owner Task 5 Slice 5B): re-pinned the node vocabulary from
+  14 nodes (incl. `finish_task`) to the 18 nodes the one graph now holds
+  (`assess_next`, `diagnose_failure`, `prepare_repair`, `repair_stop`,
+  `synthesize_answer` added; `finish_task` replaced by
+  `verify -> assess_next -> switch`), and the static edge set from 9 to 12 edges
+  (`('verify', 'assess_next')`, `('prepare_repair', 'task_step')`,
+  `('repair_stop', 'publish')`, `('synthesize_answer', 'publish')` added,
+  `('finish_task', 'publish')` removed). Routing-shape assertions
+  (`interpret` ends, `answer` after-answer, `publish_plan` after-publish)
+  unchanged.
+- `tests/test_v6_native_graph.py::test_nothing_behind_the_graph_builds_a_second_engine`
+  (`rewrite-current`, owner Task 5 Slice 5B): `len(graph.builder.nodes) == 14`
+  -> `== 18` for the same added nodes; the single-`StateGraph` and empty
+  bridge-symbol assertions unchanged.
+- `tests/test_v6_native_connected.py::test_invalid_interpretation_never_mints_task_or_dispatch`
+  (`rewrite-current`, owner Task 5 Slice 5B): `script_consumed == 1` -> `== 2`
+  because `build_interpretation_nodes(..., corrections=1)` now retries an
+  unreadable interpretation once before refusing; `interpretation-invalid.json`
+  gained the second (still-invalid) scripted answer, and the single published
+  refusal naming "started no task" plus the zero-task/zero-dispatch invariant are
+  unchanged.
+- `tests/test_v6_native_followups.py::test_default_episode_stops_before_its_fourth_model_call`
+  (`rewrite-current`, owner Task 5 Slice 5B): `requests`/`script_consumed`
+  re-pinned `3` -> `4` and the stop text re-pinned from the verification door's
+  `task path is not ready` to `completion_stop_v6` naming the blocking step
+  `first-pass` and criterion `mean-wage-first`: post-step reasoning routes
+  `verify -> assess_next`, so the unverified zero-exit mean earns one bounded
+  `assess_next` turn that selects `stop`. The unchanged invariants still hold:
+  the dependent `second-pass` never attempts, its scripted answer is never
+  consumed, one operation, one sandbox command, no verified step, no repair.
+- `tests/test_v6_native_followups.py::test_answer_instruction_alone_crosses_the_context_door`
+  (`rewrite-current`, owner Task 5 Slice 5B): `transport.script_consumed`
+  re-pinned `4` -> `5` because the chart leg's verified END now pays one
+  `synthesize_answer` turn before the axis turn runs; the receipts arithmetic
+  (`receipts_before + 3`: interpret input/result + the answer stage's own input
+  receipt, no answer result), the unchanged admitted turn, and the
+  never-answered invariant are unchanged.
+- Response fixtures (`rewrite-current`, owner Task 5 Slice 5B): completed-task
+  legs gained a `Stage: synthesize final verified answer` answer
+  (`native-wages.json` — kept `"verified"` and `"compute"` in the synthesized
+  text plus a second `draft_plan` answer for `corrections=1`;
+  `native-wages-result-only.json`, `native-chart.json`, `native-top-five.json`,
+  `native-eight-step.json`, `native-axis.json`, `native-style.json`,
+  `native-journey.json` (chart/rank/redraw legs),
+  `native-message-only.json`, `native-window-cite.json`,
+  `native-axis-metadata-cite.json`, `native-artifact-basis-message-cite.json`,
+  `ability-workspace-read.json`, `ability-download.json`,
+  `ability-read-then-python.json`, `ability-python-profile.json`);
+  single-step observation-only legs gained an `assess_next` `finish` answer
+  before synthesizing (the `ability-workspace-list`, `ability-aws-catalog`,
+  `ability-aws-read`, `ability-brave`, and `ability-tavily` response JSON
+  fixtures); `ability-observation-abstains.json` gained an
+  `assess_next` `stop` answer (an unjudged semantic criterion never reaches a
+  verified END); `ability-refusal-unadmitted.json`,
+  `ability-refusal-operator.json` and `ability-workspace-list.json` (tools
+  disabled) gained a second refused-shape answer for the `corrections=1` retry;
+  `native-two-pass-stop.json` gained the `assess_next` `stop` answer that keeps
+  the dependent pass un-dispatched.
+
+### Task 5 Slice 5A (`ExecutionCursor` stage-context fields) re-pin (2026-11-27)
+
+- `tests/integration/test_task_continuation_postgres.py::test_fresh_chain_to_046_settles_a_resolved_stop_on_pg`
+  (`rewrite-current`, owner Task 5 Slice 5A): the settled-stop cursor's exact
+  `model_dump()` re-pinned from 6 keys to the 9 keys `ExecutionCursor` now
+  declares — `plan_revision`, `step_id`, `attempt` asserted `None`, because the
+  wait-to-END disposition's `end_cursor` names only `run_id`/`task_id`/`stage`/
+  `stage_key`/`decision_id` and a settled wait never reached a plan position.
+  Key order mirrors the model declaration order. Unchanged: the chain lands
+  head, the one deterministic `task-wait-to-end:{task}` receipt under the live
+  session authority, the accepted checkpoint/head/digest, zero grants, zero
+  `TaskRunBinding`, zero schema-2 successors.
+
+### Task 5 close: three `--full-lane` shard failures re-pin (2026-11-27)
+
+Task 5 wired `synthesize_answer` (`purpose="synthesize"`, runs `run_stage`
+AFTER `execute` publishes `result.json`) and enabled `corrections=1` on
+`interpret` in `conversation_graph.py`. Three full-lane shard assertions
+re-pinned to the new invariants (none weakened):
+
+- `tests/test_v6_native_tasks.py::test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid`
+  (`rewrite-current`, owner Task 5): committed stage inputs re-pinned from `1`
+  to `2`. `interpret` and `draft_plan` still share the ONE pre-execution input
+  receipt (the receipt whose evidence digest is its own, replayed against the
+  admission planning reads); `synthesize_answer` now commits a SECOND,
+  post-execution input receipt over the updated catalog. The test now splits the
+  two committed receipts by `result_refs`: the pre-execution receipt carries
+  none and matches this turn's admitted message + artifact identities, and the
+  post-execution `synthesize` receipt names exactly the one result the run
+  published (matching `catalog.result_refs`). Unchanged: one shared
+  pre-execution receipt, the same citation tokens over the same admitted
+  records, the single succeeded operation.
+- `tests/test_v6_checkpoint_b_qualification.py::test_v6_admission_draws_bounded_history_only`
+  (`rewrite-current`, owner Task 5): `seen` re-pinned from `1` to `2` because
+  `corrections=1` on `interpret` makes the unreadable prose trigger exactly ONE
+  bounded correction turn. The bounded-history invariants (roles only
+  `{user, assistant}`, `earlier_user`/`earlier_answer`/`current_turn` present,
+  `system_prompt`/`tool_row` absent, each public line drawn exactly once) now
+  assert over EVERY request in `seen`, not just the first. Unchanged: the
+  stage instruction is the last message of the FIRST request (the correction
+  turn appends the bounded correction after it), and the pinned
+  `_conversation_context` bound.
+- `tests/test_v6_native_abilities.py::test_session_owner_releases_to_idle_after_end_and_failure`
+  (`fix-isolation`, owner Task 5): `assert reconcile_expired(db) == 1` read `2`
+  in shard 5/8 because `test_tool_worker.py::test_worker_ownership_check_rejects_same_fence_with_moved_owner_or_expired_lease`
+  (the `lease` case) committed an expired `lease_until` on a `running` RunJob
+  and never reconciled it, leaking a stale expired lease into the shared test
+  database that the v6 abilities lease-reconcile then counted. Root-cause fix in
+  `tests/test_tool_worker.py`: the ownership test now neutralises (`lease_until =
+  None`) the lease it planted in its `finally`, so it leaves no running/expired
+  RunJob behind. `test_tool_run_commands.py` was already clean (its lease
+  mutation used `db.flush()`, discarded on `db.close()`). The v6 abilities
+  `assert reconcile_expired(db) == 1` is untouched.

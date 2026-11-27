@@ -61,4 +61,24 @@
       "finish_reason": "tool_calls"
     }
   }
+,
+  {
+    "request_keyed": true,
+    "expects": {
+      "contains": [
+        "Stage: synthesize final verified answer"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "The verified profiled compute step completed and wrote result.json."
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        160,
+        25,
+        185
+      ]
+    }
+  }
 ]

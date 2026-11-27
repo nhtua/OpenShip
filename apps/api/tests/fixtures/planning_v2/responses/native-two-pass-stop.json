@@ -59,6 +59,24 @@
   },
   {
     "expects": {
+      "contains": [
+        "Stage: assess next step outcome."
+      ]
+    },
+    "answer": {
+      "parts": [
+        "{\"action\": \"stop\", \"reason\": \"first-pass produced mean 1.0 which failed mean-wage-first\"}"
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        320,
+        40,
+        360
+      ]
+    }
+  },
+  {
+    "expects": {
       "tools_include": [
         "python_execute"
       ]

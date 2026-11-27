@@ -610,10 +610,29 @@ class RepairDisposition(FrozenModel):
     """
 
     schema_version: Literal[1] = 1
-    action: Literal["repair", "refuse"]
+    action: Literal[
+        "repair",
+        "revise",
+        "needs_input",
+        "repair_exhausted",
+        "repeated_failure_pair",
+        "allowance_wait",
+        "blocked",
+        "uncertain",
+        "refuse",
+    ]
     step_id: str | None = Field(default=None, pattern=STEP_ID_PATTERN)
     next_ordinal: int | None = Field(default=None, ge=1)
-    reason: Literal["allowance_exhausted"] | None = None
+    reason: Literal[
+        "allowance_exhausted",
+        "repair_exhausted",
+        "repeated_failure_pair",
+        "needs_input",
+        "uncertain",
+        "policy",
+        "material_revision",
+        "expanded_scope",
+    ] | None = None
     blocker: Literal["task", "episode", "hard"] | None = None
     dimension: str | None = Field(default=None, min_length=1, max_length=64)
     message: str = Field(min_length=1, max_length=512)
@@ -628,11 +647,14 @@ class RepairDisposition(FrozenModel):
                 )
             if self.dimension not in self.message:
                 raise ValueError("a refusal must name the limiting dimension it hit")
-        else:
+        elif self.action == "repair":
             if self.step_id is None or self.next_ordinal is None:
                 raise ValueError("a repair disposition names the step and the next attempt ordinal")
             if self.blocker is not None or self.reason is not None:
                 raise ValueError("an admissible repair carries no blocker or refusal reason")
+        elif self.action == "allowance_wait" and self.dimension is not None:
+            if self.dimension not in self.message:
+                raise ValueError("an allowance wait must name the limiting dimension it hit")
         return self
 
 

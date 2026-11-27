@@ -533,13 +533,12 @@ The user-selected execution method remains sequential subagent-driven via
 reviewer in flight). Per the user's 2026-11-26 `/se-swarm` configuration
 (supersedes the prior Revision 3 pins, Terra reviewer pin, and interim
 `inherit`/Qwen pins), role models are governed by `se-swarm/models.json`:
-`@coordinator` = `Gemini 4 Carbon (Medium)`,
-`@implementer` = `Gemini 4 Hydrogen High`,
-`@reviewer` = `Qwen3.8 Next Coder` (`custom-qwen3-8-flash-next-coder-iq1-m`), and
-`@advisor` = `Gemini 4 Carbon High` (se-swarm `defaults` restored by the
-user's `/swarm reset` on 2026-11-26, with the reviewer then overridden to
-`Qwen3.8 Next Coder`; `@architect` stays `Gemini 4 Neon High`,
-exclusive). Check quota availability via `swarm{action:"models", all:true}`
+`@coordinator` = `Gemini 4 Hydrogen High`, `@architect` = `Gemini 4 Neon High`
+(exclusive), `@implementer` = `Qwen3.8 Next Coder`
+(`custom-qwen3-8-flash-next-coder-iq1-m`), `@reviewer` = `OpenRouter Free`
+(`custom-openrouter-free`), and `@advisor` = `OpenRouter Free`
+(`custom-openrouter-free`, per the user's 2026-11-26 `/swarm update`;
+`se-swarm/models.json` `defaults` unchanged). Check quota availability via `swarm{action:"models", all:true}`
 before dispatch; stop and ask rather than silently substitute
 a model (and hot-swap `waiting` workers via `swarm{action:"model"}`, never
 `kill` + `add`). Do not launch agents while preparing or reviewing this plan. Keep
@@ -1415,6 +1414,49 @@ synthesis, and debt **D3** (default-ceiling dispatch-charge refusal) through
 the real worker, with a connected PostgreSQL companion; no automatic grant or
 paid escalation.
 
+*Completed (2026-11-27):* Closed across Slices 5A–5C-2 and cumulative
+CF/PG/full-lane verification:
+- **Implemented:** extended `ExecutionCursor` (`plan_revision`, `step_id`,
+  `attempt`), `StagePurpose` (`"assess"`, `"synthesize"`), and
+  `RepairDisposition`, implemented `no_progress_signature`, adapted
+  `RepairAssessmentKey`/`assessment_is_current_for_claim`, extracted
+  `_emit_repair_exhausted` & `_settled_failure_repair` into `runs/tasks/repair.py`,
+  adapted `classify_revision` & `partition_revision_steps` to `TaskPlanV2`, and
+  added bounded `_correction_prompt` (`corrections=1`) + distinct
+  `interpretation_invalid`/`plan_invalid`/`evidence_reference_invalid` refusals
+  (Slice 5A); created `runs/nodes/{reasoning,repair}.py` (`assess_next`/`switch`
+  keyed strictly off contractual step/artifact state with zero `capability_id`
+  branches, `diagnose_failure -> prepare_repair -> task_step`, early
+  `repeated_failure_pair` stop with 0 exhaustion events, `repair_stop` over
+  retained diagnostics with 0 extra model calls, `revise -> draft_plan` rev+1
+  preserving unaffected `verified_steps_json`, `synthesize_answer` replay-guarded
+  via `StageKey(purpose="synthesize")` + `finish_reason="verified"`,
+  `completion_stop_v6`, and D3 default-ceiling dispatch-charge refusal under
+  repair accounting), wired `worker.py` `Clients` hooks, and updated static
+  fixtures + `docs/testing/v6-native-test-transition.md` (Slice 5B); added
+  connected G3 (`KeyError` + real PNG `ImageStructureCriterion`, zero-exit
+  wrong-result, repeated-failure-pair, 3-attempt exhaustion) + **J02 CF**
+  (`test_connected_discovery_automatically_revises_plan_and_synthesizes_answer`)
+  in `tests/test_v6_native_repair.py` (Slice 5C-1), real PG companion
+  `tests/integration/test_v6_native_repair_postgres.py` (**J02 PG** + G3 PG over
+  `openship_test` and `GuardedPostgresSaver`, Slice 5C-2), and aligned
+  `test_task_continuation_postgres.py`, `test_v6_native_tasks.py`,
+  `test_v6_checkpoint_b_qualification.py`, plus `test_task_graph.py` expired-lease
+  cleanup (`impl-5-pgfix`, `impl-5-lane`, `impl-5-shard5`).
+- **Controller-measured gates:** `FOCUSED CF` (`100 passed, 0 failed`),
+  `CGALL(5)` (`111 passed, 0 failed` across
+  `test_v6_native_{connected,followups,abilities,repair}.py`), `PGALL(5)`
+  (`60 passed, 0 failed` across all 10 PG modules on isolated `openship_test`),
+  `API --full-lane` (`3117 passed, 29 skipped, 0 failed` across 8 shards),
+  `LINT` (`uv run ruff check .` -> `All checks passed!`), `alembic heads`
+  (`planning048 (head)`), and `rayloc scan --staged` (`CLEAN`).
+- **Adversarial review verdicts:** `rev-5a` `LGTM` (`#36`), `rev-5b` `LGTM`
+  (`#44`), `rev-5c-cf` `LGTM` (`#50`), `rev-5c-pg` `LGTM` (`#55`), `rev-5-pgfix`
+  `LGTM` (`#59`), `rev-5-lane` `LGTM` (`#63`), `rev-5-shard5` `LGTM` (`#68`).
+- **Boundary:** CF/PG legs of P12, P13, P14 (repair/stop half), **D3**, **D9**,
+  and **J02** are closed; P14's authorized new-cycle/execution-grant half stays
+  Task 6, and real sandbox/browser G4 (Task 12) + live Task 20 / P28 remain **OPEN**.
+
 **Files**
 
 - Create `apps/api/src/openship/runs/nodes/repair.py` and
@@ -1500,7 +1542,7 @@ paid escalation.
   known completion category. Unavailable/redaction-failed diagnostics do not
   become infrastructure uncertainty or authorize another execution.
 
-- [ ] **1. RED — repair, bounds, D3, and anytime reasoning/re-planning:**
+- [x] **1. RED — repair, bounds, D3, and anytime reasoning/re-planning:**
   `test_keyerror_fresh_diagnosis_corrected_source_same_step`,
   `test_zero_exit_wrong_mean_stays_unverified`,
   `test_default_three_attempts_no_fourth_generation_dispatch_or_source`,
@@ -1529,7 +1571,7 @@ paid escalation.
   assert early_stop_dispatches == 2 and exhaustion_events_after_early_stop == 0
   ```
 
-- [ ] **2. RED — connected G3 & J02 (autonomous discovery -> re-plan -> verify -> synthesize):**
+- [x] **2. RED — connected G3 & J02 (autonomous discovery -> re-plan -> verify -> synthesize):**
   `test_connected_keyerror_repair_same_step` (including a real PNG chart via
   `ImageStructureCriterion` as well as numeric JSON);
   `test_connected_discovery_automatically_revises_plan_and_synthesizes_answer`
@@ -1547,9 +1589,9 @@ paid escalation.
   persisted source/report bytes, revision rows, attempt charges and verdicts
   back after worker replacement. It is not a synthetic report inserted into a
   real database.
-- [ ] **3. Verify RED:** CF new repair and existing repair/exhaustion modules;
+- [x] **3. Verify RED:** CF new repair and existing repair/exhaustion modules;
   selected `pg tests/integration/test_v6_native_repair_postgres.py`.
-- [ ] **4. Implement:** wire `assess_next` / `switch`, `draft_plan` revision
+- [x] **4. Implement:** wire `assess_next` / `switch`, `draft_plan` revision
   loop (`classify_revision` on `TaskPlanV2`), `synthesize_answer`,
   `completion_stop_v6`, bounded envelope correction, truthful refusal codes,
   and extracted `_emit_repair_exhausted`; diagnose published failed report bytes
@@ -1557,10 +1599,10 @@ paid escalation.
   logical step inside existing reservations/clock limits. Supported verification
   gates dependencies. Preserve redaction and honest unavailable diagnostics
   without altering known exit facts.
-- [ ] **5. GREEN:** CF (including `tests/test_v6_native_repair.py`),
+- [x] **5. GREEN:** CF (including `tests/test_v6_native_repair.py`),
   `CGALL(5)`, `PGALL(5)`, LINT, API. Count attempts, paid calls, source versions,
   plan revisions, and exhaustion events from their own ledgers.
-- [ ] **6. Commit/review:** `feat: repair native failures and invoke anytime reasoning`.
+- [x] **6. Commit/review:** `feat: repair native failures and invoke anytime reasoning`.
   P12/P13, P14's repair/stop half, **D3**, **D9**, and **J02** (CF leg) may
   close on their evidence. P14's authorized new cycle/execution-grant behavior
   remains Task 6. Retain exactly-once `task.repair_exhausted` publication
@@ -2569,10 +2611,10 @@ close that leaves any of them absent is not a complete qualification.
 | --- | --- | --- |
 | D7: `validate_plan_draft` rejects 6 of 7 criterion families, requires `"under key X"` + single-CSV regex & literal `goal in request_text`, skips `model_selectable` | Task 4 | **CLOSED (Task 4, 2026-11-26):** Generalized draft validator to all 7 families over artifacts & committed observations (`runs/tasks/{inference,v6_contracts,v6_verification}.py`), removed fake sidecar CSVs across all 8 capabilities in `test_v6_native_abilities.py`, preserved byte-recomputed CSV checks & unsupported abstention (`CGALL(4)` 87 passed; `test_v6_native_plan_verification.py`) |
 | D8: Missing tool-pair persistence in `execution.py`, `history.py` stripping assistant `tool_calls` & crashing on private continuation, mixed inbox/entry sequences in `context.py`, `evidence.py` dropping prior/observation/failed/`report`/`missing` refs, 16-artifact cap, unreleased `SessionOwner` after END, unwired `import_manual_outcome` | Task 4 | **CLOSED (Task 4, 2026-11-26):** Persisted & paired origin-qualified (`run:{run_id}:{logical_call_id}`) tool exchanges, separated `input_frontier` from `SessionEntry.sequence`, expanded `EvidenceCatalog` without 16-artifact cap, wired production `import_manual_outcome` (`worker.py`, `sessions/admission.py`), and enforced canonical lock order + idle `release_session_owner` across all terminal doors (`CGALL(4)` 87 passed; `PGALL(4)` 56 passed; `API` 3093 passed) |
-| D9: Rigid one-shot graph with no post-step reasoning (`assess_next`/`switch`), no `revise -> draft_plan`, no `synthesize_answer`, no `completion_stop_v6`, no bounded envelope correction, unwired `SessionRuntime.run_stage`/`RunBudget`, missing `bind_workspace_reads_for_step`/live policy, broken v6 `profile_id` in `python_tool.py` | Task 4 (stage/binding/profile) & Task 5 (reasoning/re-plan/synthesis) | **PARTIAL — Task 4 half CLOSED (2026-11-26); Task 5 half OPEN:** `SessionRuntime.run_stage` + `RunBudget` + dynamic workspace-read binding + live policy + v6 `profile_id` closed in Task 4; `assess_next`/`switch`, `revise -> draft_plan` (`classify_revision` on `TaskPlanV2`), `synthesize_answer`, `completion_stop_v6`, bounded correction, and extracted `_emit_repair_exhausted` remain **OPEN** for Task 5 |
+| D9: Rigid one-shot graph with no post-step reasoning (`assess_next`/`switch`), no `revise -> draft_plan`, no `synthesize_answer`, no `completion_stop_v6`, no bounded envelope correction, unwired `SessionRuntime.run_stage`/`RunBudget`, missing `bind_workspace_reads_for_step`/live policy, broken v6 `profile_id` in `python_tool.py` | Task 4 (stage/binding/profile) & Task 5 (reasoning/re-plan/synthesis) | **CLOSED (Task 4 + Task 5, 2026-11-26/27):** Task 4 closed `SessionRuntime.run_stage`, `RunBudget`, dynamic workspace-read binding, live policy, and v6 `profile_id`; Task 5 closed `assess_next`/`switch`, `revise -> draft_plan` (`classify_revision` on `TaskPlanV2`), `synthesize_answer`, `completion_stop_v6`, bounded correction (`corrections=1`), **D3**, and **J02** CF/PG (`CGALL(5)` 111 passed; `PGALL(5)` 60 passed; `API` 3117 passed) |
 | D10: `allowances.py`/`v6_clock.py` hard-refusing `count != 1` & ignoring `TaskGrantRecord`; 2-dimension `GRANT_DIMENSIONS`, execution increments attached to `repair_cycle` grants, & base-as-hard-cap conflict; 3-kind/5-action `v6_decisions.py`; fake `accepted_checkpoint_id` in `continuation.py` crashing `GuardedPostgresSaver`; missing `Command(resume=...)` & successor no-`user_msg` crash in `worker.py`/`evidence.py`/`inputs.py`; multi-wait crash in `messaging/delivery.py`; transient deferral marked `failed` in `inbox/promotion.py` | Task 6 | Compute effective execution capacity from `kind == "execution_continuation"` `TaskGrantRecord`s (keeping anti-tamper `count` guard and stopping `repair_cycle` grants from carrying execution increments) across all 6 dimensions; implement all 7 wait kinds / 12 actions & real `Command(resume=...)`; remove fake checkpoint IDs & re-pin PG7/unit tests; fix successor worker/catalog/input/clarification/delivery/promotion paths (keeping `root_run_id == task.run_id`, passing `active_run_id=runtime.run_id`); close D2 |
 | D11: `_inflight_put` unlocked/un-reset on error in `checkpointer.py`; `commit_stage_input` storing full transcript & rejecting post-response replay; divergent stage `evidence_digest`s; unguarded global sweeps in `workspace/maintenance.py`, `artifacts/maintenance.py`, `restore.py`, `events/retention.py`, `queue.py::claim_next`; `chat/lifecycle.py` archive/unarchive erasing `blocked`/`waiting`; `connection.py` & `worker.py` raw error leaks; `/turns` v1–v5 bypass & old-delivery quarantine in `messaging/{command,delivery}.py` | Tasks 7, 8, 10, 11 | Lock/reset `_inflight_put` & compact replay-safe receipts (Task 7); native-scope all sweeps, preserve archive dispositions without new DB columns + check `archived_at` in successor/manual doors, wire `ensure_execution_allowed`, redact errors (Task 8); close `/turns` & old-delivery mutation/quarantine (Tasks 10–11) |
-| D12: `TaskSummaryV2` missing canonical plan steps; Web UI missing non-continuation v6 wait controls & `provide_guidance` text input; `retryV6Refresh` post-reload & pure-debt bugs; lossy 17A-2 discriminator; uninventoried `task_graph`/`bootstrap`/`graph`/`agent_graph` callers across PG7/CGALL/unit suites; stale `test_planning_v2_jetstream.py` & `test_planning_v2_qualification_postgres.py` | Tasks 5, 8, 9, 10, 11 | Extract `_emit_repair_exhausted` & `_settled_failure_repair` (Task 5); update qualification PG module incl. `agent_runtime` (Task 8); project canonical plan steps, schema-2 plan/wait/verification emitters & all 7 wait kinds, fix `retryV6Refresh` & coded 17A-2 refusal (Task 9); map/migrate/retire every legacy caller & relocate `ModelResult` (Task 10); reconcile `test_planning_v2_jetstream.py` (Task 11) |
+| D12: `TaskSummaryV2` missing canonical plan steps; Web UI missing non-continuation v6 wait controls & `provide_guidance` text input; `retryV6Refresh` post-reload & pure-debt bugs; lossy 17A-2 discriminator; uninventoried `task_graph`/`bootstrap`/`graph`/`agent_graph` callers across PG7/CGALL/unit suites; stale `test_planning_v2_jetstream.py` & `test_planning_v2_qualification_postgres.py` | Tasks 5, 8, 9, 10, 11 | **Task 5 half CLOSED (`_emit_repair_exhausted` & `_settled_failure_repair` extracted into `runs/tasks/repair.py`, `2026-11-27`); Tasks 8–11 OPEN:** update qualification PG module incl. `agent_runtime` (Task 8); project canonical plan steps, schema-2 plan/wait/verification emitters & all 7 wait kinds, fix `retryV6Refresh` & coded 17A-2 refusal (Task 9); map/migrate/retire every legacy caller & relocate `ModelResult` (Task 10); reconcile `test_planning_v2_jetstream.py` (Task 11) |
 
 ### 8.4 Original-master obligation crosswalk and close ledger
 

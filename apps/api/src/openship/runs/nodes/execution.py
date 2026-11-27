@@ -272,6 +272,7 @@ def _step_instruction(
     *,
     catalog,
     execution: ExecutionConfigV6,
+    repair_diagnosis: str | None = None,
 ) -> str:
     artifact_names = {ref.id: ref.display_name or str(ref.id) for ref in catalog.artifact_refs}
     declared_inputs: list[str] = []
@@ -288,6 +289,8 @@ def _step_instruction(
         lines.append(f"Intent: {step.intent}")
     if step.profile_id:
         lines.append(f"Sandbox profile: {step.profile_id}")
+    if repair_diagnosis:
+        lines.append(f"Prior attempt diagnosis: {repair_diagnosis}")
     lines.append(f"Declared inputs: {', '.join(declared_inputs) or 'none'}")
     lines.append(f"Output aliases: {', '.join(step.output_aliases) or 'none'}")
     connectors = ", ".join(f"{ref.kind}:{ref.id}" for ref in execution.connector_refs) or "none"
@@ -335,8 +338,11 @@ def build_nodes(
                 .scalar()
                 or 0
             )
+        repair_step_id = cursor.get("repair_step_id")
         for step in plan.steps:
             if step.id in verified:
+                continue
+            if repair_step_id is not None and step.id != repair_step_id:
                 continue
             if not set(step.dependencies) <= set(verified):
                 continue
@@ -345,7 +351,7 @@ def build_nodes(
         else:
             return {
                 "task_cursor": {**cursor, "stage": "finished"},
-                "cursor": {"stage": "finish_task", "run_id": str(runtime.run_id)},
+                "cursor": {"stage": "synthesize_answer", "run_id": str(runtime.run_id)},
             }
         attempt = attempts[step_now.id] + 1
         capability = step_now.capability
@@ -436,13 +442,23 @@ def build_nodes(
             active_run_id=runtime.run_id,
             episode_run_ids=getattr(runtime, "episode_run_ids", ()),
         )
+        repair_diagnosis = (
+            str(cursor["repair_diagnosis"])
+            if cursor.get("repair_diagnosis")
+            and (cursor.get("repair_step_id") in (None, step_now.id))
+            else None
+        )
         request = ModelRequest(
             messages=base.messages
             + (
                 ChatMessage(
                     role="user",
                     content=_step_instruction(
-                        plan, step_now, catalog=catalog, execution=runtime.execution
+                        plan,
+                        step_now,
+                        catalog=catalog,
+                        execution=runtime.execution,
+                        repair_diagnosis=repair_diagnosis,
                     ),
                 ),
             ),
@@ -1145,28 +1161,26 @@ def build_nodes(
                 )
         if report.status == "passed":
             verified.append(step_id)
-            remaining = [
-                step.id
-                for step in TaskPlanV2.model_validate_json(
-                    json.dumps(state.get("plan") or {})
-                ).steps
-                if step.id not in verified
-            ]
-            if not remaining:
-                return {
-                    "task_cursor": {**cursor, "verified": verified, "stage": "finish_task"},
-                    "cursor": {"stage": "finish_task", "run_id": str(runtime.run_id)},
-                }
-            return {
-                "task_cursor": {**cursor, "verified": verified},
-                "cursor": {"stage": "task_step", "run_id": str(runtime.run_id)},
-            }
-        # The verdict did not pass: the episode ends with the truthful stop
-        # the records support - the existing repair-not-ready vocabulary - and
-        # nothing re-dispatches the step here.
+        next_cursor = {
+            **cursor,
+            "verified": verified,
+            "verification_passed": report.status == "passed",
+            "verification_report": report.model_dump(mode="json"),
+        }
+        if report.status == "passed":
+            for stale_key in (
+                "repair_step_id",
+                "repair_diagnosis",
+                "failure_fingerprint",
+                "source_parent_id",
+                "stopped",
+                "limiting_dimension",
+                "awaiting",
+            ):
+                next_cursor.pop(stale_key, None)
         return {
-            "task_cursor": {**cursor, "stopped": "repair_not_ready"},
-            "cursor": {"stage": "not_ready", "run_id": str(runtime.run_id)},
+            "task_cursor": next_cursor,
+            "cursor": {"stage": "assess_next", "run_id": str(runtime.run_id)},
         }
 
     def finish_task(state: dict) -> dict:

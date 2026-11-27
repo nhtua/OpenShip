@@ -61,6 +61,24 @@
   {
     "expects": {
       "contains": [
+        "Stage: synthesize final verified answer"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "The verified chart step drew chart-data.csv and chart.json."
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        160,
+        25,
+        185
+      ]
+    }
+  },
+  {
+    "expects": {
+      "contains": [
         "Stage: interpret the admitted conversation turn"
       ]
     },
@@ -114,6 +132,24 @@
         }
       },
       "finish_reason": "tool_calls"
+    }
+  },
+  {
+    "expects": {
+      "contains": [
+        "Stage: synthesize final verified answer"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "The verified rank step wrote top-five.json."
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        160,
+        25,
+        185
+      ]
     }
   }
 ]

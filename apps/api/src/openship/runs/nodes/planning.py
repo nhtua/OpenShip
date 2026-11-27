@@ -23,6 +23,7 @@ from ..sessions.context import build_session_context, build_stage_context
 from ..sessions.eligibility import STATE_VERSION
 from ..sessions.evidence import (
     EvidenceCatalog,
+    EvidenceReferenceError,
     render_stage_prompt,
 )
 from ..sessions.runtime import SessionRuntime
@@ -30,10 +31,18 @@ from ..sessions.stages import (
     StageKey,
 )
 from ..sessions.state import ConversationEntry, ConversationState
-from ..tasks.inference import _envelope, _unwrap, validate_plan_draft
+from ..tasks.inference import (
+    _correction_prompt,
+    _envelope,
+    _unwrap,
+    validate_plan_draft,
+)
+from ..tasks.models import TaskPlanRecord
+from ..tasks.routing import classify_revision
 from ..tasks.state import save_plan
 from ..tasks.task_context import TaskExecutionContext
-from ..tasks.v6_contracts import TaskPlanV2
+from ..tasks.v6_contracts import TaskPlanV2, read_canonical_plan
+from ..tasks.v6_state import task_for_run
 
 
 def _digest(value) -> str:
@@ -49,6 +58,7 @@ def _stage_key(
     *,
     purpose: str,
     surface: str,
+    plan_revision: int = 1,
     attempt: int = 1,
 ) -> StageKey:
     """One stage's identity: the admitted context and the catalog it cites."""
@@ -58,13 +68,33 @@ def _stage_key(
         epoch=runtime.execution.session_epoch,
         run_id=runtime.run_id,
         purpose=purpose,
-        plan_revision=1,
+        plan_revision=plan_revision,
         step_id=purpose,
         attempt=attempt,
         input_digest=_digest({"entries": bound, "surface": surface}),
         evidence_digest=_digest([item.model_dump(mode="json") for item in catalog.artifact_refs]),
         model_binding=json.dumps(runtime.model_binding, separators=(",", ":")),
     )
+
+
+def _plan_refusal_code(error: Exception) -> str:
+    if isinstance(error, EvidenceReferenceError):
+        return "evidence_reference_invalid"
+    message = str(getattr(error, "safe_message", "") or error).lower()
+    if any(
+        marker in message
+        for marker in (
+            "admitted catalog",
+            "evidence reference",
+            "output alias",
+            "step_output",
+            "step output",
+            "csv_input",
+            "declared input output",
+        )
+    ):
+        return "evidence_reference_invalid"
+    return "plan_invalid"
 
 
 def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
@@ -98,8 +128,11 @@ def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
 def build_nodes(
     *,
     runtime_factory: Callable[[], SessionRuntime],
+    corrections: int = 0,
 ) -> dict[str, Callable]:
     """The named stage nodes this module owns, over one live runtime factory."""
+    if not isinstance(corrections, int) or isinstance(corrections, bool) or corrections < 0:
+        raise ValueError("corrections must not be negative")
 
     def draft_plan(state: dict) -> dict:
         runtime = runtime_factory()
@@ -116,20 +149,6 @@ def build_nodes(
         ledger = session_factory()
         if ledger is None:
             raise ProviderError("configuration_error")
-        # The planning stage replays the interpretation stage's admitted
-        # receipt instead of re-deriving its own: the reference is the one
-        # interpretation committed, and the replayed digests must match this
-        # admission, so a plan can never be drafted over records the turn it
-        # interprets was never shown.
-        input_ref = (state.get("cursor") or {}).get("stage_input_ref")
-        if input_ref is None:
-            raise ProviderError(
-                "configuration_error",
-                safe_message=(
-                    "this stage was not handed the admitted receipt its "
-                    "interpretation committed."
-                ),
-            )
         conversation_state = ConversationState(
             session_id=runtime.execution.session_id,
             conversation_id=runtime.execution.task_context.conversation_id,
@@ -142,24 +161,60 @@ def build_nodes(
             artifact_refs=runtime.execution.selected_artifacts,
         )
         with ledger as db:
-            stage_context = build_stage_context(
-                db,
-                state=conversation_state,
-                runtime=runtime,
-                purpose="plan",
-                input_ref=input_ref,
-            )
+            existing_task = task_for_run(db, runtime.run_id)
+            if existing_task is not None and existing_task.current_revision >= 1:
+                # Dynamic revision: build a fresh StageContext over current
+                # committed evidence instead of replaying interpret's stale ref.
+                next_revision = existing_task.current_revision + 1
+                task_id = existing_task.id
+                stage_context = build_stage_context(
+                    db,
+                    state=conversation_state,
+                    runtime=runtime,
+                    purpose="plan",
+                    input_ref=None,
+                )
+            else:
+                input_ref = (state.get("cursor") or {}).get("stage_input_ref")
+                if input_ref is None:
+                    raise ProviderError(
+                        "configuration_error",
+                        safe_message=(
+                            "this stage was not handed the admitted receipt its "
+                            "interpretation committed."
+                        ),
+                    )
+                next_revision = 1
+                stage_context = build_stage_context(
+                    db,
+                    state=conversation_state,
+                    runtime=runtime,
+                    purpose="plan",
+                    input_ref=input_ref,
+                )
+                task_id = uuid.uuid5(
+                    runtime.execution.session_id,
+                    f"task:{stage_context.catalog.admitted_message_ids[0]}",
+                )
         catalog = stage_context.catalog
-        # Task identity: only the publication of a validated canonical plan
-        # creates the task row, and its id is this admitted message's.
-        task_id = uuid.uuid5(
-            runtime.execution.session_id,
-            f"task:{catalog.admitted_message_ids[0]}",
-        )
         prompt = _draft_prompt(runtime, catalog)
-        stage_key = _stage_key(entries, runtime, catalog, purpose="draft_plan", surface=prompt)
+        stage_key = _stage_key(
+            entries,
+            runtime,
+            catalog,
+            purpose="draft_plan",
+            surface=prompt,
+            plan_revision=next_revision,
+        )
+
         class Unreadable(Exception):
-            pass
+            def __init__(self, code: str, error: ProviderError, raw_text: str) -> None:
+                self.code = code
+                self.error = error
+                self.raw_text = raw_text
+                super().__init__(error.safe_message)
+
+        correction_messages: list[ChatMessage] = []
 
         def build_request():
             base = build_session_context(
@@ -170,7 +225,9 @@ def build_nodes(
                 episode_run_ids=getattr(runtime, "episode_run_ids", ()),
             )
             return ModelRequest(
-                messages=base.messages + (ChatMessage(role="user", content=prompt),),
+                messages=base.messages
+                + (ChatMessage(role="user", content=prompt),)
+                + tuple(correction_messages),
                 max_output_tokens=runtime.model_config.limits.max_output_tokens,
                 tools=(),
                 tool_choice="none",
@@ -183,26 +240,51 @@ def build_nodes(
                 plan = validate_plan_draft(
                     draft,
                     task_id=task_id,
-                    revision=1,
+                    revision=next_revision,
                     execution=runtime.execution,
                     catalog=catalog,
                 )
-            except ProviderError as refused:
-                raise Unreadable from refused
+            except (ProviderError, EvidenceReferenceError) as refused:
+                error = (
+                    refused
+                    if isinstance(refused, ProviderError)
+                    else ProviderError(
+                        "invalid_response",
+                        safe_message=str(refused),
+                        cause=refused,
+                    )
+                )
+                raise Unreadable(_plan_refusal_code(refused), error, text) from refused
             return {"plan": plan.model_dump(mode="json"), "task_id": str(task_id)}
 
-        try:
-            payload = runtime.run_stage(
-                "draft_plan", build_request, key=stage_key, parse=parse
-            )
-        except Unreadable:
-            # The draft is not one this stage declares: the turn ends
-            # truthfully with no task row and no dispatch.
-            return {
-                "cursor": {"stage": "refusal", "run_id": str(runtime.run_id)},
-                "task_id": None,
-                "plan": None,
-            }
+        payload = None
+        for attempt in range(corrections + 1):
+            try:
+                payload = runtime.run_stage(
+                    "draft_plan", build_request, key=stage_key, parse=parse
+                )
+                break
+            except Unreadable as refused:
+                if attempt >= corrections:
+                    # The draft is not one this stage declares: the turn ends
+                    # truthfully with no task row and no dispatch.
+                    return {
+                        "cursor": {
+                            "stage": "refusal",
+                            "run_id": str(runtime.run_id),
+                            "refusal_code": refused.code,
+                        },
+                        "refusal_code": refused.code,
+                        "task_id": None,
+                        "plan": None,
+                    }
+                if refused.raw_text.strip():
+                    correction_messages.append(
+                        ChatMessage(role="assistant", content=refused.raw_text)
+                    )
+                correction_messages.append(
+                    ChatMessage(role="user", content=_correction_prompt(refused.error))
+                )
         return {
             "task_id": payload["task_id"],
             "plan": payload["plan"],
@@ -222,37 +304,100 @@ def build_nodes(
         session_factory = runtime.session_factory
         if session_factory is None:
             raise ProviderError("configuration_error")
-        context = TaskExecutionContext.from_admitted(
-            run_id=runtime.run_id,
-            execution=runtime.execution,
-            task_id=None,
-            plan_revision=0,
-        )
         with session_factory() as db:
-            save_plan(db, runtime.claim, plan, expected_revision=0, context=context)
+            existing_task = task_for_run(db, runtime.run_id)
+            previous_plan: TaskPlanV2 | None = None
+            if existing_task is not None and existing_task.current_revision >= 1:
+                prior_row = (
+                    db.query(TaskPlanRecord)
+                    .filter_by(
+                        task_id=existing_task.id,
+                        revision=existing_task.current_revision,
+                    )
+                    .one_or_none()
+                )
+                previous_plan = read_canonical_plan(prior_row)
+                expected_revision = existing_task.current_revision
+                context = TaskExecutionContext.from_admitted(
+                    run_id=runtime.run_id,
+                    execution=runtime.execution,
+                    task_id=existing_task.id,
+                    plan_revision=existing_task.current_revision,
+                    plan_digest=prior_row.digest if prior_row is not None else None,
+                )
+            else:
+                expected_revision = 0
+                context = TaskExecutionContext.from_admitted(
+                    run_id=runtime.run_id,
+                    execution=runtime.execution,
+                    task_id=None,
+                    plan_revision=0,
+                )
+            projection = save_plan(
+                db,
+                runtime.claim,
+                plan,
+                expected_revision=expected_revision,
+                context=context,
+            )
             db.commit()
+        revision_class = (
+            classify_revision(previous_plan, plan)
+            if previous_plan is not None
+            else None
+        )
+        mode = runtime.execution.task_context.mode
+        requires_gate = (
+            revision_class == "expanded_scope"
+            or (revision_class == "material" and mode == "copilot")
+            or (revision_class is None and mode == "copilot")
+        )
+        cursor = {
+            "stage": "plan_gate" if requires_gate else "task_step",
+            "run_id": str(runtime.run_id),
+            "task_id": str(plan.task_id),
+            "plan_revision": plan.revision,
+        }
+        if revision_class is not None:
+            cursor["revision_class"] = revision_class
         return {
             "task_id": str(plan.task_id),
             "plan": plan.model_dump(mode="json"),
-            "task_cursor": {"step_index": 0, "verified": []},
-            "cursor": {"stage": "task_step", "run_id": str(runtime.run_id)},
+            "task_cursor": {
+                "step_index": 0,
+                "verified": list(projection.verified_steps),
+            },
+            "cursor": cursor,
         }
 
     def plan_gate(state: dict) -> dict:
-        """A Copilot plan stops before any dispatch: approval is what authorizes work.
+        """A Copilot plan or gated revision stops before dispatch until approved.
 
-        Publication never enters execution on a Copilot run. The plan is
-        published (the durable ledger carries it) and this stage ends the
-        episode at the approval boundary: no step, operation or input
-        binding is created, and nothing is dressed up as a result. The
-        durable plan-confirmation wait and its resume are the approval
-        path's own doors - this stage stops, it never mints consent.
+        Publication never enters execution on a gated plan/revision. The plan
+        is published (the durable ledger carries it) and this stage ends the
+        episode at the approval boundary: no step, operation or input binding
+        is created, and nothing is dressed up as a result.
         """
         raw_plan = state.get("plan")
         if not raw_plan:
             raise ProviderError("configuration_error")
         plan = TaskPlanV2.model_validate_json(json.dumps(raw_plan))
         steps = ", ".join(step.id for step in plan.steps)
+        revision_class = (state.get("cursor") or {}).get("revision_class")
+        if revision_class is not None:
+            return {
+                "assistant_response": (
+                    f"Plan revision {plan.revision} ({revision_class}) for "
+                    f"{plan.goal} is published and waits for your approval: "
+                    f"{steps} are named but no tool ran and nothing was changed."
+                ),
+                "finish_reason": (
+                    "plan_approval_required"
+                    if revision_class == "expanded_scope"
+                    else "copilot_plan_waits"
+                ),
+                "cursor": None,
+            }
         return {
             "assistant_response": (
                 f"The plan for {plan.goal} is published and waits for your "

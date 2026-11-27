@@ -77,5 +77,24 @@
       },
       "finish_reason": "tool_calls"
     }
+  },
+  {
+    "request_keyed": true,
+    "expects": {
+      "contains": [
+        "Stage: synthesize final verified answer"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "The verified read and compute steps completed and published result.json."
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        160,
+        25,
+        185
+      ]
+    }
   }
 ]

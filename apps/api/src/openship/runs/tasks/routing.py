@@ -7,9 +7,11 @@ policy and budget decisions and remain responsible for enforcing them.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Literal
 
 from .contracts import TaskAction, TaskAssessment, TaskLimits, TaskPlan, TaskProgress
+from .v6_contracts import TaskPlanV2, canonical_plan_bytes
 
 _LIMITS = TaskLimits()
 _TERMINAL_STATUSES = frozenset({"unknown", "blocked", "failed", "cancelled"})
@@ -75,7 +77,7 @@ def _repair_made_no_progress(progress: TaskProgress, step_id: str) -> bool:
 
 
 def classify_revision(
-    previous: TaskPlan, proposed: TaskPlan
+    previous: TaskPlan | TaskPlanV2, proposed: TaskPlan | TaskPlanV2
 ) -> Literal["repair", "material", "expanded_scope"]:
     """Which revision boundary a proposed plan crosses.
 
@@ -86,6 +88,29 @@ def classify_revision(
     reaching beyond the previous plan's pinned capability, profile and output
     sets, expands scope and always asks the user, in either mode.
     """
+    if isinstance(previous, TaskPlanV2) or isinstance(proposed, TaskPlanV2):
+        if not isinstance(previous, TaskPlanV2) or not isinstance(proposed, TaskPlanV2):
+            return "expanded_scope"
+        prior = {step.id: step for step in previous.steps}
+        if {step.id for step in proposed.steps} != set(prior):
+            return "expanded_scope"
+        material = (
+            proposed.goal != previous.goal
+            or proposed.constraints != previous.constraints
+        )
+        for step in proposed.steps:
+            earlier = prior[step.id]
+            if not set(step.output_aliases) <= set(earlier.output_aliases):
+                return "expanded_scope"
+            if (
+                step.dependencies != earlier.dependencies
+                or step.capability != earlier.capability
+                or step.profile_id != earlier.profile_id
+                or step.completion_criteria != earlier.completion_criteria
+            ):
+                material = True
+        return "material" if material else "repair"
+
     prior = {step.id: step for step in previous.steps}
     if {step.id for step in proposed.steps} != set(prior):
         return "expanded_scope"
@@ -112,6 +137,62 @@ def classify_revision(
         ):
             material = True
     return "material" if material else "repair"
+
+
+def partition_revision_steps(
+    previous: TaskPlanV2,
+    proposed: TaskPlanV2,
+    *,
+    verified_step_ids: Iterable[str] = (),
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(unaffected_verified, invalidated)`` across a ``TaskPlanV2`` revision.
+
+    A verified step stays unaffected only when its own canonical step definition
+    is byte-identical to ``previous``, every ancestor in ``proposed`` is too, and
+    plan-level goal/summary/constraints did not move. Any changed step or
+    descendant of a changed step is invalidated.
+    """
+    plan_level_changed = (
+        proposed.goal != previous.goal
+        or proposed.summary != previous.summary
+        or proposed.constraints != previous.constraints
+    )
+    prior_steps = {step.id: step for step in previous.steps}
+    new_steps = {step.id: step for step in proposed.steps}
+    affected_cache: dict[str, bool] = {}
+
+    def _is_affected(step_id: str) -> bool:
+        cached = affected_cache.get(step_id)
+        if cached is not None:
+            return cached
+        if plan_level_changed:
+            affected_cache[step_id] = True
+            return True
+        new = new_steps.get(step_id)
+        old = prior_steps.get(step_id)
+        if new is None or old is None or canonical_plan_bytes(new) != canonical_plan_bytes(old):
+            affected_cache[step_id] = True
+            return True
+        affected = any(_is_affected(dep) for dep in new.dependencies)
+        affected_cache[step_id] = affected
+        return affected
+
+    verified = [step_id for step_id in verified_step_ids if isinstance(step_id, str)]
+    kept = tuple(
+        step_id
+        for step_id in verified
+        if step_id in new_steps and not _is_affected(step_id)
+    )
+    kept_set = set(kept)
+    invalidated = tuple(
+        dict.fromkeys(
+            [
+                *(step_id for step_id in verified if step_id not in kept_set),
+                *(step.id for step in proposed.steps if _is_affected(step.id)),
+            ]
+        )
+    )
+    return kept, invalidated
 
 
 def _attempt_ceiling_allows(progress: TaskProgress, step_id: str, ceilings) -> bool:

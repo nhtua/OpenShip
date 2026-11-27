@@ -36,5 +36,25 @@
     530
    ]
   }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: draft_plan.",
+    "The previous answer was refused:"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"plan\": {\"goal\": \"Analyze the wages file in the sandbox\", \"summary\": \"The corrected draft still names an operator-only capability.\", \"constraints\": [], \"steps\": [{\"id\": \"analysis\", \"title\": \"Analyze in the sandbox\", \"capability\": \"sandbox_analysis\"}]}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    410,
+    120,
+    530
+   ]
+  }
  }
 ]

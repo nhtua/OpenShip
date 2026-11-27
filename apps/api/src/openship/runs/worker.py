@@ -477,6 +477,9 @@ class Worker:
                 interpret = staticmethod(model_turn)
                 draft_plan = staticmethod(model_turn)
                 step_turn = staticmethod(model_turn)
+                assess_next = staticmethod(model_turn)
+                diagnose_failure = staticmethod(model_turn)
+                synthesize_answer = staticmethod(model_turn)
                 answer = staticmethod(model_turn)
 
                 @staticmethod

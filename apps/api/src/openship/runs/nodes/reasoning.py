@@ -1,0 +1,617 @@
+"""Post-step contractual reasoning (`assess_next`) and answer synthesis."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from uuid import UUID
+
+from ...artifacts.maintenance import configured_store
+from ...execution.models import ToolOperation
+from ...providers.contracts import ChatMessage, ModelRequest
+from ...providers.errors import ProviderError
+from ...sandboxes.models import WorkflowSandbox
+from ..sessions.context import build_stage_context
+from ..sessions.evidence import (
+    read_projected_bytes,
+    render_stage_prompt,
+    resolve_inspected_projection,
+)
+from ..sessions.stages import StageKey, commit_stage_input
+from ..tasks.allowances import (
+    WorkCharge,
+    charge_dispatch_reservation,
+    release_dispatch_reservations,
+    settle_dispatch_reservations,
+)
+from ..tasks.contracts import TaskAssessment
+from ..tasks.inference import _correction_prompt, _envelope, _unwrap
+from ..tasks.repair import _emit_repair_exhausted, _settled_failure_repair
+from ..tasks.routing import has_open_uncertainty, select_action
+from ..tasks.state import TaskLimits, read_progress
+from ..tasks.task_context import TaskExecutionContext
+from ..tasks.v6_contracts import TaskPlanV2
+from .execution import _allowance_refusal
+from .repair import (
+    build_conversation_state,
+    decode_report_from_artifact,
+    load_latest_step_context,
+    remaining_inference_budget,
+    validate_optional_citations,
+)
+
+_ACTION_ALIASES = {
+    "repair": "repair",
+    "retry": "repair",
+    "revise": "revise",
+    "replan": "revise",
+    "finish": "finish",
+    "complete": "finish",
+    "done": "finish",
+    "continue": "continue",
+    "execute": "continue",
+    "needs_input": "needs_input",
+    "wait": "needs_input",
+    "stop": "stop",
+}
+
+
+def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
+    """Build post-step reasoning (`assess_next`) and synthesis (`synthesize_answer`) nodes."""
+
+    def _run_assess_next_stage(
+        *,
+        runtime,
+        state: dict,
+        task_id: UUID,
+        plan: TaskPlanV2,
+        step_id: str,
+        attempt_ordinal: int,
+        purpose_detail: str,
+        context_summary: str,
+    ) -> tuple[str, str]:
+        model_ref = runtime.model_config.primary
+        model_binding = f"{model_ref.id}:{model_ref.profile_revision}"
+        conv_state = build_conversation_state(runtime, state)
+        with runtime.session_factory() as db:
+            stage_context = build_stage_context(
+                db,
+                state=conv_state,
+                runtime=runtime,
+                purpose="assess",
+            )
+            projection = resolve_inspected_projection(db, stage_context.catalog)
+
+        inspected = read_projected_bytes(projection)
+        stamped = stage_context.catalog.stamp_inspection(frozenset(inspected))
+        input_key = StageKey(
+            session_id=runtime.execution.session_id,
+            epoch=runtime.execution.session_epoch,
+            run_id=runtime.run_id,
+            purpose="stage-input",
+            plan_revision=plan.revision,
+            step_id=f"assess:{step_id}" if step_id else "assess",
+            attempt=attempt_ordinal,
+            input_digest=stage_context.input_digest,
+            evidence_digest=stage_context.evidence_digest,
+            model_binding=model_binding,
+        )
+        stage_key = StageKey(
+            session_id=runtime.execution.session_id,
+            epoch=runtime.execution.session_epoch,
+            run_id=runtime.run_id,
+            purpose="assess",
+            plan_revision=plan.revision,
+            step_id=f"assess:{step_id}" if step_id else "assess",
+            attempt=attempt_ordinal,
+            input_digest=stage_context.input_digest,
+            evidence_digest=stage_context.evidence_digest,
+            model_binding=model_binding,
+        )
+        with runtime.session_factory() as db:
+            commit_stage_input(db, key=input_key, context=stage_context)
+            db.commit()
+
+        citations = render_stage_prompt(
+            stamped, purpose=purpose_detail, excerpts=inspected
+        ).prompt
+        messages: list[ChatMessage] = [
+            ChatMessage(
+                role="system",
+                content=(
+                    "Assess the latest verified or unverified step outcome using only "
+                    "committed evidence and choose the next valid action."
+                ),
+            ),
+            ChatMessage(
+                role="user",
+                content=(
+                    f"Stage: assess next step outcome.\n{context_summary}\n{citations}\n"
+                    "Respond with JSON naming `action` (`repair`, `revise`, `finish`, "
+                    "`continue`, `needs_input`, or `stop`), `reason`, and optional "
+                    "`evidence_tokens`."
+                ),
+            ),
+        ]
+        assess_scope = f"assess:{step_id}" if step_id else "assess"
+
+        def admit(_request) -> None:
+            with runtime.session_factory() as db:
+                try:
+                    charge_dispatch_reservation(
+                        db,
+                        claim=runtime.claim,
+                        task_id=task_id,
+                        step_id=assess_scope,
+                        attempt_ordinal=attempt_ordinal,
+                        phase="model_turn",
+                        charge=WorkCharge(model_turns=1),
+                    )
+                    db.commit()
+                except ValueError as blocked:
+                    db.rollback()
+                    raise _allowance_refusal(blocked) from blocked
+
+        def parse(generated) -> dict:
+            env = _envelope(generated.text)
+            data = _unwrap(env.get("assessment"), "assessment") or env
+            raw_action = (
+                data.get("action")
+                or data.get("recommended_recovery_action")
+                or data.get("classification")
+                or ""
+            )
+            action = _ACTION_ALIASES.get(str(raw_action).strip().lower())
+            if action is None:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=(
+                        "`assess_next` response must choose one of: repair, revise, "
+                        "finish, continue, needs_input, stop"
+                    ),
+                )
+            validate_optional_citations(stamped, generated.text)
+            return {
+                "action": action,
+                "reason": str(data.get("reason") or data.get("explanation") or "").strip(),
+            }
+
+        def build_request() -> ModelRequest:
+            return ModelRequest(
+                messages=tuple(messages),
+                tools=(),
+                tool_choice="none",
+                max_output_tokens=runtime.model_config.limits.max_output_tokens,
+            )
+
+        remaining = corrections
+        while True:
+            try:
+                parsed = runtime.run_stage(
+                    "assess_next",
+                    build_request,
+                    key=stage_key,
+                    parse=parse,
+                    before=admit,
+                )
+                with runtime.session_factory() as db:
+                    settle_dispatch_reservations(
+                        db,
+                        claim=runtime.claim,
+                        task_id=task_id,
+                        step_id=assess_scope,
+                        attempt_ordinal=attempt_ordinal,
+                    )
+                    db.commit()
+                return parsed["action"], parsed["reason"]
+            except ProviderError as err:
+                with runtime.session_factory() as db:
+                    release_dispatch_reservations(
+                        db,
+                        claim=runtime.claim,
+                        task_id=task_id,
+                        step_id=assess_scope,
+                        attempt_ordinal=attempt_ordinal,
+                    )
+                    db.commit()
+                if err.code in ("lease_lost", "cancelled"):
+                    raise
+                if err.code in ("invalid_response", "evidence_reference_invalid") and remaining > 0:
+                    remaining -= 1
+                    messages.append(ChatMessage(role="user", content=_correction_prompt(err)))
+                    continue
+                return ("stop", err.code)
+
+    def assess_next(state: dict) -> dict:
+        runtime = runtime_factory()
+        cursor = dict(state.get("task_cursor") or {})
+        task_id = UUID(str(state["task_id"]))
+        plan = TaskPlanV2.model_validate_json(json.dumps(state.get("plan") or {}))
+        step_id = str(cursor.get("step_id") or "")
+        attempt_ordinal = int(cursor.get("attempt") or 1)
+        verified = list(cursor.get("verified") or ())
+        verification_passed = bool(cursor.get("verification_passed")) and (step_id in verified)
+        operation_id = cursor.get("operation_id")
+
+        with runtime.session_factory() as db:
+            snap = load_latest_step_context(
+                db,
+                task_id=task_id,
+                step_id=step_id,
+                operation_id=str(operation_id) if operation_id else None,
+            )
+            task_ctx = TaskExecutionContext.from_admitted(
+                run_id=runtime.run_id,
+                execution=runtime.execution,
+                task_id=task_id,
+                plan_revision=plan.revision,
+                plan_digest=snap.plan_digest,
+            )
+            progress = read_progress(db, context=task_ctx)
+            sandbox_uncertain = (
+                snap.operation_id is not None
+                and db.query(WorkflowSandbox)
+                .filter(
+                    WorkflowSandbox.command_operation_id == snap.operation_id,
+                    WorkflowSandbox.command_uncertain_until.isnot(None),
+                )
+                .count()
+                > 0
+            )
+            budget_dim = remaining_inference_budget(db, runtime, task_id)
+
+        # Check uncertainty strictly from operation/attempt/report/sandbox state (never capability name).
+        store = getattr(runtime, "artifact_store", None) or configured_store()
+        report = decode_report_from_artifact(snap.diag_artifact, store)
+        is_uncertain = (
+            has_open_uncertainty(progress)
+            or sandbox_uncertain
+            or (snap.op_status == "uncertain")
+            or (snap.attempt_status == "uncertain")
+            or (report is not None and report.outcome == "execution_uncertain")
+        )
+        if is_uncertain:
+            return {
+                "task_cursor": {**cursor, "stopped": "uncertain"},
+                "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+            }
+
+        remaining_eligible = [
+            step
+            for step in plan.steps
+            if step.id not in verified and set(step.dependencies) <= set(verified)
+        ]
+        all_verified = {step.id for step in plan.steps} <= set(verified)
+
+        # 2. Failed operation or unverified checks
+        if not verification_passed or (snap.op_status == "failed"):
+            published = (
+                SimpleNamespace(
+                    operation_id=snap.operation_id,
+                    status=snap.op_status,
+                    result=json.loads(snap.op_result_json) if snap.op_result_json else {},
+                )
+                if snap.operation_id is not None
+                else None
+            )
+            if published is not None and snap.op_status == "failed":
+                route = _settled_failure_repair(runtime, published)
+                if route is not None:
+                    action = route.get("next_action")
+                    if action == "wait":
+                        return {
+                            "task_cursor": {**cursor, "stopped": "stale_assessment"},
+                            "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+                        }
+                    if action == "stop" or "stopped" in route:
+                        stopped_code = str(route.get("stopped") or "repeated_failure_pair")
+                        raw_awaiting = route.get("awaiting")
+                        awaiting = dict(raw_awaiting) if isinstance(raw_awaiting, dict) else {}
+                        if stopped_code == "allowance_exhausted" and (
+                            "total_attempts" in awaiting
+                            or (
+                                isinstance(raw_awaiting, str)
+                                and "repair cycle" in raw_awaiting.lower()
+                            )
+                        ):
+                            stopped_code = "repair_exhausted"
+                        return {
+                            "task_cursor": {
+                                **cursor,
+                                "stopped": stopped_code,
+                                "limiting_dimension": awaiting.get("dimension"),
+                                "awaiting": awaiting or None,
+                            },
+                            "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+                        }
+                    if action == "repair":
+                        if budget_dim is not None:
+                            return {
+                                "task_cursor": {
+                                    **cursor,
+                                    "stopped": "budget_exceeded",
+                                    "limiting_dimension": budget_dim,
+                                },
+                                "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+                            }
+                        return {
+                            "task_cursor": {**cursor, "repair_step_id": step_id},
+                            "cursor": {"stage": "diagnose_failure", "run_id": str(runtime.run_id)},
+                        }
+
+            # Unverified non-crash output or non-automatic failure
+            if budget_dim is not None:
+                return {
+                    "task_cursor": {
+                        **cursor,
+                        "stopped": "budget_exceeded",
+                        "limiting_dimension": budget_dim,
+                    },
+                    "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+                }
+
+            action, reason = _run_assess_next_stage(
+                runtime=runtime,
+                state=state,
+                task_id=task_id,
+                plan=plan,
+                step_id=step_id,
+                attempt_ordinal=attempt_ordinal,
+                purpose_detail="assess the unverified step outcome and pick next action",
+                context_summary=(
+                    f"Step {step_id} finished without passing verification. "
+                    f"Verification report: {json.dumps(cursor.get('verification_report') or {})}"
+                ),
+            )
+            if action == "repair":
+                same_step_count = sum(1 for a in progress.attempts if a.step_id == step_id)
+                if same_step_count >= 1 + TaskLimits().max_repairs_per_step:
+                    _emit_repair_exhausted(runtime, task_id)
+                    return {
+                        "task_cursor": {**cursor, "stopped": "repair_exhausted"},
+                        "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+                    }
+                assessment = TaskAssessment(
+                    classification="task",
+                    explanation=reason or f"Repair unverified step {step_id}",
+                    failure="known",
+                    step_id=step_id,
+                    recommended_recovery_action=None,
+                )
+                decision = select_action(
+                    progress,
+                    assessment,
+                    policy_allows=True,
+                    budget_allows=True,
+                    mode=runtime.execution.task_context.mode,
+                )
+                if decision.kind in ("repair", "execute"):
+                    return {
+                        "task_cursor": {
+                            **cursor,
+                            "repair_step_id": step_id,
+                            "repair_diagnosis": reason or f"Previous output for {step_id} failed verification.",
+                        },
+                        "cursor": {"stage": "prepare_repair", "run_id": str(runtime.run_id)},
+                    }
+            if action == "revise":
+                return {
+                    "task_cursor": {
+                        **cursor,
+                        "revision": plan.revision + 1,
+                        "revision_reason": reason or f"Revise plan after step {step_id}",
+                    },
+                    "cursor": {"stage": "draft_plan", "run_id": str(runtime.run_id)},
+                }
+            stopped_code = "needs_input" if action == "needs_input" else "unverified_stop"
+            return {
+                "task_cursor": {**cursor, "stopped": stopped_code},
+                "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+            }
+
+        # 3. Verified step -> contractual exploratory check (never capability name)
+        step_obj = next((step for step in plan.steps if step.id == step_id), None)
+        step_has_output_artifacts = bool(snap.op_output_artifact_ids)
+        exploratory = bool(step_obj and step_obj.intent) or (
+            not step_has_output_artifacts and not remaining_eligible
+        )
+        if exploratory and budget_dim is None:
+            action, reason = _run_assess_next_stage(
+                runtime=runtime,
+                state=state,
+                task_id=task_id,
+                plan=plan,
+                step_id=step_id,
+                attempt_ordinal=attempt_ordinal,
+                purpose_detail="judge the committed observation and pick next action",
+                context_summary=(
+                    f"Step {step_id} verified with committed observations. "
+                    f"Remaining eligible planned steps: {[s.id for s in remaining_eligible]}."
+                ),
+            )
+            if action == "revise":
+                return {
+                    "task_cursor": {
+                        **cursor,
+                        "revision": plan.revision + 1,
+                        "revision_reason": reason or f"Revise plan from {step_id} observations",
+                    },
+                    "cursor": {"stage": "draft_plan", "run_id": str(runtime.run_id)},
+                }
+            if action == "finish" and all_verified:
+                return {
+                    "task_cursor": {**cursor, "stage": "synthesize_answer"},
+                    "cursor": {"stage": "synthesize_answer", "run_id": str(runtime.run_id)},
+                }
+            if action in ("needs_input", "stop"):
+                return {
+                    "task_cursor": {
+                        **cursor,
+                        "stopped": "needs_input" if action == "needs_input" else "unverified_stop",
+                    },
+                    "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+                }
+
+        # Non-exploratory deterministic routing (0 extra model calls)
+        if remaining_eligible:
+            return {
+                "task_cursor": {**cursor},
+                "cursor": {"stage": "task_step", "run_id": str(runtime.run_id)},
+            }
+        if all_verified:
+            return {
+                "task_cursor": {**cursor, "stage": "synthesize_answer"},
+                "cursor": {"stage": "synthesize_answer", "run_id": str(runtime.run_id)},
+            }
+        blocking_step = next(step.id for step in plan.steps if step.id not in verified)
+        return {
+            "task_cursor": {**cursor, "step_id": blocking_step, "stopped": "dependency_blocked"},
+            "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+        }
+
+    def synthesize_answer(state: dict) -> dict:
+        runtime = runtime_factory()
+        plan = TaskPlanV2.model_validate_json(json.dumps(state.get("plan") or {}))
+        cursor = dict(state.get("task_cursor") or {})
+        verified = list(cursor.get("verified") or ())
+        steps = ", ".join(step.id for step in plan.steps)
+        verified_text = ", ".join(verified)
+        fallback_summary = (
+            f"The plan ran and verified: {verified_text} of the steps ({steps}) "
+            "carry a passing verdict over published evidence."
+        )
+
+        task_id_raw = state.get("task_id")
+        if task_id_raw is None:
+            return {
+                "assistant_response": fallback_summary,
+                "finish_reason": "verified",
+                "usage": None,
+                "cursor": None,
+            }
+        task_id = UUID(str(task_id_raw))
+        model_ref = runtime.model_config.primary
+        model_binding = f"{model_ref.id}:{model_ref.profile_revision}"
+        conv_state = build_conversation_state(runtime, state)
+        with runtime.session_factory() as db:
+            has_tool_outputs = (
+                db.query(ToolOperation)
+                .filter(ToolOperation.run_id == runtime.run_id)
+                .count()
+                > 0
+            )
+            if not has_tool_outputs:
+                return {
+                    "assistant_response": fallback_summary,
+                    "finish_reason": "verified",
+                    "usage": None,
+                    "cursor": None,
+                }
+            if remaining_inference_budget(db, runtime, task_id) is not None:
+                return {
+                    "assistant_response": fallback_summary,
+                    "finish_reason": "verified",
+                    "usage": None,
+                    "cursor": None,
+                }
+            stage_context = build_stage_context(
+                db,
+                state=conv_state,
+                runtime=runtime,
+                purpose="synthesize",
+            )
+            projection = resolve_inspected_projection(db, stage_context.catalog)
+
+        inspected = read_projected_bytes(projection)
+        stamped = stage_context.catalog.stamp_inspection(frozenset(inspected))
+        input_key = StageKey(
+            session_id=runtime.execution.session_id,
+            epoch=runtime.execution.session_epoch,
+            run_id=runtime.run_id,
+            purpose="stage-input",
+            plan_revision=plan.revision,
+            step_id="synthesize",
+            attempt=None,
+            input_digest=stage_context.input_digest,
+            evidence_digest=stage_context.evidence_digest,
+            model_binding=model_binding,
+        )
+        stage_key = StageKey(
+            session_id=runtime.execution.session_id,
+            epoch=runtime.execution.session_epoch,
+            run_id=runtime.run_id,
+            purpose="synthesize",
+            plan_revision=plan.revision,
+            step_id=None,
+            attempt=None,
+            input_digest=stage_context.input_digest,
+            evidence_digest=stage_context.evidence_digest,
+            model_binding=model_binding,
+        )
+        with runtime.session_factory() as db:
+            commit_stage_input(db, key=input_key, context=stage_context)
+            db.commit()
+
+        citations = render_stage_prompt(
+            stamped,
+            purpose="synthesize a concise final answer strictly from committed evidence",
+            excerpts=inspected,
+        ).prompt
+
+        def build_request() -> ModelRequest:
+            return ModelRequest(
+                messages=(
+                    ChatMessage(
+                        role="system",
+                        content=(
+                            "Synthesize the final verified answer strictly from the committed "
+                            "evidence and verified step outputs."
+                        ),
+                    ),
+                    ChatMessage(
+                        role="user",
+                        content=(
+                            f"Stage: synthesize final verified answer for goal: {plan.goal}\n"
+                            f"Verified steps: {verified_text}\n{citations}"
+                        ),
+                    ),
+                ),
+                tools=(),
+                tool_choice="none",
+                max_output_tokens=runtime.model_config.limits.max_output_tokens,
+            )
+
+        def parse(generated) -> dict:
+            text = str(generated.text or "").strip()
+            if not text:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="synthesize_answer produced empty response",
+                )
+            validate_optional_citations(stamped, text)
+            return {"text": text}
+
+        try:
+            payload = runtime.run_stage(
+                "synthesize_answer",
+                build_request,
+                key=stage_key,
+                parse=parse,
+            )
+            synthesized = str(payload["text"])
+        except ProviderError as err:
+            if err.code in ("lease_lost", "cancelled"):
+                raise
+            synthesized = fallback_summary
+
+        return {
+            "assistant_response": synthesized,
+            "finish_reason": "verified",
+            "usage": None,
+            "cursor": None,
+        }
+
+    return {
+        "assess_next": assess_next,
+        "synthesize_answer": synthesize_answer,
+    }

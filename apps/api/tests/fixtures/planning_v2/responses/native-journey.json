@@ -31,6 +31,24 @@
     }
   },
   {
+    "expects": {
+      "contains": [
+        "Stage: synthesize final verified answer"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "The verified chart step drew chart-data.csv and chart.json."
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        160,
+        25,
+        185
+      ]
+    }
+  },
+  {
     "answer": {
       "parts": [
         "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for a ranking computed over the admitted chart data.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
@@ -58,6 +76,24 @@
           }
         }
       }
+    }
+  },
+  {
+    "expects": {
+      "contains": [
+        "Stage: synthesize final verified answer"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "The verified rank step wrote top-five.json."
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        160,
+        25,
+        185
+      ]
     }
   },
   {
@@ -103,6 +139,24 @@
           }
         }
       }
+    }
+  },
+  {
+    "expects": {
+      "contains": [
+        "Stage: synthesize final verified answer"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "The verified redraw step wrote chart-v2.json."
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        160,
+        25,
+        185
+      ]
     }
   }
 ]

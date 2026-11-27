@@ -1087,7 +1087,7 @@ def test_answer_instruction_alone_crosses_the_context_door(
         "the interpret stage's input and result landed, and so did the answer "
         "stage's own input receipt - its base door passed - but no answer result"
     )
-    assert journey.transport.script_consumed == 4, "the answer stage never paid a call"
+    assert journey.transport.script_consumed == 5, "the answer stage never paid a call"
     assert journey.live_factory_calls == []
 
 
@@ -1510,11 +1510,12 @@ def test_default_episode_stops_before_its_fourth_model_call(
     passes, and the first pass publishes a mean its own bytes do not prove -
     the sandbox RAN the submitted program, so the published document is what
     that program computed, and the criterion rebuilt from the admitted CSV
-    refuses it. The dependent pass is then refused by the verification door
-    BEFORE its model turn is paid: the transport's fourth scripted answer is
-    never consumed, no second attempt row exists, and no repair or retry
-    stands in for the stop. Completing a default-sized ranking through
-    authenticated continuation stays Task 6's.
+    refuses it. Post-step assessment stops on the failing criterion (`stop` ->
+    `completion_stop_v6`), so the dependent pass is never dispatched: the
+    transport's fifth scripted answer (the dependent pass) is never consumed,
+    no second attempt row exists, and no repair or retry stands in for the stop.
+    Completing a default-sized ranking through authenticated continuation stays
+    Task 6's.
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-two-pass-stop", pinned=False)
@@ -1525,10 +1526,11 @@ def test_default_episode_stops_before_its_fourth_model_call(
 
     assert journey.drain() == [True]
 
-    # Interpret, plan and one step turn: the dependent pass' model call is
-    # never paid, and the scripted answer for it is never consumed.
-    assert journey.requests == 3
-    assert journey.script_consumed == 3
+    # Interpret, plan, first step turn, and post-step assess_next stop: the
+    # dependent pass' model call is never paid, and its scripted answer is never
+    # consumed.
+    assert journey.requests == 4
+    assert journey.script_consumed == 4
     with TestSessionLocal() as db:
         task = (
             db.query(TaskRecord).filter_by(conversation_id=UUID(journey.conversation_id)).one()
@@ -1570,7 +1572,7 @@ def test_default_episode_stops_before_its_fourth_model_call(
     published_bytes = (journey.store.root / published.relative_storage_key).read_bytes()
     assert json.loads(published_bytes) == {"mean": 1.0}
 
-    # The published end is the verification door's own stop, not a repair and
-    # not a retry: the turn says the dependent work was never ready.
-    assert "task path is not ready" in stop.content
+    # The published end is completion_stop_v6 naming the failing step and
+    # criterion, not a repair and not a retry.
+    assert "first-pass" in stop.content and "mean-wage-first" in stop.content
     assert journey.live_factory_calls == []

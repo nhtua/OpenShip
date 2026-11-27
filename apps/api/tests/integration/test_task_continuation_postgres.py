@@ -105,6 +105,11 @@ def test_fresh_chain_to_046_settles_a_resolved_stop_on_pg(owned_schema, tmp_path
         assert cursor.model_dump() == {
             "run_id": task.run_id,
             "task_id": task.id,
+            # Slice 5A widened the cursor to name the plan position it was
+            # dispatched at; a settled wait-to-END never reached one.
+            "plan_revision": None,
+            "step_id": None,
+            "attempt": None,
             "stage": "finished",
             "stage_key": None,
             "decision_id": decision_id,

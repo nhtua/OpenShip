@@ -59,6 +59,25 @@
   "request_keyed": true,
   "expects": {
    "contains": [
+    "Stage: synthesize final verified answer"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The verified workspace read step published workspace-read.json."
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    160,
+    25,
+    185
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
     "Stage: interpret the admitted conversation turn",
     "Summarize what you just produced"
    ]

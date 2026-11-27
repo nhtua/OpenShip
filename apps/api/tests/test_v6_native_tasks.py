@@ -127,10 +127,21 @@ def test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid(
     with TestSessionLocal() as db:
         rows = db.query(SessionStageRecord).filter_by(session_id=run.session_id).all()
         inputs = committed_inputs(rows)
-    assert len(inputs) == 1
+    assert len(inputs) == 2, (
+        "interpret and draft_plan share one pre-execution input receipt; "
+        "synthesize_answer commits a second, post-execution one over the "
+        "updated catalog"
+    )
     with TestSessionLocal() as db:
-        replayed = load_stage_input(db, ref=inputs[0].stage_key)
-    assert replayed is not None
+        receipts = [load_stage_input(db, ref=row.stage_key) for row in inputs]
+    assert all(r is not None for r in receipts)
+    pre = [r for r in receipts if not r.catalog.result_refs]
+    post = [r for r in receipts if r.catalog.result_refs]
+    assert len(pre) == 1 and len(post) == 1, (
+        "one pre-execution receipt shared by interpret and draft_plan, "
+        "one post-execution synthesize receipt over the updated catalog"
+    )
+    replayed = pre[0]
     # The replayed receipt names exactly this turn's admitted records, and
     # its evidence digest is its own receipt - the door planning replays
     # through checks these against the admission it reads at that moment.
@@ -139,6 +150,13 @@ def test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid(
         (ref.id, ref.sha256) for ref in replayed.catalog.artifact_refs
     ] == [(ref.id, ref.sha256) for ref in catalog.artifact_refs]
     assert replayed.evidence_digest == replayed.catalog.digest
+    # The second receipt is the post-execution synthesize: it names the
+    # result the operation this run published, which the pre-execution
+    # receipt never could - so it replays over the updated catalog.
+    assert len(post[0].catalog.result_refs) == 1
+    assert [
+        (ref.id, ref.sha256) for ref in post[0].catalog.result_refs
+    ] == [(ref.id, ref.sha256) for ref in catalog.result_refs]
 
     # Committed-result evidence: the operation this run published lands in
     # the catalog a later stage would read, named by its result digest.

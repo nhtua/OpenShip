@@ -39,6 +39,9 @@ class ConversationEntry(FrozenModel):
 class ExecutionCursor(FrozenModel):
     run_id: UUID
     task_id: UUID | None = None
+    plan_revision: int | None = Field(default=None, ge=0)
+    step_id: str | None = None
+    attempt: int | None = Field(default=None, ge=1)
     stage: str
     stage_key: str | None = None
     decision_id: UUID | None = None

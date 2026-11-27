@@ -972,35 +972,13 @@ def _invalidate_revision_verdicts(db, task: TaskRecord, plan) -> None:
     prior_plan = _load_plan(prior)
     if not isinstance(plan, TaskPlanV2) or not isinstance(prior_plan, TaskPlanV2):
         return
-    plan_level_changed = (
-        plan.goal != prior_plan.goal
-        or plan.summary != prior_plan.summary
-        or plan.constraints != prior_plan.constraints
+    from .routing import partition_revision_steps
+
+    verified = [s for s in _json(task.verified_steps_json, []) if isinstance(s, str)]
+    kept_tuple, _invalidated = partition_revision_steps(
+        prior_plan, plan, verified_step_ids=verified
     )
-    prior_steps = {step.id: step for step in prior_plan.steps}
-    new_steps = {step.id: step for step in plan.steps}
-
-    def _step_changed(step_id: str) -> bool:
-        if plan_level_changed:
-            return True
-        new = new_steps.get(step_id)
-        old = prior_steps.get(step_id)
-        if new is None or old is None:
-            return True
-        return canonical_plan_bytes(new) != canonical_plan_bytes(old)
-
-    def _ancestor_changed(step_id: str) -> bool:
-        step = new_steps.get(step_id)
-        if step is None:
-            return True
-        return any(_step_changed(dep) or _ancestor_changed(dep) for dep in step.dependencies)
-
-    verified = [s for s in _json(task.verified_steps_json, []) if isinstance(s, str) and s in new_steps]
-    kept = [
-        s
-        for s in verified
-        if not _step_changed(s) and not _ancestor_changed(s)
-    ]
+    kept = list(kept_tuple)
     task.verified_steps_json = json.dumps(kept)
 
     # A verified output stays only while the step that produced it stays current.

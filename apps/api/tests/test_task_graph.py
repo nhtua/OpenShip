@@ -1190,6 +1190,11 @@ def test_real_gateway_refusal_projects_at_task_graph_dispatch(
         if refusal_code == "lease_lost":
             event.remove(Session, "after_flush", expire_after_call_record)
             event.remove(Session, "after_commit", expire_persisted_lease)
+            # The planted expired lease must not leak into the shared test DB:
+            # a later reconcile_expired would otherwise count it too.
+            with TestSessionLocal() as db:
+                db.query(RunJob).filter_by(run_id=lane.run_id).one().lease_until = None
+                db.commit()
 
     assert refused.value.code == refusal_code, repr(refused.value.cause)
     assert refused.value.safe_message == SAFE_MESSAGES[refusal_code]

@@ -59,6 +59,44 @@
   "request_keyed": true,
   "expects": {
    "contains": [
+    "Stage: assess next step outcome."
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"action\": \"finish\", \"reason\": \"The verified AWS catalog observation completes the task.\"}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    200,
+    30,
+    230
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: synthesize final verified answer"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The verified catalog step completed and returned the available AWS read operations."
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    160,
+    25,
+    185
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
     "Stage: interpret the admitted conversation turn",
     "Summarize what you just produced"
    ]

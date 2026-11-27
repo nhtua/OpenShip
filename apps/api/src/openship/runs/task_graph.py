@@ -49,17 +49,13 @@ from ..capabilities.policy import (
     read_effective_tool_policy,
 )
 from ..chat.models import Message
-from ..events.schemas import TaskRepairExhaustedEvent
-from ..events.service import append_schema2_event
 from ..execution.python_publication import decode_python_report
 from ..providers.contracts import ChatMessage, ModelRequest
 from ..providers.errors import SAFE_MESSAGES, ProviderError
 from ..providers.runner import run_model_turn
-from ..runs.models import Event
-from ..runs.service import _lock_active_conversation_scope, parse_run_model_config
+from ..runs.service import parse_run_model_config
 from ..runs.tasks.allowances import (
     WorkCharge,
-    assess_work_admission,
     charge_dispatch_reservation,
     settle_dispatch_reservations,
 )
@@ -97,11 +93,12 @@ from ..runs.tasks.recovery import (
     prepare_task_recovery,
 )
 from ..runs.tasks.repair import (
+    _emit_repair_exhausted,  # noqa: F401
+    _settled_failure_repair,
     assessment_is_current_for_claim,
     cycle_attempts_exhausted,
     failure_fingerprint,
     repeated_failure_pair,
-    select_repair,
 )
 from ..runs.tasks.routing import classify_revision, has_open_uncertainty, select_action
 from ..runs.tasks.state import (
@@ -122,10 +119,9 @@ from ..runs.tasks.v6_contracts import (
     TaskProgressV2,
     completion_stop_v6,
 )
-from ..runs.tasks.v6_projections import project_task_summary_v2
 from ..runs.tasks.v6_state import record_v6_step_verification
 from ..runs.tasks.v6_verification import verify_step_v6
-from ..runs.tasks.verification import VerificationError, _stored_bytes, verify_step
+from ..runs.tasks.verification import _stored_bytes, verify_step
 from .agent_graph import _failure_for_tool, _result_message
 from .transcript import append_transcript, read_transcript
 
@@ -610,373 +606,6 @@ def _bound_step(
     return None
 
 
-def _emit_repair_exhausted(invocation, task_id: uuid.UUID) -> None:
-    """Mint ONE public ``task.repair_exhausted`` moment in its own transaction.
-
-    M4's emitter (the 17A-1 gap closed at Task 18's close): the moment it
-    describes is the cycle-terminal exhaustion determination in the route below
-    - the repair cycle ran out under the ``total_attempts`` pinned on its own
-    row - and nothing else. It owns a short transaction because the route's
-    read pass never commits: an event written there would roll back with the
-    read-only session.
-
-    Exactly-once is the ledger's, not an in-memory flag: the row is keyed by
-    (conversation, run), so a route that crashed after the write and replayed
-    lands ONE row, and a later exhaustion for the SAME (conversation, run) adds
-    none - its payload is the same public summary and any work after the
-    decision happens in a successor run that carries its own run_id.
-
-    The lock holds before the recheck: two concurrent exhaustion determinations
-    reaching the same (conversation, run) both hold the maintained conversation
-    scope lock before they read the dedup count, so only the first sees zero and
-    mints; the second sees the landed row and skips.
-
-    Cause classification is explicit, not a blanket catch. The plan row at the
-    task's current revision is read BEFORE any compatibility-shaped suppression:
-    a row that decodes as ``TaskPlanV2`` is the maintained v6 shape, so the
-    projection runs and its genuine ledger faults (the corrupt hard-cap
-    ``ValueError`` and the ``TaskDecisionError`` multiplicity from v6_projections)
-    propagate with their own identity. A row that is instead an explicitly
-    foreign schema-1 ``TaskPlan`` (as the bounded-repair lanes seed) omits
-    payload honestly - the lane still stops, the emitter mints nothing. A row
-    that neither maintained contract can read is a genuine corruption: it raises
-    the maintained ``plan_invalid`` code so the stop never reports success.
-
-    The envelope is the ONE shared public projection of the durable state at emit
-    time (17A's authority: accepted checkpoint identity, owner fences,
-    checkpoint receipts and grant envelopes never cross into it), and a task
-    whose durable rows project no public v6 summary emits nothing rather than
-    inventing a payload or crashing the graph.
-    """
-    with invocation.session_factory() as db:
-        task = db.get(TaskRecord, task_id)
-        if task is None:
-            return
-        plan_row = (
-            db.query(TaskPlanRecord)
-            .filter_by(task_id=task.id, revision=task.current_revision)
-            .one_or_none()
-        )
-        _lock_active_conversation_scope(
-            db,
-            user_id=invocation.claim.user_id,
-            conversation_id=task.conversation_id,
-        )
-        landed = (
-            db.query(Event)
-            .filter(
-                Event.conversation_id == task.conversation_id,
-                Event.type == "task.repair_exhausted",
-                Event.run_id == invocation.claim.run_id,
-            )
-            .count()
-        )
-        if landed == 0:
-            summary = None
-            if plan_row is not None:
-                plan_is_v6 = True
-                try:
-                    TaskPlanV2.model_validate_json(plan_row.plan_json)
-                except (TypeError, ValidationError):
-                    plan_is_v6 = False
-                if plan_is_v6:
-                    # The row decodes as the maintained v6 shape; project it and
-                    # let any genuine ledger fault (the corrupt hard-cap ValueError
-                    # and the TaskDecisionError multiplicity) propagate with its
-                    # own identity - it must not be re-labeled as a foreign plan.
-                    summary = project_task_summary_v2(db, task_id=task_id)
-                else:
-                    try:
-                        TaskPlan.model_validate_json(plan_row.plan_json)
-                        # An explicitly foreign schema-1 plan row (as the bounded-repair
-                        # lanes seed): omit payload honestly, the lane still stops.
-                        summary = None
-                    except (TypeError, ValidationError):
-                        # Neither maintained contract reads this row: a genuine
-                        # corruption. Refuse with the maintained code, never mint.
-                        raise VerificationError(
-                            "plan_invalid",
-                            "the stored plan is not a valid v6 plan",
-                        ) from None
-            if summary is not None:
-                append_schema2_event(
-                    db,
-                    conversation_id=task.conversation_id,
-                    run_id=invocation.claim.run_id,
-                    event_type="task.repair_exhausted",
-                    envelope=TaskRepairExhaustedEvent(
-                        schema_version=2,
-                        task=summary,
-                    ),
-                    actor_id=task.initiator_id,
-                )
-        db.commit()
-
-
-def _settled_failure_repair(invocation, published) -> dict | None:
-    """Route one settled v6 failure through 14A's decision machinery.
-
-    The claim is proven against durable records only: the attempt row the
-    published operation committed, and the published report ``Artifact`` row
-    blocker-1's chain wrote beside it. The envelope's report digest must
-    equal that row's digest - the cross-check the claim never does alone -
-    and the attempt must be the LATEST settled attempt on its step, so
-    superseded evidence can neither match nor be reused. The allowance
-    admission is read from the same ledger the next attempt's charge-before
-    -dispatch sites will use, so a refusal names the limiting dimension the
-    charge would honestly hit, and reading it charges nothing. A claim that
-    does not match its durable records routes to the existing recovery wait
-    with its own words - never an unhandled graph crash.
-    """
-    envelope = published.result if published is not None else None
-    if not isinstance(envelope, dict):
-        return None
-    with invocation.session_factory() as db:
-        attempt_row = (
-            db.query(TaskStepAttempt)
-            .filter_by(
-                task_id=invocation.task_context.task_id,
-                operation_id=published.operation_id,
-            )
-            .one_or_none()
-        )
-        if (
-            attempt_row is None
-            or attempt_row.status not in ("failed", "interrupted")
-            or attempt_row.finished_at is None
-        ):
-            return None
-        if (
-            envelope.get("step_id") != attempt_row.step_id
-            or envelope.get("attempt") != attempt_row.ordinal
-        ):
-            return None
-        diagnostic_id = envelope.get("diagnostic_artifact_id")
-        report_digest = envelope.get("report_digest")
-        artifact_row = (
-            db.get(Artifact, uuid.UUID(str(diagnostic_id))) if diagnostic_id else None
-        )
-        if (
-            artifact_row is None
-            or artifact_row.status != "ready"
-            or report_digest is None
-            or report_digest != artifact_row.sha256
-            or attempt_row.diagnostic_artifact_id != artifact_row.id
-            or (
-                attempt_row.diagnostic_digest is not None
-                and attempt_row.diagnostic_digest != artifact_row.sha256
-            )
-        ):
-            return None
-        latest_on_step = (
-            db.query(TaskStepAttempt)
-            .filter_by(task_id=attempt_row.task_id, step_id=attempt_row.step_id)
-            .order_by(TaskStepAttempt.ordinal)
-            .all()
-        )
-        if latest_on_step[-1].ordinal != attempt_row.ordinal:
-            return None
-        task = db.get(TaskRecord, attempt_row.task_id)
-        active_cycle = (
-            db.query(TaskRepairCycle)
-            .filter_by(task_id=attempt_row.task_id, status="active")
-            .one_or_none()
-        )
-        if task is None or active_cycle is None:
-            return None
-        rows = (
-            db.query(TaskStepAttempt)
-            .filter_by(task_id=task.id)
-            .order_by(TaskStepAttempt.step_id, TaskStepAttempt.ordinal)
-            .all()
-        )
-        try:
-            progress_v2 = TaskProgressV2(
-                schema_version=2,
-                task_id=task.id,
-                origin_run_id=task.run_id,
-                current_run_id=invocation.claim.run_id,
-                plan_revision=task.current_revision,
-                disposition="pending",
-                reason=None,
-                attempts=tuple(
-                    TaskAttemptV2(
-                        schema_version=2,
-                        attempt_id=row.id,
-                        task_id=row.task_id,
-                        run_id=row.run_id,
-                        plan_revision=row.plan_revision,
-                        step_id=row.step_id,
-                        ordinal=row.ordinal,
-                        cycle_id=row.cycle_id or active_cycle.id,
-                        cycle_ordinal=row.cycle_ordinal or active_cycle.ordinal,
-                        operation_id=row.operation_id,
-                        status=row.status,
-                        input_digest=row.input_digest,
-                        result_digest=row.result_digest,
-                        started_at=row.created_at,
-                        completed_at=row.finished_at,
-                    )
-                    for row in rows
-                ),
-                verified_step_ids=_decoded_step_ids(task.verified_steps_json),
-                skipped_step_ids=_decoded_step_ids(task.skipped_steps_json),
-                pending_decision_id=None,
-            )
-        except (TypeError, ValueError):
-            return None
-        # 14C's bounded stopping, read from the SAME durable rows the claim
-        # was proven against, in the order the switch asks it. (1) The
-        # assessment must still be FRESH: the key binds the claim's published
-        # report row and the attempt's settled check digest, and it is read
-        # back through ``repair_assessment_is_current`` against the LATEST
-        # published rows - a lagging key grants no repair disposition at all,
-        # so ``select_repair`` is not reached and the existing wait edge owns
-        # that recovery. (2) Two settled failures on the step whose PUBLISHED
-        # evidence carries ONE ``failure_fingerprint`` are no progress: the
-        # task stops at that dispatch count, naming both attempt ordinals. (3)
-        # The admitted cycle's ``total_attempts`` bound (config's
-        # planning_v2_total_attempts_per_cycle, pinned on the cycle row when
-        # the cycle was opened) is the whole attempt ceiling: past it the
-        # selection is an allowance-blocked refusal NAMING the binding
-        # dimension - never a silent cap and never an uncapped dispatch.
-        # None of these legs dispatches, charges or diagnoses: the retained
-        # blocker-1 publication is the whole evidence, and no fresh model
-        # turn runs for it.
-        latest_digest = latest_on_step[-1]
-        if not assessment_is_current_for_claim(
-            progress_v2,
-            failure=SettledFailure(
-                schema_version=1,
-                attempt_id=attempt_row.id,
-                task_id=task.id,
-                step_id=attempt_row.step_id,
-                ordinal=attempt_row.ordinal,
-                status=attempt_row.status,
-                report_digest=artifact_row.sha256,
-            ),
-            latest_report_digest=latest_digest.diagnostic_digest,
-            latest_check_digest=latest_digest.result_digest,
-        ):
-            return None
-        published_marks: list[tuple[str, str]] = []
-        for row in latest_on_step:
-            if (
-                row.status not in ("failed", "interrupted")
-                or row.diagnostic_artifact_id is None
-            ):
-                continue
-            evidence = db.get(Artifact, row.diagnostic_artifact_id)
-            if evidence is None or evidence.status != "ready":
-                continue
-            body = _stored_bytes(evidence)
-            if body is None:
-                continue
-            try:
-                published_marks.append(
-                    (
-                        str(row.id),
-                        failure_fingerprint(
-                            decode_python_report(body.decode("utf-8")), ()
-                        ),
-                    )
-                )
-            except (TypeError, ValueError):
-                continue
-        repeated = repeated_failure_pair(
-            progress_v2,
-            step_id=attempt_row.step_id,
-            cycle_id=active_cycle.id,
-            fingerprints=tuple(published_marks),
-        )
-        if repeated is not None:
-            return {
-                "stopped": "repair_exhausted",
-                # The bounded stop owns the cursor: no repair action survives
-                # from the attempt that just settled.
-                "next_action": "stop",
-                "awaiting": (
-                    f"No progress: attempt {repeated[0]} and attempt {repeated[1]} "
-                    f"on step {attempt_row.step_id} published the same failure "
-                    f"fingerprint, so another attempt would repeat the same "
-                    f"evidence. The retained published error "
-                    f"(report {artifact_row.sha256}) is the whole record of "
-                    f"this stop, and no fresh model diagnosis ran."
-                )[:512],
-            }
-        exhausted = cycle_attempts_exhausted(
-            progress_v2,
-            step_id=attempt_row.step_id,
-            cycle_id=active_cycle.id,
-            total_attempts=active_cycle.total_attempts,
-        )
-        if exhausted is not None:
-            # The cycle-terminal stop is a moment the lane's reader must see, so
-            # it mints exactly one public event here - in its own transaction,
-            # keyed by (conversation, run) - and only here: the repeated-
-            # fingerprint stop above and the ``select_repair`` disposition
-            # refusal below share the ``allowance_exhausted`` stop word but are
-            # ledger and refusal paths that own no such moment.
-            _emit_repair_exhausted(invocation, task.id)
-            return {
-                "stopped": "allowance_exhausted",
-                "next_action": "stop",
-                "awaiting": (
-                    f"Repair of step {attempt_row.step_id} is not admissible: "
-                    f"repair cycle {active_cycle.ordinal} already carries "
-                    f"{active_cycle.total_attempts} attempts, so its "
-                    f"total_attempts dimension is exhausted for a "
-                    f"{exhausted}th attempt - never a silent cap, never an "
-                    f"uncapped dispatch. The retained published error "
-                    f"(report {artifact_row.sha256}) is the whole record, and "
-                    f"no fresh model diagnosis ran."
-                )[:512],
-            }
-        admission = assess_work_admission(
-            db,
-            claim=invocation.claim,
-            task_id=task.id,
-            charge=WorkCharge(model_turns=1, tool_calls=1),
-        )
-        try:
-            disposition = select_repair(
-                progress_v2,
-                failure=SettledFailure(
-                    schema_version=1,
-                    attempt_id=attempt_row.id,
-                    task_id=task.id,
-                    step_id=attempt_row.step_id,
-                    ordinal=attempt_row.ordinal,
-                    status=attempt_row.status,
-                    report_digest=artifact_row.sha256,
-                ),
-                allowance=admission,
-            )
-        except ValueError as claim_mismatch:
-            # The claim and the durable rows disagree: honest refusal through
-            # the existing wait edge, not a crash of the graph.
-            return {
-                "next_action": "wait",
-                "awaiting": (
-                    "the failure claim does not match the durable records it "
-                    f"names ({claim_mismatch}): recovery diagnoses it, repair "
-                    "does not."
-                )[:512],
-            }
-    if disposition is None:
-        return None
-    if disposition.action == "refuse":
-        return {
-            "stopped": disposition.reason,
-            "awaiting": disposition.message,
-        }
-    return {
-        "next_action": "repair",
-        "action_step_id": disposition.step_id or attempt_row.step_id,
-        "awaiting": disposition.message,
-    }
-
-
 def _verify_repair_route(db, *, task_id, step_id) -> dict | None:
     """14C's verify→repair-source edge: a failed verdict on a settled failure.
 
@@ -1103,14 +732,6 @@ def _verify_repair_route(db, *, task_id, step_id) -> dict | None:
         "next_action": "repair",
         "action_step_id": step_id,
     }
-
-
-def _decoded_step_ids(value: str | None) -> tuple[str, ...]:
-    try:
-        decoded = json.loads(value or "[]")
-    except (TypeError, ValueError):
-        return ()
-    return tuple(str(item) for item in decoded) if isinstance(decoded, list) else ()
 
 
 def build_task_graph(

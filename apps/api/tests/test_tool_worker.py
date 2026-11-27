@@ -728,6 +728,10 @@ def test_worker_ownership_check_rejects_same_fence_with_moved_owner_or_expired_l
 
         assert worker._ownership_lost(db, run.id, run.fence)
     finally:
+        # Neutralise the expired lease the "lease" case planted so it cannot
+        # leak a stale running RunJob into a later shard test's reconcile_expired.
+        job.lease_until = None
+        db.commit()
         worker.close()
         db.close()
 

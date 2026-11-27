@@ -1187,7 +1187,7 @@ def test_invalid_interpretation_never_mints_task_or_dispatch(client, authorized_
     journey.create_conversation(title="Invalid interpretation")
     assert journey.submit("what does this mean?")["status_code"] == 202
     assert journey.drain() == [True]
-    assert journey.script_consumed == 1
+    assert journey.script_consumed == 2
     published = [
         item for item in journey.snapshot()["messages"] if item["role"] == "assistant"
     ]

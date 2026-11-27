@@ -743,6 +743,18 @@ def read_projected_bytes(
     return excerpts
 
 
+_STAGE_INSTRUCTIONS: dict[str, str] = {
+    "assess": (
+        "Assess settled step evidence and decide the next bounded action: "
+        "execute, repair, revise, wait, finish, or stop."
+    ),
+    "synthesize": (
+        "Synthesize an evidence-grounded final answer from committed outputs, "
+        "citing only the admitted records below."
+    ),
+}
+
+
 def render_stage_prompt(
     catalog: EvidenceCatalog,
     *,
@@ -784,9 +796,11 @@ def render_stage_prompt(
             if len(data) < full_size:
                 line += " [truncated]"
         lines.append(line)
+    instruction = _STAGE_INSTRUCTIONS.get(purpose)
+    header = (f"Stage: {purpose}.", instruction) if instruction else (f"Stage: {purpose}.",)
     surface = "\n".join(
         (
-            f"Stage: {purpose}.",
+            *header,
             (
                 "Cite only these admitted records (inspected=read bytes, "
                 "metadata=named only, missing=unreadable):"

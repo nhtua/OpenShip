@@ -37,6 +37,7 @@ from ..sessions.stages import (
 from ..sessions.state import ConversationEntry, ConversationState
 from ..tasks.inference import (
     _ASSESSMENT_KEYS,
+    _correction_prompt,
     _envelope,
     _unwrap,
 )
@@ -98,6 +99,7 @@ def _request_interpretation(
     state: ConversationState,
     runtime: SessionRuntime,
     catalog: EvidenceCatalog,
+    extra_messages: tuple[ChatMessage, ...] = (),
 ) -> ModelRequest:
     """The bounded question this stage asks over the admitted history."""
     context = build_session_context(
@@ -109,7 +111,7 @@ def _request_interpretation(
     )
     instruction = ChatMessage(role="user", content=_interpretation_prompt(runtime, catalog))
     return ModelRequest(
-        messages=context.messages + (instruction,),
+        messages=context.messages + (instruction,) + extra_messages,
         max_output_tokens=min(
             runtime.model_config.limits.max_output_tokens,
             runtime.execution.loop_limits.max_output_tokens_per_request,
@@ -192,8 +194,12 @@ def _assessment_of(envelope: dict) -> Interpretation:
         raise ProviderError("invalid_response", cause=invalid) from invalid
 
 
-def build_nodes(*, runtime_factory: Callable[[], SessionRuntime]) -> dict[str, Callable]:
+def build_nodes(
+    *, runtime_factory: Callable[[], SessionRuntime], corrections: int = 0
+) -> dict[str, Callable]:
     """The named stage nodes this module owns, over one live runtime factory."""
+    if not isinstance(corrections, int) or isinstance(corrections, bool) or corrections < 0:
+        raise ValueError("corrections must not be negative")
 
     def interpret(state: dict) -> dict:
         runtime = runtime_factory()
@@ -255,29 +261,64 @@ def build_nodes(*, runtime_factory: Callable[[], SessionRuntime]) -> dict[str, C
             if committed is None:
                 input_ref = commit_stage_input(db, key=input_key, context=stage_context)
                 db.commit()
+
         class Unreadable(Exception):
-            pass
+            def __init__(self, code: str, error: ProviderError, raw_text: str) -> None:
+                self.code = code
+                self.error = error
+                self.raw_text = raw_text
+                super().__init__(error.safe_message)
+
+        correction_messages: list[ChatMessage] = []
 
         def parse(generated):
             text = generated if isinstance(generated, str) else _text_of(generated)
             try:
                 interpretation = _assessment_of(_envelope(text))
+            except ProviderError as refused:
+                raise Unreadable("interpretation_invalid", refused, text) from refused
+            try:
                 require_citations(catalog, interpretation.citation_tokens)
-            except (ProviderError, EvidenceReferenceError) as refused:
-                raise Unreadable from refused
+            except EvidenceReferenceError as refused:
+                error = ProviderError(
+                    "invalid_response",
+                    safe_message=f"The interpretation cited an un-admitted record ({refused}).",
+                    cause=refused,
+                )
+                raise Unreadable("evidence_reference_invalid", error, text) from refused
             return interpretation.model_dump(mode="json")
 
-        try:
-            payload = runtime.run_stage(
-                "interpret",
-                lambda: _request_interpretation(conversation_state, runtime, catalog),
-                key=stage_key,
-                parse=parse,
-            )
-        except Unreadable:
-            # An unreadable envelope or a citation outside this scope's receipt
-            # ends the turn truthfully: no interpretation, no task, no tool.
-            return {"cursor": {"stage": "refusal", "run_id": str(runtime.run_id)}}
+        payload = None
+        refusal_code = "interpretation_invalid"
+        for attempt in range(corrections + 1):
+            try:
+                payload = runtime.run_stage(
+                    "interpret",
+                    lambda: _request_interpretation(
+                        conversation_state, runtime, catalog, tuple(correction_messages)
+                    ),
+                    key=stage_key,
+                    parse=parse,
+                )
+                break
+            except Unreadable as refused:
+                refusal_code = refused.code
+                if attempt >= corrections:
+                    return {
+                        "cursor": {
+                            "stage": "refusal",
+                            "run_id": str(runtime.run_id),
+                            "refusal_code": refusal_code,
+                        },
+                        "refusal_code": refusal_code,
+                    }
+                if refused.raw_text.strip():
+                    correction_messages.append(
+                        ChatMessage(role="assistant", content=refused.raw_text)
+                    )
+                correction_messages.append(
+                    ChatMessage(role="user", content=_correction_prompt(refused.error))
+                )
         classification = payload["classification"]
         routing = {
             "informational": "answer",
@@ -298,17 +339,33 @@ def build_nodes(*, runtime_factory: Callable[[], SessionRuntime]) -> dict[str, C
         }
 
     def refusal(state: dict) -> dict:
-        """The truthful end of an unreadable interpretation: zero dispatch."""
+        """The truthful end of an unreadable interpretation or plan: zero dispatch."""
         runtime_factory()
-        explanation = (
-            "This runtime could not read the interpretation of that turn, so it "
-            "started no task and dispatched no tool. Nothing was changed."
+        code = (
+            (state.get("cursor") or {}).get("refusal_code")
+            or state.get("refusal_code")
+            or "interpretation_invalid"
         )
+        if code == "evidence_reference_invalid":
+            explanation = (
+                "This runtime could not verify the admitted evidence references, so it "
+                "started no task and dispatched no tool. Nothing was changed."
+            )
+        elif code == "plan_invalid":
+            explanation = (
+                "This runtime could not validate the proposed plan, so it "
+                "started no task and dispatched no tool. Nothing was changed."
+            )
+        else:
+            explanation = (
+                "This runtime could not read the interpretation of that turn, so it "
+                "started no task and dispatched no tool. Nothing was changed."
+            )
         return {
             "assistant_response": explanation,
             "finish_reason": "refusal",
             "usage": None,
-            "refusal_code": "interpretation_invalid",
+            "refusal_code": code,
             "cursor": None,
             "draft": None,
         }

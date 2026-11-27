@@ -73,16 +73,20 @@ def test_one_graph_holds_the_whole_stage_vocabulary():
     builder = _graph_builder()
     assert sorted(builder.nodes) == [
         "answer",
+        "assess_next",
+        "diagnose_failure",
         "dispatch",
         "draft_plan",
         "entry_reconcile",
-        "finish_task",
         "interpret",
         "not_ready",
         "plan_gate",
+        "prepare_repair",
         "publish",
         "publish_plan",
         "refusal",
+        "repair_stop",
+        "synthesize_answer",
         "task_step",
         "verify",
         "wait",
@@ -91,11 +95,14 @@ def test_one_graph_holds_the_whole_stage_vocabulary():
         "('__start__', 'entry_reconcile')",
         "('dispatch', 'verify')",
         "('entry_reconcile', 'interpret')",
-        "('finish_task', 'publish')",
         "('not_ready', 'publish')",
         "('plan_gate', 'publish')",
+        "('prepare_repair', 'task_step')",
         "('publish', '__end__')",
         "('refusal', 'publish')",
+        "('repair_stop', 'publish')",
+        "('synthesize_answer', 'publish')",
+        "('verify', 'assess_next')",
         "('wait', 'answer')",
     }
 
@@ -163,7 +170,7 @@ def test_nothing_behind_the_graph_builds_a_second_engine():
         InMemorySaver(), runtime_factory=lambda: None
     )
     assert graph.checkpointer is not None
-    assert sorted(graph.builder.nodes) and len(graph.builder.nodes) == 14
+    assert sorted(graph.builder.nodes) and len(graph.builder.nodes) == 18
     state_graphs = [
         node
         for node in ast.walk(ast.parse(_source_of("src/openship/runs/conversation_graph.py")))

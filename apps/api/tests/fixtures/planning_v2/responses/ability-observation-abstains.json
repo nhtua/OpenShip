@@ -53,5 +53,24 @@
    },
    "finish_reason": "tool_calls"
   }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: assess next step outcome."
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"action\": \"stop\", \"reason\": \"The semantic criterion unjudged-listing abstained without a passing verdict.\"}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    200,
+    30,
+    230
+   ]
+  }
  }
 ]

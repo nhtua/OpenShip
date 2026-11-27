@@ -29,6 +29,8 @@ from .nodes.execution import build_nodes as build_execution_nodes
 from .nodes.interpretation import build_nodes as build_interpretation_nodes
 from .nodes.planning import build_nodes as build_planning_nodes
 from .nodes.publication import build_nodes as build_publication_nodes
+from .nodes.reasoning import build_nodes as build_reasoning_nodes
+from .nodes.repair import build_nodes as build_repair_nodes
 from .sessions.context import (
     build_session_context,
     build_stage_context,
@@ -553,10 +555,20 @@ def build_conversation_graph(
             "usage": result["usage"],
         }
 
-    interpretation_nodes = build_interpretation_nodes(runtime_factory=runtime_factory)
+    interpretation_nodes = build_interpretation_nodes(
+        runtime_factory=runtime_factory, corrections=1
+    )
     publication_nodes = build_publication_nodes(runtime_factory=runtime_factory)
-    planning_nodes = build_planning_nodes(runtime_factory=runtime_factory)
+    planning_nodes = build_planning_nodes(
+        runtime_factory=runtime_factory, corrections=1
+    )
     execution_nodes = build_execution_nodes(runtime_factory=runtime_factory)
+    reasoning_nodes = build_reasoning_nodes(
+        runtime_factory=runtime_factory, corrections=1
+    )
+    repair_nodes = build_repair_nodes(
+        runtime_factory=runtime_factory, corrections=1
+    )
     refuse = interpretation_nodes["refusal"]
     not_ready = interpretation_nodes["not_ready"]
     publish = publication_nodes["publish"]
@@ -566,16 +578,21 @@ def build_conversation_graph(
     task_step = execution_nodes["task_step"]
     dispatch = execution_nodes["dispatch"]
     verify = execution_nodes["verify"]
-    finish_task = execution_nodes["finish_task"]
+    assess_next = reasoning_nodes["assess_next"]
+    synthesize_answer = reasoning_nodes["synthesize_answer"]
+    diagnose_failure = repair_nodes["diagnose_failure"]
+    prepare_repair = repair_nodes["prepare_repair"]
+    repair_stop = repair_nodes["repair_stop"]
 
     def after_draft(state: ConversationGraphState) -> str:
         return "refusal" if (state.get("cursor") or {}).get("stage") == "refusal" else "publish_plan"
 
     def after_publish(state: ConversationGraphState) -> str:
-        # A Copilot run's published plan waits for the person's approval: the
+        # A Copilot run or an expanded-scope revision waits for approval: the
         # maintained plan-confirmation door parks it, and no step, operation or
-        # input binding is created until that decision exists. Auto runs, whose
-        # account preference already carries consent, continue to the step.
+        # input binding is created until that decision exists.
+        if (state.get("cursor") or {}).get("stage") == "plan_gate":
+            return "plan_gate"
         runtime = runtime_factory()
         if runtime.execution.task_context.mode == "copilot":
             return "plan_gate"
@@ -585,8 +602,8 @@ def build_conversation_graph(
         stage = (state.get("cursor") or {}).get("stage")
         if stage == "dispatch":
             return "dispatch"
-        if stage == "finish_task":
-            return "finish_task"
+        if stage in ("finish_task", "synthesize_answer"):
+            return "synthesize_answer"
         if stage == "verify":
             # A result-only step declares no capability: its step node named
             # the verification edge itself, so the graph runs the verify node
@@ -595,13 +612,22 @@ def build_conversation_graph(
             return "verify"
         return "not_ready"
 
-    def after_verify(state: ConversationGraphState) -> str:
+    def after_assess(state: ConversationGraphState) -> str:
         stage = (state.get("cursor") or {}).get("stage")
-        if stage == "task_step":
-            return "task_step"
-        if stage == "finish_task":
-            return "finish_task"
+        if stage in (
+            "diagnose_failure",
+            "prepare_repair",
+            "draft_plan",
+            "task_step",
+            "synthesize_answer",
+            "repair_stop",
+        ):
+            return stage
         return "not_ready"
+
+    def after_diagnose(state: ConversationGraphState) -> str:
+        stage = (state.get("cursor") or {}).get("stage")
+        return "prepare_repair" if stage == "prepare_repair" else "repair_stop"
 
     builder = StateGraph(ConversationGraphState)
     builder.add_node("entry_reconcile", entry_reconcile)
@@ -616,7 +642,11 @@ def build_conversation_graph(
     builder.add_node("task_step", task_step)
     builder.add_node("dispatch", dispatch)
     builder.add_node("verify", verify)
-    builder.add_node("finish_task", finish_task)
+    builder.add_node("assess_next", assess_next)
+    builder.add_node("diagnose_failure", diagnose_failure)
+    builder.add_node("prepare_repair", prepare_repair)
+    builder.add_node("repair_stop", repair_stop)
+    builder.add_node("synthesize_answer", synthesize_answer)
     builder.add_node("publish", publish)
     builder.set_entry_point("entry_reconcile")
     builder.add_edge("entry_reconcile", "interpret")
@@ -650,20 +680,36 @@ def build_conversation_graph(
         after_step,
         {
             "dispatch": "dispatch",
-            "finish_task": "finish_task",
+            "synthesize_answer": "synthesize_answer",
             "verify": "verify",
             "not_ready": "not_ready",
         },
     )
     builder.add_edge("dispatch", "verify")
+    builder.add_edge("verify", "assess_next")
     builder.add_conditional_edges(
-        "verify",
-        after_verify,
-        {"task_step": "task_step", "finish_task": "finish_task", "not_ready": "not_ready"},
+        "assess_next",
+        after_assess,
+        {
+            "diagnose_failure": "diagnose_failure",
+            "prepare_repair": "prepare_repair",
+            "draft_plan": "draft_plan",
+            "task_step": "task_step",
+            "synthesize_answer": "synthesize_answer",
+            "repair_stop": "repair_stop",
+            "not_ready": "not_ready",
+        },
     )
+    builder.add_conditional_edges(
+        "diagnose_failure",
+        after_diagnose,
+        {"prepare_repair": "prepare_repair", "repair_stop": "repair_stop"},
+    )
+    builder.add_edge("prepare_repair", "task_step")
     builder.add_edge("wait", "answer")
     builder.add_edge("refusal", "publish")
     builder.add_edge("not_ready", "publish")
-    builder.add_edge("finish_task", "publish")
+    builder.add_edge("repair_stop", "publish")
+    builder.add_edge("synthesize_answer", "publish")
     builder.add_edge("publish", END)
     return builder.compile(checkpointer=checkpointer)

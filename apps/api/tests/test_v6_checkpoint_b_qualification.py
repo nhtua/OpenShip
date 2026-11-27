@@ -372,22 +372,26 @@ def test_v6_admission_draws_bounded_history_only(monkeypatch):
     finally:
         worker.engine.dispose()
 
-    assert len(seen) == 1, "the unreadable interpretation stopped the episode at its first request"
-    admitted = seen[0]
-    assert all(message.role in {"user", "assistant"} for message in admitted)
-    admitted_text = "\n".join(message.content for message in admitted)
-    assert earlier_user in admitted_text and earlier_answer in admitted_text
-    assert system_prompt not in admitted_text
-    assert tool_row not in admitted_text
-    # Native contract: the admitted session history is exactly the public
-    # transcript plus the turn being admitted - never a system, tool or
-    # private row - and each public line is drawn into the request exactly
-    # once. The stage instruction is the last message of the request.
-    assert current_turn in admitted_text, "the admitted turn is the one interpreted"
-    assert admitted[-1].content.startswith("Stage: interpret") or "Stage: interpret" in admitted[-1].content
-    assert {message.role for message in admitted} == {"user", "assistant"}
-    assert admitted_text.count(earlier_user) == 1
-    assert admitted_text.count(earlier_answer) == 1
+    assert len(seen) == 2, (
+        "the unreadable interpretation triggers exactly one bounded correction turn"
+    )
+    # Every request the transport served - the first interpretation and the
+    # single bounded correction - drew ONLY the bounded admitted history:
+    # never a system, tool or private row, and each public line exactly once.
+    for admitted in seen:
+        assert all(message.role in {"user", "assistant"} for message in admitted)
+        assert {message.role for message in admitted} == {"user", "assistant"}
+        admitted_text = "\n".join(message.content for message in admitted)
+        assert earlier_user in admitted_text and earlier_answer in admitted_text
+        assert current_turn in admitted_text, "the admitted turn is the one interpreted"
+        assert "Stage: interpret" in admitted_text, "the interpret stage instruction is asked"
+        assert system_prompt not in admitted_text
+        assert tool_row not in admitted_text
+        assert admitted_text.count(earlier_user) == 1
+        assert admitted_text.count(earlier_answer) == 1
+    # The stage instruction is the last message of the FIRST request; the
+    # correction turn appends the bounded correction after it.
+    assert seen[0][-1].content.startswith("Stage: interpret") or "Stage: interpret" in seen[0][-1].content
 
     # The same bound the task graph's own admission documents: user-visible
     # history only, never the system prompt, never the current turn, and never
