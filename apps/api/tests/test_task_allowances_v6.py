@@ -234,7 +234,6 @@ def _v6_dispatch_lane(monkeypatch, *, episode_limits=None, cycle_total_attempts=
         ExecutionConfigV6,
     )
     from src.openship.sandboxes.profile_schema import catalog_digest
-    from src.openship.sandboxes.profiles import install_runtime_catalog
     from src.openship.workspace.models import Project
     from tests.conftest import TestSessionLocal
     from tests.test_task_profile_selection import _all_profiles, _catalog
@@ -244,7 +243,11 @@ def _v6_dispatch_lane(monkeypatch, *, episode_limits=None, cycle_total_attempts=
     monkeypatch.setattr(settings, "sandbox_endpoint", "http://sandbox.test")
     monkeypatch.setattr(settings, "sandbox_deployment_id", "task-lane-deployment")
     sandbox_catalog = _catalog(_all_profiles())
-    install_runtime_catalog(sandbox_catalog)
+    # Keep the installed catalog scoped to this test's monkeypatch lifetime so
+    # sibling modules in the same shard do not inherit a non-empty mount.
+    monkeypatch.setattr(
+        "src.openship.sandboxes.profiles._runtime_catalog", sandbox_catalog
+    )
     with TestSessionLocal() as db:
         suffix = uuid.uuid4().hex
         user = User(username=f"allow_{suffix}", email=f"allow_{suffix}@test", password_hash="x")

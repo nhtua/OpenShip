@@ -27,7 +27,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"Sum bytes and write workspace-read.json under key size_bytes\", \"summary\": \"One bounded workspace read whose committed size is checked over the stored CSV.\", \"constraints\": [], \"steps\": [{\"id\": \"reading\", \"title\": \"Read the saved file\", \"capability\": \"workspace_read_file\", \"input_names\": [\"wages.csv\", \"read-bytes.csv\"], \"output_aliases\": [\"workspace-read.json\"], \"reviewed_checks\": [{\"criterion_id\": \"size-check\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"read-bytes.csv\", \"csv_column\": \"bytes\", \"csv_operation\": \"sum\", \"json_path\": [\"size_bytes\"], \"output_alias\": \"workspace-read.json\"}]}]}}"
+    "{\"plan\": {\"goal\": \"Read the saved wages.csv file\", \"summary\": \"One bounded workspace read whose committed payload keys are verified.\", \"constraints\": [], \"steps\": [{\"id\": \"reading\", \"title\": \"Read the saved file\", \"capability\": \"workspace_read_file\", \"input_names\": [\"wages.csv\"], \"output_aliases\": [\"workspace-read.json\"], \"reviewed_checks\": [{\"criterion_id\": \"workspace-read-keys\", \"kind\": \"required_keys\", \"required\": true, \"keys\": [\"workspace_id\", \"artifact_id\", \"size_bytes\", \"content\"], \"output_alias\": \"workspace-read.json\"}]}]}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -53,6 +53,45 @@
     }
    },
    "finish_reason": "tool_calls"
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn",
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The turn asks about the result this conversation already produced.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    40,
+    360
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The conversation already read the saved wages.csv file.\nBasis: conversational"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    120,
+    20,
+    140
+   ]
   }
  }
 ]

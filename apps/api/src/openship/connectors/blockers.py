@@ -20,6 +20,8 @@ from ..events.service import append_event
 from ..execution.models import ToolOperation
 from ..resources.models import ConnectorBlocker, ResourceBinding
 from ..runs.models import ACTIVE_RUN_STATUSES, ProviderAttempt, Run, RunJob
+from ..runs.sessions.models import ConversationSession
+from ..workspace.models import Project
 from .readiness import ConnectorReadinessFailure, preflight_connector_references
 
 _WAIT_LIMIT = timedelta(hours=24)
@@ -45,12 +47,29 @@ def park_connector_wait(
     now = _utc(now or datetime.now(UTC))
     if failure.reference not in getattr(execution, "connector_refs", ()):
         return False
-    conversation = (
-        db.query(Conversation)
-        .filter(Conversation.id == conversation_id)
+    project = (
+        db.query(Project)
+        .filter(Project.id == project_id)
         .with_for_update()
         .populate_existing()
         .first()
+    )
+    conversation = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.project_id == project_id,
+        )
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    session_rows = (
+        db.query(ConversationSession)
+        .filter(ConversationSession.conversation_id == conversation_id)
+        .with_for_update()
+        .populate_existing()
+        .all()
     )
     run = (
         db.query(Run)
@@ -67,7 +86,8 @@ def park_connector_wait(
         .first()
     )
     if (
-        conversation is None
+        project is None
+        or conversation is None
         or run is None
         or job is None
         or conversation.project_id != project_id
@@ -92,6 +112,30 @@ def park_connector_wait(
         min(now + _WAIT_LIMIT, deadline) if deadline is not None else now + _WAIT_LIMIT
     )
     if expires_at <= now:
+        if run.graph_version == 6 and run.session_id is not None:
+            from ..runs.sessions.admission import (
+                SessionAdmissionError,
+                release_session_owner,
+            )
+            from ..runs.sessions.ownership import SessionOwner
+
+            owned = next(
+                (
+                    item
+                    for item in session_rows
+                    if item.id == run.session_id and item.owner_run_id == run.id
+                ),
+                None,
+            )
+            if owned is not None and owned.owner_fence == claim.fence:
+                try:
+                    release_session_owner(
+                        db,
+                        owner=SessionOwner(owned.id, owned.epoch, run.id, claim.fence),
+                        disposition="idle",
+                    )
+                except SessionAdmissionError:
+                    pass
         run.status = "timed_out"
         run.error_code = "budget_exceeded"
         run.ended_at = now

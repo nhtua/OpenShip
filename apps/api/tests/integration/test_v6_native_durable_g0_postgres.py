@@ -280,17 +280,31 @@ def test_guarded_postgres_saver_drives_the_native_g0_journey(
     after_second = _guarded_writes(scope)
     second_observations = list(observations)
 
+    from src.openship.runs.models import Run
+
     with scope.sessions() as db:
         sessions = db.query(ConversationSession).filter_by(
             conversation_id=uuid.UUID(conversation_id)
         ).all()
         labeled = db.get(Conversation, uuid.UUID(conversation_id))
+        last_run = (
+            db.query(Run)
+            .filter_by(conversation_id=uuid.UUID(conversation_id))
+            .order_by(Run.created_at.desc())
+            .first()
+        )
     assert len(sessions) == 1, "one session owns the whole journey"
     assert labeled.agent_runtime == RUNTIME_GENERATION, (
         "the server's creation door labeled the conversation this runtime's"
     )
     session_row = sessions[0]
     assert session_row.graph_version == 6 and session_row.state_version == 2
+    assert (
+        session_row.status,
+        session_row.owner_run_id,
+        session_row.owner_fence,
+    ) == ("idle", None, None)
+    assert last_run is not None
 
     # Per-invocation guarded calls, both turns on the same root thread.
     root_thread = str(session_row.id)
@@ -419,8 +433,8 @@ def test_guarded_postgres_saver_drives_the_native_g0_journey(
     forged = SessionOwner(
         session_row.id,
         session_row.epoch,
-        session_row.owner_run_id,
-        session_row.owner_fence + 1,
+        last_run.id,
+        last_run.fence + 1,
     )
     with psycopg.connect(scope.database_url, autocommit=True) as connection:
         guarded = GuardedPostgresSaver(connection, owner=forged)

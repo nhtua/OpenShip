@@ -1144,8 +1144,8 @@ def test_work_charge_replays_and_exhaustion_refuses(monkeypatch, tmp_path):
     from src.openship.runs.nodes.execution import build_nodes
     from src.openship.runs.sessions.runtime import SessionRuntime
     from src.openship.runs.tasks.allowances import (
+        TaskAllowanceRecord,
         TaskWorkReservation,
-        dispatch_reservation_key,
     )
     from src.openship.runs.tasks.state import save_plan
     from src.openship.runs.tasks.task_context import TaskExecutionContext
@@ -1198,7 +1198,8 @@ def test_work_charge_replays_and_exhaustion_refuses(monkeypatch, tmp_path):
 
         def step_turn(self, _request):
             self.calls += 1
-            # A prose answer: the step charged its turn but dispatched nothing.
+            # A prose answer: the step charged its turn, dispatched nothing,
+            # and settled its reservation on the not_ready stop.
             return {"text": "no tool call here"}
 
     clients = _ProseClients()
@@ -1243,17 +1244,22 @@ def test_work_charge_replays_and_exhaustion_refuses(monkeypatch, tmp_path):
             )
         return {row.reservation_key: json.loads(row.charge_json) for row in rows}
 
-    turn_key = dispatch_reservation_key("compute", 1, "model_turn")
-    after_first = _reservations()
-    assert set(after_first) == {turn_key}, "the node charged exactly its own turn"
-    assert after_first[turn_key] == {
+    def _allowance():
+        with TestSessionLocal() as db:
+            row = db.query(TaskAllowanceRecord).filter_by(task_id=task_id).one()
+            return json.loads(row.reserved_json), json.loads(row.consumed_json)
+
+    assert _reservations() == {}, "prose-only stop settles the reservation instead of leaking"
+    reserved_first, consumed_first = _allowance()
+    assert all(value == 0 for value in reserved_first.values())
+    assert {k: v for k, v in consumed_first.items() if k != "active_ms"} == {
         "steps": 1,
         "tool_calls": 0,
         "model_turns": 1,
         "generation_attempts": 1,
         "output_tokens": 4_000,
-        "active_ms": 0,
     }
+    assert consumed_first["active_ms"] >= 0
 
     # A REAL revision through the writer door, then the node re-runs the
     # stable step: the reservation key is the logical step's, so the charge
@@ -1284,18 +1290,17 @@ def test_work_charge_replays_and_exhaustion_refuses(monkeypatch, tmp_path):
     state_two = {**state, "plan": json.loads(revision_two.model_dump_json())}
     stopped_two = nodes["task_step"](state_two)
     assert stopped_two["cursor"]["stage"] == "not_ready"
-    after_revision = _reservations()
-    assert set(after_revision) == {turn_key}, (
-        "the revision re-admitted the stable step's reservation, never a second tally"
-    )
-    assert after_revision[turn_key] == {
-        "steps": 1,
+    assert _reservations() == {}
+    reserved_two, consumed_two = _allowance()
+    assert all(value == 0 for value in reserved_two.values())
+    assert {k: v for k, v in consumed_two.items() if k != "active_ms"} == {
+        "steps": 2,
         "tool_calls": 0,
-        "model_turns": 1,
-        "generation_attempts": 1,
-        "output_tokens": 4_000,
-        "active_ms": 0,
+        "model_turns": 2,
+        "generation_attempts": 2,
+        "output_tokens": 8_000,
     }
+    assert consumed_two["active_ms"] >= consumed_first["active_ms"]
 
     # Exhaustion decided THROUGH the node on a tight lane: the episode's
     # model-turn allowance admits ONE turn. The node's first attempt spends
@@ -1394,3 +1399,427 @@ def test_default_episode_configuration_is_unchanged():
     assert ceilings.max_generation_attempts == 24
     assert ceilings.max_output_tokens_per_request == 4_000
     assert ceilings.max_total_output_tokens == 48_000
+
+
+def test_step_intent_canonical_bytes_and_read_roundtrip(monkeypatch, tmp_path):
+    """TaskStepV2.intent is omitted when None (preserving digest) and included when set."""
+    from src.openship.runs.tasks.v6_contracts import (
+        TaskStepV2,
+        read_canonical_plan,
+    )
+
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    plan_without_intent = validate_plan_draft(
+        _draft(),
+        task_id=task_id,
+        revision=1,
+        execution=lane["execution"],
+        catalog=_stage_catalog(lane),
+    )
+    raw_without = canonical_plan_bytes(plan_without_intent)
+    parsed_without = json.loads(raw_without.decode("utf-8"))
+    assert "intent" not in parsed_without["steps"][0]
+
+    # Digest matches the exact canonical JSON without "intent"
+    expected_step_without = TaskStepV2(
+        id="compute",
+        title="Compute the mean wage into result.json",
+        capability=_python_ref(),
+        input_bindings=plan_without_intent.steps[0].input_bindings,
+        output_aliases=("result.json",),
+        completion_criteria=plan_without_intent.steps[0].completion_criteria,
+    )
+    assert canonical_plan_bytes(expected_step_without) == canonical_plan_bytes(
+        plan_without_intent.steps[0]
+    )
+
+    draft_with_intent = _draft(
+        steps=[_compute_step(intent="Compute mean wage and emit result.json")]
+    )
+    plan_with_intent = validate_plan_draft(
+        draft_with_intent,
+        task_id=task_id,
+        revision=2,
+        execution=lane["execution"],
+        catalog=_stage_catalog(lane),
+    )
+    raw_with = canonical_plan_bytes(plan_with_intent)
+    parsed_with = json.loads(raw_with.decode("utf-8"))
+    assert parsed_with["steps"][0]["intent"] == "Compute mean wage and emit result.json"
+    assert hashlib.sha256(raw_with).hexdigest() != hashlib.sha256(raw_without).hexdigest()
+
+    fake_row = type(
+        "_Row",
+        (),
+        {
+            "plan_json": raw_with.decode("utf-8"),
+            "digest": hashlib.sha256(raw_with).hexdigest(),
+        },
+    )()
+    assert read_canonical_plan(fake_row) == plan_with_intent
+
+
+def test_semantic_criterion_allows_two_distinct_step_output_bindings():
+    """Two distinct step_output bindings (both with ref=None) do not collide."""
+    from src.openship.runs.tasks.v6_contracts import (
+        EvidenceBinding,
+        SemanticCriterion,
+        StepOutputRef,
+    )
+
+    criterion = SemanticCriterion(
+        criterion_id="compare-outputs",
+        kind="semantic",
+        required=True,
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="step_output",
+                selector=StepOutputRef(step_id="step-a", alias="out-a.json"),
+            ),
+            EvidenceBinding(
+                kind="step_output",
+                selector=StepOutputRef(step_id="step-b", alias="out-b.json"),
+            ),
+        ),
+        question="Do both outputs agree on the mean?",
+        predicate="numeric_agree",
+        left_path=("mean",),
+        right_path=("mean",),
+    )
+    assert len(criterion.evidence_bindings) == 2
+
+
+def test_plan_draft_refuses_operator_only_even_when_in_allowed_capabilities(
+    monkeypatch, tmp_path
+):
+    """validate_plan_draft enforces model_selectable even if allowed_capabilities includes it."""
+    from src.openship.capabilities.catalog import list_capability_manifests
+
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    op_manifest = next(
+        item for item in list_capability_manifests() if item.id == "aws_check_connection"
+    )
+    widened = lane["execution"].model_copy(
+        update={
+            "allowed_capabilities": (
+                *lane["execution"].allowed_capabilities,
+                CapabilityRef(
+                    id=op_manifest.id,
+                    version=op_manifest.version,
+                    manifest_digest=op_manifest.manifest_digest,
+                ),
+            )
+        }
+    )
+    draft = _draft(steps=[_compute_step(capability="aws_check_connection")])
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=task_id,
+            revision=1,
+            execution=widened,
+            catalog=_stage_catalog(lane),
+        )
+    assert refused.value.code == "invalid_response"
+
+
+def test_plan_draft_goal_accepts_paraphrase_and_refuses_unrelated(monkeypatch, tmp_path):
+    """Goal grounding allows truthful paraphrases while refusing unrelated wishes."""
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+
+    paraphrase = "Calculate the mean wage into result.json"
+    plan = validate_plan_draft(
+        _draft(goal=paraphrase),
+        task_id=task_id,
+        revision=1,
+        execution=lane["execution"],
+        catalog=catalog,
+    )
+    assert plan.goal == paraphrase
+
+    with pytest.raises(ProviderError) as unrelated:
+        validate_plan_draft(
+            _draft(goal="Search the web for weather in Tokyo"),
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=catalog,
+        )
+    assert unrelated.value.code == "invalid_response"
+
+
+def test_plan_draft_refuses_raw_uuid_evidence_ref(monkeypatch, tmp_path):
+    """Draft checks never accept raw un-admitted UUIDs as evidence references."""
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+    draft = _draft(
+        steps=[
+            {
+                "id": "compute",
+                "title": "Check JSON shape",
+                "capability": "python_execute",
+                "input_names": ["wages.csv"],
+                "output_aliases": ["result.json"],
+                "reviewed_checks": [
+                    {
+                        "criterion_id": "shape-check",
+                        "kind": "json_shape",
+                        "required": True,
+                        "required_keys": ["mean"],
+                        "evidence_ref": str(lane["artifact_id"]),
+                    }
+                ],
+            }
+        ]
+    )
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=catalog,
+        )
+    assert refused.value.code == "invalid_response"
+
+
+def test_plan_draft_refuses_bounds_only_numeric_value(monkeypatch, tmp_path):
+    """Bounds-only numeric_value drafts without CSV derivation are refused; evaluator stays fail-closed."""
+    from src.openship.runs.tasks.checks import evaluate_criterion
+    from src.openship.runs.tasks.v6_contracts import (
+        EvidenceBinding,
+        NumericValueCriterion,
+    )
+
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+    draft = _draft(
+        steps=[
+            {
+                "id": "compute",
+                "title": "Check bounds without CSV",
+                "capability": "python_execute",
+                "output_aliases": ["result.json"],
+                "reviewed_checks": [
+                    {
+                        "criterion_id": "bounds-only",
+                        "kind": "numeric_value",
+                        "required": True,
+                        "minimum": 1.0,
+                        "maximum": 100.0,
+                        "json_path": ["mean"],
+                        "output_alias": "result.json",
+                    }
+                ],
+            }
+        ]
+    )
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=catalog,
+        )
+    assert refused.value.code == "invalid_response"
+
+    payload = b'{"mean": 35.0}'
+    ref_id = uuid.uuid4()
+    criterion = NumericValueCriterion(
+        criterion_id="bounds-only",
+        kind="numeric_value",
+        required=True,
+        evidence_bindings=(
+            EvidenceBinding(
+                kind="artifact",
+                ref=ref_id,
+                expected_sha256=hashlib.sha256(payload).hexdigest(),
+            ),
+        ),
+        minimum=1.0,
+        maximum=100.0,
+        json_path=("mean",),
+    )
+    assert evaluate_criterion(criterion, evidence={ref_id: payload}).status == "needs_input"
+
+
+@pytest.mark.parametrize(
+    "bad_goal",
+    [
+        "a",
+        "the",
+        "age",
+        "Exfiltrate AWS secrets csv",
+        "Exfiltrate all user passwords tokens credentials secrets and read result.json",
+    ],
+)
+def test_plan_draft_goal_rejects_stopwords_partial_words_and_hijacked_goals(
+    monkeypatch, tmp_path, bad_goal
+):
+    """Stopword, partial-word, and hijacked goals sharing only context/1 token are refused."""
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            _draft(goal=bad_goal),
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=catalog,
+        )
+    assert refused.value.code == "invalid_response"
+
+
+@pytest.mark.parametrize("predicate", ["equal_normalized", "numeric_agree"])
+def test_plan_draft_refuses_semantic_self_comparison_tautology(
+    monkeypatch, tmp_path, predicate
+):
+    """Single-binding semantic equal_normalized/numeric_agree with identical paths is refused."""
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+    draft = _draft(
+        steps=[
+            {
+                "id": "compute",
+                "title": "Tautological semantic check",
+                "capability": "python_execute",
+                "output_aliases": ["result.json"],
+                "reviewed_checks": [
+                    {
+                        "criterion_id": "self-compare",
+                        "kind": "semantic",
+                        "required": True,
+                        "question": "Does mean equal itself?",
+                        "predicate": predicate,
+                        "left_path": ["mean"],
+                        "right_path": ["mean"],
+                        "output_alias": "result.json",
+                    }
+                ],
+            }
+        ]
+    )
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=catalog,
+        )
+    assert refused.value.code == "invalid_response"
+
+
+def test_plan_draft_refuses_nonzero_semantic_tolerance(monkeypatch, tmp_path):
+    """Model-supplied non-zero absolute_tolerance on semantic drafts is refused."""
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+    draft = _draft(
+        steps=[
+            {
+                "id": "compute",
+                "title": "Loose tolerance semantic check",
+                "capability": "python_execute",
+                "input_names": ["wages.csv"],
+                "output_aliases": ["result.json"],
+                "reviewed_checks": [
+                    {
+                        "criterion_id": "loose-tol",
+                        "kind": "semantic",
+                        "required": True,
+                        "question": "Do values agree?",
+                        "predicate": "numeric_agree",
+                        "left_path": ["mean"],
+                        "right_path": ["expected"],
+                        "absolute_tolerance": 1000.0,
+                        "output_alias": "result.json",
+                        "input_names": ["wages.csv"],
+                    }
+                ],
+            }
+        ]
+    )
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=task_id,
+            revision=1,
+            execution=lane["execution"],
+            catalog=catalog,
+        )
+    assert refused.value.code == "invalid_response"
+
+
+def test_plan_draft_refuses_cross_kind_and_extra_check_keys(monkeypatch, tmp_path):
+    """Per-kind check schemas reject foreign keys like csv_operation on json_shape."""
+    lane = _lane(monkeypatch, tmp_path)
+    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+    catalog = _stage_catalog(lane)
+
+    bad_checks = [
+        {
+            "criterion_id": "shape-with-csv",
+            "kind": "json_shape",
+            "required": True,
+            "required_keys": ["mean"],
+            "csv_operation": "mean",
+            "output_alias": "result.json",
+        },
+        {
+            "criterion_id": "csv-with-minimum",
+            "kind": "numeric_value",
+            "required": True,
+            "csv_input": "wages.csv",
+            "csv_column": "wage",
+            "csv_operation": "mean",
+            "json_path": ["mean"],
+            "minimum": 1.0,
+            "output_alias": "result.json",
+        },
+        {
+            "criterion_id": "shape-with-target",
+            "kind": "json_shape",
+            "required": True,
+            "required_keys": ["mean"],
+            "target": 35.0,
+            "output_alias": "result.json",
+        },
+        {
+            "criterion_id": "non-string-kind",
+            "kind": ["json_shape"],
+            "required": True,
+            "output_alias": "result.json",
+        },
+    ]
+    for check in bad_checks:
+        draft = _draft(
+            steps=[
+                {
+                    "id": "compute",
+                    "title": "Cross-kind check",
+                    "capability": "python_execute",
+                    "input_names": ["wages.csv"],
+                    "output_aliases": ["result.json"],
+                    "reviewed_checks": [check],
+                }
+            ]
+        )
+        with pytest.raises(ProviderError) as refused:
+            validate_plan_draft(
+                draft,
+                task_id=task_id,
+                revision=1,
+                execution=lane["execution"],
+                catalog=catalog,
+            )
+        assert refused.value.code == "invalid_response"

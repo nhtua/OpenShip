@@ -697,8 +697,9 @@ class ToolGateway:
                 definition = get_tool_definition(manifest)
             except LookupError:
                 raise ToolPublicationError("changed")
+            pinned_version = getattr(pinned, "schema_version", None)
             if (
-                getattr(pinned, "schema_version", None) == 5
+                pinned_version in (5, 6)
                 and manifest.id == "python_execute"
             ):
                 from src.openship.sandboxes.profiles import (
@@ -711,10 +712,12 @@ class ToolGateway:
                     arguments = json.loads(operation.arguments_json)
                     profile_id = arguments.get("profile_id")
                     if profile_id is None:
-                        raise TaskProfileError(
-                            "changed", "the selected sandbox profile is missing"
-                        )
-                    resolve_task_requirements(pinned, profile_id, runtime_catalog())
+                        if pinned_version == 5:
+                            raise TaskProfileError(
+                                "changed", "the selected sandbox profile is missing"
+                            )
+                    else:
+                        resolve_task_requirements(pinned, profile_id, runtime_catalog())
                 except TaskProfileError as refused:
                     raise ToolPublicationError(
                         "disabled" if refused.code == "disabled" else "changed"

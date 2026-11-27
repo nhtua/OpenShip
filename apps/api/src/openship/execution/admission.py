@@ -32,6 +32,7 @@ from ..config import settings
 from ..runs.models import Run, RunJob
 from ..runs.queue import Claim
 from ..runs.sessions.eligibility import RUNTIME_GENERATION
+from ..runs.tasks.models import TaskPlanRecord
 from ..runs.tasks.v6_state import task_for_run
 from .errors import CapabilityError
 from .models import ExecutionSlot, ToolOperation
@@ -263,23 +264,82 @@ def resolve_operation_input_pins(
     return tuple(pins)
 
 
-def _require_task_profile_selection(execution, capability_id: str, arguments: dict) -> None:
-    """Fail closed before admitting a task-v5 Python profile selection."""
-    if getattr(execution, "schema_version", None) != 5 or capability_id != "python_execute":
+def _planned_profile_id(db: Session, task_step_context: dict | None) -> str | None:
+    """The sandbox profile the current canonical plan names for this step."""
+    if task_step_context is None:
+        return None
+    try:
+        task_id = uuid.UUID(str(task_step_context["task_id"]))
+        revision = int(task_step_context["plan_revision"])
+        step_id = str(task_step_context["step_id"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    plan = (
+        db.query(TaskPlanRecord)
+        .filter_by(task_id=task_id, revision=revision)
+        .one_or_none()
+    )
+    if plan is None:
+        return None
+    try:
+        steps = json.loads(plan.plan_json)["steps"]
+    except (TypeError, ValueError, LookupError):
+        return None
+    step = next((item for item in steps if item.get("id") == step_id), None)
+    if step is None:
+        return None
+    profile_id = step.get("profile_id")
+    return profile_id if isinstance(profile_id, str) else None
+
+
+def _require_task_profile_selection(
+    db: Session, execution, capability_id: str, arguments: dict, task_step_context: dict | None
+) -> None:
+    """Fail closed before admitting a task Python profile selection.
+
+    Task-v5 requires a profile on every Python call. v6 may plan one: when the
+    plan step names a ``profile_id``, the admitted call must match it (stamping
+    it when omitted and refusing any override); when the plan step names none,
+    any profile override is refused.
+    """
+    if capability_id != "python_execute":
         return
+    version = getattr(execution, "schema_version", None)
+    if version not in (5, 6):
+        return
+    profile_id = arguments.get("profile_id")
+    if version == 6:
+        planned = _planned_profile_id(db, task_step_context)
+        if planned is not None:
+            if profile_id is None:
+                arguments["profile_id"] = planned
+                profile_id = planned
+            elif profile_id != planned:
+                raise _refused(
+                    422,
+                    "invalid_tool_arguments",
+                    "The selected sandbox profile does not match the planned step profile",
+                )
+        else:
+            if profile_id is not None:
+                raise _refused(
+                    422,
+                    "invalid_tool_arguments",
+                    "An unapproved sandbox profile cannot be selected for this step",
+                )
+            return
+    elif profile_id is None:
+        raise _refused(
+            422,
+            "invalid_tool_arguments",
+            "A sandbox profile is required for this task",
+        )
     from ..sandboxes.profiles import (
         TaskProfileError,
         resolve_task_requirements,
         runtime_catalog,
     )
 
-    profile_id = arguments.get("profile_id")
-    if profile_id is None:
-        raise _refused(
-            422,
-            "invalid_tool_arguments",
-            "A sandbox profile is required for this task",
-        )
     try:
         resolve_task_requirements(execution, profile_id, runtime_catalog())
     except TaskProfileError as refused:
@@ -486,7 +546,7 @@ def admit_operation(
         manifest = resolve_capability(ref, policy.effective_ids)
         definition = get_tool_definition(manifest)
         normalized = definition.validate_arguments(arguments).model_dump(mode="json")
-        _require_task_profile_selection(pinned, ref.id, normalized)
+        _require_task_profile_selection(db, pinned, ref.id, normalized, task_step_context)
     except ToolPolicyError as refused:
         if refused.code == "tool_policy_unavailable":
             raise _refused(

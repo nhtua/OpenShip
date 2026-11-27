@@ -35,7 +35,6 @@ from src.openship.runs.task_graph import _conversation_context
 from src.openship.runs.tasks.allowances import TaskWorkReservation
 from src.openship.runs.tasks.models import TaskStepAttempt
 from src.openship.runs.worker import Worker
-from src.openship.sandboxes.profiles import install_runtime_catalog
 from tests.conftest import TestSessionLocal
 from tests.test_task_allowances_v6 import (
     _lane_model_turn,
@@ -145,8 +144,11 @@ def _v6_worker_lane(
     )
     # The worker mounts the installation's sandbox catalog at init; the lane's
     # catalog is what this run's pinned snapshot authorizes, so it is installed
-    # after the mount, never before it.
-    install_runtime_catalog(_catalog(_all_profiles()))
+    # after the mount, never before it, and restored on teardown.
+    monkeypatch.setattr(
+        "src.openship.sandboxes.profiles._runtime_catalog",
+        _catalog(_all_profiles()),
+    )
     seen = []
     # The crash belongs to the sandbox leg, never the model call: the lane's
     # ordinary turn returns the step's tool call so the dispatch node reaches

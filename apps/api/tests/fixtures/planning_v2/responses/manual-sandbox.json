@@ -40,7 +40,7 @@
     },
     "answer": {
       "parts": [
-        "The sandbox analysis produced its report in this conversation."
+        "The sandbox analysis produced its report in this conversation.\nBasis: conversational"
       ],
       "finish_reason": "stop",
       "usage": [120, 20, 140]

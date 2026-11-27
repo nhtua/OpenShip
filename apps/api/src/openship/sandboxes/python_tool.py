@@ -582,12 +582,18 @@ async def python_execute(
     by_id = {ref.id: ref for ref in refs}
     execution = getattr(invocation, "execution", None)
     v6_boundary = getattr(execution, "schema_version", None) == 6
-    if getattr(execution, "schema_version", None) == 5:
-        if arguments.profile_id is None:
-            raise ProviderError(
-                "invalid_request",
-                safe_message="Select a sandbox profile before running this task.",
-            )
+    task_v5 = getattr(execution, "schema_version", None) == 5
+    if arguments.profile_id is not None and not (task_v5 or v6_boundary):
+        raise ProviderError(
+            "invalid_request",
+            safe_message="This execution version does not select a sandbox profile.",
+        )
+    if arguments.profile_id is None and task_v5:
+        raise ProviderError(
+            "invalid_request",
+            safe_message="Select a sandbox profile before running this task.",
+        )
+    if arguments.profile_id is not None:
         from src.openship.sandboxes.profiles import (
             TaskProfileError,
             resolve_task_requirements,
@@ -604,11 +610,6 @@ async def python_execute(
                 safe_message="The selected sandbox profile is no longer available.",
             ) from None
     else:
-        if arguments.profile_id is not None:
-            raise ProviderError(
-                "invalid_request",
-                safe_message="This execution version does not select a sandbox profile.",
-            )
         requirements = sandbox_tool.runtime_requirements()
     lineage: SourceVersionRef | None = None
     if arguments.source is not None:

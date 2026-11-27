@@ -32,6 +32,7 @@ import json
 from uuid import UUID
 
 from ...artifacts.models import Artifact
+from ...capabilities.definitions import get_tool_definition_by_id
 from ...config import settings
 from ...runs.queue import Claim
 from .checks import evaluate_criterion
@@ -41,6 +42,7 @@ from .v6_contracts import (
     EvidenceBinding,
     TaskPlanV2,
     VerificationReportV2,
+    canonical_plan_bytes,
 )
 from .verification import (
     VerificationError,
@@ -122,6 +124,18 @@ def _committed_observation(
     ):
         return None
     if _published_rows(db, operation):
+        return None
+    try:
+        output_ids = json.loads(operation.output_artifact_ids or "")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(output_ids, list) or output_ids != []:
+        return None
+    try:
+        definition = get_tool_definition_by_id(operation.capability_id)
+    except LookupError:
+        return None
+    if definition.artifact_kind is not None or definition.handler_result_model is not None:
         return None
     data = operation.result_json.encode("utf-8")
     if (
@@ -232,7 +246,7 @@ def _stable_step_across_revisions(
         step = next((item for item in plan.steps if item.id == step_id), None)
         if step is None:
             return None
-        return json.dumps(step.model_dump(mode="json"), sort_keys=True)
+        return canonical_plan_bytes(step).decode("utf-8")
 
     current = step_bytes(to_revision)
     origin = step_bytes(from_revision)

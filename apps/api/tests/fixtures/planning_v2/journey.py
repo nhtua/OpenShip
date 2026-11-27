@@ -302,10 +302,15 @@ class PlanningJourney:
         # default file this fixture installation never wrote.
         # the sandbox catalog this installation mounts: the reviewed lane
         # catalog, installed before the run pins its own profile catalog.
-        from src.openship.sandboxes.profiles import install_runtime_catalog
         from tests.test_task_profile_selection import _all_profiles, _catalog
 
-        install_runtime_catalog(_catalog(_all_profiles()))
+        # The mount belongs to this journey's turn: monkeypatch restores the
+        # installation's previous mount at teardown, so a later module in the
+        # same lane process sees what it started with, not this catalog.
+        monkeypatch.setattr(
+            "src.openship.sandboxes.profiles._runtime_catalog",
+            _catalog(_all_profiles()),
+        )
         monkeypatch.setattr(settings, "planning_v2_enabled", True)
         mounted_catalog = runtime_catalog()
         monkeypatch.setattr(

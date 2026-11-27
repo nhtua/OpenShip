@@ -121,6 +121,7 @@ def read_session_delta(
     resolved: list[ConversationEntry] = []
     for row in rows:
         reference_id = row.reference_id
+        op_id: UUID | None = None
         try:
             if row.reference_type == "message":
                 message_row = db.query(Message).filter(Message.id == UUID(reference_id)).one_or_none()
@@ -151,6 +152,8 @@ def read_session_delta(
                         f"transcript reference {reference_id} belongs to another conversation"
                     )
                 message = ChatMessage.model_validate_json(transcript.message_json)
+                if message.continuation is not None:
+                    message = message.model_copy(update={"continuation": None})
                 run_id = transcript.run_id
             elif row.reference_type == "operation":
                 operation_id = UUID(reference_id)
@@ -182,19 +185,25 @@ def read_session_delta(
                     raise ConversationIntegrityError(
                         f"operation reference {reference_id} has no committed result"
                     )
+                prefix = f"run:{operation.run_id}:"
+                call_id = (
+                    operation.logical_call_id
+                    if operation.logical_call_id.startswith(prefix)
+                    else f"{prefix}{operation.logical_call_id}"
+                )
                 message = ChatMessage(
                     role="tool",
                     content=operation.result_json,
                     name=operation.capability_id,
-                    tool_call_id=operation.logical_call_id,
+                    tool_call_id=call_id,
                 )
                 run_id = operation.run_id
+                op_id = operation.id
             else:
                 raise ConversationIntegrityError(
                     f"unsupported reference type {row.reference_type!r}"
                 )
-            op_id = None
-            if message.role == "tool":
+            if message.role == "tool" and op_id is None:
                 try:
                     payload = json.loads(message.content)
                 except (ValueError, TypeError):
@@ -251,11 +260,17 @@ def read_session_delta(
                 f"malformed {row.reference_type} reference {reference_id}"
             ) from invalid
 
-    # Suppress transcript copies of public replies already represented by a Message.
+    # Suppress transcript copies of public replies already represented by a Message,
+    # and suppress unpaired dangling assistant tool_calls whose tool result never committed.
     public_replies = {
         (entry.provenance.run_id, entry.message.content)
         for entry in resolved
         if entry.provenance.kind == "message" and entry.message.role == "assistant"
+    }
+    paired_tool_calls = {
+        (entry.provenance.run_id, entry.message.tool_call_id, entry.message.name)
+        for entry in resolved
+        if entry.message.role == "tool" and entry.message.tool_call_id and entry.message.name
     }
     filtered = [
         entry for entry in resolved
@@ -269,6 +284,10 @@ def read_session_delta(
             entry.provenance.kind == "transcript"
             and entry.message.role == "assistant"
             and bool(entry.message.tool_calls)
+            and any(
+                (entry.provenance.run_id, call.provider_call_id, call.name) not in paired_tool_calls
+                for call in entry.message.tool_calls
+            )
         )
     ]
     return tuple(filtered)

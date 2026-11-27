@@ -32,7 +32,6 @@ from .nodes.publication import build_nodes as build_publication_nodes
 from .sessions.context import (
     build_session_context,
     build_stage_context,
-    require_request_within_limits,
 )
 from .sessions.eligibility import STATE_VERSION
 from .sessions.evidence import (
@@ -305,11 +304,7 @@ def build_conversation_graph(
             raise ProviderError("configuration_error")
         from .sessions.stages import (
             StageKey,
-            StageResult,
             commit_stage_input,
-            commit_stage_result,
-            load_committed_stage,
-            mark_uncommitted_generation_dispositions,
         )
 
         # The answer stage is shown the same admitted receipt the reasoning
@@ -320,6 +315,8 @@ def build_conversation_graph(
             conversation_state,
             execution=runtime.execution,
             model_config=runtime.model_config,
+            active_run_id=runtime.run_id,
+            episode_run_ids=getattr(runtime, "episode_run_ids", ()),
         )
         # A runtime over a durable session is shown the same admitted receipt
         # the reasoning stages share: one catalog, one citation surface, one
@@ -392,6 +389,7 @@ def build_conversation_graph(
                 model_binding=stage_context.model_binding,
             )
             from ..artifacts.models import Artifact
+            from ..execution.models import ToolOperation
             from .models import Run
             from .sessions.models import ConversationSession
 
@@ -414,6 +412,22 @@ def build_conversation_graph(
                     )
                 for _projected_ref, identities in projection:
                     for identity in identities:
+                        if isinstance(identity, tuple):
+                            _payload_bytes, expected_digest = identity
+                            fresh_op = db.get(ToolOperation, _projected_ref.operation_id)
+                            if (
+                                fresh_op is None
+                                or fresh_op.status not in ("succeeded", "failed")
+                                or fresh_op.result_digest != expected_digest
+                            ):
+                                raise ProviderError(
+                                    "invalid_request",
+                                    safe_message=(
+                                        "a record whose bytes this answer read no longer "
+                                        "proves the identity it was read for."
+                                    ),
+                                )
+                            continue
                         # The receipt's evidence digests were computed over
                         # exactly the records whose bytes this read resolved:
                         # re-check each one's durable identity beside the
@@ -463,116 +477,80 @@ def build_conversation_graph(
                 tool_choice="none",
                 required_capabilities=request.required_capabilities,
             )
-            # The size door asks about the request as it will actually be sent:
-            # the stage instruction and its citation surface are part of it, so
-            # a history just under the limit plus an instruction that crosses it
-            # refuses here - before any provider object is built or called.
-            require_request_within_limits(
-                request, model_config=runtime.model_config
-            )
-        client = runtime.clients
-        answer_call = getattr(client, "answer", None)
-        if answer_call is None:
-            raise ProviderError("configuration_error")
 
-        stage_key = _generation_stage_key(entries, runtime)
-        result = None
-        db = session_factory()
-        if db is not None:
-            with db:
-                result = load_committed_stage(db, stage_key)
-        if result is not None:
-            result = result.payload
-        else:
-            db = session_factory()
-            if db is not None:
-                with db:
-                    mark_uncommitted_generation_dispositions(
-                        db,
-                        session_id=runtime.execution.session_id,
-                        run_id=runtime.run_id,
-                    )
-                    db.commit()
-            generated = answer_call(request)
+        def parse(generated):
             text, finish_reason, usage = _text_result(generated)
-            payload = {"text": text, "finish_reason": finish_reason, "usage": usage}
-            references = {}
-            attempt_id = getattr(client, "last_attempt_id", None)
-            if attempt_id is not None:
-                references["attempt_id"] = str(attempt_id)
-            db = session_factory()
-            if db is not None:
-                with db:
-                    commit_stage_result(
-                        db,
-                        key=stage_key,
-                        result=StageResult(payload=payload, references=references),
-                    )
-                    db.commit()
-            result = payload
-        text = result["text"]
-        finish_reason = result["finish_reason"]
-        usage = result["usage"]
-        if answer_catalog is not None:
-            # The answer is only as honest as the receipt it was shown, and
-            # only about what it actually cites. Its basis is DECLARED, never
-            # guessed: the contract's ``Basis:`` line names either
-            # ``conversational`` (an answer over the conversation itself) or
-            # ``artifact`` (a claim resting on record bytes). An answer that
-            # declares no basis declares nothing - omission is not proof, so
-            # the stage refuses it. Every citation must resolve in the receipt
-            # AND name a record whose bytes this turn's projection actually
-            # rendered, artifact or operation alike: a record the receipt
-            # marked inspected but the bounded window never reached is named,
-            # not read, and a claim resting on it is refused. An artifact-
-            # basis claim must cite at least one record whose bytes this turn
-            # rendered - message citations name conversation, never record
-            # bytes, so artifact basis behind messages alone is refused; a
-            # conversational-basis answer cites no record bytes at all and
-            # publishes whatever record names its prose happens to mention.
-            projected = frozenset(excerpts)
-            basis = answer_basis(text)
-            if basis is None:
-                raise ProviderError(
-                    "invalid_response",
-                    safe_message=(
-                        "The answer never declared its basis under the stage "
-                        "contract, so nothing proves what it rested on."
-                    ),
-                )
-            try:
-                cited = require_citations(answer_catalog, cited_tokens(text), projected=projected)
-            except EvidenceReferenceError as invalid:
-                raise ProviderError(
-                    "invalid_response",
-                    safe_message=(
-                        "The answer cited a record this turn's admission never "
-                        "landed or whose bytes this turn never read."
-                    ),
-                ) from invalid
-            if basis == "artifact":
-                if not any(ref.kind in ("artifact", "operation") for ref in cited):
+            if answer_catalog is not None:
+                # The answer is only as honest as the receipt it was shown, and
+                # only about what it actually cites. Its basis is DECLARED,
+                # never guessed: the contract's ``Basis:`` line names either
+                # ``conversational`` (an answer over the conversation itself)
+                # or ``artifact`` (a claim resting on record bytes). An answer
+                # that declares no basis declares nothing - omission is not
+                # proof, so the stage refuses it. Every citation must resolve
+                # in the receipt AND name a record whose bytes this turn's
+                # projection actually rendered, artifact or operation alike: a
+                # record the receipt marked inspected but the bounded window
+                # never reached is named, not read, and a claim resting on it
+                # is refused. An artifact-basis claim must cite at least one
+                # record whose bytes this turn rendered - message citations name
+                # conversation, never record bytes, so artifact basis behind
+                # messages alone is refused; a conversational-basis answer
+                # cites no record bytes at all and publishes whatever record
+                # names its prose happens to mention.
+                projected = frozenset(excerpts)
+                basis = answer_basis(text)
+                if basis is None:
                     raise ProviderError(
                         "invalid_response",
                         safe_message=(
-                            "The answer declared its claim resting on record "
-                            "bytes but cited no record this turn's projection "
-                            "rendered - a message citation names conversation, "
-                            "never record bytes."
+                            "The answer never declared its basis under the stage "
+                            "contract, so nothing proves what it rested on."
                         ),
                     )
-            elif any(ref.kind in ("artifact", "operation") for ref in cited):
-                raise ProviderError(
-                    "invalid_response",
-                    safe_message=(
-                        "The answer declared a conversational basis but cited "
-                        "record bytes it does not rest on."
-                    ),
-                )
+                try:
+                    cited = require_citations(
+                        answer_catalog, cited_tokens(text), projected=projected
+                    )
+                except EvidenceReferenceError as invalid:
+                    raise ProviderError(
+                        "invalid_response",
+                        safe_message=(
+                            "The answer cited a record this turn's admission never "
+                            "landed or whose bytes this turn never read."
+                        ),
+                    ) from invalid
+                if basis == "artifact":
+                    if not any(ref.kind in ("artifact", "operation", "report") for ref in cited):
+                        raise ProviderError(
+                            "invalid_response",
+                            safe_message=(
+                                "The answer declared its claim resting on record "
+                                "bytes but cited no record this turn's projection "
+                                "rendered - a message citation names conversation, "
+                                "never record bytes."
+                            ),
+                        )
+                elif any(ref.kind in ("artifact", "operation", "report") for ref in cited):
+                    raise ProviderError(
+                        "invalid_response",
+                        safe_message=(
+                            "The answer declared a conversational basis but cited "
+                            "record bytes it does not rest on."
+                        ),
+                    )
+            return {"text": text, "finish_reason": finish_reason, "usage": usage}
+
+        result = runtime.run_stage(
+            "answer",
+            lambda: request,
+            key=_generation_stage_key(entries, runtime),
+            parse=parse,
+        )
         return {
-            "assistant_response": text,
-            "finish_reason": finish_reason,
-            "usage": usage,
+            "assistant_response": result["text"],
+            "finish_reason": result["finish_reason"],
+            "usage": result["usage"],
         }
 
     interpretation_nodes = build_interpretation_nodes(runtime_factory=runtime_factory)

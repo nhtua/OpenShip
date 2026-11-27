@@ -27,7 +27,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from src.openship.artifacts.filesystem import LocalArtifactStore
 from src.openship.config import settings
 from src.openship.messaging.models import MessageTransportState
-from src.openship.runs.models import Outbox, ProviderAttempt, Run
+from src.openship.runs.models import Outbox, ProviderAttempt, Run, RunJob
 from src.openship.runs.queue import Claim, claim_run
 from src.openship.runs.worker import Worker
 from tests.conftest import TestSessionLocal
@@ -67,8 +67,12 @@ _SCENARIO_SCRIPTS = (
     "ability-download",
     "ability-aws-catalog",
     "ability-aws-read",
+    "ability-observation-abstains",
     "ability-refusal-unadmitted",
     "ability-refusal-operator",
+    "ability-python-profile",
+    "ability-python-unadmitted",
+    "ability-read-then-python",
     "manual-sandbox",
 )
 
@@ -97,6 +101,8 @@ class _RecordingScriptTransport(StrictScriptTransport):
         super().__init__(*args, **kwargs)
         self.observed_requests: list[tuple[str, ...]] = []
         self.observed_contents: list[tuple[str, ...]] = []
+        self.observed_messages: list[tuple[dict, ...]] = []
+        self.observed_tools: list[tuple[str, ...]] = []
         self._observed_count = 0
         #: Connectors this journey's submissions selected, in order: a canned
         #: tool call names one by ``@connector:<i>`` and the real model would
@@ -131,6 +137,27 @@ class _RecordingScriptTransport(StrictScriptTransport):
             if isinstance(item, dict)
         )
         self.observed_contents.append(received)
+        self.observed_messages.append(
+            tuple(
+                {
+                    "role": str(item.get("role") or ""),
+                    "content": str(item.get("content") or ""),
+                    "name": item.get("name"),
+                    "tool_call_id": item.get("tool_call_id"),
+                    "tool_calls": tuple(
+                        {
+                            "id": tc.get("id"),
+                            "name": (tc.get("function") or {}).get("name"),
+                        }
+                        for tc in (item.get("tool_calls") or ())
+                        if isinstance(tc, dict)
+                    ),
+                }
+                for item in kwargs.get("messages") or ()
+                if isinstance(item, dict)
+            )
+        )
+        self.observed_tools.append(tuple(facts["tools"]))
         from tests.fixtures.planning_v2.model_transport import (
             _seen_facts,
             _Stream,
@@ -794,12 +821,17 @@ class NativeJourney:
             command = (
                 db.query(Outbox)
                 .join(Run)
+                .join(RunJob, RunJob.run_id == Run.id)
                 .filter(
                     Outbox.destination == "command",
                     Outbox.type == "run.execute",
                     Outbox.conversation_id == uuid.UUID(self.conversation_id),
                     Run.status == "queued",
                     Run.graph_version == 6,
+                    # A re-queued lease leaves its stale command in the Outbox: the
+                    # product delivery hook acks it, so the lane claims only the
+                    # current generation.
+                    Outbox.dispatch_generation == RunJob.dispatch_generation,
                 )
                 .order_by(Outbox.created_at)
                 .first()
@@ -865,11 +897,38 @@ class NativeJourney:
 
         import httpx
 
-        from tests.sandboxes.test_tool import Provider, enable_sandbox
+        from tests.sandboxes.test_tool import ANALYSIS_ID, Provider, enable_sandbox
 
+        prior = {
+            item.strip()
+            for item in str(settings.tool_enabled_ids or "").split(",")
+            if item.strip()
+        }
         enable_sandbox(self._monkeypatch, self.tmp_path)
-        # This lane runs the general Python capability, not the analysis one.
-        self._monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute")
+        # This lane runs the general Python capability, not the analysis one,
+        # and keeps whatever else the lane already enabled: a two-step plan
+        # names a workspace capability alongside the sandbox one.
+        enabled = (prior - {ANALYSIS_ID}) | {"python_execute"}
+        self._monkeypatch.setattr(settings, "tool_enabled_ids", ",".join(sorted(enabled)))
+        # A plan step may name a managed sandbox profile only when this
+        # installation mounts a catalog that carries it, so the lane seeds the
+        # reviewed lane catalog before the run pins its own profile snapshot.
+        from src.openship.sandboxes.profiles import runtime_catalog
+        from tests.test_task_profile_selection import _all_profiles, _catalog
+
+        # The mount belongs to this journey's turn: monkeypatch restores the
+        # installation's previous mount at teardown, so a later module in the
+        # same lane process sees what it started with, not this catalog.
+        self._monkeypatch.setattr(
+            "src.openship.sandboxes.profiles._runtime_catalog",
+            _catalog(_all_profiles()),
+        )
+        mounted_catalog = runtime_catalog()
+        self._monkeypatch.setattr(settings, "sandbox_profile_id", "standard")
+        self._monkeypatch.setattr(
+            "src.openship.sandboxes.profiles.load_runtime_catalog",
+            lambda _path=None: mounted_catalog,
+        )
         provider = Provider()
         root = self.tmp_path / "sandbox-legs"
         staged: dict[str, bytes] = {}

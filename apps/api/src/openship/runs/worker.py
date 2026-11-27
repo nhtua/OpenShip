@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from sqlalchemy import create_engine, or_
+from sqlalchemy import create_engine, func, or_
 from sqlalchemy.orm import sessionmaker
 
 from ..artifacts.filesystem import ArtifactStorageError
@@ -399,11 +399,14 @@ class Worker:
     ):
 
         from ..providers.runner import run_model_turn
+        from .budget import RunBudget
         from .sessions.ownership import SessionOwner
         from .sessions.runtime import SessionRuntime
 
         def create():
             from .sessions.models import ConversationSession
+            from .tasks.models import TaskRunBinding
+            from .tasks.v6_state import task_for_run
 
             with self.Session() as db:
                 session = db.get(ConversationSession, run.session_id)
@@ -414,6 +417,18 @@ class Worker:
                     or session.epoch != execution.session_epoch
                 ):
                     raise ProviderError("lease_lost")
+                episode_run_ids: tuple[uuid.UUID, ...] = ()
+                task = task_for_run(db, run.id)
+                if task is not None:
+                    binding_run_ids = (
+                        row[0]
+                        for row in db.query(TaskRunBinding.run_id)
+                        .filter(TaskRunBinding.task_id == task.id)
+                        .all()
+                    )
+                    episode_run_ids = tuple(
+                        sorted({task.run_id, *binding_run_ids}, key=str)
+                    )
 
             control = InvocationControl(
                 deadline=deadline,
@@ -427,77 +442,42 @@ class Worker:
             tool_context = self._tool_context(claim, run, conversation, execution)
             gateway = ToolGateway(self.Session)
 
+            budget = RunBudget(self.Session, claim, model_config.limits, execution)
+
+            def model_turn(request):
+                # One run-wide ordinal across stages, read from the durable
+                # attempts so a resumed worker continues the count. The pinned
+                # primary-only config keeps a stage from straying to a fallback
+                # the node never reasoned about.
+                with self.Session() as db:
+                    last = (
+                        db.query(func.max(ProviderAttempt.model_turn_ordinal))
+                        .filter(ProviderAttempt.run_id == run.id)
+                        .scalar()
+                    )
+                recorder.last_attempt_id = None
+                result = asyncio.run(
+                    run_model_turn(
+                        request,
+                        model_config.model_copy(update={"fallbacks": ()}),
+                        control,
+                        recorder,
+                        authorize_profile=authorize_current_profile,
+                        budget=budget,
+                        model_turn_ordinal=0 if last is None else last + 1,
+                    )
+                )
+                clients.last_attempt_id = recorder.last_attempt_id
+                return result
+
             class Clients:
                 last_attempt_id = None
-
-                @staticmethod
-                def interpret(request):
-                    # The interpretation leg of the one graph: a bounded
-                    # reasoning turn over the admitted history. The node, not
-                    # this client, decides what a turn means; nothing here
-                    # builds another graph or another saver.
-                    pinned = model_config.model_copy(update={"fallbacks": ()})
-                    result = asyncio.run(
-                        run_model_turn(
-                            request,
-                            pinned,
-                            control,
-                            recorder,
-                            authorize_profile=authorize_current_profile,
-                        )
-                    )
-                    Clients.last_attempt_id = recorder.last_attempt_id
-                    return result
-
-                @staticmethod
-                def draft_plan(request):
-                    # The planning leg: one bounded turn that drafts the plan
-                    # the node then validates; the client decides nothing about
-                    # what the draft means.
-                    pinned = model_config.model_copy(update={"fallbacks": ()})
-                    result = asyncio.run(
-                        run_model_turn(
-                            request,
-                            pinned,
-                            control,
-                            recorder,
-                            authorize_profile=authorize_current_profile,
-                        )
-                    )
-                    Clients.last_attempt_id = recorder.last_attempt_id
-                    return result
-
-                @staticmethod
-                def step_turn(request):
-                    # The step leg: one bounded tool-enabled turn. The node
-                    # decides whether the call it names is the step's own.
-                    pinned = model_config.model_copy(update={"fallbacks": ()})
-                    result = asyncio.run(
-                        run_model_turn(
-                            request,
-                            pinned,
-                            control,
-                            recorder,
-                            authorize_profile=authorize_current_profile,
-                        )
-                    )
-                    Clients.last_attempt_id = recorder.last_attempt_id
-                    return result
-
-                @staticmethod
-                def answer(request):
-                    pinned = model_config.model_copy(update={"fallbacks": ()})
-                    result = asyncio.run(
-                        run_model_turn(
-                            request,
-                            pinned,
-                            control,
-                            recorder,
-                            authorize_profile=authorize_current_profile,
-                        )
-                    )
-                    Clients.last_attempt_id = recorder.last_attempt_id
-                    return result
+                # Every v6 model stage is one bounded budgeted turn; the node,
+                # not the client, decides what a turn means.
+                interpret = staticmethod(model_turn)
+                draft_plan = staticmethod(model_turn)
+                step_turn = staticmethod(model_turn)
+                answer = staticmethod(model_turn)
 
                 @staticmethod
                 def publish(response):
@@ -540,14 +520,16 @@ class Worker:
                     )
                     return published.model_dump(mode="json")
 
+            clients = Clients()
             return SessionRuntime(
                 owner=SessionOwner(session.id, session.epoch, claim.run_id, claim.fence),
                 claim=claim,
                 execution=execution,
                 model_config=model_config,
                 session_factory=self.Session,
-                clients=Clients(),
+                clients=clients,
                 run_id=run.id,
+                episode_run_ids=episode_run_ids,
             )
 
         return create
@@ -775,6 +757,85 @@ class Worker:
         job.lease_until = None
         job.available_at = datetime.now(UTC)
         db.commit()
+
+    def _release_v6_session_writer(self, db, *, claim, run) -> None:
+        """Idle the session a terminal v6 turn leaves behind: no writer stays.
+
+        The release owns the canonical project -> conversation -> session -> run ->
+        job lock order and refuses a token whose owner or fence moved, so a
+        takeover or a fence bump makes this a no-op instead of a stolen release.
+        """
+        from .sessions.admission import SessionAdmissionError, release_session_owner
+        from .sessions.models import ConversationSession
+        from .sessions.ownership import SessionOwner
+
+        if (
+            run is None
+            or run.graph_version != 6
+            or run.session_id is None
+            or run.status != "running"
+        ):
+            return
+        session = db.get(ConversationSession, run.session_id)
+        if session is None or session.owner_run_id != run.id or session.owner_fence != claim.fence:
+            return
+        try:
+            release_session_owner(
+                db,
+                owner=SessionOwner(session.id, session.epoch, run.id, claim.fence),
+                disposition="idle",
+            )
+        except SessionAdmissionError as stale:
+            logger.warning(
+                f"[{self.worker_id}] session writer release refused for run {run.id}: {stale}"
+            )
+
+    def _import_v6_manual_outcomes(self, db, *, claim, run) -> None:
+        """Join the manual outcomes this conversation already committed.
+
+        A maintained manual door lands a model-free tool run in this
+        conversation while a native writer holds the session; its committed
+        operations are this turn's evidence, so the maintained import door
+        serializes each one once, under the live owner, before this turn asks
+        its model. A run whose session this claim does not own stays untouched.
+        """
+        from .sessions.admission import SessionAdmissionError, import_manual_outcome
+        from .sessions.models import ConversationSession
+
+        if (
+            run is None
+            or run.graph_version != 6
+            or run.session_id is None
+            or run.status != "running"
+        ):
+            return
+        session = db.get(ConversationSession, run.session_id)
+        if session is None or session.owner_run_id != run.id or session.owner_fence != claim.fence:
+            return
+        outcome_runs = (
+            db.query(Run)
+            .filter(
+                Run.conversation_id == run.conversation_id,
+                Run.kind == "tool",
+                Run.graph_version.in_((1, 2, 3)),
+                Run.status.in_(("completed", "failed")),
+                Run.id != run.id,
+            )
+            .order_by(Run.created_at)
+            .all()
+        )
+        for outcome_run in outcome_runs:
+            try:
+                import_manual_outcome(
+                    db,
+                    session_id=run.session_id,
+                    claim=claim,
+                    outcome_id=outcome_run.id,
+                )
+            except SessionAdmissionError as refused:
+                logger.warning(
+                    f"[{self.worker_id}] manual outcome {outcome_run.id} import refused: {refused}"
+                )
 
     def close(self):
         """Release this resource's checkpointer and engine exactly once."""
@@ -1378,6 +1439,7 @@ class Worker:
                 logger.warning(
                     f"[{self.worker_id}] Run {run_id} cannot be run: {refused.code}"
                 )
+                self._release_v6_session_writer(job, claim=claim, run=run)
                 finalized = finalize(
                     db=job,
                     run_id=run_id,
@@ -1404,6 +1466,8 @@ class Worker:
                         actor_id=None,
                     )
                     job.commit()
+                else:
+                    job.rollback()
                 return bool(finalized)
 
             # Check if this is the first message (for auto-titling)
@@ -1477,6 +1541,7 @@ class Worker:
                 )
                 deadline = time.monotonic() + remaining
                 if remaining <= 0:
+                    self._release_v6_session_writer(job, claim=claim, run=run)
                     finalized = finalize(
                         db=job,
                         run_id=run.id,
@@ -1500,6 +1565,8 @@ class Worker:
                             },
                         )
                         job.commit()
+                    else:
+                        job.rollback()
                     return bool(finalized)
                 readiness_failure = preflight_connector_references(
                     session_factory=self.Session,
@@ -1525,6 +1592,13 @@ class Worker:
             # Attempt admission and its event commit in a short transaction
             # before each provider request. This keeps the conversation lock
             # out of the network turn and leaves an audit record after a crash.
+            # The manual outcomes this conversation already committed join the
+            # session once, under this live owner, before this turn asks its
+            # model: the turn's evidence is the durable history, not a delivery
+            # the caller hands it.
+            if run.graph_version == 6:
+                self._import_v6_manual_outcomes(job, claim=claim, run=run)
+
             recorder = DatabaseAttemptRecorder(
                 lambda: self.Session(), run_id, fence, commit_each=True
             )
@@ -1633,6 +1707,29 @@ class Worker:
                         after_sequence=-1,
                         through_sequence=current.sequence - 1,
                     )
+                    imported_rows = (
+                        job.query(SessionEntry)
+                        .filter(
+                            SessionEntry.session_id == session.id,
+                            SessionEntry.sequence > current.sequence,
+                            SessionEntry.stable_id.like("manual-outcome:%"),
+                        )
+                        .order_by(SessionEntry.sequence, SessionEntry.id)
+                        .all()
+                    )
+                    if imported_rows:
+                        imported_ids = {row.id for row in imported_rows}
+                        imported_delta = read_session_delta(
+                            job,
+                            session_id=session.id,
+                            after_sequence=current.sequence,
+                            through_sequence=imported_rows[-1].sequence,
+                        )
+                        prior = prior + tuple(
+                            entry
+                            for entry in imported_delta
+                            if entry.id in imported_ids
+                        )
                     new_input = ConversationEntry(
                         id=current.id,
                         sequence=current.sequence,
@@ -1815,6 +1912,7 @@ class Worker:
 
             if failure is not None:
                 status = _run_outcome(failure.code)
+                self._release_v6_session_writer(job, claim=claim, run=run)
                 finalized = finalize(
                     db=job,
                     run_id=run_id,
@@ -1848,11 +1946,13 @@ class Worker:
                         f"[{self.worker_id}] Run {run_id} failed: {failure.safe_message}"
                     )
                 else:
+                    job.rollback()
                     logger.warning(
                         f"[{self.worker_id}] Run {run_id} already finalized by another worker"
                     )
             else:
-                # Try to finalize first to check ownership
+                # Release the v6 writer in canonical lock order before finalizing Run.
+                self._release_v6_session_writer(job, claim=claim, run=run)
                 finalized = finalize(
                     db=job,
                     run_id=run_id,
@@ -1961,6 +2061,7 @@ class Worker:
                             f"[{self.worker_id}] Auto-titled conversation: {new_title}"
                         )
                 else:
+                    job.rollback()
                     logger.warning(
                         f"[{self.worker_id}] Run {run_id} already finalized by another worker"
                     )
@@ -1987,6 +2088,9 @@ class Worker:
                 if job is not None:
                     job.rollback()
                 failure_db = self.Session()
+                failed_run = failure_db.get(Run, run_id)
+                if failed_run is not None:
+                    self._release_v6_session_writer(failure_db, claim=claim, run=failed_run)
                 finalized = finalize(
                     db=failure_db,
                     run_id=run_id,
@@ -1998,7 +2102,6 @@ class Worker:
                     },
                     commit=False,
                 )
-                failed_run = failure_db.get(Run, run_id)
                 if finalized and failed_run is not None:
                     from ..events.service import append_event
 
@@ -2021,6 +2124,10 @@ class Worker:
                             actor_id=None,
                         )
                         failure_db.commit()
+                    else:
+                        failure_db.rollback()
+                else:
+                    failure_db.rollback()
                 failure_db.close()
             except Exception:
                 try:

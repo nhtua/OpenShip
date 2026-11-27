@@ -31,9 +31,7 @@ from ..sessions.evidence import (
 from ..sessions.runtime import SessionRuntime
 from ..sessions.stages import (
     StageKey,
-    StageResult,
     commit_stage_input,
-    commit_stage_result,
     load_committed_stage,
 )
 from ..sessions.state import ConversationEntry, ConversationState
@@ -106,6 +104,8 @@ def _request_interpretation(
         state,
         execution=runtime.execution,
         model_config=runtime.model_config,
+        active_run_id=runtime.run_id,
+        episode_run_ids=getattr(runtime, "episode_run_ids", ()),
     )
     instruction = ChatMessage(role="user", content=_interpretation_prompt(runtime, catalog))
     return ModelRequest(
@@ -255,49 +255,29 @@ def build_nodes(*, runtime_factory: Callable[[], SessionRuntime]) -> dict[str, C
             if committed is None:
                 input_ref = commit_stage_input(db, key=input_key, context=stage_context)
                 db.commit()
-        if committed is not None:
-            payload = committed.payload
-        else:
-            request = _request_interpretation(conversation_state, runtime, catalog)
-            interpret_call = getattr(runtime.clients, "interpret", None)
-            if interpret_call is None:
-                raise ProviderError("configuration_error")
-            generated = interpret_call(request)
+        class Unreadable(Exception):
+            pass
+
+        def parse(generated):
             text = generated if isinstance(generated, str) else _text_of(generated)
             try:
-                envelope = _envelope(text)
-                interpretation = _assessment_of(envelope)
+                interpretation = _assessment_of(_envelope(text))
                 require_citations(catalog, interpretation.citation_tokens)
-            except ProviderError:
-                # An unreadable envelope ends the turn truthfully: the stage
-                # records no interpretation and the graph routes to the refusal
-                # end, which creates no task and dispatches no tool.
-                return {
-                    "cursor": {"stage": "refusal", "run_id": str(runtime.run_id)},
-                }
-            except EvidenceReferenceError:
-                # A citation this scope's admission never landed is not this
-                # turn's evidence: the same refusal floor applies.
-                return {
-                    "cursor": {"stage": "refusal", "run_id": str(runtime.run_id)},
-                }
-            payload = interpretation.model_dump(mode="json")
-            with session_factory() as db:
-                commit_stage_result(
-                    db,
-                    key=stage_key,
-                    result=StageResult(
-                        payload=payload,
-                        references={
-                            key: str(value)
-                            for key, value in (
-                                ("attempt_id", getattr(runtime.clients, "last_attempt_id", None)),
-                            )
-                            if value is not None
-                        },
-                    ),
-                )
-                db.commit()
+            except (ProviderError, EvidenceReferenceError) as refused:
+                raise Unreadable from refused
+            return interpretation.model_dump(mode="json")
+
+        try:
+            payload = runtime.run_stage(
+                "interpret",
+                lambda: _request_interpretation(conversation_state, runtime, catalog),
+                key=stage_key,
+                parse=parse,
+            )
+        except Unreadable:
+            # An unreadable envelope or a citation outside this scope's receipt
+            # ends the turn truthfully: no interpretation, no task, no tool.
+            return {"cursor": {"stage": "refusal", "run_id": str(runtime.run_id)}}
         classification = payload["classification"]
         routing = {
             "informational": "answer",

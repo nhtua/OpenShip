@@ -27,7 +27,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"Count the returned results and write wages_survey.json under key returned_count\", \"summary\": \"One Brave search step whose returned tally is checked over the stored CSV.\", \"constraints\": [], \"steps\": [{\"id\": \"survey\", \"title\": \"Search the web\", \"capability\": \"brave_web_search\", \"input_names\": [\"search-rows.csv\"], \"output_aliases\": [\"wages_survey.json\"], \"reviewed_checks\": [{\"criterion_id\": \"returned-count\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"search-rows.csv\", \"csv_column\": \"returned\", \"csv_operation\": \"count\", \"json_path\": [\"returned_count\"], \"output_alias\": \"wages_survey.json\"}]}]}}"
+    "{\"plan\": {\"goal\": \"Search the web for wages survey\", \"summary\": \"One Brave search step whose published observation carries the search result fields.\", \"constraints\": [], \"steps\": [{\"id\": \"survey\", \"title\": \"Search the web\", \"capability\": \"brave_web_search\", \"output_aliases\": [\"wages_survey.json\"], \"reviewed_checks\": [{\"criterion_id\": \"search-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"query\", \"items\", \"returned_count\"], \"output_alias\": \"wages_survey.json\"}]}]}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -53,6 +53,45 @@
     }
    },
    "finish_reason": "tool_calls"
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn",
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The turn asks about the search results this conversation already produced.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    40,
+    360
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The Brave search results are already published in this conversation.\nBasis: conversational"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    120,
+    20,
+    140
+   ]
   }
  }
 ]

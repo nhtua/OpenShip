@@ -27,7 +27,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"List the saved files in this conversation\", \"summary\": \"One workspace listing step over the real store.\", \"constraints\": [], \"steps\": [{\"id\": \"listing\", \"title\": \"List the saved files\", \"capability\": \"workspace_list_files\"}]}}"
+    "{\"plan\": {\"goal\": \"List the saved files in this conversation\", \"summary\": \"One workspace listing step over the real store.\", \"constraints\": [], \"steps\": [{\"id\": \"listing\", \"title\": \"List the saved files\", \"capability\": \"workspace_list_files\", \"output_aliases\": [\"workspace-list.json\"], \"reviewed_checks\": [{\"criterion_id\": \"workspace-list-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"workspace_id\", \"items\"], \"output_alias\": \"workspace-list.json\"}]}]}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -83,7 +83,7 @@
   },
   "answer": {
    "parts": [
-    "The conversation already listed its saved files."
+    "The conversation already listed its saved files.\nBasis: conversational"
    ],
    "finish_reason": "stop",
    "usage": [

@@ -1130,7 +1130,15 @@ def test_unchecked_operation_output_is_never_a_verified_output(monkeypatch, tmp_
     assert str(lane["published_id"]) in exposed
 
 
-def _observation_lane(monkeypatch, tmp_path, *, tampered=False, skipped=False, foreign=False):
+def _observation_lane(
+    monkeypatch,
+    tmp_path,
+    *,
+    tampered=False,
+    skipped=False,
+    foreign=False,
+    capability_id="workspace_list_files",
+):
     """Seed one v6 lane whose step published NO rows and left its payload on the operation.
 
     The observation-only shape the maintained verifier door resolves: the
@@ -1222,6 +1230,16 @@ def _observation_lane(monkeypatch, tmp_path, *, tampered=False, skipped=False, f
         store.publish_file(staged, f"{upload_id}/content")
         db.flush()
 
+        from src.openship.capabilities.catalog import list_capability_manifests
+
+        obs_manifest = next(
+            item for item in list_capability_manifests() if item.id == capability_id
+        )
+        obs_ref = CapabilityRef(
+            id=obs_manifest.id,
+            version=obs_manifest.version,
+            manifest_digest=obs_manifest.manifest_digest,
+        )
         task_id = uuid.uuid5(session.id, "task:" + str(run.id))
         plan = TaskPlanV2(
             schema_version=2,
@@ -1234,7 +1252,7 @@ def _observation_lane(monkeypatch, tmp_path, *, tampered=False, skipped=False, f
                 TaskStepV2(
                     id="observe",
                     title="Observe the mean",
-                    capability=_python_ref(),
+                    capability=obs_ref,
                     output_aliases=("observation",),
                     input_bindings=(
                         PlannedInput(
@@ -1306,9 +1324,9 @@ def _observation_lane(monkeypatch, tmp_path, *, tampered=False, skipped=False, f
             conversation_id=conversation.id,
             principal_id=user.id,
             logical_call_id="model:0:call:0",
-            capability_id="python_execute",
-            capability_version="1.0.0",
-            manifest_digest="b" * 64,
+            capability_id=obs_ref.id,
+            capability_version=obs_ref.version,
+            manifest_digest=obs_ref.manifest_digest,
             arguments_json='{"source": "pass"}',
             arguments_digest="a" * 64,
             request_digest=uuid.uuid4().hex + "0" * 32,
@@ -1418,4 +1436,36 @@ def test_foreign_run_operation_observation_resolves_nothing(monkeypatch, tmp_pat
     assert report.status == "needs_input"
     (outcome,) = report.outcomes
     assert outcome.status == "needs_input"
+
+
+def test_artifact_publishing_capability_cannot_verify_via_committed_observation(
+    monkeypatch, tmp_path
+):
+    """An artifact-publishing operation with zero artifacts cannot pass via result_json."""
+    from src.openship.runs.tasks.v6_verification import verify_step_v6
+
+    lane = _observation_lane(monkeypatch, tmp_path, capability_id="python_execute")
+    with TestSessionLocal() as db:
+        report = verify_step_v6(
+            db, claim=lane["claim"], task_id=lane["task_id"], step_id="observe"
+        )
+    assert report.status == "needs_input"
+    (outcome,) = report.outcomes
+    assert outcome.status == "needs_input"
+    assert outcome.evidence_refs == ()
     
+
+def test_non_string_check_kind_is_an_invalid_response_not_a_type_error():
+    from src.openship.runs.tasks.inference import _rebuild_criterion
+
+    with pytest.raises(ProviderError) as refused:
+        _rebuild_criterion(
+            {"kind": ["numeric_value"]},
+            {},
+            "s",
+            (),
+            request_binding=None,
+            capability=None,
+            input_selectors=(),
+        )
+    assert refused.value.code == "invalid_response"

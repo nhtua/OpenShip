@@ -441,8 +441,10 @@ def test_public_reply_dedupes_and_manual_tool_result_is_imported():
         )
         assert [entry.message.content for entry in delta] == [
             "Done.",
+            "planning",
             json.dumps({"operation_id": str(operation.id), "result": "ok"}),
         ]
-        assert delta[1].provenance.operation_id == operation.id
+        assert delta[1].message.tool_calls is not None
+        assert delta[2].provenance.operation_id == operation.id
     finally:
         db.close()

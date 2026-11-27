@@ -343,3 +343,478 @@ def test_evidence_only_assessment_never_claims_executable_work():
     assert fallback.classification == "blocked"
     assert fallback.recommended_recovery_action is None
     assert fallback.failure == "uncertain"
+
+
+def test_report_evidence_ref_requires_sha256():
+    """A report citation without a stored digest is rejected just like an artifact."""
+
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        EvidenceRef(kind="report", id=uuid4())
+
+
+def test_resolve_catalog_pointers_refuses_foreign_selected_and_conversation_artifacts(tmp_path):
+    """Foreign selected or conversation artifacts are refused even if ready and digest-matching."""
+
+    from src.openship.artifacts.models import Artifact
+    from src.openship.auth.models import User
+    from src.openship.chat.models import Conversation, Message
+    from src.openship.runs.models import Run
+    from src.openship.runs.sessions.evidence import resolve_catalog_pointers
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.runs.tasks.contracts import ConversationArtifact
+    from src.openship.workspace.models import Project
+    from tests.conftest import TestSessionLocal
+
+    body = b"foreign-bytes"
+    sha = hashlib.sha256(body).hexdigest()
+    foreign_art_id = uuid4()
+
+    with TestSessionLocal() as db:
+        suffix = uuid4().hex[:8]
+        user = User(username=f"ev_{suffix}", email=f"ev_{suffix}@test", password_hash="x")
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name=suffix)
+        db.add(project)
+        db.flush()
+        conv_a = Conversation(user_id=user.id, project_id=project.id, title="a")
+        conv_b = Conversation(user_id=user.id, project_id=project.id, title="b")
+        db.add_all([conv_a, conv_b])
+        db.flush()
+        sess = ConversationSession(
+            id=uuid4(),
+            conversation_id=conv_a.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=2,
+            status="idle",
+            input_frontier=0,
+        )
+        db.add(sess)
+        db.flush()
+        run = Run(
+            conversation_id=conv_a.id,
+            project_id=project.id,
+            session_id=sess.id,
+            graph_thread_id=str(sess.id),
+            status="running",
+            kind="chat",
+            graph_version=6,
+            fence=1,
+            attempt=1,
+            execution_configuration="{}",
+        )
+        db.add(run)
+        db.flush()
+        msg = Message(
+            conversation_id=conv_a.id,
+            run_id=run.id,
+            role="user",
+            content="inspect",
+        )
+        db.add(msg)
+        foreign_art = Artifact(
+            id=foreign_art_id,
+            conversation_id=conv_b.id,
+            project_id=project.id,
+            kind="upload",
+            media_type="text/plain",
+            display_name="secret.txt",
+            size_bytes=len(body),
+            sha256=sha,
+            relative_storage_key=f"{foreign_art_id}/content",
+            status="ready",
+            source="upload",
+        )
+        db.add(foreign_art)
+        db.commit()
+
+        from src.openship.capabilities.contracts import ArtifactRef as CapArtifactRef
+
+        base_exec = _snapshot(original_intent="inspect")
+        selected_exec = base_exec.model_copy(
+            update={
+                "selected_artifacts": (
+                    CapArtifactRef(
+                        id=foreign_art_id,
+                        sha256=sha,
+                        size_bytes=len(body),
+                        media_type="text/plain",
+                    ),
+                )
+            }
+        )
+        with pytest.raises(EvidenceReferenceError, match="admitted_artifact_unreadable"):
+            resolve_catalog_pointers(
+                db, session_id=sess.id, run_id=run.id, execution=selected_exec
+            )
+
+        conv_exec = base_exec.model_copy(
+            update={
+                "conversation_artifacts": (
+                    ConversationArtifact(
+                        id=foreign_art_id,
+                        name="secret.txt",
+                        media_type="text/plain",
+                        size_bytes=len(body),
+                        sha256=sha,
+                    ),
+                )
+            }
+        )
+        with pytest.raises(EvidenceReferenceError, match="conversation_artifact_unreadable"):
+            resolve_catalog_pointers(
+                db, session_id=sess.id, run_id=run.id, execution=conv_exec
+            )
+
+
+def test_released_zero_sha_diagnostics_and_foreign_evidence_are_blocked():
+    """Released/staging zero-sha diagnostics stay out of result_refs; foreign rows refuse."""
+
+    from src.openship.artifacts.models import Artifact
+    from src.openship.auth.models import User
+    from src.openship.capabilities.catalog import list_capability_manifests
+    from src.openship.chat.models import Conversation, Message
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.models import Run
+    from src.openship.runs.sessions.evidence import (
+        build_stage_catalog,
+        resolve_catalog_pointers,
+        resolve_inspected_projection,
+    )
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.runs.tasks.models import TaskRecord, TaskStepAttempt
+    from src.openship.workspace.models import Project
+    from tests.conftest import TestSessionLocal
+
+    py_manifest = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    zero_sha = "0" * 64
+    empty_digest = hashlib.sha256(b"{}").hexdigest()
+
+    with TestSessionLocal() as db:
+        suffix = uuid4().hex[:8]
+        user = User(username=f"ev2_{suffix}", email=f"ev2_{suffix}@test", password_hash="x")
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name=suffix)
+        db.add(project)
+        db.flush()
+        conv_a = Conversation(user_id=user.id, project_id=project.id, title="a")
+        conv_b = Conversation(user_id=user.id, project_id=project.id, title="b")
+        db.add_all([conv_a, conv_b])
+        db.flush()
+        sess = ConversationSession(
+            id=uuid4(),
+            conversation_id=conv_a.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=2,
+            status="idle",
+            input_frontier=0,
+        )
+        db.add(sess)
+        db.flush()
+        run_a = Run(
+            conversation_id=conv_a.id,
+            project_id=project.id,
+            session_id=sess.id,
+            graph_thread_id=str(sess.id),
+            status="running",
+            kind="chat",
+            graph_version=6,
+            fence=1,
+            attempt=1,
+            execution_configuration="{}",
+        )
+        db.add(run_a)
+        db.flush()
+        db.add(
+            Message(
+                conversation_id=conv_a.id,
+                run_id=run_a.id,
+                role="user",
+                content="inspect",
+            )
+        )
+        task = TaskRecord(
+            run_id=run_a.id,
+            project_id=project.id,
+            conversation_id=conv_a.id,
+            initiator_id=user.id,
+            graph_version=6,
+            status="running",
+        )
+        db.add(task)
+        db.flush()
+
+        # 1. Released diagnostic reservation (status="deleted", sha256="0"*64)
+        #    and staging TaskStepAttempt diagnostic must never leak into result_refs.
+        op_released = ToolOperation(
+            id=uuid4(),
+            project_id=project.id,
+            conversation_id=conv_a.id,
+            run_id=run_a.id,
+            principal_id=user.id,
+            logical_call_id="model:0:call:0",
+            capability_id="python_execute",
+            capability_version=py_manifest.version,
+            manifest_digest=py_manifest.manifest_digest,
+            arguments_json="{}",
+            arguments_digest=empty_digest,
+            request_digest=empty_digest,
+            configuration_revision="1",
+            execution_bundle_digest=empty_digest,
+            status="failed",
+            error_code="python_exception",
+            output_artifact_ids="[]",
+        )
+        op_staging = ToolOperation(
+            id=uuid4(),
+            project_id=project.id,
+            conversation_id=conv_a.id,
+            run_id=run_a.id,
+            principal_id=user.id,
+            logical_call_id="model:0:call:1",
+            capability_id="python_execute",
+            capability_version=py_manifest.version,
+            manifest_digest=py_manifest.manifest_digest,
+            arguments_json="{}",
+            arguments_digest=empty_digest,
+            request_digest=empty_digest,
+            configuration_revision="1",
+            execution_bundle_digest=empty_digest,
+            status="failed",
+            error_code="python_exception",
+            output_artifact_ids="[]",
+        )
+        db.add_all([op_released, op_staging])
+        db.flush()
+
+        released_diag = Artifact(
+            id=uuid4(),
+            conversation_id=conv_a.id,
+            project_id=project.id,
+            kind="cloud_observation",
+            media_type="application/json",
+            display_name=f"python-report-{op_released.id}.json",
+            size_bytes=0,
+            sha256=zero_sha,
+            relative_storage_key=f"{uuid4()}/content",
+            status="deleted",
+            source="tool",
+            request_key=str(uuid4()),
+            originating_run_id=run_a.id,
+            originating_operation_id=op_released.id,
+        )
+        staging_diag = Artifact(
+            id=uuid4(),
+            conversation_id=conv_a.id,
+            project_id=project.id,
+            kind="cloud_observation",
+            media_type="application/json",
+            display_name=f"python-report-{op_staging.id}.json",
+            size_bytes=12,
+            sha256=hashlib.sha256(b"uncommitted!").hexdigest(),
+            relative_storage_key=f"{uuid4()}/content",
+            status="staging",
+            source="tool",
+            request_key=str(uuid4()),
+            originating_run_id=run_a.id,
+            originating_operation_id=op_staging.id,
+        )
+        db.add_all([released_diag, staging_diag])
+        db.flush()
+
+        db.add_all(
+            [
+                TaskStepAttempt(
+                    task_id=task.id,
+                    run_id=run_a.id,
+                    plan_revision=1,
+                    step_id="step-released",
+                    ordinal=1,
+                    graph_version=6,
+                    status="failed",
+                    operation_id=op_released.id,
+                    diagnostic_artifact_id=released_diag.id,
+                    diagnostic_digest=zero_sha,
+                ),
+                TaskStepAttempt(
+                    task_id=task.id,
+                    run_id=run_a.id,
+                    plan_revision=1,
+                    step_id="step-staging",
+                    ordinal=1,
+                    graph_version=6,
+                    status="failed",
+                    operation_id=op_staging.id,
+                    diagnostic_artifact_id=staging_diag.id,
+                    diagnostic_digest=staging_diag.sha256,
+                ),
+            ]
+        )
+        db.commit()
+
+        base_exec = _snapshot(original_intent="inspect")
+        catalog = build_stage_catalog(
+            db, session_id=sess.id, run_id=run_a.id, execution=base_exec
+        )
+        assert catalog.result_refs == ()
+
+        # 2. Projection refuses foreign artifact/report/operation or drifted operation digest.
+        foreign_sha = hashlib.sha256(b"foreign-secret").hexdigest()
+        foreign_art = Artifact(
+            id=uuid4(),
+            conversation_id=conv_b.id,
+            project_id=project.id,
+            kind="upload",
+            media_type="text/plain",
+            display_name="foreign.txt",
+            size_bytes=14,
+            sha256=foreign_sha,
+            relative_storage_key=f"{uuid4()}/content",
+            status="ready",
+            source="upload",
+        )
+        db.add(foreign_art)
+        db.flush()
+
+        foreign_ref = EvidenceRef(
+            kind="artifact",
+            id=foreign_art.id,
+            sha256=foreign_sha,
+            availability="metadata",
+        )
+        forged_art_payload = {
+            "session_id": sess.id,
+            "run_id": run_a.id,
+            "admitted_message_ids": (),
+            "message_refs": (),
+            "artifact_refs": (foreign_ref,),
+            "result_refs": (),
+        }
+        forged_art_catalog = EvidenceCatalog(
+            **forged_art_payload, digest=_catalog_digest(forged_art_payload)
+        )
+        with pytest.raises(EvidenceReferenceError, match="inspected_evidence_drifted"):
+            resolve_inspected_projection(db, forged_art_catalog)
+
+        foreign_op = ToolOperation(
+            id=uuid4(),
+            project_id=project.id,
+            conversation_id=conv_b.id,
+            run_id=run_a.id,
+            principal_id=user.id,
+            logical_call_id="model:foreign:call:0",
+            capability_id="python_execute",
+            capability_version=py_manifest.version,
+            manifest_digest=py_manifest.manifest_digest,
+            arguments_json="{}",
+            arguments_digest=empty_digest,
+            request_digest=empty_digest,
+            configuration_revision="1",
+            execution_bundle_digest=empty_digest,
+            status="succeeded",
+            result_json='{"secret":true}',
+            result_digest=hashlib.sha256(b'{"secret":true}').hexdigest(),
+            output_artifact_ids="[]",
+        )
+        db.add(foreign_op)
+        db.flush()
+        forged_op_payload = {
+            "session_id": sess.id,
+            "run_id": run_a.id,
+            "admitted_message_ids": (),
+            "message_refs": (),
+            "artifact_refs": (),
+            "result_refs": (
+                EvidenceRef(
+                    kind="operation",
+                    id=foreign_op.id,
+                    sha256=foreign_op.result_digest,
+                    operation_id=foreign_op.id,
+                    availability="metadata",
+                ),
+            ),
+        }
+        forged_op_catalog = EvidenceCatalog(
+            **forged_op_payload, digest=_catalog_digest(forged_op_payload)
+        )
+        with pytest.raises(EvidenceReferenceError, match="inspected_evidence_drifted"):
+            resolve_inspected_projection(db, forged_op_catalog)
+
+        # 3. Foreign diagnostic attempt artifact is refused in resolve_catalog_pointers.
+        op_foreign_diag = ToolOperation(
+            id=uuid4(),
+            project_id=project.id,
+            conversation_id=conv_a.id,
+            run_id=run_a.id,
+            principal_id=user.id,
+            logical_call_id="model:0:call:2",
+            capability_id="python_execute",
+            capability_version=py_manifest.version,
+            manifest_digest=py_manifest.manifest_digest,
+            arguments_json="{}",
+            arguments_digest=empty_digest,
+            request_digest=empty_digest,
+            configuration_revision="1",
+            execution_bundle_digest=empty_digest,
+            status="failed",
+            error_code="python_exception",
+            output_artifact_ids="[]",
+        )
+        db.add(op_foreign_diag)
+        db.flush()
+        foreign_attempt = TaskStepAttempt(
+            task_id=task.id,
+            run_id=run_a.id,
+            plan_revision=1,
+            step_id="step-foreign-diag",
+            ordinal=1,
+            graph_version=6,
+            status="failed",
+            operation_id=op_foreign_diag.id,
+            diagnostic_artifact_id=foreign_art.id,
+            diagnostic_digest=foreign_sha,
+        )
+        db.add(foreign_attempt)
+        db.flush()
+        with pytest.raises(EvidenceReferenceError, match="diagnostic_artifact_unreadable"):
+            resolve_catalog_pointers(
+                db, session_id=sess.id, run_id=run_a.id, execution=base_exec
+            )
+        db.rollback()
+
+        # 4. Foreign output artifact on a succeeded ToolOperation is refused.
+        op_foreign_out = ToolOperation(
+            id=uuid4(),
+            project_id=project.id,
+            conversation_id=conv_a.id,
+            run_id=run_a.id,
+            principal_id=user.id,
+            logical_call_id="model:0:call:3",
+            capability_id="python_execute",
+            capability_version=py_manifest.version,
+            manifest_digest=py_manifest.manifest_digest,
+            arguments_json="{}",
+            arguments_digest=empty_digest,
+            request_digest=empty_digest,
+            configuration_revision="1",
+            execution_bundle_digest=empty_digest,
+            status="succeeded",
+            result_json='{"ok":true}',
+            result_digest=hashlib.sha256(b'{"ok":true}').hexdigest(),
+            output_artifact_ids=f'["{foreign_art.id}"]',
+        )
+        db.add(op_foreign_out)
+        db.flush()
+        with pytest.raises(EvidenceReferenceError, match="committed_result_unreadable"):
+            resolve_catalog_pointers(
+                db, session_id=sess.id, run_id=run_a.id, execution=base_exec
+            )

@@ -39,10 +39,10 @@
   },
   {
     "expects": {
-      "tool_choice": "none"
+      "tool_choice": "auto"
     },
     "answer": {
-      "text": "the ceiling admits no tool call for this leg"
+      "text": "no tool call emitted for this leg"
     }
   }
 ]

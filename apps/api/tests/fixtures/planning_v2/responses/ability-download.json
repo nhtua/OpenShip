@@ -27,7 +27,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"Compute the mean wage and write answer.json under key mean\", \"summary\": \"One download step publishes the answer file.\", \"constraints\": [], \"steps\": [{\"id\": \"fetched\", \"title\": \"Fetch the answer file\", \"capability\": \"download_file\", \"input_names\": [\"wages.csv\"], \"output_aliases\": [\"answer.json\"], \"reviewed_checks\": [{\"criterion_id\": \"mean-wage\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"wages.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"mean\", \"json_path\": [\"mean\"], \"output_alias\": \"answer.json\"}]}]}}"
+    "{\"plan\": {\"goal\": \"Download the answer JSON file\", \"summary\": \"One download step publishes the answer file and verifies its JSON shape.\", \"constraints\": [], \"steps\": [{\"id\": \"fetched\", \"title\": \"Fetch the answer file\", \"capability\": \"download_file\", \"output_aliases\": [\"answer.json\"], \"reviewed_checks\": [{\"criterion_id\": \"download-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"mean\"], \"output_alias\": \"answer.json\"}]}]}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -83,7 +83,7 @@
   },
   "answer": {
    "parts": [
-    "The downloaded answer file is already in this conversation."
+    "The downloaded answer file is already in this conversation.\nBasis: conversational"
    ],
    "finish_reason": "stop",
    "usage": [

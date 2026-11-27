@@ -124,7 +124,14 @@ def test_worker_persists_no_per_run_thread_for_a_v6_run(
 
 def test_worker_runtime_offers_only_the_graph_stages():
     factory = inspect.getsource(Worker._v6_runtime_factory)
-    for stage in ("def interpret(", "def answer(", "def publish("):
+    for stage in (
+        "interpret = ",
+        "draft_plan = ",
+        "step_turn = ",
+        "answer = ",
+        "def publish(",
+        "def dispatch(",
+    ):
         assert stage in factory
     for bridge in ("def task_turn(", "def invoke_task_lifecycle("):
         assert bridge not in factory

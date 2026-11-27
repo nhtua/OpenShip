@@ -34,24 +34,64 @@ def get_owned_conversation_scope(
     conversation_id: uuid.UUID,
     for_update: bool = False,
 ) -> tuple[Conversation, Project]:
-    """Load an owned conversation and project, locking them in that order."""
-    conversation_query = db.query(Conversation).filter(
-        Conversation.id == conversation_id,
-        Conversation.user_id == owner_id,
-    )
+    """Load an owned conversation and project, locking Project before Conversation."""
     if for_update:
-        conversation_query = conversation_query.with_for_update().populate_existing()
-    conversation = conversation_query.first()
+        project_id = (
+            db.query(Conversation.project_id)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == owner_id,
+            )
+            .scalar()
+        )
+        if project_id is None:
+            raise ConversationLifecycleError("conversation_not_found")
+        project = (
+            db.query(Project)
+            .filter(
+                Project.id == project_id,
+                Project.owner_user_id == owner_id,
+            )
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if project is None:
+            raise ConversationLifecycleError("conversation_not_found")
+        conversation = (
+            db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == owner_id,
+                Conversation.project_id == project.id,
+            )
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if conversation is None:
+            raise ConversationLifecycleError("conversation_not_found")
+        return conversation, project
+
+    conversation = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.user_id == owner_id,
+        )
+        .first()
+    )
     if conversation is None:
         raise ConversationLifecycleError("conversation_not_found")
 
-    project_query = db.query(Project).filter(
-        Project.id == conversation.project_id,
-        Project.owner_user_id == owner_id,
+    project = (
+        db.query(Project)
+        .filter(
+            Project.id == conversation.project_id,
+            Project.owner_user_id == owner_id,
+        )
+        .first()
     )
-    if for_update:
-        project_query = project_query.with_for_update().populate_existing()
-    project = project_query.first()
     if project is None:
         raise ConversationLifecycleError("conversation_not_found")
     return conversation, project

@@ -1494,7 +1494,9 @@ revalidation stay intact; no artifact byte is read while any session is open.
   matrix - 8 plan-selection params, 8 gateway-dispatch params, the citability
   node, 8 declared-result-kind params, the unadmitted and operator plan-time
   refusals, the no-direct-handler witness, and the 7 operator/manual door nodes.
-  No maintained node ID was rewritten or retired by Task 4.
+  No maintained node ID was retired by Task 4; Slice 4B-1 updated two existing
+  nodes at the run-budget / client-stage boundary (`rewrite-current`), recorded
+  under Slice 4B-1 below.
 - `tests/fixtures/planning_v2/native_journey.py` (fixture extension, owner Task 4):
   adds the manual tool door (`manual_tool_run`, `drain_tool_runs`), the
   maintained session import door under a live claim (`pending_imports`,
@@ -1541,7 +1543,7 @@ revalidation stay intact; no artifact byte is read while any session is open.
   Task 4 fix 1): the draft_plan scripts now carry reviewed numeric criteria over
   the EXISTING committed result shapes (`returned_count`, `size_bytes`); no
   handler field was added.
-- `tests/test_v6_native_abilities.py` (40 nodes): six capabilities earn
+- `tests/test_v6_native_abilities.py` (42 nodes): six capabilities earn
   evidence-backed passing witnesses (published artifact bytes or the operation's
   committed observation payload, expectation recomputed from stored CSV bytes);
   `workspace_list_files` and `aws_read_catalog` keep honest abstentions at the
@@ -1559,3 +1561,161 @@ revalidation stay intact; no artifact byte is read while any session is open.
   with a new positive read node. `test_v6_native_plan_verification.py` adds the
   observation-door lanes (resolve-under-operation-identity, tampered, skipped,
   foreign-run - all fail closed).
+
+### Task 4 Slice 4B-1 (`SessionRuntime.run_stage` + `RunBudget` wiring)
+
+- `tests/test_v6_native_abilities.py::test_all_v6_stages_enforce_run_budget_and_post_prompt_context_limits`
+  (new, owner Task 4 Slice 4B-1): exercises all 4 real nodes (`interpret`,
+  `draft_plan`, `task_step`, `answer`) for post-prompt `context_limit_exceeded`
+  with zero provider calls, real `Worker._v6_runtime_factory` + `RunBudget`
+  (`model_turn_ordinal` 0/1/2/3, `logical_call_id == "model:2:call:0"`, `step_turn`
+  replay, `step_turn` `ProviderAttempt.outcome == "succeeded"` after `answer`,
+  pre-commit refusal on invalid `answer` basis, pre-provider `RunBudget` release
+  without consuming `steps`, and `ProviderError("cancelled")` surviving
+  `run.fence` advance).
+- `tests/test_v6_native_followups.py::test_default_episode_ceiling_refuses_next_dispatch_at_the_door`
+  (`rewrite-current`, owner Task 4 Slice 4B-1): `max_attempts` narrowed profile
+  `3 -> 5` now that `RunBudget` counts `interpret` + `draft_plan` alongside the
+  3 step turns; retained safety claim: step 4 is still refused pre-provider with
+  3 operations, `consumed_json["steps"] == 3`, `reserved_json["steps"] == 0`,
+  and `allowance.active_started_at is None`.
+- `tests/test_v6_native_worker.py::test_worker_runtime_offers_only_the_graph_stages`
+  (`rewrite-current`, owner Task 4 Slice 4B-1): updated for the `model_turn`
+  helper and asserts `"interpret = "`, `"draft_plan = "`, `"step_turn = "`,
+  `"answer = "`, `"def publish("`, and `"def dispatch("`.
+
+### Task 4 Slice 4B-2 (D8: full normalized tool-exchange continuity, frontier separation, expanded `EvidenceCatalog`)
+
+- `tests/test_session_history.py::test_public_reply_dedupes_and_manual_tool_result_is_imported`
+  (`rewrite-current`, owner Task 4 Slice 4B-2): `read_session_delta` now retains
+  paired assistant `tool_calls` + `tool` exchanges while continuing to dedupe
+  transcript copies of public replies and suppress only unpaired dangling
+  assistant `tool_calls`; retained safety assertions: public reply dedupes once
+  preferring `Message` and `tool_result` carries `provenance.operation_id`.
+- `tests/test_v6_native_followups.py::test_answer_instruction_alone_crosses_the_context_door`
+  (`rewrite-current`, owner Task 4 Slice 4B-2): `max_context_bytes` calibrated
+  `1_800 -> 4_200` so Turn 2's full normalized tool-exchange history + expanded
+  `EvidenceCatalog` (including the prior-run `operation` ref) fit under
+  `interpret` and `answer`'s base door while `answer`'s assembled instruction
+  + projected excerpts still cross; all safety assertions retained unchanged.
+- `tests/test_v6_native_abilities.py::test_capability_result_publishes_evidence_token_and_is_citable`
+  (`rewrite-current`, owner Task 4 Slice 4B-2): widened from the 5
+  artifact-publishing capabilities to all 8 `MODEL_SELECTABLE` capabilities
+  (asserting `artifact:<id>:<sha256>` for the 5 publishers and
+  `operation:<id>:<result_digest>` for the 3 observation-only capabilities).
+- `tests/test_v6_native_history.py::test_read_session_delta_preserves_paired_tool_exchange_and_strips_continuation`
+  and `::test_task_step_and_dispatch_persist_paired_tool_exchange_entries`
+  (new, owner Task 4 Slice 4B-2): verify paired origin-qualified assistant
+  `tool_calls` + `tool` persistence in `RunTranscriptRecord`, `SessionEntry`,
+  and `ConversationGraphState.entries`, `continuation=None` stripping, and
+  unpaired dangling `tool_calls` suppression.
+- `tests/test_v6_native_context.py::test_multiturn_tool_history_retains_all_entries_past_inbox_sequence_and_excludes_later_queued`
+  (new, owner Task 4 Slice 4B-2): verifies separation of `ConversationSession.input_frontier`
+  (inbox sequence) from `ExecutionConfigV6.input_frontier` / `SessionEntry.sequence`,
+  retaining all committed multi-turn tool-exchange entries past inbox turn count
+  while excluding later-queued messages.
+- `tests/test_v6_native_abilities.py::test_evidence_catalog_retains_prior_ops_reports_and_missing_without_16_cap`
+  (new, owner Task 4 Slice 4B-2): verifies removal of the 16-artifact cap,
+  prior-run observation-only `operation` projection and `[inspected]` stamping,
+  failed-op diagnostic `report` refs, and `[missing]` ref rendering/refusal.
+
+### Task 4 Slice 4C (Task graph migration, v6 profile selection, owner release, manual outcome visibility)
+
+- `tests/test_v6_native_connected.py::test_copilot_plan_stop_parks_with_no_attempt_or_operation`
+  (`rewrite-current`, owner Task 4 Slice 4C, lines 1516-1518): updated `session.status`
+  assertion from `"active"` to `"idle"` and `session.owner_run_id is None` after
+  Slice 4C wired terminal `SessionOwner` release in `worker.py`; retained all
+  task/plan/attempt/operation/decision invariants unchanged.
+- `tests/test_v6_native_abilities.py::test_manual_outcome_joins_native_history_once_under_session_owner`
+  (`rewrite-current`, owner Task 4 Slice 4C): re-pinned `session.status -> "idle"` and
+  `(session.owner_run_id, session.owner_fence) -> (None, None)` after settlement,
+  and updated to drive production `Worker._import_v6_manual_outcomes` with no
+  manual `import_manual_outcome` pre-call — covering single-op `workspace_list_files`,
+  multi-op `sandbox_analysis` (`manual-outcome:{id}` and `manual-outcome:{id}:{op_id}`),
+  failed manual outcomes (`status == "failed"` with `result_json`), foreign outcome
+  exclusion, retry idempotence, and `StageContext` / captured request delivery.
+- `tests/test_v6_native_abilities.py::test_tool_disabled_chat_and_manual_import_cannot_race_native_writer`
+  (`rewrite-current`, owner Task 4 Slice 4C): re-pinned `(session.owner_run_id, session.owner_fence) -> (None, None)`
+  and `session.status -> "idle"` after `settle_live_writer` completes; live writer
+  race refusal invariants retained unchanged.
+- `tests/test_v6_native_abilities.py::test_python_execute_selects_admitted_v6_sandbox_profile`
+  (new, owner Task 4 Slice 4C): verifies v6 plan step `profile_id == "standard"`
+  propagates through `execution/admission.py`, `sandboxes/python_tool.py`, and
+  `execution/gateway.py` onto `ToolOperation.arguments_json["profile_id"]`.
+- `tests/test_v6_native_abilities.py::test_python_execute_refuses_unplanned_v6_profile_override`
+  (new, owner Task 4 Slice 4C): drives `ability-python-unadmitted` (model overrides
+  planned `"standard"` with `"devops-shell"`) and proves `execution/admission.py`
+  refuses the override with zero admitted `ToolOperation` rows.
+- `tests/test_v6_native_abilities.py::test_multistep_workspace_read_binds_and_feeds_python_step_with_tool_pairs`
+  (new, owner Task 4 Slice 4C): verifies `ability-read-then-python` without static
+  `input_names` on `compute` binds step 1's `workspace_read_file` artifact via
+  `_bind_workspace_inputs_for_step`, keeps paired `tool-call:` / `tool-result:`
+  `SessionEntry` rows, and delivers the paired `assistant` `tool_calls` and `tool`
+  result message in the `compute` step's captured model request.
+- `tests/test_v6_native_abilities.py::test_session_owner_releases_to_idle_after_end_and_failure`
+  (new, owner Task 4 Slice 4C): verifies `SessionOwner` release to `status == "idle"`
+  across terminal END, `request_cancel`, `reconcile_expired` (both undispatched
+  re-queue and `model_interrupted` failure branches), and worker `ProviderError`
+  failure, plus `_park_v6_interrupt` releasing the owner token with
+  `session.status == "waiting"`.
+- `tests/test_v6_native_abilities.py::test_manual_tool_refuses_restore_blocked_or_waiting_session`
+  (new, owner Task 4 Slice 4C): verifies manual tool admission refuses `waiting`,
+  `blocked`, and `archived` sessions until session restore returns a writable
+  disposition.
+- `tests/test_v6_native_plan.py::test_work_charge_replays_and_exhaustion_refuses`
+  (`rewrite-current`, owner Task 4 Slice 4C): updated assertions after
+  `execution.py` wired `settle_dispatch_reservations` into prose-only
+  `not_ready` stops (Fix #5), so `TaskWorkReservation` is cleared (`{}`) and
+  moved into `TaskAllowanceRecord.consumed_json` on prose-only stops;
+  `budget_exceeded` exhaustion refusal invariant retained unchanged.
+- `tests/integration/test_v6_native_durable_g0_postgres.py::test_guarded_postgres_saver_drives_the_native_g0_journey`
+  (`rewrite-current`, owner Task 4 Slice 4C): asserted `session_row` is
+  released to `("idle", None, None)` after Turn 2 settled and constructed the
+  forged-fence `SessionOwner` probe from `last_run.id` / `last_run.fence + 1`;
+  guarded ownership refusal and zero-write invariants retained unchanged.
+
+### Task 4 cumulative lane convergence (2026-11-26)
+
+- `tests/test_session_bootstrap_retention.py::test_import_once_only_at_idle_legacy_boundary`
+  (`rewrite-current`, owner Task 4, lines 527-537): re-pinned `read_session_delta`
+  sequences `[0, 1, 2, 4]` -> `[0, 1, 2, 3, 4]` and role sequence
+  `[("message", "user"), ("message", "user"), ("message", "assistant"), ("transcript", "tool")]`
+  -> `[("message", "user"), ("message", "user"), ("message", "assistant"), ("transcript", "assistant"), ("transcript", "tool")]`
+  because D8 (`apps/api/src/openship/runs/sessions/history.py::read_session_delta`)
+  now retains paired assistant `tool_calls` transcript records instead of dropping
+  every assistant tool-call entry; all ledger counts (`entries == 5`, `markers == 1`),
+  provenance list, and `imported_stable_ids` assertions remain unchanged.
+- `tests/test_conversation_graph.py::test_committed_decision_resumes_only_its_wait_interrupt`
+  (`rewrite-current`, owner Task 4, lines 441-466): switched `runtime_factory=_runtime_factory(clients)`
+  (`session_factory=None`) -> `runtime_factory=_durable_runtime_factory(clients, content="waiting")`
+  (backed by `TestSessionLocal` over a durable `ConversationSession`/`Run`) because
+  `SessionRuntime.run_stage` requires a real `session_factory` to check committed
+  stage replay and mark uncommitted generation dispositions, and added the
+  required `Basis: conversational` declaration to the scripted reply; wait/resume
+  and assistant entry assertions remain unchanged.
+- `tests/test_planning_v2_integration_journeys.py::test_discuss_clarify_in_fifo_order_then_confirm_exact_plan`
+  (`rewrite-current`, owner Task 4, lines 238-261): switched `runtime_factory=_runtime_factory(clients)`
+  -> `runtime_factory=_durable_runtime_factory(clients, content="confirm the plan?")`
+  and added `Basis: conversational` to the scripted reply for the same
+  `SessionRuntime.run_stage` durable `session_factory` and answer-basis contract;
+  FIFO admission refusal, typed-`"yes"` non-authorization, and exact `request_id`
+  resume assertions remain unchanged.
+- `tests/test_planning_v2_journeys.py::test_default_ceilings_are_reported_honestly`
+  and `tests/fixtures/planning_v2/responses/refusal-loop-ceiling.json`
+  (`rewrite-current`, owner Task 4, line 1482 / response 3): re-pinned leg 3 (`step_out2`)
+  `tool_choice` expectation `'none'` -> `'auto'` because the failing request is
+  `src/openship/runs/task_graph.py::step` (attempt 3 of 5 in the run, attempt 2 of 3
+  in the repair cycle), and under Task 4 Slice 4B-1 (`src/openship/runs/budget.py`),
+  `RunBudget` for `graph_version == 6` spans `episode_limits.max_generation_attempts`
+  (`5` here) with `tool_calls_allowed=True` since each gateway-dispatched step needs
+  no follow-up model turn in the same `run_model_turn` (already verified by
+  `tests/test_v6_native_followups.py::test_default_episode_ceiling_refuses_next_dispatch_at_the_door`);
+  the `invalid_request` refusal on prose re-dispatch, 1 wire command, 2 attempt rows,
+  settled ledger tallies, and `cycle_attempt_limit` on ordinal 4 remain unchanged.
+- Cross-module shard catalog isolation (`tests/test_v6_native_plan.py::test_work_charge_replays_and_exhaustion_refuses`):
+  fixed leaky `install_runtime_catalog(...)` calls in `tests/test_task_allowances_v6.py`,
+  `tests/test_v6_checkpoint_b_qualification.py`, `tests/test_task8_end_to_end.py`,
+  `tests/fixtures/planning_v2/journey.py`, and `tests/fixtures/planning_v2/native_journey.py`
+  to patch `src.openship.sandboxes.profiles._runtime_catalog` via `monkeypatch.setattr`
+  so teardown restores the prior mount instead of leaking a populated `ProfileCatalog`
+  into subsequent shard modules (`test_v6_native_plan.py::_snapshot()`).

@@ -59,10 +59,7 @@ from src.openship.runs.worker import Worker
 from src.openship.sandboxes import profiles as sandbox_profiles
 from src.openship.sandboxes import tool as sandbox_tool
 from src.openship.sandboxes.client import OpenSandboxClient
-from src.openship.sandboxes.profiles import (
-    ProfileCatalog,
-    install_runtime_catalog,
-)
+from src.openship.sandboxes.profiles import ProfileCatalog
 from src.openship.workspace.models import Project
 from tests.integration.test_v6_composed_worker_postgres import (
     configure_profiles,
@@ -131,7 +128,9 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
     )
     monkeypatch.setattr(settings, "sandbox_profile_id", "standard")
     sandbox_catalog = _catalog(_all_profiles())
-    install_runtime_catalog(sandbox_catalog)
+    monkeypatch.setattr(
+        sandbox_profiles, "_runtime_catalog", sandbox_catalog
+    )
     pinned_catalog = sandbox_catalog
 
     def read_mount(_path: object) -> ProfileCatalog:
@@ -651,7 +650,9 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
     )
     monkeypatch.setattr(settings, "sandbox_profile_id", "standard")
     sandbox_catalog = _catalog(_all_profiles())
-    install_runtime_catalog(sandbox_catalog)
+    monkeypatch.setattr(
+        sandbox_profiles, "_runtime_catalog", sandbox_catalog
+    )
     pinned_catalog = sandbox_catalog
 
     def read_mount(_path: object) -> ProfileCatalog:

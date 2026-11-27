@@ -525,11 +525,14 @@ def test_import_once_only_at_idle_legacy_boundary():
         assert manifest["held_private"] == 0
 
         delta = read_session_delta(db, session_id=session.id, after_sequence=-1, through_sequence=4)
-        assert [entry.sequence for entry in delta] == [0, 1, 2, 4]
+        # D8 keeps a paired assistant tool-call record, so the retained
+        # transcript pair now reads as the assistant call and its result.
+        assert [entry.sequence for entry in delta] == [0, 1, 2, 3, 4]
         assert [(entry.provenance.kind, entry.message.role) for entry in delta] == [
             ("message", "user"),
             ("message", "user"),
             ("message", "assistant"),
+            ("transcript", "assistant"),
             ("transcript", "tool"),
         ]
 

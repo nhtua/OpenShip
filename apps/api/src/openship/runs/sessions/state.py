@@ -56,7 +56,7 @@ class ConversationState(FrozenModel):
     task_ids: tuple[UUID, ...] = ()
     artifact_refs: tuple[ArtifactRef, ...] = ()
     stage_keys: tuple[str, ...] = ()
-    input_frontier: int = Field(ge=0)
+    input_frontier: int = Field(ge=-1)
     cursor: ExecutionCursor | None = None
 
 

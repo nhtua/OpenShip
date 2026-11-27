@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Collection
 from typing import Literal
 from uuid import UUID
 
 from pydantic import Field
 
 from ...capabilities.contracts import FrozenModel
-from ...providers.contracts import ChatMessage, ModelRequest, RunModelConfig
+from ...providers.contracts import (
+    ChatMessage,
+    ModelRequest,
+    RunModelConfig,
+    declared_capabilities,
+)
 from ...providers.errors import ProviderError
 from ..sessions.evidence import EvidenceCatalog, build_stage_catalog
 from ..tasks.v6_contracts import ExecutionConfigV6
@@ -37,7 +43,7 @@ class StageContext(FrozenModel):
     evidence_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     model_binding: str = Field(min_length=1, max_length=255)
     entry_ids: tuple[UUID, ...] = ()
-    input_frontier: int = Field(ge=0)
+    input_frontier: int = Field(ge=-1)
 
 
 def _stage_input_digest(
@@ -78,6 +84,7 @@ def build_stage_context(
     runtime: SessionRuntime,
     purpose: StagePurpose,
     input_ref: str | None = None,
+    episode_run_ids: Collection[UUID] | None = None,
 ) -> StageContext:
     """Name the admitted snapshot one stage is shown, replay-safe.
 
@@ -94,6 +101,11 @@ def build_stage_context(
         session_id=state.session_id,
         run_id=runtime.run_id,
         execution=runtime.execution,
+    )
+    resolved_episode_run_ids = (
+        getattr(runtime, "episode_run_ids", ())
+        if episode_run_ids is None
+        else episode_run_ids
     )
     model_binding = json.dumps(runtime.model_binding, separators=(",", ":"))
     input_digest = _stage_input_digest(state, catalog, model_binding)
@@ -119,6 +131,8 @@ def build_stage_context(
             state,
             execution=runtime.execution,
             model_config=runtime.model_config,
+            active_run_id=runtime.run_id,
+            episode_run_ids=resolved_episode_run_ids,
         )
         if (
             replayed.catalog.digest != catalog.digest
@@ -142,6 +156,8 @@ def build_stage_context(
         state,
         execution=runtime.execution,
         model_config=runtime.model_config,
+        active_run_id=runtime.run_id,
+        episode_run_ids=resolved_episode_run_ids,
     )
     return StageContext(
         request=request,
@@ -154,12 +170,76 @@ def build_stage_context(
     )
 
 
+def _supports_raw_tool_history(model_config: RunModelConfig) -> bool:
+    """Return True iff every configured profile accepts OpenAI Chat Completions tool messages."""
+
+    profiles = [
+        profile
+        for profile in (
+            getattr(model_config, "primary", None),
+            *(getattr(model_config, "fallbacks", None) or ()),
+        )
+        if profile is not None
+    ]
+    for profile in profiles:
+        if not hasattr(profile, "adapter") and not hasattr(profile, "capabilities"):
+            continue
+        if getattr(profile, "adapter", None) != "openai":
+            return False
+        if getattr(profile, "api_version", "chat-completions") != "chat-completions":
+            return False
+        if getattr(profile, "capabilities", None) is None:
+            return False
+        if "tool_calls" not in declared_capabilities(profile):
+            return False
+    return True
+
+
+def _render_tool_calls_text(message: ChatMessage) -> str:
+    lines = [message.content] if message.content else []
+    for call in message.tool_calls or ():
+        args = json.dumps(call.arguments, sort_keys=True, separators=(",", ":"))
+        lines.append(f"[tool_call id={call.provider_call_id} name={call.name}] {args}")
+    return "\n".join(lines)
+
+
+def _render_tool_result_text(message: ChatMessage) -> str:
+    return f"[tool_result id={message.tool_call_id} name={message.name}] {message.content}"
+
+
+def _unique_call_id(
+    raw_id: str,
+    *,
+    run_id: UUID | None,
+    sequence: int,
+    call_idx: int,
+    seen: set[str],
+) -> str:
+    if raw_id not in seen:
+        seen.add(raw_id)
+        return raw_id
+    if run_id is not None:
+        run_scoped = f"run:{run_id}:{raw_id}"
+        if len(run_scoped) <= 128 and run_scoped not in seen:
+            seen.add(run_scoped)
+            return run_scoped
+    seq_scoped = f"seq:{sequence}:{call_idx}:{raw_id}"[:128]
+    if seq_scoped not in seen:
+        seen.add(seq_scoped)
+        return seq_scoped
+    digest = hashlib.sha256(f"{sequence}:{call_idx}:{raw_id}".encode()).hexdigest()[:16]
+    fallback = f"seq:{sequence}:{call_idx}:{digest}"[:128]
+    seen.add(fallback)
+    return fallback
+
+
 def build_session_context(
     state: ConversationState,
     *,
     execution: ExecutionConfigV6,
     model_config: RunModelConfig,
     active_run_id: UUID | None = None,
+    episode_run_ids: Collection[UUID] = (),
 ) -> ModelRequest:
     """Build an untrimmed request and reject overflow before provider dispatch.
 
@@ -172,22 +252,119 @@ def build_session_context(
     and the session.
     """
 
-    if active_run_id is None:
-        task_context = getattr(execution, "task_context", None)
-        active = getattr(task_context, "root_run_id", None)
-    else:
-        active = active_run_id
+    task_context = getattr(execution, "task_context", None)
+    root_run_id = getattr(task_context, "root_run_id", None)
+    active_ids = {
+        rid
+        for rid in (active_run_id, root_run_id, *episode_run_ids)
+        if rid is not None
+    }
     # A session that never admitted an input carries no frontier (-1): there
     # is no later-queued boundary to honor, so every committed entry is
     # history. Once a frontier exists, entries past it belong to a later
     # queued input - except the active episode's own material.
-    messages = tuple(
-        ChatMessage.model_validate(entry.message.model_dump(mode="python"))
+    candidates = [
+        entry
         for entry in sorted(state.entries, key=lambda item: (item.sequence, str(item.id)))
         if state.input_frontier < 0
         or entry.sequence <= state.input_frontier
-        or entry.provenance.run_id == active
-    )
+        or getattr(getattr(entry, "provenance", None), "run_id", None) in active_ids
+        or getattr(getattr(entry, "provenance", None), "kind", None) == "operation"
+    ]
+
+    paired_assistants: dict[int, tuple[int, ...]] = {}
+    paired_tools: set[int] = set()
+    for idx, entry in enumerate(candidates):
+        msg = entry.message
+        calls = getattr(msg, "tool_calls", None)
+        if getattr(msg, "role", None) != "assistant" or not calls:
+            continue
+        count = len(calls)
+        if idx + count >= len(candidates):
+            continue
+        entry_run_id = getattr(getattr(entry, "provenance", None), "run_id", None)
+        available_by_key: dict[tuple[str, str], list[int]] = {}
+        window_valid = True
+        for pos in range(idx + 1, idx + 1 + count):
+            t_entry = candidates[pos]
+            t_msg = t_entry.message
+            if (
+                pos in paired_tools
+                or getattr(t_msg, "role", None) != "tool"
+                or not getattr(t_msg, "tool_call_id", None)
+                or not getattr(t_msg, "name", None)
+                or getattr(getattr(t_entry, "provenance", None), "run_id", None) != entry_run_id
+            ):
+                window_valid = False
+                break
+            available_by_key.setdefault((t_msg.tool_call_id, t_msg.name), []).append(pos)
+        if not window_valid:
+            continue
+        claimed_positions: list[int] = []
+        for call in calls:
+            positions = available_by_key.get((call.provider_call_id, call.name))
+            if not positions:
+                claimed_positions = []
+                break
+            claimed_positions.append(positions.pop(0))
+        if len(claimed_positions) == count:
+            paired_assistants[idx] = tuple(claimed_positions)
+            paired_tools.update(claimed_positions)
+
+    raw_tools = _supports_raw_tool_history(model_config)
+    seen_call_ids: set[str] = set()
+    rewritten_tool_ids: dict[int, str] = {}
+    projected: list[ChatMessage] = []
+    for idx, entry in enumerate(candidates):
+        msg = entry.message
+        role = getattr(msg, "role", None)
+        if role == "assistant" and getattr(msg, "tool_calls", None):
+            if idx in paired_assistants:
+                if raw_tools:
+                    entry_run_id = getattr(getattr(entry, "provenance", None), "run_id", None)
+                    updated_calls = []
+                    for call_idx, (call, tool_pos) in enumerate(
+                        zip(msg.tool_calls, paired_assistants[idx], strict=True)
+                    ):
+                        effective_id = _unique_call_id(
+                            call.provider_call_id,
+                            run_id=entry_run_id,
+                            sequence=entry.sequence,
+                            call_idx=call_idx,
+                            seen=seen_call_ids,
+                        )
+                        rewritten_tool_ids[tool_pos] = effective_id
+                        updated_calls.append(
+                            call
+                            if effective_id == call.provider_call_id
+                            else call.model_copy(update={"provider_call_id": effective_id})
+                        )
+                    payload = msg.model_dump(mode="python", exclude={"continuation"})
+                    payload["tool_calls"] = tuple(updated_calls)
+                    projected.append(ChatMessage.model_validate(payload))
+                else:
+                    projected.append(
+                        ChatMessage(role="assistant", content=_render_tool_calls_text(msg))
+                    )
+            elif msg.content.strip():
+                projected.append(ChatMessage(role="assistant", content=msg.content))
+        elif role == "tool":
+            if idx in paired_tools and raw_tools:
+                payload = msg.model_dump(mode="python", exclude={"continuation"})
+                payload["tool_call_id"] = rewritten_tool_ids[idx]
+                projected.append(ChatMessage.model_validate(payload))
+            else:
+                projected.append(
+                    ChatMessage(role="assistant", content=_render_tool_result_text(msg))
+                )
+        else:
+            projected.append(
+                ChatMessage.model_validate(
+                    msg.model_dump(mode="python", exclude={"continuation"})
+                )
+            )
+
+    messages = tuple(projected)
     if not messages:
         raise ProviderError("invalid_request")
     request = ModelRequest(

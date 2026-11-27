@@ -55,9 +55,12 @@ class RunBudget:
                 max_generation_attempts=settings.agentic_max_generation_attempts,
             )
         if self._execution.graph_version == 6:
+            # The per-cycle repair allowance is the task ledger's; this budget
+            # spans the whole run, bounded by the episode's own attempts.
             return effective_loop_limits(
                 self._execution,
                 profile_limits=self._limits,
+                cycle_total_attempts=self._execution.episode_limits.max_generation_attempts,
             )
         return self._execution.loop_limits
 
@@ -201,7 +204,9 @@ class RunBudget:
             # A tool result needs another model request to become an answer.
             # Decide from durable reservations, including earlier retries,
             # before sending this attempt to the provider.
-            tool_calls_allowed = (
+            # A v6 step dispatches its call through the gateway and needs no
+            # follow-up model turn; its next stage is admitted on its own.
+            tool_calls_allowed = run.graph_version == 6 or (
                 model_turn_ordinal < loop.max_tool_calls
                 and model_turn_ordinal + 1 < loop.max_model_turns
                 and len(attempts) + 1 < attempt_limit

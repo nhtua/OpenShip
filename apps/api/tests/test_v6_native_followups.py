@@ -1053,7 +1053,7 @@ def test_answer_instruction_alone_crosses_the_context_door(
             db.query(SessionStageRecord).filter_by(session_id=session_id).count()
         )
 
-    journey.retune_profile_limits({"max_context_bytes": 1_800})
+    journey.retune_profile_limits({"max_context_bytes": 4_200})
     run_id = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
 
@@ -1100,11 +1100,11 @@ def test_default_episode_ceiling_refuses_next_dispatch_at_the_door(
     inside the admitted plan-step cap - and every step that runs verifies,
     so nothing here is a repair and no retry is involved. The profile
     declares the generation-attempt cap the episode admits, the way an
-    operator declares caps; the three steps that ran have charged exactly
+    operator declares caps; the stages that ran have charged exactly
     that many attempts to the maintained work ledger on the dispatch path.
-    The fourth step's model-turn charge - the same accounting door that
-    admits every dispatch, ``charge_dispatch_reservation`` over
-    ``reserve_task_work`` - refuses the NEXT charge BEFORE the provider
+    The cap is run-wide: interpretation, the plan draft and three step turns
+    spend all five generation attempts, so the run-scoped ``RunBudget`` every
+    stage now shares refuses the fourth step's turn BEFORE the provider
     call: the product stops itself, the run ends on its own budget blocker,
     the fourth step's scripted answer is never consumed and its tool call
     is never dispatched. The case never calls the accounting door itself.
@@ -1118,7 +1118,7 @@ def test_default_episode_ceiling_refuses_next_dispatch_at_the_door(
         "native-tool-charge",
         pinned=False,
         profile_limits={
-            "max_attempts": 3,
+            "max_attempts": 5,
             "max_output_tokens": 4_000,
             "run_timeout_seconds": 1_800,
         },
@@ -1129,13 +1129,17 @@ def test_default_episode_ceiling_refuses_next_dispatch_at_the_door(
     run_id = journey.submit_turn(TWO_PASS_REQUEST, artifact_ids=[uploaded])
     assert journey.drain() == [True]
 
+    from src.openship.runs.tasks.allowances import TaskAllowanceRecord
+
     with TestSessionLocal() as db:
         run = db.get(Run, UUID(run_id))
-        tasks = (
+        task_rows = (
             db.query(TaskRecord)
             .filter_by(conversation_id=UUID(journey.conversation_id))
-            .count()
+            .all()
         )
+        tasks = len(task_rows)
+        allowance = db.get(TaskAllowanceRecord, task_rows[0].id) if task_rows else None
         attempts = (
             db.query(TaskStepAttempt)
             .filter_by(run_id=UUID(run_id))
@@ -1148,10 +1152,19 @@ def test_default_episode_ceiling_refuses_next_dispatch_at_the_door(
         )
         execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
     assert tasks == 1, "the valid plan published: the stop is the dispatch charge"
+    assert allowance is not None and allowance.active_started_at is None, (
+        "refused step 4 never leaked an open active interval"
+    )
+    assert json.loads(allowance.consumed_json)["steps"] == 3, (
+        "refused step 4 released its pre-provider reservation without consuming a fourth step"
+    )
+    assert json.loads(allowance.reserved_json)["steps"] == 0, (
+        "refused step 4 left no reserved step"
+    )
     assert execution.episode_limits.max_plan_steps == 8, (
         "the four-step plan sits inside the admitted plan-step cap"
     )
-    assert execution.episode_limits.max_generation_attempts == 3, (
+    assert execution.episode_limits.max_generation_attempts == 5, (
         "the admitted episode allowance carries the cap the profile declared"
     )
     assert (

@@ -440,9 +440,10 @@ def test_wait_node_only_interrupts_precommitted_request():
 
 
 def test_committed_decision_resumes_only_its_wait_interrupt():
-    clients = FakeClients(["answer after decision"])
+    clients = FakeClients(["answer after decision\nBasis: conversational"])
     graph = build_conversation_graph(
-        InMemorySaver(), runtime_factory=_runtime_factory(clients)
+        InMemorySaver(),
+        runtime_factory=_durable_runtime_factory(clients, content="waiting"),
     )
     config = {"configurable": {"thread_id": str(uuid4())}}
     request_id = str(uuid4())
@@ -463,7 +464,7 @@ def test_committed_decision_resumes_only_its_wait_interrupt():
     )
 
     assert not resumed.get("__interrupt__")
-    assert resumed["assistant_response"] == "answer after decision"
+    assert resumed["assistant_response"] == "answer after decision\nBasis: conversational"
     assistant_entries = [
         entry for entry in resumed["entries"] if entry["message"]["role"] == "assistant"
     ]

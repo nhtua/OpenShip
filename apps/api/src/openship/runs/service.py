@@ -58,6 +58,7 @@ from ..providers.registry import load_profiles
 from ..resources.models import ConnectorBlocker
 from ..runs.models import ACTIVE_RUN_STATUSES, Run, RunJob
 from ..runs.sessions.eligibility import RUNTIME_GENERATION
+from ..runs.sessions.models import ConversationSession
 from ..sandboxes.profile_schema import catalog_digest
 from ..sandboxes.profiles import runtime_catalog
 from ..workspace.lifecycle import (
@@ -65,6 +66,7 @@ from ..workspace.lifecycle import (
     archive_http_error,
     assert_active_conversation,
 )
+from ..workspace.models import Project
 from .queue import fenced_update_run
 from .schemas import ResumeAnalysisRequest, ResumeChatPythonRequest
 from .tasks.contracts import ExecutionConfigV5, TaskContext, TaskLimits
@@ -1512,6 +1514,23 @@ def submit_tool_run(
             "Another run is already active on this conversation",
         )
 
+    # A session in a durable non-writable disposition takes no manual tool run
+    # even when no run of this conversation is active any more: the parked
+    # blocked/waiting session and the archived one stay refused. A live owner
+    # still holding a run is refused by the maintained active-run door above.
+    session = (
+        db.query(ConversationSession)
+        .filter(ConversationSession.conversation_id == conversation.id)
+        .order_by(ConversationSession.epoch.desc())
+        .first()
+    )
+    if session is not None and session.status in ("blocked", "waiting", "archived"):
+        raise _tool_command_error(
+            409,
+            "session_not_writable",
+            "This conversation's session is not accepting a manual tool run",
+        )
+
     from .inbox.models import ConversationInboxEntry
 
     if db.query(ConversationInboxEntry.id).filter(
@@ -1919,12 +1938,13 @@ def request_cancel(db: Session, user_id: uuid.UUID, run_id: str) -> Run:
             },
         )
 
-    identity = db.query(Run.conversation_id).filter(Run.id == rid).first()
+    identity = db.query(Run.conversation_id, Run.project_id).filter(Run.id == rid).first()
     if identity is None:
         raise HTTPException(
             status_code=404,
             detail={"error": {"code": "run_not_found", "message": "Run not found"}},
         )
+    db.query(Project).filter(Project.id == identity.project_id).with_for_update().first()
     conv = (
         db.query(Conversation)
         .filter(
@@ -1942,6 +1962,12 @@ def request_cancel(db: Session, user_id: uuid.UUID, run_id: str) -> Run:
 
     # Cancellation and tool admission/publication share conversation → run →
     # job lock order. Refresh the run after waiting for the conversation lock.
+    session_rows = (
+        db.query(ConversationSession)
+        .filter(ConversationSession.conversation_id == conv.id)
+        .with_for_update()
+        .all()
+    )
     run = (
         db.query(Run)
         .filter(Run.id == rid)
@@ -1963,6 +1989,23 @@ def request_cancel(db: Session, user_id: uuid.UUID, run_id: str) -> Run:
     # sees the terminal run promptly and any late gateway publication fails
     # its live-claim check.
     prior_fence = run.fence
+    # The cancelled run was this session's writer: idle it before either fence
+    # moves, so a successor is not deferred by a stale owner token.
+    owned = next((item for item in session_rows if item.owner_run_id == run.id), None)
+    if owned is not None and owned.owner_fence == prior_fence:
+        from ..runs.sessions.admission import release_session_owner
+        from ..runs.sessions.ownership import SessionOwner
+
+        try:
+            release_session_owner(
+                db,
+                owner=SessionOwner(owned.id, owned.epoch, run.id, prior_fence),
+                disposition="idle",
+            )
+        except Exception as stale:  # noqa: BLE001 - keep release refusal details private.
+            logger.warning(
+                f"session writer release refused for cancelled run {rid}: {stale}"
+            )
     blocker = (
         db.query(ConnectorBlocker)
         .filter(ConnectorBlocker.run_id == rid, ConnectorBlocker.state == "waiting")
@@ -1981,9 +2024,10 @@ def request_cancel(db: Session, user_id: uuid.UUID, run_id: str) -> Run:
         job.owner_id = None
         job.lease_until = None
 
-    from .tasks.models import TaskDecisionRecord, TaskRecord
+    from .tasks.models import TaskDecisionRecord
+    from .tasks.v6_state import task_for_run
 
-    task = db.query(TaskRecord).filter_by(run_id=rid).with_for_update().first()
+    task = task_for_run(db, rid)
     if task is not None:
         task.status = "cancelled"
         task.fence = run.fence

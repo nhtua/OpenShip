@@ -571,25 +571,15 @@ def charge_dispatch_reservation(
     )
 
 
-def settle_dispatch_reservations(
+def _finish_dispatch_reservations(
     db: Session,
     *,
     claim: Claim,
     task_id: uuid.UUID,
     step_id: str,
     attempt_ordinal: int,
+    consume: bool,
 ) -> dict[str, int]:
-    """Move one step attempt's dispatch charges from reserved to consumed.
-
-    Settlement runs where the attempt's outcome is committed - completion in
-    the dispatch node, or a published failure inside the same transaction
-    that releases the operation's slot and staging reservations - and it
-    releases each reservation row exactly once: the row itself is the
-    authority, so a second settlement site finds no row and stays a no-op.
-    The same transaction records the settled work under the run's namespace
-    in the usage map, so this run's episode usage stays lifetime even though
-    the reservation rows are released.
-    """
     run = require_live_claim(db, claim, lock=True)
     task = task_for_run(db, run.id)
     if task is None or task.id != task_id or run.graph_version != 6:
@@ -627,9 +617,9 @@ def settle_dispatch_reservations(
     if row is None:
         raise ValueError("task allowance is unavailable for this run")
     require_live_claim_at_db_clock(db, claim)
-    consumed = _json(row.consumed_json)
+    consumed = _json(row.consumed_json) if consume else None
     reserved = _json(row.reserved_json)
-    usage = _json(row.usage_json)
+    usage = _json(row.usage_json) if consume else None
     released: dict[str, int] = {}
     for reservation in rows:
         charge = _json(reservation.charge_json)
@@ -637,21 +627,72 @@ def settle_dispatch_reservations(
             if dimension not in DIMENSIONS or type(amount) is not int or amount < 0:
                 raise ValueError("persisted work reservation is corrupt")
             reserved[dimension] = max(0, reserved.get(dimension, 0) - amount)
-            consumed[dimension] = consumed.get(dimension, 0) + amount
-            usage[dimension] = usage.get(dimension, 0) + amount
             released[dimension] = released.get(dimension, 0) + amount
+            if consume:
+                consumed[dimension] = consumed.get(dimension, 0) + amount
+                usage[dimension] = usage.get(dimension, 0) + amount
         # The episode's limits are per run, so the settled work of this run
         # is recorded under the run's namespace in the same transaction that
         # releases the reservation row: the row deletion keeps the settlement
         # exactly-once, and the namespace keeps the episode usage lifetime.
-        _add_run_usage(usage, run.id, charge)
+        if consume:
+            _add_run_usage(usage, run.id, charge)
         db.delete(reservation)
-    row.consumed_json = json.dumps(consumed, sort_keys=True)
+    if consume:
+        row.consumed_json = json.dumps(consumed, sort_keys=True)
+        row.usage_json = json.dumps(usage, sort_keys=True)
     row.reserved_json = json.dumps(reserved, sort_keys=True)
-    row.usage_json = json.dumps(usage, sort_keys=True)
     row.revision = int(row.revision) + 1
     db.flush()
     return released
+
+
+def settle_dispatch_reservations(
+    db: Session,
+    *,
+    claim: Claim,
+    task_id: uuid.UUID,
+    step_id: str,
+    attempt_ordinal: int,
+) -> dict[str, int]:
+    """Move one step attempt's dispatch charges from reserved to consumed.
+
+    Settlement runs where the attempt's outcome is committed - completion in
+    the dispatch node, or a published failure inside the same transaction
+    that releases the operation's slot and staging reservations - and it
+    releases each reservation row exactly once: the row itself is the
+    authority, so a second settlement site finds no row and stays a no-op.
+    The same transaction records the settled work under the run's namespace
+    in the usage map, so this run's episode usage stays lifetime even though
+    the reservation rows are released.
+    """
+    return _finish_dispatch_reservations(
+        db,
+        claim=claim,
+        task_id=task_id,
+        step_id=step_id,
+        attempt_ordinal=attempt_ordinal,
+        consume=True,
+    )
+
+
+def release_dispatch_reservations(
+    db: Session,
+    *,
+    claim: Claim,
+    task_id: uuid.UUID,
+    step_id: str,
+    attempt_ordinal: int,
+) -> dict[str, int]:
+    """Release un-started dispatch reservations without consuming allowance."""
+    return _finish_dispatch_reservations(
+        db,
+        claim=claim,
+        task_id=task_id,
+        step_id=step_id,
+        attempt_ordinal=attempt_ordinal,
+        consume=False,
+    )
 
 
 def active_deadline(

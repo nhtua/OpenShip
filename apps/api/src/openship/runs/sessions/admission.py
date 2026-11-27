@@ -67,26 +67,37 @@ def _admitted_v6_loop_limits(effective, resolved, *, deadline_seconds):
 def _locked_scope(
     db: Session, *, user_id: UUID, conversation_id: UUID
 ) -> tuple[Conversation, Project]:
+    identity = (
+        db.query(Conversation.project_id)
+        .filter(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+        )
+        .one_or_none()
+    )
+    if identity is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    project = (
+        db.query(Project)
+        .filter(Project.id == identity.project_id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if project is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
     conversation = (
         db.query(Conversation)
         .filter(
             Conversation.id == conversation_id,
             Conversation.user_id == user_id,
+            Conversation.project_id == project.id,
         )
         .with_for_update()
         .populate_existing()
         .one_or_none()
     )
     if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    project = (
-        db.query(Project)
-        .filter(Project.id == conversation.project_id)
-        .with_for_update()
-        .populate_existing()
-        .one_or_none()
-    )
-    if project is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     try:
         assert_active_conversation(conversation, project)
@@ -134,19 +145,6 @@ def _claim_rows(
     )
     if identity is None or identity.session_id is None:
         raise SessionAdmissionError("claim is not bound to a conversation session")
-    conversation = (
-        db.query(Conversation)
-        .filter(
-            Conversation.id == identity.conversation_id,
-            Conversation.project_id == identity.project_id,
-            Conversation.archived_at.is_(None),
-        )
-        .with_for_update()
-        .populate_existing()
-        .one_or_none()
-    )
-    if conversation is None:
-        raise SessionAdmissionError("conversation is archived or unavailable")
     project = (
         db.query(Project)
         .filter(Project.id == identity.project_id, Project.archived_at.is_(None))
@@ -156,6 +154,19 @@ def _claim_rows(
     )
     if project is None:
         raise SessionAdmissionError("project is archived or unavailable")
+    conversation = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == identity.conversation_id,
+            Conversation.project_id == project.id,
+            Conversation.archived_at.is_(None),
+        )
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if conversation is None:
+        raise SessionAdmissionError("conversation is archived or unavailable")
     session = (
         db.query(ConversationSession)
         .filter(
@@ -163,7 +174,9 @@ def _claim_rows(
             ConversationSession.conversation_id == conversation.id,
             ConversationSession.project_id == project.id,
             ConversationSession.graph_version == 6,
-            ConversationSession.status == "active",
+            ConversationSession.status.in_(
+                ("active",) if require_owner else ("active", "idle")
+            ),
         )
         .with_for_update()
         .populate_existing()
@@ -586,7 +599,6 @@ def admit_session_input(
             Artifact.mutability == "immutable",
         )
         .order_by(Artifact.created_at.desc())
-        .limit(16)
         .all()
     )
     selected_ids = {ref.id for ref in selected_artifacts}
@@ -601,11 +613,17 @@ def admit_session_input(
         for row in conversation_artifact_rows
         if row.id not in selected_ids
     )
+    last_sequence = (
+        db.query(func.max(SessionEntry.sequence))
+        .filter(SessionEntry.session_id == session.id)
+        .scalar()
+    )
+    entry_sequence = last_sequence + 1 if last_sequence is not None else 0
     execution = ExecutionConfigV6(
         runtime_generation=RUNTIME_GENERATION,
         session_id=session.id,
         session_epoch=session.epoch,
-        input_frontier=through_sequence,
+        input_frontier=entry_sequence,
         allowed_capabilities=allowed_capabilities,
         selected_artifacts=selected_artifacts,
         connector_refs=connector_refs,
@@ -663,15 +681,10 @@ def admit_session_input(
     session.input_frontier = through_sequence
     session.status = "active"
     session.updated_at = datetime.now(UTC)
-    last_sequence = (
-        db.query(func.max(SessionEntry.sequence))
-        .filter(SessionEntry.session_id == session.id)
-        .scalar()
-    )
     entry = SessionEntry(
         session_id=session.id,
         stable_id=f"input:{message.id}",
-        sequence=(last_sequence + 1 if last_sequence is not None else 0),
+        sequence=entry_sequence,
         provenance="message",
         reference_type="message",
         reference_id=str(message.id),
@@ -726,18 +739,18 @@ def release_session_owner(
     )
     if identity is None:
         raise SessionAdmissionError("session owner token is stale")
+    project = (
+        db.query(Project)
+        .filter(Project.id == identity.project_id)
+        .with_for_update()
+        .one_or_none()
+    )
     conversation = (
         db.query(Conversation)
         .filter(
             Conversation.id == identity.conversation_id,
             Conversation.project_id == identity.project_id,
         )
-        .with_for_update()
-        .one_or_none()
-    )
-    project = (
-        db.query(Project)
-        .filter(Project.id == identity.project_id)
         .with_for_update()
         .one_or_none()
     )
@@ -789,13 +802,16 @@ def import_manual_outcome(
 ) -> SessionEntry:
     """Import one committed manual tool outcome into the owned session by stable identity.
 
-    The outcome a maintained manual door really commits is the succeeded
-    operation its tool run published - the v6-native runtime never writes a
-    tool ``Message`` row - so the door names that run and resolves its one
-    succeeded operation inside the session's conversation. The entry carries
-    the OPERATION's identity as provenance, the same authority the verifier
-    reads back. A run that is not a manual tool run in this conversation, or
-    one the live claim itself owns, resolves to nothing.
+    The outcome a maintained manual door really commits is the operation its
+    tool run published - the v6-native runtime never writes a tool ``Message``
+    row - so the door names that run and resolves its committed operations
+    inside the session's conversation. Multi-operation outcomes (a manual
+    ``sandbox_analysis`` that ran several operations) serialize one entry per
+    operation, the first under the outcome's own stable identity and each
+    later one qualified by the operation's; a failed operation earns an entry
+    too, carrying its failure on the operation it names. A run that is not a
+    manual tool run in this conversation, or one the live claim itself owns,
+    resolves to nothing.
     """
     session, run, _ = _claim_rows(db, claim=claim, require_owner=True)
     if session.id != session_id:
@@ -808,41 +824,50 @@ def import_manual_outcome(
         or outcome_run.id == run.id
     ):
         raise SessionAdmissionError("manual outcome is not committed under this run")
-    operation = (
+    operations = (
         db.query(ToolOperation)
         .filter(
             ToolOperation.run_id == outcome_id,
             ToolOperation.conversation_id == session.conversation_id,
-            ToolOperation.status == "succeeded",
+            ToolOperation.status.in_(("succeeded", "failed")),
         )
-        .one_or_none()
+        .order_by(ToolOperation.created_at, ToolOperation.id)
+        .all()
     )
-    if operation is None:
+    if not operations:
         raise SessionAdmissionError("manual outcome is not committed under this run")
-    stable_id = f"manual-outcome:{outcome_id}"
-    existing = (
-        db.query(SessionEntry)
-        .filter(
-            SessionEntry.session_id == session.id,
-            SessionEntry.stable_id == stable_id,
+    entries: list[SessionEntry] = []
+    for position, operation in enumerate(operations):
+        stable_id = (
+            f"manual-outcome:{outcome_id}"
+            if position == 0
+            else f"manual-outcome:{outcome_id}:{operation.id}"
         )
-        .one_or_none()
-    )
-    if existing is not None:
-        return existing
-    last = (
-        db.query(func.max(SessionEntry.sequence))
-        .filter(SessionEntry.session_id == session.id)
-        .scalar()
-    )
-    entry = SessionEntry(
-        session_id=session.id,
-        stable_id=stable_id,
-        sequence=(last + 1 if last is not None else 0),
-        provenance="operation",
-        reference_type="operation",
-        reference_id=str(operation.id),
-    )
-    db.add(entry)
-    db.flush()
-    return entry
+        existing = (
+            db.query(SessionEntry)
+            .filter(
+                SessionEntry.session_id == session.id,
+                SessionEntry.stable_id == stable_id,
+            )
+            .one_or_none()
+        )
+        if existing is not None:
+            entries.append(existing)
+            continue
+        last = (
+            db.query(func.max(SessionEntry.sequence))
+            .filter(SessionEntry.session_id == session.id)
+            .scalar()
+        )
+        entry = SessionEntry(
+            session_id=session.id,
+            stable_id=stable_id,
+            sequence=(last + 1 if last is not None else 0),
+            provenance="operation",
+            reference_type="operation",
+            reference_id=str(operation.id),
+        )
+        db.add(entry)
+        db.flush()
+        entries.append(entry)
+    return entries[0]

@@ -262,6 +262,7 @@ class DatabaseAttemptRecorder:
             attempt.outcome = outcome
             attempt.ended_at = _now()
             attempt.error_code = error_code
+            self.last_attempt_id = attempt_id
             if actual_model is not None:
                 attempt.actual_model = actual_model
             if usage is not None:

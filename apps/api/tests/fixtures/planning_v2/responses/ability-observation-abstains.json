@@ -1,0 +1,57 @@
+[
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    50,
+    370
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: draft_plan."
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"plan\": {\"goal\": \"List the saved files in this conversation\", \"summary\": \"One workspace listing step with an unsupported semantic criterion that must abstain.\", \"constraints\": [], \"steps\": [{\"id\": \"listing\", \"title\": \"List the saved files\", \"capability\": \"workspace_list_files\", \"output_aliases\": [\"workspace-list.json\"], \"reviewed_checks\": [{\"criterion_id\": \"unjudged-listing\", \"kind\": \"semantic\", \"required\": true, \"question\": \"Did the workspace listing return every expected file?\", \"output_alias\": \"workspace-list.json\"}]}]}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    410,
+    120,
+    530
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "tools_include": [
+    "workspace_list_files"
+   ]
+  },
+  "answer": {
+   "tool_call": {
+    "name": "workspace_list_files",
+    "arguments": {
+     "limit": 20
+    }
+   },
+   "finish_reason": "tool_calls"
+  }
+ }
+]

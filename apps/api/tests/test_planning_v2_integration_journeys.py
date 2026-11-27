@@ -77,7 +77,7 @@ from tests.conftest import TestSessionLocal
 from tests.fixtures.planning_v2 import sources, stages
 from tests.sandboxes.test_python_tool import PythonLane
 from tests.sandboxes.test_tool import REQUIREMENTS, Provider, enable_sandbox
-from tests.test_conversation_graph import FakeClients, _runtime_factory
+from tests.test_conversation_graph import FakeClients, _durable_runtime_factory
 from tests.test_conversation_graph import _input as _graph_input
 from tests.test_python_failed_publication import _V6_FAILURE_SOURCE, _v6_failure_stream
 from tests.test_python_repair_loop_v6 import (
@@ -234,9 +234,10 @@ def test_discuss_clarify_in_fifo_order_then_confirm_exact_plan():
         assert db.get(TaskDecisionRecord, decision.id).state == "open"
         db.rollback()
 
-    clients = FakeClients(["plan confirmed, executing"])
+    clients = FakeClients(["plan confirmed, executing\nBasis: conversational"])
     graph = build_conversation_graph(
-        InMemorySaver(), runtime_factory=_runtime_factory(clients)
+        InMemorySaver(),
+        runtime_factory=_durable_runtime_factory(clients, content="confirm the plan?"),
     )
     config = {"configurable": {"thread_id": str(uuid.uuid4())}}
     request_id = str(uuid.uuid4())
@@ -256,7 +257,7 @@ def test_discuss_clarify_in_fifo_order_then_confirm_exact_plan():
         durability="sync",
     )
     assert not resumed.get("__interrupt__")
-    assert resumed["assistant_response"] == "plan confirmed, executing"
+    assert resumed["assistant_response"] == "plan confirmed, executing\nBasis: conversational"
     assert len(clients.requests) == 1
 
 

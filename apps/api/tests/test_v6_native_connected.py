@@ -1083,6 +1083,13 @@ def test_old_pending_jobs_are_not_claimed_relayed_or_expired(
         and row.publisher_lease_until is None
         for row in old_outbox
     ), "no old envelope paid an attempt or took a publisher lease"
+    # Clean up the native lane's synthetic 60-day-old unacknowledged outbox row
+    # so subsequent tests sharing test.db do not see a backdated active-runtime backlog.
+    with TestSessionLocal() as db:
+        db.query(Outbox).filter(
+            Outbox.conversation_id == uuid.UUID(native_id)
+        ).delete(synchronize_session=False)
+        db.commit()
 
 
 def _run_of(db, session_id) -> uuid.UUID:
@@ -1514,7 +1521,8 @@ def test_copilot_plan_stops_before_any_dispatch(
 
     assert run.status == "completed"
     assert task.status == "planned"
-    assert session.status == "active"
+    assert session.status == "idle"
+    assert session.owner_run_id is None
     assert journey.live_factory_calls == []
 
 

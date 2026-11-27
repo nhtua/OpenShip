@@ -28,9 +28,6 @@ from ..sessions.evidence import (
 from ..sessions.runtime import SessionRuntime
 from ..sessions.stages import (
     StageKey,
-    StageResult,
-    commit_stage_result,
-    load_committed_stage,
 )
 from ..sessions.state import ConversationEntry, ConversationState
 from ..tasks.inference import _envelope, _unwrap, validate_plan_draft
@@ -84,14 +81,15 @@ def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
             ),
             (
                 "Its only top-level key is plan, whose value names goal, summary, "
-                "constraints and steps. Each step names id, title, capability (one of "
-                f"{capabilities}), input_names (names of the admitted artifacts above) "
-                "and reviewed_checks."
+                "constraints and steps. Each step names id, title, optional intent, capability (one of "
+                f"{capabilities}), input_names (names of the admitted artifacts above), "
+                "output_aliases and reviewed_checks."
             ),
             (
-                "A reviewed numeric check names kind numeric_value, required, csv_input "
-                "(one of the admitted artifact names), csv_column, csv_operation, json_path "
-                "and output_alias; it never names the expected value."
+                "A reviewed check names criterion_id, required, and kind in "
+                "json_shape|required_keys|numeric_value|row_count|date_coverage|image_structure|semantic, "
+                "bound via output_alias, evidence_ref/evidence_refs, or CSV inputs; "
+                "it never names a literal numeric target."
             ),
         )
     )
@@ -160,35 +158,28 @@ def build_nodes(
         )
         prompt = _draft_prompt(runtime, catalog)
         stage_key = _stage_key(entries, runtime, catalog, purpose="draft_plan", surface=prompt)
-        committed = None
-        with session_factory() as db:
-            committed = load_committed_stage(db, stage_key)
-        if committed is not None:
-            payload = committed.payload
-        else:
+        class Unreadable(Exception):
+            pass
+
+        def build_request():
             base = build_session_context(
                 conversation_state,
                 execution=runtime.execution,
                 model_config=runtime.model_config,
+                active_run_id=runtime.run_id,
+                episode_run_ids=getattr(runtime, "episode_run_ids", ()),
             )
-            request = ModelRequest(
-                messages=base.messages
-                + (ChatMessage(role="user", content=prompt),),
-                max_output_tokens=min(
-                    runtime.model_config.limits.max_output_tokens,
-                    runtime.execution.episode_limits.max_output_tokens,
-                ),
+            return ModelRequest(
+                messages=base.messages + (ChatMessage(role="user", content=prompt),),
+                max_output_tokens=runtime.model_config.limits.max_output_tokens,
                 tools=(),
                 tool_choice="none",
             )
-            draft_call = getattr(runtime.clients, "draft_plan", None)
-            if draft_call is None:
-                raise ProviderError("configuration_error")
-            generated = draft_call(request)
+
+        def parse(generated):
             text = generated if isinstance(generated, str) else _text_of(generated)
             try:
-                envelope = _envelope(text)
-                draft = _unwrap(envelope.get("plan"), "plan")
+                draft = _unwrap(_envelope(text).get("plan"), "plan")
                 plan = validate_plan_draft(
                     draft,
                     task_id=task_id,
@@ -196,32 +187,22 @@ def build_nodes(
                     execution=runtime.execution,
                     catalog=catalog,
                 )
-            except ProviderError:
-                # The draft is not one this stage declares: the turn ends
-                # truthfully with no task row and no dispatch, exactly as an
-                # unreadable interpretation does.
-                return {
-                    "cursor": {"stage": "refusal", "run_id": str(runtime.run_id)},
-                    "task_id": None,
-                    "plan": None,
-                }
-            payload = {"plan": plan.model_dump(mode="json"), "task_id": str(task_id)}
-            with session_factory() as db:
-                commit_stage_result(
-                    db,
-                    key=stage_key,
-                    result=StageResult(
-                        payload=payload,
-                        references={
-                            key: str(value)
-                            for key, value in (
-                                ("attempt_id", getattr(runtime.clients, "last_attempt_id", None)),
-                            )
-                            if value is not None
-                        },
-                    ),
-                )
-                db.commit()
+            except ProviderError as refused:
+                raise Unreadable from refused
+            return {"plan": plan.model_dump(mode="json"), "task_id": str(task_id)}
+
+        try:
+            payload = runtime.run_stage(
+                "draft_plan", build_request, key=stage_key, parse=parse
+            )
+        except Unreadable:
+            # The draft is not one this stage declares: the turn ends
+            # truthfully with no task row and no dispatch.
+            return {
+                "cursor": {"stage": "refusal", "run_id": str(runtime.run_id)},
+                "task_id": None,
+                "plan": None,
+            }
         return {
             "task_id": payload["task_id"],
             "plan": payload["plan"],

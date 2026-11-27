@@ -528,13 +528,24 @@ on a nonexistent Task 3 implementation or a fixture-built production catalog.
 
 ## 5. Execution, review and evidence protocol
 
-The user-selected execution method remains sequential subagent-driven:
-exactly one implementer or reviewer in flight. Preserve the recorded
-implementer `strata/qwen3.8-flash-next-coder-iq1_m` and reviewer
-`opencode/hy4-flash-free` (also the blocker advisor, ledger R14) unless the user
-changes them. This supersedes the old Terra reviewer pin. Check availability at
-execution time; stop rather than silently substitute a model. Do not launch
-agents while preparing or reviewing this plan.
+The user-selected execution method remains sequential subagent-driven via
+`se-swarm` isolated-context workers (never `fork`; exactly one implementer or
+reviewer in flight). Per the user's 2026-11-26 `/se-swarm` configuration
+(supersedes the prior Revision 3 pins, Terra reviewer pin, and interim
+`inherit`/Qwen pins), role models are governed by `se-swarm/models.json`:
+`@coordinator` = `Gemini 4 Carbon (Medium)`,
+`@implementer` = `Gemini 4 Hydrogen High`,
+`@reviewer` = `Qwen3.8 Next Coder` (`custom-qwen3-8-flash-next-coder-iq1-m`), and
+`@advisor` = `Gemini 4 Carbon High` (se-swarm `defaults` restored by the
+user's `/swarm reset` on 2026-11-26, with the reviewer then overridden to
+`Qwen3.8 Next Coder`; `@architect` stays `Gemini 4 Neon High`,
+exclusive). Check quota availability via `swarm{action:"models", all:true}`
+before dispatch; stop and ask rather than silently substitute
+a model (and hot-swap `waiting` workers via `swarm{action:"model"}`, never
+`kill` + `add`). Do not launch agents while preparing or reviewing this plan. Keep
+temporary slice briefs under `docs/superpowers/working/` unstaged and
+uncommitted, and compact (`/compact`) the parent conversation before 90% of the
+context window (180,000 of 200,000 tokens).
 
 Each task is a review boundary. Its implementer reads the spec, Global
 Constraints, shared interfaces, predecessors' verified evidence and its own
@@ -1203,18 +1214,39 @@ observations, full normalized tool-exchange continuity, unified `run_stage` +
 `RunBudget`, idle session release, and serialized once-only production import
 of maintained manual outcomes.
 
-*In-progress note (2026-11-25):* Round 1 landed `tests/test_v6_native_abilities.py`,
-`fixtures/planning_v2/ability_transports.py`, `v6_verification.py::_committed_observation`,
-and `sessions/{admission,history}.py` manual-import updates. The mid-flight
-audit identified defects **D7–D9** (numeric-only draft compiler forcing fake
-sidecar CSVs and permanent `workspace_list_files`/`aws_read_catalog` abstention;
-dropped tool call/result entries and stripped assistant `tool_calls`; mixed
-inbox/entry sequence spaces; `EvidenceCatalog` dropping prior-run,
-observation-only, failed/`report` and `missing` refs; silent 16-artifact cap;
-unwired `SessionRuntime.run_stage`/`RunBudget`, `bind_workspace_reads_for_step`,
-and v6 `profile_id`; unreleased `SessionOwner` after END; unwired production
-`import_manual_outcome`). Task 4 remains **OPEN** until these seams close
-through the real doors below.
+*Completed (2026-11-26):* Closed across Slices 4A–4C and cumulative lane
+convergence:
+- **Implemented:** generalized `validate_plan_draft` to all 7 maintained
+  criterion families over artifacts and committed observations with
+  `(kind, ref, selector)` semantic deduplication and optional
+  `TaskStepV2.intent` (Slice 4A); wired `SessionRuntime.run_stage`, `RunBudget`,
+  and post-prompt context-size admission across all v6 stages (Slice 4B-1);
+  persisted paired origin-qualified (`run:{run_id}:{logical_call_id}`) tool
+  exchanges, separated `input_frontier` from `SessionEntry.sequence`, expanded
+  `EvidenceCatalog` to prior-run, observation-only, failed/`report`, and
+  `missing` refs, and removed the 16-artifact cap (Slice 4B-2); wired live
+  policy checks, dynamic workspace-read binding (`_bind_workspace_inputs_for_step`),
+  reservation settlement, v6 `profile_id` admission/publication, canonical lock
+  order (`Project -> Conversation -> ConversationSession -> Run -> RunJob`) with
+  idle `release_session_owner` across all terminal doors and `"idle"` session
+  claimability (`queue.py`, `sessions/admission.py`), production
+  `import_manual_outcome` (single-op, multi-op `sandbox_analysis`, and failed
+  outcomes), native-scoped `messaging/outbox.py::check_submission_capacity`, and
+  `monkeypatch`-scoped `_runtime_catalog` test isolation (Slice 4C).
+- **Controller-measured gates:** `FOCUSED CF` (`142 passed, 0 failed`),
+  `CGALL(4)` (`87 passed, 0 failed` across `test_v6_native_{connected,followups,abilities}.py`),
+  `PGALL(4)` (`56 passed, 0 failed` across all 9 PG modules on isolated
+  `openship_test`, plus post-isolation PG sanity `2 passed, 0 failed`),
+  `API --full-lane` (`3093 passed, 29 skipped, 0 failed` across 8 shards),
+  `LINT` (`uv run ruff check .` -> `All checks passed!`), schema
+  (`planning048 (head)`).
+- **Adversarial review verdicts:** `rev-4c-1` `APPROVE` (`#16`), `rev-4c-2`
+  `LGTM` (`#23`), `rev-4c-3` `LGTM` (`#26`).
+- **Service/live boundary:** `brave_web_search`, `tavily_web_search`,
+  `http_download_artifact`, `aws_read_catalog`, `aws_s3_read_object`, and
+  `python_execute` sandbox transport are qualified at **G2 CF-with-double only**;
+  real sandbox/browser G4 (Task 12) and live-provider Task 20 / P28 remain
+  **OPEN**.
 
 **Files**
 
@@ -1293,7 +1325,7 @@ through the real doors below.
 - Every v6 model call routes through `SessionRuntime.run_stage` with `RunBudget`
   and post-prompt context-size admission.
 
-- [ ] **1. RED — model-selectable matrix & generalized 7-criterion planning:**
+- [x] **1. RED — model-selectable matrix & generalized 7-criterion planning:**
   `test_each_model_selectable_capability_is_plan_selectable` (parameterized over
   the eight IDs),
   `test_each_selected_capability_dispatches_through_gateway`,
@@ -1335,7 +1367,7 @@ through the real doors below.
   Keep a dedicated case proving an observation with no/unsupported criterion
   still abstains honestly (`needs_input`) and never fabricates a deliverable.
 
-- [ ] **2. RED — operator/manual abilities & production serialization:**
+- [x] **2. RED — operator/manual abilities & production serialization:**
   `test_sandbox_analysis_remains_reachable_through_manual_door`,
   `test_aws_readiness_abilities_remain_operator_only`,
   `test_operator_observation_evidence_is_citable_when_published`,
@@ -1349,11 +1381,11 @@ through the real doors below.
   Drive the actual manual API, then native chat on the same new conversation;
   duplicate delivery adds one normalized evidence entry, no foreign authority,
   and no concurrent session writer. Use the maintained session import door.
-- [ ] **3. Verify RED:** CF ability module plus `tests/test_v6_native_plan.py`,
+- [x] **3. Verify RED:** CF ability module plus `tests/test_v6_native_plan.py`,
   `tests/test_v6_native_context.py`, `tests/test_v6_native_evidence.py`,
   `tests/test_v6_native_history.py`, and `tests/test_session_admission.py`; take
   the collected node-ID snapshot before touching capability definitions.
-- [ ] **4. Implement:** resolve capability manifest schema versions 1/2/3 for
+- [x] **4. Implement:** resolve capability manifest schema versions 1/2/3 for
   plan selection, preserve `model_selectable=False`, generalize
   `validate_plan_draft` to all 7 criterion families, implement
   `SessionRuntime.run_stage` with `RunBudget` and post-prompt size checks,
@@ -1364,11 +1396,11 @@ through the real doors below.
   cap, wire `bind_workspace_reads_for_step`, live policy checks, v6 `profile_id`,
   production `import_manual_outcome`, and idle `release_session_owner`. Add no
   per-ability graph branches.
-- [ ] **5. GREEN:** CF, `CGALL(4)` (G1 and G2), `PGALL(4)`, LINT,
+- [x] **5. GREEN:** CF, `CGALL(4)` (G1 and G2), `PGALL(4)`, LINT,
   API. Record any capability whose real service requires credentials as
   CF-with-double only; its real service leg is G4/authorization, not a closure
   claim.
-- [ ] **6. Commit/review:** `feat: route every model-selectable ability through one plan path`.
+- [x] **6. Commit/review:** `feat: route every model-selectable ability through one plan path`.
   P10 is green at G2, and D7–D8 plus D9's stage/binding half are closed.
 
 ### Phase 3 — Repair, waits, recovery and lifecycle
@@ -2535,9 +2567,9 @@ close that leaves any of them absent is not a complete qualification.
 
 | Audited gap (spec §12) | Owner | Required closure |
 | --- | --- | --- |
-| D7: `validate_plan_draft` rejects 6 of 7 criterion families, requires `"under key X"` + single-CSV regex & literal `goal in request_text`, skips `model_selectable` | Task 4 | Generalize draft validator to all 7 families over artifacts & observations; remove fake sidecar CSVs in `test_v6_native_abilities.py`; keep byte-recomputed CSV checks & unsupported abstention |
-| D8: Missing tool-pair persistence in `execution.py`, `history.py` stripping assistant `tool_calls` & crashing on private continuation, mixed inbox/entry sequences in `context.py`, `evidence.py` dropping prior/observation/failed/`report`/`missing` refs, 16-artifact cap, unreleased `SessionOwner` after END, unwired `import_manual_outcome` | Task 4 | Persist & pair origin-qualified tool exchanges; separate `input_frontier` from `SessionEntry.sequence`; full `EvidenceCatalog`; remove 16-artifact cap; wire production `import_manual_outcome` and idle `release_session_owner` |
-| D9: Rigid one-shot graph with no post-step reasoning (`assess_next`/`switch`), no `revise -> draft_plan`, no `synthesize_answer`, no `completion_stop_v6`, no bounded envelope correction, unwired `SessionRuntime.run_stage`/`RunBudget`, missing `bind_workspace_reads_for_step`/live policy, broken v6 `profile_id` in `python_tool.py` | Task 4 (stage/binding/profile) & Task 5 (reasoning/re-plan/synthesis) | Implement `run_stage` + `RunBudget` + dynamic workspace-read binding + v6 `profile_id` (Task 4); wire `assess_next`/`switch`, `revise -> draft_plan` (`classify_revision` on `TaskPlanV2`), `synthesize_answer`, `completion_stop_v6`, bounded correction, and extracted `_emit_repair_exhausted` (Task 5) |
+| D7: `validate_plan_draft` rejects 6 of 7 criterion families, requires `"under key X"` + single-CSV regex & literal `goal in request_text`, skips `model_selectable` | Task 4 | **CLOSED (Task 4, 2026-11-26):** Generalized draft validator to all 7 families over artifacts & committed observations (`runs/tasks/{inference,v6_contracts,v6_verification}.py`), removed fake sidecar CSVs across all 8 capabilities in `test_v6_native_abilities.py`, preserved byte-recomputed CSV checks & unsupported abstention (`CGALL(4)` 87 passed; `test_v6_native_plan_verification.py`) |
+| D8: Missing tool-pair persistence in `execution.py`, `history.py` stripping assistant `tool_calls` & crashing on private continuation, mixed inbox/entry sequences in `context.py`, `evidence.py` dropping prior/observation/failed/`report`/`missing` refs, 16-artifact cap, unreleased `SessionOwner` after END, unwired `import_manual_outcome` | Task 4 | **CLOSED (Task 4, 2026-11-26):** Persisted & paired origin-qualified (`run:{run_id}:{logical_call_id}`) tool exchanges, separated `input_frontier` from `SessionEntry.sequence`, expanded `EvidenceCatalog` without 16-artifact cap, wired production `import_manual_outcome` (`worker.py`, `sessions/admission.py`), and enforced canonical lock order + idle `release_session_owner` across all terminal doors (`CGALL(4)` 87 passed; `PGALL(4)` 56 passed; `API` 3093 passed) |
+| D9: Rigid one-shot graph with no post-step reasoning (`assess_next`/`switch`), no `revise -> draft_plan`, no `synthesize_answer`, no `completion_stop_v6`, no bounded envelope correction, unwired `SessionRuntime.run_stage`/`RunBudget`, missing `bind_workspace_reads_for_step`/live policy, broken v6 `profile_id` in `python_tool.py` | Task 4 (stage/binding/profile) & Task 5 (reasoning/re-plan/synthesis) | **PARTIAL — Task 4 half CLOSED (2026-11-26); Task 5 half OPEN:** `SessionRuntime.run_stage` + `RunBudget` + dynamic workspace-read binding + live policy + v6 `profile_id` closed in Task 4; `assess_next`/`switch`, `revise -> draft_plan` (`classify_revision` on `TaskPlanV2`), `synthesize_answer`, `completion_stop_v6`, bounded correction, and extracted `_emit_repair_exhausted` remain **OPEN** for Task 5 |
 | D10: `allowances.py`/`v6_clock.py` hard-refusing `count != 1` & ignoring `TaskGrantRecord`; 2-dimension `GRANT_DIMENSIONS`, execution increments attached to `repair_cycle` grants, & base-as-hard-cap conflict; 3-kind/5-action `v6_decisions.py`; fake `accepted_checkpoint_id` in `continuation.py` crashing `GuardedPostgresSaver`; missing `Command(resume=...)` & successor no-`user_msg` crash in `worker.py`/`evidence.py`/`inputs.py`; multi-wait crash in `messaging/delivery.py`; transient deferral marked `failed` in `inbox/promotion.py` | Task 6 | Compute effective execution capacity from `kind == "execution_continuation"` `TaskGrantRecord`s (keeping anti-tamper `count` guard and stopping `repair_cycle` grants from carrying execution increments) across all 6 dimensions; implement all 7 wait kinds / 12 actions & real `Command(resume=...)`; remove fake checkpoint IDs & re-pin PG7/unit tests; fix successor worker/catalog/input/clarification/delivery/promotion paths (keeping `root_run_id == task.run_id`, passing `active_run_id=runtime.run_id`); close D2 |
 | D11: `_inflight_put` unlocked/un-reset on error in `checkpointer.py`; `commit_stage_input` storing full transcript & rejecting post-response replay; divergent stage `evidence_digest`s; unguarded global sweeps in `workspace/maintenance.py`, `artifacts/maintenance.py`, `restore.py`, `events/retention.py`, `queue.py::claim_next`; `chat/lifecycle.py` archive/unarchive erasing `blocked`/`waiting`; `connection.py` & `worker.py` raw error leaks; `/turns` v1–v5 bypass & old-delivery quarantine in `messaging/{command,delivery}.py` | Tasks 7, 8, 10, 11 | Lock/reset `_inflight_put` & compact replay-safe receipts (Task 7); native-scope all sweeps, preserve archive dispositions without new DB columns + check `archived_at` in successor/manual doors, wire `ensure_execution_allowed`, redact errors (Task 8); close `/turns` & old-delivery mutation/quarantine (Tasks 10–11) |
 | D12: `TaskSummaryV2` missing canonical plan steps; Web UI missing non-continuation v6 wait controls & `provide_guidance` text input; `retryV6Refresh` post-reload & pure-debt bugs; lossy 17A-2 discriminator; uninventoried `task_graph`/`bootstrap`/`graph`/`agent_graph` callers across PG7/CGALL/unit suites; stale `test_planning_v2_jetstream.py` & `test_planning_v2_qualification_postgres.py` | Tasks 5, 8, 9, 10, 11 | Extract `_emit_repair_exhausted` & `_settled_failure_repair` (Task 5); update qualification PG module incl. `agent_runtime` (Task 8); project canonical plan steps, schema-2 plan/wait/verification emitters & all 7 wait kinds, fix `retryV6Refresh` & coded 17A-2 refusal (Task 9); map/migrate/retire every legacy caller & relocate `ModelResult` (Task 10); reconcile `test_planning_v2_jetstream.py` (Task 11) |

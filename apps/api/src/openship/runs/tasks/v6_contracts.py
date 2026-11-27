@@ -187,9 +187,17 @@ class SemanticCriterion(_CriterionBase):
 
     @model_validator(mode="after")
     def _bounded_reviewed_predicate(self) -> SemanticCriterion:
-        if len({binding.ref for binding in self.evidence_bindings}) != len(
-            self.evidence_bindings
-        ):
+        seen_bindings = {
+            (
+                binding.kind,
+                binding.ref,
+                (binding.selector.step_id, binding.selector.alias)
+                if binding.selector is not None
+                else None,
+            )
+            for binding in self.evidence_bindings
+        }
+        if len(seen_bindings) != len(self.evidence_bindings):
             raise ValueError("evidence bindings must be distinct")
         for path in (self.left_path, self.right_path):
             if any(not key or len(key) > 128 for key in path):
@@ -383,6 +391,7 @@ class PlannedInput(FrozenModel):
 class TaskStepV2(FrozenModel):
     id: str = Field(pattern=STEP_ID_PATTERN)
     title: str = Field(min_length=1, max_length=512)
+    intent: str | None = Field(default=None, min_length=1, max_length=1024)
     dependencies: tuple[str, ...] = Field(default=(), max_length=64)
     capability: CapabilityRef | None = None
     profile_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -434,7 +443,7 @@ class TaskPlanV2(FrozenModel):
         return self
 
 
-def canonical_plan_bytes(plan: TaskPlanV2) -> bytes:
+def canonical_plan_bytes(plan: TaskPlanV2 | TaskStepV2) -> bytes:
     """The one canonical byte form the writer stores and the verifier hashes.
 
     A stable, key-sorted, non-ASCII-preserving JSON encoding of the validated
@@ -445,8 +454,16 @@ def canonical_plan_bytes(plan: TaskPlanV2) -> bytes:
 
     import json
 
+    dumped = plan.model_dump(mode="json")
+    if isinstance(plan, TaskStepV2):
+        if dumped.get("intent") is None:
+            dumped.pop("intent", None)
+    elif isinstance(dumped.get("steps"), list):
+        for step in dumped["steps"]:
+            if isinstance(step, dict) and step.get("intent") is None:
+                step.pop("intent", None)
     return json.dumps(
-        plan.model_dump(mode="json"),
+        dumped,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,

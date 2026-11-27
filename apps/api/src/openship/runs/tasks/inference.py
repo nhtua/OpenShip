@@ -24,6 +24,7 @@ import re
 from pydantic import ValidationError
 
 from ...capabilities.contracts import PublishedToolResult
+from ...capabilities.definitions import get_tool_definition_by_id
 from ...providers.contracts import ChatMessage, ModelRequest
 from ...providers.errors import ProviderError
 from ...providers.openai_schemas import unique_json_object
@@ -41,9 +42,16 @@ from .contracts import (
     TaskStep,
 )
 from .v6_contracts import (
+    CompletionCriterion,
+    DateCoverageCriterion,
     EvidenceBinding,
+    ImageStructureCriterion,
+    JsonShapeCriterion,
     NumericValueCriterion,
     PlannedInput,
+    RequiredKeysCriterion,
+    RowCountCriterion,
+    SemanticCriterion,
     StepOutputRef,
     TaskPlanV2,
     TaskStepV2,
@@ -776,6 +784,7 @@ _DRAFT_STEP_KEYS = frozenset(
     {
         "id",
         "title",
+        "intent",
         "capability",
         "profile_id",
         "dependencies",
@@ -785,19 +794,34 @@ _DRAFT_STEP_KEYS = frozenset(
         "reviewed_checks",
     }
 )
-_DRAFT_CHECK_KEYS = frozenset(
-    {
-        "criterion_id",
-        "kind",
-        "required",
-        "csv_input",
-        "csv_column",
-        "csv_operation",
-        "json_path",
-        "output_alias",
-        "target",
-    }
-)
+_BASE_CHECK_KEYS = frozenset({"criterion_id", "kind", "required"})
+_KIND_CHECK_KEYS: dict[str, frozenset[str]] = {
+    "json_shape": frozenset({"required_keys", "output_alias", "evidence_ref"}),
+    "required_keys": frozenset({"keys", "output_alias", "evidence_ref"}),
+    "numeric_value": frozenset(
+        {"csv_input", "csv_column", "csv_operation", "json_path", "output_alias"}
+    ),
+    "row_count": frozenset({"minimum", "maximum", "output_alias", "evidence_ref"}),
+    "date_coverage": frozenset({"start", "end", "output_alias", "evidence_ref"}),
+    "image_structure": frozenset(
+        {"minimum_width", "minimum_height", "output_alias", "evidence_ref"}
+    ),
+    "semantic": frozenset(
+        {
+            "question",
+            "predicate",
+            "left_path",
+            "right_path",
+            "right_column",
+            "column",
+            "expected_values",
+            "output_alias",
+            "evidence_ref",
+            "evidence_refs",
+            "input_names",
+        }
+    ),
+}
 
 
 def validate_plan_draft(
@@ -841,13 +865,12 @@ def validate_plan_draft(
         raise ProviderError(
             "invalid_response", safe_message="The plan draft states no goal or summary."
         )
-    # The goal is the admitted request restated, not a fresh wish: a draft whose
-    # goal is not drawn from what this run's admission landed cannot be bound
-    # to the request the user approved, so the stage abstains rather than
-    # planning something else.
+    # The goal is grounded in the admitted request/context, not an unrelated wish:
+    # a draft whose goal has no grounding in what this run's admission landed
+    # cannot be bound to the request the user approved, so the stage abstains.
     request_text = _admitted_request_text(catalog)
     request_words = _normalize_text(request_text) if request_text is not None else ""
-    if request_text is None or _normalize_text(goal) not in request_words:
+    if not _goal_is_grounded(goal, request_text, catalog):
         raise ProviderError(
             "invalid_response",
             safe_message="The plan goal does not restate the admitted request.",
@@ -924,6 +947,11 @@ def validate_plan_draft(
         title = item.get("title")
         if not isinstance(step_id, str) or not isinstance(title, str) or not title:
             raise ProviderError("invalid_response", safe_message="A plan step names no id or title.")
+        step_intent = item.get("intent")
+        if step_intent is not None and (not isinstance(step_intent, str) or not step_intent):
+            raise ProviderError(
+                "invalid_response", safe_message="A plan step declares a malformed intent."
+            )
 
         named = item.get("capability")
         capability = None
@@ -937,6 +965,18 @@ def validate_plan_draft(
                 raise ProviderError(
                     "invalid_response",
                     safe_message=f"The plan named capability {named} this run was not given.",
+                )
+            try:
+                definition = get_tool_definition_by_id(named)
+            except LookupError as unknown:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=f"The plan named unknown capability {named}.",
+                ) from unknown
+            if not definition.model_selectable:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=f"The plan named operator-only capability {named}.",
                 )
             capability = ref
         profile_id = item.get("profile_id")
@@ -1031,18 +1071,22 @@ def validate_plan_draft(
             )
 
         seen.add(step_id)
-        built.append(
-            TaskStepV2(
-                id=step_id,
-                title=title,
-                dependencies=tuple(dependencies),
-                capability=capability,
-                profile_id=profile_id,
-                input_bindings=tuple(input_bindings),
-                output_aliases=tuple(output_aliases),
-                completion_criteria=tuple(criteria),
+        try:
+            built.append(
+                TaskStepV2(
+                    id=step_id,
+                    title=title,
+                    intent=step_intent,
+                    dependencies=tuple(dependencies),
+                    capability=capability,
+                    profile_id=profile_id,
+                    input_bindings=tuple(input_bindings),
+                    output_aliases=tuple(output_aliases),
+                    completion_criteria=tuple(criteria),
+                )
             )
-        )
+        except ValidationError as invalid:
+            raise ProviderError("invalid_response", cause=invalid) from invalid
 
     if len({step.id for step in built}) != len(built):
         raise ProviderError("invalid_response", safe_message="Plan step identifiers must be distinct.")
@@ -1093,6 +1137,70 @@ def _admitted_request_text(catalog) -> str | None:
         return None
     texts = [item.text for item in catalog.message_refs if item.text]
     return " ".join(texts) if texts else None
+
+
+_GOAL_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "has",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "me",
+        "of",
+        "on",
+        "or",
+        "please",
+        "that",
+        "the",
+        "this",
+        "to",
+        "under",
+        "using",
+        "with",
+    }
+)
+
+
+def _goal_terms(text: str) -> set[str]:
+    return {
+        token
+        for token in _normalize_text(text).split()
+        if token and token not in _GOAL_STOPWORDS
+    }
+
+
+def _goal_is_grounded(goal: str, request_text: str | None, catalog) -> bool:
+    if request_text is None:
+        return False
+    goal_tokens = _goal_terms(goal)
+    request_tokens = _goal_terms(request_text)
+    if not goal_tokens or not request_tokens:
+        return False
+    context_tokens = set(request_tokens)
+    if catalog is not None:
+        for item in (*catalog.artifact_refs, *catalog.result_refs):
+            if getattr(item, "display_name", None):
+                context_tokens |= _goal_terms(item.display_name)
+            if getattr(item, "text", None):
+                context_tokens |= _goal_terms(item.text)
+    overlap = goal_tokens & context_tokens
+    return (
+        bool(goal_tokens & request_tokens)
+        and len(overlap) >= min(2, len(request_tokens))
+        and (len(overlap) / len(goal_tokens)) >= 0.25
+    )
 
 
 def _requested_operations(text: str) -> tuple[frozenset[str], frozenset[str]]:
@@ -1281,6 +1389,241 @@ _COLUMN_STOPWORDS = frozenset(
 )
 
 
+def _resolve_output_binding(
+    alias: str,
+    *,
+    step_id: str,
+    output_aliases,
+    capability,
+    input_selectors: tuple[tuple[str, str], ...],
+) -> EvidenceBinding:
+    producers = [producer for producer, sel_alias in input_selectors if sel_alias == alias]
+    if capability is None:
+        if alias in output_aliases or len(producers) != 1:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=(
+                    "A result-only step's check cites no single declared input "
+                    "output the request named."
+                ),
+            )
+        return EvidenceBinding(
+            kind="step_output",
+            selector=StepOutputRef(step_id=producers[0], alias=alias),
+        )
+    if alias in output_aliases:
+        return EvidenceBinding(
+            kind="step_output",
+            selector=StepOutputRef(step_id=step_id, alias=alias),
+        )
+    if len(producers) == 1:
+        return EvidenceBinding(
+            kind="step_output",
+            selector=StepOutputRef(step_id=producers[0], alias=alias),
+        )
+    raise ProviderError(
+        "invalid_response",
+        safe_message="A reviewed check names an undeclared output alias.",
+    )
+
+
+def _resolve_evidence_ref(
+    ref,
+    *,
+    resolved_names: dict[str, EvidenceRef],
+    step_id: str,
+    output_aliases,
+    capability,
+    input_selectors: tuple[tuple[str, str], ...],
+) -> EvidenceBinding:
+    if isinstance(ref, dict) and set(ref) == {"step_id", "alias"}:
+        producer = ref.get("step_id")
+        alias = ref.get("alias")
+        if (
+            isinstance(producer, str)
+            and isinstance(alias, str)
+            and (
+                (producer, alias) in input_selectors
+                or (
+                    capability is not None
+                    and producer == step_id
+                    and alias in output_aliases
+                )
+            )
+        ):
+            return EvidenceBinding(
+                kind="step_output",
+                selector=StepOutputRef(step_id=producer, alias=alias),
+            )
+        raise ProviderError(
+            "invalid_response",
+            safe_message="A reviewed check names an undeclared step output selector.",
+        )
+    if not isinstance(ref, str) or not ref:
+        raise ProviderError(
+            "invalid_response",
+            safe_message="A reviewed check declares a malformed evidence reference.",
+        )
+    if ref in resolved_names:
+        artifact = resolved_names[ref]
+        return EvidenceBinding(
+            kind="artifact",
+            ref=artifact.id,
+            expected_sha256=artifact.sha256,
+        )
+    if (capability is not None and ref in output_aliases) or (
+        len([producer for producer, alias in input_selectors if alias == ref]) == 1
+    ):
+        return _resolve_output_binding(
+            ref,
+            step_id=step_id,
+            output_aliases=output_aliases,
+            capability=capability,
+            input_selectors=input_selectors,
+        )
+    raise ProviderError(
+        "invalid_response",
+        safe_message="A reviewed check names an un-admitted evidence reference.",
+    )
+
+
+def _single_binding(
+    check: dict,
+    *,
+    resolved_names: dict[str, EvidenceRef],
+    step_id: str,
+    output_aliases,
+    capability,
+    input_selectors: tuple[tuple[str, str], ...],
+) -> EvidenceBinding:
+    has_alias = check.get("output_alias") is not None
+    has_ref = check.get("evidence_ref") is not None
+    if has_alias == has_ref:
+        raise ProviderError(
+            "invalid_response",
+            safe_message="A reviewed check must name exactly one output_alias or evidence_ref.",
+        )
+    if has_alias:
+        alias = check["output_alias"]
+        if not isinstance(alias, str) or not alias:
+            raise ProviderError(
+                "invalid_response",
+                safe_message="A reviewed check declares a malformed output_alias.",
+            )
+        return _resolve_output_binding(
+            alias,
+            step_id=step_id,
+            output_aliases=output_aliases,
+            capability=capability,
+            input_selectors=input_selectors,
+        )
+    return _resolve_evidence_ref(
+        check["evidence_ref"],
+        resolved_names=resolved_names,
+        step_id=step_id,
+        output_aliases=output_aliases,
+        capability=capability,
+        input_selectors=input_selectors,
+    )
+
+
+def _semantic_bindings(
+    check: dict,
+    *,
+    resolved_names: dict[str, EvidenceRef],
+    step_id: str,
+    output_aliases,
+    capability,
+    input_selectors: tuple[tuple[str, str], ...],
+) -> tuple[EvidenceBinding, ...]:
+    bindings: list[EvidenceBinding] = []
+    if check.get("output_alias") is not None:
+        alias = check["output_alias"]
+        if not isinstance(alias, str) or not alias:
+            raise ProviderError(
+                "invalid_response",
+                safe_message="A semantic check declares a malformed output_alias.",
+            )
+        bindings.append(
+            _resolve_output_binding(
+                alias,
+                step_id=step_id,
+                output_aliases=output_aliases,
+                capability=capability,
+                input_selectors=input_selectors,
+            )
+        )
+    if check.get("evidence_ref") is not None:
+        bindings.append(
+            _resolve_evidence_ref(
+                check["evidence_ref"],
+                resolved_names=resolved_names,
+                step_id=step_id,
+                output_aliases=output_aliases,
+                capability=capability,
+                input_selectors=input_selectors,
+            )
+        )
+    if check.get("evidence_refs") is not None:
+        refs = check["evidence_refs"]
+        if not isinstance(refs, list):
+            raise ProviderError(
+                "invalid_response",
+                safe_message="A semantic check declares malformed evidence_refs.",
+            )
+        for item in refs:
+            bindings.append(
+                _resolve_evidence_ref(
+                    item,
+                    resolved_names=resolved_names,
+                    step_id=step_id,
+                    output_aliases=output_aliases,
+                    capability=capability,
+                    input_selectors=input_selectors,
+                )
+            )
+    if check.get("input_names") is not None:
+        names = check["input_names"]
+        if not isinstance(names, list) or any(not isinstance(n, str) for n in names):
+            raise ProviderError(
+                "invalid_response",
+                safe_message="A semantic check declares malformed input_names.",
+            )
+        for name in names:
+            if name not in resolved_names:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="A semantic check names an un-admitted input.",
+                )
+            artifact = resolved_names[name]
+            bindings.append(
+                EvidenceBinding(
+                    kind="artifact",
+                    ref=artifact.id,
+                    expected_sha256=artifact.sha256,
+                )
+            )
+    if not bindings:
+        raise ProviderError(
+            "invalid_response",
+            safe_message="A semantic check must cite at least one admitted evidence binding.",
+        )
+    return tuple(bindings)
+
+
+def _str_list_tuple(value, *, field_name: str, allow_empty: bool = False) -> tuple[str, ...]:
+    if value is None and allow_empty:
+        return ()
+    if not isinstance(value, list) or (not allow_empty and not value) or any(
+        not isinstance(item, str) or not item for item in value
+    ):
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"A reviewed check declares malformed {field_name}.",
+        )
+    return tuple(value)
+
+
 def _rebuild_criterion(
     check,
     resolved_names: dict[str, EvidenceRef],
@@ -1290,131 +1633,275 @@ def _rebuild_criterion(
     request_binding: tuple[str, str, str, str] | None,
     capability,
     input_selectors: tuple[tuple[str, str], ...],
-) -> NumericValueCriterion:
-    """Rebuild one reviewed numeric criterion from the admitted request and bytes.
-
-    The model may name the CSV input, column, operation and JSON path; the
-    server supplies the artifact identity, the expected digest and the
-    resolved output selector, and refuses any model-selected literal target on
-    a CSV-derived criterion - the expectation comes from the admitted bytes.
-    The operation, the column it applies to and the output it lands in are
-    additionally bound to the admitted request: a draft that answers a
-    different question than the one the user approved is refused here, so
-    "correct" never means whatever the model chose. When the request leaves
-    that binding ambiguous, the binding cannot be established and the stage
-    abstains.
-    """
-    if not isinstance(check, dict) or not set(check) <= _DRAFT_CHECK_KEYS:
+) -> CompletionCriterion:
+    """Rebuild one reviewed criterion across the 7 maintained families."""
+    if not isinstance(check, dict):
         raise ProviderError(
             "invalid_response", safe_message="A reviewed check declares fields this stage does not."
         )
     kind = check.get("kind")
-    if kind != "numeric_value":
-        raise ProviderError(
-            "invalid_response", safe_message="This stage admits only the reviewed numeric criterion."
-        )
-    if "target" in check:
+    if kind == "numeric_value" and "target" in check:
         raise ProviderError(
             "invalid_response",
             safe_message="A CSV-derived numeric expectation may not carry a model-selected target.",
         )
+    allowed_keys = _KIND_CHECK_KEYS.get(kind) if isinstance(kind, str) else None
+    if allowed_keys is None:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Unsupported reviewed check kind {kind!r}.",
+        )
+    if not set(check) <= (_BASE_CHECK_KEYS | allowed_keys):
+        raise ProviderError(
+            "invalid_response", safe_message="A reviewed check declares fields this stage does not."
+        )
     criterion_id = check.get("criterion_id")
-    csv_input = check.get("csv_input")
-    csv_column = check.get("csv_column")
-    csv_operation = check.get("csv_operation")
-    json_path = check.get("json_path")
-    output_alias = check.get("output_alias")
+    if not isinstance(criterion_id, str) or not criterion_id:
+        raise ProviderError(
+            "invalid_response", safe_message="A reviewed check names no criterion_id."
+        )
     required = check.get("required", True)
-    if not isinstance(criterion_id, str) or not isinstance(csv_input, str) or csv_input not in resolved_names:
-        raise ProviderError("invalid_response", safe_message="A reviewed check names an un-admitted CSV input.")
-    if not isinstance(csv_column, str) or not csv_column:
-        raise ProviderError("invalid_response", safe_message="A reviewed check names no CSV column.")
-    if not isinstance(csv_operation, str) or csv_operation not in (
-        "count",
-        "sum",
-        "mean",
-        "min",
-        "max",
-    ):
-        raise ProviderError("invalid_response", safe_message="A reviewed check declares an unreviewed numeric operation.")
-    # The question is the request's, not the model's: the request named one
-    # operation, the column that operation applies to and the file its answer
-    # lands in. A draft that answers another operation, measures another
-    # column or writes another path answers a different question than the
-    # user approved; a request that leaves that triple ambiguous cannot be
-    # bound at all, so the stage abstains.
-    if request_binding is None:
+    if not isinstance(required, bool):
         raise ProviderError(
-            "invalid_response",
-            safe_message=(
-                "The admitted request does not name one operation, one column and "
-                "one output the criterion can bind to."
-            ),
+            "invalid_response", safe_message="A reviewed check declares a non-boolean required flag."
         )
-    bound_operation, bound_column, bound_output, bound_key = request_binding
-    if csv_operation != bound_operation:
-        raise ProviderError(
-            "invalid_response",
-            safe_message=(
-                "The reviewed check asks a numeric question the admitted request "
-                "did not ask."
-            ),
-        )
-    if _normalize_text(csv_column) != bound_column:
-        raise ProviderError(
-            "invalid_response",
-            safe_message=(
-                "The reviewed check measures a column the admitted request's "
-                "operation never applied to."
-            ),
-        )
-    if not isinstance(json_path, list) or tuple(json_path) != (bound_key,):
-        raise ProviderError(
-            "invalid_response",
-            safe_message=(
-                "The reviewed check names an output path the admitted request "
-                "never named for its answer."
-            ),
-        )
-    if not isinstance(output_alias, str) or output_alias != bound_output:
-        raise ProviderError(
-            "invalid_response",
-            safe_message=(
-                "The reviewed check answers into an output the admitted request "
-                "never asked to write."
-            ),
-        )
-    if capability is None:
-        # A result-only step publishes nothing of its own: its criterion can
-        # only cite a DECLARED verified input - exactly one of the step's
-        # selectors must name the output the request asked for, so the
-        # evidence is the producer's published alias, never an output this
-        # step would invent.
-        producers = [producer for producer, alias in input_selectors if alias == output_alias]
-        if output_alias in output_aliases or len(producers) != 1:
+    binding_ctx = {
+        "resolved_names": resolved_names,
+        "step_id": step_id,
+        "output_aliases": output_aliases,
+        "capability": capability,
+        "input_selectors": input_selectors,
+    }
+
+    try:
+        if kind == "json_shape":
+            binding = _single_binding(check, **binding_ctx)
+            required_keys = _str_list_tuple(
+                check.get("required_keys"), field_name="required_keys"
+            )
+            return JsonShapeCriterion(
+                criterion_id=criterion_id,
+                kind="json_shape",
+                required=required,
+                evidence_bindings=(binding,),
+                required_keys=required_keys,
+            )
+
+        if kind == "required_keys":
+            binding = _single_binding(check, **binding_ctx)
+            keys = _str_list_tuple(check.get("keys"), field_name="keys")
+            return RequiredKeysCriterion(
+                criterion_id=criterion_id,
+                kind="required_keys",
+                required=required,
+                evidence_bindings=(binding,),
+                keys=keys,
+            )
+
+        if kind == "row_count":
+            binding = _single_binding(check, **binding_ctx)
+            minimum = check.get("minimum")
+            maximum = check.get("maximum")
+            if (
+                isinstance(minimum, bool)
+                or not isinstance(minimum, int)
+                or isinstance(maximum, bool)
+                or not isinstance(maximum, int)
+            ):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="A row_count check requires integer minimum and maximum bounds.",
+                )
+            return RowCountCriterion(
+                criterion_id=criterion_id,
+                kind="row_count",
+                required=required,
+                evidence_bindings=(binding,),
+                minimum=minimum,
+                maximum=maximum,
+            )
+
+        if kind == "date_coverage":
+            binding = _single_binding(check, **binding_ctx)
+            start = check.get("start")
+            end = check.get("end")
+            if not isinstance(start, str) or not isinstance(end, str):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="A date_coverage check requires start and end dates.",
+                )
+            return DateCoverageCriterion(
+                criterion_id=criterion_id,
+                kind="date_coverage",
+                required=required,
+                evidence_bindings=(binding,),
+                start=start,
+                end=end,
+            )
+
+        if kind == "image_structure":
+            binding = _single_binding(check, **binding_ctx)
+            min_w = check.get("minimum_width")
+            min_h = check.get("minimum_height")
+            if (
+                isinstance(min_w, bool)
+                or not isinstance(min_w, int)
+                or isinstance(min_h, bool)
+                or not isinstance(min_h, int)
+            ):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="An image_structure check requires integer minimum dimensions.",
+                )
+            return ImageStructureCriterion(
+                criterion_id=criterion_id,
+                kind="image_structure",
+                required=required,
+                evidence_bindings=(binding,),
+                minimum_width=min_w,
+                minimum_height=min_h,
+            )
+
+        if kind == "semantic":
+            question = check.get("question")
+            if not isinstance(question, str) or not question:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="A semantic check requires a non-empty question.",
+                )
+            predicate = check.get("predicate")
+            if predicate is not None and not isinstance(predicate, str):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="A semantic check declares a malformed predicate.",
+                )
+            column = check.get("column")
+            if column is not None and (not isinstance(column, str) or not column):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="A semantic check declares a malformed column.",
+                )
+            right_column = check.get("right_column")
+            if right_column is not None and (
+                not isinstance(right_column, str) or not right_column
+            ):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="A semantic check declares a malformed right_column.",
+                )
+            bindings = _semantic_bindings(check, **binding_ctx)
+            left_path = _str_list_tuple(
+                check.get("left_path"), field_name="left_path", allow_empty=True
+            )
+            right_path = _str_list_tuple(
+                check.get("right_path"), field_name="right_path", allow_empty=True
+            )
+            if (
+                predicate in ("equal_normalized", "numeric_agree")
+                and len(bindings) == 1
+                and left_path == right_path
+            ):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="A semantic check over one artifact cannot compare identical paths.",
+                )
+            return SemanticCriterion(
+                criterion_id=criterion_id,
+                kind="semantic",
+                required=required,
+                evidence_bindings=bindings,
+                question=question,
+                predicate=predicate,
+                left_path=left_path,
+                right_path=right_path,
+                right_column=right_column,
+                column=column,
+                expected_values=_str_list_tuple(
+                    check.get("expected_values"),
+                    field_name="expected_values",
+                    allow_empty=True,
+                ),
+            )
+
+        csv_input = check.get("csv_input")
+        csv_column = check.get("csv_column")
+        csv_operation = check.get("csv_operation")
+        json_path = check.get("json_path")
+        output_alias = check.get("output_alias")
+        if not isinstance(csv_input, str) or csv_input not in resolved_names:
+            raise ProviderError(
+                "invalid_response", safe_message="A reviewed check names an un-admitted CSV input."
+            )
+        if not isinstance(csv_column, str) or not csv_column:
+            raise ProviderError(
+                "invalid_response", safe_message="A reviewed check names no CSV column."
+            )
+        if not isinstance(csv_operation, str) or csv_operation not in (
+            "count",
+            "sum",
+            "mean",
+            "min",
+            "max",
+        ):
+            raise ProviderError(
+                "invalid_response",
+                safe_message="A reviewed check declares an unreviewed numeric operation.",
+            )
+        if request_binding is None:
             raise ProviderError(
                 "invalid_response",
                 safe_message=(
-                    "A result-only step's check cites no single declared input "
-                    "output the request named."
+                    "The admitted request does not name one operation, one column and "
+                    "one output the criterion can bind to."
                 ),
             )
-        evidence_step_id = producers[0]
-    else:
-        if output_alias not in output_aliases:
-            raise ProviderError("invalid_response", safe_message="A reviewed check names an undeclared output alias.")
-        evidence_step_id = step_id
-    artifact = resolved_names[csv_input]
-    try:
+        bound_operation, bound_column, bound_output, bound_key = request_binding
+        if csv_operation != bound_operation:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=(
+                    "The reviewed check asks a numeric question the admitted request "
+                    "did not ask."
+                ),
+            )
+        if _normalize_text(csv_column) != bound_column:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=(
+                    "The reviewed check measures a column the admitted request's "
+                    "operation never applied to."
+                ),
+            )
+        if not isinstance(json_path, list) or tuple(json_path) != (bound_key,):
+            raise ProviderError(
+                "invalid_response",
+                safe_message=(
+                    "The reviewed check names an output path the admitted request "
+                    "never named for its answer."
+                ),
+            )
+        if not isinstance(output_alias, str) or output_alias != bound_output:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=(
+                    "The reviewed check answers into an output the admitted request "
+                    "never asked to write."
+                ),
+            )
+        step_binding = _resolve_output_binding(
+            output_alias,
+            step_id=step_id,
+            output_aliases=output_aliases,
+            capability=capability,
+            input_selectors=input_selectors,
+        )
+        artifact = resolved_names[csv_input]
         return NumericValueCriterion(
             criterion_id=criterion_id,
             kind="numeric_value",
-            required=bool(required),
+            required=required,
             evidence_bindings=(
-                EvidenceBinding(
-                    kind="step_output",
-                    selector=StepOutputRef(step_id=evidence_step_id, alias=output_alias),
-                ),
+                step_binding,
                 EvidenceBinding(
                     kind="artifact",
                     ref=artifact.id,

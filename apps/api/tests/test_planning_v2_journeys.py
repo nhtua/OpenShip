@@ -1448,14 +1448,15 @@ def test_default_ceilings_are_reported_honestly(monkeypatch, tmp_path):
     (``runs/tasks/v6_state.py:42``) reads that setting into the cycle row it
     creates; ``runs/tasks/state.py:283`` refuses a cycle above that setting. The
     lane never widens a loop limit either (the declared rows stay at the
-    admission door's writes). A tool-carrying model request is only admitted
-    while one further request can still be reserved, so the third generation -
-    the repair attempt - is admitted by the maintained budget WITH ITS TOOL
-    LIST TAKEN OFF: the transport's recorded evidence pins the request the
-    budget admitted asked ``tool_choice='none'``, so the ceiling - never the
-    script - is what refuses that tool call. The prose answer leaves no new
-    call, and the maintained machinery refuses the stale re-dispatch at its
-    own ``invalid_request`` door with nothing new minted: one sandbox command
+    admission door's writes). Under Task 4's ``RunBudget``, a v6 run's attempt
+    budget spans ``episode_limits.max_generation_attempts`` (5 here, from the
+    profile's ``max_attempts``) and keeps ``tool_calls_allowed=True`` because
+    each step dispatches through the gateway without reserving a follow-up
+    model turn inside ``run_model_turn``, so the third generation - the repair
+    attempt - asks ``tool_choice='auto'`` while staying within the 3-attempt
+    repair cycle grant. When the model returns prose without calling a tool,
+    the maintained machinery refuses the stale re-dispatch at its own
+    ``invalid_request`` door with nothing new minted: one sandbox command
     ran, three model legs were asked, two attempt rows are durable. The claim
     this lane states is exactly the CYCLE AUTHORITY'S refusal: attempt ordinal
     4 of a three-grant cycle is refused by the door itself with
@@ -1479,10 +1480,10 @@ def test_default_ceilings_are_reported_honestly(monkeypatch, tmp_path):
     assert switch_out["cursor"]["next_action"] == "repair"
     step_out2 = _task_node(journey.graph, "step", journey.state, switch_out["cursor"])
     assert step_out2["cursor"]["attempt"] == 2, "the repair attempt stayed within the cycle grant"
-    assert journey.transport.seen[2]["tool_choice"] == "none", (
-        "the maintained budget admitted the third generation with its tool "
-        "list taken off: the deployment's own ceiling is what narrowed this "
-        "request, and the static script answered exactly what was asked"
+    assert journey.transport.seen[2]["tool_choice"] == "auto", (
+        "under Task 4's RunBudget, a v6 step within the 5-attempt episode cap "
+        "asks tool_choice='auto' because gateway dispatch needs no follow-up "
+        "model turn inside the same request"
     )
     with pytest.raises(ProviderError) as refused:
         _task_node(journey.graph, "dispatch", journey.state, step_out2["cursor"])
