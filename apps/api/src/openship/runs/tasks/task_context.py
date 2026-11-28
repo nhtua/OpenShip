@@ -71,7 +71,6 @@ def current_task_context(db: Session, *, run_id: UUID) -> TaskExecutionContext:
     run = db.get(Run, run_id)
     if run is None or (run.graph_version or 1) != 6:
         raise ValueError("current task context requires a v6 chat run")
-    execution = ExecutionConfigV6.model_validate_json(run.execution_configuration or "")
     binding = db.query(TaskRunBinding).filter_by(run_id=run.id).one_or_none()
     task = (
         db.get(TaskRecord, binding.task_id)
@@ -80,6 +79,15 @@ def current_task_context(db: Session, *, run_id: UUID) -> TaskExecutionContext:
     )
     if task is None or task.graph_version != 6:
         raise ValueError("the current run is not a member of a v6 task")
+    recorded = run.execution_configuration
+    if recorded is None and run.id != task.run_id:
+        # An approval-recorded successor carries no snapshot of its own until
+        # the admission door pins it at its claim, so before that claim it
+        # reads the task's own root snapshot -- the same payload the door
+        # writes, re-rooted by construction -- and this reader writes nothing.
+        root = db.get(Run, task.run_id)
+        recorded = root.execution_configuration if root is not None else None
+    execution = ExecutionConfigV6.model_validate_json(recorded or "")
     session = db.get(ConversationSession, execution.session_id)
     if (
         session is None

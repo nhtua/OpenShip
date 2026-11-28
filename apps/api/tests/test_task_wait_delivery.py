@@ -1,5 +1,6 @@
 """Lifecycle integration for parked task decisions."""
 
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -482,3 +483,227 @@ async def test_parked_delivery_returns_execution_pool_capacity():
                 assert await slot.run(lambda db: db.is_active)
     finally:
         await pool.close()
+
+
+# --- Slice 6C: the parked-wait doors over the whole v6 wait surface ---
+
+
+def _parked_wait(db, kind: str, status: str, *, expires_in: timedelta):
+    """One committed parking transaction, restated as the maintained park door's
+    record: a v6 run at the exact waiting status the open request names, its
+    task and job fences moved with the run, and the claim already released.
+    ``expires_in`` is the request's wall-clock deadline from now."""
+    from src.openship.runs.models import RunJob
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.runs.tasks.models import TaskDecisionRecord, TaskRecord
+    from tests.test_task_state import _identity
+
+    user, project, conversation, run, _claim = _identity(db)
+    run.graph_version = 6
+    run.status = status
+    session = ConversationSession(
+        conversation_id=conversation.id,
+        project_id=project.id,
+        epoch=1,
+        graph_version=6,
+        state_version=1,
+        owner_run_id=run.id,
+        owner_fence=run.fence,
+        status="active",
+    )
+    db.add(session)
+    db.flush()
+    run.session_id = session.id
+    task = TaskRecord(
+        run_id=run.id,
+        project_id=project.id,
+        conversation_id=conversation.id,
+        initiator_id=user.id,
+        graph_version=6,
+        status="waiting",
+        fence=run.fence,
+    )
+    db.add(task)
+    db.flush()
+    db.add(
+        TaskDecisionRecord(
+            task_id=task.id,
+            run_id=run.id,
+            request_id=uuid.uuid4(),
+            kind=kind,
+            plan_revision=1,
+            expected_digest="f" * 64,
+            state="open",
+            schema_version=2,
+            expires_at=datetime.now(UTC) + expires_in,
+        )
+    )
+    job = db.query(RunJob).filter_by(run_id=run.id).one()
+    job.fence = run.fence
+    job.owner_id = job.lease_until = None
+    db.commit()
+    return run, task
+
+
+@pytest.mark.parametrize(
+    "kind,status,acknowledged",
+    [
+        ("plan_confirmation", "waiting_plan", True),
+        ("configuration", "waiting_config", True),
+        ("clarification", "waiting_input", True),
+        ("recovery", "waiting_input", True),
+        ("execution_continuation", "waiting_input", False),
+        ("repair_cycle", "waiting_input", False),
+        ("combined_continuation", "waiting_input", False),
+    ],
+)
+def test_parked_wait_pairs_run_status_with_request_kind(kind, status, acknowledged):
+    """All 7 wait kinds park at the exact status ``_park_v6_interrupt`` now
+    writes, and the delivery door recognizes the parked transaction for each
+    of them only when the run's status names that kind: the four human-facing
+    kinds ack the wait, the three continuation kinds stay governed by the
+    resolution hook, so an open one keeps ``task_wait_incomplete``."""
+    from src.openship.messaging.delivery import durable_task_wait
+    from src.openship.runs.models import RunJob
+
+    with TestSessionLocal() as db:
+        run, _task = _parked_wait(db, kind, status, expires_in=timedelta(hours=1))
+        job = db.query(RunJob).filter_by(run_id=run.id).one()
+        assert durable_task_wait(db, run, job) is acknowledged
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["execution_continuation", "repair_cycle", "combined_continuation"],
+)
+def test_continuation_wait_resolves_only_after_the_wall_clock_passes(kind):
+    """The three continuation kinds are governed by ``resolved_wait_reconciliation``
+    through the wait-to-END door: an OPEN request before its deadline reconciles
+    nothing (the delivery side never auto-resolves), the same request past its
+    deadline writes the durable ``expired`` word and times the run out."""
+    from src.openship.messaging.delivery import resolved_wait_reconciliation
+    from src.openship.runs.models import Run
+    from src.openship.runs.tasks.models import TaskDecisionRecord
+
+    with TestSessionLocal() as db:
+        run, _task = _parked_wait(
+            db, kind, "waiting_input", expires_in=timedelta(hours=1)
+        )
+        assert resolved_wait_reconciliation(db, run) is False
+        decision = db.query(TaskDecisionRecord).filter_by(run_id=run.id).one()
+        decision.expires_at = datetime.now(UTC) - timedelta(days=1)
+        db.commit()
+        assert resolved_wait_reconciliation(db, run) is True
+        assert decision.state == "expired"
+        assert db.get(Run, run.id).status == "timed_out"
+
+
+def test_successor_run_parking_a_second_wait_passes_both_doors():
+    """A successor run owns no TaskRecord of its own: the second wait it parked
+    belongs to the task its continuation binding names, so both doors resolve
+    the task through ``task_for_run`` instead of missing the park. The task's
+    ledger now records the origin's settled wait as a schema-2 row this run
+    does not own plus this run's open schema-2 row, and the hook resolves the
+    wait by the run: the multi-wait ledger neither crashes nor lets the
+    settled history hijack the later wait-to-END."""
+    from src.openship.messaging.delivery import (
+        durable_task_wait,
+        resolved_wait_reconciliation,
+    )
+    from src.openship.runs.models import Run, RunJob
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.runs.tasks.models import (
+        TaskDecisionRecord,
+        TaskRecord,
+        TaskRunBinding,
+    )
+    from tests.test_task_state import _identity
+
+    with TestSessionLocal() as db:
+        user, project, conversation, origin_run, claim = _identity(db)
+        origin_run.graph_version = 6
+        session = ConversationSession(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="active",
+        )
+        db.add(session)
+        db.flush()
+        origin_run.session_id = session.id
+        task = TaskRecord(
+            run_id=origin_run.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            initiator_id=user.id,
+            graph_version=6,
+            status="waiting",
+            fence=claim.fence,
+        )
+        db.add(task)
+        db.flush()
+        successor = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            session_id=session.id,
+            graph_thread_id=str(session.id),
+            status="waiting_input",
+            kind="chat",
+            graph_version=6,
+            fence=claim.fence + 1,
+        )
+        db.add(successor)
+        db.flush()
+        session.owner_run_id = successor.id
+        session.owner_fence = successor.fence
+        task.fence = successor.fence
+        db.add(
+            RunJob(
+                run_id=successor.id,
+                fence=successor.fence,
+                owner_id=None,
+                lease_until=None,
+            )
+        )
+        db.add(TaskRunBinding(task_id=task.id, run_id=successor.id))
+        db.flush()
+        # The origin's wait already settled as a schema-2 row this run does
+        # not own: multi-wait history the later wait-to-END must ignore.
+        db.add(
+            TaskDecisionRecord(
+                task_id=task.id,
+                run_id=origin_run.id,
+                request_id=uuid.uuid4(),
+                kind="plan_confirmation",
+                plan_revision=1,
+                expected_digest="f" * 64,
+                state="confirmed",
+                schema_version=2,
+                expires_at=datetime.now(UTC) - timedelta(days=1),
+            )
+        )
+        # This run parked its own second wait, still open.
+        db.add(
+            TaskDecisionRecord(
+                task_id=task.id,
+                run_id=successor.id,
+                request_id=uuid.uuid4(),
+                kind="clarification",
+                plan_revision=1,
+                expected_digest="f" * 64,
+                state="open",
+                schema_version=2,
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+        )
+        db.commit()
+        successor_job = db.query(RunJob).filter_by(run_id=successor.id).one()
+        assert durable_task_wait(db, successor, successor_job) is True
+        assert resolved_wait_reconciliation(db, successor) is False
+        open_row = db.query(TaskDecisionRecord).filter_by(run_id=successor.id).one()
+        open_row.expires_at = datetime.now(UTC) - timedelta(days=1)
+        db.commit()
+        assert resolved_wait_reconciliation(db, successor) is True
+        assert open_row.state == "expired"

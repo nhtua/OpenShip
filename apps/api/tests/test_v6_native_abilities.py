@@ -3301,8 +3301,9 @@ def test_session_owner_releases_to_idle_after_end_and_failure(
 
     A completed episode, a cancelled run and a reconciled expired lease - in
     BOTH its branches, the terminal failure and the non-terminal re-queue -
-    all end with the session idle and no owner token, so a successor claim
-    re-acquires instead of deferring on a stale writer.
+    all end with NO owner token, so a successor claim re-acquires instead of
+    deferring on a stale writer. The Copilot end leg now parks a durable
+    approval wait, so its session says "waiting" instead of "idle".
     """
     from datetime import UTC, datetime
 
@@ -3323,10 +3324,10 @@ def test_session_owner_releases_to_idle_after_end_and_failure(
                 .one()
             )
 
-    def _released(conversation_id, label):
+    def _released(conversation_id, label, status="idle"):
         session = _session(conversation_id)
         assert (session.status, session.owner_run_id, session.owner_fence) == (
-            "idle",
+            status,
             None,
             None,
         ), f"{label} left a writer owning the session"
@@ -3340,7 +3341,8 @@ def test_session_owner_releases_to_idle_after_end_and_failure(
             monkeypatch, client, authorized_client, root, scenario="native-wages", tools=True
         )
 
-    # 1. terminal END: the episode completes and releases its own writer.
+    # 1. terminal END: the Copilot plan parks its approval wait and releases
+    #    its own writer (no owner token stays, the session says "waiting").
     end_journey = _journey("end")
     end_conversation = end_journey.create_conversation(title="Release at end")
     end_journey.enable_sandbox()
@@ -3350,7 +3352,7 @@ def test_session_owner_releases_to_idle_after_end_and_failure(
         "status_code"
     ] == 202
     assert end_journey.drain() == [True]
-    _released(end_conversation, "the completed episode")
+    _released(end_conversation, "the parked Copilot plan", "waiting")
 
     # 2. cancellation while the writer still owns the session.
     cancel_journey = _journey("cancel")
@@ -3385,7 +3387,18 @@ def test_session_owner_releases_to_idle_after_end_and_failure(
     with TestSessionLocal() as db:
         db.query(RunJob).filter(RunJob.run_id == holder.run_id).one().lease_until = _LEASE_PAST
         db.commit()
-        assert reconcile_expired(db) == 1, "an expired lease is reconciled"
+        reclaimed = reconcile_expired(db)
+        # Reconciliation is installation-wide: other expired leases in the
+        # shared test database may be reclaimed in the same pass.
+        assert reclaimed >= 1, "an expired lease is reconciled"
+        own_job = db.query(RunJob).filter_by(run_id=holder.run_id).one()
+        db.refresh(own_job)
+        assert (own_job.owner_id, own_job.lease_until) == (None, None), (
+            "this node's expired lease was not cleared"
+        )
+        assert own_job.fence == db.get(Run, holder.run_id).fence, (
+            "the re-queue kept the lease's fence"
+        )
         db.commit()
     with TestSessionLocal() as db:
         requeued = db.get(Run, holder.run_id).status
@@ -3424,7 +3437,18 @@ def test_session_owner_releases_to_idle_after_end_and_failure(
         )
         db.query(RunJob).filter(RunJob.run_id == crashed.run_id).one().lease_until = _LEASE_PAST
         db.commit()
-        assert reconcile_expired(db) == 1, "an expired lease is reconciled"
+        reclaimed = reconcile_expired(db)
+        # Reconciliation is installation-wide: other expired leases in the
+        # shared test database may be reclaimed in the same pass.
+        assert reclaimed >= 1, "an expired lease is reconciled"
+        own_job = db.query(RunJob).filter_by(run_id=crashed.run_id).one()
+        db.refresh(own_job)
+        assert (own_job.owner_id, own_job.lease_until) == (None, None), (
+            "this node's expired lease was not cleared"
+        )
+        assert own_job.fence == db.get(Run, crashed.run_id).fence, (
+            "the terminal fence bump moved the lease too"
+        )
         db.commit()
     with TestSessionLocal() as db:
         settled = db.get(Run, crashed.run_id)

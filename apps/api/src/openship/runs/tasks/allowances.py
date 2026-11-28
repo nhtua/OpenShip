@@ -29,6 +29,7 @@ from ...execution.admission import (
 )
 from ..models import Run
 from ..queue import Claim
+from .models import TaskGrantRecord
 from .v6_contracts import ExecutionConfigV6
 from .v6_state import task_for_run
 
@@ -54,6 +55,10 @@ DIMENSIONS = (
 #: with a dimension, so a consumer that only reads dimension-keyed totals
 #: never mistakes it for work, and the readers below validate it as ledger
 #: data. The version suffix is the carrier's own contract version.
+#:
+#: D10 (Task 6): the carrier holds OPERATOR ceilings only. The first-use door
+#: pins none, so the pinned base never masquerades as a cap that blocks
+#: continuation - grants raise the effective allowance, nothing raises a cap.
 HARD_CAP_CARRIER_KEY = "_hard_cap_v1"
 
 
@@ -95,6 +100,12 @@ class AllowanceSnapshot:
     episode_used: dict[str, int] = field(default_factory=dict)
     episode_reserved: dict[str, int] = field(default_factory=dict)
     hard_caps: dict[str, int] = field(default_factory=lambda: {"output_tokens": 4000})
+    #: D10 (Task 6): the execution allowance the approved grants already
+    #: raised, per dimension. Only ``kind == "execution_continuation"`` grant
+    #: rows carry it - a repair grant names a cycle, it never buys work - so the
+    #: effective task ceiling is the pinned base times the approved count plus
+    #: these increments, never the base alone.
+    granted: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -205,6 +216,7 @@ def evaluate_allowance(
         snapshot.episode_reserved,
         snapshot.episode_limits,
         snapshot.hard_caps,
+        snapshot.granted,
         snapshot.usage,
     ):
         if any(
@@ -215,6 +227,16 @@ def evaluate_allowance(
         ):
             raise ValueError("allowance counters or limits are invalid")
 
+    # D10: the task ceiling is the pinned base times the approved count PLUS
+    # what the approved execution grants raised - linear growth, bounded by the
+    # operator's pinned caps, never by the base itself.
+    task_limits: dict[str, int] = {}
+    for dimension, base in base_values.items():
+        limit = base * snapshot.count + snapshot.granted.get(dimension, 0)
+        if limit > MAX_DB_INTEGER:
+            raise ValueError(f"task allowance for {dimension} exceeds database bounds")
+        task_limits[dimension] = limit
+
     # Hard request limits are independent and have precedence over both
     # episode and task exhaustion.
     for dimension, amount in values.items():
@@ -222,7 +244,7 @@ def evaluate_allowance(
         if hard_cap is not None and amount > hard_cap:
             return AllowanceAdmission(False, "hard", dimension)
     for dimension, amount in values.items():
-        task_limit = base_values[dimension] * snapshot.count
+        task_limit = task_limits[dimension]
         task_used = snapshot.consumed.get(dimension, 0) + snapshot.reserved.get(
             dimension, 0
         )
@@ -282,6 +304,31 @@ def carried_hard_caps(row: TaskAllowanceRecord) -> dict[str, int]:
     the effective allowance through their own rows, never the pinned cap.
     """
     return _hard_cap_carrier(_json(row.base_json))
+
+
+def execution_grant_authority(db: Session, task_id: uuid.UUID) -> tuple[int, dict[str, int]]:
+    """How many execution grants the ledger holds, and what they raised.
+
+    D10 (Task 6): ONLY ``kind == "execution_continuation"`` rows count. A
+    ``repair_cycle`` grant names the cycle it unlocks and carries no execution
+    increment, so a combined decision raises the execution ceiling exactly once
+    and a repair never expands execution allowance. Open and consumed grants
+    both count: a grant disables rather than resets (spec P6), so growth never
+    refunds itself.
+    """
+    rows = db.query(TaskGrantRecord.increments_json).filter_by(
+        task_id=task_id, kind="execution_continuation"
+    ).all()
+    totals: dict[str, int] = {}
+    for (increments_json,) in rows:
+        increments = json.loads(increments_json)
+        if not isinstance(increments, dict):
+            raise ValueError("persisted grant increments are corrupt")  # noqa: TRY004
+        for dimension, amount in increments.items():
+            if dimension not in DIMENSIONS or type(amount) is not int or amount < 0:
+                raise ValueError("persisted grant increments are corrupt")
+            totals[dimension] = totals.get(dimension, 0) + amount
+    return len(rows), totals
 
 
 def _base_from_json(value: str) -> TaskBaseAllowance:
@@ -357,12 +404,14 @@ def allowance_row(db: Session, task_id: uuid.UUID) -> TaskAllowanceRecord:
     base = TaskBaseAllowance()
     values = {
         "task_id": task_id,
-        # M4's durable carrier: the caps are pinned at first use BESIDE the
-        # base, inside this one column, so the ledger can never lose them to
-        # an installation's current configuration. Grants move only the
-        # effective allowance, so nothing rewrites this key afterwards.
+        # D10 (Task 6): the durable carrier is pinned at first use BESIDE the
+        # base, inside this one column, so the ledger can never lose a cap an
+        # operator pins - but it pins NONE of its own. The pinned base is a
+        # starting allowance, not a ceiling: grants move the effective
+        # allowance through their own rows, and only an operator-pinned cap in
+        # this carrier bounds the linear growth.
         "base_json": json.dumps(
-            {**base.__dict__, HARD_CAP_CARRIER_KEY: dict(base.__dict__)},
+            {**base.__dict__, HARD_CAP_CARRIER_KEY: {}},
             sort_keys=True,
         ),
     }
@@ -436,6 +485,7 @@ def allowance_snapshot(
 ) -> AllowanceSnapshot:
     """The durable ledger as one read-back snapshot: settled, reserved, limits."""
     row = allowance_row(db, task_id)
+    _, granted = execution_grant_authority(db, task_id)
     return AllowanceSnapshot(
         base=_base_from_json(row.base_json),
         consumed=_json(row.consumed_json),
@@ -444,6 +494,7 @@ def allowance_snapshot(
         episode_limits=_episode_limits(run),
         episode_used=run_consumed(_json(row.usage_json), run.id),
         episode_reserved=_episode_reservations(db, task_id=task_id, run_id=run.id),
+        granted=granted,
     )
 
 
@@ -484,9 +535,11 @@ def reserve_task_work(
     values = charge.values()
     row = allowance_row(db, task_id)
     require_live_claim_at_db_clock(db, claim)
-    if row.count != 1:
+    grants, granted = execution_grant_authority(db, task_id)
+    if int(row.count) > 1 + grants:
         raise ValueError(
-            "continuation grant authority is not integrated; allowance count must remain one"
+            "continuation grant authority is not integrated; the persisted "
+            "allowance count exceeds the approved grants"
         )
     existing = (
         db.query(TaskWorkReservation)
@@ -505,6 +558,7 @@ def reserve_task_work(
         episode_limits=_episode_limits(run),
         episode_used=run_consumed(_json(row.usage_json), run.id),
         episode_reserved=_episode_reservations(db, task_id=task_id, run_id=run.id),
+        granted=granted,
     )
     admission = evaluate_allowance(snapshot, charge)
     if not admission.allowed:

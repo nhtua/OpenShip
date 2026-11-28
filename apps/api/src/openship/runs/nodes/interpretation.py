@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import ValidationError
@@ -35,12 +36,15 @@ from ..sessions.stages import (
     load_committed_stage,
 )
 from ..sessions.state import ConversationEntry, ConversationState
+from ..tasks.clarification import create_pre_plan_clarification
 from ..tasks.inference import (
     _ASSESSMENT_KEYS,
     _correction_prompt,
     _envelope,
     _unwrap,
 )
+from ..tasks.state import TaskStateError
+from ..tasks.v6_decisions import PROMPT_LIMIT
 
 #: The one contract this stage answers with. ``classification`` is the whole
 # vocabulary: an unreadable envelope is a refusal, never a defaulted task.
@@ -320,6 +324,39 @@ def build_nodes(
                     ChatMessage(role="user", content=_correction_prompt(refused.error))
                 )
         classification = payload["classification"]
+        wanted = tuple(str(item) for item in (payload.get("missing_information") or ()))
+        if classification == "clarification" and wanted:
+            # Actionable missing intent: the turn asks for work this runtime
+            # cannot plan yet, so the maintained door mints the deterministic
+            # task shell that owns the clarification request. Revision 1 stays
+            # the task's reserved first revision, ``digest`` stays None (the
+            # explicit no-plan marker) and no plan row or executable authority
+            # is written here; an informational, conversational or unreadable
+            # turn never reaches this door, so it mints no task and dispatches
+            # no tool.
+            prompt = ("What is still missing: " + "; ".join(wanted))[:PROMPT_LIMIT]
+            try:
+                with session_factory() as db:
+                    request = create_pre_plan_clarification(
+                        db,
+                        runtime.claim,
+                        prompt=prompt,
+                        now=datetime.now(UTC),
+                    )
+                    db.commit()
+            except TaskStateError as blocked:
+                raise ProviderError("configuration_error", cause=blocked) from blocked
+            return {
+                "interpretation": payload,
+                "cursor": {
+                    "stage": "prepare_wait",
+                    "run_id": str(runtime.run_id),
+                    "wait_kind": "clarification",
+                    "task_id": str(request.task_id),
+                    "plan_revision": int(request.plan_revision),
+                    "prompt": prompt,
+                },
+            }
         routing = {
             "informational": "answer",
             "clarification": "not_ready",

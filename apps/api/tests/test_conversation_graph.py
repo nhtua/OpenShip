@@ -440,7 +440,13 @@ def test_wait_node_only_interrupts_precommitted_request():
 
 
 def test_committed_decision_resumes_only_its_wait_interrupt():
+    from src.openship.runs.worker import Worker
+
     clients = FakeClients(["answer after decision\nBasis: conversational"])
+    # The unit lane's client door is the worker's own: the resume value names
+    # only the request identity it resumes - a bare request_id, never an action
+    # or a payload. The choice itself is never read from that value.
+    clients.validate_decision = lambda request_id, identity: str(identity) == str(request_id)
     graph = build_conversation_graph(
         InMemorySaver(),
         runtime_factory=_durable_runtime_factory(clients, content="waiting"),
@@ -456,21 +462,21 @@ def test_committed_decision_resumes_only_its_wait_interrupt():
         durability="sync",
     )
     assert parked["__interrupt__"]
+    # The wait parks on the request identity alone: it names only the request
+    # it resumes, never an action or a payload.
+    assert parked["cursor"] == {"stage": "wait", "request_id": request_id}
+    assert Worker._v6_checkpoint_disposition(graph.get_state(config)) == "interrupt"
+    assert clients.requests == []
 
-    resumed = graph.invoke(
-        Command(resume={"request_id": request_id}),
-        config=config,
-        durability="sync",
-    )
-
-    assert not resumed.get("__interrupt__")
-    assert resumed["assistant_response"] == "answer after decision\nBasis: conversational"
-    assistant_entries = [
-        entry for entry in resumed["entries"] if entry["message"]["role"] == "assistant"
-    ]
-    assert len(assistant_entries) == 1
-    assert resumed["published_entry_id"] == assistant_entries[0]["id"]
-    assert len(clients.requests) == 1
+    # The wait releases only into ``resume_decision``, which reads the choice
+    # back from the ledger: this unit lane carries no committed schema-2
+    # command record for the wait, so the resume is refused, the answer stage
+    # is never paid and no assistant entry is published.
+    with pytest.raises(ProviderError) as refused:
+        graph.invoke(Command(resume=request_id), config=config, durability="sync")
+    assert refused.value.code == "invalid_request"
+    assert clients.requests == []
+    assert graph.get_state(config).values.get("assistant_response", "") == ""
 
 
 def test_provider_cannot_switch_inside_active_episode():

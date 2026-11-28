@@ -56,6 +56,32 @@ _ACTION_ALIASES = {
 }
 
 
+def _wait_cursor(
+    *,
+    runtime,
+    task_id: UUID,
+    plan: TaskPlanV2,
+    step_id: str,
+    attempt_ordinal: int,
+    kind: str,
+) -> dict:
+    """The cursor that parks the person's durable wait instead of a stop.
+
+    ``prepare_wait`` reads the kind and the task this cursor names; the human
+    copy of the ask stays on the task cursor.
+    """
+
+    return {
+        "stage": "prepare_wait",
+        "run_id": str(runtime.run_id),
+        "task_id": str(task_id),
+        "plan_revision": plan.revision,
+        "step_id": step_id,
+        "attempt": attempt_ordinal,
+        "wait_kind": kind,
+    }
+
+
 def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
     """Build post-step reasoning (`assess_next`) and synthesis (`synthesize_answer`) nodes."""
 
@@ -299,9 +325,22 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
                 if route is not None:
                     action = route.get("next_action")
                     if action == "wait":
+                        # A claim repair cannot own: recovery diagnoses it, so the
+                        # person answers instead of the episode ending.
+                        awaiting = route.get("awaiting")
                         return {
-                            "task_cursor": {**cursor, "stopped": "stale_assessment"},
-                            "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+                            "task_cursor": {
+                                **cursor,
+                                "awaiting": str(awaiting) if awaiting else None,
+                            },
+                            "cursor": _wait_cursor(
+                                runtime=runtime,
+                                task_id=task_id,
+                                plan=plan,
+                                step_id=step_id,
+                                attempt_ordinal=attempt_ordinal,
+                                kind="recovery",
+                            ),
                         }
                     if action == "stop" or "stopped" in route:
                         stopped_code = str(route.get("stopped") or "repeated_failure_pair")
@@ -403,9 +442,23 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
                     },
                     "cursor": {"stage": "draft_plan", "run_id": str(runtime.run_id)},
                 }
-            stopped_code = "needs_input" if action == "needs_input" else "unverified_stop"
+            if action == "needs_input":
+                return {
+                    "task_cursor": {
+                        **cursor,
+                        "awaiting": reason or f"Step {step_id} needs input to continue.",
+                    },
+                    "cursor": _wait_cursor(
+                        runtime=runtime,
+                        task_id=task_id,
+                        plan=plan,
+                        step_id=step_id,
+                        attempt_ordinal=attempt_ordinal,
+                        kind="clarification",
+                    ),
+                }
             return {
-                "task_cursor": {**cursor, "stopped": stopped_code},
+                "task_cursor": {**cursor, "stopped": "unverified_stop"},
                 "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
             }
 
@@ -443,12 +496,24 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
                     "task_cursor": {**cursor, "stage": "synthesize_answer"},
                     "cursor": {"stage": "synthesize_answer", "run_id": str(runtime.run_id)},
                 }
-            if action in ("needs_input", "stop"):
+            if action == "needs_input":
                 return {
                     "task_cursor": {
                         **cursor,
-                        "stopped": "needs_input" if action == "needs_input" else "unverified_stop",
+                        "awaiting": reason or "The plan needs input to continue.",
                     },
+                    "cursor": _wait_cursor(
+                        runtime=runtime,
+                        task_id=task_id,
+                        plan=plan,
+                        step_id=step_id,
+                        attempt_ordinal=attempt_ordinal,
+                        kind="clarification",
+                    ),
+                }
+            if action == "stop":
+                return {
+                    "task_cursor": {**cursor, "stopped": "unverified_stop"},
                     "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
                 }
 

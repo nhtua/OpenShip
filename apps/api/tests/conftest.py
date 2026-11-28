@@ -205,6 +205,48 @@ def restore_transport_gates(request, setup_db):
 
 
 @pytest.fixture(autouse=True)
+def close_durable_backlog(setup_db):
+    """Close each test's queued transport work so it cannot age into a later door.
+
+    ``check_submission_capacity`` (messaging/outbox.py) refuses admission once a
+    pending publishable Outbox row is 300 seconds old. The lane shares one SQLite
+    DB per pytest process and runs no transport publisher, so a module longer than
+    five minutes carries its own queued publications into the next module's doors
+    and turns them into 503 ``messaging_unavailable``. The teardown closes exactly
+    the rows that gate counts (publishable destinations, unpublished, scoped to a
+    native runtime or unscoped); everything else on the durable ledger stays.
+    """
+    from sqlalchemy import or_, select
+
+    from src.openship.chat.models import Conversation
+    from src.openship.messaging.outbox import _PUBLISHABLE
+    from src.openship.runs.models import Outbox
+    from src.openship.runs.sessions.eligibility import RUNTIME_GENERATION
+
+    yield
+
+    with TestSessionLocal() as db:
+        gate = (
+            Outbox.destination.in_(_PUBLISHABLE),
+            Outbox.processed_at.is_(None),
+            or_(
+                Outbox.conversation_id.is_(None),
+                Outbox.conversation_id.in_(
+                    select(Conversation.id).where(
+                        Conversation.agent_runtime == RUNTIME_GENERATION
+                    )
+                ),
+            ),
+        )
+        try:
+            db.query(Outbox).filter(*gate).delete(synchronize_session=False)
+        except OperationalError:
+            db.rollback()
+        else:
+            db.commit()
+
+
+@pytest.fixture(autouse=True)
 def cleanup_global_connector_fixtures(setup_db):
     """Keep installation-global Connector fixtures isolated between tests."""
     from src.openship.connectors.models import (

@@ -88,6 +88,9 @@ from ..runs.tasks.models import (
     TaskStepAttempt,
 )
 from ..runs.tasks.recovery import (
+    # Task 6D-1 moved the dangling-call closer into ``tasks.recovery``; this
+    # re-export stays until Task 10 moves the v5 caller off this module.
+    _close_interrupted_calls,
     capture_recovery_evidence,
     confirmed_recovery_choice,
     prepare_task_recovery,
@@ -2281,62 +2284,6 @@ def _append_transcript(invocation, ordinal: int, message: ChatMessage) -> None:
     with invocation.session_factory() as db:
         append_transcript(db, invocation.claim, ordinal, message)
         db.commit()
-
-
-def _close_interrupted_calls(invocation, *, step_id: str, below_attempt: int) -> int:
-    """Close transcript calls a chosen repeat is about to supersede.
-
-    A worker that died after admitting a call leaves that call's assistant
-    turn open, and the transcript machinery refuses to continue a model
-    conversation over an unresolved call. The choice says the step runs
-    again, so the open turn is closed with what the records prove: no result
-    was committed, and nothing here states whether the call ran.
-    """
-    with invocation.session_factory() as db:
-        entries = read_transcript(db, invocation.claim.run_id)
-        progress = read_progress(
-            db, invocation.claim.run_id, context=_task_context(invocation)
-        )
-    settled = {(attempt.step_id, attempt.attempt) for attempt in progress.attempts}
-    owed = {
-        binding.logical_call_id
-        for binding in progress.call_bindings
-        if binding.step_id == step_id
-        and binding.attempt < below_attempt
-        and (binding.step_id, binding.attempt) not in settled
-    }
-    if not owed:
-        return 0
-    resolved = {
-        entry.message.tool_call_id
-        for entry in entries
-        if entry.message.role == "tool" and entry.message.tool_call_id
-    }
-    closed = 0
-    for entry in entries:
-        if entry.message.role != "assistant" or not entry.message.tool_calls:
-            continue
-        if not set(entry.logical_call_ids) & owed:
-            continue
-        for call in entry.message.tool_calls:
-            if call.provider_call_id in resolved:
-                continue
-            _append_transcript(
-                invocation,
-                entry.model_turn_ordinal,
-                ChatMessage(
-                    role="tool",
-                    name=call.name,
-                    tool_call_id=call.provider_call_id,
-                    content=(
-                        '{"status":"interrupted","note":"The worker stopped '
-                        "before this call's result was committed; the records "
-                        'do not say whether it ran."}'
-                    ),
-                ),
-            )
-            closed += 1
-    return closed
 
 
 def _step_messages(

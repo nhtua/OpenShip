@@ -1459,13 +1459,14 @@ def test_real_planner_to_verified_end_without_seeded_rows(
 def test_copilot_plan_stops_before_any_dispatch(
     client, authorized_client, monkeypatch, tmp_path
 ):
-    """A Copilot plan stops at the approval boundary: no operation is created.
+    """A Copilot plan parks a durable approval wait: no operation is created.
 
-    Publication on a Copilot run routes to the plan gate, which ends the
-    episode at the approval boundary. The durable ledger answers: the plan
-    landed, but no step attempt, operation or input binding exists - the
-    consent the account's Copilot mode asks for is what authorizes the
-    dispatch, and this turn never mints it.
+    Publication on a Copilot run routes to the plan gate, which lands the
+    schema-2 plan-confirmation request BEFORE any interrupt and parks the
+    episode: the durable ledger answers that the plan landed and exactly one
+    OPEN approval request exists, while no step attempt, operation or input
+    binding does - the consent the account's Copilot mode asks for is what
+    authorizes the dispatch, and this turn never mints it.
     """
     from src.openship.execution.models import ToolOperation
     from src.openship.runs.models import Run
@@ -1494,9 +1495,13 @@ def test_copilot_plan_stops_before_any_dispatch(
     ledger = journey.ledger()
     assert ledger["tasks"] == 1 and ledger["plans"] == 1
     assert (
+        ledger["decisions"] == 1
+    ), "the approval wait is one durable request row, not the next round's door"
+    assert (
         ledger["step_attempts"] == 0
     ), "the parked Copilot plan dispatched nothing"
     assert ledger["operations"] == 0, "the parked Copilot plan created no operation"
+    assert ledger["input_bindings"] == 0, "the parked Copilot plan bound no input"
 
     with TestSessionLocal() as db:
         task = (
@@ -1508,20 +1513,25 @@ def test_copilot_plan_stops_before_any_dispatch(
         session = db.get(ConversationSession, run.session_id)
         assert (
             db.query(TaskStepAttempt).filter_by(task_id=task.id).count() == 0
-        ), "no attempt row exists for the stopped plan"
+        ), "no attempt row exists for the parked plan"
         assert (
             db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
-        ), "no input binding exists for the stopped plan"
+        ), "no input binding exists for the parked plan"
         assert (
             db.query(ToolOperation).filter_by(run_id=run.id).count() == 0
-        ), "no operation exists for the stopped plan"
+        ), "no operation exists for the parked plan"
         assert (
-            db.query(TaskDecisionRecord).filter_by(task_id=task.id).count() == 0
-        ), "this round stops at the boundary; the approval wait is the next round's door"
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.kind == "plan_confirmation")
+            .filter(TaskDecisionRecord.state == "open")
+            .count()
+            == 1
+        ), "the Copilot plan parks exactly one open plan-confirmation request"
 
-    assert run.status == "completed"
-    assert task.status == "planned"
-    assert session.status == "idle"
+    assert run.status == "waiting_plan"
+    assert task.status == "waiting"
+    assert session.status == "waiting"
     assert session.owner_run_id is None
     assert journey.live_factory_calls == []
 
@@ -1657,3 +1667,675 @@ def test_result_only_step_verifies_from_the_products_own_producer(
         assert payload["status"] == "passed"
         assert str(published.id) in payload["evidence_refs"]
     assert journey.live_factory_calls == []
+
+
+# --- §1.4 controlling original-master journey (J01) --------------------------
+
+
+def _master_wages() -> str:
+    """The six-row wage table Task 2's independent mean/ranking is drawn from."""
+    return "city,wage\nAlder,10\nBirch,20\nCedar,30\nDogwood,40\nElm,50\nFir,60\n"
+
+
+#: The ceilings a bound continuation declares the way an operator declares caps,
+#: so the pre-claim snapshot the promotion door pins carries exactly these.
+_MASTER_PINNED_PROFILE_LIMITS = {
+    "max_attempts": 16,
+    "max_output_tokens": 4_000,
+    "run_timeout_seconds": 1_800,
+}
+
+
+def _master_mean_csv(csv_bytes: bytes) -> float:
+    """The mean the STORED wage bytes carry, recomputed here (never scripted)."""
+    lines = [line for line in csv_bytes.decode("utf-8").splitlines() if line]
+    header = lines[0].split(",")
+    wage_column = header.index("wage")
+    wages = [int(line.split(",")[wage_column]) for line in lines[1:]]
+    return sum(wages) / len(wages)
+
+
+def _decoded_blue_bar_count(png: bytes) -> int:
+    """Count fully-decoded RGB pixels that read as a blue bar (B high, R/G low).
+
+    The PNG the step published is decompressed here from its raw IDAT stream -
+    the same pixels the ``ImageStructureCriterion`` decoded to land the passing
+    verdict - so a fixture that shipped a PNG NAMED blue but drew no blue pixels
+    fails. Only filter-0 (raw) scanlines are produced by the step's own program.
+    """
+    import struct
+    import zlib
+
+    assert png[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG signature"
+    assert png[12:16] == b"IHDR", "IHDR chunk must lead"
+    width, height = struct.unpack(">II", png[16:24])
+    # Concatenate every IDAT chunk's payload, then inflate the whole stream.
+    idat = b""
+    offset = 8
+    while offset < len(png):
+        (length,) = struct.unpack(">I", png[offset : offset + 4])
+        tag = png[offset + 4 : offset + 8]
+        payload = png[offset + 8 : offset + 8 + length]
+        if tag == b"IDAT":
+            idat += payload
+        if tag == b"IEND":
+            break
+        offset += 12 + length
+    raw = zlib.decompress(idat)
+    stride = 1 + width * 3  # one filter byte + RGB per scanline
+    assert len(raw) >= stride * height, "IDAT stream shorter than the declared raster"
+    blue = 0
+    for row in range(height):
+        base = row * stride
+        assert raw[base] == 0, "only raw (filter 0) scanlines are expected"
+        for col in range(width):
+            px = base + 1 + col * 3
+            red, green, blue_channel = raw[px], raw[px + 1], raw[px + 2]
+            if blue_channel >= 150 and red < 100 and green < 100:
+                blue += 1
+    return blue
+
+
+def _master_python_call(call_id: str, source: str, *, upload_index: int) -> dict:
+    """One canned ``python_execute`` tool call naming this run's staged upload."""
+    return {
+        "expects": {"tools_include": ["python_execute"]},
+        "answer": {
+            "tool_call": {
+                "name": "python_execute",
+                "arguments": {
+                    "profile_id": "standard",
+                    "source": source,
+                    "input_ids": {"wages.csv": f"@upload:{upload_index}"},
+                    "output_media": {
+                        "result.json": "application/json",
+                        "chart.png": "image/png",
+                    },
+                },
+            },
+            "finish_reason": "tool_calls",
+        },
+    }
+
+
+def _master_bad_source() -> str:
+    """The first attempt's program: it reads the wrong column -> KeyError."""
+    return (
+        "import csv, json, os\n"
+        "from pathlib import Path\n"
+        "with open(Path(os.environ['OPENSHIP_INPUT_DIR']) / 'wages.csv') as f:\n"
+        "    rows = list(csv.DictReader(f))\n"
+        "vals = [float(r['salary']) for r in rows]\n"
+        "(Path(os.environ['OPENSHIP_OUTPUT_DIR']) / 'result.json').write_text(\n"
+        "    json.dumps({'mean': sum(vals) / len(vals)}))\n"
+    )
+
+
+def _master_good_source() -> str:
+    """The corrected program: mean over 'wage' AND a real 4x4 PNG chart."""
+    return (
+        "import csv, json, os, struct, zlib\n"
+        "from pathlib import Path\n"
+        "with open(Path(os.environ['OPENSHIP_INPUT_DIR']) / 'wages.csv') as f:\n"
+        "    rows = list(csv.DictReader(f))\n"
+        "vals = [float(r['wage']) for r in rows]\n"
+        "out = Path(os.environ['OPENSHIP_OUTPUT_DIR'])\n"
+        "(out / 'result.json').write_text(json.dumps({'mean': sum(vals) / len(vals)}))\n"
+        "w, h = 4, 4\n"
+        "ihdr = struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)\n"
+        "raw = b''.join(b'\\x00' + b'\\x1f\\x8b\\x23' * w for _ in range(h))\n"
+        "idat = zlib.compress(raw)\n"
+        "def _chunk(t, d):\n"
+        "    body = t + d\n"
+        "    return struct.pack('>I', len(d)) + body + struct.pack('>I', zlib.crc32(body) & 0xFFFFFFFF)\n"
+        "png = (b'\\x89PNG\\r\\n\\x1a\\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', idat) + _chunk(b'IEND', b''))\n"
+        "(out / 'chart.png').write_bytes(png)\n"
+    )
+
+
+def _master_chart_plan() -> dict:
+    """The canonical plan the person approves: one python step, mean + PNG chart."""
+    return {
+        "plan": {
+            "goal": "Compute the mean wage and draw a wage chart",
+            "summary": "Publish result.json and a chart.png over the admitted CSV.",
+            "constraints": [],
+            "steps": [
+                {
+                    "id": "compute",
+                    "title": "Compute the mean wage and draw a wage chart",
+                    "capability": "python_execute",
+                    "profile_id": "standard",
+                    "input_names": ["wages.csv"],
+                    "output_aliases": ["result.json", "chart.png"],
+                    "reviewed_checks": [
+                        {
+                            "criterion_id": "check-mean",
+                            "kind": "json_shape",
+                            "required": True,
+                            "required_keys": ["mean"],
+                            "output_alias": "result.json",
+                        },
+                        {
+                            "criterion_id": "check-chart",
+                            "kind": "image_structure",
+                            "required": True,
+                            "minimum_width": 2,
+                            "minimum_height": 2,
+                            "output_alias": "chart.png",
+                        },
+                    ],
+                }
+            ],
+        }
+    }
+
+
+def _master_blue_plan() -> dict:
+    """The follow-up plan: redraw the chart with decoded blue bars over the CSV."""
+    return {
+        "plan": {
+            "goal": "Redraw the wage chart with blue bars into chart.png under key mean",
+            "summary": "One python step draws a blue-bar PNG over the exact retained CSV.",
+            "constraints": [],
+            "steps": [
+                {
+                    "id": "blue",
+                    "title": "Draw the wage chart with blue bars",
+                    "capability": "python_execute",
+                    "profile_id": "standard",
+                    "input_names": ["wages.csv"],
+                    "output_aliases": ["result.json", "chart.png"],
+                    "reviewed_checks": [
+                        {
+                            "criterion_id": "check-mean",
+                            "kind": "json_shape",
+                            "required": True,
+                            "required_keys": ["mean"],
+                            "output_alias": "result.json",
+                        },
+                        {
+                            "criterion_id": "check-chart",
+                            "kind": "image_structure",
+                            "required": True,
+                            "minimum_width": 2,
+                            "minimum_height": 2,
+                            "output_alias": "chart.png",
+                        },
+                    ],
+                }
+            ],
+        }
+    }
+
+
+def _master_blue_source() -> str:
+    """The follow-up program: mean + a real PNG whose pixels are blue bars."""
+    return (
+        "import csv, json, os, struct, zlib\n"
+        "from pathlib import Path\n"
+        "with open(Path(os.environ['OPENSHIP_INPUT_DIR']) / 'wages.csv') as f:\n"
+        "    rows = list(csv.DictReader(f))\n"
+        "vals = [float(r['wage']) for r in rows]\n"
+        "out = Path(os.environ['OPENSHIP_OUTPUT_DIR'])\n"
+        "(out / 'result.json').write_text(json.dumps({'mean': sum(vals) / len(vals)}))\n"
+        "w, h = 6, 4\n"
+        "ihdr = struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)\n"
+        "raw = b''.join(b'\\x00' + b'\\x1e\\x3c\\xdc' * w for _ in range(h))\n"
+        "idat = zlib.compress(raw)\n"
+        "def _chunk(t, d):\n"
+        "    body = t + d\n"
+        "    return struct.pack('>I', len(d)) + body + struct.pack('>I', zlib.crc32(body) & 0xFFFFFFFF)\n"
+        "png = (b'\\x89PNG\\r\\n\\x1a\\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', idat) + _chunk(b'IEND', b''))\n"
+        "(out / 'chart.png').write_bytes(png)\n"
+    )
+
+
+def _master_interpret_clarification() -> dict:
+    return {
+        "answer": {
+            "parts": [
+                json.dumps(
+                    {
+                        "assessment": {
+                            "classification": "clarification",
+                            "explanation": "A chart over wage data, but the source is unnamed.",
+                            "evidence_refs": [],
+                            "missing_information": ["which wage table to chart"],
+                            "failure": "none",
+                            "step_id": None,
+                            "unknowns": [],
+                            "risks": [],
+                            "recommended_recovery_action": None,
+                        }
+                    }
+                )
+            ]
+        }
+    }
+
+
+def _master_interpret_task() -> dict:
+    return {
+        "answer": {
+            "parts": [
+                json.dumps(
+                    {
+                        "assessment": {
+                            "classification": "task",
+                            "explanation": "Chart the named wage table.",
+                            "evidence_refs": [],
+                            "missing_information": [],
+                            "failure": "none",
+                            "step_id": None,
+                            "unknowns": [],
+                            "risks": [],
+                            "recommended_recovery_action": None,
+                        }
+                    }
+                )
+            ]
+        }
+    }
+
+
+def _master_diagnose() -> dict:
+    return {
+        "expects": {"contains": ["Stage: diagnose settled failure"]},
+        "answer": {
+            "parts": [
+                json.dumps(
+                    {
+                        "diagnosis": "KeyError on column 'salary'; the header is 'wage'",
+                        "corrected_approach": "Read r['wage'] and also publish a chart.png",
+                    }
+                )
+            ]
+        },
+    }
+
+
+def _master_synthesize(text: str) -> dict:
+    return {
+        "expects": {"contains": ["Stage: synthesize final verified answer"]},
+        "answer": {
+            "parts": [text],
+            "finish_reason": "stop",
+            "usage": [160, 25, 185],
+        },
+    }
+
+
+def _master_plan(draft: dict) -> dict:
+    return {"answer": {"parts": [json.dumps(draft)]}}
+
+
+def _master_journey(monkeypatch, client, authorized_client, tmp_path, responses, *, copilot=True, pinned=False):
+    """One connected journey over the product's own doors, gate explicitly on.
+
+    Mirrors the repair lane's journey: the sandbox transport stages the uploaded
+    bytes and runs the submitted program, and the maintained static-transport
+    edge is answered from a pre-generated script (data only - the worker, the
+    durable queue and the task/plan/attempt/operation/verdict rows are all
+    product-created). The account states its own agent mode through its own
+    preference door so the connected task runs under it. A bound continuation
+    names its scenario through the admission contract's own field, so the
+    profile declares the exact pinned ceilings the pre-claim door resolves.
+    """
+    import os
+    import sys
+
+    from tests.fixtures.planning_v2.native_journey import NativeJourney
+
+    rayloc_dir = tmp_path / "rayloc-bin"
+    rayloc_dir.mkdir(parents=True, exist_ok=True)
+    rayloc_bin = rayloc_dir / "rayloc"
+    rayloc_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stdout.buffer.write(sys.stdin.buffer.read())\n",
+        encoding="utf-8",
+    )
+    rayloc_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{rayloc_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    script = list(responses)
+    monkeypatch.setattr(
+        "tests.fixtures.planning_v2.native_journey.load_script",
+        lambda _scenario: script,
+    )
+    journey = NativeJourney(
+        monkeypatch,
+        client,
+        authorized_client,
+        tmp_path,
+        scenario="native-journey",
+        tools=True,
+        pinned_episode=pinned,
+        profile_limits=_MASTER_PINNED_PROFILE_LIMITS if pinned else None,
+    )
+    journey.enable_sandbox()
+    conversation_id = journey.create_conversation(title="Original master journey")
+    csv_id = journey.upload_csv("wages.csv", _master_wages())
+    journey.set_agent_mode("copilot" if copilot else "auto")
+    return journey, conversation_id, csv_id
+
+
+def _master_open_request(db, task_id):
+    from src.openship.runs.tasks.models import TaskDecisionRecord
+
+    return (
+        db.query(TaskDecisionRecord)
+        .filter_by(task_id=task_id)
+        .filter(TaskDecisionRecord.schema_version == 2, TaskDecisionRecord.state == "open")
+        .one()
+    )
+
+
+def _master_confirm_payload(
+    db, task, session, request, *, action: str = "confirm", answer: str | None = None
+):
+    from src.openship.runs.tasks.allowances import TaskAllowanceRecord
+
+    allowance = db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one_or_none()
+    return {
+        "schema_version": 2,
+        "client_request_id": str(uuid.uuid4()),
+        "request_id": str(request.request_id),
+        "session_id": str(session.id),
+        "epoch": int(session.epoch),
+        "task_id": str(task.id),
+        "originating_run_id": str(request.run_id),
+        "plan_revision": int(task.current_revision),
+        "expected_digest": request.expected_digest,
+        "allowance_revision": int(allowance.revision) if allowance is not None else 1,
+        "action": action,
+        **({"answer": answer} if answer is not None else {}),
+    }
+
+
+def _master_journey_run(monkeypatch, client, authorized_client, tmp_path, *, pinned: bool) -> dict:
+    """Run the full §1.4 original-master sequence, returning what the product produced.
+
+    The whole journey enters through the application's own doors: the upload
+    door, real inbox admission, the durable queue, the real :class:`Worker`, the
+    Copilot plan-confirmation decision door and the sandbox transport. A bound
+    continuation (``pinned=True``) names its scenario through the admission
+    contract's own field so the pre-claim door resolves the exact pinned ceilings
+    from it; the default-episode leg (``pinned=False``) names nothing and keeps
+    the deployment defaults. Nothing is seeded: task/plan/attempt/operation/
+    verdict/decision rows are all product-created and read back here.
+    """
+    import hashlib
+
+    from src.openship.artifacts.models import Artifact
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.models import Run
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.runs.tasks.models import (
+        TaskPlanRecord,
+        TaskRecord,
+        TaskStepAttempt,
+    )
+
+    wages = _master_wages()
+    responses = [
+        _master_interpret_clarification(),
+        _master_plan(_master_chart_plan()),
+        _master_python_call("call-bad", _master_bad_source(), upload_index=0),
+        _master_diagnose(),
+        _master_python_call("call-good", _master_good_source(), upload_index=0),
+        _master_synthesize("The verified mean wage across wages.csv is 35.0, charted at 4x4."),
+        _master_interpret_task(),
+        _master_plan(_master_blue_plan()),
+        _master_python_call("call-blue", _master_blue_source(), upload_index=1),
+        _master_synthesize("The verified blue-bar chart redraws wages.csv at 6x4."),
+    ]
+    journey, conversation_id, csv_id = _master_journey(
+        monkeypatch,
+        client,
+        authorized_client,
+        tmp_path,
+        responses,
+        copilot=True,
+        pinned=pinned,
+    )
+    cid = uuid.UUID(conversation_id)
+
+    def _send(text, *, artifact_ids=None):
+        scenario = "pinned-episode" if pinned else None
+        return journey.submit(text, artifact_ids=artifact_ids, scenario=scenario)
+
+    before = journey.ledger()
+    assert before["tasks"] == 0 and before["plans"] == 0
+    assert before["step_attempts"] == 0 and before["operations"] == 0
+
+    # --- discuss -> clarify: the ambiguous turn parks a durable clarification wait.
+    assert _send("Draw a wage chart and write the mean into result.json")["status_code"] == 202
+    assert journey.drain() == [True], "the worker parked the clarification and processed it"
+    with TestSessionLocal() as db:
+        task = db.query(TaskRecord).filter_by(conversation_id=cid).one()
+        chart_task_id = task.id
+        clarify_request = _master_open_request(db, task.id)
+        assert clarify_request.kind == "clarification"
+        parked_run = db.get(Run, task.run_id)
+        assert parked_run.status == "waiting_input"
+        assert db.get(ConversationSession, parked_run.session_id).status == "waiting"
+        assert task.status == "waiting"
+        assert db.query(TaskPlanRecord).filter_by(task_id=task.id).count() == 0
+
+    # --- clarify answer: the person answers the parked wait through the
+    # decision door's own ``answer`` action, which settles the SAME request
+    # (no re-mint, no successor against a plan the ledger does not hold) and
+    # resumes the episode on the same root thread.
+    with TestSessionLocal() as db:
+        task = db.query(TaskRecord).filter_by(conversation_id=cid).one()
+        clarification = _master_open_request(db, task.id)
+        assert clarification.kind == "clarification"
+        session = db.get(ConversationSession, db.get(Run, clarification.run_id).session_id)
+        answer_payload = _master_confirm_payload(
+            db,
+            task,
+            session,
+            clarification,
+            action="answer",
+            answer="Use wages.csv, the wage column, charted by city",
+        )
+    answered = client.post(
+        f"/api/tasks/{task.id}/decisions", json=answer_payload, headers=authorized_client
+    )
+    assert answered.status_code == 200, answered.text
+    assert answered.json()["resuming_run_id"] is None, "a plan-less answer dispatched a successor"
+    assert journey.drain() == [True], "the answer resumed the episode"
+    with TestSessionLocal() as db:
+        task = db.query(TaskRecord).filter_by(conversation_id=cid).one()
+        approval = _master_open_request(db, task.id)
+        assert approval.kind == "plan_confirmation"
+        approved_run = db.get(Run, task.run_id)
+        assert approved_run.status == "waiting_plan"
+        assert db.get(ConversationSession, approved_run.session_id).status == "waiting"
+        assert task.status == "waiting"
+        reviewed_digest = approval.expected_digest
+
+    # --- approve: an altered digest dispatches nothing, the exact one authorizes.
+    with TestSessionLocal() as db:
+        task = db.query(TaskRecord).filter_by(conversation_id=cid).one()
+        approval = _master_open_request(db, task.id)
+        approved_run = db.get(Run, task.run_id)
+        session = db.get(ConversationSession, approved_run.session_id)
+        payload = _master_confirm_payload(db, task, session, approval)
+        reviewed_digest = approval.expected_digest
+    altered = {**payload, "expected_digest": "%064x" % (int(reviewed_digest, 16) ^ 1)}
+    refused = client.post(f"/api/tasks/{task.id}/decisions", json=altered, headers=authorized_client)
+    assert refused.status_code != 200, "an altered digest was accepted at the decision door"
+    assert journey.drain() == [], "the refused command queued nothing to process"
+    with TestSessionLocal() as db:
+        assert _master_open_request(db, task.id).expected_digest == reviewed_digest
+
+    response = client.post(f"/api/tasks/{task.id}/decisions", json=payload, headers=authorized_client)
+    assert response.status_code == 200, response.text
+    authorized = response.json()
+    successor_run_id = uuid.UUID(authorized["resuming_run_id"])
+    assert successor_run_id is not None, "the approval authorized no successor"
+
+    # --- KeyError repair -> verified PNG -> synthesized answer -> graph END.
+    assert journey.drain() == [True], "the approved successor was claimed but never processed"
+    with TestSessionLocal() as db:
+        task = db.get(TaskRecord, chart_task_id)
+        attempts = db.query(TaskStepAttempt).filter_by(task_id=chart_task_id).all()
+        operations = (
+            db.query(ToolOperation).filter_by(conversation_id=cid).order_by(ToolOperation.created_at).all()
+        )
+        published_chart = (
+            db.query(Artifact)
+            .filter(
+                Artifact.originating_operation_id == operations[-1].id,
+                Artifact.display_name == "chart.png",
+            )
+            .one()
+        )
+    assert task.status == "completed", "the repaired task did not reach its own END"
+    assert json.loads(task.verified_steps_json) == ["compute"]
+    assert all(att.step_id == "compute" for att in attempts) and len(attempts) == 2
+    assert [op.status for op in operations] == ["failed", "succeeded"]
+    assert any("35.0" in m.content for m in _assistant_msgs(cid))
+    assert journey.script_consumed == 6
+    chart_bytes = (journey.store.root / published_chart.relative_storage_key).read_bytes()
+    assert _decoded_png_dimensions(chart_bytes) == (4, 4)
+    assert published_chart.sha256 == hashlib.sha256(chart_bytes).hexdigest()
+    with TestSessionLocal() as db:
+        first_task = db.get(Run, task.run_id)
+    checkpoint = journey.saver.get_tuple(
+        {"configurable": {"thread_id": journey.threads[-1], "checkpoint_ns": ""}}
+    )
+    assert checkpoint.checkpoint["channel_values"].get("finish_reason") == "verified"
+    with TestSessionLocal() as db:
+        assert db.get(ConversationSession, first_task.session_id).status == "idle"
+
+    # --- restart + exact-data follow-up: reuse the retained CSV, decoded blue bars.
+    journey.attach_artifact(csv_id)
+    # The follow-up turn restates the account's own preference door, so the mode
+    # admission freezes for this leg is the one this lane stated (a Copilot first
+    # plan always parks an approval wait, and §1.4 names ONE approval here).
+    journey.set_agent_mode("auto", expected_revision=1)
+    if pinned:
+        journey.submit_turn("Redraw the wage chart with blue bars", artifact_ids=[csv_id], scenario="pinned-episode")
+    else:
+        journey.submit_turn("Redraw the wage chart with blue bars", artifact_ids=[csv_id])
+    assert journey.drain() == [True], "the follow-up task ran under a fresh worker"
+
+    with TestSessionLocal() as db:
+        followup = (
+            db.query(TaskRecord)
+            .filter_by(conversation_id=cid)
+            .filter(TaskRecord.id != chart_task_id)
+            .one()
+        )
+        followup_op = (db.query(ToolOperation).filter_by(run_id=followup.run_id, status="succeeded").one())
+        staged = json.loads(followup_op.input_artifact_refs)
+        followup_chart = (
+            db.query(Artifact)
+            .filter(
+                Artifact.originating_operation_id == followup_op.id,
+                Artifact.display_name == "chart.png",
+            )
+            .one()
+        )
+        uploaded = db.get(Artifact, uuid.UUID(csv_id))
+    assert str(followup.id) != str(chart_task_id), "the follow-up reused the chart task's authority"
+    assert followup.status == "completed"
+    assert json.loads(followup.verified_steps_json) == ["blue"]
+    staged_sha = {
+        str(item["artifact"]["id"]): item["artifact"].get("sha256")
+        for item in staged
+        if isinstance(item, dict) and isinstance(item.get("artifact"), dict)
+    }
+    assert staged_sha[str(uploaded.id)] == uploaded.sha256 == hashlib.sha256(wages.encode()).hexdigest()
+    assert (journey.store.root / uploaded.relative_storage_key).read_bytes() == wages.encode()
+    followup_bytes = (journey.store.root / followup_chart.relative_storage_key).read_bytes()
+    assert _decoded_blue_bar_count(followup_bytes) >= 1, "no decoded blue bar pixel in the follow-up chart"
+    assert journey.live_factory_calls == []
+    assert journey.script_consumed == 10, (
+        "the follow-up leg paid its own interpret+plan+python+synthesize calls"
+    )
+
+    return {
+        "journey": journey,
+        "conversation_id": conversation_id,
+        "pinned": pinned,
+    }
+
+
+def test_original_master_discuss_clarify_approve_repair_end_restart_followup(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """§1.4 (J01): one conversation carries the whole bound-continuation journey.
+
+    A 6-row wage CSV is discussed and clarified (the ambiguous turn parks a
+    durable clarification wait the decision door's own ``answer`` settles), the
+    canonical plan is reviewed and APPROVED through the exact-digest decision
+    python attempt raises a real KeyError the product diagnoses and repairs on
+    the SAME step into a verified result.json AND a real PNG chart (both the
+    json_shape and image_structure criteria pass), the graph synthesizes the
+    grounded answer and reaches its OWN verified END and the session returns to
+    idle, a fresh worker restarts the episode, and a follow-up task reuses the
+    EXACT retained CSV bytes WITHOUT any user re-upload to publish a chart whose
+    DECODED pixels are blue bars. The episode is a bound continuation: every
+    turn names ``scenario="pinned-episode"`` so the pre-claim door resolves the
+    exact pinned ceilings from it. Every task/plan/attempt/operation/verdict/
+    decision row is product-created; no fixture stitches the successes.
+    """
+    from src.openship.runs.models import Run
+    from src.openship.runs.tasks.v6_contracts import (
+        ConversationEpisodeLimits,
+        ExecutionConfigV6,
+    )
+
+    facts = _master_journey_run(
+        monkeypatch, client, authorized_client, tmp_path, pinned=True
+    )
+    cid = uuid.UUID(facts["conversation_id"])
+
+    # The bound episode's ceilings, read back from the admitted snapshot: exactly
+    # the pinned values the lane's profile declares, admitted pre-claim.
+    with TestSessionLocal() as db:
+        episode_run = db.query(Run).filter_by(conversation_id=cid).order_by(Run.created_at).first()
+    admitted = ExecutionConfigV6.model_validate_json(episode_run.execution_configuration)
+    assert admitted.episode_limits == ConversationEpisodeLimits(
+        max_plan_steps=8,
+        max_tool_calls=16,
+        max_model_turns=16,
+        max_generation_attempts=16,
+        max_output_tokens=48_000,
+    ), "the bound episode admitted its exact pinned ceilings pre-claim"
+
+
+def test_default_episode_continuation_variant_discuss_clarify_approve_repair_end_restart_followup(
+    client, authorized_client, monkeypatch, tmp_path
+):
+    """§1.4 on the DEFAULT episode: same sequence, no explicit episode selection.
+
+    The identical discuss -> clarify -> approve -> KeyError repair -> verified
+    PNG -> synthesized answer -> END -> restart -> exact-data blue-bar follow-up
+    runs under the deployment's default episode: no turn names a scenario, so
+    the pre-claim door keeps the deployment defaults rather than pinned caps.
+    """
+    facts = _master_journey_run(
+        monkeypatch, client, authorized_client, tmp_path, pinned=False
+    )
+    assert facts["pinned"] is False
+
+
+def _assistant_msgs(conversation_id):
+    from src.openship.chat.models import Message
+
+    with TestSessionLocal() as db:
+        return db.query(Message).filter_by(conversation_id=uuid.UUID(str(conversation_id))).all()
+
+
+def _decoded_png_dimensions(data: bytes) -> tuple[int, int]:
+    import struct
+
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG signature"
+    assert data[12:16] == b"IHDR", "IHDR chunk must lead"
+    return struct.unpack(">II", data[16:24])

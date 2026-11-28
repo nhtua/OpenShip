@@ -1,6 +1,8 @@
 import pytest
 
 from src.openship.runs.tasks.allowances import (
+    DIMENSIONS,
+    HARD_CAP_CARRIER_KEY,
     AllowanceSnapshot,
     TaskBaseAllowance,
     WorkCharge,
@@ -146,6 +148,40 @@ def test_task_base_times_approved_count_cannot_overflow_database_counter():
             ),
             WorkCharge(),
         )
+
+
+@pytest.mark.parametrize(
+    ("dimension", "limit"),
+    [
+        ("steps", 32),
+        ("tool_calls", 64),
+        ("model_turns", 128),
+        ("generation_attempts", 256),
+        ("output_tokens", 48_000),
+        ("active_ms", 86_400_000),
+    ],
+)
+def test_execution_grant_grows_every_renewable_dimension_beyond_base(
+    dimension, limit
+):
+    """D10: one grant buys one more base unit on EVERY renewable dimension.
+
+    The pinned base stays pinned, the approved ``count`` stays one and the
+    growth comes from the grant ledger, so no client counter and no base-as-
+    hard-cap refusal can stop a continued task from charging its next unit.
+    """
+    base = TaskBaseAllowance()
+    granted = {name: getattr(base, name) for name in DIMENSIONS}
+    assert evaluate_allowance(
+        AllowanceSnapshot(
+            base=base, consumed={dimension: limit * 2 - 1}, granted=granted
+        ),
+        WorkCharge(**{dimension: 1}),
+    ).allowed
+    assert evaluate_allowance(
+        AllowanceSnapshot(base=base, consumed={dimension: limit * 2}),
+        WorkCharge(**{dimension: 1}),
+    ).blocker == "task"
 
 
 def test_task_blocker_precedes_episode_blocker_when_both_are_exhausted():
@@ -634,6 +670,121 @@ def _lane_state(lane):
         "model_configuration": model_config.model_dump_json(),
         "tool_policy_revision": lane["policy_revision"],
     }
+
+
+def test_first_use_pins_no_operator_hard_cap(monkeypatch):
+    """D10: the pinned base is not an operator cap, so first use pins none.
+
+    The versioned carrier stays in the base column so the ledger can hold a
+    durable cap at all, but an installation that pins none reports none: nothing
+    the first use wrote can later masquerade as a ceiling on continuation.
+    """
+    import json
+
+    from src.openship.runs.tasks.allowances import allowance_row, carried_hard_caps
+    from tests.conftest import TestSessionLocal
+
+    lane = _v6_dispatch_lane(monkeypatch)
+    with TestSessionLocal() as db:
+        row = allowance_row(db, lane["task_id"])
+        assert carried_hard_caps(row) == {}
+        assert json.loads(row.base_json)[HARD_CAP_CARRIER_KEY] == {}
+        db.commit()
+
+
+def test_execution_grant_admits_work_beyond_the_pinned_base(monkeypatch):
+    """D10: the charge path reads the grant ledger, so the base is not a cap."""
+    import json
+    import uuid
+    from datetime import UTC, datetime
+
+    from src.openship.runs.tasks.allowances import allowance_row, reserve_task_work
+    from src.openship.runs.tasks.models import TaskDecisionRecord, TaskGrantRecord
+    from tests.conftest import TestSessionLocal
+
+    lane = _v6_dispatch_lane(monkeypatch)
+    with TestSessionLocal() as db:
+        row = allowance_row(db, lane["task_id"])
+        row.consumed_json = json.dumps({"tool_calls": 64}, sort_keys=True)
+        db.commit()
+
+    # Without a grant the settled work already spent the pinned base, so the
+    # next unit of work refuses against the task ledger.
+    with (
+        pytest.raises(ValueError, match="task_allowance_exhausted:tool_calls"),
+        TestSessionLocal() as db,
+    ):
+        reserve_task_work(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            reservation_key="ungranted-continuation",
+            charge=WorkCharge(tool_calls=1),
+        )
+
+    # One approved execution grant buys one more base unit, so the SAME work
+    # is admitted and the base never behaves as a hard cap.
+    with TestSessionLocal() as db:
+        decision = TaskDecisionRecord(
+            task_id=lane["task_id"],
+            run_id=lane["run_id"],
+            request_id=uuid.uuid4(),
+            kind="execution_continuation",
+            plan_revision=1,
+            expected_digest="0" * 64,
+            state="confirmed",
+            request_json="{}",
+            expires_at=datetime.now(UTC),
+            schema_version=2,
+        )
+        db.add(decision)
+        db.flush()
+        db.add(
+            TaskGrantRecord(
+                task_id=lane["task_id"],
+                origin_run_id=lane["run_id"],
+                decision_id=decision.id,
+                kind="execution_continuation",
+                increments_json=json.dumps({"tool_calls": 64}, sort_keys=True),
+                allowance_revision=2,
+                state="open",
+            )
+        )
+        db.commit()
+        reservation = reserve_task_work(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            reservation_key="granted-continuation",
+            charge=WorkCharge(tool_calls=1),
+        )
+        db.commit()
+    assert reservation.charges == {
+        dimension: 1 if dimension == "tool_calls" else 0 for dimension in DIMENSIONS
+    }
+
+
+def test_persisted_count_beyond_the_approved_grants_refuses(monkeypatch):
+    """D10 keeps the anti-tamper guard: a raised count needs grants behind it."""
+    from src.openship.runs.tasks.allowances import allowance_row, reserve_task_work
+    from tests.conftest import TestSessionLocal
+
+    lane = _v6_dispatch_lane(monkeypatch)
+    with TestSessionLocal() as db:
+        row = allowance_row(db, lane["task_id"])
+        row.count = 2
+        db.commit()
+    with (
+        pytest.raises(ValueError, match="continuation grant authority"),
+        TestSessionLocal() as db,
+    ):
+        reserve_task_work(
+            db,
+            claim=lane["claim"],
+            task_id=lane["task_id"],
+            reservation_key="unapproved-continuation",
+            charge=WorkCharge(tool_calls=1),
+        )
 
 
 def test_v6_step_charge_before_dispatch(monkeypatch):

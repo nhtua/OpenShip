@@ -247,7 +247,9 @@ def test_v6_inbox_admission_pins_worker_execution(
     # zero input bindings are created. The durable approval wait and its
     # resume are the approval path's own doors (plan amendment: Task 6 owns
     # them), so this round's composed coverage ends at the stop, and the stop
-    # is exactly what this case asserts.
+    # is exactly what this case asserts: under Task 6 the parked run stays
+    # ``waiting_plan`` rather than settling to ``completed``, which is what lets
+    # a nonterminal parked run release its worker.
     copilot_id = journey.create_conversation(title="Composed copilot")
     journey.upload_csv("wages.csv", wages)
     # The account's preference is already 'auto' at revision 2 from the auto
@@ -272,8 +274,8 @@ def test_v6_inbox_admission_pins_worker_execution(
         assert (
             db.query(TaskInputBinding).filter_by(task_id=copilot_task.id).count() == 0
         ), "the Copilot stop bound no input"
-        assert copilot_run.status == "completed"
-        assert copilot_task.status == "planned"
+        assert copilot_run.status == "waiting_plan"  # the durable wait parks it, nonterminal
+        assert copilot_task.status == "waiting"  # the task parks its approval too
 
     # The re-claim leg on the CURRENT contract: a completed run's command
     # generation cannot be claimed a second time - the maintained command door

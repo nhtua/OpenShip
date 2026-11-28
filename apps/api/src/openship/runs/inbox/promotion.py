@@ -13,10 +13,22 @@ from ...events.service import append_event
 from ...workspace.models import Project
 from ..models import ACTIVE_RUN_STATUSES, Run
 from ..service import _lock_active_conversation_scope
-from ..sessions.admission import SessionAdmissionError
+from ..sessions.admission import RESTORE_BLOCKED_REASON, SessionAdmissionError
 from ..sessions.eligibility import RUNTIME_GENERATION, native_conversation_predicate
 from .assignment import assign_next_message
 from .models import ConversationInboxEntry
+
+#: Transient admission refusals: the writer is still busy, the rollout gate is
+#: off, or the restore audit blocked the session. None of them is a permanent
+#: verdict on the input, so the entry stays ``queued`` and a later reconcile
+#: scan retries it instead of burning it to ``failed``.
+_TRANSIENT_ADMISSION_REASONS = frozenset(
+    {
+        "planning v2 execution is disabled",
+        RESTORE_BLOCKED_REASON,
+        "session writer is busy; input remains queued",
+    }
+)
 
 
 def promote_next_message(db: Session, *, conversation_id: uuid.UUID) -> Run | None:
@@ -101,6 +113,14 @@ def promote_next_message(db: Session, *, conversation_id: uuid.UUID) -> Run | No
     except (HTTPException, SessionAdmissionError) as exc:
         if isinstance(exc, HTTPException) and exc.status_code >= 500:
             raise
+        reason = exc.args[0] if exc.args else ""
+        if isinstance(exc, SessionAdmissionError) and reason in _TRANSIENT_ADMISSION_REASONS:
+            # A transient refusal (writer busy, rollout gate off, restore
+            # blocked) is not a verdict on the input: the nested rollback
+            # already left the entry queued, so retry it later instead of
+            # burning it to failed.
+            db.flush()
+            return None
         details = (
             exc.detail
             if isinstance(exc, HTTPException) and isinstance(exc.detail, dict)

@@ -24,6 +24,7 @@ from src.openship.auth.models import User
 from src.openship.chat.models import Conversation
 from src.openship.runs.models import Run, RunJob
 from src.openship.runs.queue import Claim
+from src.openship.runs.sessions.eligibility import RUNTIME_GENERATION
 from src.openship.runs.tasks.allowances import (
     TaskAllowanceRecord,
     TaskWorkReservation,
@@ -74,6 +75,7 @@ def _pinned_v6_configuration(
         session_id=uuid.uuid4(),
         session_epoch=1,
         input_frontier=0,
+        runtime_generation=RUNTIME_GENERATION,
         aws_read_catalog_digest="a" * 64,
         task_context=context,
         profile_catalog=catalog,

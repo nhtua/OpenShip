@@ -483,6 +483,35 @@ class Worker:
                 answer = staticmethod(model_turn)
 
                 @staticmethod
+                def validate_decision(request_id, decision):
+                    # The wait node resumes an episode only through a committed
+                    # decision: the resume value must name this exact wait's
+                    # request, and that request's durable row must no longer be
+                    # open, so a fresh or forged resume never re-enters the graph.
+                    # The row belongs to the run that PARKED the wait; the run
+                    # resuming it is the recorded successor, so the lineage the
+                    # door accepts is the decision's own run or the run its
+                    # ``resuming_run_id`` authorizes -- never another lineage's.
+                    from .tasks.models import TaskDecisionRecord
+
+                    if decision is None or str(decision) != str(request_id):
+                        return False
+                    with self.Session() as db:
+                        rows = (
+                            db.query(TaskDecisionRecord)
+                            .filter(
+                                (TaskDecisionRecord.run_id == run.id)
+                                | (TaskDecisionRecord.resuming_run_id == run.id)
+                            )
+                            .all()
+                        )
+                    return any(
+                        row.state != "open"
+                        and str(row.request_id) == str(request_id)
+                        for row in rows
+                    )
+
+                @staticmethod
                 def publish(response):
                     from .transcript import commit_public_response
                     with self.Session() as db:
@@ -751,10 +780,36 @@ class Worker:
             raise ProviderError("lease_lost")
         owner = SessionOwner(session.id, session.epoch, run.id, claim.fence)
         release_session_owner(db, owner=owner, disposition="waiting")
-        run.status = "waiting_input"
+        from .tasks.decisions import _WAIT_STATUS
+        from .tasks.models import TaskDecisionRecord
+        from .tasks.v6_state import task_for_run
+
+        open_decision = (
+            db.query(TaskDecisionRecord)
+            .filter_by(run_id=run.id, state="open")
+            .one_or_none()
+        )
+        # The exact waiting vocabulary mirrors the open decision's kind so the
+        # parked run's status and its decision agree (delivery re-recognizes the
+        # wait by pairing them): plan -> waiting_plan, configuration ->
+        # waiting_config, and input/continuation/repair waits -> waiting_input.
+        run.status = (
+            _WAIT_STATUS.get(open_decision.kind, "waiting_input")
+            if open_decision
+            else "waiting_input"
+        )
         run.error_code = None
         run.ended_at = None
         run.fence = claim.fence + 1
+        # The maintained park doors move the task's status and fence with the
+        # run's, so the parked wait stays answerable (the clarification door
+        # refuses a reply whose task fence lags the run) and delivery
+        # re-recognizes the park by pairing task and run fences.
+        task = task_for_run(db, run.id)
+        if task is not None:
+            task.status = "waiting"
+            task.fence = run.fence
+            task.updated_at = datetime.now(UTC)
         job.fence = run.fence
         job.owner_id = None
         job.lease_until = None
@@ -1398,6 +1453,9 @@ class Worker:
                     graph_factory,
                 )
 
+            # Auto-titling belongs to the run's own first primary message; a v6
+            # successor or resumed run has none, so it never re-titles.
+            is_first = False
             user_msg = (
                 job.query(Message)
                 .filter(
@@ -1407,7 +1465,17 @@ class Worker:
                 )
                 .first()
             )
-            if not user_msg:
+            if not user_msg and not (
+                run.graph_version == 6
+                and run.status in {"queued", "running", "waiting_plan", "waiting_input", "waiting_config"}
+            ):
+                # A v6 successor or resumed waiting run carries no fresh primary
+                # message of its own -- its episode continues through the
+                # checkpoint, not a new input -- so it stays admissible without
+                # one. The claim door already moved a claimed run out of ``queued``
+                # to ``running``, so a successor or resumed run is admitted under
+                # its live status too. Every other run, and every graph below v6,
+                # still needs its primary message.
                 logger.warning(f"No user message for run {run_id}")
                 return False
 
@@ -1473,36 +1541,43 @@ class Worker:
                     job.rollback()
                 return bool(finalized)
 
-            # Check if this is the first message (for auto-titling)
-            is_first = self._is_first_message(job, conv, user_msg)
+            if user_msg:
+                # Check if this is the first message (for auto-titling)
+                is_first = self._is_first_message(job, conv, user_msg)
 
-            # Load conversation history for context
-            admitted_context_ids = tuple(
-                getattr(agent_execution, "admitted_context_message_ids", ())
-            )
-            history = _conversation_history(
-                job,
-                conversation=conv,
-                user_msg=user_msg,
-                run=run,
-                admitted_context_ids=admitted_context_ids,
-            )
+                # Load conversation history for context
+                admitted_context_ids = tuple(
+                    getattr(agent_execution, "admitted_context_message_ids", ())
+                )
+                history = _conversation_history(
+                    job,
+                    conversation=conv,
+                    user_msg=user_msg,
+                    run=run,
+                    admitted_context_ids=admitted_context_ids,
+                )
 
-            # Build graph state with checkpoint namespace
-            messages = []
+                # Build graph state with checkpoint namespace
+                messages = []
 
-            # Add system prompt with title generation instruction for first message
-            system_content = _chat_system_prompt(
-                is_first=is_first,
-                preferred_search_kind=getattr(
-                    agent_execution, "preferred_search_kind", None
-                ),
-            )
-            messages.append({"role": "system", "content": system_content})
+                # Add system prompt with title generation instruction for first message
+                system_content = _chat_system_prompt(
+                    is_first=is_first,
+                    preferred_search_kind=getattr(
+                        agent_execution, "preferred_search_kind", None
+                    ),
+                )
+                messages.append({"role": "system", "content": system_content})
 
-            for msg in history:
-                messages.append({"role": msg.role, "content": msg.content})
-            messages.append({"role": "user", "content": user_msg.content})
+                for msg in history:
+                    messages.append({"role": msg.role, "content": msg.content})
+                messages.append({"role": "user", "content": user_msg.content})
+            else:
+                # A v6 successor/resumed waiting run has no fresh primary
+                # message: it continues through its checkpoint and the v6 block
+                # below reads the session delta itself, so no run-local message
+                # list is assembled here.
+                messages = []
 
             state = {
                 "messages": messages,
@@ -1682,7 +1757,6 @@ class Worker:
             supervisor_thread.start()
 
             # Invoke the graph with checkpointing via thread_id
-            print(f"[worker] About to invoke graph for run {run_id}")
             failure = None
             try:
                 if run.graph_version == 6:
@@ -1694,53 +1768,63 @@ class Worker:
                     session = job.get(ConversationSession, run.session_id)
                     if session is None or session.owner_run_id != run.id or session.owner_fence != fence:
                         raise ProviderError("lease_lost")
-                    current = (
-                        job.query(SessionEntry)
-                        .filter(
-                            SessionEntry.session_id == session.id,
-                            SessionEntry.stable_id == f"input:{user_msg.id}",
+                    if user_msg is not None:
+                        current = (
+                            job.query(SessionEntry)
+                            .filter(
+                                SessionEntry.session_id == session.id,
+                                SessionEntry.stable_id == f"input:{user_msg.id}",
+                            )
+                            .one_or_none()
                         )
-                        .one_or_none()
-                    )
-                    if current is None:
-                        raise ProviderError("configuration_error")
-                    prior = read_session_delta(
-                        job,
-                        session_id=session.id,
-                        after_sequence=-1,
-                        through_sequence=current.sequence - 1,
-                    )
-                    imported_rows = (
-                        job.query(SessionEntry)
-                        .filter(
-                            SessionEntry.session_id == session.id,
-                            SessionEntry.sequence > current.sequence,
-                            SessionEntry.stable_id.like("manual-outcome:%"),
-                        )
-                        .order_by(SessionEntry.sequence, SessionEntry.id)
-                        .all()
-                    )
-                    if imported_rows:
-                        imported_ids = {row.id for row in imported_rows}
-                        imported_delta = read_session_delta(
+                        if current is None:
+                            raise ProviderError("configuration_error")
+                        prior = read_session_delta(
                             job,
                             session_id=session.id,
-                            after_sequence=current.sequence,
-                            through_sequence=imported_rows[-1].sequence,
+                            after_sequence=-1,
+                            through_sequence=current.sequence - 1,
                         )
-                        prior = prior + tuple(
-                            entry
-                            for entry in imported_delta
-                            if entry.id in imported_ids
+                        imported_rows = (
+                            job.query(SessionEntry)
+                            .filter(
+                                SessionEntry.session_id == session.id,
+                                SessionEntry.sequence > current.sequence,
+                                SessionEntry.stable_id.like("manual-outcome:%"),
+                            )
+                            .order_by(SessionEntry.sequence, SessionEntry.id)
+                            .all()
                         )
-                    new_input = ConversationEntry(
-                        id=current.id,
-                        sequence=current.sequence,
-                        provenance=EntryProvenance(
-                            kind="message", record_id=user_msg.id, run_id=run.id
-                        ),
-                        message=ChatMessage(role="user", content=user_msg.content),
-                    )
+                        if imported_rows:
+                            imported_ids = {row.id for row in imported_rows}
+                            imported_delta = read_session_delta(
+                                job,
+                                session_id=session.id,
+                                after_sequence=current.sequence,
+                                through_sequence=imported_rows[-1].sequence,
+                            )
+                            prior = prior + tuple(
+                                entry
+                                for entry in imported_delta
+                                if entry.id in imported_ids
+                            )
+                        new_input = ConversationEntry(
+                            id=current.id,
+                            sequence=current.sequence,
+                            provenance=EntryProvenance(
+                                kind="message", record_id=user_msg.id, run_id=run.id
+                            ),
+                            message=ChatMessage(role="user", content=user_msg.content),
+                        )
+                    else:
+                        # A v6 successor or resumed waiting run has no fresh
+                        # primary message and no ``input:{user_msg.id}`` entry:
+                        # its episode continues through the checkpoint (an
+                        # interrupt resume or a recovery), and its turn evidence
+                        # is the session delta the origin already landed. No
+                        # run-local input entry is looked up or injected here.
+                        prior = ()
+                        new_input = None
                     saver_context = self._v6_saver_context(session, claim)
                     with saver_context as v6_saver:
                         graph = graph_factory(
@@ -1751,23 +1835,55 @@ class Worker:
                         }
                         saved = graph.get_state(graph_config)
                         disposition = self._v6_checkpoint_disposition(saved)
+                        logger.info(f"[DEBUG] run={run_id} disposition={disposition} graph_version={run.graph_version} run_status={run.status} session_id={session.id}")
                         if disposition == "interrupt":
-                            interrupts = tuple(
-                                interrupt
-                                for task in saved.tasks
-                                for interrupt in task.interrupts
+                            # A resumed waiting/successor run re-enters with its
+                            # checkpoint still holding the durable wait's
+                            # interrupt. Re-parking the same interrupt loops
+                            # forever; instead resume through the graph's wait
+                            # node with the committed decision's stable identity
+                            # (its request_id), which the node validates before
+                            # it continues the episode on.
+                            from langgraph.types import Command
+
+                            from .tasks.models import TaskDecisionRecord
+
+                            committed = (
+                                job.query(TaskDecisionRecord)
+                                .filter(TaskDecisionRecord.schema_version == 2)
+                                .filter(
+                                    (TaskDecisionRecord.resuming_run_id == run.id)
+                                    | (TaskDecisionRecord.run_id == run.id)
+                                )
+                                .filter(TaskDecisionRecord.state != "open")
+                                .order_by(TaskDecisionRecord.created_at)
+                                .first()
                             )
-                            graph_state = {
-                                **(saved.values or {}),
-                                "__interrupt__": interrupts,
-                            }
+                            if committed is None:
+                                # Nothing resolved yet: leave the interrupt parked
+                                # so the wait request is delivered, not resumed.
+                                interrupts = tuple(
+                                    interrupt
+                                    for task in saved.tasks
+                                    for interrupt in task.interrupts
+                                )
+                                graph_state = {
+                                    **(saved.values or {}),
+                                    "__interrupt__": interrupts,
+                                }
+                            else:
+                                graph_state = graph.invoke(
+                                    Command(resume=str(committed.request_id)),
+                                    config=graph_config,
+                                    durability="sync",
+                                )
                         elif disposition == "recover":
                             graph_state = graph.invoke(
                                 None,
                                 config=graph_config,
                                 durability="sync",
                             )
-                        else:
+                        elif new_input is not None:
                             graph_state = graph.invoke(
                                 {
                                     "entries": [
@@ -1778,18 +1894,18 @@ class Worker:
                                 config=graph_config,
                                 durability="sync",
                             )
+                        else:
+                            raise ProviderError("configuration_error")
                 else:
                     graph_state = graph.invoke(
                         state, config={"configurable": {"thread_id": thread_id}}
                     )
-                print("[worker] graph.invoke returned")
                 result = ModelResult(
                     assistant_response=graph_state.get("assistant_response", ""),
                     usage=graph_state.get("usage"),
                     finish_reason=graph_state.get("finish_reason"),
                 )
             except ProviderError as refused:
-                print(f"[worker] provider turn failed: {refused.code}")
                 failure = refused
                 result = ModelResult(assistant_response="")
 

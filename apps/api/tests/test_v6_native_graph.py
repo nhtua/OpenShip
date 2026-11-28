@@ -80,12 +80,13 @@ def test_one_graph_holds_the_whole_stage_vocabulary():
         "entry_reconcile",
         "interpret",
         "not_ready",
-        "plan_gate",
         "prepare_repair",
+        "prepare_wait",
         "publish",
         "publish_plan",
         "refusal",
         "repair_stop",
+        "resume_decision",
         "synthesize_answer",
         "task_step",
         "verify",
@@ -96,24 +97,37 @@ def test_one_graph_holds_the_whole_stage_vocabulary():
         "('dispatch', 'verify')",
         "('entry_reconcile', 'interpret')",
         "('not_ready', 'publish')",
-        "('plan_gate', 'publish')",
         "('prepare_repair', 'task_step')",
+        "('prepare_wait', 'wait')",
         "('publish', '__end__')",
         "('refusal', 'publish')",
         "('repair_stop', 'publish')",
         "('synthesize_answer', 'publish')",
         "('verify', 'assess_next')",
-        "('wait', 'answer')",
+    }
+    # The wait chain is composed, not static: the parked request interrupts in
+    # ``wait``, and only the ledger's read of the committed command in
+    # ``resume_decision`` releases it into the stage that choice unlocks.
+    assert builder.branches["wait"]["after_wait"].ends == {
+        "resume_decision": "resume_decision"
+    }
+    assert builder.branches["resume_decision"]["after_resume"].ends == {
+        "publish": "publish",
+        "task_step": "task_step",
+        "draft_plan": "draft_plan",
+        "diagnose_failure": "diagnose_failure",
+        "synthesize_answer": "synthesize_answer",
     }
 
 
 def test_interpretation_routes_every_stage_once():
     builder = _graph_builder()
     ends = builder.branches["interpret"]["route"].ends
-    assert sorted(ends) == ["answer", "not_ready", "plan", "refusal", "wait"]
+    assert sorted(ends) == ["answer", "not_ready", "plan", "prepare_wait", "refusal", "wait"]
     assert ends == {
         "answer": "answer",
         "wait": "wait",
+        "prepare_wait": "prepare_wait",
         "refusal": "refusal",
         "not_ready": "not_ready",
         "plan": "draft_plan",
@@ -123,10 +137,10 @@ def test_interpretation_routes_every_stage_once():
         "end": "__end__",
     }
     # The Copilot boundary: publishing a plan either continues the auto lane
-    # or stops at the gate that waits for the user's approval.
+    # or parks the approval wait that asks the user before any step runs.
     assert builder.branches["publish_plan"]["after_publish"].ends == {
         "task_step": "task_step",
-        "plan_gate": "plan_gate",
+        "prepare_wait": "prepare_wait",
     }
     assert builder.nodes["answer"] is not builder.nodes["publish"]
 
@@ -170,7 +184,7 @@ def test_nothing_behind_the_graph_builds_a_second_engine():
         InMemorySaver(), runtime_factory=lambda: None
     )
     assert graph.checkpointer is not None
-    assert sorted(graph.builder.nodes) and len(graph.builder.nodes) == 18
+    assert sorted(graph.builder.nodes) and len(graph.builder.nodes) == 19
     state_graphs = [
         node
         for node in ast.walk(ast.parse(_source_of("src/openship/runs/conversation_graph.py")))

@@ -15,6 +15,8 @@ import ast
 import inspect
 import uuid
 
+import pytest
+
 from src.openship.runs.models import Run
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.worker import Worker
@@ -149,3 +151,120 @@ def _session_id_of(conversation_id: str) -> str:
         )
     assert len(sessions) == 1
     return str(sessions[0].id)
+
+
+# --- Slice 6C: the exact waiting vocabulary, the real resume, no-user_msg runs ---
+
+
+def _parked(db, kind: str, expected_status: str) -> None:
+    """One running v6 turn whose graph just opened a durable wait request: the
+    door parks the episode, releases its session writer and moves the task,
+    run and job fences together."""
+    from datetime import UTC, datetime, timedelta
+
+    from src.openship.runs.models import Run, RunJob
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.runs.tasks.models import TaskDecisionRecord, TaskRecord
+    from src.openship.runs.tasks.v6_state import task_for_run
+    from tests.test_task_state import _identity
+
+    user, project, conversation, run, claim = _identity(db)
+    run.graph_version = 6
+    session = ConversationSession(
+        conversation_id=conversation.id,
+        project_id=project.id,
+        epoch=1,
+        graph_version=6,
+        state_version=1,
+        owner_run_id=run.id,
+        owner_fence=claim.fence,
+        status="active",
+    )
+    db.add(session)
+    db.flush()
+    run.session_id = session.id
+    task = TaskRecord(
+        run_id=run.id,
+        project_id=project.id,
+        conversation_id=conversation.id,
+        initiator_id=user.id,
+        graph_version=6,
+        status="running",
+        fence=claim.fence,
+    )
+    db.add(task)
+    db.flush()
+    db.add(
+        TaskDecisionRecord(
+            task_id=task.id,
+            run_id=run.id,
+            request_id=uuid.uuid4(),
+            kind=kind,
+            plan_revision=1,
+            expected_digest="f" * 64,
+            state="open",
+            schema_version=2,
+            expires_at=datetime.now(UTC) + timedelta(hours=24),
+        )
+    )
+    db.commit()
+    Worker()._park_v6_interrupt(db, claim=claim, run=run, session=session)
+    parked = db.get(Run, run.id)
+    assert parked.status == expected_status
+    assert parked.fence == claim.fence + 1
+    job = db.query(RunJob).filter_by(run_id=run.id).one()
+    assert (job.owner_id, job.lease_until, job.fence) == (None, None, claim.fence + 1)
+    bound = task_for_run(db, run.id)
+    assert (bound.status, bound.fence) == ("waiting", claim.fence + 1)
+
+
+@pytest.mark.parametrize(
+    "kind,expected_status",
+    [
+        ("plan_confirmation", "waiting_plan"),
+        ("configuration", "waiting_config"),
+        ("clarification", "waiting_input"),
+        ("recovery", "waiting_input"),
+        ("execution_continuation", "waiting_input"),
+        ("repair_cycle", "waiting_input"),
+        ("combined_continuation", "waiting_input"),
+    ],
+)
+def test_park_v6_interrupt_sets_the_waiting_status_the_request_names(
+    kind, expected_status
+):
+    """The park door no longer parks every v6 wait as ``waiting_input``: the run's
+    status mirrors the kind of the request it opened, which is the pairing both
+    the decision doors and the delivery door re-read."""
+    with TestSessionLocal() as db:
+        _parked(db, kind, expected_status)
+
+
+def test_resume_pays_a_committed_decision_not_the_parked_interrupt():
+    """The rewritten interrupt branch resumes through the graph's wait node with
+    the committed decision's own request identity, and leaves an interrupt parked
+    only while nothing is committed yet - the unconditional re-park that looped
+    forever is gone. The wait node validates that resume against the durable
+    ledger through ``Clients.validate_decision``, which the runtime now supplies
+    (without it every resume refused ``invalid_request``)."""
+    worker_src = _source_of("src/openship/runs/worker.py")
+    graph_src = _source_of("src/openship/runs/conversation_graph.py")
+    assert "Command(resume=str(committed.request_id))" in worker_src
+    assert "job.query(TaskDecisionRecord)" in worker_src
+    assert '.filter(TaskDecisionRecord.state != "open")' in worker_src
+    assert "if committed is None:" in worker_src
+    assert worker_src.count('"__interrupt__": interrupts') == 1
+    assert "def validate_decision(" in worker_src
+    assert 'getattr(runtime.clients, "validate_decision"' in graph_src
+
+
+def test_v6_runs_admit_and_execute_without_a_fresh_primary_message():
+    """A v6 successor or resumed waiting run carries no primary message of its
+    own: the admission gate keeps it admissible, the v6 path reads the session
+    delta without injecting any run-local input entry, and only a settled
+    checkpoint with nothing to resume falls through to the coded refusal."""
+    worker_src = _source_of("src/openship/runs/worker.py")
+    assert "if not user_msg and not (" in worker_src
+    assert "run.graph_version == 6" in worker_src
+    assert "new_input = None" in worker_src
+    assert "elif new_input is not None:" in worker_src

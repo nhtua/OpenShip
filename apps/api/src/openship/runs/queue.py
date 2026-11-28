@@ -6,6 +6,7 @@ optimistic concurrency control for all status updates.
 """
 
 import json
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -280,6 +281,45 @@ def _claim_run_exact(
         return ClaimDecision(
             "defer", delay=max(1.0, (available_at - now).total_seconds())
         )
+    if identity.graph_version == 6 and run.execution_configuration is None:
+        # An approval-recorded v6 successor is born with its execution
+        # configuration unrecorded, so the worker's claim decode would refuse
+        # it before its first stage runs. The maintained admission door is the
+        # one writer of that pin and admits only a run still reading ``queued``
+        # -- exactly here, before the flip below, because after it the door
+        # would refuse with ``successor_started``. A refusal writes nothing and
+        # leaves this claim as HEAD had it, so an inadmissible successor still
+        # settles through the worker's own pinned ``configuration_error`` and
+        # dispatches nothing.
+        # shortcut: the claim surface carries no policy code of its own for a
+        # refusal, upgraded once it grows one.
+        from .tasks.continuation import admit_task_successor
+        from .tasks.models import TaskDecisionRecord, TaskRecord
+        from .tasks.v6_decisions import TaskDecisionError
+
+        recorded = (
+            db.query(TaskDecisionRecord)
+            .filter(
+                TaskDecisionRecord.schema_version == 2,
+                TaskDecisionRecord.resuming_run_id == run_id,
+            )
+            .first()
+        )
+        if recorded is not None:
+            task = db.get(TaskRecord, recorded.task_id)
+            try:
+                admit_task_successor(
+                    db,
+                    decision_id=recorded.id,
+                    task_id=recorded.task_id,
+                    principal_id=recorded.actor_id
+                    or (task.initiator_id if task is not None else None),
+                )
+            except TaskDecisionError as refused:
+                logging.getLogger(__name__).warning(
+                    f"v6 successor claim refused by admission: run={run_id} "
+                    f"decision={recorded.id} code={refused.code}"
+                )
     previous_run_fence = run.fence
     previous_job_fence = job.fence
     fence = max(previous_run_fence, previous_job_fence) + 1

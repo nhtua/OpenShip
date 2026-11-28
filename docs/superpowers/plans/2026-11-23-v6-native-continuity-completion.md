@@ -1753,7 +1753,7 @@ actions, all 6 grant dimensions, and debt **D2** closed.
   assistant tool calls before `repeat_step`): repeat requires proven quiescence
   and distinct authorized operation identity; skip is never verified success.
 
-- [ ] **1. RED:**
+- [x] **1. RED:**
   `test_copilot_plan_approval_executes_exact_reviewed_digest`,
   `test_approval_digest_matches_execution` (**rewritten for debt D2** to prove
   approved == executed == verified through real approval/execution/verifier
@@ -1787,7 +1787,7 @@ actions, all 6 grant dimensions, and debt **D2** closed.
   assert session_after_wait_to_end.status == "idle"
   ```
 
-- [ ] **2. RED — connected grant/accounting matrix:** in the continuation
+- [x] **2. RED — connected grant/accounting matrix:** in the continuation
   module, add product-created task cases
   `test_connected_continue_limits_grow_linearly` (proving all 6 dimensions grow
   linearly `base * (1 + approved_continuations)` and actually admit work beyond
@@ -1806,7 +1806,7 @@ actions, all 6 grant dimensions, and debt **D2** closed.
   output/active time through maintained charging, with admitted test clocks
   and bounded static transports. Do not mutate counters to manufacture an
   exhausted connected task; lower-level arithmetic tests remain separate.
-- [ ] **3. RED — original journey (`J01`):** add
+- [x] **3. RED — original journey (`J01`):** add
   `test_original_master_discuss_clarify_approve_repair_end_restart_followup`
   to `tests/test_v6_native_connected.py`, implementing the entire §1.4 sequence
   in one new conversation. Task 2's six-row CSV supplies the independent
@@ -1817,29 +1817,177 @@ actions, all 6 grant dimensions, and debt **D2** closed.
   resumes exact remaining work after restart. Scripts bind only runtime-produced
   IDs; the fixture cannot invoke task lifecycle functions out of graph order to
   stitch together success.
-- [ ] **4. Verify RED:** CF waits/continuation and `cg`; selected PG
+- [x] **4. Verify RED:** CF waits/continuation and `cg`; selected PG
   continuation modules including the new connected companion (proving real
   `GuardedPostgresSaver` `get_tuple()`/`put()` across interrupt → resume →
   successor → wait-to-END). Kill/restart a real child at
   approval/clarification/repair waits, consume through the authenticated API
   with no browser, then inspect resumed product effects. Freeze/advance an
   injected clock for expiry tests; never sleep.
-- [ ] **5. Implement:** wire `Command(resume=committed_identity)` on the same
+- [x] **5. Implement:** wire `Command(resume=committed_identity)` on the same
   root thread for a valid interrupt; `None` only for unfinished recovery; dict
   delta only at idle new input. Reconcile successor ownership without synthetic
   checkpoint IDs before resuming the interrupted node; unlock 6-dimension
   linear grant enforcement; preserve current decision-expiry and hard-cap
   semantics; fix successor worker/catalog/input/delivery/promotion paths.
-- [ ] **6. GREEN:** CF (including waits/continuation and retained allowance/
+- [x] **6. GREEN:** CF (including waits/continuation and retained allowance/
   active-time/decision suites), `CGALL(6)`, `PGALL(6)`, LINT, API;
   assert request-before-interrupt durability, nonterminal parked runs
   release workers, stop preserves partial output, and a browser-independent
   duplicate command cannot add work.
-- [ ] **7. Commit/review:** `feat: resume native waits with task-owned authority`.
+- [x] **7. Commit/review:** `feat: resume native waits with task-owned authority`.
   P05 approval, **D2**, **D10**, P09 default-episode continuation, P14 grants,
   and P15 may close at their required levels; P16's G3 half closes here, real
   delivery is Task 11. The original journey's actual sandbox/browser proof
   remains Task 12.
+
+  **Progress 2026-11-27 (working tree, uncommitted; no box is ticked until its
+  own gate is green).** Landed: the `waits.py` node (7 wait kinds / 12 actions,
+  `Command(resume=committed_identity)`), 6-dimension grant enforcement,
+  pre-plan FIFO clarification, successor + real-checkpoint reconciliation
+  (D10), and the new RED modules `test_v6_native_waits.py`,
+  `test_v6_native_continuation.py`, the connected grant matrix and the J01
+  pair. Verified credential-free from `apps/api`:
+  `tests/test_task_continuation_handoff.py` + `tests/test_task_allowances_v6.py`
+  green, `tests/test_sandbox_diagnostics.py` 21 passed. Two worker patches were
+  REVERTED on security grounds and must not be re-applied: an unredacted
+  redaction-fallback in `sandboxes/diagnostics.py` and the flipped
+  fail-closed assertions in `tests/test_sandbox_diagnostics.py`.
+  Still OPEN: the two J01 legs in `tests/test_v6_native_connected.py`, four
+  `test_v6_native_waits.py` nodes red in the same sweep (a snapshot taken while
+  `worker.py`/`conversation_graph.py` were being edited, not yet a verdict),
+  `CGALL(6)`, `PGALL(6)`, LINT, the full credential-free lane, and the
+  §8.3 D10 / §8.4 row amendments, which wait on the committed tree. The
+  `test_stop_or_expiry_then_new_task_does_not_resume_old_work` re-pin and the
+  `_create_successor_run` fix are recorded in the Task 6 addendum of
+  `docs/testing/v6-native-test-transition.md`.
+
+  Progress 2026-11-27 (credential-free trio sweep, verified from `apps/api`):
+  `tests/test_v6_native_waits.py` + `tests/test_v6_native_connected.py` +
+  `tests/test_v6_native_plan.py` now print **69 passed, 0 failed**, so the five
+  RED nodes of the successor/approval lane are closed at that level. Two changes
+  carry it. (1) Product, the claim door: `runs/queue.py::_claim_run_exact` now
+  admits an approval-recorded v6 successor through the MAINTAINED door
+  `continuation.py::admit_task_successor` while that successor still reads
+  ``queued`` - immediately before the fence/lease writes and the ``queued`` ->
+  ``running`` flip, so the door's own ``successor_started`` guard holds - guarded
+  by ``graph_version == 6 and execution_configuration is None`` and resolved
+  through the decision row's ``resuming_run_id``. A refusal writes nothing and
+  leaves the claim exactly as HEAD had it, so an inadmissible successor still
+  settles through the worker's pinned ``configuration_error`` and dispatches
+  nothing. The pin is NOT written at the approval door: `_create_successor_run`
+  keeps HEAD's shape, because
+  `tests/test_task_continuation_handoff.py::test_admission_refuses_an_unreadable_lane_configuration`
+  pins the successor NULL AND zero `task.continuation_requested` rows right
+  after `apply_task_decision_v2`, so any approval-time pin or emission
+  contradicts that node outright. (2) Product, the reader:
+  `runs/tasks/task_context.py::current_task_context` resolves a member run that
+  records no snapshot of its own through its task's root snapshot - the same
+  payload the admission door writes at claim time, re-rooted by construction -
+  which is what the two pre-claim reads (`tests/test_v6_native_waits.py:186`,
+  `tests/test_v6_native_plan.py:567`) need; the reader writes nothing. (3)
+  Fixture, the only fixture-side change in this slice: the J01 pair's follow-up turn restates the
+  account's own preference door
+  (`tests/test_v6_native_connected.py::_master_journey_run`,
+  `journey.set_agent_mode("auto", expected_revision=1)` before the follow-up
+  `submit_turn`). §1.4 names ONE approval in the sequence and the follow-up is a
+  NEW task, so under `mode=copilot` `publish_plan` has no `previous_plan`,
+  classifies nothing and parks an approval wait the leg never answers - the leg
+  reaches its verified blue-bar END only outside a gating mode. The restatement
+  compares against revision 1 because the account's creation default is already
+  `copilot` at revision 1, and the maintained compare-and-swap does not advance
+  a same-value write. `native_journey.py::submit_turn` stays unchanged: a lane
+  states its own mode through the preference door, the shared door never moves it
+  for lanes that do not restate.
+
+  **Progress 2026-11-28 (staged tree, gates re-measured unsandboxed; no box is
+  ticked until its own gate is green).** Every credential-free and PostgreSQL
+  Task 6 gate is green on the staged index (42 paths, 0 unstaged): LINT
+  `uv run ruff check src tests` from `apps/api` -> **All checks passed** (the
+  root `ruff check .` still reports 7 pre-existing findings outside Task 6's
+  files, attributed separately); the credential-free trio
+  `test_v6_native_waits.py` + `test_v6_native_connected.py` +
+  `test_v6_native_plan.py` -> **69 passed / 0 failed**; `CGALL(6)` (the credential-free
+  gateway manifest at plan L588-601 for task 6: `test_v6_native_connected.py` +
+  `test_v6_native_followups.py` + `test_v6_native_abilities.py` +
+  `test_v6_native_repair.py` + `test_v6_native_waits.py` +
+  `test_v6_native_continuation.py` - the manifest grows one owner per task, so
+  `CGALL(7)`..`CGALL(12)`, which add replay/lifetime/secrecy/public-projection/
+  dispatch-removal/stack-preflight, stay deferred to their owning tasks and are
+  not part of this gate) ->
+  **139 passed, 18 warnings in 121.30s**; `PGALL(6)` (the 11 PostgreSQL-marked
+  modules through the dev-stack `TEST_POSTGRES_URL` door, `-m postgres`) ->
+  **64 passed, 122 warnings in 566.22s** after the exited dev-stack container
+  was restarted (`docker start openship-dev-postgres-1`, the existing
+  `openship_test` database reused, nothing created or dropped); the API
+  credential-free lane `uv run python scripts/run_selected_tests.py --full-lane`
+  -> **lane total: 29 skipped, 3187 passed in 542.1s across 8 shards** (0 failed,
+  every shard exit 0). The lane's two reds were partition artifacts of the new
+  Task 6 modules and are re-pinned in the Task 6 close of
+  `docs/testing/v6-native-test-transition.md`: the J01-adjacent FIFO node in
+  `tests/test_planning_v2_integration_journeys.py` (its scripted post-confirmation
+  answer and paid turn are unreachable once the wait is durable - a resumed wait
+  pays `stop_task`'s settlement, never `clients.answer`) and the two
+  `reconcile_expired` count assertions in
+  `tests/test_v6_native_abilities.py::test_session_owner_releases_to_idle_after_end_and_failure`
+  (installation-wide reconciliation over one shared per-process sqlite database,
+  now pinned `>= 1` beside a direct pin of each leg's own lease and fence).
+  Environment note recorded there: lanes run UNSANDBOXED (`umask 0022`); a
+  `umask 0000` session makes
+  `tests/test_sandbox_image_stack.py::test_opt_in_builds_only_selected_profile_then_matching_start_reuses`
+  write its profile destination world-writable, which
+  `scripts/sandbox_image_lib/profiles.py` `_check_destination` then refuses - the
+  check is correct, the sandbox is not gate evidence.
+  Still OPEN for Task 6: the commit itself (§Task 6 step 7) and the §8.3 D10 /
+  §8.4 row amendments, landed with it; and the plan-level obligations Task 6
+  hands on - real delivery is Task 11, the journey's actual sandbox/browser proof
+  Task 12, and `J02`'s autonomous discovery -> re-plan -> verify -> synthesize
+  journey is required at CF before the range closes.
+
+  **Progress 2026-11-28 (lane-infra teardown round, staged tree re-measured
+  unsandboxed; 45 paths, 0 unstaged).** The pre-commit hook's own selection
+  lane (210 modules, 4 shards) - not the `--full-lane` sweep - turned three
+  nodes in `tests/test_v6_native_abilities.py` red before this round landed:
+  `test_manual_outcome_joins_native_history_once_under_session_owner`,
+  `test_tool_disabled_chat_and_manual_import_cannot_race_native_writer` and
+  `test_manual_tool_refuses_restore_blocked_or_waiting_session`, each
+  `assert 503 == 202` on the `POST /api/runs/{conversation_id}/tools` door.
+  Root cause, shared durable state rather than a product defect (and not import-order or
+  module-global pollution): shared durable outbox rows crossed the 300s age
+  threshold across tests/modules in the same pytest process, so `check_submission_capacity`
+  (`src/openship/messaging/outbox.py:192`) raises `MessagingBacklogError` - a
+  503 `messaging_unavailable` - once the oldest pending publishable `Outbox`
+  row reaches `OUTBOX_MAX_AGE_SECONDS` = 300s (`outbox.py:232`); the lane
+  shares one sqlite DB per pytest process (`tests/conftest.py:18`) and runs no
+  transport publisher, so a module whose wall clock passes five minutes carries
+  its own queued publications into the next module's doors. The minimal repro
+  is a single co-resident pair, `tests/test_planning_v2_operation_outcomes.py`
+  + `tests/test_v6_native_abilities.py`: the <300s bands were green (248s) and
+  every >300s band red (454s / 551s / 605s). Fix at the lane root, one place:
+  an autouse `close_durable_backlog(setup_db)` teardown in `tests/conftest.py`
+  that deletes exactly the rows that gate counts - `destination.in_(_PUBLISHABLE)`,
+  `processed_at.is_(None)`, and the `conversation_id IS NULL` OR
+  `agent_runtime == RUNTIME_GENERATION` disjunction - with both predicates
+  imported from `src.openship.messaging.outbox` and
+  `src.openship.runs.sessions.eligibility` so they cannot drift; no product
+  source and no assertion was touched, and a scratch-only boundary proof shows
+  a non-native `legacy`-destination pending row survives the teardown while a
+  native `command` row is closed. Re-measured on this tree: the hook's selection
+  lane `29 skipped, 3187 passed, 0 failed` across 8 shards (550.0s) and
+  `--full-lane` `29 skipped, 3187 passed, 0 failed` (604.2s), identical to the
+  pre-fix baseline, so the teardown removes the poison without hiding a
+  regression; the Task 6 focused CF set (`test_v6_native_waits.py`,
+  `test_v6_native_continuation.py`, `test_task_continuation_handoff.py`,
+  `test_task_allowances_v6.py`, `test_task_decisions_v6.py`,
+  `test_task_wait_delivery.py`, `test_task_continuation_decisions_models_v6.py`)
+  -> **151 passed, 2 warnings in 72.28s**; the credential-free trio -> 69/0;
+  `CGALL(6)` -> **139 passed, 18 warnings in 156.02s**; `PGALL(6)`, the same
+  11 PostgreSQL-marked modules (the autouse fixture runs in those tests too)
+  through the dev-stack `TEST_POSTGRES_URL` door with
+  `openship-dev-postgres-1` already running and the existing `openship_test`
+  database reused -> **64 passed, 122 warnings in 547.11s**, 0 failed. Every
+  Task 6 gate (CF, `CGALL(6)`, `PGALL(6)`, LINT, API) is therefore green on the
+  staged index, which is why the seven Task 6 boxes tick with this commit.
 
 #### Task 7: Crash reconciliation and actual PostgreSQL ownership
 
@@ -2612,7 +2760,7 @@ close that leaves any of them absent is not a complete qualification.
 | D7: `validate_plan_draft` rejects 6 of 7 criterion families, requires `"under key X"` + single-CSV regex & literal `goal in request_text`, skips `model_selectable` | Task 4 | **CLOSED (Task 4, 2026-11-26):** Generalized draft validator to all 7 families over artifacts & committed observations (`runs/tasks/{inference,v6_contracts,v6_verification}.py`), removed fake sidecar CSVs across all 8 capabilities in `test_v6_native_abilities.py`, preserved byte-recomputed CSV checks & unsupported abstention (`CGALL(4)` 87 passed; `test_v6_native_plan_verification.py`) |
 | D8: Missing tool-pair persistence in `execution.py`, `history.py` stripping assistant `tool_calls` & crashing on private continuation, mixed inbox/entry sequences in `context.py`, `evidence.py` dropping prior/observation/failed/`report`/`missing` refs, 16-artifact cap, unreleased `SessionOwner` after END, unwired `import_manual_outcome` | Task 4 | **CLOSED (Task 4, 2026-11-26):** Persisted & paired origin-qualified (`run:{run_id}:{logical_call_id}`) tool exchanges, separated `input_frontier` from `SessionEntry.sequence`, expanded `EvidenceCatalog` without 16-artifact cap, wired production `import_manual_outcome` (`worker.py`, `sessions/admission.py`), and enforced canonical lock order + idle `release_session_owner` across all terminal doors (`CGALL(4)` 87 passed; `PGALL(4)` 56 passed; `API` 3093 passed) |
 | D9: Rigid one-shot graph with no post-step reasoning (`assess_next`/`switch`), no `revise -> draft_plan`, no `synthesize_answer`, no `completion_stop_v6`, no bounded envelope correction, unwired `SessionRuntime.run_stage`/`RunBudget`, missing `bind_workspace_reads_for_step`/live policy, broken v6 `profile_id` in `python_tool.py` | Task 4 (stage/binding/profile) & Task 5 (reasoning/re-plan/synthesis) | **CLOSED (Task 4 + Task 5, 2026-11-26/27):** Task 4 closed `SessionRuntime.run_stage`, `RunBudget`, dynamic workspace-read binding, live policy, and v6 `profile_id`; Task 5 closed `assess_next`/`switch`, `revise -> draft_plan` (`classify_revision` on `TaskPlanV2`), `synthesize_answer`, `completion_stop_v6`, bounded correction (`corrections=1`), **D3**, and **J02** CF/PG (`CGALL(5)` 111 passed; `PGALL(5)` 60 passed; `API` 3117 passed) |
-| D10: `allowances.py`/`v6_clock.py` hard-refusing `count != 1` & ignoring `TaskGrantRecord`; 2-dimension `GRANT_DIMENSIONS`, execution increments attached to `repair_cycle` grants, & base-as-hard-cap conflict; 3-kind/5-action `v6_decisions.py`; fake `accepted_checkpoint_id` in `continuation.py` crashing `GuardedPostgresSaver`; missing `Command(resume=...)` & successor no-`user_msg` crash in `worker.py`/`evidence.py`/`inputs.py`; multi-wait crash in `messaging/delivery.py`; transient deferral marked `failed` in `inbox/promotion.py` | Task 6 | Compute effective execution capacity from `kind == "execution_continuation"` `TaskGrantRecord`s (keeping anti-tamper `count` guard and stopping `repair_cycle` grants from carrying execution increments) across all 6 dimensions; implement all 7 wait kinds / 12 actions & real `Command(resume=...)`; remove fake checkpoint IDs & re-pin PG7/unit tests; fix successor worker/catalog/input/clarification/delivery/promotion paths (keeping `root_run_id == task.run_id`, passing `active_run_id=runtime.run_id`); close D2 |
+| D10: `allowances.py`/`v6_clock.py` hard-refusing `count != 1` & ignoring `TaskGrantRecord`; 2-dimension `GRANT_DIMENSIONS`, execution increments attached to `repair_cycle` grants, & base-as-hard-cap conflict; 3-kind/5-action `v6_decisions.py`; fake `accepted_checkpoint_id` in `continuation.py` crashing `GuardedPostgresSaver`; missing `Command(resume=...)` & successor no-`user_msg` crash in `worker.py`/`evidence.py`/`inputs.py`; multi-wait crash in `messaging/delivery.py`; transient deferral marked `failed` in `inbox/promotion.py` | Task 6 | Compute effective execution capacity from `kind == "execution_continuation"` `TaskGrantRecord`s (keeping anti-tamper `count` guard and stopping `repair_cycle` grants from carrying execution increments) across all 6 dimensions; implement all 7 wait kinds / 12 actions & real `Command(resume=...)`; remove fake checkpoint IDs & re-pin PG7/unit tests; fix successor worker/catalog/input/clarification/delivery/promotion paths (keeping `root_run_id == task.run_id`, passing `active_run_id=runtime.run_id`); close D2 | **Task 6 half CLOSED 2026-11-28 on the staged tree** (credential-free + PostgreSQL only): the `waits.py` node carries all 7 wait kinds / 12 actions and resumes through real `Command(resume=committed_identity)`; effective execution capacity now comes from `kind == "execution_continuation"` `TaskGrantRecord`s across all 6 renewable dimensions with the anti-tamper `count` guard kept and `repair_cycle` grants carrying no execution increments; the fake `accepted_checkpoint_id` writes are gone and the successor admits through the MAINTAINED `continuation.py::admit_task_successor` door at claim time (`runs/queue.py::_claim_run_exact`) with `runs/tasks/task_context.py::current_task_context` resolving an unpinned member run through its task's root snapshot; the transient inbox deferral keeps entries `queued` at HEAD's `ACTIVE_RUN_STATUSES` blocker (the killed owner's narrowing of that door REVERTED). Evidence: LINT clean, `CGALL(6)` 139/0, `PGALL(6)` 64/0, API lane `29 skipped, 3187 passed` 0 failed; the two lane reds re-pinned in the Task 6 close of `docs/testing/v6-native-test-transition.md` |
 | D11: `_inflight_put` unlocked/un-reset on error in `checkpointer.py`; `commit_stage_input` storing full transcript & rejecting post-response replay; divergent stage `evidence_digest`s; unguarded global sweeps in `workspace/maintenance.py`, `artifacts/maintenance.py`, `restore.py`, `events/retention.py`, `queue.py::claim_next`; `chat/lifecycle.py` archive/unarchive erasing `blocked`/`waiting`; `connection.py` & `worker.py` raw error leaks; `/turns` v1–v5 bypass & old-delivery quarantine in `messaging/{command,delivery}.py` | Tasks 7, 8, 10, 11 | Lock/reset `_inflight_put` & compact replay-safe receipts (Task 7); native-scope all sweeps, preserve archive dispositions without new DB columns + check `archived_at` in successor/manual doors, wire `ensure_execution_allowed`, redact errors (Task 8); close `/turns` & old-delivery mutation/quarantine (Tasks 10–11) |
 | D12: `TaskSummaryV2` missing canonical plan steps; Web UI missing non-continuation v6 wait controls & `provide_guidance` text input; `retryV6Refresh` post-reload & pure-debt bugs; lossy 17A-2 discriminator; uninventoried `task_graph`/`bootstrap`/`graph`/`agent_graph` callers across PG7/CGALL/unit suites; stale `test_planning_v2_jetstream.py` & `test_planning_v2_qualification_postgres.py` | Tasks 5, 8, 9, 10, 11 | **Task 5 half CLOSED (`_emit_repair_exhausted` & `_settled_failure_repair` extracted into `runs/tasks/repair.py`, `2026-11-27`); Tasks 8–11 OPEN:** update qualification PG module incl. `agent_runtime` (Task 8); project canonical plan steps, schema-2 plan/wait/verification emitters & all 7 wait kinds, fix `retryV6Refresh` & coded 17A-2 refusal (Task 9); map/migrate/retire every legacy caller & relocate `ModelResult` (Task 10); reconcile `test_planning_v2_jetstream.py` (Task 11) |
 
@@ -2640,13 +2788,13 @@ Rows assigned to Tasks 2–12 are OPEN at this rewrite, not newly measured passe
 | Task 12 — cumulative reservations and active time | Tasks 6/7 | Each dimension charged before dispatch; two-run cumulative boundary, reservation replay, crash settle-once and long waits uncharged |
 | Task 13 — independent goal verification | Tasks 2/5 | All seven maintained criterion families retained; reviewed semantic predicates only; wrong mean, unsupported checks and failed/skipped dependencies cannot verify |
 | Task 14 — same-step fresh bounded repair | Tasks 5/6/12 | Actual published KeyError → fresh evidence-bound diagnosis → corrected source → independent verification; no fourth attempt, no-progress stop, material revisions require approval |
-| Task 15 — task-owned decisions and distinct grants | Task 6 | Linear base grants, separate repair/execution/combined/episode semantics, guidance zero work, duplicate/stale/expiry/actor/policy refusals, hard caps unchanged |
-| Task 16 — successor/wait-to-END handoff | Tasks 6/7/11 | One successor after lost ACK/crash, same task/thread and exact remaining work; terminal origin unchanged; Stop/expiry permits new work without resuming old work |
+| Task 15 — task-owned decisions and distinct grants | Task 6 | Linear base grants, separate repair/execution/combined/episode semantics, guidance zero work, duplicate/stale/expiry/actor/policy refusals, hard caps unchanged. **Task 6 evidence 2026-11-28 (credential-free, staged tree):** `tests/test_task_decisions_v6.py`, `tests/test_task_allowances_v6.py`, the connected grant matrix in `tests/test_v6_native_connected.py` and `tests/test_v6_native_waits.py` inside `CGALL(6)` (139 passed / 0 failed) and the credential-free lane (3187 passed / 0 failed) |
+| Task 16 — successor/wait-to-END handoff | Tasks 6/7/11 | One successor after lost ACK/crash, same task/thread and exact remaining work; terminal origin unchanged; Stop/expiry permits new work without resuming old work. **Task 6 half 2026-11-28 (credential-free + PG):** `tests/test_v6_native_continuation.py`, `tests/test_task_continuation_handoff.py` and `tests/test_v6_native_waits.py` green inside `CGALL(6)` (139/0) and the credential-free lane (3187/0), with `PGALL(6)` (64/0) covering the PostgreSQL legs; crash-boundary ownership and real-checkpoint replay remain Task 7 |
 | Task 17A — public contracts/events/reload | Task 9 | One canonical projection, observed exit parity, authenticated decision bindings, coded corrupt-native refusal and private fields excluded |
 | Task 17B — usable inert chat presentation | Tasks 9/12 | Mounted actual tree then browser: attempt/source/report/partial/verified states, retry ID, retained debt recovery, hostile text inert |
 | Task 18 — migration/retention/archive/coordinated restore | Tasks 7/8 | Applied migrations/old data unchanged; consistent native backup restores fully; inconsistent restore blocks real admission; gate-off remains readable/blocked |
 | Task 18 — legacy bootstrap/import | Superseded by approved new-conversation scope | Intentionally NOT implemented/requalified here; no automatic old-session creation, conversion, execution or mutation |
-| Task 19 — one integrated acceptance journey | Tasks 6/11/12 | J01 at CF then actual app/PG/broker/sandbox/browser; no seeded success, actual worker/relay/ACK, default episode continuation, owned teardown |
+| Task 19 — one integrated acceptance journey | Tasks 6/11/12 | J01 at CF then actual app/PG/broker/sandbox/browser; no seeded success, actual worker/relay/ACK, default episode continuation, owned teardown. **CF half 2026-11-28:** the J01 pair in `tests/test_v6_native_connected.py` (its follow-up turn restating the lane's own preference door) green inside `CGALL(6)` and the credential-free lane; the actual app/PG/broker/sandbox/browser journey and `J02` remain Tasks 11/12 |
 | Task 20 — real provider and explicit user acceptance | Original Task 20 / P28 remains OPEN | `tests/live/test_planning_v2_journey.py`, fail-closed selection tests, separately authorized live diagnosis/correction and human acceptance; never inferred from static transport |
 
 The original Task 20 handoff preserves its exact selector

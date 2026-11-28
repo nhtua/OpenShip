@@ -5,6 +5,11 @@ reports what they prove. A logical call that was bound before dispatch but has
 no settled ``TaskStepAttempt`` is uncertainty, not absence, so the projection
 keeps it at the binding's ordinal and names the admitted operation only when
 one exists. Nothing here reads a checkpoint, a prompt or a provider response.
+
+The one write stays with the reads it belongs to: ``_close_interrupted_calls``
+closes an assistant call the records already proved unresolved, and it decides
+that call from the same durable progress rows ``prepare_task_recovery`` reads,
+so the graph never carries a second, drifting copy of that read.
 """
 
 from __future__ import annotations
@@ -19,8 +24,10 @@ from sqlalchemy.orm import Session
 from ...artifacts.models import Artifact
 from ...capabilities.contracts import canonical_digest
 from ...execution.models import ToolAttempt, ToolOperation
+from ...providers.contracts import ChatMessage
 from ...sandboxes.models import WorkflowSandbox
 from ..models import Run
+from ..transcript import append_transcript, read_transcript
 from .clock import attempt_ceiling_allows, effective_loop_limits
 from .contracts import (
     ExecutionConfigV5,
@@ -49,6 +56,7 @@ from .state import (
     _pending_decision,
     _verified_outputs,
     _verified_steps,
+    read_progress,
 )
 from .task_context import TaskExecutionContext
 from .v6_contracts import ExecutionConfigV6
@@ -999,3 +1007,72 @@ def prepare_task_recovery(
         eligible_actions=tuple(eligible),
         blockers=tuple(blockers),
     )
+
+
+def _close_interrupted_calls(
+    invocation, *, step_id: str, below_attempt: int
+) -> int:
+    """Close transcript calls a chosen repeat is about to supersede.
+
+    A worker that died after admitting a call leaves that call's assistant
+    turn open, and the transcript machinery refuses to continue a model
+    conversation over an unresolved call. The choice says the step runs
+    again, so the open turn is closed with what the records prove: no result
+    was committed, and nothing here states whether the call ran.
+
+    The task is read through the invocation's admitted context, which is how
+    a v6 successor run reaches its task: ``read_progress`` refuses to resolve
+    a v6 task from a bare run id, so a repeat on a v6 lane carries its
+    ``TaskExecutionContext`` and closes only the calls that same durable task
+    proves unresolved.
+    """
+    with invocation.session_factory() as db:
+        entries = read_transcript(db, invocation.claim.run_id)
+        progress = read_progress(
+            db,
+            invocation.claim.run_id,
+            context=getattr(invocation, "task_context", None),
+        )
+    settled = {(attempt.step_id, attempt.attempt) for attempt in progress.attempts}
+    owed = {
+        binding.logical_call_id
+        for binding in progress.call_bindings
+        if binding.step_id == step_id
+        and binding.attempt < below_attempt
+        and (binding.step_id, binding.attempt) not in settled
+    }
+    if not owed:
+        return 0
+    resolved = {
+        entry.message.tool_call_id
+        for entry in entries
+        if entry.message.role == "tool" and entry.message.tool_call_id
+    }
+    closed = 0
+    for entry in entries:
+        if entry.message.role != "assistant" or not entry.message.tool_calls:
+            continue
+        if not set(entry.logical_call_ids) & owed:
+            continue
+        for call in entry.message.tool_calls:
+            if call.provider_call_id in resolved:
+                continue
+            with invocation.session_factory() as db:
+                append_transcript(
+                    db,
+                    invocation.claim,
+                    entry.model_turn_ordinal,
+                    ChatMessage(
+                        role="tool",
+                        name=call.name,
+                        tool_call_id=call.provider_call_id,
+                        content=(
+                            '{"status":"interrupted","note":"The worker stopped '
+                            "before this call's result was committed; the records "
+                            'do not say whether it ran."}'
+                        ),
+                    ),
+                )
+                db.commit()
+            closed += 1
+    return closed

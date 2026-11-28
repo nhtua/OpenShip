@@ -326,14 +326,32 @@ def capture_source_version(
                 "source bytes or step are not bound to the authorized operation"
             )
         if task.mode == "copilot":
-            confirmation = db.query(TaskDecisionRecord).filter_by(
+            # The approval this revision needs is a settled plan-confirmation
+            # request. A legacy row pinned the plan digest itself as its
+            # ``expected_digest``; a v6 (schema 2) request pins its digest over
+            # the whole ledger preimage, so the plan it approved is the request's
+            # own canonical ``plan.digest`` marker, read from the persisted
+            # request payload -- never re-derived here.
+            import json
+
+            approved_digests = []
+            for row in db.query(TaskDecisionRecord).filter_by(
                 task_id=task.id,
                 kind="plan_confirmation",
                 plan_revision=task.current_revision,
-                expected_digest=plan_row.digest,
                 state="confirmed",
-            ).first()
-            if confirmation is None:
+            ).all():
+                if row.schema_version != 2:
+                    approved_digests.append(row.expected_digest)
+                    continue
+                try:
+                    carried = json.loads(row.request_json)
+                except (TypeError, ValueError):
+                    continue
+                plan = carried.get("plan") if isinstance(carried, dict) else None
+                if isinstance(plan, dict) and plan.get("state") == "canonical":
+                    approved_digests.append(plan.get("digest"))
+            if plan_row.digest not in approved_digests:
                 raise ValueError("current Copilot plan has no confirmed approval")
         return run, task
 

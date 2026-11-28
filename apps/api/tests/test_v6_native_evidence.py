@@ -818,3 +818,100 @@ def test_released_zero_sha_diagnostics_and_foreign_evidence_are_blocked():
             resolve_catalog_pointers(
                 db, session_id=sess.id, run_id=run_a.id, execution=base_exec
             )
+
+
+def test_resolve_catalog_pointers_names_origin_message_for_a_successor():
+    """A successor run carries no fresh primary message of its own: its episode
+    continues through the origin's checkpoint, so the catalog door resolves the
+    origin task's admitted message through the task lineage instead of refusing
+    ``admitted_message_missing``."""
+    from src.openship.auth.models import User
+    from src.openship.chat.models import Conversation, Message
+    from src.openship.runs.models import Run
+    from src.openship.runs.sessions.evidence import resolve_catalog_pointers
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.runs.tasks.models import TaskRecord, TaskRunBinding
+    from src.openship.workspace.models import Project
+    from tests.conftest import TestSessionLocal
+
+    with TestSessionLocal() as db:
+        suffix = uuid4().hex[:8]
+        user = User(
+            username=f"ev6c_{suffix}",
+            email=f"ev6c_{suffix}@test",
+            password_hash="x",
+        )
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name=suffix)
+        db.add(project)
+        db.flush()
+        conversation = Conversation(user_id=user.id, project_id=project.id, title="ep")
+        db.add(conversation)
+        db.flush()
+        session = ConversationSession(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="idle",
+        )
+        db.add(session)
+        db.flush()
+        origin = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            session_id=session.id,
+            graph_thread_id=str(session.id),
+            status="timed_out",
+            kind="chat",
+            graph_version=6,
+            fence=1,
+        )
+        db.add(origin)
+        db.flush()
+        db.add(
+            Message(
+                conversation_id=conversation.id,
+                run_id=origin.id,
+                role="user",
+                content="the origin turn",
+            )
+        )
+        db.flush()
+        task = TaskRecord(
+            run_id=origin.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            initiator_id=user.id,
+            graph_version=6,
+            status="waiting",
+            fence=1,
+        )
+        db.add(task)
+        db.flush()
+        successor = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            session_id=session.id,
+            graph_thread_id=str(session.id),
+            status="queued",
+            kind="chat",
+            graph_version=6,
+            fence=1,
+        )
+        db.add(successor)
+        db.flush()
+        db.add(TaskRunBinding(task_id=task.id, run_id=successor.id))
+        db.commit()
+
+        admitted, selected, conversation_refs, result_refs = resolve_catalog_pointers(
+            db,
+            session_id=session.id,
+            run_id=successor.id,
+            execution=_snapshot(original_intent="continue the episode"),
+        )
+        assert [str(item.run_id) for item in admitted] == [str(origin.id)]
+        assert admitted[0].content == "the origin turn"
+        assert (selected, conversation_refs, result_refs) == ([], [], ())

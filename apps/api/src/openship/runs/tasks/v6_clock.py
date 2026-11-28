@@ -28,6 +28,7 @@ from .allowances import (
     _base_from_json,
     active_deadline,
     allowance_row,
+    execution_grant_authority,
 )
 from .v6_contracts import ExecutionConfigV6
 from .v6_state import task_for_run
@@ -157,9 +158,11 @@ def _open_active_interval(
 ) -> datetime:
     row, run = _row_for_claim(db, claim, task_id)
     current = _database_now(db, now)
-    if row.count != 1:
+    grants, granted = execution_grant_authority(db, task_id)
+    if int(row.count) > 1 + grants:
         raise ValueError(
-            "continuation grant authority is not integrated; allowance count must remain one"
+            "continuation grant authority is not integrated; the persisted "
+            "allowance count exceeds the approved grants"
         )
     try:
         execution = ExecutionConfigV6.model_validate_json(
@@ -183,7 +186,10 @@ def _open_active_interval(
             row, until=_utc(row.active_deadline_at), conservative=True
         )
     row.active_ms = _active_highwater(row)
-    base_active_ms = _base_from_json(row.base_json).active_ms * row.count
+    base_active_ms = (
+        _base_from_json(row.base_json).active_ms * int(row.count)
+        + granted.get("active_ms", 0)
+    )
     if base_active_ms > MAX_DB_INTEGER:
         raise ValueError("active allowance exceeds database integer bounds")
     deadline = active_deadline(

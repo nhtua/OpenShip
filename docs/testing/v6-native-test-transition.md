@@ -504,6 +504,77 @@ Per-node re-pins inside those families (the retained safety assertion named):
   replaced pins are the pre-catalog null-session unit runtimes and the
   producer-success-without-verdict ledger, which the current contract supersedes.
 
+### Task 6 addendum (the wait-to-END settlement pays no inference)
+
+Task 6 owns the durable wait and its resume doors. Plan §Task 6 states the
+contract: "Stop/expiry deterministically settles an old parked cursor through
+`reconcile_wait_to_end` before new input is injected. That settlement grants no
+old work and performs no inference/tool dispatch". A settled stop therefore pays
+ZERO model stages - the pre-Task-6 fixture scripted the resumed episode as paying
+an answer call, which the current contract supersedes. Per-node re-pins inside
+the frozen families (node IDs RETAINED, **rewrite-current**, owner Task 6):
+
+- `tests/test_task_continuation_handoff.py::test_stop_or_expiry_then_new_task_does_not_resume_old_work`
+  - the settled leg's canned answer script drops the entry the RESUMED episode
+  used to pay (nothing pays it any more). Retained safety assertions, named: the
+  STILL-OPEN leg refuses new input outright with `execution_interrupted` /
+  "The existing conversation episode must be reconciled before new input." and
+  pays nothing (`clients.requests == []`, pinned twice); the RESUMED leg settles
+  (`not resumed.get("__interrupt__")`, `resumed["cursor"] is None`); the settled
+  lane answers with its OWN episode (`new_task["assistant_response"] == "answer
+  for the new task\nBasis: conversational"`) and nothing else - the paid-stage
+  count is now pinned as `len(clients.requests) == 1`, which REPLACES the old
+  `== 2` and carries BOTH safety claims: the settlement paid zero stages and the
+  new input paid its own (the request objects are ModelRequest, so the count is
+  the pin and the answer text is pinned by the assertion above it); the ledger
+  legs keep pinning the resolved stop's settled
+  old cursor ONLY (the `task.status`, `counters_json`, `active_ms`, `fence`
+  snapshot and the zero new-work writes).
+- `tests/test_task_continuation_handoff.py::test_admission_refuses_an_unreadable_lane_configuration`
+  - node ID RETAINED UNCHANGED, **no test edit and no product edit**: the
+  successor's pinned `execution_configuration` belongs to the MAINTAINED
+  admission door `continuation.py::admit_task_successor`, which writes exactly
+  one idempotent pin (the origin's config through the maintained decode,
+  re-rooted at `task_context.root_run_id = task.run_id`, re-serialized) and
+  refuses an unreadable one with `policy_change_before_claim` plus zero writes -
+  which is exactly what this node pins, so it stays byte-for-byte at HEAD.
+  Amended 2026-11-28: the previous text of this bullet described a product fix
+  that pinned the successor at the APPROVAL door inside
+  `v6_decisions.py::_create_successor_run`; that edit was reverted the same day,
+  because it contradicts this node outright (the node seeds through
+  `apply_task_decision_v2` and pins the successor NULL right after approval,
+  then pins that the unreadable-origin refusal lands no pin) and because
+  `admit_task_successor` is NOT test-only: `continuation.py` calls it inside
+  `reconcile_session_resume`, which `messaging/delivery.py` reaches through
+  `reconcile_wait_to_end`. What Task 6 owes is the WIRING, not a second pin: an
+  answered approval must admit its recorded successor through that same door at
+  claim time (`runs/worker.py` / `runs/queue.py`, both in Task 6's file list), so
+  `task_context.py:74` and `worker.py`'s pinned-snapshot decode read a pinned
+  policy instead of NULL. `_create_successor_run` keeps HEAD's shape, whose
+  docstring names the re-pin Task 16/18 material (spec §11). Landed 2026-11-28:
+  `runs/queue.py::_claim_run_exact` calls that door for a queued v6 successor
+  immediately before it takes the lease (after the door's own
+  ``successor_started`` guard would start refusing), and
+  `runs/tasks/task_context.py::current_task_context` resolves a member run that
+  records no snapshot of its own through its task's root snapshot - the same
+  payload the door writes - so the pre-claim reads at
+  `tests/test_v6_native_waits.py:186` and `tests/test_v6_native_plan.py:567`
+  answer with no approval-time write and no extra event row.
+- `tests/test_v6_native_continuation.py::test_transient_admission_refusal_keeps_inbox_entry_queued`
+  - node ID RETAINED UNCHANGED in the new Task 6 module; the product fix is the
+  transient classification in `runs/inbox/promotion.py` only (the
+  `_TRANSIENT_ADMISSION_REASONS` frozenset plus the branch that returns
+  without writing once the nested rollback has left the entry queued).
+  Amended 2026-11-28: a killed owner had ALSO narrowed this door's
+  execution-slot blocker from HEAD's `Run.status.in_(ACTIVE_RUN_STATUSES)` to
+  the three `waiting_*` statuses. That narrowing is REVERTED, not part of
+  Task 6: with a queued `graph_version` 1 run in the conversation the
+  `/messages` POST then reaches `admit_session_input`, which raises the
+  NON-transient `SessionAdmissionError("legacy execution boundary is active")`
+  and burns the entry to `failed`. HEAD's broad blocker - and
+  `reconcile_queued_messages`, which still uses `ACTIVE_RUN_STATUSES` -
+  returns before admission, so the entry stays queued and the node passes.
+
 ### PG identity modules (retain)
 
 The seven `PG7` modules keep their identity; the `plan_invalid` failure stays
@@ -520,7 +591,7 @@ ID and makes it pass through product integration (see the addendum row above).
 | `tests/integration/test_task_continuation_decisions_postgres.py` | 3 | 0 | rewrite-current (stamps/count + era-safe seeding; see the Task 1 addendum entry) | Task 1 (fixture), rerun green on the authorized lane |
 | `tests/integration/test_planning_v2_migration_postgres.py` | 20 | 0 | retain | Task 2 reruns |
 | `tests/integration/test_session_restore_postgres.py` | 7 | 0 | rewrite-current (installed-head stamp; see the Task 1 addendum entry) | Task 1 (fixture), rerun green on the authorized lane |
-| `tests/integration/test_v6_composed_worker_postgres.py` | 1 | 0 | retain - includes the preserved `plan_invalid`, never retired; its inbox-admission, waiting-plan and re-claim legs are restored against the current contract (see the Task 2 addendum row above), with the durable approval wait and its resume the approval path's own doors, a recorded plan amendment to Task 6 | Task 2 |
+| `tests/integration/test_v6_composed_worker_postgres.py` | 1 | 0 | retain - includes the preserved `plan_invalid`, never retired; its inbox-admission, waiting-plan and re-claim legs are restored against the current contract (see the Task 2 addendum row above), with the durable approval wait and its resume the approval path's own doors, a recorded plan amendment to Task 6, landed 2026-11-28: the Copilot leg's run stays `waiting_plan` - the durable approval wait is nonterminal and releases its worker, so the composed coverage still ends at the stop and the node ID is retained | Task 2 |
 
 ### Service-gated families with credential-free guards (retain; rerun by their owning task)
 
@@ -1835,3 +1906,272 @@ re-pinned to the new invariants (none weakened):
   RunJob behind. `test_tool_run_commands.py` was already clean (its lease
   mutation used `db.flush()`, discarded on `db.close()`). The v6 abilities
   `assert reconcile_expired(db) == 1` is untouched.
+
+### Slice 6A close: allowance re-pins under D10 (2026-11-27)
+
+Slice 6A moved the task allowance from "the pinned base is the ceiling" to "the
+pinned base is a STARTING allowance; approved grants raise it linearly and only
+an operator-pinned cap bounds it" (spec D10, §5 growth). Two assertions in the
+credential-free lanes re-pinned to the new invariants; none weakened:
+
+- `tests/test_task_decisions_v6.py::test_hard_cap_measures_the_effective_allowance`
+  (`rewrite-current`, owner Slice 6A): the post-refusal effective-allowance
+  assertion re-pinned from the two-dimension dict
+  `{"model_turns": 256, "generation_attempts": 512}` to ALL SIX linear
+  dimensions, `{dimension: BASE_ALLOWANCE[dimension] * 2 for dimension in
+  DIMENSIONS}`. `GRANT_DIMENSIONS` is now `DIMENSIONS` (steps, tool_calls,
+  model_turns, generation_attempts, output_tokens, active_ms), so one approved
+  `execution_continuation` grant carries one base unit per renewable dimension,
+  not the two the schema-1 grant used. The stale dict also pinned the wrong
+  numbers: `model_turns` is capped by the operator pin at 256 while the
+  uncapped dimensions grow to `base * 2`, which is no longer a per-dimension
+  constant. Unchanged: the refusal still comes from the operator cap the test
+  pins (`grant_hard_cap`), the second grant never lands, `allowance.count` stays
+  1, and `consumed_json`/`usage_json` stay empty (spec P6: a cap disables, it
+  never resets or refunds).
+- `tests/test_task_allowances_v6.py::test_execution_grant_admits_work_beyond_the_pinned_base`
+  (`fix-isolation`, owner Slice 6A): the lane's import list gains
+  `allowance_row` beside `reserve_task_work` - the ledger row it seeds settled
+  work into is the same row the charge path reads, and the module never imported
+  it at the top because the read is a per-lane door. Its final assertion
+  re-pinned from `{"tool_calls": 1}` to every dimension
+  (`{dimension: 1 if dimension == "tool_calls" else 0 for dimension in DIMENSIONS}`)
+  because `WorkCharge.values()` - and so `WorkReservation.charges` and the
+  persisted `charge_json` - now name all six dimensions, the same full-dimension
+  form the grant and effective-allowance assertions above already pin. Unchanged:
+  the ungranted charge still refuses `task_allowance_exhausted:tool_calls`, and
+  the SAME charge is admitted once one `execution_continuation` grant row
+  carrying `{"tool_calls": 64}` exists.
+
+`tests/test_task_allowances_v6.py::test_v6_failure_settlement_releases_once`
+asserts `published.error.code == "python_exception"` UNCHANGED. It reads
+`python_process_failed` only when the sandbox blocks the `rayloc` redaction
+subprocess: `DiagnosticCapture.finish` then returns
+`SanitizedDiagnostics(diagnostics_available=False)`, the observation's stderr is
+empty, and `bind_python_execution_report` classifies a nonzero exit with no
+`Traceback` as `process_failed`. That is an environment property, not a code
+change - `rayloc redact` exits 2 under the restricted sandbox and 0 outside it,
+and the same quirk degrades `tests/test_python_failed_publication.py` (3 nodes)
+in the identical way. Run the lane where `rayloc redact` works.
+
+#### PGALL door left untouched (2026-11-27)
+
+`tests/integration/test_task_allowances_postgres.py` measures 16 failed / 3
+passed BEFORE and AFTER Slice 6A. All 16 fail at one pre-existing point that has
+nothing to do with the allowance contract: the lane's `_pinned_v6_configuration`
+fixture helper builds `ExecutionConfigV6` without the required
+`runtime_generation: Literal["v6-native-1"]` field, which HEAD's contract
+already declares with no default, so the helper raises a pydantic
+`ValidationError` before any allowance code runs. The map classifies that file
+`retain` under Task 3's PG reruns, so Slice 6A neither touched the helper nor
+counted the red as a regression; the PGALL gate stays red until its owning task
+repairs the helper.
+
+### Slice 6B (7 wait kinds, 12 actions, successor admission gates) re-pins (2026-11-27)
+
+- `tests/test_task_decisions_v6.py::_seed_v6_lane` (owner Slice 6B): the seeded
+  plan row is re-pinned to the maintained v6 writer's identity - `plan_json`
+  holds `canonical_plan_bytes(plan)` and `digest` the SHA-256 of exactly those
+  bytes - because `state.py::_load_plan` admits a v2 row only when its own
+  digest equals `_stored_plan_digest(plan_json)`. The pre-Slice seed paired
+  `plan.model_dump_json()` with `canonical_digest(plan.model_dump(mode="json"))`,
+  two different byte forms, so every leg that reads the plan through the fenced
+  state machine (`record_attempt_result`, `_project`) refused `state_corrupt`
+  once the seed landed. Unchanged: the row still validates as the canonical
+  `TaskPlanV2` at the task's current revision, so the plan-confirmation and
+  grant legs keep their authority.
+- `tests/test_task_decisions_v6.py::test_every_wait_kind_shares_one_open_request_and_binds_its_text`
+  reads the displayed `prompt`/`diagnosis` through `_request_view` (the
+  maintained contract projection over the row's own persisted payload) instead
+  of the raw `TaskDecisionRecord`, whose columns carry no such fields, and seeds
+  a fresh lane per kind - one task keeps ONE open request, so allocating another
+  kind after the first returns the displayed request rather than the newly named
+  one. Unchanged: the re-allocation returns the same `request_id`, the open-row
+  count stays 1, and the two prompts still move the digest.
+- `tests/test_task_decisions_v6.py::test_all_twelve_actions_settle_their_own_wait`
+  re-pins the consumed-wait leg onto spec §7's two truths: the EXACT command
+  replays the ONE committed result (an identical `TaskDecisionResultV2`), while
+  a different action the same wait offers conflicts against it
+  (`command_conflict`) and grants nothing, bumps no allowance revision and
+  leaves the successor place untouched.
+- `tests/test_task_continuation_handoff.py` gains the admission's authority
+  gates beside the policy-change legs: `test_admission_pins_the_lane_model_configuration`
+  (a successor recorded with a NULL model policy inherits the lane's pinned
+  `model_configuration`, so the next claim never reads NULL, and a model
+  configuration that moved against the pin refuses `policy_change_before_claim`
+  with the successor still queued and its recorded policy intact),
+  `test_admission_refuses_a_lane_the_runtime_cannot_claim` (a `blocked`/`archived`
+  session, a foreign `agent_runtime` and a stale `state_version` each refuse
+  `scope_mismatch` and write nothing) and
+  `test_admission_refuses_an_archived_lane` (`conversation_archived` /
+  `project_archived` settle nothing until the lane is live again).
+- `tests/test_task_continuation_handoff.py::test_resolved_wait_delivery_settles_through_the_hook`
+  drops its function-scoped `Conversation` import: the module now imports it at
+  the top for the admission gates, and the local re-import shadowed it (ruff
+  F811). Unchanged: the hook's ack/reconcile table and its wait-to-END
+  assertions.
+
+### Slice 6D (the durable plan-confirmation park) re-pins (2026-11-27)
+
+| module | nodes | credential-free | classification | owner |
+| --- | --- | --- | --- | --- |
+| `tests/test_v6_native_connected.py` | 14 | 14 | rewrite-current (one node re-pinned; amends the Task 2 row above) | Slice 6D |
+| `tests/test_v6_native_abilities.py` | 24 | 24 | rewrite-current (one node re-pinned; amends the Task 4 row below) | Slice 6D |
+
+- `tests/test_v6_native_connected.py::test_copilot_plan_stops_before_any_dispatch`
+  - node ID RETAINED, **rewrite-current**, owner Slice 6D. Replacement: the same
+    node ID asserting the Copilot plan parks the durable schema-2 approval wait
+    instead of ending at the Task 2 stub stop - `run.status == "waiting_plan"`,
+    `task.status == "waiting"`, `session.status == "waiting"` with
+    `owner_run_id is None`, and ONE `TaskDecisionRecord(kind="plan_confirmation",
+    state="open")` row beside `ledger["decisions"] == 1`. Retained safety
+    assertions (unchanged): exactly one task and one canonical plan, ZERO
+    `TaskStepAttempt`, `TaskInputBinding` and `ToolOperation` rows, the drained
+    single worker command, and `live_factory_calls == []` - the parked Copilot
+    plan still dispatches nothing until the person answers. Replaced pin: the
+    Task 2 transitional `completed`/`planned`/`idle` end with ZERO decision
+    rows ("the approval wait is the next round's door"), which the current
+    contract supersedes once the durable wait and its interrupt land.
+- Supporting wiring recorded with the re-pin (no test node of its own):
+  `conversation_graph.py::after_assess` routes a `prepare_wait` cursor to the
+  wait node (a `not_ready` fall-through made an assess-side wait unanswerable),
+  `waits.py::prepare_wait` reads the displayed `prompt`/`diagnosis` through the
+  cursor and `task_cursor` channels (the graph state has no such channels and
+  LangGraph refuses unknown node keys), and `planning.py::publish_plan` names
+  `wait_kind="plan_confirmation"` plus the bounded ask on a gated cursor, while
+  `draft_plan` charges a post-task (revision > 1) replanning turn against the
+  task's cumulative allowance beside the run budget the stage door already pays.
+- `tests/test_v6_native_abilities.py::test_session_owner_releases_to_idle_after_end_and_failure`
+  - node ID RETAINED, **rewrite-current**, owner Slice 6D. Replacement: the same
+    node ID asserting every terminal path leaves NO owner token
+    (`owner_run_id`/`owner_fence` both None), with the terminal END leg - a
+    Copilot plan, now parked behind its durable approval request - answering
+    `session.status == "waiting"` instead of `"idle"`. Retained safety
+    assertions: the cancel, re-queue, re-claim and terminal-failure legs still
+    settle `idle` with no owner token, and the re-claim leg still moves the
+    session back to `active` under the re-claimed fence. Replaced pin: the
+    Task 4 transitional assumption that a Copilot turn always ENDS the episode,
+    which the durable park supersedes.
+
+### Task 6 close: two `--full-lane` shard failures re-pin (2026-11-28)
+
+| module | nodes | credential-free | classification | owner |
+| --- | --- | --- | --- | --- |
+| `tests/test_planning_v2_integration_journeys.py` | 1 | 1 | rewrite-current (one node re-pinned; amends the Task 4 row above) | Task 6 |
+| `tests/test_v6_native_abilities.py` | 2 | 2 | rewrite-current (two legs of one node re-pinned; amends the Slice 6D row above) | Task 6 |
+
+Before this close the credential-free lane printed
+`lane total: 2 failed, 29 skipped, 3185 passed` across 8 shards (572.9s); after
+it, `lane total: 29 skipped, 3187 passed` (0 failed, 542.1s). Both reds were
+artifacts of the shard partition the new Task 6 modules rebalanced into shard
+5/8, not product regressions:
+
+- `tests/test_planning_v2_integration_journeys.py::test_discuss_clarify_in_fifo_order_then_confirm_exact_plan`
+  - node ID RETAINED, **rewrite-current**, owner Task 6 (amends the Task 4 row
+    above, which re-pinned this node's `runtime_factory` to
+    `_durable_runtime_factory` and added the `Basis: conversational` reply).
+    Replacement: the graph lane now carries the durable ledger its own resume
+    reads - `TaskRecord(graph_version=6)` on the graph run's own lane
+    (`runtime_factory().run_id`), its `TaskRunBinding`, the node's
+    `TaskDecisionRecord` re-pointed at that task with `schema_version=2` and
+    the graph's own `request_id`, and exactly one
+    `TaskDecisionCommandRecord(schema_version=2, action="stop_task",
+    plan_revision == task.current_revision)`. The resumed leg is pinned as a
+    SETTLED action: `resumed["cursor"] is None`,
+    `resumed["assistant_response"] == "The task was stopped: no further step ran
+    and nothing was changed."`, and `clients.requests == []` after the resume
+    (`FakeClients([])` - the scripted reply is dropped because nothing pays it).
+    Retained UNCHANGED byte-for-byte: the FIFO
+    `SessionAdmissionError` refusal plus `session.input_frontier == 0`, the
+    typed-`"yes"` inbox leg (`assigned.disposition == "queued"`,
+    `assigned.run_id is None`, the decision row still `state == "open"`),
+    `assert parked["__interrupt__"]`, `assert clients.requests == []` before the
+    wait, and the exact-`request_id` resume plus
+    `assert not resumed.get("__interrupt__")`. Why the old pins cannot hold:
+    after a resumed wait the only node targets are
+    `publish|task_step|draft_plan|diagnose_failure|synthesize_answer`, and
+    `SessionRuntime.run_stage` resolves the client method by stage name, so a
+    resumed wait can never pay `clients.answer`; the credential-free graph also
+    carries no `state["plan"]`, so `confirm -> task_step` refuses
+    `configuration_error` there. Plan execution after a confirmation is owned
+    by the task-era gates, not this node.
+- `tests/test_v6_native_abilities.py::test_session_owner_releases_to_idle_after_end_and_failure`
+  - node ID RETAINED, **rewrite-current**, owner Task 6 (amends the Slice 6D
+    row above). Replacement: in BOTH the undispatched re-queue leg and the
+    terminal-failure leg, `reclaimed = reconcile_expired(db)` with
+    `assert reclaimed >= 1` plus the one-line installation-wide comment, and the
+    leg's OWN lease pinned directly -
+    `assert (own_job.owner_id, own_job.lease_until) == (None, None)` and the
+    fence tie (`own_job.fence == db.get(Run, holder.run_id).fence` on the
+    re-queue leg, `own_job.fence == db.get(Run, crashed.run_id).fence` on the
+    terminal leg, whose message names the terminal fence bump the door also
+    applies to the lease). The count pin alone read `23` in shard 5/8:
+    `queue.py::reconcile_expired` is installation-wide and every credential-free
+    shard shares one sqlite database per process (`tests/conftest.py:18`), so a
+    shard's earlier lease-planting modules age into the same pass - the Task 5
+    close only needed one leaker fixed because the partition put the rest in
+    other shards, and the new modules rebalanced that partition. This is the
+    same era pattern the credential-free lease doors already use at
+    `tests/test_tool_worker.py:209-233`. Unchanged: `requeued == "queued"`,
+    `outcome == ("failed", "model_interrupted")`, every `_released(...)` leg,
+    the re-claim-back-to-active leg, and the Slice-6D `waiting` END disposition.
+- Environment rule recorded with this close: run the credential-free lanes
+  UNSANDBOXED (a session `umask 0022`). Under a `umask 0000` session
+  `tests/test_sandbox_image_stack.py::test_opt_in_builds_only_selected_profile_then_matching_start_reuses`
+  writes its profile-destination snapshot group/world-writable, so
+  `scripts/sandbox_image_lib/profiles.py:261` `_check_destination` refuses it
+  (returncode 2 against the pinned 42) - the security check behaving as designed,
+  the environment wrong. Same module both ways: **20 passed** unsandboxed,
+  **1 failed** sandboxed. A sandboxed lane run is not gate evidence.
+
+### Task 6 close: the durable transport backlog closed in shared lane infra (2026-11-28)
+
+| module | nodes | credential-free | classification | owner |
+| --- | --- | --- | --- | --- |
+| `tests/conftest.py` | 0 | lane infra | add-current (an autouse teardown closes the queued publishable Outbox backlog the shared per-process sqlite DB accumulates; no node ID added, retired or re-pinned, no assertion touched) | Task 6 |
+
+Before this fixture the pre-commit hook's own selection lane (210 modules, 4
+shards) printed three reds, all in
+`tests/test_v6_native_abilities.py` - `test_manual_outcome_joins_native_history_once_under_session_owner`,
+`test_tool_disabled_chat_and_manual_import_cannot_race_native_writer` and
+`test_manual_tool_refuses_restore_blocked_or_waiting_session` - each one
+`assert 503 == 202` on the `POST /api/runs/{conversation_id}/tools` door, while
+the same modules passed on their own and the `--full-lane` sweep was green.
+Not import-order or module-global pollution and not a product defect: shared durable
+outbox rows crossed the 300s age threshold across tests/modules in the same pytest
+process, and the 503 body is `{"code":"messaging_unavailable"}` from `MessagingBacklogError`, raised by
+`check_submission_capacity` (`src/openship/messaging/outbox.py:192`) at the
+branch `outbox.py:232`, which refuses admission once the oldest pending
+publishable `Outbox` row is `OUTBOX_MAX_AGE_SECONDS` = 300s old. The credential-free
+lane shares ONE sqlite database per pytest process (`tests/conftest.py:18`) and
+runs no transport publisher, so any module whose wall clock passes five minutes
+carries its own queued publications into the next module's doors. The minimal
+repro is a single co-resident pair, `tests/test_planning_v2_operation_outcomes.py`
++ `tests/test_v6_native_abilities.py`: bands under 300s were green (248s) and
+every reproducing band red (454s / 551s / 605s).
+
+Replacement, in shared lane infrastructure rather than in any product module or
+assertion: an autouse `close_durable_backlog(setup_db)` teardown in
+`tests/conftest.py` that, after each test, deletes exactly the rows
+`check_submission_capacity` counts - `Outbox.destination.in_(_PUBLISHABLE)`,
+`Outbox.processed_at.is_(None)`, and `conversation_id IS NULL` OR
+`conversation_id` belonging to a `Conversation` whose
+`agent_runtime == RUNTIME_GENERATION`. Both predicates are imported from
+`src.openship.messaging.outbox` (`_PUBLISHABLE`) and
+`src.openship.runs.sessions.eligibility` (`RUNTIME_GENERATION`), so the fixture
+cannot drift from the gate it stands in for; the reviewer re-review confirmed the
+two predicates match literally, and a scratch-only boundary proof shows a
+non-native `legacy`-destination pending row SURVIVES the teardown while a native
+`command` row is closed. Unpublishable destinations and rows scoped to
+non-native conversations are therefore untouched.
+
+Counts before vs after on the same staged tree: the selection lane went from
+`3 failed` to `29 skipped, 3187 passed, 0 failed` across 8 shards (550.0s), and
+`--full-lane` prints the identical `29 skipped, 3187 passed, 0 failed` (604.2s)
+as the pre-fix baseline - the fixture removes the poison without hiding a
+regression. The PostgreSQL-marked gates re-measure with it because the fixture is
+autouse: `PGALL(6)` (11 modules, `-m postgres`, dev-stack `TEST_POSTGRES_URL`
+door) prints **64 passed, 122 warnings, 0 failed in 547.11s**, matching the
+pre-fix 64/122 baseline. `CGALL(6)` after the fixture prints **139 passed, 18
+warnings in 156.02s**, and the minimal pair itself now runs **58 passed / 0 failed
+in 368.27s** - i.e. past the 300s gate - so the poison is demonstrably closed.

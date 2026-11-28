@@ -51,7 +51,6 @@ from src.openship.runs.tasks.v6_contracts import (
     TaskPlanV2,
     canonical_plan_bytes,
 )
-from src.openship.runs.tasks.v6_decisions import prepare_continuation_request
 from src.openship.runs.tasks.v6_verification import VerificationError, verify_step_v6
 from src.openship.sandboxes.profile_schema import catalog_digest
 from src.openship.sandboxes.profiles import runtime_catalog
@@ -472,71 +471,127 @@ def test_output_alias_requires_no_future_uuid(monkeypatch, tmp_path):
     assert plan.steps[0].output_aliases == ("result.json",)
 
 
-def test_approval_digest_matches_execution(monkeypatch, tmp_path):
-    """Approval, execution and verification each name THEIR own identity.
+def test_approval_digest_matches_execution(client, authorized_client, monkeypatch, tmp_path):
+    """Debt D2: approval, execution and verification name ONE document through
+    their REAL doors - the wire command, the successor's own task context and
+    the maintained plan reader.
 
-    The approval identity is the durable decision request the maintained
-    minting door opens for the task: its ``expected_digest`` is the canonical
-    request payload the decision command must re-state - never the task row's
-    digest. The execution identity is what the execution path actually reads:
-    the maintained current-context door resolves the admitted context whose
-    ``plan_digest`` is the stored canonical bytes' own. The verifier's is the
-    stored plan row's digest, and the maintained reader answers the validated
-    document. Pinning the task row's digest as the approval identity would
-    label a task-wide tally as the document the later stages check.
+    Nothing is seeded here: the Copilot plan gate parks the durable approval
+    wait, the authenticated decision command restates the OPEN row's own
+    ``expected_digest`` to approve it, the successor that approval authorizes
+    executes, and the verifier reads the stored plan. The digest the person
+    reviewed equals the stored plan row's digest, the digest the executed
+    successor's own task context names, and the sha256 of the canonical bytes
+    the maintained reader answers. An altered digest is refused BEFORE any
+    dispatch, so the reviewed document is the only document that can run.
     """
+    from src.openship.runs.tasks.models import TaskStepAttempt
     from src.openship.runs.tasks.task_context import current_task_context
+    from tests.fixtures.planning_v2.native_journey import NativeJourney
 
-    lane = _lane(monkeypatch, tmp_path)
-    task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
-    plan = validate_plan_draft(
-        _draft(),
-        task_id=task_id,
-        revision=1,
-        execution=lane["execution"],
-        catalog=_stage_catalog(lane),
+    journey = NativeJourney(
+        monkeypatch, client, authorized_client, tmp_path, scenario="native-wages", tools=True
     )
-    context = TaskExecutionContext.from_admitted(
-        run_id=lane["run_id"],
-        execution=lane["execution"],
-        task_id=None,
-        plan_revision=0,
+    journey.enable_sandbox()
+    conversation_id = journey.create_conversation(title="Approval digest")
+    journey.upload_csv("wages.csv", WAGES_CSV.decode("utf-8"))
+    journey.set_agent_mode("copilot")
+
+    assert (
+        journey.submit("Compute the mean wage and write result.json under key mean")["status_code"]
+        == 202
     )
+    assert journey.drain() == [True], "the worker parked the approval wait"
+
     with TestSessionLocal() as db:
-        projection = save_plan(db, lane["claim"], plan, expected_revision=0, context=context)
-        db.commit()
-        # The real approval path: the maintained minting door opens the task's
-        # one durable request, and the row carries its identity.
-        approval = prepare_continuation_request(
-            db,
-            task_id=task_id,
-            originating_run_id=lane["run_id"],
-            kind="execution_continuation",
-            now=datetime.now(UTC),
+        task = (
+            db.query(TaskRecord).filter_by(conversation_id=uuid.UUID(conversation_id)).one()
         )
-        approval_row = db.query(TaskDecisionRecord).filter_by(
-            task_id=task_id, state="open"
-        ).one()
-        # The real execution path reads its identity through the maintained
-        # current-context door - the same call the execution node makes.
-        executed = current_task_context(db, run_id=lane["run_id"])
-        # The real verification path: the maintained reader answers the plan
-        # the stored row's digest names.
-        read_back = read_plan(db, context=executed)
-    # The three doors name ONE document and agree on its digest: the approval
-    # record points at the plan revision it approves - read that row's digest
-    # through the approval record; the execution path's context digest is the
-    # same; and the verification reader answers a document whose canonical
-    # bytes hash to exactly that digest.
-    approved_row = db.query(TaskPlanRecord).filter_by(
-        task_id=task_id, revision=approval_row.plan_revision
-    ).one()
-    approval_digest = approved_row.digest
-    verified_digest = hashlib.sha256(canonical_plan_bytes(read_back)).hexdigest()
-    assert approval_digest == executed.plan_digest == verified_digest
-    assert approval_row.expected_digest == approval.expected_digest
-    assert read_back == plan
-    assert projection is not None
+        request = (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id)
+            .filter(TaskDecisionRecord.schema_version == 2, TaskDecisionRecord.state == "open")
+            .one()
+        )
+        assert request.kind == "plan_confirmation"
+        session = db.get(ConversationSession, db.get(Run, request.run_id).session_id)
+        assert session is not None
+        reviewed_digest = request.expected_digest
+        plan_revision = int(request.plan_revision)
+        command = {
+            "schema_version": 2,
+            "client_request_id": str(uuid.uuid4()),
+            "request_id": str(request.request_id),
+            "session_id": str(session.id),
+            "epoch": int(session.epoch),
+            "task_id": str(task.id),
+            "originating_run_id": str(request.run_id),
+            "plan_revision": int(task.current_revision),
+            "expected_digest": reviewed_digest,
+            "allowance_revision": 1,
+            "action": "confirm",
+        }
+
+    # A stale/altered digest dispatches nothing: the durable request stays OPEN
+    # and the parked plan keeps no attempt row.
+    stale = {**command, "expected_digest": "%064x" % (int(reviewed_digest, 16) ^ 1)}
+    refusal = client.post(
+        f"/api/tasks/{task.id}/decisions", json=stale, headers=authorized_client
+    )
+    assert refusal.status_code != 200, "an altered digest was accepted at the approval door"
+    assert journey.drain() == [], "the refused approval dispatched nothing"
+    with TestSessionLocal() as db:
+        assert db.query(TaskStepAttempt).filter_by(task_id=task.id).count() == 0
+        assert (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=task.id, state="open")
+            .filter(TaskDecisionRecord.schema_version == 2)
+            .one()
+        ).expected_digest == reviewed_digest
+
+    response = client.post(
+        f"/api/tasks/{task.id}/decisions", json=command, headers=authorized_client
+    )
+    assert response.status_code == 200, response.text
+    authorized = response.json()
+    assert authorized["request_id"] == str(request.request_id)
+    successor_run_id = uuid.UUID(authorized["resuming_run_id"])
+    assert successor_run_id is not None, "the approval authorized no successor"
+
+    # The successor the approval admitted names the reviewed document through
+    # its OWN admitted context - the same door the execution node calls.
+    with TestSessionLocal() as db:
+        approved_row = (
+            db.query(TaskPlanRecord).filter_by(task_id=task.id, revision=plan_revision).one()
+        )
+        executed = current_task_context(db, run_id=successor_run_id)
+    verified_plan = TaskPlanV2.model_validate_json(approved_row.plan_json)
+    verified_digest = hashlib.sha256(canonical_plan_bytes(verified_plan)).hexdigest()
+    assert approved_row.digest == executed.plan_digest == verified_digest
+    assert verified_plan.revision == plan_revision
+
+    assert journey.drain() == [True], "the approved successor was claimed but never processed"
+
+    ledger = journey.ledger()
+    assert ledger["tasks"] == 1 and ledger["plans"] == 1
+    assert ledger["step_attempts"] == 1 and ledger["operations"] == 1
+
+    with TestSessionLocal() as db:
+        task_after = db.get(TaskRecord, task.id)
+        attempt = db.query(TaskStepAttempt).filter_by(task_id=task.id).one()
+        stored = db.query(TaskPlanRecord).filter_by(task_id=task.id, revision=plan_revision).one()
+        settled = db.query(TaskDecisionRecord).filter_by(task_id=task.id).one()
+    assert task_after.status == "completed"
+    assert json.loads(task_after.verified_steps_json) == ["compute"]
+    assert attempt.step_id == "compute" and attempt.status == "succeeded"
+    assert attempt.run_id == successor_run_id
+    assert int(attempt.plan_revision) == plan_revision
+    # The verifier's document is the stored row the approval named, and its
+    # digest is the hash of exactly the canonical bytes the row stores.
+    assert stored.digest == hashlib.sha256(
+        stored.plan_json.encode("utf-8")
+    ).hexdigest() == verified_digest
+    assert settled.state != "open", "the approval left its request open"
 
 
 def test_referenced_step_cannot_disappear(monkeypatch, tmp_path):

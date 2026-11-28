@@ -19,7 +19,7 @@ from langgraph.types import Command
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.artifacts.models import Artifact
 from src.openship.capabilities.contracts import ExecutionConfig
-from src.openship.chat.models import Message
+from src.openship.chat.models import Conversation, Message
 from src.openship.config import settings
 from src.openship.execution.gateway import ToolGateway
 from src.openship.execution.models import ToolOperation
@@ -49,11 +49,13 @@ from src.openship.runs.tasks.allowances import TaskAllowanceRecord
 from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
 from src.openship.runs.tasks.inputs import bind_task_input
 from src.openship.runs.tasks.models import (
+    TaskDecisionCommandRecord,
     TaskDecisionRecord,
     TaskInputBinding,
     TaskPlanRecord,
     TaskRecord,
     TaskRepairCycle,
+    TaskRunBinding,
     TaskStepAttempt,
 )
 from src.openship.runs.tasks.state import read_progress
@@ -168,7 +170,9 @@ def test_one_thread_spans_two_runs_with_one_session_identity():
 def test_discuss_clarify_in_fifo_order_then_confirm_exact_plan():
     """Tasks 3/5/6: a live run's session refuses out-of-order admission
     (FIFO), a typed "yes" cannot consume an open plan confirmation, and
-    the parked wait resumes only with its exact request id."""
+    the parked wait resumes only with its exact request id. The credential-free
+    graph parks the wait and a settled resume pays nothing; the plan-execution
+    leg is owned by the task-era gates."""
     with TestSessionLocal() as db:
         user, _project, conversation, run, claim, session = _v6_identity(db)
         acquire_session_owner(db, claim=claim)
@@ -234,11 +238,9 @@ def test_discuss_clarify_in_fifo_order_then_confirm_exact_plan():
         assert db.get(TaskDecisionRecord, decision.id).state == "open"
         db.rollback()
 
-    clients = FakeClients(["plan confirmed, executing\nBasis: conversational"])
-    graph = build_conversation_graph(
-        InMemorySaver(),
-        runtime_factory=_durable_runtime_factory(clients, content="confirm the plan?"),
-    )
+    clients = FakeClients([])
+    runtime_factory = _durable_runtime_factory(clients, content="confirm the plan?")
+    graph = build_conversation_graph(InMemorySaver(), runtime_factory=runtime_factory)
     config = {"configurable": {"thread_id": str(uuid.uuid4())}}
     request_id = str(uuid.uuid4())
     parked = graph.invoke(
@@ -251,14 +253,64 @@ def test_discuss_clarify_in_fifo_order_then_confirm_exact_plan():
     )
     assert parked["__interrupt__"]
     assert clients.requests == []
+
+    # The wait is durable only through the ledger, so the graph run's own lane
+    # carries the task shell, its binding and the one committed command.
+    lane_run_id = runtime_factory().run_id
+    with TestSessionLocal() as db:
+        lane_run = db.get(Run, lane_run_id)
+        lane_conversation = db.get(Conversation, lane_run.conversation_id)
+        task = TaskRecord(
+            run_id=lane_run_id,
+            project_id=lane_run.project_id,
+            conversation_id=lane_run.conversation_id,
+            initiator_id=lane_conversation.user_id,
+            graph_version=6,
+        )
+        db.add(task)
+        db.flush()
+        db.add(TaskRunBinding(task_id=task.id, run_id=lane_run_id))
+        decision = TaskDecisionRecord(
+            task_id=task.id,
+            run_id=lane_run_id,
+            request_id=uuid.UUID(request_id),
+            kind="plan_confirmation",
+            plan_revision=1,
+            expected_digest="a" * 64,
+            request_json="{}",
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            state="open",
+            schema_version=2,
+        )
+        db.add(decision)
+        db.flush()
+        db.add(
+            TaskDecisionCommandRecord(
+                task_id=task.id,
+                run_id=lane_run_id,
+                decision_id=decision.id,
+                client_request_id=uuid.uuid4(),
+                request_id=uuid.UUID(request_id),
+                action="stop_task",
+                plan_revision=int(task.current_revision),
+                expected_digest="a" * 64,
+                result_json="{}",
+                schema_version=2,
+            )
+        )
+        db.commit()
+
     resumed = graph.invoke(
         Command(resume={"request_id": request_id}),
         config=config,
         durability="sync",
     )
     assert not resumed.get("__interrupt__")
-    assert resumed["assistant_response"] == "plan confirmed, executing\nBasis: conversational"
-    assert len(clients.requests) == 1
+    assert resumed["cursor"] is None
+    assert resumed["assistant_response"] == (
+        "The task was stopped: no further step ran and nothing was changed."
+    )
+    assert clients.requests == []
 
 
 @pytest.mark.asyncio

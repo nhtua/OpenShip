@@ -270,9 +270,21 @@ def require_current_plan_step(
     if lock:
         plan_query = plan_query.with_for_update()
     row = plan_query.one_or_none()
+    # D10 successor admission: a successor run re-publishing the current plan
+    # revision carries that revision on ITS OWN run_id, not the task's root
+    # ``run_id``. Authorize it through the maintained ``TaskRunBinding`` lineage
+    # instead of rejecting any ``run_id`` that is not the root: an unbound run
+    # (a foreign plan row) still refuses.
+    plan_run_bound = row is not None and (
+        row.run_id == task.run_id
+        or db.query(TaskRunBinding)
+        .filter_by(task_id=task.id, run_id=row.run_id)
+        .one_or_none()
+        is not None
+    )
     if (
         row is None
-        or row.run_id != task.run_id
+        or not plan_run_bound
         or row.status != "validated"
         or row.digest != task.digest
     ):

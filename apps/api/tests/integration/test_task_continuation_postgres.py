@@ -118,7 +118,7 @@ def test_fresh_chain_to_046_settles_a_resolved_stop_on_pg(owned_schema, tmp_path
             "stage_input_ref": None,
         }
         session = db.get(ConversationSession, db.get(Run, task.run_id).session_id)
-        assert session.accepted_checkpoint_id == f"task-wait-to-end:{task.id}"
+        assert session.accepted_checkpoint_id is None  # D10: no synthetic write
         assert session.accepted_head_id is not None
         assert session.accepted_checkpoint_digest == (
             db.query(SessionCheckpointReceipt)
@@ -227,7 +227,7 @@ def test_parked_wait_past_expiry_settles_once_on_pg(owned_schema, tmp_path):
             == allowance_before
         )
         session = db.get(ConversationSession, origin.session_id)
-        assert session.accepted_checkpoint_id == f"task-wait-to-end:{task.id}"
+        assert session.accepted_checkpoint_id is None  # D10: no synthetic write
         # Crash replay converges: one receipt, one terminal word.
         replay = reconcile_wait_to_end(db, owner=_live_authority(db, task), task_id=task.id)
         db.commit()
@@ -253,7 +253,7 @@ def test_grant_bearing_decision_composes_over_pg(owned_schema, tmp_path):
     assert upgraded.returncode == 0, upgraded.stderr
     engine = create_engine(url)
     with Session(engine) as db:
-        task, decision_id, successor = _seed_reconciled_handoff(db)
+        task, _decision_id, successor = _seed_reconciled_handoff(db)
         allowance_before = (
             db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one().consumed_json
         )
@@ -265,7 +265,7 @@ def test_grant_bearing_decision_composes_over_pg(owned_schema, tmp_path):
         assert cursor.run_id == successor.id
         assert cursor.task_id == task.id
         session = db.get(ConversationSession, successor.session_id)
-        assert session.accepted_checkpoint_id == f"task-resume:{decision_id}"
+        assert session.accepted_checkpoint_id is None  # D10: no synthetic write
         assert (
             db.query(SessionCheckpointReceipt)
             .filter(SessionCheckpointReceipt.session_id == session.id)

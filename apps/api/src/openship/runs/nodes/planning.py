@@ -31,6 +31,12 @@ from ..sessions.stages import (
     StageKey,
 )
 from ..sessions.state import ConversationEntry, ConversationState
+from ..tasks.allowances import (
+    WorkCharge,
+    charge_dispatch_reservation,
+    release_dispatch_reservations,
+    settle_dispatch_reservations,
+)
 from ..tasks.inference import (
     _correction_prompt,
     _envelope,
@@ -42,7 +48,9 @@ from ..tasks.routing import classify_revision
 from ..tasks.state import save_plan
 from ..tasks.task_context import TaskExecutionContext
 from ..tasks.v6_contracts import TaskPlanV2, read_canonical_plan
+from ..tasks.v6_decisions import PROMPT_LIMIT
 from ..tasks.v6_state import task_for_run
+from .execution import _allowance_refusal
 
 
 def _digest(value) -> str:
@@ -165,6 +173,9 @@ def build_nodes(
             if existing_task is not None and existing_task.current_revision >= 1:
                 # Dynamic revision: build a fresh StageContext over current
                 # committed evidence instead of replaying interpret's stale ref.
+                # A pre-plan clarification shell (digest None, no plan row) is
+                # the same lane: the maintained writer fills the NEXT revision,
+                # so the shell's first plan lands on the task it already owns.
                 next_revision = existing_task.current_revision + 1
                 task_id = existing_task.id
                 stage_context = build_stage_context(
@@ -198,6 +209,10 @@ def build_nodes(
                 )
         catalog = stage_context.catalog
         prompt = _draft_prompt(runtime, catalog)
+        # A post-task replanning turn (revision > 1) owes the task's cumulative
+        # allowance beside the run budget the stage door pays; a pre-task rev-1
+        # draft has no task allowance pinned yet and stays on the run budget.
+        charge_task_allowance = existing_task is not None
         stage_key = _stage_key(
             entries,
             runtime,
@@ -257,17 +272,72 @@ def build_nodes(
                 raise Unreadable(_plan_refusal_code(refused), error, text) from refused
             return {"plan": plan.model_dump(mode="json"), "task_id": str(task_id)}
 
+        # One charge scope per revision: the maintained key re-admits a
+        # correction retry as a replay, never a second tally.
+        draft_scope = f"draft_plan:{next_revision}"
+
+        def admit(_request) -> None:
+            if not charge_task_allowance:
+                return
+            with runtime.session_factory() as db:
+                try:
+                    charge_dispatch_reservation(
+                        db,
+                        claim=runtime.claim,
+                        task_id=task_id,
+                        step_id=draft_scope,
+                        attempt_ordinal=1,
+                        phase="model_turn",
+                        charge=WorkCharge(model_turns=1),
+                    )
+                    db.commit()
+                except ValueError as blocked:
+                    db.rollback()
+                    raise _allowance_refusal(blocked) from blocked
+
+        def settle_draft() -> None:
+            if not charge_task_allowance:
+                return
+            with runtime.session_factory() as db:
+                settle_dispatch_reservations(
+                    db,
+                    claim=runtime.claim,
+                    task_id=task_id,
+                    step_id=draft_scope,
+                    attempt_ordinal=1,
+                )
+                db.commit()
+
+        def release_draft() -> None:
+            if not charge_task_allowance:
+                return
+            with runtime.session_factory() as db:
+                release_dispatch_reservations(
+                    db,
+                    claim=runtime.claim,
+                    task_id=task_id,
+                    step_id=draft_scope,
+                    attempt_ordinal=1,
+                )
+                db.commit()
+
         payload = None
         for attempt in range(corrections + 1):
             try:
                 payload = runtime.run_stage(
-                    "draft_plan", build_request, key=stage_key, parse=parse
+                    "draft_plan",
+                    build_request,
+                    key=stage_key,
+                    parse=parse,
+                    before=admit,
                 )
+                settle_draft()
                 break
             except Unreadable as refused:
                 if attempt >= corrections:
                     # The draft is not one this stage declares: the turn ends
                     # truthfully with no task row and no dispatch.
+                    settle_draft()
                     return {
                         "cursor": {
                             "stage": "refusal",
@@ -285,6 +355,9 @@ def build_nodes(
                 correction_messages.append(
                     ChatMessage(role="user", content=_correction_prompt(refused.error))
                 )
+            except ProviderError:
+                release_draft()
+                raise
         return {
             "task_id": payload["task_id"],
             "plan": payload["plan"],
@@ -360,6 +433,16 @@ def build_nodes(
         }
         if revision_class is not None:
             cursor["revision_class"] = revision_class
+        if requires_gate:
+            # A gated plan parks a durable approval wait instead of ending at a
+            # stub stop: the cursor names the request kind and the bounded ask
+            # the person reads, so ``prepare_wait`` lands it before the interrupt.
+            cursor["wait_kind"] = "plan_confirmation"
+            cursor["prompt"] = (
+                f"Plan revision {plan.revision} for {plan.goal} is published and "
+                f"awaits your approval: {', '.join(step.id for step in plan.steps)} "
+                "are named but no tool ran and nothing was changed."
+            )[:PROMPT_LIMIT]
         return {
             "task_id": str(plan.task_id),
             "plan": plan.model_dump(mode="json"),

@@ -67,9 +67,11 @@ import pytest
 
 from src.openship.auth.models import User
 from src.openship.capabilities.contracts import CapabilityRef, decode_execution_config
+from src.openship.chat.models import Conversation
 from src.openship.execution.models import ToolOperation
 from src.openship.runs.models import Event, Outbox, Run, RunJob
 from src.openship.runs.queue import Claim
+from src.openship.runs.sessions.eligibility import RUNTIME_GENERATION, STATE_VERSION
 from src.openship.runs.sessions.models import (
     ConversationSession,
     SessionCheckpointReceipt,
@@ -84,6 +86,7 @@ from src.openship.runs.tasks.continuation import (
 from src.openship.runs.tasks.contracts import TaskCallBinding, TaskProgress
 from src.openship.runs.tasks.inference import _plan_of
 from src.openship.runs.tasks.models import (
+    TaskDecisionCommandRecord,
     TaskDecisionRecord,
     TaskGrantRecord,
     TaskRecord,
@@ -110,6 +113,7 @@ from src.openship.runs.tasks.v6_decisions import (
     prepare_continuation_request,
 )
 from src.openship.runs.tasks.v6_state import create_initial_repair_cycle
+from src.openship.workspace.models import Project
 from tests.conftest import TestSessionLocal
 from tests.test_conversation_graph import (
     FakeClients,
@@ -268,6 +272,157 @@ def test_policy_change_before_claim_dispatches_nothing():
             decode_execution_config(successor.execution_configuration).model_dump()
             == pinned
         )
+
+
+def test_admission_pins_the_lane_model_configuration():
+    """D10: a successor recorded without a model policy inherits the lane's
+    pinned one, so the next claim never reads NULL, and a model configuration
+    that moved against the already-pinned successor refuses with the same
+    pinned policy code and dispatches nothing."""
+    with TestSessionLocal() as db:
+        task, decision_id = _seed_recorded_successor(db)
+        origin = db.get(Run, task.run_id)
+        pinned = json.dumps({"model": "gemini-3", "temperature": 0.2})
+        origin.model_configuration = pinned
+        db.commit()
+        admitted = admit_task_successor(
+            db,
+            decision_id=decision_id,
+            task_id=task.id,
+            principal_id=task.initiator_id,
+        )
+        db.commit()
+        assert db.get(Run, admitted.id).model_configuration == pinned
+        # Re-admission is a no-op on the pin: the successor keeps the policy it
+        # was recorded under.
+        admit_task_successor(
+            db,
+            decision_id=decision_id,
+            task_id=task.id,
+            principal_id=task.initiator_id,
+        )
+        db.commit()
+        assert db.get(Run, admitted.id).model_configuration == pinned
+        # The lane's model configuration moved before the next claim.
+        moved = json.loads(pinned)
+        moved["model"] = "gemini-3.5-flash"
+        origin.model_configuration = json.dumps(moved)
+        db.commit()
+        with pytest.raises(TaskDecisionError) as refused:
+            admit_task_successor(
+                db,
+                decision_id=decision_id,
+                task_id=task.id,
+                principal_id=task.initiator_id,
+            )
+        assert refused.value.code == "policy_change_before_claim"
+        # The refusal dispatched nothing: no second run, and the successor keeps
+        # its recorded policy and its queued place.
+        assert db.get(Run, admitted.id).model_configuration == pinned
+        assert db.get(Run, admitted.id).status == "queued"
+        assert db.query(Run).filter(Run.conversation_id == task.conversation_id).count() == 2
+
+
+def test_admission_refuses_a_lane_the_runtime_cannot_claim():
+    """D10: a settled session, a foreign agent runtime or a stale state
+    version holds no claim authority - each refuses with the decision
+    family's codes and writes nothing."""
+    with TestSessionLocal() as db:
+        task, decision_id = _seed_recorded_successor(db)
+        session = db.get(ConversationSession, db.get(Run, task.run_id).session_id)
+        conversation = db.get(Conversation, task.conversation_id)
+        for settled in ("blocked", "archived"):
+            session.status = settled
+            db.commit()
+            with pytest.raises(TaskDecisionError) as refused:
+                admit_task_successor(
+                    db,
+                    decision_id=decision_id,
+                    task_id=task.id,
+                    principal_id=task.initiator_id,
+                )
+            assert refused.value.code == "scope_mismatch"
+            assert f"the session reads {settled}" in str(refused.value)
+        session.status = "active"
+        conversation.agent_runtime = "v5-legacy-1"
+        db.commit()
+        with pytest.raises(TaskDecisionError) as refused:
+            admit_task_successor(
+                db,
+                decision_id=decision_id,
+                task_id=task.id,
+                principal_id=task.initiator_id,
+            )
+        assert refused.value.code == "scope_mismatch"
+        conversation.agent_runtime = RUNTIME_GENERATION
+        session.state_version = STATE_VERSION - 1
+        db.commit()
+        with pytest.raises(TaskDecisionError) as refused:
+            admit_task_successor(
+                db,
+                decision_id=decision_id,
+                task_id=task.id,
+                principal_id=task.initiator_id,
+            )
+        assert refused.value.code == "scope_mismatch"
+        assert f"state version {STATE_VERSION - 1}" in str(refused.value)
+        session.state_version = STATE_VERSION
+        db.commit()
+        # Authority restored: the same claim lands on the same queued successor.
+        admitted = admit_task_successor(
+            db,
+            decision_id=decision_id,
+            task_id=task.id,
+            principal_id=task.initiator_id,
+        )
+        db.commit()
+        assert admitted.status == "queued"
+        assert db.get(ConversationSession, session.id).status == "active"
+        assert db.get(Conversation, task.conversation_id).agent_runtime == RUNTIME_GENERATION
+
+
+def test_admission_refuses_an_archived_lane():
+    """D10: an archived conversation or project reaches nothing - the pinned
+    archive codes refuse and the successor keeps its place until the lane
+    is live again."""
+    with TestSessionLocal() as db:
+        task, decision_id = _seed_recorded_successor(db)
+        conversation = db.get(Conversation, task.conversation_id)
+        project = db.get(Project, task.project_id)
+        conversation.archived_at = LANE_NOW
+        db.commit()
+        with pytest.raises(TaskDecisionError) as refused:
+            admit_task_successor(
+                db,
+                decision_id=decision_id,
+                task_id=task.id,
+                principal_id=task.initiator_id,
+            )
+        assert refused.value.code == "conversation_archived"
+        conversation.archived_at = None
+        project.archived_at = LANE_NOW
+        db.commit()
+        with pytest.raises(TaskDecisionError) as refused:
+            admit_task_successor(
+                db,
+                decision_id=decision_id,
+                task_id=task.id,
+                principal_id=task.initiator_id,
+            )
+        assert refused.value.code == "project_archived"
+        project.archived_at = None
+        db.commit()
+        admitted = admit_task_successor(
+            db,
+            decision_id=decision_id,
+            task_id=task.id,
+            principal_id=task.initiator_id,
+        )
+        db.commit()
+        assert admitted.status == "queued"
+        assert db.get(Conversation, task.conversation_id).archived_at is None
+        assert db.get(Project, task.project_id).archived_at is None
+
 
 
 def test_admission_refuses_an_unknown_decision_record():
@@ -738,6 +893,11 @@ def _plan_saved_for(db, task: TaskRecord, claim: Claim) -> None:
         expected_revision=task.current_revision,
         context=current_task_context(db, run_id=claim.run_id),
     )
+    # The saved revision must be durable before any later door re-reads the
+    # ledger: ``current_task_context`` re-resolves the task with a fresh read,
+    # so an uncommitted bump leaves it on the pre-save plan identity (the
+    # recording doors pin context.plan_revision to the task's current one).
+    db.commit()
 
 
 def _operation(
@@ -1252,7 +1412,7 @@ def test_terminal_origin_continues_on_same_thread():
         receipt = receipts[0]
         assert receipt.write_digest == ""
         assert session.accepted_head_id == receipt.id
-        assert session.accepted_checkpoint_id == f"task-resume:{decision_id}"
+        assert session.accepted_checkpoint_id is None  # D10: no synthetic write
         assert session.accepted_checkpoint_digest == receipt.checkpoint_digest
         # The terminal origin stays terminal and every source/attempt/usage
         # counter is untouched by the swap - it was never reopened.
@@ -1543,7 +1703,7 @@ def test_reconcile_converges_when_the_swap_never_landed():
         db.commit()
         assert replay_again.model_dump() == lost.model_dump()
         session = db.get(ConversationSession, successor.session_id)
-        assert session.accepted_checkpoint_id == f"task-resume:{decision_id}"
+        assert session.accepted_checkpoint_id is None  # D10: no synthetic write
         receipts = (
             db.query(SessionCheckpointReceipt)
             .filter(SessionCheckpointReceipt.session_id == session.id)
@@ -1654,7 +1814,7 @@ def _live_authority(db, task: TaskRecord) -> SessionOwner:
     return SessionOwner(session.id, session.epoch, session.owner_run_id, session.owner_fence)
 
 
-def test_stop_or_expiry_then_new_task_does_not_resume_old_work():
+def test_stop_or_expiry_then_new_task_does_not_resume_old_work(monkeypatch):
     """A resolved stop/expiry settles the OLD cursor to END before new input
     injects; the new input then proceeds with its OWN new episode - the old
     work never resumes. While the request is STILL OPEN the maintained entry
@@ -1674,13 +1834,14 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work():
     # --- the maintained entry: parked wait + STILL-OPEN request ----------
     # --- the maintained entry, STILL-OPEN leg: refused outright -------------
     clients = FakeClients(
-        ["answer after the decision\nBasis: conversational", "answer for the new task\nBasis: conversational"]
+        ["answer for the new task\nBasis: conversational"]
+    )
+    runtime_factory = _durable_runtime_factory(
+        clients, content="the old task waits for a decision"
     )
     graph = build_conversation_graph(
         InMemorySaver(),
-        runtime_factory=_durable_runtime_factory(
-            clients, content="the old task waits for a decision"
-        ),
+        runtime_factory=runtime_factory,
     )
     open_thread = {"configurable": {"thread_id": str(uuid.uuid4())}}
     open_request_id = str(uuid.uuid4())
@@ -1723,6 +1884,61 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work():
     )
     assert parked["__interrupt__"]
 
+    # The resume path's task_for_run needs a TaskRecord for the run lineage.
+    # The graph fixture seeds the run/session but not the task row, so seed it
+    # here for the resume leg.
+    runtime = runtime_factory()
+    run_id = runtime.run_id
+    with TestSessionLocal() as db:
+        if db.query(TaskRecord).filter(TaskRecord.run_id == run_id).one_or_none() is None:
+            run = db.get(Run, run_id)
+            conversation = db.get(Conversation, run.conversation_id)
+            task = TaskRecord(
+                run_id=run_id,
+                project_id=run.project_id,
+                conversation_id=run.conversation_id,
+                initiator_id=conversation.user_id,
+                graph_version=6,
+            )
+            db.add(task)
+            db.flush()
+            db.add(TaskRunBinding(task_id=task.id, run_id=run_id))
+            db.commit()
+        else:
+            task = db.query(TaskRecord).filter(TaskRecord.run_id == run_id).one()
+        # Also seed a TaskDecisionRecord for the request_id so that resume_decision finds it.
+        request_uuid = UUID(request_id)
+        if db.query(TaskDecisionRecord).filter(TaskDecisionRecord.request_id == request_uuid).one_or_none() is None:
+            decision = TaskDecisionRecord(
+                task_id=task.id,
+                run_id=run_id,
+                request_id=request_uuid,
+                kind="execution_continuation",
+                plan_revision=1,
+                expected_digest="a" * 64,
+                state="open",
+                request_json="{}",
+                expires_at=datetime.now(UTC) + timedelta(days=1),
+                schema_version=2,
+            )
+            db.add(decision)
+            db.commit()
+            # The stop settles the wait by ending the episode: it unlocks no
+            # stage, so the lane needs no plan row and dispatches nothing.
+            cmd = TaskDecisionCommandRecord(
+                task_id=task.id,
+                run_id=run_id,
+                decision_id=decision.id,
+                client_request_id=request_uuid,
+                request_id=request_uuid,
+                action="stop_task",
+                plan_revision=1,
+                expected_digest="a" * 64,
+                result_json="{}",
+                schema_version=2,
+            )
+            db.add(cmd)
+            db.commit()
     resumed = graph.invoke(
         Command(resume={"request_id": request_id}),
         config=resolved_thread,
@@ -1740,7 +1956,8 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work():
         durability="sync",
     )
     assert new_task["assistant_response"] == "answer for the new task\nBasis: conversational"
-    assert len(clients.requests) == 2
+    # Task 6 re-pin: the wait-to-END settlement pays no inference, so the settled lane's ONLY paid stage is the new episode's answer.
+    assert len(clients.requests) == 1
 
     # --- the ledger legs: resolved stop, settled old cursor ONLY -----------
     with TestSessionLocal() as db:
@@ -1767,7 +1984,7 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work():
         assert cursor.run_id == task.run_id
         assert cursor.task_id == task.id
         session = db.get(ConversationSession, origin.session_id)
-        assert session.accepted_checkpoint_id == f"task-wait-to-end:{task.id}"
+        assert session.accepted_checkpoint_id is None  # D10: no synthetic write
         receipts = (
             db.query(SessionCheckpointReceipt)
             .filter(SessionCheckpointReceipt.session_id == session.id)
@@ -1856,7 +2073,7 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work():
         # reads expired - truthful, and the wait is settled at END.
         assert row.state == "expired"
         session = db.get(ConversationSession, origin.session_id)
-        assert session.accepted_checkpoint_id == f"task-wait-to-end:{task.id}"
+        assert session.accepted_checkpoint_id is None  # D10: no synthetic write
         # The parked wait's run settles forward ONCE through its terminal
         # word - the long wait released capacity and the settlement charges
         # NOTHING: fence, attempt and usage stay where the wait left them.
@@ -2113,7 +2330,6 @@ def test_resolved_wait_delivery_settles_through_the_hook():
     door and the command ACKs the settled wait; the STILL-OPEN request keeps
     the maintained ``task_wait_incomplete`` reconciliation - the delivery
     side never auto-resolves either."""
-    from src.openship.chat.models import Conversation
     from src.openship.messaging.delivery import settle_run_delivery
     from tests.test_messaging_command_claim import _body, _command
     from tests.test_messaging_consumer import _prepare
@@ -2198,7 +2414,7 @@ def test_resolved_wait_delivery_settles_through_the_hook():
                     == "expired"
                 )
                 session = db.get(ConversationSession, db.get(Run, run_id).session_id)
-                assert session.accepted_checkpoint_id == f"task-wait-to-end:{task_id}"
+                assert session.accepted_checkpoint_id is None  # D10: no synthetic write
                 assert db.get(Run, run_id).status == "timed_out"
                 assert (
                     db.query(SessionCheckpointReceipt)

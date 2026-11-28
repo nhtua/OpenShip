@@ -2106,10 +2106,12 @@ def _carrier_lane(db, *, carried=_NO_CARRIER, base=None, grants=()):
 
 
 def test_hard_cap_carrier_is_pinned_by_the_first_use_door():
-    """P8: the maintained first-use door pins the caps DURABLY beside the base
-    - one versioned key inside ``base_json``, equal to the pinned base, and
-    nothing else in the column moves (no new column, no new Alembic revision).
-    With no grants the public line reads one equality per dimension."""
+    """P8/D10: the maintained first-use door pins the caps DURABLY beside the
+    base - one versioned key inside ``base_json`` - and nothing else in the
+    column moves (no new column, no new Alembic revision). D10: the carrier is
+    an OPERATOR ceiling, so a first use that pins none says so honestly; the
+    pinned base never masquerades as a cap that blocks continuation. With no
+    durable cap the public line keeps its equality stand-in per dimension."""
     with TestSessionLocal() as db:
         _user, _project, _conversation, origin, task = _identity(
             db, task_status="planned"
@@ -2126,13 +2128,13 @@ def test_hard_cap_carrier_is_pinned_by_the_first_use_door():
         db.flush()
         row = allowance_row(db, task.id)
         persisted = json.loads(row.base_json)
-        assert persisted[HARD_CAP_CARRIER_KEY] == BASE_ALLOWANCE
+        assert persisted[HARD_CAP_CARRIER_KEY] == {}
         assert {
             key: amount
             for key, amount in persisted.items()
             if key != HARD_CAP_CARRIER_KEY
         } == BASE_ALLOWANCE
-        assert carried_hard_caps(row) == BASE_ALLOWANCE
+        assert carried_hard_caps(row) == {}
         db.commit()
         lines = {
             line.dimension: line

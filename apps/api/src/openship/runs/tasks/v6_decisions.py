@@ -22,12 +22,14 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Literal
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from ...capabilities.contracts import canonical_digest, canonical_json
+from ...capabilities.contracts import (
+    canonical_digest,
+    canonical_json,
+)
 from ...chat.models import Conversation
 from ...execution.models import ToolOperation
 from ...messaging.models import MessageTransportState
@@ -44,7 +46,10 @@ from .allowances import (
     DIMENSIONS,
     AllowanceSnapshot,
     TaskAllowanceRecord,
+    allowance_row,
     allowance_snapshot,
+    carried_hard_caps,
+    execution_grant_authority,
 )
 from .models import (
     TaskDecisionCommandRecord,
@@ -66,8 +71,78 @@ from .v6_contracts import (
 from .v6_state import TaskCycleError, bind_task_run, validate_attempt_cycle
 
 REQUEST_EXPIRY = timedelta(hours=24)
-#: The dimensions a grant can grow: linear allowance growth only, per spec §5.
-GRANT_DIMENSIONS = ("model_turns", "generation_attempts")
+#: The dimensions a grant can grow: every renewable dimension, linear growth
+#: only (spec §5, D10). A grant carries one base unit per dimension, so the
+#: effective ceiling is ``base * (1 + execution_continuation_grant_count)``.
+GRANT_DIMENSIONS = DIMENSIONS
+#: D10 (Task 6): ONE request contract names all seven waits the surfaces show
+#: - the four waits before any continuation exists and the three continuation
+#: waits - so a wait may carry the bounded, safe text the person reads.
+REQUEST_KINDS = (
+    "plan_confirmation",
+    "clarification",
+    "configuration",
+    "recovery",
+    "execution_continuation",
+    "repair_cycle",
+    "combined_continuation",
+)
+PRE_CONTINUATION_KINDS = REQUEST_KINDS[:4]
+CONTINUATION_KINDS = REQUEST_KINDS[4:]
+#: The bounded summary text one wait may carry (the frozen contract's own
+#: widths: a raw transcript dump or an unredacted provider error never does).
+PROMPT_LIMIT = 2_000
+DIAGNOSIS_LIMIT = 2_000
+
+
+def _canonical_plan_digest(db: Session, task: TaskRecord) -> str | None:
+    """The digest of the task's validated plan at its current revision, or None.
+
+    ``None`` is the explicit no-plan marker (D10): revision 1 is the task's
+    reserved FIRST revision, not a stored or approved plan, so a task shell
+    that owns only a clarification request has nothing to confirm and nothing
+    to grant work against - the refusal reads this durable fact instead of
+    inventing an empty executable plan to park a wait.
+    """
+    row = (
+        db.query(TaskPlanRecord)
+        .filter_by(
+            task_id=task.id,
+            revision=int(task.current_revision),
+            status="validated",
+        )
+        .one_or_none()
+    )
+    return row.digest if row is not None else None
+
+
+def _decision_snapshot(
+    db: Session,
+    *,
+    task_id: UUID,
+    origin: Run,
+    kind: str | None,
+) -> AllowanceSnapshot:
+    """The allowance ledger one request digest is computed against.
+
+    A continuation kind keeps the maintained strict read: a running task
+    pinned its allowance when the task was created, and a grant is measured
+    against it. A pre-continuation wait may belong to a task shell that has
+    neither a pinned allowance row nor a pinned episode configuration yet -
+    the honest read is the ledger it can actually see, so the allocation still
+    mints a request whose digest covers the rows that exist instead of
+    crashing over a column nobody has written.
+    """
+    if kind in CONTINUATION_KINDS:
+        return allowance_snapshot(db, task_id=task_id, run=origin)
+    row = db.get(TaskAllowanceRecord, task_id)
+    if row is not None and origin.execution_configuration is not None:
+        return allowance_snapshot(db, task_id=task_id, run=origin)
+    _, granted = execution_grant_authority(db, task_id)
+    return AllowanceSnapshot(
+        granted=granted,
+        hard_caps=carried_hard_caps(row) if row is not None else {},
+    )
 
 
 def _request_payload(
@@ -75,14 +150,13 @@ def _request_payload(
     task: TaskRecord,
     session: ConversationSession,
     origin: Run,
-    kind: Literal[
-        "execution_continuation",
-        "repair_cycle",
-        "combined_continuation",
-    ],
+    kind: str,
     snapshot: AllowanceSnapshot,
     next_cycle_ordinal: int,
     now: datetime,
+    prompt: str | None = None,
+    diagnosis: str | None = None,
+    plan_digest: str | None = None,
 ) -> dict:
     """The canonical JSON preimage one v6 request digest is computed over.
 
@@ -90,7 +164,13 @@ def _request_payload(
     the digest: session/epoch, task/origin, the plan and allowance revisions,
     evidence refs, usage and reservations, the limiting dimensions, the
     exact grants this kind would mint (base increments only, P6), the pinned
-    hard caps and the expiry the request will carry.
+    hard caps and the expiry the request will carry. D10 (Task 6) widens it
+    to the whole wait vocabulary: the bounded ``prompt``/``diagnosis`` text
+    the person reads is part of the preimage (a re-stated wait must restate
+    its text), and ``plan_digest`` is the explicit marker of the plan the
+    request binds - ``None`` is the honest no-plan marker of a task parked
+    before its first canonical plan, so a wait that has no plan to confirm
+    cannot be mistaken for one that does.
     """
     base = {dimension: getattr(snapshot.base, dimension) for dimension in DIMENSIONS}
     used = {
@@ -101,7 +181,8 @@ def _request_payload(
     limiting = tuple(
         dimension
         for dimension in DIMENSIONS
-        if used[dimension] >= base[dimension] * snapshot.count
+        if used[dimension]
+        >= base[dimension] * snapshot.count + snapshot.granted.get(dimension, 0)
     )
     try:
         evidence = json.loads(task.accepted_evidence_json)
@@ -117,10 +198,10 @@ def _request_payload(
     if kind in ("execution_continuation", "combined_continuation"):
         grants["execution_continuation"] = increments
     if kind in ("repair_cycle", "combined_continuation"):
-        grants["repair_cycle"] = {
-            **increments,
-            "cycle_ordinal": next_cycle_ordinal,
-        }
+        # D10: a repair grant names the cycle it unlocks and carries NO
+        # execution increment - repairs never expand execution allowance, and
+        # a combined decision grows the execution ceiling exactly once.
+        grants["repair_cycle"] = {"cycle_ordinal": next_cycle_ordinal}
     expires_at = now + REQUEST_EXPIRY
     return {
         "schema_version": 2,
@@ -130,6 +211,16 @@ def _request_payload(
         "origin_run_id": str(origin.id),
         "kind": kind,
         "plan_revision": int(task.current_revision),
+        # D10: the plan the request binds is part of the preimage, and the
+        # explicit no-plan marker is a first-class value - a task parked
+        # before its first canonical plan cannot be replayed as a request
+        # that has one, so the plan-confirmation and grant refusals below
+        # have a durable fact to read rather than an absent key.
+        "plan": (
+            {"state": "canonical", "digest": plan_digest}
+            if plan_digest is not None
+            else {"state": "no_validated_plan"}
+        ),
         "allowance_revision": int(snapshot.revision),
         "allowance_count": int(snapshot.count),
         "base": base,
@@ -141,6 +232,10 @@ def _request_payload(
         "evidence_refs": evidence,
         "proposed_grants": grants,
         "hard_caps": dict(snapshot.hard_caps),
+        # The bounded text the wait shows: part of the digest, so a command
+        # that restates an already-displayed wait restates its text too.
+        "prompt": prompt,
+        "diagnosis": diagnosis,
         "expires_at": expires_at.isoformat(),
     }
 
@@ -150,12 +245,10 @@ def prepare_continuation_request(
     *,
     task_id: UUID,
     originating_run_id: UUID,
-    kind: Literal[
-        "execution_continuation",
-        "repair_cycle",
-        "combined_continuation",
-    ],
+    kind: str,
     now: datetime,
+    prompt: str | None = None,
+    diagnosis: str | None = None,
 ) -> TaskDecisionRequestV2:
     """Return the task's open v6 request, minting one only when none is open.
 
@@ -166,7 +259,22 @@ def prepare_continuation_request(
     (its origin run or a maintained ``TaskRunBinding``), and the session
     identity and epoch come from the persisted session row. Allocation
     consumes no generation and mutates no ledger; the caller commits.
+
+    D10 (Task 6): ``kind`` names any of the seven waits the surfaces show, and
+    a wait may carry the bounded ``prompt``/``diagnosis`` text the person
+    reads - both are part of the request digest, so a command that restates a
+    displayed wait must restate its text to be accepted.
     """
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("an aware timestamp is required")
+    now = now.astimezone(UTC)
+    if kind not in REQUEST_KINDS:
+        raise ValueError("only a named wait kind can own a continuation request")
+    for name, text, limit in (("prompt", prompt, PROMPT_LIMIT), ("diagnosis", diagnosis, DIAGNOSIS_LIMIT)):
+        if text is not None and not text.strip():
+            raise ValueError(f"the {name} summary must not be blank")
+        if text is not None and len(text) > limit:
+            raise ValueError(f"the {name} summary exceeds its bounded width")
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("an aware timestamp is required")
     now = now.astimezone(UTC)
@@ -200,7 +308,7 @@ def prepare_continuation_request(
     )
     if session is None:
         raise ValueError("the origin run carries no persisted session identity")
-    snapshot = allowance_snapshot(db, task_id=task_id, run=origin)
+    snapshot = _decision_snapshot(db, task_id=task_id, origin=origin, kind=kind)
     payload = _request_payload(
         task=task,
         session=session,
@@ -209,6 +317,9 @@ def prepare_continuation_request(
         snapshot=snapshot,
         next_cycle_ordinal=_next_cycle_ordinal(db, task_id),
         now=now,
+        prompt=prompt,
+        diagnosis=diagnosis,
+        plan_digest=_canonical_plan_digest(db, task),
     )
     record = TaskDecisionRecord(
         task_id=task_id,
@@ -240,8 +351,17 @@ def _request_view(row: TaskDecisionRecord) -> TaskDecisionRequestV2:
     """Project one durable request row onto the frozen contract.
 
     ``open`` and ``expired`` read through; anything else the ledger recorded
-    (``CONSUMED_STATE`` or a legacy terminal state) is the contract's ``consumed``.
+    (``CONSUMED_STATE`` or a legacy terminal state) is the contract's
+    ``consumed``. The bounded ``prompt``/``diagnosis`` the wait shows are read
+    from the row's own persisted payload - the same preimage its digest was
+    computed over - never recomputed.
     """
+    try:
+        carried = json.loads(row.request_json)
+        if not isinstance(carried, dict):
+            raise TypeError("persisted request payload is corrupt")
+    except (TypeError, ValueError):
+        raise ValueError("persisted request payload is corrupt") from None
     return TaskDecisionRequestV2(
         schema_version=2,
         request_id=row.request_id,
@@ -252,6 +372,8 @@ def _request_view(row: TaskDecisionRecord) -> TaskDecisionRequestV2:
         plan_revision=int(row.plan_revision),
         expected_digest=row.expected_digest,
         expires_at=row.expires_at,
+        prompt=carried.get("prompt"),
+        diagnosis=carried.get("diagnosis"),
     )
 
 
@@ -262,11 +384,43 @@ GRANT_BEARING_ACTIONS = (
     "authorize_repair_cycle",
     "continue_and_repair",
 )
+#: D10 (Task 6): all 12 actions of the frozen command contract, split by what
+#: they settle. The seven legacy actions keep their v5 meaning at the task
+#: level, so each names the ONE wait kind that offers it (v5's offer table);
+#: ``stop_task`` and ``provide_guidance`` name no kind - they settle whatever
+#: wait is open - and only a canonical plan makes a confirmation or a grant
+#: selectable at all.
 ACTION_REQUEST_KIND = {
+    "confirm": "plan_confirmation",
+    "reject": "plan_confirmation",
+    "answer": "clarification",
+    "resume_configuration": "configuration",
+    "abort": "recovery",
+    "repeat_step": "recovery",
+    "continue_next": "recovery",
     "continue_execution": "execution_continuation",
     "authorize_repair_cycle": "repair_cycle",
     "continue_and_repair": "combined_continuation",
 }
+#: The actions that resume the waiting task: the three grant-bearing ones and
+#: the five non-grant resuming ones of the frozen contract. Each records the
+#: authorized successor (spec §4 step 6, P5); a non-grant one records it with
+#: ``grant_id = None`` - the successor carries the intent, the grants stay the
+#: task's pinned allowance.
+RESUMING_ACTIONS = (
+    "confirm",
+    "answer",
+    "resume_configuration",
+    "repeat_step",
+    "continue_next",
+) + GRANT_BEARING_ACTIONS
+#: The actions that settle the wait by stopping: no successor, no grant.
+STOPPING_ACTIONS = ("reject", "abort", "stop_task")
+#: The actions a plan-less wait may still settle: an answer completes the
+#: draft and a stop closes it. Confirmation and every grant-bearing action
+#: need a real canonical plan first (never an empty one manufactured to park
+#: a wait).
+PLAN_BEARING_ACTIONS = ("confirm",) + GRANT_BEARING_ACTIONS
 #: Which grant kinds each grant-bearing action mints, in minting order: the
 #: combined command mints exactly two under ONE decision (ruling R1, spec §4).
 ACTION_GRANT_KINDS = {
@@ -277,13 +431,11 @@ ACTION_GRANT_KINDS = {
 #: The durable ``TaskRecord.status`` each v6 action lands, in the vocabulary the
 #: existing ``ck_task_records_status`` CHECK already admits. The task-level
 #: ``continued``/``repaired``/``stopped`` words of spec §4 are display vocabulary:
-#: a grant-bearing action resumes the waiting task, stopping cancels it, and
+#: a resuming action resumes the waiting task, a stopping one cancels it, and
 #: guidance leaves it where it waits, so no new durable status name is needed.
 ACTION_TASK_STATUS = {
-    "continue_execution": "running",
-    "authorize_repair_cycle": "running",
-    "continue_and_repair": "running",
-    "stop_task": "cancelled",
+    **{action: "running" for action in RESUMING_ACTIONS},
+    **{action: "cancelled" for action in STOPPING_ACTIONS},
 }
 #: Durable task status as the ``TaskSummaryV2.disposition`` the result reports.
 TASK_DISPOSITION = {
@@ -325,28 +477,6 @@ def _command_payload(command: TaskDecisionCommandV2) -> str:
     payload = command.model_dump(mode="json")
     payload.pop("client_request_id", None)
     return canonical_json(payload).decode("utf-8")
-
-
-def _granted_increments(db: Session, task_id: UUID) -> dict[str, int]:
-    """The allowance grants already raised, summed per dimension.
-
-    Open and consumed grants both count: a grant raises the task's ceiling and
-    stays raised once consumed, so grants disable rather than reset (P6). This
-    sum plus the pinned base is the effective allowance; ``usage``/``consumed``
-    stay independent of it.
-    """
-    totals: dict[str, int] = {}
-    for (increments_json,) in db.query(TaskGrantRecord.increments_json).filter_by(
-        task_id=task_id
-    ).all():
-        increments = json.loads(increments_json)
-        if not isinstance(increments, dict):
-            raise ValueError("persisted grant increments are corrupt")  # noqa: TRY004
-        for dimension, amount in increments.items():
-            if dimension not in DIMENSIONS or type(amount) is not int or amount < 0:
-                raise ValueError("persisted grant increments are corrupt")
-            totals[dimension] = totals.get(dimension, 0) + amount
-    return totals
 
 
 def _next_cycle_ordinal(db: Session, task_id: UUID) -> int:
@@ -511,6 +641,13 @@ def _create_successor_run(
     is the granted allowance; re-pinning its own execution configuration is
     Task 16/18 material (spec §11), so the run's stays unrecorded here.
     """
+    # The person answered the wait this session parked: the durable disposition
+    # moves back to live so the successor's claim can acquire its writer (the
+    # maintained claim door admits only an active or idle session, and the park
+    # released this one to ``waiting``).
+    if session.status == "waiting":
+        session.status = "active"
+        session.updated_at = datetime.now(UTC)
     successor = Run(
         conversation_id=task.conversation_id,
         project_id=task.project_id,
@@ -657,14 +794,25 @@ def apply_task_decision_v2(
         raise TaskDecisionError(
             "revision_stale", "the command's plan revision is not the task's current one"
         )
-    snapshot = allowance_snapshot(db, task_id=task_id, run=origin)
-    allowance = db.query(TaskAllowanceRecord).filter_by(task_id=task_id).one()
-    if command.allowance_revision != int(allowance.revision):
+    grant_bearing = command.action in GRANT_BEARING_ACTIONS
+    required_kind = ACTION_REQUEST_KIND.get(command.action)
+    snapshot = _decision_snapshot(
+        db,
+        task_id=task_id,
+        origin=origin,
+        kind=open_request.kind if open_request is not None else required_kind,
+    )
+    # A task shell parked before its first plan may not have pinned an allowance
+    # row yet: revision 1 is what the ledger means by "nothing bumped", so the
+    # read stays total instead of crashing over an absent row.
+    allowance = (
+        db.query(TaskAllowanceRecord).filter_by(task_id=task_id).one_or_none()
+    )
+    allowance_revision = int(allowance.revision) if allowance is not None else 1
+    if command.allowance_revision != allowance_revision:
         raise TaskDecisionError(
             "revision_stale", "the command's allowance revision is not the ledger's current one"
         )
-    grant_bearing = command.action in GRANT_BEARING_ACTIONS
-    required_kind = ACTION_REQUEST_KIND.get(command.action)
     if not grant_bearing and open_request is None:
         raise TaskDecisionError(
             "command_conflict", "no open request carries this stopping or guidance command"
@@ -699,6 +847,15 @@ def apply_task_decision_v2(
         raise TaskDecisionError(
             "stale_evidence", "the command's digest is not the request's"
         )
+    try:
+        carried = json.loads(request.request_json)
+    except (TypeError, ValueError):
+        carried = None
+    if not isinstance(carried, dict):
+        raise TaskDecisionError(
+            "stale_evidence", "the persisted request payload is corrupt"
+        )
+    plan_digest = _canonical_plan_digest(db, task)
     ledger_now = _utc(request.expires_at) - REQUEST_EXPIRY
     current_digest = canonical_digest(
         _request_payload(
@@ -709,12 +866,31 @@ def apply_task_decision_v2(
             snapshot=snapshot,
             next_cycle_ordinal=_next_cycle_ordinal(db, task_id),
             now=ledger_now,
+            prompt=carried.get("prompt"),
+            diagnosis=carried.get("diagnosis"),
+            plan_digest=plan_digest,
         )
     )
     if current_digest != request.expected_digest:
         raise TaskDecisionError(
             "stale_evidence",
             "the ledger the request was allocated against has moved",
+        )
+
+    # Spec §6: a wait offers only its own actions - ``stop_task`` and
+    # ``provide_guidance`` name no kind and settle whatever wait is open - and
+    # only a real canonical plan makes a confirmation or a grant selectable.
+    # A task parked before its first plan answers or stops, never confirms,
+    # and never authorizes work or a dispatch against a plan it does not have.
+    if required_kind is not None and request.kind != required_kind:
+        raise TaskDecisionError(
+            "decision_action_unavailable",
+            f"the open {request.kind} request does not offer {command.action}",
+        )
+    if command.action in PLAN_BEARING_ACTIONS and plan_digest is None:
+        raise TaskDecisionError(
+            "decision_action_unavailable",
+            "no canonical plan exists for this task yet: only an answer or a stop can settle it",
         )
 
     # The lifecycle refusals come with the staleness pins, after the replay
@@ -749,24 +925,31 @@ def apply_task_decision_v2(
         )
 
     base = {dimension: getattr(snapshot.base, dimension) for dimension in GRANT_DIMENSIONS}
-    granted = _granted_increments(db, task_id)
+    _, granted = execution_grant_authority(db, task_id)
     grant_kinds = ACTION_GRANT_KINDS.get(command.action, ())
     cycle_ordinal = (
         _next_cycle_ordinal(db, task_id) if "repair_cycle" in grant_kinds else None
     )
-    revision = int(allowance.revision)
+    revision = allowance_revision
 
-    # P6 first, before anything moves: a pinned hard cap DISABLES the grant, it
-    # never resets a counter, so a refusal here leaves the ledger untouched. The
-    # rule reads the EFFECTIVE allowance - the pinned base plus every grant
+    # P6 first, before anything moves: a pinned OPERATOR cap DISABLES the grant,
+    # it never resets a counter, so a refusal here leaves the ledger untouched.
+    # The rule reads the EFFECTIVE allowance - the pinned base plus every grant
     # already raised, projected forward by the one base unit this grant carries.
+    # D10: the cap is the durable carrier's, never the pinned base, so a first
+    # task that pins no operator cap keeps growing linearly.
+    operator_caps = carried_hard_caps(allowance) if allowance is not None else {}
     effective = {
         dimension: base[dimension] + granted.get(dimension, 0)
         for dimension in GRANT_DIMENSIONS
     }
     for grant_kind in grant_kinds:
+        if grant_kind != "execution_continuation":
+            # A repair grant names a cycle: it raises no execution ceiling, so
+            # it cannot be capped and it never double-grants the continuation.
+            continue
         for dimension in GRANT_DIMENSIONS:
-            cap = snapshot.hard_caps.get(dimension)
+            cap = operator_caps.get(dimension)
             if cap is None:
                 continue
             raised = effective[dimension] + base[dimension]
@@ -786,7 +969,14 @@ def apply_task_decision_v2(
 
     minted: list[TaskGrantRecord] = []
     for grant_kind in grant_kinds:
-        increments = {dimension: base[dimension] for dimension in GRANT_DIMENSIONS}
+        # D10: only an execution grant carries execution increments; a repair
+        # grant names its cycle and buys no allowance, so the combined command
+        # grants the execution ceiling once.
+        increments = (
+            {dimension: base[dimension] for dimension in GRANT_DIMENSIONS}
+            if grant_kind == "execution_continuation"
+            else {}
+        )
         revision += 1
         grant = TaskGrantRecord(
             task_id=task_id,
@@ -807,6 +997,11 @@ def apply_task_decision_v2(
         # grant: ``usage``, ``consumed``, ``reserved`` and the approved count
         # never move (P6), so the maintained charge path keeps its pinned
         # count-one discipline and its counters stay where they were charged.
+        if allowance is None:
+            # A grant can only settle a task that already has a canonical plan,
+            # so the row is there in practice; the maintained get-or-initialize
+            # door closes the gap without inventing a second writer.
+            allowance = allowance_row(db, task_id)
         allowance.revision = revision
         db.flush()
 
@@ -815,15 +1010,18 @@ def apply_task_decision_v2(
         task.status = status
     task.updated_at = now
 
-    # Spec §4 step 6 (P5), last of the consumption legs: a grant-bearing
-    # decision records its authorized successor. One resuming run per lineage,
-    # not one stacked per grant: if the lineage already holds its authorized
-    # queued successor, this decision resumes through that recorded intent -
-    # the maintained one-active-run-per-conversation invariant keeps its place,
-    # and a replay returned above so a request either grants nothing or
-    # records exactly one successor.
+    # Spec §4 step 6 (P5), last of the consumption legs: a decision that RESUMES
+    # the waiting task records its authorized successor - the three grant-bearing
+    # actions and the five non-grant resuming ones of the frozen contract, which
+    # record the same queued intent with ``grant_id = None`` (the successor
+    # carries the intent, the grants stay the task's pinned allowance). One
+    # resuming run per lineage, not one stacked per decision: a lineage that
+    # already holds its authorized queued successor resumes through that recorded
+    # intent. A stopping action and a guidance-only decision record none, and
+    # neither does a plan-less wait's answer - it settles the wait and completes
+    # the draft, and dispatch is refused until a real canonical plan exists.
     resuming_run_id = None
-    if grant_kinds:
+    if grant_kinds or (command.action in RESUMING_ACTIONS and plan_digest is not None):
         pending_successor = None
         for binding in db.query(TaskRunBinding).filter_by(task_id=task_id).all():
             candidate = db.get(Run, binding.run_id)
@@ -842,6 +1040,54 @@ def apply_task_decision_v2(
             resuming_run_id = successor.id
         request.resuming_run_id = resuming_run_id
         db.flush()
+        # The origin run that parked this wait must leave the waiting set it
+        # holds the execution slot in: the successor carries the resumed
+        # episode, and the origin's slot is released (queued) so a later
+        # inbox reconcile can admit a fresh turn on a conversation whose
+        # episode has settled.
+        origin_run = db.get(Run, request.run_id)
+        if origin_run and origin_run.status in {
+            "waiting_input",
+            "waiting_plan",
+            "waiting_config",
+        }:
+            origin_run.status = "completed"
+            origin_run.error_code = None
+    elif command.action == "answer" and plan_digest is None:
+        # A plan-less wait's answer owns no successor (publication, not the
+        # wait, mints the plan), so the episode resumes on the parked origin
+        # itself: the same run re-enters through its own checkpoint at the next
+        # command generation. The claim door admits only an active or idle
+        # session and the park released this one to ``waiting``, so the durable
+        # disposition moves back to live before the command is re-queued.
+        origin_run = db.get(Run, request.run_id)
+        origin_job = (
+            db.query(RunJob)
+            .filter_by(run_id=origin_run.id)
+            .with_for_update()
+            .populate_existing()
+            .one_or_none()
+        )
+        if origin_job is not None and origin_run.status in {
+            "waiting_input",
+            "waiting_plan",
+            "waiting_config",
+        }:
+            if session.status == "waiting":
+                session.status = "active"
+                session.updated_at = now
+            origin_run.status = "queued"
+            origin_run.error_code = None
+            origin_job.available_at = now
+            origin_job.dispatch_generation += 1
+            transport = db.query(MessageTransportState).filter_by(id=1).one()
+            enqueue_run(
+                db,
+                origin_run.id,
+                origin_job.dispatch_generation,
+                epoch=transport.transport_epoch,
+            )
+            db.flush()
 
     result = TaskDecisionResultV2(
         schema_version=2,

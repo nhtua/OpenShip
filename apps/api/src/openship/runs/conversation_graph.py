@@ -19,7 +19,6 @@ from typing import Annotated, Any, Literal, get_args
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, StateGraph
-from langgraph.types import interrupt
 from pydantic import ValidationError
 from typing_extensions import TypedDict
 
@@ -31,6 +30,7 @@ from .nodes.planning import build_nodes as build_planning_nodes
 from .nodes.publication import build_nodes as build_publication_nodes
 from .nodes.reasoning import build_nodes as build_reasoning_nodes
 from .nodes.repair import build_nodes as build_repair_nodes
+from .nodes.waits import build_wait_nodes
 from .sessions.context import (
     build_session_context,
     build_stage_context,
@@ -244,6 +244,8 @@ def build_conversation_graph(
 
     def route(state: ConversationGraphState) -> str:
         stage = (state.get("cursor") or {}).get("stage")
+        if stage == "prepare_wait":
+            return "prepare_wait"
         if stage == "wait":
             return "wait"
         if stage == "refusal":
@@ -257,12 +259,12 @@ def build_conversation_graph(
     def after_answer(state: ConversationGraphState) -> str:
         return "end" if state.get("parked") else "publish"
 
-    def wait(state: ConversationGraphState) -> dict:
-        cursor = state.get("cursor") or {}
-        request_id = cursor.get("request_id")
-        if not request_id:
-            raise ProviderError("invalid_request")
-        decision = interrupt({"request_id": request_id})
+    def after_wait(state: ConversationGraphState) -> str:
+        # The graph's own resume pin: a committed decision resumes on the model
+        # configuration the episode was admitted with, and the client door's
+        # verdict on the resume identity is what releases the wait at all - the
+        # choice itself is never read from this value, ``resume_decision`` reads
+        # it back from the ledger.
         runtime = runtime_factory()
         saved_binding = state.get("model_binding")
         if saved_binding is not None and tuple(saved_binding) != runtime.model_binding:
@@ -270,16 +272,11 @@ def build_conversation_graph(
                 "unsupported_capability",
                 safe_message="A committed decision must resume with its pinned model configuration.",
             )
+        cursor = state.get("cursor") or {}
         validator = getattr(runtime.clients, "validate_decision", None)
-        if validator is None or not validator(request_id, decision):
+        if validator is not None and not validator(cursor.get("request_id"), cursor.get("resumed")):
             raise ProviderError("invalid_request")
-        return {
-            "cursor": None,
-            "active_run_id": str(runtime.run_id),
-            "assistant_response": "",
-            "finish_reason": None,
-            "interpretation": None,
-        }
+        return "resume_decision"
 
     def answer(state: ConversationGraphState) -> dict:
         runtime = runtime_factory()
@@ -569,12 +566,15 @@ def build_conversation_graph(
     repair_nodes = build_repair_nodes(
         runtime_factory=runtime_factory, corrections=1
     )
+    wait_nodes = build_wait_nodes(runtime_factory=runtime_factory)
     refuse = interpretation_nodes["refusal"]
     not_ready = interpretation_nodes["not_ready"]
     publish = publication_nodes["publish"]
     draft_plan = planning_nodes["draft_plan"]
     publish_plan = planning_nodes["publish_plan"]
-    plan_gate = planning_nodes["plan_gate"]
+    prepare_wait = wait_nodes["prepare_wait"]
+    wait = wait_nodes["wait"]
+    resume_decision = wait_nodes["resume_decision"]
     task_step = execution_nodes["task_step"]
     dispatch = execution_nodes["dispatch"]
     verify = execution_nodes["verify"]
@@ -588,14 +588,12 @@ def build_conversation_graph(
         return "refusal" if (state.get("cursor") or {}).get("stage") == "refusal" else "publish_plan"
 
     def after_publish(state: ConversationGraphState) -> str:
-        # A Copilot run or an expanded-scope revision waits for approval: the
-        # maintained plan-confirmation door parks it, and no step, operation or
-        # input binding is created until that decision exists.
+        # A Copilot run or an expanded-scope revision parks a durable approval
+        # wait: the maintained request door lands the plan-confirmation request
+        # BEFORE the interrupt, and no step, operation or input binding is
+        # created until that decision exists.
         if (state.get("cursor") or {}).get("stage") == "plan_gate":
-            return "plan_gate"
-        runtime = runtime_factory()
-        if runtime.execution.task_context.mode == "copilot":
-            return "plan_gate"
+            return "prepare_wait"
         return "task_step"
 
     def after_step(state: ConversationGraphState) -> str:
@@ -620,6 +618,7 @@ def build_conversation_graph(
             "draft_plan",
             "task_step",
             "synthesize_answer",
+            "prepare_wait",
             "repair_stop",
         ):
             return stage
@@ -629,16 +628,26 @@ def build_conversation_graph(
         stage = (state.get("cursor") or {}).get("stage")
         return "prepare_repair" if stage == "prepare_repair" else "repair_stop"
 
+    def after_resume(state: ConversationGraphState) -> str:
+        # The stage the committed action unlocked, or the truthful copy a stop
+        # settles: a decision that ends the episode publishes what it says and
+        # dispatches nothing.
+        stage = (state.get("cursor") or {}).get("stage")
+        if stage in ("task_step", "draft_plan", "diagnose_failure", "synthesize_answer"):
+            return stage
+        return "publish"
+
     builder = StateGraph(ConversationGraphState)
     builder.add_node("entry_reconcile", entry_reconcile)
     builder.add_node("interpret", interpret)
     builder.add_node("answer", answer)
     builder.add_node("wait", wait)
+    builder.add_node("prepare_wait", prepare_wait)
+    builder.add_node("resume_decision", resume_decision)
     builder.add_node("refusal", refuse)
     builder.add_node("not_ready", not_ready)
     builder.add_node("draft_plan", draft_plan)
     builder.add_node("publish_plan", publish_plan)
-    builder.add_node("plan_gate", plan_gate)
     builder.add_node("task_step", task_step)
     builder.add_node("dispatch", dispatch)
     builder.add_node("verify", verify)
@@ -656,6 +665,7 @@ def build_conversation_graph(
         {
             "answer": "answer",
             "wait": "wait",
+            "prepare_wait": "prepare_wait",
             "refusal": "refusal",
             "not_ready": "not_ready",
             "plan": "draft_plan",
@@ -672,9 +682,9 @@ def build_conversation_graph(
     builder.add_conditional_edges(
         "publish_plan",
         after_publish,
-        {"task_step": "task_step", "plan_gate": "plan_gate"},
+        {"task_step": "task_step", "prepare_wait": "prepare_wait"},
     )
-    builder.add_edge("plan_gate", "publish")
+    builder.add_edge("prepare_wait", "wait")
     builder.add_conditional_edges(
         "task_step",
         after_step,
@@ -696,6 +706,7 @@ def build_conversation_graph(
             "draft_plan": "draft_plan",
             "task_step": "task_step",
             "synthesize_answer": "synthesize_answer",
+            "prepare_wait": "prepare_wait",
             "repair_stop": "repair_stop",
             "not_ready": "not_ready",
         },
@@ -706,7 +717,22 @@ def build_conversation_graph(
         {"prepare_repair": "prepare_repair", "repair_stop": "repair_stop"},
     )
     builder.add_edge("prepare_repair", "task_step")
-    builder.add_edge("wait", "answer")
+    builder.add_conditional_edges(
+        "wait",
+        after_wait,
+        {"resume_decision": "resume_decision"},
+    )
+    builder.add_conditional_edges(
+        "resume_decision",
+        after_resume,
+        {
+            "publish": "publish",
+            "task_step": "task_step",
+            "draft_plan": "draft_plan",
+            "diagnose_failure": "diagnose_failure",
+            "synthesize_answer": "synthesize_answer",
+        },
+    )
     builder.add_edge("refusal", "publish")
     builder.add_edge("not_ready", "publish")
     builder.add_edge("repair_stop", "publish")

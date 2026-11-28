@@ -299,7 +299,12 @@ class TaskDecisionRequestV2(FrozenModel):
     the run the request is bound to, so an apply must re-state the same
     origin. ``expected_digest`` covers the task ledger the request was
     allocated against, and ``expires_at`` is the P7 expiry the request
-    carries from the moment it opens.
+    carries from the moment it opens. D10 (Task 6): the SAME contract names
+    all seven waits the surfaces show - the four pre-continuation waits
+    (``plan_confirmation``, ``clarification``, ``configuration``,
+    ``recovery``) and the three continuation waits - so no second decision
+    ledger or schema-1 adapter is introduced, and a wait may carry the
+    bounded, safe summary text the person reads.
     """
 
     schema_version: Literal[2] = 2
@@ -307,6 +312,10 @@ class TaskDecisionRequestV2(FrozenModel):
     task_id: UUID
     origin_run_id: UUID
     kind: Literal[
+        "plan_confirmation",
+        "clarification",
+        "configuration",
+        "recovery",
         "execution_continuation",
         "repair_cycle",
         "combined_continuation",
@@ -315,6 +324,12 @@ class TaskDecisionRequestV2(FrozenModel):
     plan_revision: int = Field(ge=1)
     expected_digest: str = Field(pattern=SHA256_PATTERN)
     expires_at: datetime
+    #: Bounded prompt text the wait shows the person, never a raw transcript
+    #: dump or an unredacted provider error.
+    prompt: str | None = Field(default=None, max_length=2_000)
+    #: Bounded summary of what the ledger says went wrong, for a recovery or
+    #: repair wait.
+    diagnosis: str | None = Field(default=None, max_length=2_000)
 
 
 class TaskDecisionBindingV2(FrozenModel):

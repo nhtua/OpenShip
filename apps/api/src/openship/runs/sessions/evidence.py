@@ -31,6 +31,7 @@ from ...execution.models import ToolOperation
 from ..models import Run
 from ..tasks.models import TaskStepAttempt
 from ..tasks.v6_contracts import ExecutionConfigV6
+from ..tasks.v6_state import task_for_run
 from .models import ConversationSession
 
 
@@ -258,6 +259,22 @@ def resolve_catalog_pointers(
         )
         .all()
     )
+    if not messages:
+        # A successor or resumed waiting run carries no fresh primary message
+        # of its own: its evidence is the origin episode's admitted messages,
+        # resolved through the task lineage (``TaskRunBinding`` -> the task's
+        # own origin run) instead of crashing on a missing run-local row.
+        task = task_for_run(db, run_id)
+        origin_run_id = task.run_id if task is not None and task.run_id != run_id else None
+        if origin_run_id is not None:
+            messages = (
+                db.query(Message)
+                .filter(
+                    Message.run_id == origin_run_id,
+                    Message.role == "user",
+                )
+                .all()
+            )
     admitted = tuple(sorted(messages, key=lambda item: str(item.id)))
     if not admitted:
         raise EvidenceReferenceError("admitted_message_missing")

@@ -20,8 +20,9 @@ from ..runs.queue import Claim, ClaimDecision
 from ..runs.sessions.models import ConversationSession
 from ..runs.sessions.ownership import SessionOwner
 from ..runs.tasks.continuation import reconcile_wait_to_end
-from ..runs.tasks.models import TaskDecisionRecord, TaskRecord
+from ..runs.tasks.models import TaskDecisionRecord
 from ..runs.tasks.v6_decisions import CONSUMED_STATE, TaskDecisionError
+from ..runs.tasks.v6_state import task_for_run
 from .command import (
     InvalidCommandEnvelope,
     RunCommand,
@@ -60,10 +61,15 @@ def durable_task_wait(db: Session, run: Run, job: RunJob) -> bool:
         or job.fence != run.fence
     ):
         return False
-    task = db.query(TaskRecord).filter_by(run_id=run.id).one_or_none()
+    # A successor run owns no TaskRecord of its own: the wait it parked belongs
+    # to the task its continuation binding names, so resolve through the task
+    # lineage instead of missing the park.
+    task = task_for_run(db, run.id)
+    allowed = kinds[run.status]
     decision = (
         db.query(TaskDecisionRecord)
         .filter_by(run_id=run.id, state="open")
+        .filter(TaskDecisionRecord.kind.in_(allowed))
         .one_or_none()
     )
     return bool(
@@ -72,7 +78,6 @@ def durable_task_wait(db: Session, run: Run, job: RunJob) -> bool:
         and task.status == "waiting"
         and task.fence == run.fence
         and decision.task_id == task.id
-        and decision.kind in kinds[run.status]
     )
 
 
@@ -91,7 +96,7 @@ def resolved_wait_reconciliation(db: Session, run: Run) -> bool:
     the session's own persisted live owner; the disposition charges nothing,
     grants nothing and never reopens the origin. The caller owns the commit.
     """
-    task = db.query(TaskRecord).filter_by(run_id=run.id).one_or_none()
+    task = task_for_run(db, run.id)
     if task is None or task.graph_version != 6:
         return False
     rows = (
@@ -110,12 +115,17 @@ def resolved_wait_reconciliation(db: Session, run: Run) -> bool:
         # Composition with 16C: a recorded successor's pair is reconciled by
         # the session-resume reconciler, not through this hook.
         return False
-    if len(rows) > 1:
+    # A multi-wait task legitimately records several historical schema-2 rows
+    # (one per wait it opened). The wait this run parked is the row that run
+    # owns, so resolve by the run rather than assuming a single ledger row and
+    # crashing on ``one_or_none``.
+    current = [row for row in rows if row.run_id == run.id]
+    if len(current) > 1:
         raise TaskDecisionError(
             "policy_change_before_claim",
-            "the ledger already records several schema-2 decision rows for this task",
+            "this run already records several schema-2 decision rows",
         )
-    decision = rows[0] if rows else None
+    decision = current[0] if current else None
     if decision is None:
         return False
     resolved = decision.state == "expired" or (
@@ -137,6 +147,7 @@ def resolved_wait_reconciliation(db: Session, run: Run) -> bool:
             session.id, session.epoch, session.owner_run_id, session.owner_fence
         ),
         task_id=task.id,
+        run_id=run.id,
     )
     return True
 

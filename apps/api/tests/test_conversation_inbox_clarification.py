@@ -15,6 +15,10 @@ from src.openship.runs.inbox.admission import submit_message
 from src.openship.runs.inbox.contracts import MessageAdmissionRequest
 from src.openship.runs.inbox.models import ConversationInboxEntry
 from src.openship.runs.models import Outbox, Run, RunJob
+from src.openship.runs.sessions.admission import (
+    RESTORE_BLOCKED_REASON,
+    SessionAdmissionError,
+)
 from src.openship.runs.tasks.clarification import (
     apply_clarification_assessment,
     clarification_replies,
@@ -818,3 +822,58 @@ def test_graph_assesses_clarification_before_planning(monkeypatch):
             ("not sure", "the morning CSV"),
         ]
         assert db.query(Run).filter_by(conversation_id=conversation.id).count() == 1
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "planning v2 execution is disabled",
+        "session writer is busy; input remains queued",
+        RESTORE_BLOCKED_REASON,
+    ],
+    ids=["rollout-off", "writer-busy", "restore-blocked"],
+)
+def test_transient_admission_refusal_keeps_inbox_entry_queued(
+    refusal, client, authorized_client, monkeypatch
+):
+    """A transient admission refusal is not a verdict on the input."""
+    from src.openship.config import settings
+    from src.openship.runs.inbox.models import ConversationInboxEntry
+    from src.openship.runs.inbox.promotion import promote_next_message
+
+    conversation = client.post(
+        "/api/conversations", json={"title": "queued"}, headers=authorized_client
+    ).json()["id"]
+    first = client.post(
+        f"/api/runs/{conversation}/turns",
+        json={"content": "first", "client_request_id": str(uuid.uuid4())},
+        headers=authorized_client,
+    )
+    queued = client.post(
+        f"/api/runs/{conversation}/messages",
+        json={"content": "second", "client_request_id": str(uuid.uuid4())},
+        headers=authorized_client,
+    )
+    assert first.status_code == queued.status_code == 202
+    with TestSessionLocal() as db:
+        db.get(Run, uuid.UUID(first.json()["id"])).status = "completed"
+        db.commit()
+    if refusal == "planning v2 execution is disabled":
+        monkeypatch.setattr(settings, "planning_v2_enabled", False)
+    else:
+
+        def refuse(*args, **kwargs):
+            raise SessionAdmissionError(refusal)
+
+        monkeypatch.setattr(
+            "src.openship.runs.sessions.admission.admit_session_input", refuse
+        )
+    with TestSessionLocal() as db:
+        assert promote_next_message(db, conversation_id=uuid.UUID(conversation)) is None
+        entries = db.query(ConversationInboxEntry).filter_by(
+            conversation_id=uuid.UUID(conversation)
+        ).all()
+    statuses = sorted(entry.status for entry in entries)
+    assert "queued" in statuses
+    assert "failed" not in statuses
+    assert all(entry.failure_code is None for entry in entries)

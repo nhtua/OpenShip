@@ -27,7 +27,14 @@ code-bearing family of the decision surface (``TaskDecisionError`` from
 v6_decisions.py, the same TaskStateError-style shape) with the handoff
 codes the spec pins: ``successor_missing``, ``scope_mismatch``,
 ``successor_started``, ``successor_unbound``, ``successor_outbox_lost`` and
-``policy_change_before_claim``. ``reconcile_session_resume`` lands here
+``policy_change_before_claim`` and dispatches nothing. D10 (Task 6) widens
+the pin to the lane's MODEL configuration beside its execution configuration
+(the successor inherits the origin's pinned model policy so a claim never
+reads NULL, and a moved one is the same pinned refusal), keeps the pinned
+context rooted at the task's own run, and admits only a lane the runtime can
+claim: the conversation's own agent runtime, the runtime's state version, a
+session that is neither blocked nor archived, and an unarchived
+Conversation and Project. ``reconcile_session_resume`` lands here
 with Task 16C: the session-resume reconciler swaps the terminal origin's
 cursor for the successor's under live owner authority, persisting the
 wait cursor's ``SessionCheckpointReceipt`` (maintained encoding) BEFORE
@@ -50,13 +57,16 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from ...capabilities.contracts import canonical_digest, decode_execution_config
+from ...chat.models import Conversation
 from ...events.schemas import (
     SessionUpdatedEvent,
     TaskContinuationRequestedEvent,
     TaskContinuedEvent,
 )
 from ...events.service import append_schema2_event
+from ...workspace.models import Project
 from ..models import Event, Outbox, Run
+from ..sessions.eligibility import RUNTIME_GENERATION, STATE_VERSION
 from ..sessions.models import ConversationSession, SessionCheckpointReceipt
 from ..sessions.ownership import SessionOwner
 from ..sessions.projections import project_session_summary
@@ -161,6 +171,38 @@ def admit_task_successor(
             "successor_unbound",
             "the successor must continue the decision's own session identity",
         )
+    # D10: an admission only serves a lane the runtime can actually claim. The
+    # eligibility door's own vocabulary decides - a session on another agent
+    # runtime, at another state version, or settled blocked/archived holds no
+    # claim authority, and an archived lane reaches nothing - so the refusal
+    # reuses the decision surface's pinned codes and writes nothing.
+    if session.state_version != STATE_VERSION:
+        raise TaskDecisionError(
+            "scope_mismatch",
+            f"the session reads state version {session.state_version}, not the runtime's {STATE_VERSION}",
+        )
+    if session.status in {"blocked", "archived"}:
+        raise TaskDecisionError(
+            "scope_mismatch",
+            f"the session reads {session.status}: it carries no claim authority",
+        )
+    conversation = db.get(Conversation, task.conversation_id)
+    if conversation is None or conversation.archived_at is not None:
+        raise TaskDecisionError(
+            "conversation_archived",
+            "the task's conversation is archived or gone: the successor would reach nothing",
+        )
+    if conversation.agent_runtime != RUNTIME_GENERATION:
+        raise TaskDecisionError(
+            "scope_mismatch",
+            "the conversation runs another agent runtime: this admission serves none of it",
+        )
+    project = db.get(Project, task.project_id)
+    if project is None or project.archived_at is not None:
+        raise TaskDecisionError(
+            "project_archived",
+            "the task's project is archived or gone: the successor would reach nothing",
+        )
     command_intents = (
         db.query(Outbox)
         .filter(Outbox.destination == "command", Outbox.run_id == successor.id)
@@ -191,8 +233,42 @@ def admit_task_successor(
             "policy_change_before_claim",
             "the lane configuration is unreadable or unsupported",
         ) from unreadable
+    # D10: the successor carries the lane's pinned MODEL policy beside its
+    # execution configuration - the claim decodes both, so a model
+    # configuration that moved against an already-pinned successor is the same
+    # pinned ``policy_change_before_claim`` refusal and dispatches nothing, and
+    # a successor recorded without one inherits the origin's own pinned
+    # configuration so the next claim never reads NULL.
+    # shortcut: a lane that pins no model configuration at all leaves the
+    # successor NULL (the honest "not recorded" choice), upgraded once the
+    # maintained writers start pinning one on every v6 run.
+    if (
+        successor.model_configuration is not None
+        and successor.model_configuration != origin.model_configuration
+    ):
+        raise TaskDecisionError(
+            "policy_change_before_claim",
+            "the lane's model configuration moved against the successor's pinned one",
+        )
+    if successor.model_configuration is None and origin.model_configuration is not None:
+        successor.model_configuration = origin.model_configuration
+        db.flush()
+
     if successor.execution_configuration is None:
         if current is not None:
+            # D10: the successor keeps the TASK's root, never the adopting
+            # origin's own id - the maintained idempotency, ``state.py`` and
+            # ``task_context.py`` readers key the pinned context on
+            # ``root_run_id == task.run_id``, so a successor adopted further
+            # down the lineage re-pins the root instead of drifting it.
+            if current.task_context.root_run_id != task.run_id:
+                current = current.model_copy(
+                    update={
+                        "task_context": current.task_context.model_copy(
+                            update={"root_run_id": task.run_id}
+                        )
+                    }
+                )
             # The one pin write, FLAT and contract-shaped: the lane's
             # current pinned execution configuration copied through the
             # maintained decode and re-serialized as the maintained writers
@@ -409,18 +485,14 @@ def reconcile_session_resume(
             "policy_change_before_claim",
             "a wait-cursor checkpoint for this decision is already recorded with different content",
         )
-    if session.accepted_checkpoint_id == checkpoint_id:
-        if prior is not None and session.accepted_head_id != prior.id:
-            raise TaskDecisionError(
-                "scope_mismatch",
-                "the accepted head does not name this decision's receipt",
-            )
+    # D10: the session's accepted CHECKPOINT pointer stays reserved for real
+    # ``GuardedPostgresSaver`` checkpoints, so it never names this synthetic
+    # wait-cursor id. Replay is detected on the durable receipt instead: the
+    # head already naming the recorded wait-cursor receipt is the landed swap.
+    if prior is not None and session.accepted_head_id == prior.id:
         # The swap already landed: idempotent replay of a reconciled lane.
         return cursor
-    if (
-        prior is not None
-        and prior.parent_checkpoint_id != session.accepted_checkpoint_id
-    ):
+    if prior is not None and prior.parent_checkpoint_id != session.accepted_checkpoint_id:
         raise TaskDecisionError(
             "scope_mismatch",
             "the session head moved away from the parent this wait cursor was recorded under",
@@ -443,8 +515,12 @@ def reconcile_session_resume(
     # The cursor swap finalizes the origin's place: the session's accepted
     # head now names the successor's cursor; the origin row itself is not
     # touched - it stays terminal with its counters where they were.
+    # The cursor swap finalizes the origin's place: the session's accepted
+    # HEAD now names the successor's cursor. The accepted CHECKPOINT pointer is
+    # left untouched (D10): it stays reserved for real ``GuardedPostgresSaver``
+    # checkpoints, so ``get_tuple()``/``put()``/``restore.py`` never chase this
+    # synthetic wait-cursor id into a missing saver row.
     session.accepted_head_id = receipt.id
-    session.accepted_checkpoint_id = checkpoint_id
     session.accepted_checkpoint_digest = checkpoint_digest
     session.updated_at = datetime.now(UTC)
     db.flush()
@@ -485,6 +561,7 @@ def reconcile_wait_to_end(
     *,
     owner: SessionOwner,
     task_id: UUID,
+    run_id: UUID | None = None,
 ) -> ExecutionCursor:
     """Settle a resolved stop/expiry wait to END - the old cursor only.
 
@@ -516,6 +593,14 @@ def reconcile_wait_to_end(
     crash before commit replays through the ledger: the recorded receipt
     governs, exactly one lands, the head moves once, and the settled
     cursor comes back identical.
+
+    A multi-wait task legitimately records one historical schema-2 row per
+    wait it opened, so ``run_id`` names the run whose wait this call
+    reconciles: settled history on earlier runs/waits stays untouched and
+    never hijacks this cursor, while an earlier wait still OPEN leaves the
+    ledger ambiguous (``policy_change_before_claim``). Without ``run_id``
+    the whole task-scoped ledger must name exactly one row - the shape the
+    single-wait callers guarantee.
     """
     task = db.get(TaskRecord, task_id)
     if task is None or task.graph_version != 6:
@@ -528,6 +613,18 @@ def reconcile_wait_to_end(
         .filter(TaskDecisionRecord.schema_version == 2)
         .all()
     )
+    if run_id is not None:
+        # A multi-wait task records one historical schema-2 row per wait it
+        # opened: only the row this run owns governs the wait-to-END cursor,
+        # so settled history on earlier waits neither crashes nor hijacks.
+        # An earlier wait still OPEN is genuinely unsettled - two open waits
+        # cannot both govern the lane, so the ledger refuses.
+        if any(row.run_id != run_id and row.state == "open" for row in rows):
+            raise TaskDecisionError(
+                "policy_change_before_claim",
+                "an earlier wait on this task is still open: the ledger cannot name which wait ends the lane",
+            )
+        rows = [row for row in rows if row.run_id == run_id]
     resumed = [row for row in rows if row.resuming_run_id is not None]
     if resumed:
         if len(resumed) > 1:
@@ -560,16 +657,32 @@ def reconcile_wait_to_end(
         raise TaskDecisionError(
             "successor_unbound", "the wait cursor carries no session identity"
         )
-    if session.owner_run_id is None:
-        raise TaskDecisionError(
-            "scope_mismatch", "the session carries no live execution authority"
-        )
-    live = SessionOwner(session.id, session.epoch, session.owner_run_id, session.owner_fence)
-    if owner != live:
-        raise TaskDecisionError(
-            "scope_mismatch",
-            "the injected owner is not the live session authority at its current fence",
-        )
+    # A parked wait released its owner through the parking door (``owner_run_id``
+    # NULL, the claim already free): the reconciler accepts the injected token as
+    # the newly claimed live authority, which must name the SAME persisted
+    # session identity/epoch. A NULL owner on a lane that is NOT a parked wait
+    # carries no live authority at all, so the 16C symmetry guard mirrored from
+    # the session-resume reconciler refuses BEFORE any write. A still-owned lane
+    # keeps the exact live-token rule.
+    parked = session.owner_run_id is None
+    if parked:
+        if origin.status not in {"waiting_plan", "waiting_input", "waiting_config"}:
+            raise TaskDecisionError(
+                "scope_mismatch",
+                "the session carries no live execution authority",
+            )
+        if owner.session_id != session.id or owner.epoch != session.epoch:
+            raise TaskDecisionError(
+                "scope_mismatch",
+                "the injected owner does not name the parked session's identity and epoch",
+            )
+    else:
+        live = SessionOwner(session.id, session.epoch, session.owner_run_id, session.owner_fence)
+        if owner != live:
+            raise TaskDecisionError(
+                "scope_mismatch",
+                "the injected owner is not the live session authority at its current fence",
+            )
 
     now = datetime.now(UTC)
     if decision.state == "open":
@@ -621,11 +734,8 @@ def reconcile_wait_to_end(
             "policy_change_before_claim",
             "a wait-to-END checkpoint for this task is already recorded with different content",
         )
-    if session.accepted_checkpoint_id == checkpoint_id:
-        if prior is not None and session.accepted_head_id != prior.id:
-            raise TaskDecisionError(
-                "scope_mismatch", "the accepted head does not name this task's receipt"
-            )
+    if prior is not None and session.accepted_head_id == prior.id:
+        # The wait-to-END swap already landed: idempotent replay of a settled lane.
         return end_cursor
     if prior is not None and prior.parent_checkpoint_id != session.accepted_checkpoint_id:
         raise TaskDecisionError(
@@ -645,9 +755,13 @@ def reconcile_wait_to_end(
     else:
         receipt = prior
     session.accepted_head_id = receipt.id
-    session.accepted_checkpoint_id = checkpoint_id
     session.accepted_checkpoint_digest = checkpoint_digest
     session.updated_at = now
+    if parked:
+        # The parked wait released its owner (``owner_run_id`` NULL): settling the
+        # wait to END hands the lane back to the entry for the next input, so the
+        # session returns to the idle disposition (never blocked/archived).
+        session.status = "idle"
     db.flush()
     # The cursor is settled: a PARKED wait's run now settles forward exactly
     # once through its terminal word (a terminal origin is already settled and
