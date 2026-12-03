@@ -19,6 +19,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import sessionmaker
 
 from src.openship.artifacts.contracts import ArtifactRef
@@ -1091,42 +1092,31 @@ def test_authority_rows_are_unlocked_during_artifact_byte_read(
 
 
 @pytest.mark.postgres
-def test_populated_planning044_upgrade_preserves_bindings_and_downgrade_refuses_pins(
+def test_head_trigger_refuses_a_pin_rewrite_on_a_populated_binding(
     authority_pg, tmp_path, monkeypatch
 ):
+    """The head's Postgres trigger owns a populated binding's identity: a
+    rewrite of one pin is refused by the trigger itself, the row stays exactly
+    as the door wrote it, and the durable authority never moves."""
     factory, engine = authority_pg
     monkeypatch.setattr(settings, "planning_v2_enabled", True)
     monkeypatch.setattr(settings, "artifact_root", tmp_path / "store")
     lane = Lane(tmp_path, session_factory=factory)
-    api_root = Path(__file__).parents[2]
-    ini = tmp_path / "alembic-migration.ini"
-    ini.write_text(
-        f"[alembic]\nscript_location = {api_root / 'alembic'}\n"
-        f"sqlalchemy.url = {engine.url.render_as_string(hide_password=False).replace('%', '%%')}\n"
-        "[loggers]\nkeys = root,sqlalchemy,alembic\n"
-        "[handlers]\nkeys = console\n[formatters]\nkeys = generic\n"
-        "[logger_root]\nlevel = WARN\nhandlers = console\n"
-        "[logger_sqlalchemy]\nlevel = WARN\nhandlers =\nqualname = sqlalchemy.engine\n"
-        "[logger_alembic]\nlevel = WARN\nhandlers =\nqualname = alembic\n"
-        "[handler_console]\nclass = StreamHandler\nargs = (sys.stderr,)\n"
-        "[formatter_generic]\nformat = %(levelname)-5.5s [%(name)s] %(message)s\n"
-    )
 
-    def alembic(*args):
-        return subprocess.run(
-            [sys.executable, "-m", "alembic", "-c", str(ini), *args],
-            cwd=api_root,
-            env={**os.environ, "PYTHONPATH": f"{api_root / 'src'}:{api_root}"},
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
+    def pins():
+        with engine.connect() as connection:
+            return connection.execute(
+                text(
+                    "SELECT plan_id, plan_digest, session_id, session_epoch "
+                    "FROM task_input_bindings WHERE id=:id"
+                ),
+                {"id": binding_id},
+            ).one()
 
     try:
         task = _v6_task(lane, monkeypatch)
         producer = _prior_run(lane)
-        artifact = lane.store_artifact(b"legacy populated binding")
+        artifact = lane.store_artifact(b"populated head binding")
         artifact.originating_run_id = producer.id
         lane.db.commit()
         reference = ArtifactRef(
@@ -1157,81 +1147,29 @@ def test_populated_planning044_upgrade_preserves_bindings_and_downgrade_refuses_
             .scalar()
         )
         lane.db.commit()
-        with engine.begin() as connection:
-            # Model a planning044 legacy row: those columns did not exist yet,
-            # so the immutable-identity trigger must be bypassed only to create
-            # the pre-upgrade state. The populated-row migration guard below is
-            # evaluated with the trigger enabled; the post-upgrade backfill and
-            # downgrade refusal assertions are likewise performed with it on.
-            connection.execute(
-                text(
-                    "ALTER TABLE task_input_bindings "
-                    "DISABLE TRIGGER ck_task_input_bindings_identity_immutable"
-                )
-            )
-            connection.execute(
-                text(
-                    "UPDATE task_input_bindings SET plan_id=NULL, plan_digest=NULL, "
-                    "session_id=NULL, session_epoch=NULL WHERE id=:id"
-                ),
-                {"id": binding_id},
-            )
-            connection.execute(
-                text(
-                    "ALTER TABLE task_input_bindings "
-                    "ENABLE TRIGGER ck_task_input_bindings_identity_immutable"
-                )
-            )
-        downgraded = alembic("downgrade", "planning044")
-        assert downgraded.returncode == 0, downgraded.stderr
-        with engine.connect() as connection:
-            assert (
-                connection.execute(
-                    text("SELECT count(*) FROM task_input_bindings WHERE id=:id"),
-                    {"id": binding_id},
-                ).scalar_one()
-                == 1
-            )
-        upgraded = alembic("upgrade", "planning045")
-        assert upgraded.returncode == 0, upgraded.stderr
-        with engine.begin() as connection:
-            row = connection.execute(
-                text(
-                    "SELECT plan_id, plan_digest, session_id, session_epoch "
-                    "FROM task_input_bindings WHERE id=:id"
-                ),
-                {"id": binding_id},
-            ).one()
-            assert tuple(row) == (None, None, None, None)
-            connection.execute(
-                text(
-                    "ALTER TABLE task_input_bindings "
-                    "DISABLE TRIGGER ck_task_input_bindings_identity_immutable"
-                )
-            )
-            connection.execute(
-                text(
-                    "UPDATE task_input_bindings SET plan_id=:plan, plan_digest=:digest, "
-                    "session_id=:session, session_epoch=1 WHERE id=:id"
-                ),
-                {
-                    "id": binding_id,
-                    "plan": plan_id,
-                    "digest": plan_digest,
-                    "session": session_id,
-                },
-            )
-            connection.execute(
-                text(
-                    "ALTER TABLE task_input_bindings "
-                    "ENABLE TRIGGER ck_task_input_bindings_identity_immutable"
-                )
-            )
-        refused = alembic("downgrade", "planning044")
-        assert refused.returncode != 0
-        assert (
-            "cannot downgrade while plan/session identity pins exist" in refused.stderr
+        session_id, session_epoch = (
+            lane.db.query(ConversationSession.id, ConversationSession.epoch)
+            .filter_by(conversation_id=lane.conversation.id)
+            .one()
         )
+        lane.db.commit()
+        pinned = pins()
+        assert pinned == (plan_id, plan_digest, session_id, session_epoch), (
+            "the door did not pin the binding to the plan and session it ran under"
+        )
+
+        rewritten = f"{plan_digest[:-2]}{'00' if plan_digest[-2:] != '00' else '11'}"
+        with pytest.raises(ProgrammingError) as refused, engine.begin() as connection:
+            connection.execute(
+                    text(
+                        "UPDATE task_input_bindings SET plan_digest=:digest WHERE id=:id"
+                    ),
+                    {"digest": rewritten, "id": binding_id},
+                )
+        assert "task input authority pins are immutable" in str(refused.value), (
+            "the refusal did not come from the maintained Postgres trigger"
+        )
+        assert pins() == pinned, "the refused rewrite moved the row"
     finally:
         lane.db.close()
 

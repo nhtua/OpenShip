@@ -678,13 +678,25 @@ def reconcile_wait_to_end(
     # A parked wait released its owner through the parking door (``owner_run_id``
     # NULL, the claim already free): the reconciler accepts the injected token as
     # the newly claimed live authority, which must name the SAME persisted
-    # session identity/epoch. A NULL owner on a lane that is NOT a parked wait
-    # carries no live authority at all, so the 16C symmetry guard mirrored from
+    # session identity/epoch. The wait may already be settled when this call
+    # lands: the maintained stop or expiry door moved the parked origin forward
+    # to its own terminal word (``cancelled``/``timed_out``) before the delivery
+    # hook reconciles the cursor, and that settled lane is the SAME wait - only
+    # the END checkpoint lands, the origin and its counters stay untouched. A
+    # NULL owner on any other lane - an origin that ended by another word
+    # (``completed``/``failed``/``stale``) or one still running - carries no
+    # live authority at all, so the 16C symmetry guard mirrored from
     # the session-resume reconciler refuses BEFORE any write. A still-owned lane
     # keeps the exact live-token rule.
     parked = session.owner_run_id is None
     if parked:
-        if origin.status not in {"waiting_plan", "waiting_input", "waiting_config"}:
+        if origin.status not in {
+            "waiting_plan",
+            "waiting_input",
+            "waiting_config",
+            "cancelled",
+            "timed_out",
+        }:
             raise TaskDecisionError(
                 "scope_mismatch",
                 "the session carries no live execution authority",
