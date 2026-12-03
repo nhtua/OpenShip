@@ -96,10 +96,22 @@ def test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid(
         )
 
     assert catalog.admitted_message_ids == (message.id,)
-    assert len(catalog.artifact_refs) == 1
-    named = catalog.artifact_refs[0]
-    assert named.id == artifact.id
-    assert named.sha256 == artifact.sha256
+    # Invariant 1c: the stage catalog names the run's whole run-scoped
+    # context, so a bare count is the wrong claim - name every artifact the
+    # run makes visible and the exact one this step consumes.
+    by_name = {ref.display_name: ref for ref in catalog.artifact_refs}
+    assert set(by_name) == {"compute_v1.py", "result.json", "wages.csv"}, (
+        "the run-scoped ready artifacts: the admitted upload, the step's "
+        "versioned python source, and the result the operation published"
+    )
+    consumed = by_name["wages.csv"]
+    assert consumed.id == artifact.id
+    assert consumed.sha256 == artifact.sha256
+    for name in ("compute_v1.py", "result.json", "wages.csv"):
+        assert by_name[name].availability == "metadata", (
+            "the catalog names identities only: the inspected stamp belongs "
+            "to the byte half, run after the read session closed"
+        )
     assert catalog.message_refs[0].text == message.content
 
     surface = render_stage_prompt(catalog, purpose="draft_plan")
@@ -146,9 +158,46 @@ def test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid(
     # its evidence digest is its own receipt - the door planning replays
     # through checks these against the admission it reads at that moment.
     assert replayed.catalog.admitted_message_ids == catalog.admitted_message_ids
-    assert [
-        (ref.id, ref.sha256) for ref in replayed.catalog.artifact_refs
-    ] == [(ref.id, ref.sha256) for ref in catalog.artifact_refs]
+    # The pre-execution receipt names exactly the records admitted before the
+    # step ran - the upload this admission pinned. The catalog read after the
+    # operation commits ALSO names what the run published: the step's versioned
+    # source and its declared result, which no pre-execution receipt could
+    # have seen. Name each against the durable rows, never a bare count.
+    with TestSessionLocal() as db:
+        operations = (
+            db.query(ToolOperation)
+            .filter_by(run_id=run.id)
+            .filter(ToolOperation.status == "succeeded")
+            .all()
+        )
+        assert len(operations) == 1
+        published = {
+            row.display_name: row
+            for row in db.query(Artifact)
+            .filter(
+                Artifact.originating_operation_id == operations[0].id,
+                Artifact.status == "ready",
+            )
+            .all()
+        }
+    assert set(published) == {"compute_v1.py", "result.json"}, (
+        "this run's operation published the step's versioned source and its "
+        "declared result - both named, nothing else"
+    )
+    admitted_refs = {
+        (ref.display_name, ref.sha256) for ref in replayed.catalog.artifact_refs
+    }
+    assert admitted_refs == {("wages.csv", artifact.sha256)}, (
+        "the shared pre-execution receipt names exactly the upload this turn "
+        "admitted"
+    )
+    context_refs = {(ref.display_name, ref.sha256) for ref in catalog.artifact_refs}
+    assert context_refs == admitted_refs | {
+        (name, published[name].sha256) for name in ("compute_v1.py", "result.json")
+    }, (
+        "the post-execution catalog names that same upload plus the two "
+        "artifacts this run published, each at its durable identity"
+    )
     assert replayed.evidence_digest == replayed.catalog.digest
     # The second receipt is the post-execution synthesize: it names the
     # result the operation this run published, which the pre-execution
@@ -160,13 +209,6 @@ def test_stages_share_one_admitted_receipt_and_the_requests_they_actually_paid(
 
     # Committed-result evidence: the operation this run published lands in
     # the catalog a later stage would read, named by its result digest.
-    operations = (
-        db.query(ToolOperation)
-        .filter_by(run_id=run.id)
-        .filter(ToolOperation.status == "succeeded")
-        .all()
-    )
-    assert len(operations) == 1
     assert len(catalog.result_refs) == 1
     result = catalog.result_refs[0]
     assert result.kind == "operation"

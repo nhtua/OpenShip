@@ -1181,8 +1181,8 @@ def test_upgrade_keeps_old_history_without_fabricating_tasks(tmp_path):
             text("SELECT version_num FROM alembic_version")
         ).scalar_one()
         # The leg upgrades to the installed head, which this runtime's
-        # generation migration moved to planning048.
-        assert revision == "planning048"
+        # single-run migration moved to planning049.
+        assert revision == "planning049"
 
         # The nonterminal waiting statuses fit the existing 20-character column.
         for status in ("waiting_plan", "waiting_input", "waiting_config"):

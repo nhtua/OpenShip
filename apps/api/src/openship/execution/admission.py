@@ -174,6 +174,26 @@ def resolve_chat_inputs(
                              media_type=row.media_type)
         if pinned is not None:
             authorized = pinned == actual and row.status == "ready"
+            if authorized and run.graph_version == 6:
+                authorized = (
+                    row.mutability == "immutable"
+                    and row.sha256 != "0" * 64
+                    and len(row.sha256) == 64
+                )
+        elif run.graph_version == 6:
+            authorized = (
+                row.status == "ready"
+                and row.mutability == "immutable"
+                and row.sha256 != "0" * 64
+                and len(row.sha256) == 64
+            )
+            if authorized and row.originating_run_id is not None:
+                originating_run = db.get(Run, row.originating_run_id)
+                authorized = (
+                    originating_run is not None
+                    and originating_run.project_id == run.project_id
+                    and originating_run.conversation_id == run.conversation_id
+                )
         else:
             producer = db.query(ToolOperation).filter(
                 ToolOperation.id == row.originating_operation_id,
@@ -264,6 +284,120 @@ def resolve_operation_input_pins(
     return tuple(pins)
 
 
+def _require_declared_step_inputs(
+    db: Session, *, task_id: uuid.UUID, plan_revision: int, step_id: str,
+    pins: tuple,
+) -> None:
+    """Close the door between the plan step's declared inputs and the call's pins.
+
+    Authority comes from the durable rows, never from the request: every pin
+    must be one of the step's committed :class:`TaskInputBinding` rows, so an
+    artifact the call bound but the step never declared still carries that
+    row - it was written under the live claim for this very step. Every artifact the
+    canonical plan step declares as an input must carry a pin, so a call
+    cannot run on a subset of what its step was planned over; and when the
+    step declares artifact inputs at all, the pin set must equal them
+    exactly, so a call cannot smuggle an extra input through a step that
+    named its inputs. A step whose backend-derived ``input_names`` are empty
+    declares nothing, and there call-side selection stays the authority:
+    that gap is deliberate, not a door left half-tightened. A ``step_output``
+    binding demands no pin here: it resolves only through a verified
+    producer step, which binds it at execution, not through an admitted
+    artifact. The extra-pin refusal reuses 409
+    ``task_input_authority_changed`` because an input the step never named
+    is an authority mismatch on the admitted call, not a malformed binding
+    identity (``task_input_binding_invalid`` stays reserved for an invalid
+    row identity).
+    """
+    from ..runs.tasks.models import TaskInputBinding
+
+    plan = (
+        db.query(TaskPlanRecord)
+        .filter_by(task_id=task_id, revision=plan_revision)
+        .populate_existing()
+        .one_or_none()
+    )
+    if plan is None:
+        raise _refused(
+            409,
+            "task_input_plan_changed",
+            "The admitted call's plan revision is no longer durable",
+        )
+    try:
+        document = json.loads(plan.plan_json)
+        steps = document["steps"]
+    except (TypeError, ValueError, LookupError):
+        raise _refused(
+            409, "task_input_plan_changed", "The plan step cannot be read durably"
+        ) from None
+    step = next(
+        (item for item in steps if isinstance(item, dict) and item.get("id") == step_id),
+        None,
+    )
+    if step is None:
+        raise _refused(
+            409,
+            "task_input_plan_changed",
+            "The admitted call's step is not in the current validated plan",
+        )
+
+    rows = (
+        db.query(TaskInputBinding)
+        .filter_by(
+            task_id=task_id, plan_revision=plan_revision, step_id=step_id,
+            purpose="data",
+        )
+        .populate_existing()
+        .all()
+    )
+    row_by_id = {row.id: row for row in rows}
+    declared = [
+        item
+        for item in step.get("input_bindings") or ()
+        if isinstance(item, dict)
+        and item.get("kind") == "artifact"
+        and item.get("ref") is not None
+    ]
+    declared_refs = {str(item["ref"]) for item in declared}
+    for pin in pins:
+        row = row_by_id.get(pin.binding_id)
+        if (
+            row is None
+            or str(row.artifact_id) != str(pin.artifact.id)
+            or row.artifact_sha256 != pin.artifact.sha256
+        ):
+            raise _refused(
+                409,
+                "task_input_authority_changed",
+                "No durable task binding authorizes this admitted input",
+            )
+        if declared and str(pin.artifact.id) not in declared_refs:
+            raise _refused(
+                409,
+                "task_input_authority_changed",
+                "The admitted input is not an artifact the step declared",
+            )
+    pinned_ids = {str(pin.artifact.id) for pin in pins}
+    for binding in declared:
+        artifact_id = str(binding["ref"])
+        if artifact_id not in pinned_ids:
+            raise _refused(
+                409,
+                "task_input_binding_missing",
+                "A declared task step input carries no admitted pin",
+            )
+        expected = binding.get("expected_sha256")
+        if expected and not any(
+            str(pin.artifact.id) == artifact_id and pin.artifact.sha256 == expected
+            for pin in pins
+        ):
+            raise _refused(
+                409,
+                "task_input_authority_changed",
+                "A declared task step input is pinned to different bytes",
+            )
+
+
 def _planned_profile_id(db: Session, task_step_context: dict | None) -> str | None:
     """The sandbox profile the current canonical plan names for this step."""
     if task_step_context is None:
@@ -300,14 +434,25 @@ def _require_task_profile_selection(
     Task-v5 requires a profile on every Python call. v6 may plan one: when the
     plan step names a ``profile_id``, the admitted call must match it (stamping
     it when omitted and refusing any override); when the plan step names none,
-    any profile override is refused.
+    a run whose pinned snapshot carries profiles accepts any eligible profile
+    (defaulting to ``standard``) and a run that pinned no snapshot keeps the
+    ``python_execute`` fallback. The pinned snapshot is authoritative: an
+    installation-wide mount never decides what an unpinned run may admit.
     """
     if capability_id != "python_execute":
         return
     version = getattr(execution, "schema_version", None)
     if version not in (5, 6):
         return
+    from ..sandboxes.profiles import (
+        TaskProfileError,
+        resolve_task_requirements,
+        runtime_catalog,
+    )
+
     profile_id = arguments.get("profile_id")
+    pinned_catalog = getattr(execution, "profile_catalog", None)
+    catalog = runtime_catalog()
     if version == 6:
         planned = _planned_profile_id(db, task_step_context)
         if planned is not None:
@@ -320,28 +465,21 @@ def _require_task_profile_selection(
                     "invalid_tool_arguments",
                     "The selected sandbox profile does not match the planned step profile",
                 )
-        else:
-            if profile_id is not None:
-                raise _refused(
-                    422,
-                    "invalid_tool_arguments",
-                    "An unapproved sandbox profile cannot be selected for this step",
-                )
-            return
+        elif not (pinned_catalog and pinned_catalog.profiles):
+            if profile_id in (None, "standard", settings.sandbox_profile_id):
+                arguments["profile_id"] = None
+                return
+        elif profile_id is None:
+            profile_id = arguments["profile_id"] = "standard"
     elif profile_id is None:
         raise _refused(
             422,
             "invalid_tool_arguments",
             "A sandbox profile is required for this task",
         )
-    from ..sandboxes.profiles import (
-        TaskProfileError,
-        resolve_task_requirements,
-        runtime_catalog,
-    )
 
     try:
-        resolve_task_requirements(execution, profile_id, runtime_catalog())
+        resolve_task_requirements(execution, profile_id, catalog)
     except TaskProfileError as refused:
         if refused.code in ("changed", "disabled"):
             raise _refused(409, refused.code, "The selected sandbox profile is unavailable") from None
@@ -510,6 +648,10 @@ def admit_operation(
             db, claim=claim, task_id=task_id, step_id=current_step_id,
             artifacts=task_input_artifacts,
         )
+        _require_declared_step_inputs(
+            db, task_id=task_id, plan_revision=task.current_revision,
+            step_id=current_step_id, pins=input_pins,
+        )
     input_refs = _input_refs(tuple(effective_inputs), pins=input_pins)
     try:
         raw_digest = canonical_digest(
@@ -569,6 +711,10 @@ def admit_operation(
             or artifact.conversation_id != run.conversation_id
             or artifact.project_id != run.project_id
             or artifact.status != "ready"
+            or (
+                run.graph_version == 6
+                and (artifact.mutability != "immutable" or artifact.sha256 == "0" * 64)
+            )
             or artifact.sha256 != item.sha256
             or artifact.size_bytes != item.size_bytes
             or artifact.media_type != item.media_type

@@ -265,6 +265,72 @@ def _execution_request(
     )
 
 
+def _unpinned_step_inputs(db, *, run, request: ExecutionRequest, pins) -> bool:
+    """True when the step this operation runs declares durable inputs the call never pinned.
+
+    A v6 python stage carries one pin per admitted input, but the request
+    naming none of them proves nothing about its step: the durable
+    :class:`TaskInputBinding` rows for the step this logical call is bound to
+    decide whether the step declared anything. Zero-input staging stays legal
+    exactly when the step declared nothing.
+    """
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.tasks.contracts import task_call_bindings_from_json
+    from src.openship.runs.tasks.models import TaskInputBinding
+    from src.openship.runs.tasks.v6_state import task_for_run
+
+    task = task_for_run(db, run.id)
+    if task is None or task.graph_version != 6:
+        return False
+    operation = (
+        db.query(ToolOperation)
+        .filter_by(id=getattr(request, "operation_id", None), run_id=run.id)
+        .populate_existing()
+        .first()
+    )
+    steps = []
+    if operation is not None:
+        try:
+            call_bindings = list(task_call_bindings_from_json(task.call_bindings_json))
+        except (TypeError, ValueError):
+            call_bindings = []
+        steps = [
+            item
+            for item in call_bindings
+            if item.logical_call_id == operation.logical_call_id
+            and item.plan_revision == task.current_revision
+        ]
+    if len(steps) != 1:
+        # The task never bound this call to a step, so no step's rows can be
+        # named to it: the call carries only the authority it claims, and a
+        # call that pinned nothing while the task's current plan revision
+        # declares durable input content reaches no pinned bytes at all.
+        if pins:
+            return False
+        return bool(
+            db.query(TaskInputBinding)
+            .filter_by(
+                task_id=task.id,
+                plan_revision=task.current_revision,
+                purpose="data",
+            )
+            .populate_existing()
+            .all()
+        )
+    rows = (
+        db.query(TaskInputBinding)
+        .filter_by(
+            task_id=task.id,
+            plan_revision=steps[0].plan_revision,
+            step_id=steps[0].step_id,
+            purpose="data",
+        )
+        .populate_existing()
+        .all()
+    )
+    return {str(row.id) for row in rows} != {str(pin.binding_id) for pin in pins}
+
+
 def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> PreparedFiles:
     """Read current bytes only for the live claim that owns this request."""
     from fastapi import HTTPException
@@ -302,7 +368,18 @@ def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> Prepare
         if not settings.planning_v2_enabled:
             raise ToolPublicationError("planning_v2_disabled")
         pins = tuple(getattr(request, "task_input_pins", ()))
-        if len(pins) != len(request.inputs) or not pins:
+        if len(pins) != len(request.inputs):
+            # A v6 python stage runs on the inputs its task step declared:
+            # admission resolved every admitted input to that step's durable
+            # TaskInputBinding row, so the stage must carry one pin per
+            # admitted input.
+            raise ToolPublicationError("task_input_authority_unavailable")
+        if _unpinned_step_inputs(db, run=run, request=request, pins=pins):
+            # The step this call is bound to has durable TaskInputBinding rows
+            # this request never pinned: a call that names its inputs only by
+            # name reaches no pinned content. Zero-input staging is legal only
+            # for a step that declared no inputs at all, which pins as the
+            # empty set.
             raise ToolPublicationError("task_input_authority_unavailable")
     else:
         pins = ()

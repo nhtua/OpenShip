@@ -429,8 +429,10 @@ def test_multiturn_tool_history_retains_all_entries_past_inbox_sequence_and_excl
         inbox2 = (
             db.query(ConversationInboxEntry)
             .filter_by(run_id=run2.id)
-            .one()
+            .order_by(ConversationInboxEntry.sequence.desc())
+            .first()
         )
+        assert inbox2 is not None
         execution = ExecutionConfigV6.model_validate_json(run2.execution_configuration)
         entry_count = db.query(SessionEntry).filter_by(session_id=session.id).count()
     assert session.input_frontier == inbox2.sequence

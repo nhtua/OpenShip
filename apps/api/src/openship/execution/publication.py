@@ -440,7 +440,7 @@ def mark_tool_dispatching(
             allowed_media = ("text/plain", "application/json")
             if operation.capability_id == "python_execute":
                 # General python execution may declare validated image outputs.
-                allowed_media = ("image/jpeg", "image/png", "application/json", "text/plain")
+                allowed_media = ("image/jpeg", "image/png", "application/json", "text/plain", "text/csv")
             if (
                 (not declared and operation.capability_id != "python_execute")
                 or len(declared) > 8

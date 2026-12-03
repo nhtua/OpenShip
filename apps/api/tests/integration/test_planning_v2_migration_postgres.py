@@ -144,9 +144,9 @@ HEAD_REVISION = "planning047"
 #: migration added ``planning048`` over this evidence's ``planning047``. Legs
 #: that walk the chain to ``head`` stamp here; legs pinned to the single
 #: ``planning047`` step keep ``HEAD_REVISION``.
-INSTALLED_HEAD_REVISION = "planning048"
-#: Revisions the installed tree holds (47 maintained plus this generation step).
-INSTALLED_REVISION_COUNT = 48
+INSTALLED_HEAD_REVISION = "planning049"
+#: Revisions the installed tree holds (47 maintained plus runtime-generation and single-run steps).
+INSTALLED_REVISION_COUNT = 49
 SEGMENT_START = "inbox038"
 #: The segment in order; each step is one alembic ``upgrade`` command.
 SEGMENT_STEPS = (
@@ -182,9 +182,11 @@ SCOPE_REFUSAL = "session scope is foreign or archived"
 #: index lands, every row survives and the stamp stays at ``planning046``.
 PREFLIGHT_REFUSAL = "planning047_duplicate_repair_exhausted_events"
 #: The revision delta at this unit: 46 BASE files plus the planning047 file
-#: this evidence added, plus Task 1's runtime-generation step.
+#: this evidence added, plus Task 1's runtime-generation step, plus this
+#: generation's one-run-per-conversation step.
 NEW_REVISION_FILE = "apps/api/alembic/versions/047_repair_exhausted_event_uniqueness.py"
 THIS_GENERATION_REVISION_FILE = "apps/api/alembic/versions/048_v6_native_runtime_generation.py"
+CONTINUITY_REVISION_FILE = "apps/api/alembic/versions/049_single_run_per_conversation.py"
 #: The narrow identity index ``planning047`` owns (key
 #: ``(conversation_id, run_id, type)``, predicate
 #: ``type = 'task.repair_exhausted' AND run_id IS NOT NULL``).
@@ -925,7 +927,7 @@ def test_planning047_index_is_narrow_on_sqlite(tmp_path):
     same pair is the only shape the index refuses.
     """
     url = f"sqlite:///{tmp_path / 'narrow.db'}"
-    built = _alembic(tmp_path, url, "upgrade", "head")
+    built = _alembic(tmp_path, url, "upgrade", HEAD_REVISION)
     assert built.returncode == 0, built.stderr
     with Session(create_engine(url)) as db:
         seeded = _seed_narrow_index_proof_rows(db)
@@ -1050,16 +1052,21 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
         for entry in alembic_root.rglob("*")
         if entry.is_file() and not entry.name.endswith(".pyc")
     }
-    # 19B-N3, era-updated for Task 1: the set proof is 46 BASE files PLUS the
-    # planning047 file plus this generation's planning048 file.
-    assert on_disk == set(base_paths) | {NEW_REVISION_FILE, THIS_GENERATION_REVISION_FILE}, (
-        f"revision-file set is not BASE plus exactly the two delta files: "
-        f"{sorted(on_disk ^ (set(base_paths) | {NEW_REVISION_FILE, THIS_GENERATION_REVISION_FILE}))}"
+    # 19B-N3, era-updated for the continuity step: the set proof is 46 BASE
+    # files PLUS the planning047 file plus the planning048 generation step
+    # plus this generation's planning049 file.
+    assert on_disk == set(base_paths) | {
+        NEW_REVISION_FILE,
+        THIS_GENERATION_REVISION_FILE,
+        CONTINUITY_REVISION_FILE,
+    }, (
+        f"revision-file set is not BASE plus exactly the three delta files: "
+        f"{sorted(on_disk ^ (set(base_paths) | {NEW_REVISION_FILE, THIS_GENERATION_REVISION_FILE, CONTINUITY_REVISION_FILE}))}"
     )
     base_version_files = [line for line in base_paths if "/versions/" in line]
     on_disk_version_files = [line for line in on_disk if "/versions/" in line]
     assert len(base_version_files) == 46, sorted(base_version_files)
-    assert len(on_disk_version_files) == 48, sorted(on_disk_version_files)
+    assert len(on_disk_version_files) == 49, sorted(on_disk_version_files)
     for path in base_paths:
         blob = _git_bytes("show", f"{BASE_COMMIT}:{path}")
         assert blob.returncode == 0, blob.stderr
@@ -1094,9 +1101,10 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
     assert tracked_names | added_names == {
         NEW_REVISION_FILE,
         THIS_GENERATION_REVISION_FILE,
+        CONTINUITY_REVISION_FILE,
     }, (
         f"the tracked delta plus staged-or-untracked additions under apps/api/alembic must "
-        f"be exactly the planning047 and planning048 revision files: got "
+        f"be exactly the planning047, planning048 and planning049 revision files: got "
         f"{sorted(tracked_names | added_names)}"
     )
 
@@ -1115,12 +1123,14 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
 def test_downgrade_with_v6_rows_refuses_on_postgres(pg_populated_lane):
     """``downgrade planning045`` from the head refuses and loses nothing.
 
-    Alembic runs the multi-revision walk ``planning047 -> planning046 ->
-    planning045`` inside ONE PostgreSQL transaction: ``planning046``'s coded
-    preflight refuses because task-owned v6 decisions and grants exist, and
-    the refusal rolls the walk back ATOMICALLY - the stamp never leaves the
-    head, the index stays in place, and no durable row is lost. (SQLite has
-    no such atomic multi-revision downgrade; its leg below lands 046 first.)
+    Alembic runs the multi-revision walk ``planning049 -> planning048 ->
+    planning047 -> planning046 -> planning045`` inside ONE PostgreSQL
+    transaction: ``planning046``'s coded preflight refuses because task-owned
+    v6 decisions and grants exist, and the refusal rolls the walk back ATOMICALLY
+    - the stamp never leaves the head, the index the head DROPS stays dropped
+    (a walk that had applied ``planning049``'s downgrade would have put it back),
+    and no durable row is lost. (SQLite has no such atomic multi-revision
+    downgrade; its leg below lands 046 first.)
     """
     bounded_lane, lane_url, work, engine = pg_populated_lane
     _seed_v6_population_on_pg(bounded_lane, lane_url, work, engine)
@@ -1129,8 +1139,9 @@ def test_downgrade_with_v6_rows_refuses_on_postgres(pg_populated_lane):
     assert refused.returncode != 0
     assert DOWNGRADE_REFUSAL in refused.stderr, refused.stderr
     assert _stamped(lane_url) == INSTALLED_HEAD_REVISION
-    assert EXHAUSTION_INDEX_NAME in _event_index_names(lane_url), (
-        "the refused walk rolled back whole: its index is still in place"
+    assert EXHAUSTION_INDEX_NAME not in _event_index_names(lane_url), (
+        "the refused walk rolled back whole: the head drops this index, so a "
+        "partial walk that had applied planning049's downgrade would put it back"
     )
     assert _row_counts(lane_url) == before
 

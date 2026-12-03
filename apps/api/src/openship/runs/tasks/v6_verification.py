@@ -529,6 +529,79 @@ def verify_step_v6(
         else None
     )
 
+    if not step.completion_criteria:
+        # A step with no reviewed checks is not automatically unverified: when
+        # its operation really ran to success and published every output the
+        # plan declared for it, that execution covers the step on its own.
+        # ``validate_outputs`` and the exit-0 gate already ran on the succeeded
+        # operation, so the only thing left to prove is that the declared
+        # outputs really landed in the evidence pool this verdict can cite.
+        attempts = _step_attempts(db, task_id, step_id)
+        latest = attempts[-1] if attempts else None
+        operation = (
+            _operation_row(db, latest.operation_id)
+            if latest is not None and latest.status == "succeeded"
+            else None
+        )
+        if latest is None or latest.status != "succeeded" or (
+            operation is not None and operation.status != "succeeded"
+        ):
+            status = "failed" if (latest is not None and latest.status == "failed") else "needs_input"
+            return VerificationReportV2(
+                task_id=task_id,
+                step_id=step_id,
+                plan_revision=plan.revision,
+                status=status,
+                outcomes=(),
+                evidence_refs=(),
+                explanation=(
+                    f"Step {step_id} declares no completion criteria and its latest attempt failed."
+                    if status == "failed"
+                    else f"Step {step_id} declares no completion criteria and has no succeeded operation covering it."
+                ),
+            )
+        if operation is None or step_id in skipped:
+            return VerificationReportV2(
+                task_id=task_id,
+                step_id=step_id,
+                plan_revision=plan.revision,
+                status="needs_input",
+                outcomes=(),
+                evidence_refs=(),
+                explanation=f"Step {step_id} declares no completion criteria and has no operation to verify against.",
+            )
+        try:
+            declared_ids = [UUID(str(item)) for item in json.loads(operation.output_artifact_ids or "")]
+        except (TypeError, ValueError):
+            declared_ids = None
+        if declared_ids is None or not all(ref in evidence_pool for ref in declared_ids):
+            return VerificationReportV2(
+                task_id=task_id,
+                step_id=step_id,
+                plan_revision=plan.revision,
+                status="needs_input",
+                outcomes=(),
+                evidence_refs=(),
+                explanation=f"Step {step_id} declares no completion criteria and its declared outputs are not all published.",
+            )
+        cited = tuple(dict.fromkeys(declared_ids)) if declared_ids else (operation.id,)
+        return VerificationReportV2(
+            task_id=task_id,
+            step_id=step_id,
+            plan_revision=plan.revision,
+            status="passed",
+            outcomes=(
+                CriterionOutcomeV2(
+                    criterion_id=f"{step_id}-execution"[:64],
+                    status="passed",
+                    explanation=f"Step {step_id} ran to success and published every output the plan declared.",
+                    evidence_refs=cited,
+                ),
+            ),
+            evidence_refs=cited,
+            explanation=f"Step {step_id} is covered: its operation ran to success and published every output the plan declared.",
+        )
+
     outcomes = []
     for criterion in step.completion_criteria:
         bindings = []

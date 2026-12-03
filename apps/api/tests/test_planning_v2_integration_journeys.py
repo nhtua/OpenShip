@@ -58,10 +58,14 @@ from src.openship.runs.tasks.models import (
     TaskRunBinding,
     TaskStepAttempt,
 )
-from src.openship.runs.tasks.state import read_progress
-from src.openship.runs.tasks.task_context import current_task_context
+from src.openship.runs.tasks.state import read_progress, save_plan
+from src.openship.runs.tasks.task_context import (
+    TaskExecutionContext,
+    current_task_context,
+)
 from src.openship.runs.tasks.v6_contracts import (
     EvidenceBinding,
+    ExecutionConfigV6,
     NumericValueCriterion,
     TaskPlanV2,
     TaskStepV2,
@@ -154,8 +158,10 @@ def test_one_thread_spans_two_runs_with_one_session_identity():
         )
         db.commit()
         assert run_2.session_id == session.id
-        assert run_2.id != run_1.id
-
+        assert run_2.id == run_1.id, (
+            "one extending run_id for the thread: the second leg grows the same "
+            "run row"
+        )
         entries = (
             db.query(SessionEntry)
             .filter_by(session_id=session.id)
@@ -402,7 +408,14 @@ async def test_admitted_prior_artifact_drives_a_task_step(monkeypatch, tmp_path)
         operation = after.get(ToolOperation, pinned.operation_id)
         refs = json.loads(operation.input_artifact_refs)
         assert operation.run_id == lane.run.id
-        assert len(refs) == 1
+        assert len(refs) == 1, (
+            "the admitted call pins exactly the one input its step binds: the "
+            "conversation-wide ready artifacts are visible to the extending run, "
+            "but the call's own pins stay the step's own binding"
+        )
+        assert {ref["artifact"]["id"] for ref in refs} == {str(artifact.id)}, (
+            "the pinned artifact IS the prior run's admitted artifact"
+        )
         assert refs[0]["pin"]["binding_id"] == str(binding.id)
 
     name_only = await ToolGateway(lane.context().session_factory).execute_tool(
@@ -753,8 +766,10 @@ def test_two_v6_tasks_share_context_not_authority(monkeypatch, tmp_path):
         )
         db.commit()
         assert str(run_b.session_id) == str(lane["session_id"])
-        assert run_b.id != run_a.id
-
+        assert run_b.id == run_a.id, (
+            "one extending run_id for the lane: the companion admission grows the "
+            "same run row"
+        )
         job_b = db.query(RunJob).filter_by(run_id=run_b.id).one()
         job_b.fence = 1
         job_b.owner_id = "companion-worker"
@@ -773,10 +788,24 @@ def test_two_v6_tasks_share_context_not_authority(monkeypatch, tmp_path):
         db.commit()
         assert owner_b.run_id == run_b.id
 
+        # The re-plan PRESERVES the steps the durable recovery history names:
+        # the lane's committed call binding references "analyze", and the
+        # maintained recovery door refuses any binding whose step left the
+        # current plan, so the companion carries the row's current steps
+        # forward and adds its own next to them.
+        lane_plan = TaskPlan.model_validate_json(
+            db.query(TaskPlanRecord)
+            .filter_by(
+                task_id=lane["task_id"],
+                revision=db.get(TaskRecord, lane["task_id"]).current_revision,
+            )
+            .one().plan_json
+        )
         plan_b = TaskPlan(
-            revision=1,
+            revision=2,
             intent="Summarize the thread so far.",
             steps=(
+                *lane_plan.steps,
                 TaskStep(
                     id="summarize",
                     intent="Summarize the thread so far.",
@@ -784,44 +813,40 @@ def test_two_v6_tasks_share_context_not_authority(monkeypatch, tmp_path):
                     completion_checks=("The summary exists.",),
                 ),
             ),
-            available_capabilities=(lane["python_ref"],),
+            available_capabilities=lane_plan.available_capabilities,
             status="validated",
         )
-        task_b = TaskRecord(
-            run_id=run_b.id,
-            project_id=lane["project_id"],
-            conversation_id=lane["conversation_id"],
-            initiator_id=lane["user_id"],
-            mode="auto",
-            graph_version=6,
-            current_revision=1,
-            status="planned",
-            digest=plan_b.digest,
-        )
-        db.add(task_b)
-        db.flush()
-        db.add(
-            TaskPlanRecord(
-                task_id=task_b.id,
+        # The companion's plan is the lane's ONE task row advancing: the
+        # maintained save door writes the next revision (expected_revision is the
+        # row's current one), it never writes a second TaskRecord row.
+        save_plan(
+            db,
+            claim_b,
+            plan_b,
+            expected_revision=1,
+            context=TaskExecutionContext.from_admitted(
                 run_id=run_b.id,
-                revision=1,
-                digest=plan_b.digest,
-                status="validated",
-                plan_json=plan_b.model_dump_json(),
-            )
-        )
-        db.add(
-            TaskRepairCycle(
-                task_id=task_b.id,
-                ordinal=1,
-                total_attempts=3,
-                grant_id=None,
-                status="active",
-            )
+                execution=ExecutionConfigV6.model_validate_json(
+                    run_b.execution_configuration
+                ),
+                task_id=lane["task_id"],
+                plan_revision=1,
+            ),
         )
         db.commit()
 
-        # Ledgers are disjoint: A's dispatch charged only A's task.
+        # ONE ledger under both admissions: A's dispatch charged the lane's task,
+        # and the companion admission charged that same row nothing of its own.
+        task_rows = db.query(TaskRecord).filter_by(
+            conversation_id=lane["conversation_id"]
+        ).all()
+        assert len(task_rows) == 1, (
+            "one evolving TaskRecord for the lane: the companion admission advanced "
+            "the lane's own row, it wrote no second one"
+        )
+        task_b = task_rows[0]
+        assert task_b.id == lane["task_id"]
+        assert task_b.current_revision == plan_b.revision
         settled_a = _v6_ledger(db, lane["task_id"], run_id=lane["run_id"])
         settled_b = _v6_ledger(db, task_b.id, run_id=run_b.id)
         assert _dispatch_consumed(settled_a["consumed"]) == {
@@ -829,16 +854,18 @@ def test_two_v6_tasks_share_context_not_authority(monkeypatch, tmp_path):
             "model_turns": 1,
             "tool_calls": 1,
         }
-        assert settled_b["rows"] == []
-        assert _dispatch_consumed(settled_b["consumed"]) == {}
+        assert settled_b["rows"] == settled_a["rows"], (
+            "the companion admission added no reservation to the shared ledger"
+        )
+        assert _dispatch_consumed(settled_b["consumed"]) == _dispatch_consumed(
+            settled_a["consumed"]
+        ), "the same ledger, charged only by A's dispatch"
         assert (
-            db.query(TaskStepAttempt).filter_by(run_id=run_b.id).count() == 0
-        ), "the companion did no work of its own yet"
-        assert db.get(TaskRecord, task_b.id).status != "completed"
-        assert db.get(TaskRecord, lane["task_id"]).status != "completed"
-        assert db.get(TaskRecord, task_b.id).id != db.get(
-            TaskRecord, lane["task_id"]
-        ).id
+            db.query(TaskStepAttempt).filter_by(run_id=run_b.id).count()
+            == db.query(TaskStepAttempt).filter_by(task_id=lane["task_id"]).count()
+        ), "the companion did no work of its own: only A's dispatch attempts exist"
+        assert task_b.status != "completed"
+        assert task_b.id == db.get(TaskRecord, lane["task_id"]).id
 
 
 def test_wrong_mean_never_marks_step_ineligible(monkeypatch, tmp_path):

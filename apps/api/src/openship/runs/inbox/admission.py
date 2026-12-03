@@ -117,12 +117,18 @@ def submit_message(
     ) != (mode, revision):
         raise _stale_agent_preference(mode, revision)
     frozen["agent_mode"], frozen["agent_mode_revision"] = mode, revision
+    # One conversation extends one v6 run, so a plain chat turn bills against
+    # the same task ceilings the turn's own run carries: the legacy per-loop
+    # three-attempt pin would charge a whole episode against three calls.
     resolver = (
         _resolve_task_selection
-        if settings.agentic_tasks_enabled and request.enable_tools
+        if settings.planning_v2_enabled
+        or (settings.agentic_tasks_enabled and request.enable_tools)
         else _resolve_selection
     )
-    selection = resolver(request.provider_profile_id, request.fallback_profile_ids)
+    selection = resolver(
+        request.provider_profile_id, request.fallback_profile_ids
+    )
     frozen["provider_profile_id"] = selection.primary.id
     frozen["fallback_profile_ids"] = [profile.id for profile in selection.fallbacks]
 

@@ -109,7 +109,7 @@ def failed_python_pg(tmp_path_factory):
             # stays where it is and the fresh lane reaches the same head.
             assert connection.execute(
                 text("SELECT version_num FROM public.alembic_version")
-            ).scalar_one() == "planning045"
+            ).scalar_one() == "planning049"
             assert connection.execute(
                 text("SELECT to_regclass(:qualified)::oid"),
                 {"qualified": f"{schema}.task_input_bindings"},
@@ -180,6 +180,7 @@ async def _pg_publish_failure(pg_session, monkeypatch, tmp_path):
     from src.openship.config import settings
     from src.openship.execution.gateway import ToolGateway
     from src.openship.providers.control import InvocationControl
+    from src.openship.runs.sessions.eligibility import RUNTIME_GENERATION
     from src.openship.runs.sessions.models import ConversationSession
     from src.openship.runs.tasks.contracts import TaskContext, TaskPlan
     from src.openship.runs.tasks.inputs import bind_task_input
@@ -303,6 +304,10 @@ async def _pg_publish_failure(pg_session, monkeypatch, tmp_path):
     )
     catalog = ProfileCatalog.model_validate({"schema_version": 1, "profiles": {}})
     lane.execution = ExecutionConfigV6(
+        # The contract requires the generation with no default: a pinned v6
+        # snapshot names the runtime generation it belongs to, exactly as
+        # ``runs/sessions/eligibility.py`` assigns it.
+        runtime_generation=RUNTIME_GENERATION,
         session_id=session.id,
         session_epoch=session.epoch,
         input_frontier=0,

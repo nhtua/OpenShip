@@ -457,11 +457,20 @@ def _decoded_step_ids(value: str | None) -> tuple[str, ...]:
     return tuple(str(item) for item in decoded) if isinstance(decoded, list) else ()
 
 
+def _plan_revision_of(payload: str | None) -> int | None:
+    """The plan revision an exhaustion moment names, or None when unreadable."""
+    try:
+        task = json.loads(payload or "").get("task") or {}
+        return int(task["plan_revision"])
+    except (TypeError, ValueError, AttributeError, KeyError):
+        return None
+
+
 def _emit_repair_exhausted(invocation, task_id: UUID) -> None:
     """Mint ONE public ``task.repair_exhausted`` moment in its own transaction.
 
     Exactly-once is the ledger's, not an in-memory flag: keyed by
-    ``(conversation, run)`` under the maintained conversation scope lock.
+    ``(run, plan revision)`` under the maintained conversation scope lock.
     """
     from ...events.schemas import TaskRepairExhaustedEvent
     from ...events.service import append_schema2_event
@@ -487,16 +496,20 @@ def _emit_repair_exhausted(invocation, task_id: UUID) -> None:
             user_id=invocation.claim.user_id,
             conversation_id=task.conversation_id,
         )
-        landed = (
-            db.query(Event)
+        # One native run extends across turns, so the exhaustion moment is
+        # keyed by (run, plan revision): a cycle exhausted under a later plan
+        # is a different moment the reader must still see.
+        landed = any(
+            _plan_revision_of(row[0]) == int(task.current_revision)
+            for row in db.query(Event.payload)
             .filter(
                 Event.conversation_id == task.conversation_id,
                 Event.type == "task.repair_exhausted",
                 Event.run_id == invocation.claim.run_id,
             )
-            .count()
+            .all()
         )
-        if landed == 0:
+        if not landed:
             summary = None
             if plan_row is not None:
                 plan_is_v6 = True

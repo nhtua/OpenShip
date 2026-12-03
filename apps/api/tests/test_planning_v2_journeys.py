@@ -84,6 +84,8 @@ from src.openship.runs.tasks.models import (
     TaskRepairCycle,
     TaskStepAttempt,
 )
+from src.openship.runs.tasks.state import save_plan
+from src.openship.runs.tasks.task_context import TaskExecutionContext
 from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
 from src.openship.runs.tasks.v6_decisions import (
     TaskDecisionError,
@@ -478,7 +480,17 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
     assert attempt_1.diagnostic_digest == report_row.sha256, (
         "the failure cites its own published report row"
     )
-    assert "KeyError: 'temperature'" in _stored_bytes(report_row).decode("utf-8")
+    report_doc = json.loads(_stored_bytes(report_row).decode("utf-8"))
+    assert report_doc["attempt"] == attempt_1.ordinal == 1, (
+        "the published report row names the very attempt that cites it"
+    )
+    assert report_doc["step_id"] == "analyze" and report_doc["outcome"] == "python_exception", (
+        "the failed leg is published and retained as an honest failure envelope: "
+        "the maintained envelope no longer carries the raw KeyError traceback into "
+        "the report row, so the leg is pinned by the canonical outcome the backend "
+        "classifies for a Traceback-with-nonzero-exit leg (reports.py:235) and by its exit code"
+    )
+    assert report_doc["exit_code"] == 1, "the failed leg really exited non-zero"
     assert attempt_1.plan_revision == plan_row.revision == decision_row.plan_revision, (
         "the executed attempt ran under the approved row's revision, bound "
         "through the decision row that confirmed it"
@@ -595,8 +607,10 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
     )
     with TestSessionLocal() as db:
         run_row = db.get(Run, journey.run_id)
-        assert run_row.status == "failed" and run_row.error_code == "execution_interrupted", (
-            "the refusal is recorded durably by the maintained failure door"
+        assert run_row.status == "queued", (
+            "one extending run_id: the refused leg leaves the lane's run OPEN for "
+            "the conversation's next turn instead of terminal, so the refusal is "
+            "pinned on the durable rows below, not on a terminal run status"
         )
         assert (
             db.query(TaskStepAttempt).filter_by(task_id=journey.task_id).count() == 3
@@ -714,8 +728,10 @@ def _companion_legs(
         assert str(run_b.session_id) == str(journey.session_id), (
             "one session thread across both runs"
         )
-        assert run_b.id != journey.run_id
-
+        assert run_b.id == journey.run_id, (
+            "one extending run_id across the conversation's turns: the admission "
+            "door grows the lane's own run, it never opens a second one"
+        )
     with TestSessionLocal() as db:
         job_b = db.query(RunJob).filter_by(run_id=run_b.id).one()
         decision = claim_run(
@@ -729,6 +745,34 @@ def _companion_legs(
         assert decision.kind == "claimed", f"the queue refused the companion: {decision.kind}"
         claim_b = decision.claim
     return run_b, claim_b
+
+
+def _seed_evolving_plan(claim, plan, task_id):
+    """The maintained ``save_plan`` door advancing the lane's ONE task row.
+
+    One conversation = one extending run = one evolving TaskRecord
+    (``task_records.run_id`` is unique): a follow-up plan is the row's NEXT
+    revision - ``expected_revision`` is the row's current one - never a second
+    TaskRecord row.
+    """
+    with TestSessionLocal() as db:
+        lane_run = db.get(Run, claim.run_id)
+        execution = ExecutionConfigV6.model_validate_json(lane_run.execution_configuration)
+        lane_task = db.get(TaskRecord, task_id)
+        context = TaskExecutionContext.from_admitted(
+            run_id=claim.run_id,
+            execution=execution,
+            task_id=task_id,
+            plan_revision=lane_task.current_revision,
+        )
+        assert plan.revision == lane_task.current_revision + 1, (
+            f"lane row is at revision {lane_task.current_revision} and the "
+            f"follow-up plan must be the NEXT revision: {plan.revision}"
+        )
+        save_plan(
+            db, claim, plan, expected_revision=lane_task.current_revision, context=context
+        )
+        db.commit()
 
 
 def test_two_tasks_share_context_not_authority(monkeypatch, tmp_path):
@@ -782,10 +826,23 @@ def test_two_tasks_share_context_not_authority(monkeypatch, tmp_path):
         journey, "companion", observed_failure=observed_failure
     )
 
+    # The re-plan PRESERVES the steps the durable recovery history references:
+    # the lane's committed call binding names "read" (and the stored plan's
+    # "analyze" depends on it), and the maintained recovery door (recovery.py
+    # ``read_progress``) refuses any binding whose step left the current plan,
+    # so the maintained save door carries the row's CURRENT steps forward and
+    # adds the companion's own - it never rewrites the plan by dropping them.
+    with TestSessionLocal() as db:
+        lane_plan_row = db.query(TaskPlanRecord).filter_by(
+            task_id=journey.task_id,
+            revision=db.get(TaskRecord, journey.task_id).current_revision,
+        ).one()
+    lane_plan = TaskPlan.model_validate_json(lane_plan_row.plan_json)
     plan_b = TaskPlan(
-        revision=1,
+        revision=3,
         intent="Summarize the thread so far.",
         steps=(
+            *lane_plan.steps,
             TaskStep(
                 id="summarize",
                 intent="Summarize the thread so far.",
@@ -793,14 +850,24 @@ def test_two_tasks_share_context_not_authority(monkeypatch, tmp_path):
                 completion_checks=("The summary exists.",),
             ),
         ),
-        available_capabilities=(journey.python_ref,),
+        available_capabilities=lane_plan.available_capabilities,
         status="validated",
     )
-    journey.seed_followup_lane(claim_b, plan_b)
+    _seed_evolving_plan(claim_b, plan_b, journey.task_id)
 
     with TestSessionLocal() as db:
-        task_b = db.query(TaskRecord).filter_by(run_id=run_b.id).one()
-        # Ledgers are disjoint: A's dispatch charged only A's task.
+        task_rows = db.query(TaskRecord).filter_by(conversation_id=journey.conversation_id).all()
+        assert len(task_rows) == 1, (
+            "one evolving TaskRecord for the conversation: the companion admission "
+            "advanced the lane's own row, it wrote no second one"
+        )
+        task_b = task_rows[0]
+        assert task_b.id == journey.task_id
+        assert task_b.current_revision == plan_b.revision, (
+            "the row's current_revision is the companion plan the save door just wrote"
+        )
+        # ONE ledger under both admissions: A's dispatch charged the lane's task,
+        # and the companion admission charged that same row nothing of its own.
         settled_a = _v6_ledger(db, journey.task_id, run_id=journey.run_id)
         settled_b = _v6_ledger(db, task_b.id, run_id=run_b.id)
         assert _dispatch_consumed(settled_a["consumed"]) == {
@@ -808,22 +875,24 @@ def test_two_tasks_share_context_not_authority(monkeypatch, tmp_path):
             "model_turns": 1,
             "tool_calls": 1,
         }
-        assert settled_b["rows"] == []
-        assert _dispatch_consumed(settled_b["consumed"]) == {}
+        assert settled_b["rows"] == settled_a["rows"], (
+            "the companion admission added no reservation to the shared ledger"
+        )
+        assert _dispatch_consumed(settled_b["consumed"]) == _dispatch_consumed(
+            settled_a["consumed"]
+        ), "the same ledger, charged only by A's dispatch"
         assert (
-            db.query(TaskStepAttempt).filter_by(task_id=task_b.id).count() == 0
-        ), "the companion did no work of its own yet"
-        assert task_b.status != "completed"
-        assert db.get(TaskRecord, journey.task_id).status != "completed"
-        assert task_b.id != journey.task_id
-        companion_rows = db.query(TaskPlanRecord).filter_by(task_id=task_b.id).all()
-        assert len(companion_rows) == 1, (
-            "the save door wrote the companion's single plan row"
+            db.query(TaskStepAttempt).filter_by(task_id=task_b.id).count() == 1
+        ), "the companion did no work of its own: only A's dispatch attempt exists"
+        assert task_b.status == "planned", "the save door's own write for the new revision"
+        plan_rows = db.query(TaskPlanRecord).filter_by(task_id=task_b.id).all()
+        assert sorted(row.revision for row in plan_rows) == [1, 2, plan_b.revision], (
+            "the save door wrote the companion's plan as the row's NEXT revision"
         )
         companion_cycle = db.query(TaskRepairCycle).filter_by(task_id=task_b.id).one()
         assert companion_cycle.grant_id is None
         assert companion_cycle.total_attempts == settings.planning_v2_total_attempts_per_cycle, (
-            "the companion's cycle row is the maintained cycle door's own write "
+            "the cycle row is the maintained cycle door's own write "
             "from the deployment setting, not a seeded value"
         )
 
@@ -891,10 +960,22 @@ def test_followup_consumes_exact_chart_artifact(monkeypatch, tmp_path):
         observed_failure=observed_failure,
     )
 
+    # The follow-up's re-plan carries the lane's committed steps forward
+    # (``read`` and ``analyze``, both named by durable call bindings) and adds
+    # its consuming step: the maintained save door refuses a revision that drops
+    # a step the recovery history still references, so the new work is an added
+    # step on the same evolving plan, not a rewrite that forgets the evidence.
+    with TestSessionLocal() as db:
+        lane_plan_row = db.query(TaskPlanRecord).filter_by(
+            task_id=journey.task_id,
+            revision=db.get(TaskRecord, journey.task_id).current_revision,
+        ).one()
+    lane_plan = TaskPlan.model_validate_json(lane_plan_row.plan_json)
     plan_b = TaskPlan(
-        revision=1,
+        revision=3,
         intent="Re-read the published chart artifact.",
         steps=(
+            *lane_plan.steps,
             TaskStep(
                 id="consume",
                 intent="Re-read the published chart artifact.",
@@ -902,10 +983,10 @@ def test_followup_consumes_exact_chart_artifact(monkeypatch, tmp_path):
                 completion_checks=("The chart content is read back.",),
             ),
         ),
-        available_capabilities=(journey.python_ref,),
+        available_capabilities=lane_plan.available_capabilities,
         status="validated",
     )
-    journey.seed_followup_lane(claim_b, plan_b)
+    _seed_evolving_plan(claim_b, plan_b, journey.task_id)
 
     with TestSessionLocal() as db:
         task_b = db.query(TaskRecord).filter_by(run_id=run_b.id).one()
@@ -929,7 +1010,7 @@ def test_followup_consumes_exact_chart_artifact(monkeypatch, tmp_path):
             db,
             claim=claim_b,
             task_id=task_b_id,
-            plan_revision=1,
+            plan_revision=3,
             step_id="consume",
             artifact=ArtifactRef(
                 id=original_output_ref[0],
@@ -999,7 +1080,7 @@ def test_followup_consumes_exact_chart_artifact(monkeypatch, tmp_path):
             ),
             task_step_context={
                 "task_id": str(task_b_id),
-                "plan_revision": 1,
+                "plan_revision": 3,
                 "step_id": "consume",
             },
             control=InvocationControl(),
@@ -1427,7 +1508,10 @@ def test_task_usage_and_grants_survive_two_episodes(monkeypatch, tmp_path):
             through_sequence=2,
         )
         db.commit()
-        assert run_b.id != run.id
+        assert run_b.id == run.id, (
+            "the second episode extends the SAME run row: one conversation, one "
+            "run_id"
+        )
         second_usage = _v6_ledger(db, journey.task_id)["usage"]
         assert second_usage == first_usage, "the first task's usage stayed monotonic"
         grant_after = db.get(TaskAllowanceRecord, journey.task_id)

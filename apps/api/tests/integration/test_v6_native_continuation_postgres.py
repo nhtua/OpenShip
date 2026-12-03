@@ -534,8 +534,8 @@ def test_native_child_kill_replays_the_claimed_successor_once(
             db.query(Run)
             .filter_by(conversation_id=uuid.UUID(conversation_id))
             .count()
-            == 2
-        ), "the lost ACK admitted a second successor run"
+            == 1
+        ), "the lost ACK resumed on the same extending run"
         assert (
             db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 0
         ), "a plan confirmation mints no grant: the successor carries the intent"

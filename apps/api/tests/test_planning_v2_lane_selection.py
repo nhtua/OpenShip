@@ -2048,7 +2048,7 @@ def test_application_migration_and_saver_share_owned_test_schema(two_pg_scopes):
             assert "public" not in observed
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "planning047"  # current head: 47 revisions applied
+                == "planning049"  # current head: 49 revisions applied
             )
         # Actual schema introspection: the engine's search path is the owned
         # schema alone, so these names exist in THAT schema.

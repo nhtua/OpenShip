@@ -53,9 +53,26 @@ from src.openship.runs.tasks.v6_contracts import (
 )
 from src.openship.runs.tasks.v6_verification import VerificationError, verify_step_v6
 from src.openship.sandboxes.profile_schema import catalog_digest
-from src.openship.sandboxes.profiles import runtime_catalog
+from src.openship.sandboxes.profiles import reset_runtime_catalog, runtime_catalog
 from src.openship.workspace.models import Project
 from tests.conftest import TestSessionLocal
+
+
+@pytest.fixture(autouse=True)
+def _unmounted_sandbox_profiles():
+    """Declare the profile state this v6 lane depends on.
+
+    ``_snapshot`` builds ``execution.profile_catalog = runtime_catalog()`` and
+    the v6 execution path keeps the profile-free python fallback only while the
+    sandbox catalog is unmounted. ``_runtime_catalog`` is a module-level global
+    that shared lane helpers (e.g. ``_task_lane`` in test_task_profile_selection)
+    mutate via ``install_runtime_catalog``; their teardown reset does not run for
+    tests defined in other modules, so a prior lane can leave it mounted and make
+    the authorization gate refuse ``python_execute``. Reset it before each v6
+    test so the lane is order-independent. This restores the precondition the
+    gate already assumes; it does not weaken the gate.
+    """
+    reset_runtime_catalog()
 
 WAGES_CSV = (
     b"city,wage\n"

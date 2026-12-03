@@ -6,7 +6,10 @@ import json
 from types import SimpleNamespace
 from uuid import UUID
 
+from sqlalchemy import and_, or_
+
 from ...artifacts.maintenance import configured_store
+from ...artifacts.models import Artifact
 from ...execution.models import ToolOperation
 from ...providers.contracts import ChatMessage, ModelRequest
 from ...providers.errors import ProviderError
@@ -31,6 +34,7 @@ from ..tasks.routing import has_open_uncertainty, select_action
 from ..tasks.state import TaskLimits, read_progress
 from ..tasks.task_context import TaskExecutionContext
 from ..tasks.v6_contracts import TaskPlanV2
+from ..tasks.v6_state import task_for_run
 from .execution import _allowance_refusal
 from .repair import (
     build_conversation_state,
@@ -53,6 +57,7 @@ _ACTION_ALIASES = {
     "needs_input": "needs_input",
     "wait": "needs_input",
     "stop": "stop",
+    "synthesize_answer": "synthesize_answer",
 }
 
 
@@ -82,6 +87,26 @@ def _wait_cursor(
     }
 
 
+def _stage_messages(
+    *,
+    system_prompt: str,
+    history: tuple[ChatMessage, ...],
+    user_prompt: str,
+) -> tuple[ChatMessage, ...]:
+    """Keep system first, then full conversation/tool transcript, then stage prompt."""
+
+    system_parts = [system_prompt]
+    for msg in history:
+        if msg.role == "system" and msg.content.strip():
+            system_parts.append(msg.content)
+    non_system = tuple(msg for msg in history if msg.role != "system")
+    return (
+        ChatMessage(role="system", content="\n\n".join(system_parts)),
+        *non_system,
+        ChatMessage(role="user", content=user_prompt),
+    )
+
+
 def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
     """Build post-step reasoning (`assess_next`) and synthesis (`synthesize_answer`) nodes."""
 
@@ -108,7 +133,10 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
             )
             projection = resolve_inspected_projection(db, stage_context.catalog)
 
-        inspected = read_projected_bytes(projection)
+        inspected = read_projected_bytes(
+            projection,
+            model_max_context_bytes=runtime.model_config.limits.max_context_bytes,
+        )
         stamped = stage_context.catalog.stamp_inspection(frozenset(inspected))
         input_key = StageKey(
             session_id=runtime.execution.session_id,
@@ -141,24 +169,21 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
         citations = render_stage_prompt(
             stamped, purpose=purpose_detail, excerpts=inspected
         ).prompt
-        messages: list[ChatMessage] = [
-            ChatMessage(
-                role="system",
-                content=(
+        messages: list[ChatMessage] = list(
+            _stage_messages(
+                system_prompt=(
                     "Assess the latest verified or unverified step outcome using only "
                     "committed evidence and choose the next valid action."
                 ),
-            ),
-            ChatMessage(
-                role="user",
-                content=(
+                history=stage_context.request.messages,
+                user_prompt=(
                     f"Stage: assess next step outcome.\n{context_summary}\n{citations}\n"
                     "Respond with JSON naming `action` (`repair`, `revise`, `finish`, "
-                    "`continue`, `needs_input`, or `stop`), `reason`, and optional "
+                    "`continue`, `needs_input`, `synthesize_answer`, or `stop`), `reason`, and optional "
                     "`evidence_tokens`."
                 ),
-            ),
-        ]
+            )
+        )
         assess_scope = f"assess:{step_id}" if step_id else "assess"
 
         def admit(_request) -> None:
@@ -193,7 +218,7 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
                     "invalid_response",
                     safe_message=(
                         "`assess_next` response must choose one of: repair, revise, "
-                        "finish, continue, needs_input, stop"
+                        "finish, continue, needs_input, synthesize_answer, stop"
                     ),
                 )
             validate_optional_citations(stamped, generated.text)
@@ -290,7 +315,10 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
         store = getattr(runtime, "artifact_store", None) or configured_store()
         report = decode_report_from_artifact(snap.diag_artifact, store)
         is_uncertain = (
-            has_open_uncertainty(progress)
+            has_open_uncertainty(
+                progress,
+                planned_step_ids=frozenset(step.id for step in plan.steps),
+            )
             or sandbox_uncertain
             or (snap.op_status == "uncertain")
             or (snap.attempt_status == "uncertain")
@@ -462,11 +490,11 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
                 "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
             }
 
-        # 3. Verified step -> contractual exploratory check (never capability name)
+        # 3. Verified step -> anytime reasoning over the committed outcome.
         step_obj = next((step for step in plan.steps if step.id == step_id), None)
         step_has_output_artifacts = bool(snap.op_output_artifact_ids)
-        exploratory = bool(step_obj and step_obj.intent) or (
-            not step_has_output_artifacts and not remaining_eligible
+        exploratory = bool(step_obj and step_obj.intent) or not step_has_output_artifacts or bool(
+            step_obj is not None and not step_obj.completion_criteria
         )
         if exploratory and budget_dim is None:
             action, reason = _run_assess_next_stage(
@@ -491,7 +519,56 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
                     },
                     "cursor": {"stage": "draft_plan", "run_id": str(runtime.run_id)},
                 }
-            if action == "finish" and all_verified:
+            if action == "repair":
+                same_step_count = sum(
+                    1 for a in progress.attempts if a.step_id == step_id
+                )
+                if same_step_count >= 1 + TaskLimits().max_repairs_per_step:
+                    _emit_repair_exhausted(runtime, task_id)
+                    return {
+                        "task_cursor": {**cursor, "stopped": "repair_exhausted"},
+                        "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+                    }
+                # The assessment does not trust this verdict: drop it durably so
+                # the repair re-executes the step, never a stale "verified" hit.
+                # Dropping the last verdict also re-opens the task: a task the
+                # ledger calls "completed" refuses step inputs, and the repair
+                # cycle is about to claim one, so the status has to say the
+                # plan is no longer fully verified.
+                with runtime.session_factory() as db:
+                    task_row = task_for_run(db, runtime.run_id)
+                    if task_row is not None:
+                        try:
+                            durable = json.loads(task_row.verified_steps_json or "[]")
+                        except ValueError:
+                            durable = []
+                        durable = durable if isinstance(durable, list) else []
+                        kept = [
+                            item
+                            for item in durable
+                            if isinstance(item, str) and item != step_id
+                        ]
+                        if len(kept) != len(durable):
+                            task_row.verified_steps_json = json.dumps(kept)
+                            if task_row.status == "completed":
+                                task_row.status = "verification_pending"
+                    db.commit()
+                return {
+                    "task_cursor": {
+                        **cursor,
+                        "verified": [item for item in verified if item != step_id],
+                        "repair_step_id": step_id,
+                        "repair_diagnosis": reason
+                        or f"Verified output for {step_id} did not hold up.",
+                    },
+                    "cursor": {"stage": "prepare_repair", "run_id": str(runtime.run_id)},
+                }
+            if action == "continue" and remaining_eligible:
+                return {
+                    "task_cursor": {**cursor},
+                    "cursor": {"stage": "task_step", "run_id": str(runtime.run_id)},
+                }
+            if action == "synthesize_answer" or (action == "finish" and all_verified):
                 return {
                     "task_cursor": {**cursor, "stage": "synthesize_answer"},
                     "cursor": {"stage": "synthesize_answer", "run_id": str(runtime.run_id)},
@@ -558,12 +635,29 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
         model_ref = runtime.model_config.primary
         model_binding = f"{model_ref.id}:{model_ref.profile_revision}"
         conv_state = build_conversation_state(runtime, state)
+        conversation_id = conv_state.conversation_id
         with runtime.session_factory() as db:
             has_tool_outputs = (
-                db.query(ToolOperation)
-                .filter(ToolOperation.run_id == runtime.run_id)
-                .count()
-                > 0
+                db.query(ToolOperation.id)
+                .filter(
+                    or_(
+                        ToolOperation.run_id == runtime.run_id,
+                        and_(
+                            ToolOperation.conversation_id == conversation_id,
+                            ToolOperation.status == "succeeded",
+                        ),
+                    )
+                )
+                .first()
+                is not None
+                or db.query(Artifact.id)
+                .filter(
+                    Artifact.conversation_id == conversation_id,
+                    Artifact.status == "ready",
+                    Artifact.sha256 != ("0" * 64),
+                )
+                .first()
+                is not None
             )
             if not has_tool_outputs:
                 return {
@@ -587,7 +681,10 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
             )
             projection = resolve_inspected_projection(db, stage_context.catalog)
 
-        inspected = read_projected_bytes(projection)
+        inspected = read_projected_bytes(
+            projection,
+            model_max_context_bytes=runtime.model_config.limits.max_context_bytes,
+        )
         stamped = stage_context.catalog.stamp_inspection(frozenset(inspected))
         input_key = StageKey(
             session_id=runtime.execution.session_id,
@@ -625,20 +722,15 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
 
         def build_request() -> ModelRequest:
             return ModelRequest(
-                messages=(
-                    ChatMessage(
-                        role="system",
-                        content=(
-                            "Synthesize the final verified answer strictly from the committed "
-                            "evidence and verified step outputs."
-                        ),
+                messages=_stage_messages(
+                    system_prompt=(
+                        "Synthesize the final verified answer strictly from the committed "
+                        "evidence and verified step outputs."
                     ),
-                    ChatMessage(
-                        role="user",
-                        content=(
-                            f"Stage: synthesize final verified answer for goal: {plan.goal}\n"
-                            f"Verified steps: {verified_text}\n{citations}"
-                        ),
+                    history=stage_context.request.messages,
+                    user_prompt=(
+                        f"Stage: synthesize final verified answer for goal: {plan.goal}\n"
+                        f"Verified steps: {verified_text}\n{citations}"
                     ),
                 ),
                 tools=(),

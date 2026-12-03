@@ -40,6 +40,15 @@
 
 ## Status and execution order
 
+**2026-12-01 deliverable scope handoff:** Active execution for v6 conversation
+continuity is narrowed to 1 conversation = 1 extending `run_id`, anytime
+reasoning/planning, full run-scoped context, and all 4 sandbox profiles in
+[2026-12-01-v6-deliverable-continuity-plan.md](2026-12-01-v6-deliverable-continuity-plan.md)
+(spec: [2026-12-01-v6-deliverable-continuity-scope-design.md](../specs/2026-12-01-v6-deliverable-continuity-scope-design.md)).
+Deferred hardening, multi-run grant accounting, legacy deletion, and live
+qualification items are tracked in
+[2026-12-01-v6-post-mvp-hardening-backlog.md](2026-12-01-v6-post-mvp-hardening-backlog.md).
+
 **Implementation in progress:** the allowance foundation and planning044 compatibility migration exist, but Task 12 remains open pending safe production active-time accounting and dispatch/usage integration. The v6 feature gate remains disabled; no production/service qualification or live acceptance is claimed.
 
 **2026-11-17 evidence-chain sub-plan:** Tasks 9–11 landed reviewed foundations but none has

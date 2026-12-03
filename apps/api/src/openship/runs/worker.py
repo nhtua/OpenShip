@@ -521,6 +521,7 @@ class Worker:
                             conversation_id=run.conversation_id,
                             run_id=run.id,
                             response=response,
+                            input_frontier=execution.input_frontier,
                         )
                         db.commit()
                         return entry
@@ -1456,15 +1457,17 @@ class Worker:
             # Auto-titling belongs to the run's own first primary message; a v6
             # successor or resumed run has none, so it never re-titles.
             is_first = False
-            user_msg = (
-                job.query(Message)
-                .filter(
-                    Message.run_id == run_id,
-                    Message.role == "user",
-                    Message.message_kind == "primary",
+            user_msg = None
+            if run.graph_version != 6:
+                user_msg = (
+                    job.query(Message)
+                    .filter(
+                        Message.run_id == run_id,
+                        Message.role == "user",
+                        Message.message_kind == "primary",
+                    )
+                    .first()
                 )
-                .first()
-            )
             if not user_msg and not (
                 run.graph_version == 6
                 and run.status in {"queued", "running", "waiting_plan", "waiting_input", "waiting_config"}
@@ -1761,6 +1764,7 @@ class Worker:
             try:
                 if run.graph_version == 6:
                     from ..providers.contracts import ChatMessage
+                    from .inbox.models import ConversationInboxEntry
                     from .sessions.history import read_session_delta
                     from .sessions.models import ConversationSession, SessionEntry
                     from .sessions.state import ConversationEntry, EntryProvenance
@@ -1768,12 +1772,41 @@ class Worker:
                     session = job.get(ConversationSession, run.session_id)
                     if session is None or session.owner_run_id != run.id or session.owner_fence != fence:
                         raise ProviderError("lease_lost")
-                    if user_msg is not None:
+                    v6_user_msg = None
+                    if agent_execution is not None and agent_execution.input_frontier:
+                        frontier_inbox = (
+                            job.query(ConversationInboxEntry)
+                            .filter(
+                                ConversationInboxEntry.conversation_id == conv.id,
+                                ConversationInboxEntry.sequence == agent_execution.input_frontier,
+                            )
+                            .one_or_none()
+                        )
+                        if frontier_inbox is not None:
+                            v6_user_msg = job.get(Message, frontier_inbox.message_id)
+                    if v6_user_msg is None:
+                        latest_input = (
+                            job.query(SessionEntry)
+                            .filter(
+                                SessionEntry.session_id == session.id,
+                                SessionEntry.stable_id.like("input:%"),
+                            )
+                            .order_by(SessionEntry.sequence.desc())
+                            .first()
+                        )
+                        if latest_input is not None and latest_input.reference_id:
+                            v6_user_msg = job.get(
+                                Message,
+                                latest_input.reference_id
+                                if isinstance(latest_input.reference_id, uuid.UUID)
+                                else uuid.UUID(latest_input.reference_id),
+                            )
+                    if v6_user_msg is not None:
                         current = (
                             job.query(SessionEntry)
                             .filter(
                                 SessionEntry.session_id == session.id,
-                                SessionEntry.stable_id == f"input:{user_msg.id}",
+                                SessionEntry.stable_id == f"input:{v6_user_msg.id}",
                             )
                             .one_or_none()
                         )
@@ -1812,9 +1845,9 @@ class Worker:
                             id=current.id,
                             sequence=current.sequence,
                             provenance=EntryProvenance(
-                                kind="message", record_id=user_msg.id, run_id=run.id
+                                kind="message", record_id=v6_user_msg.id, run_id=run.id
                             ),
-                            message=ChatMessage(role="user", content=user_msg.content),
+                            message=ChatMessage(role="user", content=v6_user_msg.content),
                         )
                     else:
                         # A v6 successor or resumed waiting run has no fresh
@@ -1848,25 +1881,37 @@ class Worker:
 
                             from .tasks.models import TaskDecisionRecord
 
+                            interrupts = tuple(
+                                interrupt
+                                for task in saved.tasks
+                                for interrupt in task.interrupts
+                            )
+                            # The parked interrupt names the wait it parked, so
+                            # resume THAT request: one run waits several times
+                            # across an episode, and the oldest committed
+                            # decision is not the wait this re-entry answers.
+                            parked = tuple(
+                                uuid.UUID(str(payload["request_id"]))
+                                for item in interrupts
+                                for payload in (
+                                    item.value if hasattr(item, "value") else item,
+                                )
+                                if isinstance(payload, dict) and payload.get("request_id")
+                            )
                             committed = (
                                 job.query(TaskDecisionRecord)
                                 .filter(TaskDecisionRecord.schema_version == 2)
+                                .filter(TaskDecisionRecord.request_id.in_(parked))
                                 .filter(
                                     (TaskDecisionRecord.resuming_run_id == run.id)
                                     | (TaskDecisionRecord.run_id == run.id)
                                 )
                                 .filter(TaskDecisionRecord.state != "open")
-                                .order_by(TaskDecisionRecord.created_at)
                                 .first()
-                            )
+                            ) if parked else None
                             if committed is None:
                                 # Nothing resolved yet: leave the interrupt parked
                                 # so the wait request is delivered, not resumed.
-                                interrupts = tuple(
-                                    interrupt
-                                    for task in saved.tasks
-                                    for interrupt in task.interrupts
-                                )
                                 graph_state = {
                                     **(saved.values or {}),
                                     "__interrupt__": interrupts,
@@ -1986,7 +2031,8 @@ class Worker:
                     existing_identity = None
                     existing_message = None
                     deterministic_identity = uuid.uuid5(
-                        run.session_id, f"run:{run.id}:final-response"
+                        run.session_id,
+                        f"run:{run.id}:frontier:{agent_execution.input_frontier}:final-response",
                     )
                     existing_message = job.get(Message, deterministic_identity)
                     if existing_message is not None:

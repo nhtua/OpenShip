@@ -266,15 +266,6 @@ class Event(Base):
             "conversation_id", "sequence", name="uq_events_conversation_sequence"
         ),
         Index("ix_events_conversation_id_sequence", "conversation_id", "sequence"),
-        Index(
-            "uq_events_repair_exhausted_run",
-            "conversation_id",
-            "run_id",
-            "type",
-            unique=True,
-            postgresql_where=text("type = 'task.repair_exhausted' AND run_id IS NOT NULL"),
-            sqlite_where=text("type = 'task.repair_exhausted' AND run_id IS NOT NULL"),
-        ),
     )
 
 

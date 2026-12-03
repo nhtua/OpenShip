@@ -19,6 +19,10 @@ from pydantic import ValidationError
 
 from ...providers.contracts import ChatMessage, ModelRequest
 from ...providers.errors import ProviderError
+from ...sandboxes.profiles import (
+    MANAGED_PROFILE_IDS,
+    eligible_profiles,
+)
 from ..sessions.context import build_session_context, build_stage_context
 from ..sessions.eligibility import STATE_VERSION
 from ..sessions.evidence import (
@@ -105,6 +109,23 @@ def _plan_refusal_code(error: Exception) -> str:
     return "plan_invalid"
 
 
+def _sandbox_profile_lines(execution) -> tuple[str, ...]:
+    """The managed sandbox profiles this run may offer, with their metadata."""
+    catalog = execution.profile_catalog
+    eligible = eligible_profiles(catalog, MANAGED_PROFILE_IDS)
+    if not eligible:
+        return ()
+    lines = ["Available sandbox profiles:"]
+    for profile_id in eligible:
+        meta = catalog.profiles[profile_id].metadata
+        lines.append(
+            f"- {profile_id} ({meta.label}): use for "
+            f"{', '.join(meta.use_for) or 'general'}; limitations: "
+            f"{', '.join(meta.limitations) or 'none'}"
+        )
+    return tuple(lines)
+
+
 def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
     """The one question the planning stage asks, in the conversation shape."""
     capabilities = ", ".join(sorted(ref.id for ref in runtime.execution.allowed_capabilities))
@@ -119,7 +140,8 @@ def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
             ),
             (
                 "Its only top-level key is plan, whose value names goal, summary, "
-                "constraints and steps. Each step names id, title, optional intent, capability (one of "
+                "constraints and steps. Each step names id, title, optional intent, "
+                "optional profile_id (one of the available sandbox profiles), capability (one of "
                 f"{capabilities}), input_names (names of the admitted artifacts above), "
                 "output_aliases and reviewed_checks."
             ),
@@ -129,6 +151,7 @@ def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
                 "bound via output_alias, evidence_ref/evidence_refs, or CSV inputs; "
                 "it never names a literal numeric target."
             ),
+            *_sandbox_profile_lines(runtime.execution),
         )
     )
 
@@ -361,7 +384,24 @@ def build_nodes(
         return {
             "task_id": payload["task_id"],
             "plan": payload["plan"],
-            "cursor": {"stage": "publish_plan", "run_id": str(runtime.run_id)},
+            "cursor": {
+                "stage": "publish_plan",
+                "run_id": str(runtime.run_id),
+                # Forwarded so publish_plan knows whether this revision came
+                # from a fresh user turn (anytime replanning) or from a mid-turn
+                # revise, which still owes the previous plan's step set. Only
+                # interpretation says so: it stamps ``new_turn_plan`` beside the
+                # receipt it commits. A cursor that merely carries a
+                # ``stage_input_ref`` does not claim a fresh turn - an extending
+                # run keeps one run_id whose plan revisions evolve 1..n, and the
+                # stage replays that stale ref only as an admission pointer
+                # (draft_plan builds a fresh StageContext for it), so the
+                # revision still owes the previous plan's step set and has to be
+                # classified.
+                "new_turn_plan": bool(
+                    (state.get("cursor") or {}).get("new_turn_plan")
+                ),
+            },
         }
 
     def publish_plan(state: dict) -> dict:
@@ -414,10 +454,15 @@ def build_nodes(
                 context=context,
             )
             db.commit()
+        new_turn_plan = bool((state.get("cursor") or {}).get("new_turn_plan"))
         revision_class = (
-            classify_revision(previous_plan, plan)
-            if previous_plan is not None
-            else None
+            None
+            if new_turn_plan
+            else (
+                classify_revision(previous_plan, plan)
+                if previous_plan is not None
+                else None
+            )
         )
         mode = runtime.execution.task_context.mode
         requires_gate = (

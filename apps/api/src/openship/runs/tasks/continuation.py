@@ -65,7 +65,7 @@ from ...events.schemas import (
 )
 from ...events.service import append_schema2_event
 from ...workspace.models import Project
-from ..models import Event, Outbox, Run
+from ..models import Event, Outbox, Run, RunJob
 from ..sessions.eligibility import RUNTIME_GENERATION, STATE_VERSION
 from ..sessions.models import ConversationSession, SessionCheckpointReceipt
 from ..sessions.ownership import SessionOwner
@@ -145,18 +145,15 @@ def admit_task_successor(
             "successor_unbound",
             "the decision's terminal origin run is no longer recorded",
         )
-    if successor.id == origin.id:
-        raise TaskDecisionError(
-            "successor_unbound",
-            "the recorded successor must be distinct from the terminal origin",
-        )
     if successor.status != "queued":
         raise TaskDecisionError(
             "successor_started",
             f"the recorded successor already reads {successor.status}",
         )
     binding = db.query(TaskRunBinding).filter_by(run_id=successor.id).one_or_none()
-    if binding is None or binding.task_id != task_id:
+    if (binding is None and successor.id != task.run_id) or (
+        binding is not None and binding.task_id != task_id
+    ):
         raise TaskDecisionError(
             "successor_unbound",
             "the successor is not bound to this task's run lineage",
@@ -208,6 +205,15 @@ def admit_task_successor(
         .filter(Outbox.destination == "command", Outbox.run_id == successor.id)
         .all()
     )
+    origin_job = db.query(RunJob).filter_by(run_id=successor.id).one_or_none()
+    if origin_job is not None and any(
+        row.dispatch_generation is not None for row in command_intents
+    ):
+        command_intents = [
+            row
+            for row in command_intents
+            if row.dispatch_generation == origin_job.dispatch_generation
+        ]
     if not command_intents or all(
         row.processed_at is not None for row in command_intents
     ):
@@ -386,7 +392,12 @@ def reconcile_session_resume(
             "successor_unbound",
             "the decision's terminal origin run is no longer recorded",
         )
-    if origin.status not in TERMINAL_RUN_STATUSES:
+    allowed_origin_statuses = (
+        TERMINAL_RUN_STATUSES | {"queued", "running"}
+        if decision.resuming_run_id == origin.id
+        else TERMINAL_RUN_STATUSES
+    )
+    if origin.status not in allowed_origin_statuses:
         raise TaskDecisionError(
             "successor_missing",
             "the decision's origin has not settled terminal yet: no successor "
@@ -624,7 +635,14 @@ def reconcile_wait_to_end(
                 "policy_change_before_claim",
                 "an earlier wait on this task is still open: the ledger cannot name which wait ends the lane",
             )
-        rows = [row for row in rows if row.run_id == run_id]
+        # One native conversation owns one extending run: a recorded
+        # ``resuming_run_id`` that names the origin itself carries the wait back
+        # onto that run, so it is no second lineage and governs nothing here.
+        rows = [
+            row
+            for row in rows
+            if row.run_id == run_id and row.resuming_run_id != row.run_id
+        ]
     resumed = [row for row in rows if row.resuming_run_id is not None]
     if resumed:
         if len(resumed) > 1:

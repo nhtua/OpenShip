@@ -248,6 +248,20 @@ function chooseV6(action: string, answer: string | null = null) {
   if (v6BlockedFor(action)) return
   emit('respond', action, answer)
 }
+// The open v6 request names its OWN kind (TaskDecisionRequestV2.kind), and the
+// kind decides which controls answer it: a plan confirmation is approved or
+// rejected, a clarification is answered in the composer. Every choice still
+// emits through the SAME v6 door the continuation controls use — `taskProgress.v6CommandFor`
+// already admits 'confirm'/'reject'/'answer' (V6_DECISION_ACTIONS), so no second
+// door and no new payload field is introduced here.
+const V6_PLAN_ACTIONS = ['confirm', 'reject']
+const V6_PLAN_LABEL: Record<string, string> = {
+  confirm: 'Approve plan',
+  reject: 'Reject plan',
+}
+const v6RequestKind = computed(() => props.v6?.decisionBinding?.request?.kind ?? '')
+const v6PlanControls = computed(() => v6RequestKind.value === 'plan_confirmation')
+const v6ComposerAnswer = computed(() => v6RequestKind.value === 'clarification')
 // 19D fix 5 (Important 4): the retry control reaches the MAINTAINED
 // authenticated door via the chat store — BOUNDED: enabled only while the
 // card itself says pending-refresh (checked again at the door: the card's
@@ -435,6 +449,31 @@ function retryV6Refresh(): void {
          distinguish a continuation grant from a repair-cycle grant. -->
     <div v-if="grantLabel" data-testid="task-decision-v6-grants" class="flex flex-wrap gap-2 text-xs">
       <span v-if="grantLabel" data-testid="task-decision-grant">{{ grantLabel }}</span>
+    </div>
+
+    <!-- The OPEN request's own kind answers it: a plan confirmation is approved
+         or rejected here, and a clarification says where the answer goes. Both
+         reach the same task-scoped decision door as the choices below. -->
+    <p v-if="v6ComposerAnswer" data-testid="task-decision-v6-answer-in-composer" class="text-xs text-muted-foreground">Answer in the composer below.</p>
+    <div v-if="v6PlanControls" data-testid="task-decision-v6-plan-actions" class="flex flex-wrap gap-2">
+      <button
+        v-for="action in V6_PLAN_ACTIONS"
+        :key="action"
+        type="button"
+        :data-testid="`task-decision-v6-choice-${action}`"
+        :aria-disabled="v6BlockedFor(action) ? 'true' : undefined"
+        :disabled="v6BlockedFor(action)"
+        @click="chooseV6(action)"
+        class="rounded-md px-2 py-1 text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        <span :data-testid="`task-decision-v6-label-${action}`">{{ V6_PLAN_LABEL[action] }}</span>
+        <span
+          v-if="v6ReasonFor(action)"
+          :data-testid="`task-decision-v6-reason-${action}`"
+          aria-live="polite"
+          class="text-xs text-muted-foreground"
+        >{{ v6ReasonFor(action) }}</span>
+      </button>
     </div>
 
     <!-- All five actions stay on the card; the hard cap removes only the

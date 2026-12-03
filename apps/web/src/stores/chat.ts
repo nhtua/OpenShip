@@ -56,6 +56,11 @@ export const useChatStore = defineStore('chat', () => {
   const pendingToolRequests = ref<Map<string, { conversation_id: string; payload: ToolCommandRequest }>>(
     new Map(),
   )
+  // The card a follow-up turn may EXTEND, stashed while that turn's admission
+  // is in flight: nothing states which run a turn belongs to until the
+  // admission names its run_id, so the card is chosen once that is known — a
+  // same-run follow-up keeps what the run accumulated, a new run starts fresh.
+  const priorCardsByRequest = new Map<string, RunCard>()
   // Applied event IDs (for deduplication)
   const appliedEventIds = ref<Set<string>>(new Set())
   // Cursor per conversation (last committed sequence)
@@ -421,7 +426,12 @@ export const useChatStore = defineStore('chat', () => {
       // A queued message with no active run also needs the stream: promotion
       // may happen after the read, and its own terminal event ends the wait.
       const card = runCards.value.get(conversationId)
-      if ((card && ['queued', 'running', 'paused'].includes(card.status)) || hasQueuedInbox(conversationId)) {
+      // A durable WAIT holds the conversation's slot too: the API's ACTIVE_RUN_STATUSES
+      // (apps/api/src/openship/runs/models.py:29-37) name waiting_connector,
+      // waiting_plan, waiting_input and waiting_config, and a card showing one
+      // of those is still executing — its next event ends the wait, so the
+      // stream must resume. 'paused' is this store's own word for run.paused.
+      if ((card && ['queued', 'running', 'paused', 'waiting_connector', 'waiting_plan', 'waiting_input', 'waiting_config'].includes(card.status)) || hasQueuedInbox(conversationId)) {
         const cursor = cursors.value.get(conversationId) ?? -1
         // Subscribe in background (don't block loadConversation)
         subscribeToEvents(conversationId, cursor, (event) => {
@@ -1523,8 +1533,11 @@ export const useChatStore = defineStore('chat', () => {
       const ts = timestamp ?? new Date().toISOString()
       if (['succeeded', 'failed', 'cancelled'].includes(status)) {
         card.ended_at = ts
-      } else if (status === 'running') {
-        card.started_at = ts
+      } else {
+        // A run that is not over has no end: a re-queued extending run must
+        // not keep the timestamp of a turn that already finished.
+        card.ended_at = null
+        if (status === 'running') card.started_at = ts
       }
       runCards.value.set(convId, card)
     }
@@ -1615,7 +1628,9 @@ export const useChatStore = defineStore('chat', () => {
       mergeToolOperations(convId, response.data.items, null, readStart)
       const card = runCards.value.get(convId)
       // Historical operation reads remain useful to the conversation
-      // timeline even after a newer run has replaced the pinned card.
+      // timeline even after a newer run has replaced the pinned card — a
+      // replacement only happens in legacy multi-run conversations; one v6
+      // conversation extends ONE run_id, so its card is never replaced.
       if (card?.run_id === runId) {
         card.operations = response.data.items
         card.operations_next_cursor = response.data.next_cursor
@@ -1872,8 +1887,13 @@ export const useChatStore = defineStore('chat', () => {
       }
       messages.value.push(userMsg)
 
-      // Create run card for this conversation
+      // Create run card for this conversation. The run this turn belongs to is
+      // unknown until the server admits it, so the card stays a placeholder
+      // while the admission is in flight and the card this turn may EXTEND is
+      // stashed under the request — the admission names which one lands.
       if (conversationId) {
+        const prior = runCards.value.get(conversationId)
+        if (prior) priorCardsByRequest.set(requestId, prior)
         const runCard: RunCard = {
           run_id: '',
           status: 'queued',
@@ -2008,8 +2028,15 @@ export const useChatStore = defineStore('chat', () => {
     try {
       const runRes = await runsApi.submitTurn(convId, pending.payload)
       const runId = runRes.data.id
+      const prior = priorCardsByRequest.get(requestId)
+      if (prior) priorCardsByRequest.delete(requestId)
       const card = runCards.value.get(convId)
-      if (card) {
+      if (prior && prior.run_id && prior.run_id === runId) {
+        // ONE extending run: the admission named the run this conversation's
+        // card already describes, so the card keeps the operations, attempts
+        // and usage that run accumulated and only advances turn state.
+        runCards.value.set(convId, { ...prior, status: 'queued', ended_at: null })
+      } else if (card) {
         card.run_id = runId
         runCards.value.set(convId, card)
       }

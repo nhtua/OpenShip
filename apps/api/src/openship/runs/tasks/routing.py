@@ -27,7 +27,9 @@ def _wait(reason: str, *, wait_kind: str = "decision") -> TaskAction:
     return TaskAction(kind="wait", wait_kind=wait_kind, reason=reason)
 
 
-def has_open_uncertainty(progress: TaskProgress) -> bool:
+def has_open_uncertainty(
+    progress: TaskProgress, *, planned_step_ids: frozenset[str] | None = None
+) -> bool:
     """Work may have dispatched without a settled outcome, on durable rows only.
 
     A bound logical call whose step attempt never settled is uncertainty, not
@@ -35,16 +37,28 @@ def has_open_uncertainty(progress: TaskProgress) -> bool:
     continue choice owns that, so no switch here may re-run or skip it. An
     attempt recorded as uncertain or an uncertain last disposition says the
     same; a settled interrupted attempt is a known outcome and stays out.
+
+    ``planned_step_ids`` names the steps the CURRENT plan owns. A v6 revision
+    replaces the plan's step set while the task's call bindings keep every
+    revision's bindings, and the projection's attempts only cover the current
+    plan's steps - so a caller that reads both sides of that comparison for a
+    current-plan step scopes the bindings to the same set, and a binding for a
+    step the current plan no longer names stays out either way.
     """
     if progress.last_disposition == "uncertain":
         return True
     if any(attempt.status == "uncertain" for attempt in progress.attempts):
         return True
     settled = {(attempt.step_id, attempt.attempt) for attempt in progress.attempts}
+    bindings = progress.call_bindings
+    if planned_step_ids is not None:
+        bindings = tuple(
+            binding for binding in bindings if binding.step_id in planned_step_ids
+        )
     return any(
         (binding.step_id, binding.attempt) not in settled
         and binding.step_id not in progress.skipped_steps
-        for binding in progress.call_bindings
+        for binding in bindings
     )
 
 

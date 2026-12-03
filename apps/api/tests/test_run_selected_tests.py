@@ -982,3 +982,250 @@ def test_markdown_only_skip_is_explicit(repo: Path, capsys: pytest.CaptureRespon
     assert code == 0
     assert recorder.commands == []
     assert plan.reason in out
+
+def test_the_pg_lane_refuses_without_its_credential_doors(repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureResponse[str]) -> None:
+    """A gate lane that cannot reach its schema says which door is missing and starts nothing."""
+    monkeypatch.delenv("OPENSHIP_TEST_PLANNING_V2_POSTGRES", raising=False)
+    monkeypatch.delenv("TEST_POSTGRES_URL", raising=False)
+    recorder = Recorder()
+    shards = ShardRecorder({})
+
+    code = launcher.run(
+        ["--pg-lane"],
+        repo_root=repo,
+        changed=["docs/x.md"],
+        runner=recorder,
+        shard_runner=shards,
+        cpus=8,
+    )
+    out = capsys.readouterr().out
+
+    assert code == 2
+    assert recorder.commands == []
+    assert shards.calls == []
+    assert "OPENSHIP_TEST_PLANNING_V2_POSTGRES is not set to 1" in out
+
+
+def test_the_pg_lane_explains_its_shards_and_runs_nothing(repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureResponse[str]) -> None:
+    """--explain on the gate lane announces the whole postgres lane, per shard, and runs nothing."""
+    monkeypatch.setenv("OPENSHIP_TEST_PLANNING_V2_POSTGRES", "1")
+    monkeypatch.setenv("TEST_POSTGRES_URL", "postgresql+psycopg://openship:openship@localhost:5432/openship_test")
+    recorder = Recorder()
+    shards = ShardRecorder({})
+
+    code = launcher.run(
+        ["--pg-lane", "--explain"],
+        repo_root=repo,
+        changed=["docs/x.md"],
+        runner=recorder,
+        shard_runner=shards,
+        cpus=8,
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert recorder.commands == []
+    assert shards.calls == []
+    assert f"{' '.join(launcher.PG_PYTEST_PREFIX)}" in out
+    assert "-p scripts.pytest_shard" in out
+    assert "shard 2/2: OPENSHIP_TEST_SHARD=1" in out
+
+
+def test_the_pg_lane_runs_in_shards_and_sums_the_report(repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureResponse[str]) -> None:
+    """The gate lane fans out over the shard partition and totals every shard."""
+    monkeypatch.setenv("OPENSHIP_TEST_PLANNING_V2_POSTGRES", "1")
+    monkeypatch.setenv("TEST_POSTGRES_URL", "postgresql+psycopg://openship:openship@localhost:5432/openship_test")
+    shards = ShardRecorder({index: (0, "7 passed in 4.00s") for index in range(3)})
+
+    code = launcher.run(
+        ["--pg-lane", "--shards", "3"],
+        repo_root=repo,
+        changed=["docs/x.md"],
+        runner=Recorder(),
+        shard_runner=shards,
+        cpus=8,
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert len(shards.calls) == 3
+    assert all("-m" in command and "postgres and not jetstream" in command for command, _ in shards.calls)
+    assert all("-p" in command and "scripts.pytest_shard" in command for command, _ in shards.calls)
+    assert {env["OPENSHIP_TEST_SHARDS"] for _, env in shards.calls} == {"3"}
+    assert "21 passed" in out
+
+
+def test_named_targets_run_exactly_them_and_the_graph_is_not_consulted(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureResponse[str]
+) -> None:
+    """The quick loop: name the modules, run those, and neither the index nor the graph is read.
+
+    A developer iterating on one module should not pay the mapper, and should
+    not have to re-quote the lane expression: the marker still comes from the
+    lane, so the credential doors stay the lane's rule.
+    """
+
+    def explode(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("the graph is unreadable")
+
+    monkeypatch.setattr(launcher.testselect, "map_files", explode)
+    recorder = Recorder()
+    code = launcher.run(["tests/test_x.py"], repo_root=repo, runner=recorder, cpus=1)
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert recorder.commands == [[*launcher.PYTEST_PREFIX, "tests/test_x.py"]]
+    assert "the mapper not consulted" in out
+
+
+def test_named_targets_never_shard_beyond_the_modules_named(repo: Path, capsys: pytest.CaptureResponse[str]) -> None:
+    """The partition keeps a module whole, so a shard past the named modules collects nothing."""
+    shards = ShardRecorder({index: (0, "7 passed in 4.00s") for index in range(4)})
+
+    launcher.run(
+        ["--shards", "4", "tests/test_x.py", "tests/test_y.py"],
+        repo_root=repo,
+        runner=Recorder(),
+        shard_runner=shards,
+        cpus=8,
+    )
+    out = capsys.readouterr().out
+
+    assert len(shards.calls) == 2
+    assert all(command[-2:] == ["tests/test_x.py", "tests/test_y.py"] for command, _ in shards.calls)
+    assert {env["OPENSHIP_TEST_SHARDS"] for _, env in shards.calls} == {"2"}
+    assert "lane total: 14 passed" in out
+
+
+def test_named_targets_under_the_pg_lane_use_the_postgres_marker(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureResponse[str]
+) -> None:
+    """One postgres module, one process: the gate lane's marker and its doors still apply."""
+    monkeypatch.setenv("OPENSHIP_TEST_PLANNING_V2_POSTGRES", "1")
+    monkeypatch.setenv("TEST_POSTGRES_URL", "postgresql+psycopg://openship:openship@localhost:5432/openship_test")
+    recorder = Recorder()
+
+    code = launcher.run(
+        ["--pg-lane", "tests/integration/test_x_postgres.py"],
+        repo_root=repo,
+        runner=recorder,
+        cpus=1,
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert recorder.commands == [[*launcher.PG_PYTEST_PREFIX, "tests/integration/test_x_postgres.py"]]
+    assert "named PostgreSQL module" in out
+    assert "--ignore" not in recorder.commands[0]
+
+
+def test_named_targets_stay_behind_the_pg_lane_doors(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Naming postgres modules is not a door: without the endpoint the lane still runs nothing."""
+    monkeypatch.delenv("OPENSHIP_TEST_PLANNING_V2_POSTGRES", raising=False)
+    monkeypatch.delenv("TEST_POSTGRES_URL", raising=False)
+    recorder = Recorder()
+
+    code = launcher.run(
+        ["--pg-lane", "tests/integration/test_x_postgres.py"],
+        repo_root=repo,
+        runner=recorder,
+        cpus=1,
+    )
+
+    assert code == 2
+    assert recorder.commands == []
+
+
+def test_marker_overrides_the_lane_expression(repo: Path, capsys: pytest.CaptureResponse[str]) -> None:
+    """``--marker`` is the pytest -m passthrough: the caller's expression lands in the command."""
+    recorder = Recorder()
+    launcher.run(
+        ["--marker", "not postgres and not jetstream", "tests/test_x.py"],
+        repo_root=repo,
+        runner=recorder,
+        cpus=1,
+    )
+
+    assert recorder.commands == [["uv", "run", "pytest", "-q", "-m", "not postgres and not jetstream", "tests/test_x.py"]]
+    assert "not provider_live" not in recorder.commands[0][-2]
+
+
+def test_explain_on_named_targets_announces_the_command_and_runs_nothing(repo: Path) -> None:
+    """The inspection mode applies to a narrowed run the same way it applies to a lane."""
+    recorder = Recorder()
+    shards = ShardRecorder({})
+
+    launcher.run(
+        ["--explain", "--shards", "2", "tests/test_x.py", "tests/test_y.py"],
+        repo_root=repo,
+        runner=recorder,
+        shard_runner=shards,
+        cpus=8,
+    )
+
+    assert recorder.commands == []
+    assert shards.calls == []
+
+
+def test_full_lane_with_named_targets_is_refused(repo: Path, capsys: pytest.CaptureResponse[str]) -> None:
+    """The whole lane and a narrowed run are two requests: refusing beats picking one silently."""
+    recorder = Recorder()
+    code = launcher.run(["--full-lane", "tests/test_x.py"], repo_root=repo, changed=["docs/x.md"], runner=recorder, cpus=1)
+    out = capsys.readouterr().out
+
+    assert code == 2
+    assert recorder.commands == []
+    assert "name the modules without it" in out
+
+
+def test_both_lanes_run_the_postgresql_lane_after_the_credential_free_one(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureResponse[str]
+) -> None:
+    """--full-lane --pg-lane is one gate for both lanes, and the two never overlap.
+
+    Every Postgres shard replays its own Alembic chain against the one service,
+    so the documented policy forbids two lanes at once: the PostgreSQL lane may
+    only start once the credential-free total is in.
+    """
+    monkeypatch.setenv("OPENSHIP_TEST_PLANNING_V2_POSTGRES", "1")
+    monkeypatch.setenv("TEST_POSTGRES_URL", "postgresql+psycopg://openship:openship@localhost:5432/openship_test")
+    shards = ShardRecorder({index: (0, "11 passed in 4.00s") for index in range(4)})
+
+    code = launcher.run(
+        ["--full-lane", "--pg-lane", "--shards", "4"],
+        repo_root=repo,
+        changed=["docs/x.md"],
+        runner=Recorder(),
+        shard_runner=shards,
+        cpus=8,
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert len(shards.calls) == 8
+    credential_free, postgres = shards.calls[:4], shards.calls[4:]
+    assert all(command[command.index("-m") + 1] == launcher.LANE_MARKER_EXPRESSION for command, _ in credential_free)
+    assert all(command[command.index("-m") + 1] == launcher.PG_LANE_MARKER for command, _ in postgres)
+    assert {env["OPENSHIP_TEST_SHARDS"] for _, env in postgres} == {"4"}
+    assert out.count("lane total:") == 2
+
+
+def test_a_failing_lane_fails_the_both_lanes_gate(repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureResponse[str]) -> None:
+    """A lane that failed still runs the next one, and the combined gate reports the failure."""
+    monkeypatch.setenv("OPENSHIP_TEST_PLANNING_V2_POSTGRES", "1")
+    monkeypatch.setenv("TEST_POSTGRES_URL", "postgresql+psycopg://openship:openship@localhost:5432/openship_test")
+    shards = ShardRecorder({index: (1, "2 failed in 4.00s") for index in range(4)})
+
+    code = launcher.run(
+        ["--full-lane", "--pg-lane", "--shards", "4"],
+        repo_root=repo,
+        changed=["docs/x.md"],
+        runner=Recorder(),
+        shard_runner=shards,
+        cpus=8,
+    )
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert len(shards.calls) == 8
+    assert "both lanes: at least one lane failed" in out

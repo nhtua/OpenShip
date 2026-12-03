@@ -2,12 +2,14 @@
 type: spec
 summary: Complete the v6 agent by wiring the capabilities delivered across the last 321 commits into one continuing graph, one plan contract, one context/evidence catalog and one dispatch/verification path; the connected new-conversation journey is the controlling acceptance gate.
 date: 2026-11-23
-status: approved-for-planning (revision 3, mid-flight continuity & autonomous reasoning amendment — 2026-11-25)
+status: approved-for-planning (revision 3, amended/narrowed for MVP delivery by 2026-12-01-v6-deliverable-continuity-scope-design.md)
 ---
 
 # V6-native agent completion — one continuing agent over the delivered foundations
 
 ## 1. Why this revision exists
+
+> **2026-12-01 MVP Scope Narrowing:** For initial end-to-end delivery, this specification is amended and narrowed by [2026-12-01-v6-deliverable-continuity-scope-design.md](2026-12-01-v6-deliverable-continuity-scope-design.md) (1 conversation = 1 extending `run_id`, anytime reasoning/planning, full run-scoped context, and all 4 sandbox profiles). Deferred hardening and multi-run accounting items remain tracked in [2026-12-01-v6-post-mvp-hardening-backlog.md](../plans/2026-12-01-v6-post-mvp-hardening-backlog.md).
 
 The [2026-11-13 design](2026-11-13-planning-v2-conversation-continuity-and-python-repair-design.md)
 and its [2026-11-14 no-compatibility addendum](2026-11-14-agent-v6-reuse-v5-scope-addendum.md)

@@ -86,7 +86,7 @@ class PythonArguments(BaseModel):
     output_media: dict[str, str] = Field(
         default_factory=dict,
         description="Alias -> media type for every file this run must return "
-        "(text/plain, application/json, image/png, image/jpeg). To return a "
+        "(text/plain, text/csv, application/json, image/png, image/jpeg). To return a "
         "chart or image, declare it here AND write the file to "
         "OPENSHIP_OUTPUT_DIR/<alias>; undeclared files stay inside the sandbox "
         "and expire.",
@@ -120,7 +120,7 @@ class PythonArguments(BaseModel):
         for alias in (*self.input_ids, *self.output_media):
             _alias(alias)
         if any(
-            media not in ("text/plain", "application/json", "image/png", "image/jpeg")
+            media not in ("text/plain", "text/csv", "application/json", "image/png", "image/jpeg")
             for media in self.output_media.values()
         ):
             raise ValueError("unsupported output media")

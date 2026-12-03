@@ -39,7 +39,7 @@ from src.openship.runs.inbox.admission import submit_message
 from src.openship.runs.inbox.assignment import assign_next_message
 from src.openship.runs.inbox.contracts import MessageAdmissionRequest
 from src.openship.runs.inbox.models import ConversationInboxEntry
-from src.openship.runs.models import Run
+from src.openship.runs.models import Run, RunJob
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.allowances import TaskAllowanceRecord
 from src.openship.runs.tasks.clarification import clarification_replies
@@ -871,8 +871,9 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work(
         db.commit()
         assert stopped.grant_id is None, "the stop granted old work back"
         assert stopped.resuming_run_id is None, "the stop dispatched a successor"
+        assert origin_status == "waiting_plan"
         assert db.get(TaskRecord, task.id).status == "cancelled"
-        assert db.get(Run, origin_run_id).status == origin_status
+        assert db.get(Run, origin_run_id).status == "cancelled"
         assert (
             db.query(TaskDecisionRecord)
             .filter_by(task_id=task.id, state="open")
@@ -885,7 +886,7 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work(
 
     reply = journey.submit("Now compute the median wage and write result.json under key median")
     assert reply["status_code"] == 202, "the next input reached no admission door"
-    assert reply["body"]["run_id"] is None, "the next input was handed the old run"
+    assert reply["body"]["run_id"] == str(origin_run_id), "the next input did not extend the conversation run"
     journey.drain()
 
     with TestSessionLocal() as db:
@@ -895,12 +896,12 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work(
             .order_by(ConversationInboxEntry.sequence)
             .all()
         )
-        assert entries[-1].run_id is None, "the new input was bound to the stopped lane"
+        assert entries[-1].run_id == origin_run_id, "the new input was not promoted onto the conversation run"
         assert entries[-1].decision_id is None, "the new input attached to the stopped request"
         assert db.query(TaskStepAttempt).filter_by(task_id=task.id).count() == settled
         assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == grants_settled
         assert db.get(TaskRecord, task.id).status == "cancelled"
-        assert db.get(Run, origin_run_id).status == origin_status
+        assert db.get(Run, origin_run_id).status != origin_status
 
 
 def test_quiescence_bound_repeat_closes_dangling_tool_call_and_skip_stays_unverified():
@@ -921,6 +922,12 @@ def test_quiescence_bound_repeat_closes_dangling_tool_call_and_skip_stays_unveri
     with TestSessionLocal() as db:
         task = _seed_v6_lane(db)
         conversation_id = task.conversation_id
+        origin_run = db.get(Run, task.run_id)
+        origin_session = db.get(ConversationSession, origin_run.session_id)
+        origin_run.status = "waiting_plan"
+        origin_session.status = "waiting"
+        if db.query(RunJob).filter_by(run_id=origin_run.id).one_or_none() is None:
+            db.add(RunJob(run_id=origin_run.id, fence=origin_run.fence))
         # The crash boundary: a call the dead worker admitted and never
         # committed - the ledger has not settled it, and nothing here says it ran.
         db.add(
@@ -991,9 +998,8 @@ def test_quiescence_bound_repeat_closes_dangling_tool_call_and_skip_stays_unveri
         )
         db.commit()
         assert repeated.grant_id is None, "a repeat raised no allowance"
-        assert repeated.resuming_run_id is not None
-        assert repeated.resuming_run_id != task.run_id, "the repeat reused the dead lane"
-        assert db.query(Run).filter_by(conversation_id=conversation_id).count() == runs_before + 1
+        assert repeated.resuming_run_id == task.run_id
+        assert db.query(Run).filter_by(conversation_id=conversation_id).count() == runs_before
         assert (
             db.query(ToolOperation)
             .filter(ToolOperation.conversation_id == conversation_id)

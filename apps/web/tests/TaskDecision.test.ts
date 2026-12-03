@@ -641,4 +641,28 @@ describe('TaskDecision', () => {
     expect(mounted.emitted('respond')).toEqual([['stop_task', null]])
     mounted.unmount()
   })
+
+  // ONE extending run_id: an OPEN v6 plan confirmation is answered by Approve /
+  // Reject through the SAME task-scoped decision door the continuation choices
+  // use — the store already admits 'confirm' (taskProgress.ts V6_DECISION_ACTIONS),
+  // so the card names the request's own kind and adds no second door.
+  it('renders Approve and Reject for an open v6 plan confirmation and sends the chosen action', async () => {
+    const store = useTaskProgressStore()
+    const planBinding: TaskDecisionBindingV2 = {
+      ...OPEN_BINDING,
+      request: { ...OPEN_BINDING.request, kind: 'plan_confirmation' },
+    }
+    store.handleSnapshotTaskV2(v6Summary({ pending_decision_id: OPEN_REQUEST }), 5)
+    store.handleSnapshotTaskDecisionV2(planBinding, 5)
+    const wrapper = mount(TaskDecision, { props: { v6: store.cardsV2.get(taskUuidV6('c'))! } })
+    expect(wrapper.find('[data-testid="task-decision-v6-plan-actions"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="task-decision-v6-label-confirm"]').text()).toBe('Approve plan')
+    expect(wrapper.get('[data-testid="task-decision-v6-label-reject"]').text()).toBe('Reject plan')
+    await wrapper.get('[data-testid="task-decision-v6-choice-confirm"]').trigger('click')
+    expect(wrapper.emitted('respond')).toEqual([['confirm', null]])
+    expect(store.v6CommandFor(taskUuidV6('c'), 'confirm', null)).toEqual(
+      expect.objectContaining({ action: 'confirm' }),
+    )
+    wrapper.unmount()
+  })
 })

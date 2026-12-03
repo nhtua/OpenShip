@@ -56,7 +56,7 @@ class Artifact(Base):
         ),
         CheckConstraint(
             "media_type IN ('application/json', 'text/plain') "
-            "OR (source = 'tool' AND media_type IN ('image/jpeg', 'image/png'))",
+            "OR (source = 'tool' AND media_type IN ('text/csv', 'image/jpeg', 'image/png'))",
             name="ck_artifacts_media_type",
         ),
         CheckConstraint("size_bytes >= 0 AND reserved_bytes >= 0", name="ck_artifacts_size"),

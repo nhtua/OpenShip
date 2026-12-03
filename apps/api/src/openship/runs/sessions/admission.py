@@ -394,22 +394,41 @@ def admit_session_input(
         if inbox_entry.sequence != through_sequence:
             raise SessionAdmissionError("input frontier does not match inbox sequence")
 
-    run = Run(
-        id=uuid.uuid4(),
-        conversation_id=conversation.id,
-        project_id=project.id,
-        session_id=session.id,
-        graph_thread_id=str(session.id),
-        client_request_id=inbox_entry.client_request_id if inbox_entry else None,
-        status="queued",
-        attempt=0,
-        fence=0,
-        kind="chat",
-        graph_version=6,
-        model_selection="{}",
-        model_configuration="{}",
-        execution_configuration="{}",
+    # One native conversation extends ONE run: a settled v6 chat run of this
+    # session is the conversation's own lineage and is re-queued in place below
+    # (only a fresh conversation mints the first one).
+    extending = (
+        db.query(Run)
+        .filter(
+            Run.session_id == session.id,
+            Run.kind == "chat",
+            Run.graph_version == 6,
+            ~Run.status.in_(ACTIVE_RUN_STATUSES),
+        )
+        .order_by(Run.updated_at.desc())
+        .with_for_update()
+        .populate_existing()
+        .first()
     )
+    if extending is None:
+        run = Run(
+            id=uuid.uuid4(),
+            conversation_id=conversation.id,
+            project_id=project.id,
+            session_id=session.id,
+            graph_thread_id=str(session.id),
+            client_request_id=inbox_entry.client_request_id if inbox_entry else None,
+            status="queued",
+            attempt=0,
+            fence=0,
+            kind="chat",
+            graph_version=6,
+            model_selection="{}",
+            model_configuration="{}",
+            execution_configuration="{}",
+        )
+    else:
+        run = extending
     # V6 must pin the same server-resolved model and capability authority that
     # the worker will consume. The inbox request contains only the user's
     # profile selection; capability references are rebuilt from current policy.
@@ -665,7 +684,20 @@ def admit_session_input(
     run.model_configuration = model_config.model_dump_json()
     run.execution_configuration = execution.model_dump_json()
     run.tool_policy_revision = policy_revision
-    db.add(run)
+    if extending is not None:
+        # The settled lineage re-enters: its terminal bookkeeping is cleared so
+        # the new turn owns a fresh execution window, and its per-turn ceilings
+        # charge the claim fence the new generation gets.
+        run.status = "queued"
+        run.attempt = 0
+        run.ended_at = None
+        run.error_code = None
+        run.provider_started_at = None
+        run.execution_started_at = None
+        run.execution_deadline_at = None
+        run.updated_at = datetime.now(UTC)
+    if extending is None:
+        db.add(run)
     db.flush()
     if selected_artifacts:
         # The immutable input receipt: an upload this turn admits becomes this
@@ -694,8 +726,28 @@ def admit_session_input(
         inbox_entry.run_id = run.id
         inbox_entry.disposition = "queued"
         inbox_entry.status = "promoted"
-    job = RunJob(run_id=run.id, fence=0)
-    db.add(job)
+    if extending is not None:
+        # The next turn of the SAME lineage: the lease its last generation held
+        # is released and the job moves to a fresh dispatch generation, which is
+        # the identity the outbox command intent is keyed by.
+        job = (
+            db.query(RunJob)
+            .filter_by(run_id=run.id)
+            .with_for_update()
+            .populate_existing()
+            .one_or_none()
+        )
+        if job is None:
+            job = RunJob(run_id=run.id, fence=run.fence, dispatch_generation=1)
+            db.add(job)
+        else:
+            job.owner_id = None
+            job.lease_until = None
+            job.available_at = datetime.now(UTC)
+            job.dispatch_generation += 1
+    else:
+        job = RunJob(run_id=run.id, fence=0)
+        db.add(job)
     db.flush()
     transport = db.query(MessageTransportState).filter_by(id=1).one()
     enqueue_run(db, run.id, job.dispatch_generation, epoch=transport.transport_epoch)

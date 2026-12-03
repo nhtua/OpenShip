@@ -47,7 +47,12 @@ from ...sandboxes.profiles import (
 from ..models import ProviderAttempt, Run, RunTranscriptRecord
 from ..sessions.context import build_session_context
 from ..sessions.eligibility import STATE_VERSION
-from ..sessions.evidence import build_stage_catalog, render_stage_prompt
+from ..sessions.evidence import (
+    build_stage_catalog,
+    read_projected_bytes,
+    render_stage_prompt,
+    resolve_inspected_projection,
+)
 from ..sessions.history import append_session_entry
 from ..sessions.models import SessionEntry
 from ..sessions.runtime import SessionRuntime
@@ -60,7 +65,7 @@ from ..tasks.allowances import (
     settle_dispatch_reservations,
 )
 from ..tasks.contracts import TaskCallBinding
-from ..tasks.inputs import bind_task_input
+from ..tasks.inputs import bind_task_input, bind_workspace_reads_for_step
 from ..tasks.models import TaskRecord, TaskStepAttempt
 from ..tasks.state import record_attempt_result, record_task_call
 from ..tasks.task_context import current_task_context
@@ -205,13 +210,21 @@ def _bind_workspace_inputs_for_step(
     capability_id: str,
     selected_artifact_ids: tuple[UUID, ...],
 ):
-    """Bind committed workspace reads the step's own call named, in its door."""
+    """Bind the committed workspace reads the step's own call named.
+
+    The maintained selector is the ONE origin rule for a call-named input:
+    an artifact identity with no committed read behind it refuses as
+    ``task_input_workspace_read_required``, several reads behind it as
+    ``task_input_workspace_read_ambiguous``, and a read whose published
+    bytes no longer match its record as ``task_input_workspace_read_changed``.
+    Artifacts the step already bound from its declared inputs never come
+    here - an admitted upload carries its own admission authority, and
+    demanding a read origin for it would refuse a legitimate step.
+    """
     if capability_id == "workspace_read_file" or task_id is None:
         # The read is the producer itself: binding its own output would make
         # the step consume its own not-yet-published artifact.
         return ()
-    from ..tasks.inputs import bind_workspace_reads_for_step
-
     try:
         return bind_workspace_reads_for_step(
             db,
@@ -272,6 +285,7 @@ def _step_instruction(
     *,
     catalog,
     execution: ExecutionConfigV6,
+    excerpts: dict[str, tuple[bytes, int]] | None = None,
     repair_diagnosis: str | None = None,
 ) -> str:
     artifact_names = {ref.id: ref.display_name or str(ref.id) for ref in catalog.artifact_refs}
@@ -295,7 +309,17 @@ def _step_instruction(
     lines.append(f"Output aliases: {', '.join(step.output_aliases) or 'none'}")
     connectors = ", ".join(f"{ref.kind}:{ref.id}" for ref in execution.connector_refs) or "none"
     lines.append(f"Available connectors: {connectors}")
-    lines.append(render_stage_prompt(catalog, purpose="execute").prompt)
+    eligible = eligible_profiles(execution.profile_catalog, MANAGED_PROFILE_IDS)
+    if eligible:
+        lines.append("Available sandbox profiles:")
+        for profile_id in eligible:
+            meta = execution.profile_catalog.profiles[profile_id].metadata
+            lines.append(
+                f"- {profile_id} ({meta.label}): use for "
+                f"{', '.join(meta.use_for) or 'general'}; limitations: "
+                f"{', '.join(meta.limitations) or 'none'}"
+            )
+    lines.append(render_stage_prompt(catalog, purpose="execute", excerpts=excerpts).prompt)
     return "\n".join(lines)
 
 
@@ -424,6 +448,15 @@ def build_nodes(
                 run_id=runtime.run_id,
                 execution=runtime.execution,
             )
+            projection = resolve_inspected_projection(db, catalog)
+        excerpts = read_projected_bytes(
+            projection,
+            model_max_context_bytes=getattr(
+                getattr(runtime.model_config, "limits", None),
+                "max_context_bytes",
+                None,
+            ),
+        )
         conversation_state = ConversationState(
             session_id=runtime.execution.session_id,
             conversation_id=runtime.execution.task_context.conversation_id,
@@ -458,6 +491,7 @@ def build_nodes(
                         step_now,
                         catalog=catalog,
                         execution=runtime.execution,
+                        excerpts=excerpts,
                         repair_diagnosis=repair_diagnosis,
                     ),
                 ),

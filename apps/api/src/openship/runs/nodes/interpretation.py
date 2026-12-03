@@ -45,6 +45,7 @@ from ..tasks.inference import (
 )
 from ..tasks.state import TaskStateError
 from ..tasks.v6_decisions import PROMPT_LIMIT
+from ..tasks.v6_state import task_for_run
 
 #: The one contract this stage answers with. ``classification`` is the whole
 # vocabulary: an unreadable envelope is a refusal, never a defaulted task.
@@ -337,6 +338,22 @@ def build_nodes(
             prompt = ("What is still missing: " + "; ".join(wanted))[:PROMPT_LIMIT]
             try:
                 with session_factory() as db:
+                    existing_task = task_for_run(db, runtime.run_id)
+                    if existing_task is not None and existing_task.digest is not None:
+                        # The run already owns a planned task, so the clarification
+                        # parks a durable wait on THAT task instead of minting a
+                        # pre-plan shell (which would fight the published plan).
+                        return {
+                            "interpretation": payload,
+                            "cursor": {
+                                "stage": "prepare_wait",
+                                "run_id": str(runtime.run_id),
+                                "wait_kind": "clarification",
+                                "task_id": str(existing_task.id),
+                                "plan_revision": int(existing_task.current_revision),
+                                "prompt": prompt,
+                            },
+                        }
                     request = create_pre_plan_clarification(
                         db,
                         runtime.claim,
@@ -363,7 +380,7 @@ def build_nodes(
             "task": "task",
             "blocked": "not_ready",
         }[classification]
-        return {
+        result: dict = {
             "interpretation": payload,
             "cursor": {
                 "stage": routing,
@@ -372,8 +389,15 @@ def build_nodes(
                 # this admission instead of re-deriving - and drifting - its
                 # own, and refuses if the digests no longer match.
                 "stage_input_ref": input_ref,
+                # A fresh user turn plans a brand-new revision: it never owes
+                # the previous turn's step set, so planning skips the revision
+                # classifier for it.
+                "new_turn_plan": routing == "task",
             },
         }
+        if routing in ("answer", "task"):
+            result["task_cursor"] = None
+        return result
 
     def refusal(state: dict) -> dict:
         """The truthful end of an unreadable interpretation or plan: zero dispatch."""

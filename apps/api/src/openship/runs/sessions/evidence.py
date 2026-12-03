@@ -285,7 +285,11 @@ def resolve_catalog_pointers(
         .filter(
             ToolOperation.conversation_id == session.conversation_id,
             Run.conversation_id == session.conversation_id,
-            or_(Run.session_id == session_id, Run.session_id.is_(None)),
+            or_(
+                ToolOperation.status == "succeeded",
+                Run.session_id == session_id,
+                Run.session_id.is_(None),
+            ),
         )
         .all(),
         key=lambda item: str(item.id),
@@ -396,6 +400,64 @@ def resolve_catalog_pointers(
                 )
             )
 
+    conversation_diag_ids = {
+        row[0]
+        for row in db.query(TaskStepAttempt.diagnostic_artifact_id)
+        .join(Run, Run.id == TaskStepAttempt.run_id)
+        .filter(
+            Run.conversation_id == session.conversation_id,
+            TaskStepAttempt.diagnostic_artifact_id.is_not(None),
+        )
+        .all()
+        if row[0] is not None
+    }
+    failed_conv_op_ids = {
+        row[0]
+        for row in db.query(ToolOperation.id)
+        .filter(
+            ToolOperation.conversation_id == session.conversation_id,
+            ToolOperation.status == "failed",
+        )
+        .all()
+    }
+    excluded_artifact_ids = (
+        selected_uuids
+        | {artifact.id for artifact in execution.conversation_artifacts}
+        | diagnostic_ids
+        | conversation_diag_ids
+    )
+    live_artifacts = (
+        db.query(Artifact)
+        .filter(
+            Artifact.conversation_id == session.conversation_id,
+            Artifact.status == "ready",
+            Artifact.sha256 != _ZERO_SHA256,
+        )
+        .order_by(Artifact.id)
+        .all()
+    )
+    for row in live_artifacts:
+        if row.id in excluded_artifact_ids:
+            continue
+        if (
+            row.originating_operation_id in failed_conv_op_ids
+            and row.display_name.startswith("python-report-")
+            and row.display_name.endswith(".json")
+        ):
+            continue
+        conversation.append(
+            (
+                str(row.id),
+                row.sha256,
+                str(row.size_bytes),
+                row.media_type,
+                row.display_name,
+                row.relative_storage_key,
+                "metadata",
+            )
+        )
+
+    current_run = db.get(Run, run_id)
     result_refs: list[EvidenceRef] = []
     for operation in conversation_ops:
         if operation.status == "succeeded":
@@ -410,7 +472,15 @@ def resolve_catalog_pointers(
                 ):
                     raise EvidenceReferenceError("committed_result_unreadable")
                 if any(row is None or row.status != "ready" for row in output_rows):
-                    if operation.run_id == run_id:
+                    if operation.run_id == run_id and (
+                        current_run is None
+                        or current_run.updated_at is None
+                        or (
+                            operation.created_at is not None
+                            and operation.created_at.replace(tzinfo=None)
+                            >= current_run.updated_at.replace(tzinfo=None)
+                        )
+                    ):
                         raise EvidenceReferenceError("committed_result_unreadable")
                     availability = "missing"
                 else:
@@ -582,7 +652,7 @@ def resolve_inspected_projection(
     db,
     catalog: EvidenceCatalog,
     *,
-    max_refs: int = 8,
+    max_refs: int = 24,
 ) -> tuple[tuple[EvidenceRef, tuple[Artifact | tuple[bytes, str], ...]], ...]:
     """Window of record-kind identities the projection will read, as pairs.
 
@@ -726,7 +796,9 @@ def resolve_inspected_projection(
 def read_projected_bytes(
     projection: tuple[tuple[EvidenceRef, tuple[Artifact | tuple[bytes, str], ...]], ...],
     *,
-    max_bytes_per_ref: int = 512,
+    max_bytes_per_ref: int = 4096,
+    max_refs: int = 24,
+    model_max_context_bytes: int | None = None,
 ) -> dict[str, tuple[bytes, int]]:
     """Read the projection's bytes over the store door, with no session open.
 
@@ -743,20 +815,35 @@ def read_projected_bytes(
 
     from ..tasks.verification import _stored_bytes
 
+    if max_refs <= 0 or max_bytes_per_ref < 0:
+        return {}
+    if model_max_context_bytes is not None and model_max_context_bytes <= 0:
+        return {}
+
+    remaining_budget = model_max_context_bytes
     excerpts: dict[str, tuple[bytes, int]] = {}
     for ref, rows in projection:
+        if len(excerpts) >= max_refs:
+            break
+        if remaining_budget is not None and remaining_budget <= 0:
+            break
         if rows and isinstance(rows[0], tuple):
             payload_bytes, expected_digest = rows[0]
             if hashlib.sha256(payload_bytes).hexdigest() != expected_digest:
                 continue
-            excerpts[ref.token] = (payload_bytes[:max_bytes_per_ref], len(payload_bytes))
-            continue
-        data = _stored_bytes(rows[0])
-        if data is None or any(_stored_bytes(row) is None for row in rows[1:]):
-            # The byte door will not vouch for this record: one of its rows
-            # no longer proves its own bytes.
-            continue
-        excerpts[ref.token] = (data[:max_bytes_per_ref], len(data))
+            raw_bytes = payload_bytes
+        else:
+            data = _stored_bytes(rows[0])
+            if data is None or any(_stored_bytes(row) is None for row in rows[1:]):
+                # The byte door will not vouch for this record: one of its rows
+                # no longer proves its own bytes.
+                continue
+            raw_bytes = data
+        excerpt = raw_bytes[:max_bytes_per_ref]
+        if remaining_budget is not None:
+            excerpt = excerpt[:remaining_budget]
+            remaining_budget -= len(excerpt)
+        excerpts[ref.token] = (excerpt, len(raw_bytes))
     return excerpts
 
 

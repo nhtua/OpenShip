@@ -1303,13 +1303,13 @@ def test_grant_action_creates_exactly_one_successor_run():
         assert successor.graph_version == 6
         origin = db.get(Run, task.run_id)
         assert successor.session_id == origin.session_id
-        assert successor.fence == origin.fence + 1
-        # One new run and one command intent, both bound to this lane.
+        assert successor.id == origin.id
+        # One extending run and one command intent, both bound to this lane.
         assert (
             db.query(Run)
             .filter(Run.conversation_id == task.conversation_id)
             .count()
-            == runs_before + 1
+            == runs_before
         )
         assert (
             db.query(Outbox)
@@ -1338,7 +1338,7 @@ def test_grant_action_creates_exactly_one_successor_run():
             db.query(Run)
             .filter(Run.conversation_id == task.conversation_id)
             .count()
-            == runs_before + 1
+            == runs_before
         )
         assert (
             db.query(Outbox)
@@ -1929,7 +1929,7 @@ def test_all_twelve_actions_settle_their_own_wait():
                 assert allowance.revision == 1
             if action in resuming or action in grant_bearing:
                 assert result.resuming_run_id is not None
-                assert runs == 2
+                assert runs == 1
                 assert task.status == "running"
                 successor = db.get(Run, result.resuming_run_id)
                 assert successor.status == "queued"

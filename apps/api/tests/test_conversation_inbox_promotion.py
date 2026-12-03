@@ -443,7 +443,13 @@ def test_fifo_promotion_after_completion(client, authorized_client):
         for _ in messages:
             run = promote_next_message(db, conversation_id=uuid.UUID(conversation))
             assert run is not None
-            entry = db.query(ConversationInboxEntry).filter_by(run_id=run.id).one()
+            entry = (
+                db.query(ConversationInboxEntry)
+                .filter_by(run_id=run.id)
+                .order_by(ConversationInboxEntry.sequence.desc())
+                .first()
+            )
+            assert entry is not None
             promoted.append(str(entry.message_id))
             assert (
                 db.query(Run)

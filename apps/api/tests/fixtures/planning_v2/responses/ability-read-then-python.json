@@ -58,6 +58,25 @@
   {
     "request_keyed": true,
     "expects": {
+      "contains": [
+        "Stage: assess next step outcome."
+      ]
+    },
+    "answer": {
+      "parts": [
+        "{\"action\": \"continue\", \"reason\": \"Read succeeded, proceed to compute.\"}"
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        200,
+        30,
+        230
+      ]
+    }
+  },
+  {
+    "request_keyed": true,
+    "expects": {
       "tools_include": [
         "python_execute"
       ]

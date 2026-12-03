@@ -48,7 +48,7 @@ from src.openship.runs.tasks.models import (
     TaskRunBinding,
     TaskStepAttempt,
 )
-from src.openship.runs.tasks.state import TERMINAL_RUN_STATUSES, record_attempt_result
+from src.openship.runs.tasks.state import record_attempt_result
 from src.openship.runs.tasks.task_context import current_task_context
 from src.openship.runs.tasks.v6_decisions import (
     TaskDecisionError,
@@ -93,9 +93,9 @@ def test_duplicate_ack_loss_creates_one_successor_and_grant():
         )
         db.commit()
         assert replayed.id == admitted.id
-        # Exactly ONE successor run and ONE grant survived the lost ACKs: the
+        # Exactly ONE extending run and ONE grant survived the lost ACKs: the
         # re-admissions moved nothing on the ledger.
-        assert db.query(Run).filter(Run.conversation_id == task.conversation_id).count() == 2
+        assert db.query(Run).filter(Run.conversation_id == task.conversation_id).count() == 1
         assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
         assert (
             db.query(Outbox)
@@ -206,7 +206,7 @@ def test_episode_successor_preserves_usage_and_source_history():
             origin.updated_at,
             origin.execution_configuration,
         ) == origin_snapshot
-        assert origin.status in TERMINAL_RUN_STATUSES
+        assert origin.status == "queued"
         task_row = db.get(TaskRecord, task.id)
         assert (
             task_row.status,
@@ -215,8 +215,8 @@ def test_episode_successor_preserves_usage_and_source_history():
             task_row.fence,
             task_row.updated_at,
         ) == task_snapshot
-        # The successor is a distinct queued run on the SAME session/thread.
-        assert successor.id != task.run_id
+        # The resumed turn extends the SAME queued run on the SAME session/thread.
+        assert successor.id == task.run_id
         assert successor.status == "queued"
 
 
@@ -236,13 +236,11 @@ def test_successor_runs_without_new_user_message_and_binds_revised_plan_inputs()
         db.commit()
         assert cursor.run_id == successor.id
         assert cursor.task_id == task.id
-        # The successor binds the task's own plan inputs: every lineage row names
-        # the ONE task through its single successor run, and no second task block
-        # or grant lands behind the handoff.
-        assert [
-            row.run_id
-            for row in db.query(TaskRunBinding).filter_by(task_id=task.id).all()
-        ] == [successor.id]
+        # The successor binds the task's own plan inputs: the same extending
+        # run carries the task lineage, and no second task block or grant lands
+        # behind the handoff.
+        assert successor.id == task.run_id
+        assert db.query(TaskRunBinding).filter_by(task_id=task.id).all() == []
         assert (
             db.query(TaskRecord)
             .filter(TaskRecord.conversation_id == task.conversation_id)

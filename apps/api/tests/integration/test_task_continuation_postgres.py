@@ -53,11 +53,12 @@ from tests.test_task_continuation_handoff import (
 pytestmark = pytest.mark.postgres
 
 #: The installed Alembic head and the revision-file count of the installed
-#: chain (Task 1's additive planning048 over planning047): the same pin as
+#: chain (planning049, the single-run-per-conversation revision over Task 1's
+#: additive planning048 over planning047): the same pin as
 #: ``test_planning_v2_migration_postgres.py``. The chain and settled-stop
 #: claims below are about behavior at head, not about these literals.
-INSTALLED_HEAD_REVISION = "planning048"
-INSTALLED_REVISION_COUNT = 48
+INSTALLED_HEAD_REVISION = "planning049"
+INSTALLED_REVISION_COUNT = 49
 
 
 def _run_alembic(api_root: Path, tmp_path: Path, url: str, *args: str):
@@ -83,10 +84,11 @@ def test_fresh_chain_to_046_settles_a_resolved_stop_on_pg(owned_schema, tmp_path
     live session authority, with no grant and no successor minted."""
     _, url, _ = owned_schema
     api_root = Path(__file__).parents[2]
-    #: Chain-file count and head tie to the INSTALLED chain (Task 1's additive
-    #: planning048): the claims below are about the chain landing head and the
-    #: settled-stop disposition, not about the revision count itself. Same pin
-    #: as ``test_planning_v2_migration_postgres.py``.
+    #: Chain-file count and head tie to the INSTALLED chain (planning049, the
+    #: single-run-per-conversation revision): the claims below are about the
+    #: chain landing head and the settled-stop disposition, not about the
+    #: revision count itself. Same pin as
+    #: ``test_planning_v2_migration_postgres.py``.
     assert len(
         list((api_root / "alembic" / "versions").glob("[0-9]*.py"))
     ) == INSTALLED_REVISION_COUNT
@@ -275,10 +277,10 @@ def test_grant_bearing_decision_composes_over_pg(owned_schema, tmp_path):
         assert (
             db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
         )
-        assert (
-            [row.run_id for row in db.query(TaskRunBinding).filter_by(task_id=task.id).all()]
-            == [successor.id]
-        )
+        # The wait re-queued the run that parked it, so the lineage names ONE
+        # extending run and binds no extra row.
+        assert successor.id == task.run_id
+        assert db.query(TaskRunBinding).filter_by(task_id=task.id).all() == []
         assert (
             db.query(TaskRecord).filter(TaskRecord.conversation_id == task.conversation_id).count()
             == 1

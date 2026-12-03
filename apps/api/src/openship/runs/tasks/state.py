@@ -901,13 +901,36 @@ def _save_plan(
                 "stale_revision", "a new plan revision must follow the current one"
             )
         progress = _project(db, task)
-        referenced = set(progress.skipped_steps) | {
-            binding.step_id for binding in progress.call_bindings
+        verified = set(progress.verified_steps)
+        skipped = set(progress.skipped_steps)
+        # Only the CURRENT plan revision's committed call bindings are live
+        # recovery state: a binding tagged to a revision the task has already
+        # left was adjudicated when that revision was superseded, so it is
+        # history, not a row the new plan's rows still depend on. Skipped steps
+        # carry no verdict of their own, so they always stay referenced.
+        live_bindings = {
+            binding.step_id
+            for binding in progress.call_bindings
+            if binding.plan_revision == task.current_revision
         }
-        if not referenced <= {step.id for step in plan.steps}:
+        referenced = live_bindings | skipped
+        # A step stays refused while its recovery is unresolved: dispatched
+        # without a verdict yet, skipped, or otherwise still owed. A step the
+        # current revision already verified may be superseded by a re-plan -
+        # reasoning and planning are invocable at any point in the
+        # conversation, and its committed artifacts stay in the conversation's
+        # artifact store; a new step that names a dropped step's output is
+        # refused by the plan contract instead of silently re-pointing at it.
+        unresolved = (live_bindings - verified) | skipped
+        dropped = referenced - {step.id for step in plan.steps}
+        if dropped & unresolved or (
+            progress.pending_decision is not None and dropped
+        ):
+            # Dropping rows while a wait is owed would orphan the resume, so an
+            # open decision keeps the whole drop refused.
             raise TaskStateError(
                 "recovery_history_conflict",
-                "a new plan cannot remove steps referenced by recovery history",
+                "a new plan cannot drop steps with unresolved recovery history",
             )
         _invalidate_revision_verdicts(db, task, plan)
 
@@ -931,6 +954,17 @@ def _save_plan(
         from .v6_state import create_initial_repair_cycle
 
         create_initial_repair_cycle(db, task=task)
+        # A continuation leg restates the agent mode its own admission pinned
+        # (``ExecutionConfigV6.task_context.mode``): the leg that extends an
+        # existing task runs on the mode it named, so the row must stop
+        # carrying the approval authority of the leg that gated. The root plan
+        # save (``plan_revision == 0``) keeps the row's own default authority.
+        if context is not None and context.plan_revision >= 1:
+            admitted_mode = getattr(
+                context.pinned_configuration.task_context, "mode", None
+            )
+            if admitted_mode:
+                task.mode = admitted_mode
 
     append_event(
         db,

@@ -10,7 +10,7 @@
 
 **Spec:** [V6-native agent completion](../specs/2026-11-23-v6-native-continuity-completion-design.md), approved for planning (revision 2), together with the [original design](../specs/2026-11-13-planning-v2-conversation-continuity-and-python-repair-design.md), its approved scope amendments and the [master plan](2026-11-13-planning-v2-conversation-continuity-and-python-repair.md). The master requirement is a connected system, not independently accepted subsystems.
 
-**Status:** Revision 3 — remaining-work rewrite dated 2026-11-24, awaiting review.
+**Status:** Revision 5 scope-narrowing handoff (2026-12-01) — Tasks 0–6 remain as the completed/staged foundation; **Tasks 7–12 are superseded on 2026-12-01** by [2026-12-01-v6-deliverable-continuity-plan.md](2026-12-01-v6-deliverable-continuity-plan.md) (active deliverable MVP) and [2026-12-01-v6-post-mvp-hardening-backlog.md](2026-12-01-v6-post-mvp-hardening-backlog.md) (deferred hardening backlog).
 Tasks 0 and 1 are the completed foundation; Task 1 completion is recorded per
 the user's current direction. Active work starts at **Task 2**, not Task 0.
 Tasks 2–12 are not claimed implemented or qualified by this revision.
@@ -63,6 +63,16 @@ cumulative gate manifests, crosswalk rows, and close checks) to wire every
 missing seam from the branch's 350+ historical commits before Task 4 closes and
 Tasks 5–12 proceed. No implementation, service run, or agent dispatch occurs
 during this plan/spec update.
+
+**Revision 5 scope-narrowing handoff (2026-12-01):**
+Tasks 0–6 delivered the core v6 foundation, but the remaining multi-run,
+hardening, and legacy-deletion scope (Tasks 7–12) prevented end-to-end delivery.
+Active implementation now moves to the narrowed 1-conversation-1-`run_id`
+deliverable plan ([2026-12-01-v6-deliverable-continuity-plan.md](2026-12-01-v6-deliverable-continuity-plan.md),
+spec [2026-12-01-v6-deliverable-continuity-scope-design.md](../specs/2026-12-01-v6-deliverable-continuity-scope-design.md)).
+All deferred hardening, multi-run grant accounting, legacy removal, and
+full-stack/live gates from Tasks 6–12 & 20 are preserved in
+[2026-12-01-v6-post-mvp-hardening-backlog.md](2026-12-01-v6-post-mvp-hardening-backlog.md).
 
 **Scope of qualification:** Tasks 2–12 close non-live continuity for newly
 created conversations only. Original Task 20 (authorized real-provider

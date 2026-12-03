@@ -1832,13 +1832,23 @@ def _master_chart_plan() -> dict:
 
 
 def _master_blue_plan() -> dict:
-    """The follow-up plan: redraw the chart with decoded blue bars over the CSV."""
+    """The follow-up plan: the reviewed compute step carried forward, plus blue bars.
+
+    The revision keeps the first leg's ``compute`` step byte-for-byte and keeps
+    the plan-level goal/summary/constraints it reviewed: the durable recovery
+    history on the row (the committed python call bindings on that step) still
+    names it, so the revision writer refuses a plan that drops a referenced
+    step, and a carried step whose own definition did not move keeps its
+    passing verdict - the lane therefore runs only the new blue-bar step.
+    """
+    chart = _master_chart_plan()["plan"]
     return {
         "plan": {
-            "goal": "Redraw the wage chart with blue bars into chart.png under key mean",
-            "summary": "One python step draws a blue-bar PNG over the exact retained CSV.",
-            "constraints": [],
+            "goal": chart["goal"],
+            "summary": chart["summary"],
+            "constraints": chart["constraints"],
             "steps": [
+                chart["steps"][0],
                 {
                     "id": "blue",
                     "title": "Draw the wage chart with blue bars",
@@ -1863,7 +1873,7 @@ def _master_blue_plan() -> dict:
                             "output_alias": "chart.png",
                         },
                     ],
-                }
+                },
             ],
         }
     }
@@ -2073,6 +2083,7 @@ def _master_journey_run(monkeypatch, client, authorized_client, tmp_path, *, pin
     from src.openship.runs.models import Run
     from src.openship.runs.sessions.models import ConversationSession
     from src.openship.runs.tasks.models import (
+        TaskDecisionRecord,
         TaskPlanRecord,
         TaskRecord,
         TaskStepAttempt,
@@ -2217,6 +2228,14 @@ def _master_journey_run(monkeypatch, client, authorized_client, tmp_path, *, pin
     # The follow-up turn restates the account's own preference door, so the mode
     # admission freezes for this leg is the one this lane stated (a Copilot first
     # plan always parks an approval wait, and §1.4 names ONE approval here).
+    # The follow-up turn reuses the conversation's one extending run_id, so the
+    # ops already on the board are pinned here: Turn 2's own operation is the one
+    # created after this mark (created_at ties inside one transaction make the
+    # plain "latest" ordering ambiguous).
+    with TestSessionLocal() as db:
+        prior_op_ids = [
+            op.id for op in db.query(ToolOperation).filter_by(conversation_id=cid).all()
+        ]
     journey.set_agent_mode("auto", expected_revision=1)
     if pinned:
         journey.submit_turn("Redraw the wage chart with blue bars", artifact_ids=[csv_id], scenario="pinned-episode")
@@ -2225,13 +2244,24 @@ def _master_journey_run(monkeypatch, client, authorized_client, tmp_path, *, pin
     assert journey.drain() == [True], "the follow-up task ran under a fresh worker"
 
     with TestSessionLocal() as db:
-        followup = (
-            db.query(TaskRecord)
-            .filter_by(conversation_id=cid)
-            .filter(TaskRecord.id != chart_task_id)
-            .one()
+        followup_rows = db.query(TaskRecord).filter_by(conversation_id=cid).all()
+        assert len(followup_rows) == 1, (
+            "one evolving TaskRecord for the conversation: the follow-up leg advanced "
+            "the chart task's own row, it did not write a second one"
         )
-        followup_op = (db.query(ToolOperation).filter_by(run_id=followup.run_id, status="succeeded").one())
+        followup = followup_rows[0]
+        followup_op = (
+            db.query(ToolOperation)
+            .filter_by(run_id=followup.run_id)
+            .filter(ToolOperation.id.notin_(prior_op_ids))
+            .filter(ToolOperation.status == "succeeded")
+            .order_by(ToolOperation.created_at.desc())
+            .first()
+        )
+        assert followup_op is not None, (
+            "the follow-up turn wrote no operation of its own on the extending run: "
+            "the ops marked prior_op_ids belong to the earlier legs"
+        )
         staged = json.loads(followup_op.input_artifact_refs)
         followup_chart = (
             db.query(Artifact)
@@ -2242,9 +2272,32 @@ def _master_journey_run(monkeypatch, client, authorized_client, tmp_path, *, pin
             .one()
         )
         uploaded = db.get(Artifact, uuid.UUID(csv_id))
-    assert str(followup.id) != str(chart_task_id), "the follow-up reused the chart task's authority"
-    assert followup.status == "completed"
-    assert json.loads(followup.verified_steps_json) == ["blue"]
+        followup_open_waits = (
+            db.query(TaskDecisionRecord)
+            .filter_by(task_id=followup.id)
+            .filter(TaskDecisionRecord.state == "open")
+            .count()
+        )
+    assert str(followup.id) == str(chart_task_id), (
+        "the follow-up evolved the chart task's own authority row: one conversation, "
+        "one TaskRecord"
+    )
+    assert followup.current_revision == 3, (
+        "the row advanced its revision for the restart episode and again for the "
+        "follow-up turn - no second TaskRecord row was written"
+    )
+    assert followup.status == "completed", (
+        "the follow-up leg ran its own steps to the end: the lane advances the ONE "
+        "row it owns, it never completes a second task row"
+    )
+    assert followup_open_waits == 0, (
+        "the row ended on its own effects, not on a wait it left parked"
+    )
+    assert json.loads(followup.verified_steps_json) == ["compute", "blue"], (
+        "the follow-up's own step verdict is carried on the evolving row beside "
+        "the carried-forward step's still-current verdict: one conversation, "
+        "one TaskRecord whose blue-bar step verified"
+    )
     staged_sha = {
         str(item["artifact"]["id"]): item["artifact"].get("sha256")
         for item in staged

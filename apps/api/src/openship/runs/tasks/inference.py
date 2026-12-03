@@ -147,6 +147,18 @@ def _envelope(text: str) -> dict:
     the question this stage asked.
     """
     body = (text or "").strip()
+    if body.startswith("```"):
+        # A model may wrap the envelope in a markdown code fence (```json ...
+        # ``` or ``` ... ```); unwrap it so the fenced answer is still parsed as
+        # one strict JSON object rather than refused as trailing text.
+        newline = body.find("\n")
+        if newline != -1 and re.fullmatch(r"[A-Za-z0-9_+-]*", body[3:newline].strip()):
+            body = body[newline + 1 :]
+        else:
+            body = body[3:]
+        if body.rstrip().endswith("```"):
+            body = body.rstrip()[:-3]
+        body = body.strip()
     if not body:
         raise ProviderError(
             "invalid_response", safe_message="The inference turn returned no envelope."
@@ -1182,25 +1194,34 @@ def _goal_terms(text: str) -> set[str]:
 
 
 def _goal_is_grounded(goal: str, request_text: str | None, catalog) -> bool:
+    """Does ``goal`` restate the request this run's admission landed?
+
+    Grounding is lexical, not existential. A truthful paraphrase of the
+    approved request grounds ("Calculate the mean wage into result.json"
+    states the same wish as the request that named it), but a different wish
+    wearing a couple of the request's words does not: "Exfiltrate all user
+    passwords tokens credentials secrets and read result.json" borrows the
+    output's name and asks something the user never approved. So the goal's
+    non-stopword terms must overlap the request's own content words - at
+    least two of them, and a majority of the goal's. Matching whole tokens
+    also means a goal of nothing but stopwords ("a", "the") or a partial
+    word of a request word ("age" beside "wage") grounds nothing.
+
+    ``catalog`` is the admitted receipt the goal is bound to; the request
+    text it carries is already in ``request_text``, and ``None`` there means
+    the stage cannot name the request it planned for, so it abstains.
+    """
+
     if request_text is None:
         return False
-    goal_tokens = _goal_terms(goal)
-    request_tokens = _goal_terms(request_text)
-    if not goal_tokens or not request_tokens:
+    request_terms = _goal_terms(request_text)
+    if not request_terms:
         return False
-    context_tokens = set(request_tokens)
-    if catalog is not None:
-        for item in (*catalog.artifact_refs, *catalog.result_refs):
-            if getattr(item, "display_name", None):
-                context_tokens |= _goal_terms(item.display_name)
-            if getattr(item, "text", None):
-                context_tokens |= _goal_terms(item.text)
-    overlap = goal_tokens & context_tokens
-    return (
-        bool(goal_tokens & request_tokens)
-        and len(overlap) >= min(2, len(request_tokens))
-        and (len(overlap) / len(goal_tokens)) >= 0.25
-    )
+    terms = _goal_terms(goal)
+    if not terms:
+        return False
+    shared = terms & request_terms
+    return len(shared) >= 2 and len(shared) * 2 >= len(terms)
 
 
 def _requested_operations(text: str) -> tuple[frozenset[str], frozenset[str]]:
@@ -1329,6 +1350,8 @@ def _request_binding(request_text: str, request_words: str) -> tuple[str, str, s
         )
     }
     if len(explicit) != 1:
+        # Zero explicit keys is as ambiguous as two: the request named no
+        # answer key, so the binding is not the stage's to infer.
         return None
     bound_key = next(iter(explicit))
     outputs = {
@@ -1848,14 +1871,24 @@ def _rebuild_criterion(
                 safe_message="A reviewed check declares an unreviewed numeric operation.",
             )
         if request_binding is None:
+            # The admitted request names no single numeric question this check
+            # can be bound to: no operation, a contradicted operation, one
+            # operation governing two columns, no output file it asked to
+            # write, or no explicit answer key. The stage cannot say which
+            # question the user approved, so it abstains - it never lets the
+            # model pick a question and build the criterion around it.
             raise ProviderError(
                 "invalid_response",
                 safe_message=(
-                    "The admitted request does not name one operation, one column and "
-                    "one output the criterion can bind to."
+                    "The admitted request leaves the numeric question ambiguous, "
+                    "so no reviewed check can be bound to it."
                 ),
             )
         bound_operation, bound_column, bound_output, bound_key = request_binding
+        # The request established the (operation, column, output, key) the
+        # reviewed check has to answer: every part of the criterion is the
+        # request's own, and a criterion that measures another column or
+        # answers elsewhere is planning a question the user never approved.
         if csv_operation != bound_operation:
             raise ProviderError(
                 "invalid_response",

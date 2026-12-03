@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy.exc import IntegrityError
 
 from src.openship.chat.models import Message
 from src.openship.providers.contracts import ProviderTurnResult
@@ -278,6 +277,7 @@ def test_expired_clarification_does_not_claim_new_message():
 
 
 def test_primary_message_uniqueness_survives_clarification_support():
+    """One extending run_id may own multiple primary messages of a role (049)."""
     with TestSessionLocal() as db:
         _, _, conversation, run, _ = _identity(db)
         db.add(
@@ -288,17 +288,21 @@ def test_primary_message_uniqueness_survives_clarification_support():
                 content="one",
             )
         )
-        db.flush()
-        with pytest.raises(IntegrityError), db.begin_nested():
-            db.add(
-                Message(
-                    conversation_id=conversation.id,
-                    run_id=run.id,
-                    role="assistant",
-                    content="duplicate",
-                )
+        db.add(
+            Message(
+                conversation_id=conversation.id,
+                run_id=run.id,
+                role="assistant",
+                content="two",
             )
-            db.flush()
+        )
+        db.flush()
+        assert (
+            db.query(Message)
+            .filter_by(run_id=run.id, role="assistant", message_kind="primary")
+            .count()
+            == 2
+        )
 
 
 @pytest.mark.parametrize("state", ["queued", "running"])

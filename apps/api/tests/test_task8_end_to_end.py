@@ -1,4 +1,9 @@
-"""Compiled chat-v6 Task 8 input staging and refusal journeys."""
+"""Compiled chat-v6 Task 8 input staging and refusal journeys.
+
+The shared lane fixture (``test_v6_composed_worker_postgres.v6_pg``) yields the
+owned-schema :class:`PgTestScope`, so every journey here opens the scope's
+session factory (``v6_pg.sessions``) and mutates through ``v6_pg.engine``.
+"""
 
 from __future__ import annotations
 
@@ -34,27 +39,30 @@ from src.openship.providers.configuration import destination_label
 from src.openship.providers.control import InvocationControl
 from src.openship.providers.errors import SAFE_MESSAGES
 from src.openship.providers.registry import _adapter_factories
-from src.openship.runs import task_graph as task_graph_module
 from src.openship.runs.dispatch import UnsupportedGraphVersion, resolve_graph
 from src.openship.runs.inbox.admission import submit_message
 from src.openship.runs.inbox.contracts import MessageAdmissionRequest
 from src.openship.runs.inbox.promotion import promote_next_message
 from src.openship.runs.models import Event, Outbox, ProviderAttempt, Run, RunJob
+from src.openship.runs.nodes import execution as execution_nodes
 from src.openship.runs.queue import claim_run
 from src.openship.runs.sessions.models import ConversationSession
-from src.openship.runs.task_graph import _committed_steps, _pending_step
 from src.openship.runs.tasks import inputs as task_inputs
-from src.openship.runs.tasks.contracts import TaskDecisionCommand
-from src.openship.runs.tasks.decisions import apply_decision
 from src.openship.runs.tasks.models import (
     TaskDecisionRecord,
     TaskInputBinding,
+    TaskPlanRecord,
     TaskRecord,
     TaskStepAttempt,
 )
-from src.openship.runs.tasks.state import read_plan, read_progress
+from src.openship.runs.tasks.state import read_plan
 from src.openship.runs.tasks.task_context import TaskExecutionContext
-from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+from src.openship.runs.tasks.v6_contracts import (
+    ExecutionConfigV6,
+    TaskDecisionCommandV2,
+    read_canonical_plan,
+)
+from src.openship.runs.tasks.v6_decisions import apply_task_decision_v2
 from src.openship.runs.worker import Worker
 from src.openship.sandboxes import profiles as sandbox_profiles
 from src.openship.sandboxes import tool as sandbox_tool
@@ -114,6 +122,168 @@ def _store_lane_artifact(store, project_id, conversation_id, data: bytes) -> Art
     )
 
 
+#: The one plan step the plan answer, the consumer's durable rows, its bindings and
+#: every probe use.
+CONSUMER_STEP = "analyze"
+
+#: The producer step the seeded workspace-read attempts belong to. It is a
+#: different step on purpose: the refusals assert that the CONSUMER step gains no
+#: binding or successful attempt, so the producer's attempts must never share its id.
+PRODUCER_STEP = "read"
+
+#: The interpretation answer: the admitted turn is a task.
+_ASSESSMENT = {
+    "classification": "task",
+    "explanation": "A committed file can be analyzed by this step.",
+    "evidence_refs": [],
+    "missing_information": [],
+    "failure": "none",
+    "step_id": None,
+    "unknowns": [],
+    "risks": [],
+    "recommended_recovery_action": None,
+}
+
+#: The planning answer on the CURRENT contract: ``goal``/``summary``/``constraints``
+#: and steps naming ``id``/``title``/``capability`` only. The step declares no
+#: ``input_names``: the consumer's own tool call names the artifact it consumes,
+#: so staging is decided at dispatch from that call, not from the plan.
+_PLAN_ANSWER = {
+    "plan": {
+        "goal": "Read the committed file and print it",
+        "summary": "One python step prints the committed file's contents.",
+        "constraints": [],
+        "steps": [
+            {
+                "id": CONSUMER_STEP,
+                "title": "Print the committed file's contents",
+                "intent": "Print the committed file's contents.",
+                "capability": "python_execute",
+            }
+        ],
+    }
+}
+
+
+class _ScriptedStream:
+    def __init__(self, items):
+        self.items = iter(items)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self.items)
+        except StopIteration:
+            raise StopAsyncIteration from None
+
+    async def aclose(self):
+        return None
+
+
+def _install_scripted_model(monkeypatch, bound_id: list[str], model_calls: list):
+    """Answer each stage from the markers the CURRENT product prompts carry.
+
+    The model SDK transport is the only replaced edge: the interpretation
+    stage, the planning stage, the step's tool turn and the synthesis stage
+    each get their pre-written answer, selected by the stage header the
+    product itself renders. A request no marker describes is refused loudly.
+    """
+
+    class SyntheticModelTransport:
+        async def create(self, **kwargs):
+            prompt = kwargs["messages"][-1]["content"]
+            model_calls.append(
+                (
+                    kwargs.get("tool_choice"),
+                    tuple(tool["function"]["name"] for tool in kwargs.get("tools", ())),
+                )
+            )
+            if kwargs.get("tools"):
+                assert bound_id, "the consumer leg runs only after seeding"
+                chunks = [
+                    sdk_tool_chunk(
+                        fragments=[
+                            {
+                                "index": 0,
+                                "id": "analyze-call-1",
+                                "type": "function",
+                                "name": "python_execute",
+                                "arguments": json.dumps(
+                                    {
+                                        "source": "print('consumed')\n",
+                                        "input_ids": {"bound.txt": bound_id[0]},
+                                        "parameters": {},
+                                        "output_media": {},
+                                    }
+                                ),
+                            }
+                        ],
+                        finish_reason="tool_calls",
+                    )
+                ]
+            elif "Stage: interpret the admitted conversation turn." in prompt:
+                chunks = provider_stream(
+                    "openai", text=(json.dumps({"assessment": _ASSESSMENT}),)
+                )
+            elif "Stage: draft the executable plan for the admitted turn." in prompt:
+                chunks = provider_stream("openai", text=(json.dumps(_PLAN_ANSWER),))
+            elif "Stage: synthesize final verified answer" in prompt:
+                chunks = provider_stream(
+                    "openai",
+                    text=("The committed file was analyzed and verified.",),
+                )
+            else:
+                raise AssertionError(
+                    f"no scripted answer describes this stage request: {prompt[:120]!r}"
+                )
+            return _ScriptedStream(chunks)
+
+    def adapter_factory(_profile):
+        return make_adapter("openai", SyntheticModelTransport())
+
+    monkeypatch.setitem(_adapter_factories, "openai", adapter_factory)
+
+
+def _assert_parked_on_plan_confirmation(db, task: TaskRecord) -> None:
+    """A parked Copilot run owes one open plan confirmation on its only step.
+
+    The run has released its session writer while it waits, so the durable
+    ledger is read directly (the admitted-context reader refuses a snapshot
+    whose owner has moved on): the current revision's canonical plan names the
+    one consumer step, an open decision pins that revision, and no attempt or
+    skip has settled any step - the next eligible step is still the first.
+    """
+    row = (
+        db.query(TaskPlanRecord)
+        .filter_by(task_id=task.id, revision=task.current_revision)
+        .one()
+    )
+    plan = read_canonical_plan(row)
+    assert plan is not None
+    assert [step.id for step in plan.steps] == [CONSUMER_STEP]
+    decision = (
+        db.query(TaskDecisionRecord).filter_by(task_id=task.id, state="open").one()
+    )
+    assert decision.plan_revision == task.current_revision
+    committed = {
+        attempt.step_id
+        for attempt in db.query(TaskStepAttempt).filter_by(task_id=task.id).all()
+        if attempt.status in {"succeeded", "failed", "interrupted"}
+    } | set(json.loads(task.skipped_steps_json or "[]"))
+    assert not committed
+    pending = next(
+        (
+            (index, step.id)
+            for index, step in enumerate(plan.steps)
+            if step.id not in committed and set(step.dependencies) <= committed
+        ),
+        None,
+    )
+    assert pending == (0, CONSUMER_STEP)
+
+
 @pytest.mark.postgres
 def test_v6_worker_composes_admitted_input_through_staging_and_reload(
     v6_pg, monkeypatch, tmp_path
@@ -150,107 +320,9 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
     profile["limits"] = {"max_attempts": 12}
     configure_profiles(monkeypatch, [profile], "primary-fixture")
 
-    assessment = {
-        "classification": "task",
-        "explanation": "A committed file can be analyzed by this step.",
-        "evidence_refs": [],
-        "missing_information": [],
-        "failure": "none",
-        "step_id": None,
-        "unknowns": [],
-        "risks": [],
-        "recommended_recovery_action": None,
-    }
-    plan_answer = {
-        "assessment": assessment,
-        "plan": {
-            "intent": "Read the committed file and analyze it.",
-            "constraints": [],
-            "steps": [
-                {
-                    "id": "analyze",
-                    "intent": "Print the committed file's contents.",
-                    "depends_on": [],
-                    "capability": "python_execute",
-                    "profile_id": None,
-                    "expected_outputs": [],
-                    "completion_checks": ["The file contents are printed."],
-                }
-            ],
-        },
-    }
-
     bound_id: list[str] = []
-    model_calls = []
-
-    class SyntheticModelTransport:
-        async def create(self, **kwargs):
-            choices = kwargs.get("tool_choice")
-            prompt = kwargs["messages"][-1]["content"]
-            model_calls.append(
-                (
-                    choices,
-                    tuple(tool["function"]["name"] for tool in kwargs.get("tools", ())),
-                )
-            )
-            if kwargs.get("tools"):
-                assert bound_id, "the consumer leg runs only after seeding"
-                chunks = [
-                    sdk_tool_chunk(
-                        fragments=[
-                            {
-                                "index": 0,
-                                "id": "analyze-call-1",
-                                "type": "function",
-                                "name": "python_execute",
-                                "arguments": json.dumps(
-                                    {
-                                        "source": "print('consumed')\n",
-                                        "input_ids": {"bound.txt": bound_id[0]},
-                                        "parameters": {},
-                                        "output_media": {},
-                                    }
-                                ),
-                            }
-                        ],
-                        finish_reason="tool_calls",
-                    )
-                ]
-            elif "Stage: assessment_and_plan." in prompt:
-                chunks = provider_stream("openai", text=(json.dumps(plan_answer),))
-            elif "Stage: assessment." in prompt:
-                chunks = provider_stream(
-                    "openai",
-                    text=(json.dumps({"assessment": assessment}),),
-                )
-            else:
-                chunks = provider_stream(
-                    "openai",
-                    text=("The committed file was analyzed and verified.",),
-                )
-
-            class Stream:
-                def __init__(self, items):
-                    self.items = iter(items)
-
-                def __aiter__(self):
-                    return self
-
-                async def __anext__(self):
-                    try:
-                        return next(self.items)
-                    except StopIteration:
-                        raise StopAsyncIteration from None
-
-                async def aclose(self):
-                    return None
-
-            return Stream(chunks)
-
-    def adapter_factory(_profile):
-        return make_adapter("openai", SyntheticModelTransport())
-
-    monkeypatch.setitem(_adapter_factories, "openai", adapter_factory)
+    model_calls: list = []
+    _install_scripted_model(monkeypatch, bound_id, model_calls)
 
     captured_uploads = []
     staged_observations = []
@@ -293,7 +365,7 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
     )
 
     suffix = uuid.uuid4().hex
-    with v6_pg() as db:
+    with v6_pg.sessions() as db:
         user = User(
             username=f"v6_scratch_{suffix}",
             email=f"v6_scratch_{suffix}@example.test",
@@ -382,45 +454,39 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
             session_row.owner_fence,
         ) == ("running", claim.fence, run_id, claim.fence)
 
-    worker = Worker(worker_id=claim.worker_id, session_factory=v6_pg)
+    worker = Worker(worker_id=claim.worker_id, session_factory=v6_pg.sessions)
     try:
         assert worker.process_job(claim)
     finally:
         worker.close()
 
-    with v6_pg() as waiting_session:
+    with v6_pg.sessions() as waiting_session:
         waiting = waiting_session.get(Run, run_id)
         assert waiting.status == "waiting_plan"
         task = waiting_session.query(TaskRecord).filter_by(run_id=run_id).one()
-        waiting_context = TaskExecutionContext.from_admitted(
-            run_id=run_id,
-            execution=execution,
-            task_id=task.id,
-            plan_revision=task.current_revision,
-            plan_digest=task.digest,
-        )
-        waiting_plan = read_plan(waiting_session, context=waiting_context)
-        waiting_projection = read_progress(waiting_session, context=waiting_context)
-        assert waiting_projection.pending_decision is not None
-        assert _pending_step(
-            waiting_plan, {}, waiting_projection, _committed_steps(waiting_projection)
-        ) == (0, "analyze")
+        _assert_parked_on_plan_confirmation(waiting_session, task)
         task_id = task.id
 
-    with v6_pg() as db:
+    with v6_pg.sessions() as db:
         task = db.query(TaskRecord).filter_by(run_id=run_id).one()
         request = (
             db.query(TaskDecisionRecord).filter_by(task_id=task.id, state="open").one()
         )
-        apply_decision(
+        parked_session = db.get(ConversationSession, session_id)
+        apply_task_decision_v2(
             db,
             principal_id=user.id,
-            run_id=run_id,
-            command=TaskDecisionCommand(
+            task_id=task.id,
+            command=TaskDecisionCommandV2(
                 client_request_id=uuid.uuid4(),
                 request_id=request.request_id,
-                plan_revision=request.plan_revision,
+                session_id=parked_session.id,
+                epoch=int(parked_session.epoch),
+                task_id=task.id,
+                originating_run_id=request.run_id,
+                plan_revision=int(task.current_revision),
                 expected_digest=request.expected_digest,
+                allowance_revision=1,
                 action="confirm",
             ),
             now=datetime.now(UTC),
@@ -462,10 +528,10 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
         execution=execution,
         credential_resolver=lambda _name: None,
         artifact_store=store,
-        session_factory=v6_pg,
+        session_factory=v6_pg.sessions,
         claim=next_claim.claim,
     )
-    gateway = ToolGateway(v6_pg)
+    gateway = ToolGateway(v6_pg.sessions)
     published = asyncio.run(
         gateway.execute_tool(
             claim=next_claim.claim,
@@ -481,13 +547,13 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
         )
     )
     assert published.status == "succeeded", published.error
-    with v6_pg() as attempt_db:
+    with v6_pg.sessions() as attempt_db:
         attempt_db.add(
             TaskStepAttempt(
                 task_id=task_id,
                 run_id=run_id,
                 plan_revision=1,
-                step_id="read",
+                step_id=PRODUCER_STEP,
                 ordinal=1,
                 graph_version=6,
                 status="succeeded",
@@ -496,7 +562,7 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
         )
         attempt_db.commit()
 
-    with v6_pg() as probe:
+    with v6_pg.sessions() as probe:
         probe_task = probe.query(TaskRecord).filter_by(run_id=run_id).one()
         probe_context = TaskExecutionContext.from_admitted(
             run_id=run_id,
@@ -506,32 +572,31 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
             plan_digest=probe_task.digest,
         )
         probe_plan = read_plan(probe, context=probe_context)
-        assert [step.id for step in probe_plan.steps] == ["analyze"]
+        assert [step.id for step in probe_plan.steps] == [CONSUMER_STEP]
 
-    worker = Worker(worker_id=next_claim.claim.worker_id, session_factory=v6_pg)
+    worker = Worker(worker_id=next_claim.claim.worker_id, session_factory=v6_pg.sessions)
     try:
         assert worker.process_job(next_claim.claim), model_calls
     finally:
         worker.close()
 
-    with v6_pg() as fresh:
+    with v6_pg.sessions() as fresh:
         completed = fresh.get(Run, run_id)
         assert completed.status == "completed", completed.error_code
-        task = fresh.query(TaskRecord).filter_by(run_id=run_id).one()
-        context = TaskExecutionContext.from_admitted(
-            run_id=run_id,
-            execution=execution,
-            task_id=task.id,
-            plan_revision=task.current_revision,
-            plan_digest=task.digest,
+        # The settled run has released its session writer, so the consumer
+        # step's durable attempts are read straight from the ledger.
+        consumer_attempts = (
+            fresh.query(TaskStepAttempt)
+            .filter_by(task_id=task_id, step_id=CONSUMER_STEP)
+            .order_by(TaskStepAttempt.ordinal)
+            .all()
         )
-        projection = read_progress(fresh, context=context)
-        assert projection.attempts
-        assert projection.attempts[0].status == "succeeded"
-        assert projection.attempts[0].step_id == "analyze"
+        assert consumer_attempts
+        assert consumer_attempts[0].status == "succeeded"
+        assert consumer_attempts[0].step_id == CONSUMER_STEP
         bindings = (
             fresh.query(TaskInputBinding)
-            .filter_by(task_id=task_id, step_id="analyze")
+            .filter_by(task_id=task_id, step_id=CONSUMER_STEP)
             .all()
         )
         assert len(bindings) == 1
@@ -545,7 +610,7 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
         )
         binding_id = binding.id
         binding_artifact = binding.artifact
-        assert binding.step_id == "analyze"
+        assert binding.step_id == CONSUMER_STEP
         consumer_operation = (
             fresh.query(ToolOperation)
             .filter_by(
@@ -556,26 +621,26 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
         input_refs = json.loads(consumer_operation.input_artifact_refs)
         assert input_refs[0]["pin"]["binding_id"] == str(binding.id)
         assert input_refs[0]["pin"]["task_id"] == str(task_id)
-        assert input_refs[0]["pin"]["step_id"] == "analyze"
+        assert input_refs[0]["pin"]["step_id"] == CONSUMER_STEP
         completed_attempt = (
             fresh.query(TaskStepAttempt)
-            .filter_by(task_id=task_id, step_id="analyze", status="succeeded")
+            .filter_by(task_id=task_id, step_id=CONSUMER_STEP, status="succeeded")
             .one()
         )
         completed_attempt_id = completed_attempt.id
-        assert completed_attempt.step_id == "analyze"
+        assert completed_attempt.step_id == CONSUMER_STEP
         assert any(data == payload for data in captured_uploads), captured_uploads
         assert staged_observations, staged_observations
 
-    with v6_pg() as reloaded:
+    with v6_pg.sessions() as reloaded:
         reloaded_binding = reloaded.get(TaskInputBinding, binding_id)
         assert reloaded_binding is not None
         assert reloaded_binding.id == binding_id
         assert reloaded_binding.artifact == binding_artifact
-        assert reloaded_binding.step_id == "analyze"
+        assert reloaded_binding.step_id == CONSUMER_STEP
         reloaded_attempt = (
             reloaded.query(TaskStepAttempt)
-            .filter_by(task_id=task_id, step_id="analyze", status="succeeded")
+            .filter_by(task_id=task_id, step_id=CONSUMER_STEP, status="succeeded")
             .one()
         )
         assert reloaded_attempt.operation_id == completed_attempt.operation_id
@@ -672,107 +737,9 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
     profile["limits"] = {"max_attempts": 12}
     configure_profiles(monkeypatch, [profile], "primary-fixture")
 
-    assessment = {
-        "classification": "task",
-        "explanation": "A committed file can be analyzed by this step.",
-        "evidence_refs": [],
-        "missing_information": [],
-        "failure": "none",
-        "step_id": None,
-        "unknowns": [],
-        "risks": [],
-        "recommended_recovery_action": None,
-    }
-    plan_answer = {
-        "assessment": assessment,
-        "plan": {
-            "intent": "Read the committed file and analyze it.",
-            "constraints": [],
-            "steps": [
-                {
-                    "id": "analyze",
-                    "intent": "Print the committed file's contents.",
-                    "depends_on": [],
-                    "capability": "python_execute",
-                    "profile_id": None,
-                    "expected_outputs": [],
-                    "completion_checks": ["The file contents are printed."],
-                }
-            ],
-        },
-    }
-
     bound_id: list[str] = []
-    model_calls = []
-
-    class SyntheticModelTransport:
-        async def create(self, **kwargs):
-            choices = kwargs.get("tool_choice")
-            prompt = kwargs["messages"][-1]["content"]
-            model_calls.append(
-                (
-                    choices,
-                    tuple(tool["function"]["name"] for tool in kwargs.get("tools", ())),
-                )
-            )
-            if kwargs.get("tools"):
-                assert bound_id, "the consumer leg runs only after seeding"
-                chunks = [
-                    sdk_tool_chunk(
-                        fragments=[
-                            {
-                                "index": 0,
-                                "id": "analyze-call-1",
-                                "type": "function",
-                                "name": "python_execute",
-                                "arguments": json.dumps(
-                                    {
-                                        "source": "print('consumed')\n",
-                                        "input_ids": {"bound.txt": bound_id[0]},
-                                        "parameters": {},
-                                        "output_media": {},
-                                    }
-                                ),
-                            }
-                        ],
-                        finish_reason="tool_calls",
-                    )
-                ]
-            elif "Stage: assessment_and_plan." in prompt:
-                chunks = provider_stream("openai", text=(json.dumps(plan_answer),))
-            elif "Stage: assessment." in prompt:
-                chunks = provider_stream(
-                    "openai",
-                    text=(json.dumps({"assessment": assessment}),),
-                )
-            else:
-                chunks = provider_stream(
-                    "openai",
-                    text=("The committed file was analyzed and verified.",),
-                )
-
-            class Stream:
-                def __init__(self, items):
-                    self.items = iter(items)
-
-                def __aiter__(self):
-                    return self
-
-                async def __anext__(self):
-                    try:
-                        return next(self.items)
-                    except StopIteration:
-                        raise StopAsyncIteration from None
-
-                async def aclose(self):
-                    return None
-
-            return Stream(chunks)
-
-    def adapter_factory(_profile):
-        return make_adapter("openai", SyntheticModelTransport())
-
-    monkeypatch.setitem(_adapter_factories, "openai", adapter_factory)
+    model_calls: list = []
+    _install_scripted_model(monkeypatch, bound_id, model_calls)
 
     captured_uploads = []
     staged_observations = []
@@ -815,7 +782,7 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
     )
 
     suffix = uuid.uuid4().hex
-    with v6_pg() as db:
+    with v6_pg.sessions() as db:
         user = User(
             username=f"v6_ref_{suffix}",
             email=f"v6_ref_{suffix}@example.test",
@@ -904,45 +871,39 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
             session_row.owner_fence,
         ) == ("running", claim.fence, run_id, claim.fence)
 
-    worker = Worker(worker_id=claim.worker_id, session_factory=v6_pg)
+    worker = Worker(worker_id=claim.worker_id, session_factory=v6_pg.sessions)
     try:
         assert worker.process_job(claim)
     finally:
         worker.close()
 
-    with v6_pg() as waiting_session:
+    with v6_pg.sessions() as waiting_session:
         waiting = waiting_session.get(Run, run_id)
         assert waiting.status == "waiting_plan"
         task = waiting_session.query(TaskRecord).filter_by(run_id=run_id).one()
-        waiting_context = TaskExecutionContext.from_admitted(
-            run_id=run_id,
-            execution=execution,
-            task_id=task.id,
-            plan_revision=task.current_revision,
-            plan_digest=task.digest,
-        )
-        waiting_plan = read_plan(waiting_session, context=waiting_context)
-        waiting_projection = read_progress(waiting_session, context=waiting_context)
-        assert waiting_projection.pending_decision is not None
-        assert _pending_step(
-            waiting_plan, {}, waiting_projection, _committed_steps(waiting_projection)
-        ) == (0, "analyze")
+        _assert_parked_on_plan_confirmation(waiting_session, task)
         task_id = task.id
 
-    with v6_pg() as db:
+    with v6_pg.sessions() as db:
         task = db.query(TaskRecord).filter_by(run_id=run_id).one()
         request = (
             db.query(TaskDecisionRecord).filter_by(task_id=task.id, state="open").one()
         )
-        apply_decision(
+        parked_session = db.get(ConversationSession, session_id)
+        apply_task_decision_v2(
             db,
             principal_id=user.id,
-            run_id=run_id,
-            command=TaskDecisionCommand(
+            task_id=task.id,
+            command=TaskDecisionCommandV2(
                 client_request_id=uuid.uuid4(),
                 request_id=request.request_id,
-                plan_revision=request.plan_revision,
+                session_id=parked_session.id,
+                epoch=int(parked_session.epoch),
+                task_id=task.id,
+                originating_run_id=request.run_id,
+                plan_revision=int(task.current_revision),
                 expected_digest=request.expected_digest,
+                allowance_revision=1,
                 action="confirm",
             ),
             now=datetime.now(UTC),
@@ -984,10 +945,10 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
         execution=execution,
         credential_resolver=lambda _name: None,
         artifact_store=store,
-        session_factory=v6_pg,
+        session_factory=v6_pg.sessions,
         claim=next_claim.claim,
     )
-    gateway = ToolGateway(v6_pg)
+    gateway = ToolGateway(v6_pg.sessions)
 
     def _publish_read(call_tag: str):
         return asyncio.run(
@@ -1009,13 +970,13 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
     published = _publish_read("workspace-read")
     assert published.status == "succeeded", published.error
     if scenario != "required":
-        with v6_pg() as attempt_db:
+        with v6_pg.sessions() as attempt_db:
             attempt_db.add(
                 TaskStepAttempt(
                     task_id=task_id,
                     run_id=run_id,
                     plan_revision=1,
-                    step_id="read",
+                    step_id=PRODUCER_STEP,
                     ordinal=1,
                     graph_version=6,
                     status="succeeded",
@@ -1039,13 +1000,13 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
                 )
             )
             assert second.status == "succeeded", second.error
-            with v6_pg() as attempt_db:
+            with v6_pg.sessions() as attempt_db:
                 attempt_db.add(
                     TaskStepAttempt(
                         task_id=task_id,
                         run_id=run_id,
                         plan_revision=1,
-                        step_id="read",
+                        step_id=PRODUCER_STEP,
                         ordinal=2,
                         graph_version=6,
                         status="succeeded",
@@ -1063,7 +1024,7 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
 
         def observe_bind_after_mutating_committed_result(db, **kwargs):
             if kwargs.get("operation_id") == target_operation_id:
-                with v6_pg.begin() as mutation:
+                with v6_pg.sessions.begin() as mutation:
                     operation = mutation.get(ToolOperation, target_operation_id)
                     result = json.loads(operation.result_json)
                     result["sha256"] = "f" * 64
@@ -1071,7 +1032,7 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
                     operation.result_digest = hashlib.sha256(
                         operation.result_json.encode("utf-8")
                     ).hexdigest()
-                with v6_pg() as observed:
+                with v6_pg.sessions() as observed:
                     operation = observed.get(ToolOperation, target_operation_id)
                     interposed_ledger_write.append(
                         (operation.result_json, operation.result_digest)
@@ -1085,7 +1046,7 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
         )
 
     refusal_observations = []
-    original_project = task_graph_module._project_gateway_refusal
+    original_project = execution_nodes._project_gateway_refusal
 
     def observe_projected_refusal(refused, **kwargs):
         projected = original_project(refused, **kwargs)
@@ -1095,10 +1056,10 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
         return projected
 
     monkeypatch.setattr(
-        task_graph_module, "_project_gateway_refusal", observe_projected_refusal
+        execution_nodes, "_project_gateway_refusal", observe_projected_refusal
     )
 
-    with v6_pg() as before:
+    with v6_pg.sessions() as before:
         operations_before = before.query(ToolOperation).filter_by(run_id=run_id).count()
         attempts_before = (
             before.query(TaskStepAttempt).filter_by(task_id=task_id).count()
@@ -1120,13 +1081,13 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
             .all()
         ]
 
-    worker = Worker(worker_id=next_claim.claim.worker_id, session_factory=v6_pg)
+    worker = Worker(worker_id=next_claim.claim.worker_id, session_factory=v6_pg.sessions)
     try:
         assert worker.process_job(next_claim.claim), model_calls
     finally:
         worker.close()
 
-    with v6_pg() as fresh:
+    with v6_pg.sessions() as fresh:
         completed = fresh.get(Run, run_id)
         failure = (
             fresh.query(Event).filter_by(run_id=run_id, type="run.failed").one_or_none()
@@ -1134,7 +1095,7 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
         failure_payload = json.loads(failure.payload) if failure is not None else None
         bindings = (
             fresh.query(TaskInputBinding)
-            .filter_by(task_id=task_id, step_id="analyze")
+            .filter_by(task_id=task_id, step_id=CONSUMER_STEP)
             .all()
         )
         provider_attempts = (
@@ -1173,7 +1134,7 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
         ]
         analyze_successes = (
             fresh.query(TaskStepAttempt)
-            .filter_by(task_id=task_id, step_id="analyze", status="succeeded")
+            .filter_by(task_id=task_id, step_id=CONSUMER_STEP, status="succeeded")
             .count()
         )
         python_operations = (
@@ -1243,7 +1204,7 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
         else:
             assert producer_rows_after == producer_rows_before
 
-    with v6_pg() as after_rollback:
+    with v6_pg.sessions() as after_rollback:
         assert (
             after_rollback.query(ToolOperation).filter_by(run_id=run_id).count(),
             after_rollback.query(TaskStepAttempt).filter_by(task_id=task_id).count(),
@@ -1265,13 +1226,13 @@ def _run_journey(v6_pg, monkeypatch, tmp_path, scenario: str):
         assert producer_rows_after_rollback == producer_rows_after
         assert (
             after_rollback.query(TaskInputBinding)
-            .filter_by(task_id=task_id, step_id="analyze")
+            .filter_by(task_id=task_id, step_id=CONSUMER_STEP)
             .count()
             == 0
         )
         assert (
             after_rollback.query(TaskStepAttempt)
-            .filter_by(task_id=task_id, step_id="analyze", status="succeeded")
+            .filter_by(task_id=task_id, step_id=CONSUMER_STEP, status="succeeded")
             .count()
             == 0
         )

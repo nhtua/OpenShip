@@ -490,7 +490,7 @@ def test_provider_cannot_switch_inside_active_episode():
         session_factory=TestSessionLocal,
     )
     other = _runtime(
-        FakeClients(["wrong provider"]),
+        FakeClients(["wrong provider\nBasis: conversational"]),
         run_id=initial.run_id,
         session_id=initial.execution.session_id,
         conversation_id=initial.execution.task_context.conversation_id,
@@ -506,13 +506,26 @@ def test_provider_cannot_switch_inside_active_episode():
     )
     thread = {"configurable": {"thread_id": str(uuid4())}}
     graph.invoke({"new_input": _input("first", 0)}, config=thread, durability="sync")
+    # Fresh new_input on the same extending run may switch provider, while
+    # resuming or recovering mid-episode refuses any model config switch.
     active_runtime = other
+    graph.invoke({"new_input": _input("continue", 2)}, config=thread, durability="sync")
+    assert len(other.clients.requests) == 1
+    graph.invoke(
+        {
+            "new_input": _input("waiting", 4),
+            "committed_request": {"request_id": str(uuid4())},
+        },
+        config=thread,
+        durability="sync",
+    )
+    active_runtime = initial
     from src.openship.providers.errors import ProviderError
 
     with pytest.raises(ProviderError) as refused:
-        graph.invoke({"new_input": _input("continue", 2)}, config=thread, durability="sync")
+        graph.invoke({"invocation_mode": "recover"}, config=thread, durability="sync")
     assert refused.value.code == "unsupported_capability"
-    assert other.clients.requests == []
+    assert len(initial.clients.requests) == 1
 
 
 def test_context_overflow_retains_input_and_stops_before_generation():

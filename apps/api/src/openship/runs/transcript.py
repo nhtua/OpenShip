@@ -260,8 +260,14 @@ def commit_public_response(
     conversation_id: UUID,
     run_id: UUID,
     response: str,
+    input_frontier: int = 0,
 ):
-    """Commit a stable public response identity before its checkpoint reference."""
+    """Commit a stable public response identity before its checkpoint reference.
+
+    One native run extends across turns, so the identity is keyed by the turn's
+    input frontier as well as the run: each turn appends its own reply instead
+    of colliding with the run's first one.
+    """
     import uuid
 
     from .sessions.history import append_session_entry
@@ -271,7 +277,9 @@ def commit_public_response(
     session = db.get(ConversationSession, session_id)
     if session is None or session.conversation_id != conversation_id:
         raise ProviderError("configuration_error")
-    identity = uuid.uuid5(session.id, f"run:{run_id}:final-response")
+    identity = uuid.uuid5(
+        session.id, f"run:{run_id}:frontier:{input_frontier}:final-response"
+    )
     message = db.get(Message, identity)
     if message is None:
         message = Message(

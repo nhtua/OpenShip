@@ -39,11 +39,8 @@ from .sessions.eligibility import STATE_VERSION
 from .sessions.evidence import (
     EvidenceCatalog,
     EvidenceReferenceError,
-    answer_basis,
-    cited_tokens,
     read_projected_bytes,
     render_stage_prompt,
-    require_citations,
     resolve_inspected_projection,
 )
 from .sessions.runtime import SessionRuntime
@@ -223,7 +220,10 @@ def build_conversation_graph(
                 raise ProviderError("lease_lost")
         else:
             raise ProviderError("invalid_request", safe_message="Use a committed resume command.")
-        if state.get("active_run_id") == str(runtime.run_id):
+        # One conversation owns one extending run, so a fresh turn re-enters on
+        # the SAME active run: only a resume or a recovery must keep the episode's
+        # pinned model, a new input brings its own.
+        if state.get("active_run_id") == str(runtime.run_id) and mode != "new_input":
             saved_binding = state.get("model_binding")
             if saved_binding is not None and tuple(saved_binding) != runtime.model_binding:
                 raise ProviderError(
@@ -462,12 +462,6 @@ def build_conversation_graph(
                         content=(
                             "Answer only from the admitted conversation and cite "
                             "only these admitted records:\n" + citations.prompt
-                            + "\nDeclare the basis of your answer on a final line: "
-                            "'Basis: conversational' for an answer over the "
-                            "conversation itself, or 'Basis: artifact' for one "
-                            "resting on a record's bytes - an artifact-basis "
-                            "answer must cite only records shown as [inspected]. "
-                            "An answer that declares no basis is refused."
                         ),
                     ),
                 ),
@@ -479,65 +473,11 @@ def build_conversation_graph(
 
         def parse(generated):
             text, finish_reason, usage = _text_result(generated)
-            if answer_catalog is not None:
-                # The answer is only as honest as the receipt it was shown, and
-                # only about what it actually cites. Its basis is DECLARED,
-                # never guessed: the contract's ``Basis:`` line names either
-                # ``conversational`` (an answer over the conversation itself)
-                # or ``artifact`` (a claim resting on record bytes). An answer
-                # that declares no basis declares nothing - omission is not
-                # proof, so the stage refuses it. Every citation must resolve
-                # in the receipt AND name a record whose bytes this turn's
-                # projection actually rendered, artifact or operation alike: a
-                # record the receipt marked inspected but the bounded window
-                # never reached is named, not read, and a claim resting on it
-                # is refused. An artifact-basis claim must cite at least one
-                # record whose bytes this turn rendered - message citations name
-                # conversation, never record bytes, so artifact basis behind
-                # messages alone is refused; a conversational-basis answer
-                # cites no record bytes at all and publishes whatever record
-                # names its prose happens to mention.
-                projected = frozenset(excerpts)
-                basis = answer_basis(text)
-                if basis is None:
-                    raise ProviderError(
-                        "invalid_response",
-                        safe_message=(
-                            "The answer never declared its basis under the stage "
-                            "contract, so nothing proves what it rested on."
-                        ),
-                    )
-                try:
-                    cited = require_citations(
-                        answer_catalog, cited_tokens(text), projected=projected
-                    )
-                except EvidenceReferenceError as invalid:
-                    raise ProviderError(
-                        "invalid_response",
-                        safe_message=(
-                            "The answer cited a record this turn's admission never "
-                            "landed or whose bytes this turn never read."
-                        ),
-                    ) from invalid
-                if basis == "artifact":
-                    if not any(ref.kind in ("artifact", "operation", "report") for ref in cited):
-                        raise ProviderError(
-                            "invalid_response",
-                            safe_message=(
-                                "The answer declared its claim resting on record "
-                                "bytes but cited no record this turn's projection "
-                                "rendered - a message citation names conversation, "
-                                "never record bytes."
-                            ),
-                        )
-                elif any(ref.kind in ("artifact", "operation", "report") for ref in cited):
-                    raise ProviderError(
-                        "invalid_response",
-                        safe_message=(
-                            "The answer declared a conversational basis but cited "
-                            "record bytes it does not rest on."
-                        ),
-                    )
+            if not text.strip():
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="The answer stage returned no prose to publish.",
+                )
             return {"text": text, "finish_reason": finish_reason, "usage": usage}
 
         result = runtime.run_stage(

@@ -149,11 +149,33 @@ def build_stage_context(
             or replayed.model_binding != model_binding
             or _canonical_request(replayed.request) != _canonical_request(request)
         ):
-            raise ProviderError(
-                "invalid_request",
-                safe_message=(
-                    "the replayed stage input receipt does not match this admission."
-                ),
+            from ..tasks.v6_state import task_for_run
+
+            existing_task = task_for_run(db, runtime.run_id) if purpose == "plan" else None
+            post_step_revision = (
+                purpose == "plan"
+                and existing_task is not None
+                and existing_task.current_revision >= 1
+                and replayed.catalog.session_id == catalog.session_id
+                and replayed.catalog.run_id == catalog.run_id
+                and replayed.model_binding == model_binding
+                and replayed.catalog.digest != catalog.digest
+            )
+            if not post_step_revision:
+                raise ProviderError(
+                    "invalid_request",
+                    safe_message=(
+                        "the replayed stage input receipt does not match this admission."
+                    ),
+                )
+            return StageContext(
+                request=request,
+                catalog=catalog,
+                input_digest=input_digest,
+                evidence_digest=catalog.digest,
+                model_binding=model_binding,
+                entry_ids=tuple(entry.id for entry in state.entries),
+                input_frontier=state.input_frontier,
             )
         # The replay answers with the COMMITTED snapshot itself, not a fresh
         # derivation that happens to agree: the planning stage plans over

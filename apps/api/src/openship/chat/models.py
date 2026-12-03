@@ -9,7 +9,6 @@ from sqlalchemy import (
     String,
     Text,
     func,
-    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 
@@ -67,12 +66,7 @@ class Message(Base):
     role = Column(String(20), nullable=False)
     message_kind = Column(String(24), nullable=False, server_default="primary")
     content = Column(Text, nullable=False)
+    #: A native v6 conversation re-queues one ``run_id`` across turns, so several
+    #: primary messages legitimately share it; planning049 drops the per-run
+    #: UNIQUE for the conversation's own run identity.
     created_at = Column(DateTime(timezone=True), server_default=func.now())
-
-    __table_args__ = (
-        Index(
-            "ix_messages_run_id_role", "run_id", "role", unique=True,
-            sqlite_where=text("run_id IS NOT NULL AND message_kind = 'primary'"),
-            postgresql_where=text("run_id IS NOT NULL AND message_kind = 'primary'"),
-        ),
-    )

@@ -68,7 +68,7 @@ from .v6_contracts import (
     TaskPlanV2,
     TaskSummaryV2,
 )
-from .v6_state import TaskCycleError, bind_task_run, validate_attempt_cycle
+from .v6_state import TaskCycleError, validate_attempt_cycle
 
 REQUEST_EXPIRY = timedelta(hours=24)
 #: The dimensions a grant can grow: every renewable dimension, linear growth
@@ -622,57 +622,57 @@ def _uncertain_lane_dispatches(
     )
 
 
-def _create_successor_run(
+def _requeue_origin_run(
     db: Session,
     *,
-    task: TaskRecord,
     session: ConversationSession,
-    origin: Run,
-) -> Run:
-    """The authorized successor: one queued v6 run plus one command intent.
-
-    The shape mirrors the maintained admission door: the run carries the
-    session identity and the graph thread it resumes, fenced one past the run
-    the consumed request belongs to, with a fresh ``RunJob`` at its fence and
-    the maintained outbox door creating the single ``run.execute`` command
-    intent for that queued generation (idempotent per run and generation).
-    The lineage binding goes through 14's maintained door so a later decision
-    can name the successor as its own origin. What the successor may spend
-    is the granted allowance; re-pinning its own execution configuration is
-    Task 16/18 material (spec §11), so the run's stays unrecorded here.
-    """
-    # The person answered the wait this session parked: the durable disposition
-    # moves back to live so the successor's claim can acquire its writer (the
-    # maintained claim door admits only an active or idle session, and the park
-    # released this one to ``waiting``).
+    run_id: UUID,
+    now: datetime,
+) -> Run | None:
+    """Re-queue a parked v6 run on the same lineage and exit waiting status."""
+    origin_run = db.get(Run, run_id)
+    origin_job = (
+        db.query(RunJob)
+        .filter_by(run_id=run_id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if origin_run is None or origin_run.status in {"queued", "running"}:
+        return None
     if session.status == "waiting":
         session.status = "active"
-        session.updated_at = datetime.now(UTC)
-    successor = Run(
-        conversation_id=task.conversation_id,
-        project_id=task.project_id,
-        session_id=session.id,
-        graph_thread_id=str(session.id),
-        status="queued",
-        attempt=0,
-        fence=int(origin.fence or 0) + 1,
-        kind="chat",
-        graph_version=6,
-    )
-    db.add(successor)
+        session.updated_at = now
+    origin_run.status = "queued"
+    origin_run.attempt = 0
+    origin_run.error_code = None
+    origin_run.ended_at = None
+    origin_run.provider_started_at = None
+    origin_run.execution_started_at = None
+    origin_run.execution_deadline_at = None
+    origin_run.updated_at = now
+    if origin_job is None:
+        origin_job = RunJob(
+            run_id=origin_run.id,
+            fence=origin_run.fence,
+            dispatch_generation=1,
+        )
+        db.add(origin_job)
+    else:
+        origin_job.owner_id = None
+        origin_job.lease_until = None
+        origin_job.available_at = now
+        origin_job.dispatch_generation += 1
+    transport = db.query(MessageTransportState).filter_by(id=1).one_or_none()
+    if transport is not None:
+        enqueue_run(
+            db,
+            origin_run.id,
+            origin_job.dispatch_generation,
+            epoch=transport.transport_epoch,
+        )
     db.flush()
-    job = RunJob(run_id=successor.id, fence=successor.fence)
-    db.add(job)
-    db.flush()
-    transport = db.query(MessageTransportState).filter_by(id=1).one()
-    enqueue_run(
-        db,
-        successor.id,
-        job.dispatch_generation,
-        epoch=transport.transport_epoch,
-    )
-    bind_task_run(db, task_id=task.id, run_id=successor.id)
-    return successor
+    return origin_run
 
 
 def apply_task_decision_v2(
@@ -1022,72 +1022,50 @@ def apply_task_decision_v2(
     # the draft, and dispatch is refused until a real canonical plan exists.
     resuming_run_id = None
     if grant_kinds or (command.action in RESUMING_ACTIONS and plan_digest is not None):
-        pending_successor = None
-        for binding in db.query(TaskRunBinding).filter_by(task_id=task_id).all():
-            candidate = db.get(Run, binding.run_id)
-            if candidate is not None and candidate.status == "queued":
-                pending_successor = candidate
-                break
-        if pending_successor is not None:
-            resuming_run_id = pending_successor.id
-        else:
-            successor = _create_successor_run(
-                db,
-                task=task,
-                session=session,
-                origin=db.get(Run, request.run_id),
-            )
-            resuming_run_id = successor.id
-        request.resuming_run_id = resuming_run_id
-        db.flush()
-        # The origin run that parked this wait must leave the waiting set it
-        # holds the execution slot in: the successor carries the resumed
-        # episode, and the origin's slot is released (queued) so a later
-        # inbox reconcile can admit a fresh turn on a conversation whose
-        # episode has settled.
-        origin_run = db.get(Run, request.run_id)
-        if origin_run and origin_run.status in {
-            "waiting_input",
-            "waiting_plan",
-            "waiting_config",
-        }:
-            origin_run.status = "completed"
-            origin_run.error_code = None
-    elif command.action == "answer" and plan_digest is None:
-        # A plan-less wait's answer owns no successor (publication, not the
-        # wait, mints the plan), so the episode resumes on the parked origin
-        # itself: the same run re-enters through its own checkpoint at the next
-        # command generation. The claim door admits only an active or idle
-        # session and the park released this one to ``waiting``, so the durable
-        # disposition moves back to live before the command is re-queued.
+        # One native conversation owns ONE extending run: the wait resumes by
+        # re-queuing the run that parked it, at a fresh dispatch generation,
+        # instead of minting a second lineage beside it. The recorded
+        # ``resuming_run_id`` then names that same run -- the authorization the
+        # successor hooks read, not a new row.
+        requeued = _requeue_origin_run(
+            db, session=session, run_id=request.run_id, now=now
+        )
+        if requeued is not None:
+            resuming_run_id = requeued.id
+            request.resuming_run_id = resuming_run_id
+            db.flush()
+    elif command.action == "provide_guidance" or (
+        command.action == "answer" and plan_digest is None
+    ):
+        # A plan-less wait's answer or guidance owns no successor, so the
+        # parked origin re-enters through its own checkpoint at the next
+        # command generation and exits ``waiting`` status.
+        _requeue_origin_run(db, session=session, run_id=request.run_id, now=now)
+    elif command.action in STOPPING_ACTIONS:
         origin_run = db.get(Run, request.run_id)
         origin_job = (
             db.query(RunJob)
-            .filter_by(run_id=origin_run.id)
+            .filter_by(run_id=request.run_id)
             .with_for_update()
             .populate_existing()
             .one_or_none()
         )
-        if origin_job is not None and origin_run.status in {
+        if session.status == "waiting":
+            session.status = "idle"
+            session.updated_at = now
+        if origin_run is not None and origin_run.status in {
             "waiting_input",
             "waiting_plan",
             "waiting_config",
         }:
-            if session.status == "waiting":
-                session.status = "active"
-                session.updated_at = now
-            origin_run.status = "queued"
+            origin_run.status = "cancelled"
             origin_run.error_code = None
-            origin_job.available_at = now
-            origin_job.dispatch_generation += 1
-            transport = db.query(MessageTransportState).filter_by(id=1).one()
-            enqueue_run(
-                db,
-                origin_run.id,
-                origin_job.dispatch_generation,
-                epoch=transport.transport_epoch,
-            )
-            db.flush()
+            origin_run.ended_at = now
+            origin_run.updated_at = now
+        if origin_job is not None:
+            origin_job.owner_id = None
+            origin_job.lease_until = None
+        db.flush()
 
     result = TaskDecisionResultV2(
         schema_version=2,

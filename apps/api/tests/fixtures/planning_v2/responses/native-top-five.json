@@ -102,7 +102,7 @@
     },
     "answer": {
       "parts": [
-        "{\"plan\": {\"goal\": \"List the five cities with the highest wage, most first, into top-five.json under key highest\", \"summary\": \"One python step ranks the admitted chart data by wage, most first, and writes the top five with the highest wage it saw.\", \"constraints\": [], \"steps\": [{\"id\": \"rank\", \"title\": \"Rank the top five wages\", \"capability\": \"python_execute\", \"input_names\": [\"chart-data.csv\"], \"output_aliases\": [\"top-five.json\"], \"reviewed_checks\": [{\"criterion_id\": \"highest-wage\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"chart-data.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"max\", \"json_path\": [\"highest\"], \"output_alias\": \"top-five.json\"}]}]}}"
+        "{\"plan\": {\"goal\": \"List the five cities with the highest wage, most first, into top-five.json under key highest\", \"summary\": \"One python step ranks the admitted chart data by wage, most first, and writes the top five with the highest wage it saw.\", \"constraints\": [], \"steps\": [{\"id\": \"rank\", \"title\": \"Rank the top five wages\", \"capability\": \"python_execute\", \"input_names\": [\"chart-data.csv\"], \"output_aliases\": [\"top-five.json\"], \"reviewed_checks\": [{\"criterion_id\": \"top-five-shape\", \"kind\": \"json_shape\", \"required\": true, \"output_alias\": \"top-five.json\", \"required_keys\": [\"highest\", \"cities\"]}]}]}}"
       ],
       "finish_reason": "stop",
       "usage": [

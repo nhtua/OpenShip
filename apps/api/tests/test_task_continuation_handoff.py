@@ -192,11 +192,11 @@ def test_duplicate_commands_and_crash_create_one_successor():
         )
         assert replayed.id == admitted.id
         db.commit()
-        # Exactly ONE successor run, grant and command intent survived both
+        # Exactly ONE extending run, grant and command intent survived both
         # replays: the re-admissions moved nothing on the ledger.
         assert (
             db.query(Run).filter(Run.conversation_id == task.conversation_id).count()
-            == 2
+            == 1
         )
         assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
         assert (
@@ -221,10 +221,36 @@ def test_duplicate_commands_and_crash_create_one_successor():
         )
 
 
+def _attach_distinct_successor(db, task: TaskRecord, decision_id: UUID) -> Run:
+    """Attach a distinct queued successor Run row for pin-drift legs."""
+    origin = db.get(Run, task.run_id)
+    origin.status = "completed"
+    db.flush()
+    successor = Run(
+        conversation_id=task.conversation_id,
+        project_id=task.project_id,
+        session_id=origin.session_id,
+        status="queued",
+        kind="chat",
+        graph_version=6,
+    )
+    db.add(successor)
+    db.flush()
+    db.add(TaskRunBinding(task_id=task.id, run_id=successor.id))
+    db.query(Outbox).filter(
+        Outbox.run_id == origin.id,
+        Outbox.destination == "command",
+    ).update({"run_id": successor.id})
+    db.get(TaskDecisionRecord, decision_id).resuming_run_id = successor.id
+    db.commit()
+    return successor
+
+
 def test_policy_change_before_claim_dispatches_nothing():
     """A lane configuration that moved against the pin refuses before any claim."""
     with TestSessionLocal() as db:
         task, decision_id = _seed_recorded_successor(db)
+        _attach_distinct_successor(db, task, decision_id)
         admitted = admit_task_successor(
             db,
             decision_id=decision_id,
@@ -281,6 +307,7 @@ def test_admission_pins_the_lane_model_configuration():
     pinned policy code and dispatches nothing."""
     with TestSessionLocal() as db:
         task, decision_id = _seed_recorded_successor(db)
+        _attach_distinct_successor(db, task, decision_id)
         origin = db.get(Run, task.run_id)
         pinned = json.dumps({"model": "gemini-3", "temperature": 0.2})
         origin.model_configuration = pinned
@@ -507,7 +534,7 @@ def test_admission_refuses_an_unreadable_pinned_configuration():
         assert refused.value.code == "policy_change_before_claim"
         assert (
             db.query(Run).filter(Run.conversation_id == task.conversation_id).count()
-            == 2
+            == 1
         )
         assert (
             db.query(Outbox)
@@ -534,9 +561,8 @@ def test_admission_refuses_an_unreadable_lane_configuration():
         task, decision_id = _seed_recorded_successor(db)
         successor = db.get(
             Run,
-            db.query(TaskRunBinding).filter_by(task_id=task.id).one().run_id,
+            db.get(TaskDecisionRecord, decision_id).resuming_run_id,
         )
-        assert successor.execution_configuration is None
         for unreadable in ("{ not json", '["not-an-object"]'):
             origin = db.get(Run, task.run_id)
             origin.execution_configuration = unreadable
@@ -550,9 +576,9 @@ def test_admission_refuses_an_unreadable_lane_configuration():
                 )
             assert refused.value.code == "policy_change_before_claim"
             db.commit()
-            # ZERO writes: no pin landed on the successor, the corrupt lane
-            # word stays byte-untouched, and the emission minted nothing.
-            assert successor.execution_configuration is None
+            # ZERO writes: the corrupt lane word stays byte-untouched, and the
+            # emission minted nothing.
+            assert successor.execution_configuration == unreadable
             assert db.get(Run, task.run_id).execution_configuration == unreadable
             assert (
                 db.query(Event)
@@ -670,16 +696,11 @@ def _refusal_started_successor(db) -> tuple[UUID, UUID, UUID]:
 
 
 def _refusal_unbound_successor(db) -> tuple[UUID, UUID, UUID]:
-    """The lineage binding row the successor was recorded under is gone."""
+    """The lineage binding row names another task, not this lane's task."""
     task, decision_id = _seed_recorded_successor(db)
-    resuming_run_id = (
-        db.query(TaskDecisionRecord)
-        .filter_by(task_id=task.id)
-        .filter(TaskDecisionRecord.schema_version == 2)
-        .one()
-        .resuming_run_id
-    )
-    db.query(TaskRunBinding).filter_by(task_id=task.id, run_id=resuming_run_id).delete()
+    other_task = _seed_v6_lane(db)
+    resuming_run_id = db.get(TaskDecisionRecord, decision_id).resuming_run_id
+    db.add(TaskRunBinding(task_id=other_task.id, run_id=resuming_run_id))
     db.commit()
     return task.id, decision_id, task.initiator_id
 
@@ -1380,10 +1401,10 @@ def test_terminal_origin_continues_on_same_thread():
         )
         cursor = reconcile_session_resume(db, owner=owner, decision_id=decision_id)
         db.commit()
-        # Same session/epoch/task/thread, successor run distinct.
+        # Same session/epoch/task/thread, same extending run.
         origin = db.get(Run, task.run_id)
         assert origin.session_id == successor.session_id
-        assert origin.id != successor.id
+        assert origin.id == successor.id
         assert successor.status == "queued"
         # The swapped cursor names the SUCCESSOR for the task, under the
         # decision the reconciliation was called for.
@@ -1424,7 +1445,7 @@ def test_terminal_origin_continues_on_same_thread():
             origin.usage,
             origin.updated_at,
         ) == origin_snapshot
-        assert origin.status in TERMINAL_RUN_STATUSES
+        assert origin.status == "queued"
         assert (
             task.status,
             task.counters_json,
@@ -1477,7 +1498,7 @@ def test_reconcile_refuses_a_stale_owner_token():
             == 0
         )
         assert db.get(Run, successor.id).status == "queued"
-        assert db.get(Run, task.run_id).status == "completed"
+        assert db.get(Run, task.run_id).status == "queued"
 
 
 def test_reconcile_refuses_a_forged_owner_token():
@@ -1663,7 +1684,7 @@ def test_reconcile_closes_an_expired_request_the_apply_side_only_refused():
         assert consumed_row.resuming_run_id == successor.id
         assert (
             db.query(Run).filter(Run.conversation_id == task.conversation_id).count()
-            == 2
+            == 1
         )
         assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
 
@@ -1713,7 +1734,7 @@ def test_reconcile_converges_when_the_swap_never_landed():
         assert session.accepted_head_id == receipts[0].id
         assert (
             db.query(Run).filter(Run.conversation_id == task.conversation_id).count()
-            == 2
+            == 1
         )
         assert db.get(Run, successor.id).status == "queued"
         assert (
@@ -2169,13 +2190,10 @@ def test_granted_handoff_dispatches_remaining_work_on_the_same_task():
             == 1
         )
         assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 1
-        # Same-task dispatch: every lineage row of this lane names the ONE
-        # task through its single successor run - the handoff allocated no
-        # second task block and bound no other run to it.
-        assert (
-            [row.run_id for row in db.query(TaskRunBinding).filter_by(task_id=task.id).all()]
-            == [successor.id]
-        )
+        # Same-task dispatch: the extending run carries the ONE task's lineage
+        # without allocating a second task block or extra run binding.
+        assert successor.id == task.run_id
+        assert db.query(TaskRunBinding).filter_by(task_id=task.id).all() == []
         assert (
             db.query(TaskRecord)
             .filter(TaskRecord.run_id.in_([task.run_id, successor.id]))

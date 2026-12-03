@@ -217,6 +217,11 @@ cd ../..
 # TEST_POSTGRES_URL + OPENSHIP_TEST_PLANNING_V2_POSTGRES come from the
 # owned unit env; NEVER CREATE/DROP a PG database from any test)
 cd apps/api
+# whole gate lane, sharded (the launcher adds the admission-module ignore;
+# marker is 'postgres and not jetstream', so broker modules stay in the broker
+# lane; default 2 shards because every shard replays its own Alembic chain
+# against the one Postgres service):
+OPENSHIP_TEST_PLANNING_V2_POSTGRES=1 uv run python scripts/run_selected_tests.py --pg-lane
 OPENSHIP_TEST_PLANNING_V2_POSTGRES=1 uv run pytest -q -m postgres \
   --ignore=tests/integration/test_tool_admission_postgres.py \
   tests/integration/test_session_checkpoints_postgres.py \

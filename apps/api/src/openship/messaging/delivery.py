@@ -105,7 +105,12 @@ def resolved_wait_reconciliation(db: Session, run: Run) -> bool:
         .filter(TaskDecisionRecord.schema_version == 2)
         .all()
     )
-    resumed = [row for row in rows if row.resuming_run_id is not None]
+    # One native conversation owns one extending run, so a recorded successor
+    # that IS this run carries no second lineage: only another run's successor
+    # composes with the session-resume reconciler here.
+    resumed = [
+        row for row in rows if row.resuming_run_id not in (None, run.id)
+    ]
     if resumed:
         if len(resumed) > 1:
             raise TaskDecisionError(
@@ -117,9 +122,14 @@ def resolved_wait_reconciliation(db: Session, run: Run) -> bool:
         return False
     # A multi-wait task legitimately records several historical schema-2 rows
     # (one per wait it opened). The wait this run parked is the row that run
-    # owns, so resolve by the run rather than assuming a single ledger row and
-    # crashing on ``one_or_none``.
-    current = [row for row in rows if row.run_id == run.id]
+    # owns and that no recorded resume has carried forward yet, so resolve by
+    # the run rather than assuming a single ledger row and crashing on
+    # ``one_or_none``.
+    current = [
+        row
+        for row in rows
+        if row.run_id == run.id and row.resuming_run_id is None
+    ]
     if len(current) > 1:
         raise TaskDecisionError(
             "policy_change_before_claim",

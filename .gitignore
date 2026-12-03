@@ -12,6 +12,7 @@
 
 # Node.js / Vue3
 node_modules/
+.pnpm-store/
 dist/
 build/
 *.tsbuildinfo

@@ -59,6 +59,7 @@ from src.openship.runs.sessions.checkpointer import (
     GuardedPostgresSaver,
     OwnershipError,
 )
+from src.openship.runs.sessions.eligibility import STATE_VERSION
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.sessions.ownership import SessionOwner
 from src.openship.runs.sessions.restore import (
@@ -90,7 +91,7 @@ from tests.fixtures.planning_v2.pg_scope import (
 )
 
 pytestmark = pytest.mark.postgres
-HEAD_REVISION = "planning047"
+HEAD_REVISION = "planning049"
 CHECKPOINT_TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
 LEASE_LIVE = timedelta(minutes=5)
 BASE = datetime(2026, 10, 1, tzinfo=UTC)
@@ -459,7 +460,7 @@ def live_lane(pg_lane):
             project_id=project.id,
             epoch=1,
             graph_version=6,
-            state_version=1,
+            state_version=STATE_VERSION,
             status="active",
             owner_run_id=run.id,
             owner_fence=1,
@@ -1289,7 +1290,7 @@ def _restore_pair_lane(pg_lane, tmp_path):
                 project_id=project.id,
                 epoch=1,
                 graph_version=6,
-                state_version=1,
+                state_version=STATE_VERSION,
                 status="active",
                 owner_run_id=run.id,
                 owner_fence=1,
@@ -1526,7 +1527,9 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
         )
 
         # The CONSISTENT restore keeps exact identity and REAL admission
-        # PROCEEDS: a queued run is created and the frontier is bound.
+        # PROCEEDS: the session's own extending run is re-queued (one
+        # conversation owns one run, so no second lineage is minted) and the
+        # frontier is bound.
         good_message_id = uuid_module.uuid4()
         db.add(
             Message(
@@ -1562,8 +1565,8 @@ def test_cli_audit_blocks_inconsistent_restore_before_admission(pg_lane, live_la
             db.query(Run)
             .filter(Run.conversation_id == uuid_module.UUID(rows["good"]["conversation"]))
             .count()
-            == 2
-        )
+            == 1
+        ), "the resumed conversation keeps its one extending run"
 
     with psycopg.connect(pg_lane.url()) as conn:
         good_status = conn.execute(

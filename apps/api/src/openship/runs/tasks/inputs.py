@@ -77,7 +77,7 @@ class _BindingSnapshot:
     task_conversation_id: uuid.UUID
     session_identity: tuple[uuid.UUID, int]
     plan_identity: tuple[int, str]
-    producer_run_id: uuid.UUID
+    producer_run_id: uuid.UUID | None
     binding_id: uuid.UUID | None
     artifact: ArtifactRef
 
@@ -333,30 +333,34 @@ def bind_task_input(
     artifact: ArtifactRef,
     purpose: str,
 ) -> TaskInputBinding:
-    """Bind one input in an integration-owned transaction.
+    """Bind one exact, verified artifact in an owned transaction.
 
-    The caller's pending work is never committed or rolled back. A distinct
-    connection is required so its uncommitted state cannot authorize the bind.
+    The caller's transaction boundary is preserved: nothing is committed or
+    rolled back on ``db``. The row is written and committed on a physically
+    distinct connection so the durable binding is evidence for the
+    verification door even when the caller's transaction later fails.
     """
     engine = db.get_bind()
-    with _independent_session(db):
-        pass
     with Session(bind=engine, expire_on_commit=False) as owned_db:
-        binding = _bind_task_input(
-            owned_db,
-            claim=claim,
-            task_id=task_id,
-            plan_revision=plan_revision,
-            step_id=step_id,
-            artifact=artifact,
-            purpose=purpose,
-            bytes_verified=False,
-        )
-        from ...execution.admission import require_live_claim_at_db_clock
+        try:
+            binding = _bind_task_input(
+                owned_db,
+                claim=claim,
+                task_id=task_id,
+                plan_revision=plan_revision,
+                step_id=step_id,
+                artifact=artifact,
+                purpose=purpose,
+                bytes_verified=False,
+            )
+            from ...execution.admission import require_live_claim_at_db_clock
 
-        require_live_claim_at_db_clock(owned_db, claim)
-        owned_db.commit()
-        return binding
+            require_live_claim_at_db_clock(owned_db, claim)
+            owned_db.commit()
+        except Exception:
+            owned_db.rollback()
+            raise
+    return binding
 
 
 def _bind_task_input(
@@ -455,9 +459,14 @@ def _bind_task_input(
             size_bytes=row.size_bytes,
             media_type=row.media_type,
         )
-        if row.status != "ready":
+        if row.status != "ready" or row.mutability != "immutable":
             raise _refused(
                 "task_input_unavailable", "The exact task input is not ready"
+            )
+        if row.sha256 == "0" * 64:
+            raise _refused(
+                "task_input_digest_changed",
+                "The task input digest is unverified",
             )
         if actual != artifact:
             raise _refused(
@@ -471,9 +480,15 @@ def _bind_task_input(
                 "The task input has no producer run and is incomplete",
             )
         producer = db.get(Run, producer_run_id)
+        if producer is None:
+            # The pinned producer Run row is gone: a deleted producer is a
+            # missing authority, not an artifact whose reference changed.
+            raise _refused(
+                "task_input_producer_missing",
+                "The task input has no producer run and is incomplete",
+            )
         if (
-            producer is None
-            or producer.project_id != run.project_id
+            producer.project_id != run.project_id
             or producer.conversation_id != run.conversation_id
         ):
             raise _refused(
@@ -658,6 +673,8 @@ def _bind_task_input(
         or current_run.conversation_id != run_conversation_id
         or current is None
         or current.status != "ready"
+        or current.mutability != "immutable"
+        or current.sha256 == "0" * 64
         or current.project_id != run_project_id
         or current.conversation_id != run_conversation_id
         or current.sha256 != artifact.sha256
@@ -672,7 +689,7 @@ def _bind_task_input(
     from ...execution.admission import require_live_claim_at_db_clock
 
     if existing is not None:
-        if existing.producer_run_id is None:
+        if existing.producer_run_id is None or producer_run_id is None:
             raise _refused(
                 "task_input_producer_missing",
                 "The task input binding has no producer run and is incomplete",

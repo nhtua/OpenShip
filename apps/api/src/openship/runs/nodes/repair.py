@@ -97,7 +97,10 @@ def remaining_inference_budget(db, runtime, task_id: UUID) -> str | None:
     loop = budget._effective_limits()
     attempts = (
         db.query(ProviderAttempt)
-        .filter(ProviderAttempt.run_id == runtime.claim.run_id)
+        .filter(
+            ProviderAttempt.run_id == runtime.claim.run_id,
+            ProviderAttempt.fence == runtime.claim.fence,
+        )
         .all()
     )
     attempt_limit = min(runtime.model_config.limits.max_attempts, loop.max_generation_attempts)

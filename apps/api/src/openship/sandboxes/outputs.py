@@ -186,7 +186,7 @@ def validate_outputs(request: ExecutionRequest, result: ExecutionResult) -> dict
                     f"output {alias!r} is not well-formed JSON",
                     code="json_invalid", alias=alias,
                 ) from failure
-        else:
+        elif spec.media_type in ("text/plain", "text/csv"):
             try:
                 _text(data)
             except (UnicodeError, ValueError) as failure:
@@ -194,5 +194,10 @@ def validate_outputs(request: ExecutionRequest, result: ExecutionResult) -> dict
                     f"output {alias!r} is not valid UTF-8 text",
                     code="text_invalid", alias=alias,
                 ) from failure
+        else:
+            raise OutputValidationFailed(
+                f"output {alias!r} has an unsupported media type",
+                code="invalid_output", alias=alias,
+            )
         validated[alias] = data
     return validated

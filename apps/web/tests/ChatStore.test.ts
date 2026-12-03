@@ -136,6 +136,42 @@ describe('chat store', () => {
     await vi.waitFor(() => expect(chat.messages.some((item) => item.content === 'Here is the answer')).toBe(true))
   })
 
+  // ONE extending run_id: the admission named the run this conversation's card
+  // already describes, so the follow-up advances THAT card — one entry for the
+  // conversation, the same run_id, and the work the run did so far stays.
+  it('keeps one extending run card when a follow-up is admitted on the same run_id', async () => {
+    const chat = useChatStore()
+    chat.currentConversation = { id: 'c1', title: 'Test', created_at: '', updated_at: '' }
+    const operation = {
+      id: 'call-one', run_id: 'run-extend', conversation_id: 'c1',
+      logical_call_id: 'call-one', capability_id: 'tavily_web_search',
+      capability_version: '1.0.0', manifest_digest: 'b'.repeat(64),
+      status: 'succeeded', error_code: null, error: null,
+      result: { query: 'call-one', items: [] }, artifacts: [], attempts: [],
+      created_at: '2026-11-01T00:00:00Z', updated_at: '2026-11-01T00:00:01Z',
+      finished_at: '2026-11-01T00:00:01Z',
+    }
+    chat.runCards.set('c1', {
+      run_id: 'run-extend', kind: 'chat', graph_version: 2, status: 'succeeded',
+      started_at: '2026-11-01T00:00:00Z', ended_at: '2026-11-01T00:01:00Z',
+      usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10, cached_input_tokens: null, reasoning_tokens: null, source: 'provider' },
+      error_code: null, error_message: null, model: null, attempts: [],
+      operations: [operation], operations_next_cursor: null,
+    })
+    mockRunsApi.submitTurn.mockResolvedValue({ data: { id: 'run-extend', status: 'queued' } } as never)
+    serveStream()
+
+    await chat.sendMessage('Extend this run', 'c1')
+
+    expect(chat.runCards.size).toBe(1)
+    const card = chat.runCards.get('c1')
+    expect(card?.run_id).toBe('run-extend')
+    expect(card?.status).toBe('queued')
+    expect(card?.ended_at).toBeNull()
+    expect(card?.operations).toEqual([operation])
+    expect(card?.usage?.input_tokens).toBe(7)
+  })
+
   it('shows the user message immediately on submitMessage, before the server answers', async () => {
     const chat = useChatStore()
     chat.currentConversation = { id: 'c1', title: 'Test', created_at: '', updated_at: '' }

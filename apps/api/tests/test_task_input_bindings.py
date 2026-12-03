@@ -13,9 +13,14 @@ from sqlalchemy.exc import IntegrityError
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.chat.models import Conversation
 from src.openship.config import settings
-from src.openship.execution.admission import resolve_chat_inputs
+from src.openship.execution.admission import (
+    _require_declared_step_inputs,
+    resolve_chat_inputs,
+    resolve_operation_input_pins,
+)
 from src.openship.execution.publication import ToolPublicationError
 from src.openship.runs.models import Run, RunJob
+from src.openship.runs.sessions.eligibility import STATE_VERSION
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
 from src.openship.runs.tasks.inputs import bind_task_input
@@ -23,6 +28,12 @@ from src.openship.runs.tasks.models import (
     TaskInputBinding,
     TaskPlanRecord,
     TaskRecord,
+)
+from src.openship.runs.tasks.v6_contracts import (
+    PlannedInput,
+    StepOutputRef,
+    TaskPlanV2,
+    TaskStepV2,
 )
 from src.openship.sandboxes.tool import prepare_execution
 from tests.sandboxes.test_tool import Lane
@@ -48,7 +59,7 @@ def _v6_task(lane: Lane, monkeypatch) -> TaskRecord:
         project_id=lane.project.id,
         epoch=1,
         graph_version=6,
-        state_version=1,
+        state_version=STATE_VERSION,
         owner_run_id=lane.run.id,
         owner_fence=lane.claim.fence,
         status="active",
@@ -1029,6 +1040,7 @@ def test_sandbox_stages_only_the_bytes_from_the_current_task_binding(
                 media_type=source.media_type,
             ),
             inputs=(SimpleNamespace(alias="data", artifact=ref),),
+            operation_id=uuid.uuid4(),
             task_input_pins=(pin,),
         )
 
@@ -1092,6 +1104,7 @@ def test_sandbox_refuses_a_revoked_binding_before_reading_input_bytes(
                 media_type="text/plain",
             ),
             inputs=(SimpleNamespace(alias="data", artifact=ref),),
+            operation_id=uuid.uuid4(),
             task_input_pins=(pin,),
         )
         reads = []
@@ -1886,5 +1899,332 @@ def test_consumer_does_not_inherit_producer_permissions(tmp_path, monkeypatch):
         assert refused.value.detail["error"]["code"] == "task_source_approval_required"
         assert lane.db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
         assert lane.db.get(Run, producer_run_id) is None
+    finally:
+        lane.db.close()
+
+
+def _v6_step_declaring_inputs(
+    lane: Lane,
+    monkeypatch,
+    payloads: tuple[bytes, ...],
+    *,
+    step_output: tuple[str, str] | None = None,
+) -> tuple[TaskRecord, tuple[ArtifactRef, ...]]:
+    """A v6 task whose canonical step declares one artifact input per payload.
+
+    Unlike the :func:`_v6_task` fixture this writes the one canonical v2 plan
+    the maintained reader accepts, so the row's ``digest`` is the SHA-256 of
+    exactly its own bytes and every declared ``kind == "artifact"`` binding
+    names a stored artifact with its exact digest - the shape the backend
+    derives server-side from a step's ``input_names``, never a model- or
+    caller-supplied identity. An empty ``payloads`` writes a step that
+    declares no artifact input at all, which is what a plan whose model named
+    no inputs looks like. ``step_output`` adds an earlier producer step plus a
+    ``kind == "step_output"`` binding, which resolves only through that
+    producer and must never demand a pin. Returns the task and the stored
+    artifact refs in payload order.
+    """
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    monkeypatch.setattr(settings, "artifact_root", lane.store.root)
+    monkeypatch.setattr(settings, "artifact_storage_id", lane.store.storage_id)
+    lane.run.graph_version = 6
+    lane.run.kind = "chat"
+    session = ConversationSession(
+        conversation_id=lane.conversation.id,
+        project_id=lane.project.id,
+        epoch=1,
+        graph_version=6,
+        state_version=STATE_VERSION,
+        owner_run_id=lane.run.id,
+        owner_fence=lane.claim.fence,
+        status="active",
+    )
+    lane.db.add(session)
+    lane.db.flush()
+    lane.run.session_id = session.id
+    task = TaskRecord(
+        run_id=lane.run.id,
+        project_id=lane.project.id,
+        conversation_id=lane.conversation.id,
+        initiator_id=lane.user.id,
+        graph_version=6,
+        current_revision=1,
+        status="planned",
+    )
+    lane.db.add(task)
+    lane.db.commit()
+    refs = []
+    for payload in payloads:
+        artifact = lane.store_artifact(payload)
+        artifact.originating_run_id = lane.run.id
+        lane.db.commit()
+        refs.append(
+            ArtifactRef(
+                id=artifact.id,
+                sha256=artifact.sha256,
+                size_bytes=artifact.size_bytes,
+                media_type=artifact.media_type,
+            )
+        )
+    bindings = tuple(
+        PlannedInput(
+            binding_id=uuid.uuid5(uuid.NAMESPACE_OID, f"declared:{ref.id}"),
+            kind="artifact",
+            ref=ref.id,
+            expected_sha256=ref.sha256,
+        )
+        for ref in refs
+    )
+    if step_output is None:
+        plan_steps = (
+            TaskStepV2(
+                id="analyze",
+                title="Analyze the declared inputs.",
+                input_bindings=bindings,
+            ),
+        )
+    else:
+        producer_id, alias = step_output
+        bindings = bindings + (
+            PlannedInput(
+                binding_id=uuid.uuid5(uuid.NAMESPACE_OID, f"produced:{alias}"),
+                kind="step_output",
+                selector=StepOutputRef(step_id=producer_id, alias=alias),
+            ),
+        )
+        plan_steps = (
+            TaskStepV2(
+                id=producer_id,
+                title="Produce the aliased output.",
+                output_aliases=(alias,),
+            ),
+            TaskStepV2(
+                id="analyze",
+                title="Analyze the declared inputs.",
+                dependencies=(producer_id,),
+                input_bindings=bindings,
+            ),
+        )
+    plan = TaskPlanV2(
+        revision=1,
+        goal="Analyze exactly the declared task inputs.",
+        summary="One analyze step consumes the declared task inputs.",
+        steps=plan_steps,
+    )
+    plan_json = plan.model_dump_json()
+    digest = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
+    lane.db.add(
+        TaskPlanRecord(
+            task_id=task.id,
+            run_id=lane.run.id,
+            revision=1,
+            digest=digest,
+            status="validated",
+            plan_json=plan_json,
+        )
+    )
+    task.digest = digest
+    lane.db.commit()
+    return task, tuple(refs)
+
+
+def _store_bound_artifact(lane: Lane, task: TaskRecord, payload: bytes) -> ArtifactRef:
+    """Store an artifact and bind it to the fixture step, as a call's selection does."""
+    artifact = lane.store_artifact(payload)
+    artifact.originating_run_id = lane.run.id
+    lane.db.commit()
+    ref = ArtifactRef(
+        id=artifact.id,
+        sha256=artifact.sha256,
+        size_bytes=artifact.size_bytes,
+        media_type=artifact.media_type,
+    )
+    bind_task_input(
+        lane.db,
+        claim=lane.claim,
+        task_id=task.id,
+        plan_revision=1,
+        step_id="analyze",
+        artifact=ref,
+        purpose="data",
+    )
+    return ref
+
+
+def _bind_artifact_to_analyze(lane: Lane, task: TaskRecord, ref: ArtifactRef) -> None:
+    """Bind one artifact ref to the fixture step, as a call-driven selection does."""
+    bind_task_input(
+        lane.db,
+        claim=lane.claim,
+        task_id=task.id,
+        plan_revision=1,
+        step_id="analyze",
+        artifact=ref,
+        purpose="data",
+    )
+
+
+def _pins_for_analyze(lane: Lane, task: TaskRecord, refs: tuple[ArtifactRef, ...]):
+    """Derive the pins the maintained resolver authorizes for ``refs``, as production does."""
+    lane.db.commit()
+    return resolve_operation_input_pins(
+        lane.db,
+        claim=lane.claim,
+        task_id=task.id,
+        step_id="analyze",
+        artifacts=refs,
+    )
+
+
+def test_admitted_pin_for_an_undeclared_artifact_refuses(tmp_path, monkeypatch):
+    """A step that named its inputs admits no extra input, even a bound one."""
+    lane = Lane(tmp_path)
+    try:
+        task, (declared_ref,) = _v6_step_declaring_inputs(
+            lane, monkeypatch, (b"declared input",)
+        )
+        _bind_artifact_to_analyze(lane, task, declared_ref)
+        undeclared_ref = _store_bound_artifact(lane, task, b"named by the call only")
+
+        pins = _pins_for_analyze(lane, task, (declared_ref, undeclared_ref))
+        assert len(pins) == 2, "both durable rows authorize their own pins"
+        with pytest.raises(HTTPException) as refused:
+            _require_declared_step_inputs(
+                lane.db,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                pins=pins,
+            )
+        assert refused.value.status_code == 409
+        assert (
+            refused.value.detail["error"]["code"] == "task_input_authority_changed"
+        )
+        assert (
+            refused.value.detail["error"]["message"]
+            == "The admitted input is not an artifact the step declared"
+        )
+        assert (
+            lane.db.query(TaskInputBinding)
+            .filter_by(task_id=task.id, step_id="analyze")
+            .count()
+            == 2
+        ), "the refusal is a door, not a retraction of the durable rows"
+    finally:
+        lane.db.close()
+
+
+def test_declared_step_input_without_a_pin_still_refuses(tmp_path, monkeypatch):
+    """A call cannot run on a subset of the inputs its step was planned over."""
+    lane = Lane(tmp_path)
+    try:
+        task, refs = _v6_step_declaring_inputs(
+            lane, monkeypatch, (b"first input", b"second input")
+        )
+        for ref in refs:
+            _bind_artifact_to_analyze(lane, task, ref)
+
+        pins = _pins_for_analyze(lane, task, refs[:1])
+        assert len(pins) == 1, "only the pinned artifact carries authority"
+        with pytest.raises(HTTPException) as refused:
+            _require_declared_step_inputs(
+                lane.db,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                pins=pins,
+            )
+        assert refused.value.status_code == 409
+        assert refused.value.detail["error"]["code"] == "task_input_binding_missing"
+        assert (
+            refused.value.detail["error"]["message"]
+            == "A declared task step input carries no admitted pin"
+        )
+    finally:
+        lane.db.close()
+
+
+def test_exact_declared_pin_set_admits_the_step_inputs(tmp_path, monkeypatch):
+    """Every declared artifact carries exactly one pin: the step is admitted."""
+    lane = Lane(tmp_path)
+    try:
+        task, refs = _v6_step_declaring_inputs(
+            lane, monkeypatch, (b"first input", b"second input")
+        )
+        for ref in refs:
+            _bind_artifact_to_analyze(lane, task, ref)
+
+        pins = _pins_for_analyze(lane, task, refs)
+        assert len(pins) == len(refs)
+        assert (
+            _require_declared_step_inputs(
+                lane.db,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                pins=pins,
+            )
+            is None
+        )
+    finally:
+        lane.db.close()
+
+
+def test_declared_step_output_binding_still_demands_no_pin(tmp_path, monkeypatch):
+    """A producer alias resolves at execution, so it must not need a pin."""
+    lane = Lane(tmp_path)
+    try:
+        task, (artifact_ref,) = _v6_step_declaring_inputs(
+            lane,
+            monkeypatch,
+            (b"declared input",),
+            step_output=("prepare", "report"),
+        )
+        _bind_artifact_to_analyze(lane, task, artifact_ref)
+
+        pins = _pins_for_analyze(lane, task, (artifact_ref,))
+        assert len(pins) == 1, "only the declared artifact carries authority"
+        assert (
+            _require_declared_step_inputs(
+                lane.db,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                pins=pins,
+            )
+            is None
+        )
+    finally:
+        lane.db.close()
+
+
+def test_step_naming_no_inputs_admits_its_call_side_binding(tmp_path, monkeypatch):
+    """The deliberate gap: a step that named no inputs keeps call-side authority.
+
+    The backend derives a step's artifact bindings from the model's optional
+    ``input_names``, so the plans that name none declare an empty set. Their
+    calls select a ready conversation artifact - typically an earlier step's
+    published output - and that row was written under the live claim for this
+    very step, so it is authorized data. Refusing it would break every such
+    journey; this test pins the gap so nobody tightens the door back to an
+    empty-declared-equals-no-pins rule by accident.
+    """
+    lane = Lane(tmp_path)
+    try:
+        task, _ = _v6_step_declaring_inputs(lane, monkeypatch, ())
+        bound_ref = _store_bound_artifact(lane, task, b"selected by the call only")
+
+        pins = _pins_for_analyze(lane, task, (bound_ref,))
+        assert len(pins) == 1, "the call-side row authorizes its pin"
+        assert (
+            _require_declared_step_inputs(
+                lane.db,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                pins=pins,
+            )
+            is None
+        )
     finally:
         lane.db.close()

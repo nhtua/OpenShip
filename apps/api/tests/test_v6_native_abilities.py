@@ -2258,7 +2258,7 @@ def test_all_v6_stages_enforce_run_budget_and_post_prompt_context_limits(
                 finish_reason="tool_calls",
             ),
             ProviderTurnResult(
-                text="invalid answer without declared basis",
+                text="",
                 tool_calls=(),
                 selected_profile_id="v6-stage-limits",
                 finish_reason="stop",

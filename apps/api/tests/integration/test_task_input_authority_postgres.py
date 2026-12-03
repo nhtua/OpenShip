@@ -33,6 +33,7 @@ from src.openship.messaging.outbox import enqueue_run
 from src.openship.providers.control import InvocationControl
 from src.openship.runs.models import Run, RunJob
 from src.openship.runs.queue import claim_run, reconcile_expired
+from src.openship.runs.sessions.eligibility import STATE_VERSION
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
 from src.openship.runs.tasks.inputs import bind_task_input
@@ -618,7 +619,7 @@ def test_competing_queue_workers_have_one_persisted_session_owner(
             project_id=lane.project.id,
             epoch=1,
             graph_version=6,
-            state_version=1,
+            state_version=STATE_VERSION,
             status="active",
         )
         lane.db.add(session)
@@ -2501,7 +2502,7 @@ def test_lease_expiry_for_owned_writer_at_task_and_plan_lock_boundaries(
             project_id=lane.project.id,
             epoch=1,
             graph_version=6,
-            state_version=1,
+            state_version=STATE_VERSION,
             status="active",
         )
         lane.db.add(session)

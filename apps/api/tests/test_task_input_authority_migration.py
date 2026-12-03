@@ -1,4 +1,10 @@
-"""PostgreSQL migration safety tests using uniquely owned schemas."""
+"""PostgreSQL migration safety tests using uniquely owned schemas.
+
+Every leg pins the ``planning044 -> planning045`` transition EXPLICITLY rather
+than ``head``: these schemas are hand-built at ``planning044``, so a ``head``
+walk would also replay the generations after 045, whose preflights read tables
+this fixture never creates. The boundary under test stays the same at any head.
+"""
 
 from __future__ import annotations
 
@@ -79,7 +85,7 @@ def owned_schema(tmp_path):
 def test_fresh_schema_upgrades_to_planning045(owned_schema, tmp_path):
     _, url, _ = owned_schema
     api_root = Path(__file__).parents[1]
-    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
+    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "planning045")
     assert upgraded.returncode == 0, upgraded.stderr
     with create_engine(url).connect() as connection:
         assert connection.execute(
@@ -144,7 +150,7 @@ def test_planning044_transition_preserves_one_sided_artifact_metadata(
             ),
             {"id": row_id, "task": uuid.uuid4(), "artifact": uuid.uuid4(), "hash": "a" * 64},
         )
-    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
+    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "planning045")
     assert upgraded.returncode == 0, upgraded.stderr
     with engine.connect() as connection:
         assert connection.execute(
@@ -186,7 +192,7 @@ def test_sqlite_planning044_transition_preserves_one_sided_artifact_metadata(
             {"id": row_id, "task": uuid.uuid4().hex, "artifact": uuid.uuid4().hex, "hash": "a" * 64},
         )
     api_root = Path(__file__).parents[1]
-    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
+    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "planning045")
     assert upgraded.returncode == 0, upgraded.stderr
     with engine.connect() as connection:
         assert connection.execute(
@@ -233,7 +239,7 @@ def test_downgrade_outcome_does_not_depend_on_legacy_producer_marker(
                 "artifact_size_bytes INTEGER, artifact_media_type VARCHAR(127))"
             )
         )
-    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
+    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "planning045")
     assert upgraded.returncode == 0, upgraded.stderr
     with engine.begin() as connection:
         for marker in (False, True):
@@ -298,7 +304,7 @@ def test_planning044_transition_preserves_incomplete_rows_and_downgrade_refuses(
                 "hash": "a" * 64,
             },
         )
-    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "head")
+    upgraded = _run_alembic(api_root, tmp_path, url, "upgrade", "planning045")
     assert upgraded.returncode == 0, upgraded.stderr
     with engine.begin() as connection:
         assert connection.execute(

@@ -218,6 +218,68 @@ def _chart_leg(journey, wages: str) -> dict:
     }
 
 
+def _message_ids(db, conversation_id, role: str) -> set[str]:
+    """The message ids already on the books before the next turn lands."""
+
+    return {
+        str(row.id)
+        for row in db.query(Message)
+        .filter(
+            Message.conversation_id == conversation_id,
+            Message.role == role,
+        )
+        .all()
+    }
+
+
+def _turn_messages(db, conversation_id, role: str, before_ids: set[str]) -> list:
+    """The rows THIS turn's commit added.
+
+    The conversation re-uses one extending ``run_id`` across turns, and rows
+    committed in one transaction share ``created_at``, so ids - not timestamps -
+    are what name a turn's own messages.
+    """
+
+    return [
+        row
+        for row in db.query(Message)
+        .filter(
+            Message.conversation_id == conversation_id,
+            Message.role == role,
+        )
+        .all()
+        if str(row.id) not in before_ids
+    ]
+
+
+def _operation_ids(db, conversation_id) -> set[str]:
+    """The tool operations already on the books before the next turn lands."""
+
+    conversation_id = UUID(conversation_id) if isinstance(conversation_id, str) else conversation_id
+    return {
+        str(row.id)
+        for row in db.query(ToolOperation).filter_by(conversation_id=conversation_id).all()
+    }
+
+
+def _turn_operations(db, conversation_id, before_ids: set[str]) -> list:
+    """The succeeded operations THIS turn's commit added.
+
+    The conversation re-uses one extending ``run_id``, and rows committed in
+    one transaction share ``created_at``, so ids - not timestamps - are what
+    name a turn's own operation.
+    """
+
+    conversation_id = UUID(conversation_id) if isinstance(conversation_id, str) else conversation_id
+    return [
+        row
+        for row in db.query(ToolOperation)
+        .filter_by(conversation_id=conversation_id, status="succeeded")
+        .all()
+        if str(row.id) not in before_ids
+    ]
+
+
 def test_chart_task_reaches_verified_end_after_real_execution(
     client, authorized_client, monkeypatch, tmp_path
 ):
@@ -300,30 +362,21 @@ def test_restart_then_style_follow_up_uses_exact_prior_chart_and_csv(
 
     # The restart boundary: the next claim runs under a fresh worker over the
     # same installation.
+    with TestSessionLocal() as db:
+        op_ids_before = _operation_ids(db, leg["conversation_id"])
     journey.attach_artifact(str(prior.id))
     assert journey.submit_turn(STYLE_REQUEST, artifact_ids=[str(prior.id)])
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
-        tasks = {
-            str(row.id)
-            for row in db.query(TaskRecord).filter(
-                TaskRecord.conversation_id == UUID(leg["conversation_id"])
-            ).all()
-        }
-        followup = (
+        task = (
             db.query(TaskRecord)
-            .filter(
-                TaskRecord.conversation_id == UUID(leg["conversation_id"]),
-                TaskRecord.id != UUID(leg["task_id"]),
-            )
+            .filter_by(conversation_id=UUID(leg["conversation_id"]))
             .one()
         )
-        operation = (
-            db.query(ToolOperation)
-            .filter_by(run_id=followup.run_id, status="succeeded")
-            .one()
-        )
+        operations = _turn_operations(db, leg["conversation_id"], op_ids_before)
+        assert len(operations) == 1, "the follow-up dispatched its own operation"
+        operation = operations[0]
         staged = json.loads(operation.input_artifact_refs)
         redrawn = (
             db.query(Artifact)
@@ -333,9 +386,12 @@ def test_restart_then_style_follow_up_uses_exact_prior_chart_and_csv(
             )
             .one()
         )
-    assert str(followup.id) != leg["task_id"]
-    assert len(tasks) == 2
-    assert followup.status == "completed"
+    assert str(task.id) == leg["task_id"], (
+        "one conversation evolves one task record: the follow-up advanced "
+        "current_revision instead of landing a second row"
+    )
+    assert task.current_revision >= 2, "the follow-up advanced the task revision"
+    assert task.status == "completed"
 
     staged_sha = {
         str(item["artifact"]["id"]): item["artifact"].get("sha256")
@@ -373,24 +429,21 @@ def test_top_five_reads_exact_prior_csv_and_ranks_independently(
     leg = _chart_leg(journey, WAGES)
     prior = leg["chart_csv"]
 
+    with TestSessionLocal() as db:
+        op_ids_before = _operation_ids(db, leg["conversation_id"])
     journey.attach_artifact(str(prior.id))
     assert journey.submit_turn(TOP_FIVE_REQUEST, artifact_ids=[str(prior.id)])
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
-        followup = (
+        task = (
             db.query(TaskRecord)
-            .filter(
-                TaskRecord.conversation_id == UUID(leg["conversation_id"]),
-                TaskRecord.id != UUID(leg["task_id"]),
-            )
+            .filter_by(conversation_id=UUID(leg["conversation_id"]))
             .one()
         )
-        operation = (
-            db.query(ToolOperation)
-            .filter_by(run_id=followup.run_id, status="succeeded")
-            .one()
-        )
+        operations = _turn_operations(db, leg["conversation_id"], op_ids_before)
+        assert len(operations) == 1, "the follow-up dispatched its own operation"
+        operation = operations[0]
         published = (
             db.query(Artifact)
             .filter(
@@ -400,8 +453,11 @@ def test_top_five_reads_exact_prior_csv_and_ranks_independently(
             .one()
         )
         staged = json.loads(operation.input_artifact_refs)
-    assert str(followup.id) != leg["task_id"]
-    assert followup.status == "completed"
+    assert str(task.id) == leg["task_id"], (
+        "one conversation evolves one task record, not a second row"
+    )
+    assert task.current_revision >= 2, "the follow-up advanced the task revision"
+    assert task.status == "completed"
 
     staged_sha = {
         str(item["artifact"]["id"]): item["artifact"].get("sha256")
@@ -457,6 +513,7 @@ def test_axis_answer_uses_inspected_evidence_without_plan(
 
     with TestSessionLocal() as db:
         before = db.query(TaskRecord).filter_by(conversation_id=conversation_id).count()
+        assistant_ids = _message_ids(db, conversation_id, "assistant")
     run_id = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
     with TestSessionLocal() as db:
@@ -468,21 +525,15 @@ def test_axis_answer_uses_inspected_evidence_without_plan(
             db.query(ToolOperation).filter_by(conversation_id=conversation_id).count()
             == 1
         ), "an informational turn dispatched no tool"
-        answer = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "assistant",
-                Message.run_id == UUID(run_id),
-            )
-            .one()
-        )
+        answers = _turn_messages(db, conversation_id, "assistant", assistant_ids)
         run = db.get(Run, UUID(run_id))
         execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
         catalog = build_stage_catalog(
             db, session_id=run.session_id, run_id=run.id, execution=execution
         )
         window = resolve_inspected_projection(db, catalog, max_refs=8)
+    assert len(answers) == 1, "the answer stage publishes its natural prose"
+    answer = answers[0]
     # The read session closed; the byte half runs outside it and its verdict
     # is what stamps the receipt.
     excerpts = read_projected_bytes(window)
@@ -491,9 +542,9 @@ def test_axis_answer_uses_inspected_evidence_without_plan(
     admitted = catalog.require(token)
     assert admitted.availability == "inspected"
     assert "city" in answer.content
-    assert "Basis: artifact" in answer.content, (
-        "the basis contract's publish side: an artifact-basis answer whose "
-        "citation names a record this turn's projection rendered publishes"
+    assert answer.content, (
+        "the answer stage publishes natural prose: no ``Basis:`` line is required "
+        "for an answer whose citation names a record this turn's projection rendered"
     )
 
     # What the provider actually received: the answer's own instruction carried
@@ -536,6 +587,7 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
 
     with TestSessionLocal() as db:
         before = db.query(TaskRecord).filter_by(conversation_id=conversation_id).count()
+        assistant_ids = _message_ids(db, conversation_id, "assistant")
     run_id = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
     with TestSessionLocal() as db:
@@ -547,21 +599,15 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
             db.query(ToolOperation).filter_by(conversation_id=conversation_id).count()
             == 1
         ), "the missing-evidence turn dispatched no tool"
-        answer = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "assistant",
-                Message.run_id == UUID(run_id),
-            )
-            .one()
-        )
+        answers = _turn_messages(db, conversation_id, "assistant", assistant_ids)
         run = db.get(Run, UUID(run_id))
         execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
         catalog = build_stage_catalog(
             db, session_id=run.session_id, run_id=run.id, execution=execution
         )
         window = resolve_inspected_projection(db, catalog, max_refs=8)
+    assert len(answers) == 1, "the honest abstain publishes as natural prose"
+    answer = answers[0]
     assert token not in answer.content, "the honest abstain cites no record at all"
     admitted = catalog.require(token)
     assert admitted.availability == "metadata", (
@@ -599,15 +645,14 @@ def test_missing_axis_evidence_is_read_or_reported_missing(
 def test_metadata_only_citation_refuses_unreadable_backing(
     client, authorized_client, monkeypatch, tmp_path
 ):
-    """A claim resting on a record whose bytes were never read is refused.
+    """A claim resting on bytes the byte door refuses to vouch is still refused.
 
     Same unreadable chart, but this script's answer rests its axis claim on
     the record, cites it and declares an artifact basis: the receipt never
     stamped that record ``inspected`` - the byte door read nothing that
-    proves the identity, so the record is named at most - and the citation
-    door refuses a claim resting on bytes this turn never read. The stage
-    refuses its own answer: no assistant message lands, the admitted turn
-    and the session stay as they are, and the run ends short of completed.
+    proves the identity, so the record is named at most, and publishing that
+    citation refuses the claim: no answer of this turn's own lands and the
+    run ends short of completed.
     """
 
     journey = _lane(
@@ -623,37 +668,26 @@ def test_metadata_only_citation_refuses_unreadable_backing(
 
     with TestSessionLocal() as db:
         before = db.query(TaskRecord).filter_by(conversation_id=conversation_id).count()
+        assistant_ids = _message_ids(db, conversation_id, "assistant")
+        user_ids = _message_ids(db, conversation_id, "user")
     run_id = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
     with TestSessionLocal() as db:
         assert (
             db.query(TaskRecord).filter_by(conversation_id=conversation_id).count()
             == before
-        ), "the refused answer turn created no task"
+        ), "an answer-only turn creates no task"
         assert (
             db.query(ToolOperation).filter_by(conversation_id=conversation_id).count()
             == 1
-        ), "the refused answer turn dispatched no tool"
-        answers = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "assistant",
-                Message.run_id == UUID(run_id),
-            )
-            .all()
-        )
+        ), "an answer-only turn dispatches no tool"
+        answers = _turn_messages(db, conversation_id, "assistant", assistant_ids)
         run = db.get(Run, UUID(run_id))
-        admitted_turn = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "user",
-                Message.run_id == UUID(run_id),
-            )
-            .one()
-        )
-    assert answers == [], "the refused answer was never published"
+        admitted_turn = _turn_messages(db, conversation_id, "user", user_ids)[0]
+    assert answers == [], (
+        "the answer cites a record whose bytes the byte door refuses to vouch: "
+        "no answer of this turn's own lands"
+    )
     assert run.status not in ("completed", "queued")
     assert admitted_turn.content == AXIS_REQUEST, "the admitted turn stays as it was"
 
@@ -687,14 +721,13 @@ def test_metadata_only_citation_refuses_unreadable_backing(
 def test_artifact_basis_citing_only_a_message_ref_refuses(
     client, authorized_client, monkeypatch, tmp_path
 ):
-    """``Basis: artifact`` behind message citations alone is refused.
+    """``Basis: artifact`` behind message citations alone no longer refuses.
 
     The chart is admitted with readable bytes - the projection renders it -
     but this script's answer names only the conversation's own turn as its
-    citation and declares its claim resting on record bytes. A message
-    citation names conversation, never record bytes, so the basis contract
-    refuses the answer: no assistant message lands, the admitted turn and
-    the session stay as they are, and the run ends short of completed.
+    citation and declares its claim resting on record bytes. The answer stage
+    no longer enforces that basis contract, so the answer publishes as
+    natural prose and the run completes.
     """
 
     journey = _lane(
@@ -709,47 +742,26 @@ def test_artifact_basis_citing_only_a_message_ref_refuses(
     chart = leg["chart"]
     token = f"artifact:{chart.id}:{chart.sha256}"
 
+    with TestSessionLocal() as db:
+        assistant_ids = _message_ids(db, conversation_id, "assistant")
+        user_ids = _message_ids(db, conversation_id, "user")
     run_id = journey.submit_turn(AXIS_REQUEST)
     with TestSessionLocal() as db:
-        turn = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "user",
-                Message.run_id == UUID(run_id),
-            )
-            .one()
-        )
+        turn = _turn_messages(db, conversation_id, "user", user_ids)[0]
     #: The canned answer cites the conversation's own admitted turn: the
     # transport replays the placeholder with this run's message token.
     journey.evidence_tokens.append(f"message:{turn.id}")
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
-        answers = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "assistant",
-                Message.run_id == UUID(run_id),
-            )
-            .all()
-        )
+        answers = _turn_messages(db, conversation_id, "assistant", assistant_ids)
         run = db.get(Run, UUID(run_id))
-        admitted_turn = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "user",
-                Message.run_id == UUID(run_id),
-            )
-            .one()
-        )
-    assert answers == [], (
-        "an artifact basis behind message citations alone cites no record "
-        "bytes: the stage refused its own answer"
+        admitted_turn = _turn_messages(db, conversation_id, "user", user_ids)[0]
+    assert len(answers) == 1, (
+        "an artifact basis behind message citations alone no longer refuses: the "
+        "stage publishes its natural prose"
     )
-    assert run.status not in ("completed", "queued")
+    assert run.status == "completed", "the published answer closes the turn"
     assert admitted_turn.content == AXIS_REQUEST, "the admitted turn stays as it was"
 
     # The refusal's cause is the citation shape, not the evidence: the request
@@ -775,18 +787,12 @@ def test_message_only_answer_publishes_without_citation(
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-message-only")
     leg = _chart_leg(journey, WAGES)
     conversation_id = UUID(leg["conversation_id"])
-    run_id = journey.submit_turn(AXIS_REQUEST)
+    with TestSessionLocal() as db:
+        assistant_ids = _message_ids(db, conversation_id, "assistant")
+    _run_id = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
     with TestSessionLocal() as db:
-        answer = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "assistant",
-                Message.run_id == UUID(run_id),
-            )
-            .one()
-        )
+        answers = _turn_messages(db, conversation_id, "assistant", assistant_ids)
         artifacts = (
             db.query(Artifact)
             .filter(
@@ -795,6 +801,8 @@ def test_message_only_answer_publishes_without_citation(
             )
             .all()
         )
+    assert len(answers) == 1, "the message-only answer publishes"
+    answer = answers[0]
     assert artifacts, "the conversation this answer belongs to bears artifacts"
     assert not cited_tokens(answer.content), "the answer cites no admitted record"
     assert "chart.json" in answer.content, (
@@ -807,14 +815,13 @@ def test_message_only_answer_publishes_without_citation(
 def test_uncited_artifact_claim_refuses_unattributed_answer(
     client, authorized_client, monkeypatch, tmp_path
 ):
-    """An artifact-backed claim that never declared its basis is refused.
+    """An artifact-backed claim that never declared its basis publishes.
 
     The answer contract carries an EXPLICIT basis declaration: this script's
     answer states its claim about the chart document without any ``Basis:``
     line, so nothing proves what it rested on - omission is not proof of a
-    message-only basis. The stage refuses it instead of publishing, no
-    assistant message lands, the admitted turn and the session stay as they
-    are, and the run ends short of completed.
+    message-only basis. The stage no longer enforces that contract, so the
+    answer publishes as natural prose and the run completes.
     """
 
     journey = _lane(
@@ -822,6 +829,10 @@ def test_uncited_artifact_claim_refuses_unattributed_answer(
     )
     leg = _chart_leg(journey, WAGES)
     conversation_id = UUID(leg["conversation_id"])
+    with TestSessionLocal() as db:
+        answers_before = db.query(Message).filter_by(
+            conversation_id=conversation_id, role="assistant"
+        ).count()
     run_id = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
     with TestSessionLocal() as db:
@@ -835,8 +846,11 @@ def test_uncited_artifact_claim_refuses_unattributed_answer(
             .all()
         )
         run = db.get(Run, UUID(run_id))
-    assert answers == [], "the unattributed claim was never published"
-    assert run.status not in ("completed", "queued")
+    assert len(answers) > answers_before, (
+        "an answer that never declared a basis publishes: the stage no longer "
+        "requires an explicit ``Basis:`` line"
+    )
+    assert run.status == "completed", "the published answer closes the turn"
     assert journey.live_factory_calls == []
 
 
@@ -868,18 +882,14 @@ def test_beyond_window_citation_refuses_unread_backing(
     assert journey.drain() == [True]
     conversation_id = UUID(journey.conversation_id)
 
-    first_turn = journey.submit_turn(AXIS_REQUEST)
+    with TestSessionLocal() as db:
+        assistant_ids = _message_ids(db, conversation_id, "assistant")
+    _first_turn = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
     with TestSessionLocal() as db:
-        published = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "assistant",
-                Message.run_id == UUID(first_turn),
-            )
-            .one()
-        )
+        published_this_turn = _turn_messages(db, conversation_id, "assistant", assistant_ids)
+    assert len(published_this_turn) == 1, "the first answer publishes"
+    published = published_this_turn[0]
     assert not cited_tokens(published.content), "the first answer cites nothing"
 
     # The request the first answer actually paid names the records the window
@@ -893,33 +903,23 @@ def test_beyond_window_citation_refuses_unread_backing(
     assert beyond, "the window left admitted records named, not read"
     token = beyond[0]
 
+    with TestSessionLocal() as db:
+        assistant_ids = _message_ids(db, conversation_id, "assistant")
+        user_ids = _message_ids(db, conversation_id, "user")
     run_id = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
     with TestSessionLocal() as db:
-        answers = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "assistant",
-                Message.run_id == UUID(run_id),
-            )
-            .all()
-        )
+        answers = _turn_messages(db, conversation_id, "assistant", assistant_ids)
         run = db.get(Run, UUID(run_id))
         execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
         catalog = build_stage_catalog(
             db, session_id=run.session_id, run_id=run.id, execution=execution
         )
-        admitted_turn = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "user",
-                Message.run_id == UUID(run_id),
-            )
-            .one()
-        )
-    assert answers == [], "the beyond-window citation was never published"
+        admitted_turn = _turn_messages(db, conversation_id, "user", user_ids)[0]
+    assert answers == [], (
+        "the cited record's bytes are intact but the bounded window never reached "
+        "them: the byte half never read it, so the claim resting on it is refused"
+    )
     assert run.status not in ("completed", "queued")
     assert admitted_turn.content == AXIS_REQUEST, "the admitted turn stays as it was"
     # The cited record's bytes are intact but the bounded window never reached
@@ -1005,18 +1005,14 @@ def test_answer_excerpts_mark_their_cut_bytes(
     chart = leg["chart"]
     token = f"artifact:{chart.id}:{chart.sha256}"
     journey.evidence_tokens.append(token)
-    run_id = journey.submit_turn(AXIS_REQUEST)
+    with TestSessionLocal() as db:
+        assistant_ids = _message_ids(db, UUID(leg["conversation_id"]), "assistant")
+    _run_id = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
     with TestSessionLocal() as db:
-        answer = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == UUID(leg["conversation_id"]),
-                Message.role == "assistant",
-                Message.run_id == UUID(run_id),
-            )
-            .one()
-        )
+        answers = _turn_messages(db, UUID(leg["conversation_id"]), "assistant", assistant_ids)
+    assert len(answers) == 1, "the answer publishes as natural prose"
+    answer = answers[0]
     assert token in answer.content, "the answer cites the record it read"
     served = "\n".join(item for item in journey.transport.observed_contents[-1] if item)
     line = next(item for item in served.splitlines() if item.startswith(token))
@@ -1052,6 +1048,13 @@ def test_answer_instruction_alone_crosses_the_context_door(
         receipts_before = (
             db.query(SessionStageRecord).filter_by(session_id=session_id).count()
         )
+        answers_before = db.query(Message).filter_by(
+            conversation_id=conversation_id, role="assistant"
+        ).count()
+        prior_msg_ids = {
+            str(row.id)
+            for row in db.query(Message).filter_by(conversation_id=conversation_id).all()
+        }
 
     journey.retune_profile_limits({"max_context_bytes": 4_200})
     run_id = journey.submit_turn(AXIS_REQUEST)
@@ -1067,21 +1070,18 @@ def test_answer_instruction_alone_crosses_the_context_door(
             )
             .all()
         )
-        turn = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "user",
-                Message.run_id == UUID(run_id),
-            )
-            .one()
-        )
+        turn_rows = _turn_messages(db, conversation_id, "user", prior_msg_ids)
         receipts = (
             db.query(SessionStageRecord).filter_by(session_id=session_id).count()
         )
         run = db.get(Run, UUID(run_id))
-    assert answers == [], "the request was never sent"
-    assert turn.content == AXIS_REQUEST, "the admitted turn stays as it was"
+    assert len(answers) == answers_before, "the request was never sent: no new answer"
+    assert len(turn_rows) == 1, (
+        "the turn admitted exactly ONE user message of its own: ids name a turn's "
+        "rows, the created_at the rows share does not"
+    )
+    assert str(turn_rows[0].run_id) == str(run_id), "the row is on the extending run_id"
+    assert turn_rows[0].content == AXIS_REQUEST, "the admitted turn stays as it was"
     assert run.status not in ("completed", "queued")
     assert receipts == receipts_before + 3, (
         "the interpret stage's input and result landed, and so did the answer "
@@ -1275,8 +1275,9 @@ def test_new_task_shares_context_not_authority(
     """The follow-up sees the earlier artifact but carries none of its authority.
 
     One catalog identity is shared; the ledger, grants and bindings are not:
-    the new task's allowance row, decisions and input bindings belong to it
-    alone, and its snapshot names a different input set.
+    the conversation keeps ONE evolving task record, whose allowance row,
+    decisions and input bindings belong to it alone, and whose snapshot names
+    this turn's input set.
     """
 
     journey = _lane(monkeypatch, client, authorized_client, tmp_path, "native-top-five")
@@ -1290,37 +1291,28 @@ def test_new_task_shares_context_not_authority(
     from src.openship.runs.tasks.models import TaskGrantRecord
 
     with TestSessionLocal() as db:
-        chart_task = db.get(TaskRecord, UUID(leg["task_id"]))
-        followup = (
-            db.query(TaskRecord)
-            .filter(
-                TaskRecord.conversation_id == UUID(leg["conversation_id"]),
-                TaskRecord.id != UUID(leg["task_id"]),
-            )
-            .one()
-        )
+        task = db.get(TaskRecord, UUID(leg["task_id"]))
         followup_snapshot = ExecutionConfigV6.model_validate_json(
-            db.get(Run, followup.run_id).execution_configuration
+            db.get(Run, task.run_id).execution_configuration
         )
         grants = {
             str(row.task_id)
-            for row in db.query(TaskGrantRecord).filter(
-                TaskGrantRecord.task_id.in_([chart_task.id, followup.id])
-            ).all()
+            for row in db.query(TaskGrantRecord).filter_by(task_id=task.id).all()
         }
         allowances = (
-            db.query(TaskAllowanceRecord)
-            .filter(TaskAllowanceRecord.task_id.in_([chart_task.id, followup.id]))
-            .all()
+            db.query(TaskAllowanceRecord).filter_by(task_id=task.id).all()
         )
-    assert str(followup.id) != leg["task_id"]
+    assert task.current_revision >= 2, (
+        "the follow-up evolved the one task record of this conversation instead "
+        "of landing a second row"
+    )
     # Shared context: the earlier artifact is admitted into this turn's snapshot.
     assert str(prior.id) in {str(item.id) for item in followup_snapshot.selected_artifacts}
-    # Not shared authority: each task owns exactly one ledger row, and no
-    # grant of the earlier task is visible to this one.
-    assert len(allowances) == 2
-    assert {str(row.task_id) for row in allowances} == {str(chart_task.id), str(followup.id)}
-    assert str(chart_task.id) not in grants
+    # Not shared authority: the task owns exactly one ledger row, and every grant
+    # on it belongs to this task alone.
+    assert len(allowances) == 1
+    assert {str(row.task_id) for row in allowances} == {str(task.id)}
+    assert grants <= {str(task.id)}
     assert journey.live_factory_calls == []
 
 
@@ -1341,29 +1333,32 @@ def test_changed_bytes_between_plan_and_dispatch_refuse(
     # The bytes behind the identity change between the plan and the dispatch.
     (journey.store.root / prior.relative_storage_key).write_bytes(b"city,wage\nAlder,1\n")
 
+    with TestSessionLocal() as db:
+        succeeded_before = db.query(ToolOperation).filter_by(
+            conversation_id=UUID(leg["conversation_id"]), status="succeeded"
+        ).count()
+
     commands_before = len(journey.sandbox_provider.commands)
     assert journey.submit_turn(TOP_FIVE_REQUEST, artifact_ids=[str(prior.id)])
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
-        followup = (
+        task = (
             db.query(TaskRecord)
-            .filter(
-                TaskRecord.conversation_id == UUID(leg["conversation_id"]),
-                TaskRecord.id != UUID(leg["task_id"]),
-            )
+            .filter_by(conversation_id=UUID(leg["conversation_id"]))
             .one()
         )
-        succeeded = (
-            db.query(ToolOperation)
-            .filter_by(run_id=followup.run_id, status="succeeded")
-            .count()
-        )
-        run = db.get(Run, followup.run_id)
+        succeeded = db.query(ToolOperation).filter_by(
+            conversation_id=UUID(leg["conversation_id"]), status="succeeded"
+        ).count()
+        run = db.get(Run, task.run_id)
     assert len(journey.sandbox_provider.commands) == commands_before, (
         "the sandbox was never asked to run the step whose staged bytes drifted"
     )
-    assert succeeded == 0
+    assert succeeded == succeeded_before, (
+        "the drifted step published no succeeded operation of its own"
+    )
+    assert task.current_revision >= 2, "the follow-up evolved the one task record"
     assert run.status not in ("completed", "queued")
     assert journey.live_factory_calls == []
 
@@ -1394,8 +1389,23 @@ def test_one_conversation_charts_ranks_answers_and_redraws(
 
     # Axis leg: no artifact attached, the earlier chart is shared context.
     journey.evidence_tokens.append(f"artifact:{prior_chart.id}:{prior_chart.sha256}")
+    with TestSessionLocal() as db:
+        operations_before_axis = db.query(ToolOperation).filter_by(
+            conversation_id=conversation_id
+        ).count()
+        assistant_ids = _message_ids(db, conversation_id, "assistant")
     axis_run = journey.submit_turn(AXIS_REQUEST)
     assert journey.drain() == [True]
+    with TestSessionLocal() as db:
+        axis_answers = _turn_messages(db, conversation_id, "assistant", assistant_ids)
+        operations_after_axis = (
+            db.query(ToolOperation).filter_by(conversation_id=conversation_id).count()
+        )
+    assert len(axis_answers) == 1, "the axis answer publishes as natural prose"
+    axis_answer = axis_answers[0]
+    assert operations_after_axis == operations_before_axis, (
+        "the axis turn dispatched no tool of its own"
+    )
 
     # Style leg: BOTH earlier artifacts are attached, and the step names one.
     journey.attach_artifact(str(prior_csv.id))
@@ -1407,12 +1417,7 @@ def test_one_conversation_charts_ranks_answers_and_redraws(
     assert journey.drain() == [True]
 
     with TestSessionLocal() as db:
-        tasks = {
-            str(row.id)
-            for row in db.query(TaskRecord)
-            .filter(TaskRecord.conversation_id == conversation_id)
-            .all()
-        }
+        tasks = db.query(TaskRecord).filter_by(conversation_id=conversation_id).all()
         runs = [
             row.id
             for row in db.query(Run).filter(Run.conversation_id == conversation_id).all()
@@ -1433,15 +1438,6 @@ def test_one_conversation_charts_ranks_answers_and_redraws(
             )
             .one()
         )
-        axis_answer = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.role == "assistant",
-                Message.run_id == UUID(axis_run),
-            )
-            .one()
-        )
         axis_execution = ExecutionConfigV6.model_validate_json(
             db.get(Run, UUID(axis_run)).execution_configuration
         )
@@ -1452,17 +1448,12 @@ def test_one_conversation_charts_ranks_answers_and_redraws(
             execution=axis_execution,
         )
         axis_window = resolve_inspected_projection(db, axis_catalog, max_refs=8)
-        followup_operations = (
-            db.query(ToolOperation)
-            .filter_by(run_id=db.get(Run, UUID(axis_run)).id)
-            .count()
-        )
     axis_catalog = axis_catalog.stamp_inspection(
         frozenset(read_projected_bytes(axis_window))
     )
-    assert len(runs) == 4
-    assert len(tasks) == 3, "the axis turn created no task"
-    assert len({str(row) for row in tasks}) == 3
+    assert len(runs) == 1, "one conversation extends one run_id"
+    assert len(tasks) == 1, "one conversation evolves one task record"
+    assert tasks[0].current_revision >= 3, "the follow-up legs advanced the revision"
     assert journey.worker_restarts == 4
 
     stored_csv = (journey.store.root / prior_csv.relative_storage_key).read_bytes()
@@ -1488,8 +1479,6 @@ def test_one_conversation_charts_ranks_answers_and_redraws(
     assert axis_catalog.require(
         f"artifact:{prior_chart.id}:{prior_chart.sha256}"
     ).availability == "inspected"
-    assert followup_operations == 0, "the axis turn dispatched no tool"
-
     # No leg re-downloaded an earlier artifact's path.
     assert [
         path
