@@ -667,9 +667,12 @@ class RepairDisposition(FrozenModel):
                 raise ValueError("a repair disposition names the step and the next attempt ordinal")
             if self.blocker is not None or self.reason is not None:
                 raise ValueError("an admissible repair carries no blocker or refusal reason")
-        elif self.action == "allowance_wait" and self.dimension is not None:
-            if self.dimension not in self.message:
-                raise ValueError("an allowance wait must name the limiting dimension it hit")
+        elif (
+            self.action == "allowance_wait"
+            and self.dimension is not None
+            and self.dimension not in self.message
+        ):
+            raise ValueError("an allowance wait must name the limiting dimension it hit")
         return self
 
 
