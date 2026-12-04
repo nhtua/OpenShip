@@ -523,3 +523,56 @@ async def test_cost_limit_requires_qualified_pricing(monkeypatch):
     assert refused.value.code == "configuration_error"
     assert "pricing" in refused.value.safe_message
     assert transport.requests == 0, "an unpriceable ceiling is never treated as zero cost"
+
+
+@pytest.mark.asyncio
+async def test_served_end_of_turn_token_is_not_part_of_the_answer(monkeypatch):
+    """A chat server that echoes its end-of-turn token hands the answer without it."""
+    recorder = FakeRecorder()
+    result, _transport = await _turn(
+        monkeypatch,
+        [
+            {
+                "chunks": [
+                    sdk_chunk(
+                        model=PRIMARY_MODEL,
+                        content='{"plan":{"steps":[]}}</|im_end|',
+                        finish_reason="stop",
+                    )
+                ]
+            }
+        ],
+        recorder=recorder,
+    )
+
+    assert result.text == '{"plan":{"steps":[]}}', (
+        "the end-of-turn marker is a serving artifact, not part of the envelope"
+    )
+    assert result.completed is True
+    assert result.attempt_count == 1
+
+
+@pytest.mark.asyncio
+async def test_real_trailing_text_is_never_stripped(monkeypatch):
+    """Only a special-token run is a serving artifact: half an answer stays a half."""
+    recorder = FakeRecorder()
+    result, _transport = await _turn(
+        monkeypatch,
+        [
+            {
+                "chunks": [
+                    sdk_chunk(
+                        model=PRIMARY_MODEL,
+                        content='{"plan":{"steps":[]}} and here is why',
+                        finish_reason="stop",
+                    )
+                ]
+            }
+        ],
+        recorder=recorder,
+    )
+
+    assert result.text == '{"plan":{"steps":[]}} and here is why', (
+        "prose beside the envelope is what the model answered, so the stage doors refuse it"
+    )
+    assert result.completed is True

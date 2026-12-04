@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 from decimal import Decimal
 
 from src.openship.providers.contracts import (
@@ -45,6 +46,15 @@ _BACKOFF_CEILING_SECONDS = 8.0
 
 #: Why an attempt happened, so a run's history reads as a decision.
 _INITIAL = "initial"
+
+#: A chat-completions server that ends its turn by echoing the end-of-turn
+#: special token into the content (``</|im_end|``, ``<|endoftext|>``) hands that
+#: marker to the stages as trailing text beside the answer. It is a serving
+#: artifact, not what the model answered, and every stage door refuses a JSON
+#: envelope followed by anything else - so the runner, the one place that owns
+#: the assembled answer, drops the marker here instead of loosening a reviewed
+#: door. Only a trailing run matches, so a half-answer stays a refusal.
+_SERVED_TURN_TOKEN = re.compile(r"(?:</?\|{1,2}[A-Za-z0-9_]*\|{1,2}>?\s*)+$")
 
 
 class _Observed:
@@ -454,7 +464,7 @@ async def run_model_turn(
             usage=observed.usage,
             actual_model=observed.actual_model,
         )
-        text = "".join(observed.parts).strip()
+        text = _SERVED_TURN_TOKEN.sub("", "".join(observed.parts)).strip()
         return ProviderTurnResult(
             text=text,
             tool_calls=tuple(observed.tool_calls),
