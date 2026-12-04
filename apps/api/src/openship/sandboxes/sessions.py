@@ -45,7 +45,13 @@ def _now() -> datetime:
 def _current_claim(
     db: Session, claim: Claim, *, reject_pending_request: bool = False
 ) -> Run | None:
-    """Lock conversation → run → job and confirm this claim still owns them."""
+    """Lock conversation → run → job and confirm this claim still owns them.
+
+    Currentness is the committed job state: same fence, same owner and a live
+    job lease. A worker that renewed the lease of the claim it is still holding
+    keeps owning the run, so the lease value carried on the claim object (a
+    snapshot taken when the claim was issued) is never consulted as authority.
+    """
     identity = db.query(Run.conversation_id).filter(Run.id == claim.run_id).first()
     if identity is None:
         return None
@@ -89,9 +95,7 @@ def _current_claim(
         or job.fence != claim.fence
         or job.owner_id != claim.worker_id
         or job.lease_until is None
-        or claim.lease_until is None
         or _utc(job.lease_until) <= _now()
-        or _utc(claim.lease_until) <= _now()
     ):
         db.rollback()
         return None

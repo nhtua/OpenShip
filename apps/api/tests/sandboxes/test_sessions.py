@@ -277,6 +277,23 @@ async def test_provider_wait_cannot_hold_a_transaction(lane, seeded):
 
 
 @pytest.mark.asyncio
+async def test_renewed_lease_keeps_the_same_claim_current(lane, seeded):
+    """Renewing own lease mid-create still saves the acknowledged sandbox."""
+    factory, (run_id, claim, _project_id, _conversation_id) = lane, seeded
+    claim.lease_until = NOW - timedelta(seconds=5)
+
+    client = FakeClient()
+    handle = await sessions.get_or_create_sandbox(
+        factory, client, claim=claim, root_run_id=run_id, requirements=_requirements()
+    )
+    assert client.created == 1
+    assert handle.sandbox_id == "sbx-1"
+    row = _row(factory, run_id)
+    assert row.status == "active"
+    assert row.sandbox_id == "sbx-1"
+
+
+@pytest.mark.asyncio
 async def test_replacement_leaves_old_sandbox_to_provider_ttl(lane, seeded):
     """Replacing a pointer never asks the provider to delete or renew anything."""
     factory, (run_id, claim, project_id, conversation_id) = lane, seeded
