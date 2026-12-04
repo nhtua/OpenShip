@@ -116,6 +116,7 @@ from src.openship.runs.tasks.v6_state import create_initial_repair_cycle
 from src.openship.workspace.models import Project
 from tests.conftest import TestSessionLocal
 from tests.test_conversation_graph import (
+    _UNIT_LANE_CONTEXT_BYTES,
     FakeClients,
     _durable_runtime_factory,
 )
@@ -1858,7 +1859,9 @@ def test_stop_or_expiry_then_new_task_does_not_resume_old_work(monkeypatch):
         ["answer for the new task\nBasis: conversational"]
     )
     runtime_factory = _durable_runtime_factory(
-        clients, content="the old task waits for a decision"
+        clients,
+        content="the old task waits for a decision",
+        context_bytes=_UNIT_LANE_CONTEXT_BYTES,
     )
     graph = build_conversation_graph(
         InMemorySaver(),

@@ -154,8 +154,16 @@ def _interpretation_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) ->
                 "failure is one of none|known|material|uncertain|denied|policy|budget."
             ),
             (
+                f"The capabilities this run may use: {capabilities}. "
+                "Name none of them in your answer."
+            ),
+            (
                 "Answer with exactly one JSON object and nothing around it. Its only "
-                f"top-level key is assessment, whose value is that object itself. Allowed capabilities: {capabilities}."
+                "top-level key is assessment, whose value is that object itself. "
+                "An assessment names classification, failure, optional explanation, "
+                "optional evidence_refs (the citation tokens above it cites) and "
+                "optional missing_information; nothing outside these keys is accepted. "
+                "Never capabilities, never source, never task."
             ),
         )
     )

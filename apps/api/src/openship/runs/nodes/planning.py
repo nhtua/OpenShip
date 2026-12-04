@@ -132,6 +132,16 @@ def _sandbox_profile_lines(execution) -> tuple[str, ...]:
 #: in inference.py, and the set is stated as CLOSED: the validator refuses any step
 #: key outside it, so an unnamed key (or a v5 spelling such as ``depends_on``) turns
 #: a good plan into ``plan_invalid``.
+#:
+#: The lines after the key set close the two drifts the dev stack hit on a chart
+#: turn ("draw image of a bar chart for avg temperature with this data <url>"):
+#: the model answered with the admitted ``message:`` token as an ``input_names``
+#: entry, which ``_resolve_input_name`` refuses because it resolves inputs against
+#: the admitted artifacts exactly once (that refusal surfaced as
+#: ``evidence_reference_invalid``); and it drafted a ``numeric_value`` check for a
+#: request that stated no output file and no answer key, so ``_request_binding``
+#: answered None and the check abstained (``plan_invalid``). Both doors stay
+#: fail-closed: the prompt states the contract the door already enforces.
 _DRAFT_ENVELOPE_LINES = (
     (
         "Its only top-level key is plan, whose value names goal, summary, constraints "
@@ -144,6 +154,49 @@ _DRAFT_ENVELOPE_LINES = (
     (
         "The step key set is closed: a step may name only the keys listed above and "
         "nothing else. Never depends_on, expected_outputs or completion_checks."
+    ),
+    (
+        "An input_names entry names only an admitted artifact - the display name shown "
+        "above or its artifact:<id>:<sha> token - never a message: or operation: token: "
+        "those cite the turn in prose, and the validator resolves an input against the "
+        "admitted artifacts exactly once. A step that consumes an earlier step's output "
+        "names that producer and alias in input_selectors instead."
+    ),
+    (
+        "A step that consumes a file's bytes - python_execute or any CSV work - "
+        "selects an earlier workspace_read_file step, never the step that only stored "
+        "the file: the read step's capability is workspace_read_file, its input_names "
+        "name the admitted artifact or its input_selectors name the earlier step's alias, "
+        "and it publishes an output alias of its own. The consuming step's input_selectors "
+        "then name that read step and that published alias. A download is not a read "
+        "origin, so a plan that runs python over a downloaded file plans download, then "
+        "the workspace read, then the python step."
+    ),
+    (
+        "A reviewed check is one FLAT object: criterion_id, required, kind as a bare "
+        "word, and every kind except semantic names exactly one binding beside them - "
+        "output_alias (one of the step's own output_aliases) or evidence_ref. semantic "
+        "cites at least one binding instead: output_alias, evidence_ref, evidence_refs "
+        "or input_names. Never nest the kind's fields inside kind and never wrap a "
+        "binding in a binding object. An image_structure check reads criterion_id chart_size, "
+        "required true, kind image_structure, output_alias chart_png, minimum_width 800, "
+        "minimum_height 500 as six keys of that one object. Each kind names only its own "
+        "fields, and names the ones it needs: json_shape a non-empty required_keys; "
+        "required_keys a non-empty keys; row_count integer minimum and maximum; "
+        "date_coverage start and end; image_structure integer minimum_width and minimum_height; "
+        "semantic a non-empty question plus optional predicate, column, right_column, left_path, "
+        "right_path and expected_values; numeric_value csv_input (one of the step's input_names), "
+        "csv_column, csv_operation in count|sum|mean|min|max, json_path and output_alias. "
+        "A check never names a literal numeric target."
+    ),
+    (
+        "Name a numeric_value check only when the admitted request above states that "
+        "question outright: exactly one operation word (mean/average, sum/total, "
+        "min/minimum/lowest/smallest, max/maximum/highest/largest or count/many), the "
+        "column named beside it, the one output file the request asked to write, and an "
+        "explicit answer key (under key X or key: X). The request never leaves that to "
+        "the plan: a turn asking for a chart, an image or a summary gets no numeric_value "
+        "check, so bind its check to image_structure, json_shape or semantic instead."
     ),
 )
 
@@ -163,12 +216,6 @@ def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
             *(
                 line.format(capabilities=capabilities)
                 for line in _DRAFT_ENVELOPE_LINES
-            ),
-            (
-                "A reviewed check names criterion_id, required, and kind in "
-                "json_shape|required_keys|numeric_value|row_count|date_coverage|image_structure|semantic, "
-                "bound via output_alias, evidence_ref/evidence_refs, or CSV inputs; "
-                "it never names a literal numeric target."
             ),
             *_sandbox_profile_lines(runtime.execution),
         )

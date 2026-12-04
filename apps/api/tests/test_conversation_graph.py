@@ -59,6 +59,14 @@ class FakeClients:
         return identity == {"request_id": request_id}
 
 
+# The lanes that drive a full stage turn need room for the stage instruction on
+# top of their tiny history: an instruction that documents the contract the
+# door enforces is long, so those lanes pass this budget instead of the
+# 1024-byte default. The limit door's own test passes a deliberately tiny one
+# (context_bytes=80) to pin the refusal.
+_UNIT_LANE_CONTEXT_BYTES = 2_048
+
+
 def _runtime(
     clients,
     *,
@@ -238,7 +246,9 @@ def test_end_then_new_input_keeps_messages():
     clients = FakeClients(["first reply\nBasis: conversational", "second reply\nBasis: conversational"])
     graph = build_conversation_graph(
         InMemorySaver(),
-        runtime_factory=_durable_runtime_factory(clients, content="first"),
+        runtime_factory=_durable_runtime_factory(
+            clients, content="first", context_bytes=_UNIT_LANE_CONTEXT_BYTES
+        ),
     )
     config = {"configurable": {"thread_id": str(uuid4())}}
 
@@ -319,7 +329,9 @@ def test_new_episode_clears_cursor_not_history():
     clients = FakeClients(["first reply\nBasis: conversational", "next reply\nBasis: conversational"])
     graph = build_conversation_graph(
         InMemorySaver(),
-        runtime_factory=_durable_runtime_factory(clients, content="first"),
+        runtime_factory=_durable_runtime_factory(
+            clients, content="first", context_bytes=_UNIT_LANE_CONTEXT_BYTES
+        ),
     )
     thread = {"configurable": {"thread_id": str(uuid4())}}
     graph.invoke(
@@ -487,6 +499,7 @@ def test_provider_cannot_switch_inside_active_episode():
         FakeClients(["reply\nBasis: conversational"]),
         run_id=run_id,
         session_id=session_id,
+        context_bytes=_UNIT_LANE_CONTEXT_BYTES,
         session_factory=TestSessionLocal,
     )
     other = _runtime(
@@ -495,6 +508,7 @@ def test_provider_cannot_switch_inside_active_episode():
         session_id=initial.execution.session_id,
         conversation_id=initial.execution.task_context.conversation_id,
         project_id=initial.execution.task_context.project_id,
+        context_bytes=_UNIT_LANE_CONTEXT_BYTES,
         session_factory=TestSessionLocal,
     )
     other.model_config.primary = SimpleNamespace(

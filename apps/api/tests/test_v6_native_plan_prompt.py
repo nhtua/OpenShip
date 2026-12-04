@@ -14,10 +14,30 @@ The honesty floors pinned here:
 * The envelope states the step key set as CLOSED and names the v5 spellings the
   model kept emitting, so the model cannot answer with a foreign key.
 * ``{capabilities}`` stays the envelope's only hole, filled from the runtime.
+
+The two chart-turn drifts pinned here (same fail-closed doors, stated contract):
+
+* Every ``input_names`` rule the door enforces is named: inputs resolve against
+  admitted artifacts exactly once, so a ``message:``/``operation:`` token - which
+  the citation surface shows the model right beside the artifacts - is a citation
+  in prose, never an input.
+* Every kind of ``_KIND_CHECK_KEYS``, every field each kind accepts and every
+  word of ``_OPERATION_WORDS`` the numeric binder accepts is spelled out, so the
+  model cannot draft a ``numeric_value`` check for a request that named no
+  output file and no answer key, or a ``semantic``/``image_structure`` check
+  missing the question and minimum dimensions the door demands.
+* The envelope states the flat check shape (kind is a bare word, its fields sit
+  beside it) and the read-origin rule: a consumer selects an earlier
+  ``workspace_read_file`` step, because a download alone leaves the selected
+  input without a committed read origin.
 """
 
 from src.openship.runs.nodes.planning import _DRAFT_ENVELOPE_LINES
-from src.openship.runs.tasks.inference import _DRAFT_STEP_KEYS
+from src.openship.runs.tasks.inference import (
+    _DRAFT_STEP_KEYS,
+    _KIND_CHECK_KEYS,
+    _OPERATION_WORDS,
+)
 
 
 def _envelope_text() -> str:
@@ -62,3 +82,50 @@ def test_capabilities_is_the_only_hole_and_fills() -> None:
     filled = text.format(capabilities="csv.summarize, csv.filter")
     assert "{capabilities}" not in filled, "the hole is filled"
     assert "csv.summarize, csv.filter" in filled, "the allowed ids reach the model"
+
+
+def test_envelope_keeps_message_tokens_out_of_input_names() -> None:
+    text = _envelope_text()
+    assert "never a message:" in text, "a message token cites, it is never an input"
+    assert "operation:" in text, "an operation token is not an input either"
+    assert "artifact:<id>:<sha>" in text, "an artifact input names its admitted token"
+
+
+def test_envelope_names_every_reviewed_check_kind_the_door_accepts() -> None:
+    text = _envelope_text()
+    unnamed = sorted(kind for kind in _KIND_CHECK_KEYS if kind not in text)
+    assert unnamed == [], f"envelope omits check kinds {unnamed}"
+
+
+def test_envelope_states_the_numeric_binding_contract() -> None:
+    text = _envelope_text()
+    for phrase in ("explicit answer key", "under key", "output file", "column named beside it"):
+        assert phrase in text, f"the numeric contract leaves {phrase} unstated"
+
+
+def test_envelope_names_every_operation_word_the_binder_accepts() -> None:
+    text = _envelope_text()
+    missing = sorted(
+        word
+        for words in _OPERATION_WORDS.values()
+        for word in words
+        if word not in text
+    )
+    assert missing == [], f"envelope omits operation words {missing}"
+
+
+def test_envelope_names_every_field_each_check_kind_accepts() -> None:
+    text = _envelope_text()
+    unnamed = sorted(
+        f"{kind}.{field}"
+        for kind, fields in _KIND_CHECK_KEYS.items()
+        for field in fields
+        if field not in text
+    )
+    assert unnamed == [], f"envelope omits check fields {unnamed}"
+
+
+def test_envelope_requires_a_read_origin_before_a_consumer() -> None:
+    text = _envelope_text()
+    assert "workspace_read_file" in text, "a consumer must select an earlier read step"
+    assert "download is not a read" in text.lower(), "a download alone never authorizes bytes"
