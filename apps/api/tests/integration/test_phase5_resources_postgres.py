@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, event, inspect, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
@@ -24,12 +25,43 @@ from tests.integration.postgres import bounded_postgres_url
     pytest.param("postgres", marks=pytest.mark.postgres, id="postgres"),
 ])
 def database_url(request, tmp_path):
+    """One database to run the migration against.
+
+    The PostgreSQL leg gets a schema of its own inside the scratch service
+    rather than the service's default schema: these tests walk the whole
+    chain back to Phase 4, and a revision's own bookkeeping (044's marker
+    row, 015's gate row) only exists on a schema the chain actually built.
+    Rows other modules left on the shared schema are not just foreign - a
+    schema that was cleared after the fact has lost that bookkeeping, so the
+    walk crashes before it reaches the refusal pinned here.
+    """
     if request.param == "sqlite":
-        return f"sqlite:///{tmp_path / 'phase5-resources.db'}"
+        yield f"sqlite:///{tmp_path / 'phase5-resources.db'}"
+        return
     service_url = os.environ.get("TEST_POSTGRES_URL")
     if not service_url:
         pytest.skip("no TEST_POSTGRES_URL; Phase 5 PostgreSQL checks are opt-in")
-    return bounded_postgres_url(service_url)
+
+    parsed_url = make_url(bounded_postgres_url(service_url))
+    schema = f"phase5_resources_{uuid.uuid4().hex}"
+    admin_engine = create_engine(parsed_url, poolclass=NullPool)
+    try:
+        with admin_engine.begin() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+    except SQLAlchemyError:
+        admin_engine.dispose()
+        pytest.skip("configured PostgreSQL service is unavailable")
+
+    options = parsed_url.query.get("options", "")
+    scoped_url = parsed_url.update_query_dict(
+        {"options": f"{options} -csearch_path={schema}".strip()}
+    ).render_as_string(hide_password=False)
+    try:
+        yield scoped_url
+    finally:
+        with admin_engine.begin() as connection:
+            connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        admin_engine.dispose()
 
 
 def _engine(url: str):
