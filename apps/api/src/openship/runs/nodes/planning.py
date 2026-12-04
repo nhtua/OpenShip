@@ -126,6 +126,28 @@ def _sandbox_profile_lines(execution) -> tuple[str, ...]:
     return tuple(lines)
 
 
+#: The draft envelope in static pieces so a credential-free unit test can assert
+#: the contract without building a SessionRuntime. ``{capabilities}`` is the only
+#: hole the prompt fills in. The step keys it names are exactly ``_DRAFT_STEP_KEYS``
+#: in inference.py, and the set is stated as CLOSED: the validator refuses any step
+#: key outside it, so an unnamed key (or a v5 spelling such as ``depends_on``) turns
+#: a good plan into ``plan_invalid``.
+_DRAFT_ENVELOPE_LINES = (
+    (
+        "Its only top-level key is plan, whose value names goal, summary, constraints "
+        "and steps. Each step names id, title, optional intent, optional profile_id "
+        "(one of the available sandbox profiles), capability (one of {capabilities}), "
+        "input_names (names of the admitted artifacts above), dependencies (the ids of "
+        "earlier steps in this plan), input_selectors (objects with exactly step_id and "
+        "alias), output_aliases and reviewed_checks."
+    ),
+    (
+        "The step key set is closed: a step may name only the keys listed above and "
+        "nothing else. Never depends_on, expected_outputs or completion_checks."
+    ),
+)
+
+
 def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
     """The one question the planning stage asks, in the conversation shape."""
     capabilities = ", ".join(sorted(ref.id for ref in runtime.execution.allowed_capabilities))
@@ -138,12 +160,9 @@ def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
                 "You are the planning stage of one continuing conversation run. "
                 "Answer with text only, exactly one JSON object and no prose around it."
             ),
-            (
-                "Its only top-level key is plan, whose value names goal, summary, "
-                "constraints and steps. Each step names id, title, optional intent, "
-                "optional profile_id (one of the available sandbox profiles), capability (one of "
-                f"{capabilities}), input_names (names of the admitted artifacts above), "
-                "output_aliases and reviewed_checks."
+            *(
+                line.format(capabilities=capabilities)
+                for line in _DRAFT_ENVELOPE_LINES
             ),
             (
                 "A reviewed check names criterion_id, required, and kind in "

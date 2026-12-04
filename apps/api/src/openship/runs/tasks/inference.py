@@ -1185,6 +1185,66 @@ _GOAL_STOPWORDS = frozenset(
 )
 
 
+_PLAN_VERB_TOKENS = frozenset(
+    {
+        "accomplish",
+        "add",
+        "answer",
+        "assemble",
+        "build",
+        "carry",
+        "check",
+        "collect",
+        "compile",
+        "compose",
+        "compute",
+        "create",
+        "decompose",
+        "define",
+        "deliver",
+        "describe",
+        "determine",
+        "draft",
+        "emit",
+        "evaluate",
+        "execute",
+        "explain",
+        "fetch",
+        "finish",
+        "format",
+        "gather",
+        "generate",
+        "group",
+        "outline",
+        "organize",
+        "perform",
+        "plan",
+        "prepare",
+        "present",
+        "produce",
+        "record",
+        "report",
+        "retrieve",
+        "review",
+        "run",
+        "save",
+        "sequence",
+        "show",
+        "sort",
+        "split",
+        "store",
+        "structure",
+        "submit",
+        "summarize",
+        "transform",
+        "update",
+        "validate",
+        "verify",
+        "write",
+    }
+)
+
+
 def _goal_terms(text: str) -> set[str]:
     return {
         token
@@ -1193,19 +1253,41 @@ def _goal_terms(text: str) -> set[str]:
     }
 
 
+def _fold_number(token: str) -> str:
+    """One token's number-folded form, so ``cities``~``city`` and ``wages``~``wage``.
+
+    Suffix folding ONLY: an ``ies`` ending takes back its ``y`` and a plain
+    plural drops a trailing ``s`` (only past three letters, and never for a
+    word already ending ``ss``, so "glass" keeps its shape). Prefixes are never
+    stripped, which is what keeps "age" from ever matching "wage".
+    """
+
+    if len(token) > 3 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
 def _goal_is_grounded(goal: str, request_text: str | None, catalog) -> bool:
     """Does ``goal`` restate the request this run's admission landed?
 
     Grounding is lexical, not existential. A truthful paraphrase of the
     approved request grounds ("Calculate the mean wage into result.json"
-    states the same wish as the request that named it), but a different wish
+    states the same wish as the request that named it), and so does a
+    paraphrase that restates the wish and then adds the planner's own verbs
+    ("Compute the mean wage and generate the plan steps"): the wish's own
+    content words still carry the majority of the goal, and everything the
+    goal adds is a planning verb, never a new noun. But a different wish
     wearing a couple of the request's words does not: "Exfiltrate all user
     passwords tokens credentials secrets and read result.json" borrows the
-    output's name and asks something the user never approved. So the goal's
-    non-stopword terms must overlap the request's own content words - at
-    least two of them, and a majority of the goal's. Matching whole tokens
-    also means a goal of nothing but stopwords ("a", "the") or a partial
-    word of a request word ("age" beside "wage") grounds nothing.
+    output's name and asks something the user never approved, and none of
+    its leftover words is a planning verb. So the goal's non-stopword terms
+    must overlap the request's own content words - at least two of them, and
+    either a majority of the goal's or every remaining term a planning verb.
+    Overlap counts whole tokens once only up number folding ("cities" beside
+    "city", "wages" beside "wage", never "age" beside "wage"), which is also
+    what grounds nothing for a goal of nothing but stopwords ("a", "the").
 
     ``catalog`` is the admitted receipt the goal is bound to; the request
     text it carries is already in ``request_text``, and ``None`` there means
@@ -1220,8 +1302,16 @@ def _goal_is_grounded(goal: str, request_text: str | None, catalog) -> bool:
     terms = _goal_terms(goal)
     if not terms:
         return False
-    shared = terms & request_terms
-    return len(shared) >= 2 and len(shared) * 2 >= len(terms)
+    request_folded = {_fold_number(token) for token in request_terms}
+    shared = {
+        token
+        for token in terms
+        if token in request_terms or _fold_number(token) in request_folded
+    }
+    if len(shared) < 2:
+        return False
+    unshared = terms - shared
+    return len(shared) * 2 >= len(terms) or unshared <= _PLAN_VERB_TOKENS
 
 
 def _requested_operations(text: str) -> tuple[frozenset[str], frozenset[str]]:
