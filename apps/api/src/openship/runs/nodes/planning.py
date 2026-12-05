@@ -147,7 +147,7 @@ _DRAFT_ENVELOPE_LINES = (
         "Its only top-level key is plan, whose value names goal, summary, constraints "
         "and steps. Each step names id, title, optional intent, optional profile_id "
         "(one of the available sandbox profiles), capability (one of {capabilities}), "
-        "input_names (names of the admitted artifacts above), dependencies (the ids of "
+        "input_names (when used, only names of the admitted artifacts above), dependencies (the ids of "
         "earlier steps in this plan), input_selectors (objects with exactly step_id and "
         "alias), output_aliases and reviewed_checks."
     ),
@@ -184,8 +184,12 @@ _DRAFT_ENVELOPE_LINES = (
         "fields, and names the ones it needs: json_shape a non-empty required_keys; "
         "required_keys a non-empty keys; row_count integer minimum and maximum; "
         "date_coverage start and end; image_structure integer minimum_width and minimum_height; "
-        "semantic a non-empty question plus optional predicate, column, right_column, left_path, "
-        "right_path and expected_values; numeric_value csv_input (one of the step's input_names), "
+        "semantic a non-empty question that a required one must pair with a reviewed predicate "
+        "- one of equal_normalized|contains|set_inclusion|field_match|numeric_agree - at least "
+        "one binding and that predicate's fields: contains left_path and expected_values, "
+        "set_inclusion column and expected_values, equal_normalized and numeric_agree left_path "
+        "and right_path, field_match left_path and right_path or right_column; never a bare "
+        "criterion or question. numeric_value csv_input (one of the step's input_names), "
         "csv_column, csv_operation in count|sum|mean|min|max, json_path and output_alias. "
         "A check never names a literal numeric target."
     ),
