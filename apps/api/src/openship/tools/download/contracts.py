@@ -5,9 +5,10 @@ import io
 import json
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.openship.artifacts.contracts import ArtifactRef, StagedArtifact
+from src.openship.capabilities.contracts import ToolFailure
 
 
 class DownloadArguments(BaseModel):
@@ -32,6 +33,30 @@ class DownloadObservation(BaseModel):
     name: str
     format: Literal["csv", "json"]
     staged: StagedArtifact | None = None
+
+
+class DownloadEnvelope(BaseModel):
+    """Explicit success/failure discriminant for the download capability."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: Literal["succeeded", "failed"]
+    observation: DownloadObservation | None = None
+    failure: ToolFailure | None = None
+
+    @model_validator(mode="after")
+    def _status_matches_payloads(self) -> "DownloadEnvelope":
+        if self.status == "succeeded":
+            if self.observation is None:
+                raise ValueError("succeeded envelope requires an observation")
+            if self.failure is not None:
+                raise ValueError("succeeded envelope must not carry a failure")
+        else:
+            if self.observation is not None:
+                raise ValueError("failed envelope must not carry an observation")
+            if self.failure is None:
+                raise ValueError("failed envelope requires a failure")
+        return self
 
 
 def validate_download(name: str, content: bytes) -> Literal["csv", "json"]:

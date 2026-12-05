@@ -113,7 +113,7 @@ _PG_CONTINUITY_SCRIPT = (
                     {
                         "assessment": {
                             "classification": "task",
-                            "explanation": "Compute wage mean over wages.csv.",
+                            "explanation": "reasoning: multi-step — Compute wage mean over wages.csv.",
                             "evidence_refs": [],
                             "missing_information": [],
                             "failure": "none",

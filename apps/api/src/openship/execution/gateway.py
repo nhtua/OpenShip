@@ -46,6 +46,7 @@ from src.openship.providers.errors import SAFE_MESSAGES, ProviderError
 from src.openship.runs.models import Run
 from src.openship.runs.queue import Claim
 from src.openship.sandboxes.reports import PythonToolFailure
+from src.openship.tools.search.contracts import SearchEnvelope
 
 from .admission import (
     acquire_execution_slot,
@@ -474,9 +475,24 @@ class ToolGateway:
                 validated_arguments, runtime_context, dispatch_control
             )
             dispatch_control.raise_if_stopped()
-            observation = definition.validate_handler_result(
-                self._operation_for_validation(operation_id), observation
-            )
+            if definition.handler_result_model is SearchEnvelope and hasattr(
+                observation, "status"
+            ):
+                try:
+                    envelope = SearchEnvelope.model_validate(observation)
+                except ValidationError as exc:
+                    raise ToolPublicationError("invalid_tool_output") from exc
+                if envelope.status == "failed":
+                    dispatch_failure = envelope.failure.code
+                else:
+                    observation = definition.validate_handler_result(
+                        self._operation_for_validation(operation_id),
+                        envelope.observation,
+                    )
+            else:
+                observation = definition.validate_handler_result(
+                    self._operation_for_validation(operation_id), observation
+                )
         except ProviderError as failure:
             dispatch_failure = (
                 "cancelled" if failure.code == "cancelled" else "provider_unavailable"

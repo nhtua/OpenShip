@@ -1716,6 +1716,20 @@ def _semantic_bindings(
                     expected_sha256=artifact.sha256,
                 )
             )
+    if check.get("required", True) and all(
+        check.get(key) is None
+        for key in ("output_alias", "evidence_ref", "evidence_refs", "input_names")
+    ) and check.get("predicate") not in (
+        "equal_normalized",
+        "contains",
+        "set_inclusion",
+        "field_match",
+        "numeric_agree",
+    ):
+        raise ProviderError(
+            "invalid_response",
+            safe_message="A required semantic check must attach a reviewed predicate.",
+        )
     if not bindings:
         raise ProviderError(
             "invalid_response",

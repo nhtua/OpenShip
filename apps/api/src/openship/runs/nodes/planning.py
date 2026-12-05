@@ -146,9 +146,9 @@ _DRAFT_ENVELOPE_LINES = (
     (
         "Its only top-level key is plan, whose value names goal, summary, constraints "
         "and steps. Each step names id, title, optional intent, optional profile_id "
-        "(one of the available sandbox profiles), capability (one of {capabilities}), "
-        "input_names (names of the admitted artifacts above), dependencies (the ids of "
-        "earlier steps in this plan), input_selectors (objects with exactly step_id and "
+        "(an available sandbox profile), capability (one of {capabilities}), "
+        "input_names (when used, only names of the admitted artifacts above), dependencies (ids of "
+        "earlier steps), input_selectors (objects with exactly step_id and "
         "alias), output_aliases and reviewed_checks."
     ),
     (
@@ -156,19 +156,19 @@ _DRAFT_ENVELOPE_LINES = (
         "nothing else. Never depends_on, expected_outputs or completion_checks."
     ),
     (
-        "An input_names entry names only an admitted artifact - the display name shown "
-        "above or its artifact:<id>:<sha> token - never a message: or operation: token: "
-        "those cite the turn in prose, and the validator resolves an input against the "
+        "An input_names entry names only an admitted artifact - the display name above or its "
+        "artifact:<id>:<sha> token - never a message: or operation: token: those "
+        "cite the turn in prose, and the validator resolves an input against the "
         "admitted artifacts exactly once. A step that consumes an earlier step's output "
         "names that producer and alias in input_selectors instead."
     ),
     (
         "A step that consumes a file's bytes - python_execute or any CSV work - "
-        "selects an earlier workspace_read_file step, never the step that only stored "
-        "the file: the read step's capability is workspace_read_file, its input_names "
+        "selects an earlier workspace_read_file step, never the step that only stored it: "
+        "the read step's capability is workspace_read_file, its input_names "
         "name the admitted artifact or its input_selectors name the earlier step's alias, "
         "and it publishes an output alias of its own. The consuming step's input_selectors "
-        "then name that read step and that published alias. A download is not a read "
+        "then name that read step and that alias. A download is not a read "
         "origin, so a plan that runs python over a downloaded file plans download, then "
         "the workspace read, then the python step."
     ),
@@ -177,15 +177,20 @@ _DRAFT_ENVELOPE_LINES = (
         "word, and every kind except semantic names exactly one binding beside them - "
         "output_alias (one of the step's own output_aliases) or evidence_ref. semantic "
         "cites at least one binding instead: output_alias, evidence_ref, evidence_refs "
-        "or input_names. Never nest the kind's fields inside kind and never wrap a "
-        "binding in a binding object. An image_structure check reads criterion_id chart_size, "
+        "or input_names. Never nest the kind's fields inside kind or wrap a binding in a "
+        "binding object. An image_structure check reads criterion_id chart_size, "
         "required true, kind image_structure, output_alias chart_png, minimum_width 800, "
-        "minimum_height 500 as six keys of that one object. Each kind names only its own "
+        "minimum_height 500 as six flat keys. Each kind names only its own "
         "fields, and names the ones it needs: json_shape a non-empty required_keys; "
         "required_keys a non-empty keys; row_count integer minimum and maximum; "
-        "date_coverage start and end; image_structure integer minimum_width and minimum_height; "
-        "semantic a non-empty question plus optional predicate, column, right_column, left_path, "
-        "right_path and expected_values; numeric_value csv_input (one of the step's input_names), "
+        "date_coverage start and end; image_structure integer minimum_width and minimum_height "
+        "at or below its own step's rendered canvas (figsize*dpi); "
+        "semantic a non-empty question that a required one must pair with a reviewed predicate "
+        "- one of equal_normalized|contains|set_inclusion|field_match|numeric_agree - at least "
+        "one binding and that predicate's fields: contains left_path and expected_values, "
+        "set_inclusion column and expected_values, equal_normalized and numeric_agree left_path "
+        "and right_path, field_match left_path and right_path or right_column; never a bare "
+        "criterion or question. numeric_value csv_input (one of the step's input_names), "
         "csv_column, csv_operation in count|sum|mean|min|max, json_path and output_alias. "
         "A check never names a literal numeric target."
     ),
@@ -194,9 +199,9 @@ _DRAFT_ENVELOPE_LINES = (
         "question outright: exactly one operation word (mean/average, sum/total, "
         "min/minimum/lowest/smallest, max/maximum/highest/largest or count/many), the "
         "column named beside it, the one output file the request asked to write, and an "
-        "explicit answer key (under key X or key: X). The request never leaves that to "
-        "the plan: a turn asking for a chart, an image or a summary gets no numeric_value "
-        "check, so bind its check to image_structure, json_shape or semantic instead."
+        "explicit answer key (under key X or key: X). The plan never supplies it: "
+        "a turn asking for a chart, an image or a summary gets no numeric_value check, so bind its check to image_structure, "
+        "json_shape or semantic instead."
     ),
 )
 

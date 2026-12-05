@@ -105,21 +105,23 @@ async def test_search_tools_share_normalized_observation_contract(
         credential_resolver=resolve,
     )
 
-    observation = await function(
+    result = await function(
         SearchArguments(query="shared search contract", max_results=3),
         context,
         InvocationControl(),
     )
 
-    assert observation.tool.id == tool_id
-    assert observation.query == "shared search contract"
-    assert observation.returned_count == 2
-    assert [item.rank for item in observation.items] == [1, 3]
-    assert observation.items[0].snippet == "first snippet"
-    assert observation.items[1].snippet == ""
-    assert observation.truncated is True
-    assert observation.provider_metadata == {}
-    assert observation.observed_at.tzinfo is not None
+    assert result.status == "succeeded"
+    assert result.failure is None
+    assert result.observation.tool.id == tool_id
+    assert result.observation.query == "shared search contract"
+    assert result.observation.returned_count == 2
+    assert [item.rank for item in result.observation.items] == [1, 3]
+    assert result.observation.items[0].snippet == "first snippet"
+    assert result.observation.items[1].snippet == ""
+    assert result.observation.truncated is True
+    assert result.observation.provider_metadata == {}
+    assert result.observation.observed_at.tzinfo is not None
     assert resolved == [binding]
     assert endpoint in {BRAVE_SEARCH_ENDPOINT, TAVILY_SEARCH_ENDPOINT}
 

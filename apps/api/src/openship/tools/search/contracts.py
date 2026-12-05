@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import unicodedata
 from datetime import datetime
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -16,7 +17,7 @@ from pydantic import (
 )
 
 from src.openship.artifacts.contracts import ArtifactRef
-from src.openship.capabilities.contracts import CapabilityRef
+from src.openship.capabilities.contracts import CapabilityRef, ToolFailure
 
 
 class SearchContract(BaseModel):
@@ -111,6 +112,26 @@ class SearchObservation(SearchContract):
         ).encode("utf-8")
         if len(encoded) > 64 * 1024:
             raise ValueError("normalized observation exceeds the byte limit")
+        return self
+
+
+class SearchEnvelope(SearchContract):
+    status: Literal["succeeded", "failed"]
+    observation: SearchObservation | None = None
+    failure: ToolFailure | None = None
+
+    @model_validator(mode="after")
+    def _status_matches_payloads(self) -> SearchEnvelope:
+        if self.status == "succeeded":
+            if self.observation is None:
+                raise ValueError("succeeded envelope requires an observation")
+            if self.failure is not None:
+                raise ValueError("succeeded envelope must not carry a failure")
+        else:
+            if self.observation is not None:
+                raise ValueError("failed envelope must not carry an observation")
+            if self.failure is None:
+                raise ValueError("failed envelope requires a failure")
         return self
 
 

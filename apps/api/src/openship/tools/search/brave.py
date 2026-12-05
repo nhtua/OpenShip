@@ -9,11 +9,12 @@ from urllib.parse import unquote
 from pydantic import ValidationError
 
 from src.openship.capabilities.catalog import list_capability_manifests
-from src.openship.capabilities.contracts import CapabilityRef
+from src.openship.capabilities.contracts import CapabilityRef, ToolFailure
 from src.openship.connectors.credentials.broker import ConnectorCredentialError
 from src.openship.providers.errors import ProviderError
 from src.openship.tools.search.contracts import (
     SearchArguments,
+    SearchEnvelope,
     SearchItem,
     SearchObservation,
 )
@@ -36,14 +37,19 @@ class _TextOnly(HTMLParser):
 
 
 def _plain_text(value: str) -> str:
-    try:
-        value.encode("utf-8", "strict")
-    except UnicodeEncodeError:
-        raise SearchToolError("invalid_response") from None
+    value = value.encode("utf-8", "replace").decode("utf-8")
     parser = _TextOnly()
     parser.feed(value)
     parser.close()
     return " ".join("".join(parser.parts).split())
+
+
+def _failure(code: str) -> SearchEnvelope:
+    return SearchEnvelope(
+        status="failed",
+        observation=None,
+        failure=ToolFailure(code=code, message=f"web search failed: {code}"),
+    )
 
 
 def _truncate_utf8(value: str, maximum: int) -> tuple[str, bool]:
@@ -72,21 +78,21 @@ async def search_brave(
     arguments: SearchArguments,
     context,
     control,
-) -> SearchObservation:
-    """Issue one Brave web search and return a bounded normalized observation."""
+) -> SearchEnvelope:
+    """Issue one Brave web search and return a bounded normalized envelope."""
     try:
         credential = context.credential_resolver(_CREDENTIAL_BINDING)
     except ConnectorCredentialError as refused:
-        raise SearchToolError(refused.code) from None
+        return _failure(refused.code)
     except Exception:  # noqa: BLE001 - resolver failures may contain secret/config details.
-        raise SearchToolError("missing_credentials") from None
+        return _failure("missing_credentials")
     if (
         not isinstance(credential, str)
         or not credential
         or credential != credential.strip()
         or any(ord(char) < 32 or ord(char) == 127 for char in credential)
     ):
-        raise SearchToolError("missing_credentials")
+        return _failure("missing_credentials")
 
     request = BoundedSearchHttp(
         BRAVE_SEARCH_ENDPOINT,
@@ -110,14 +116,14 @@ async def search_brave(
             },
             control=control,
         )
-    except SearchToolError:
-        raise
+    except SearchToolError as exc:
+        return _failure(exc.code)
     except ProviderError as exc:
         if exc.code == "cancelled":
-            raise SearchToolError("cancelled") from None
-        raise SearchToolError("provider_unavailable") from None
+            return _failure("cancelled")
+        return _failure("provider_unavailable")
     except Exception:  # noqa: BLE001 - only fixed, provider-safe failures may cross this boundary.
-        raise SearchToolError("provider_unavailable") from None
+        return _failure("provider_unavailable")
 
     web = payload.get("web")
     if web is None:
@@ -125,20 +131,20 @@ async def search_brave(
     elif isinstance(web, dict) and isinstance(web.get("results"), list):
         source_results = web["results"]
     else:
-        raise SearchToolError("invalid_response")
+        return _failure("invalid_response")
 
     truncated = len(source_results) > arguments.max_results
     items = []
     for rank, raw in enumerate(source_results[: arguments.max_results], start=1):
         if not isinstance(raw, dict):
-            raise SearchToolError("invalid_response")
+            return _failure("invalid_response")
         title = raw.get("title")
         url = raw.get("url")
         snippet = raw.get("description", "")
         if snippet is None:
             snippet = ""
         if not isinstance(title, str) or not isinstance(url, str) or not isinstance(snippet, str):
-            raise SearchToolError("invalid_response")
+            return _failure("invalid_response")
 
         title = _plain_text(title)
         snippet = _plain_text(snippet)
@@ -148,7 +154,7 @@ async def search_brave(
         try:
             url_bytes = url.encode("utf-8", "strict")
         except UnicodeEncodeError:
-            raise SearchToolError("invalid_response") from None
+            return _failure("invalid_response")
         if len(url_bytes) > 2048:
             truncated = True
             continue
@@ -167,21 +173,25 @@ async def search_brave(
 
     manifest_ref = _reference(context)
     try:
-        return SearchObservation(
-            schema_version=1,
-            tool=manifest_ref,
-            query=arguments.query,
-            observed_at=datetime.now(UTC),
-            requested_count=arguments.max_results,
-            returned_count=len(items),
-            items=tuple(items),
-            truncated=truncated,
-            provider_metadata={},
+        return SearchEnvelope(
+            status="succeeded",
+            observation=SearchObservation(
+                schema_version=1,
+                tool=manifest_ref,
+                query=arguments.query,
+                observed_at=datetime.now(UTC),
+                requested_count=arguments.max_results,
+                returned_count=len(items),
+                items=tuple(items),
+                truncated=truncated,
+                provider_metadata={},
+            ),
+            failure=None,
         )
     except ValidationError as exc:
         if any(
             "normalized observation exceeds the byte limit" in error["msg"]
             for error in exc.errors()
         ):
-            raise SearchToolError("output_limit_exceeded") from None
-        raise SearchToolError("invalid_response") from None
+            return _failure("output_limit_exceeded")
+        return _failure("invalid_response")

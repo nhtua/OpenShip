@@ -124,19 +124,22 @@ async def test_tavily_uses_its_key_and_fixed_basic_general_request(monkeypatch):
     expected_tool = next(
         item for item in list_capability_manifests() if item.id == "tavily_web_search"
     )
-    assert result.tool.id == "tavily_web_search"
-    assert result.tool.version == expected_tool.version
-    assert result.tool.manifest_digest == expected_tool.manifest_digest
-    assert result.query == "terraform module"
-    assert result.returned_count == 2
-    assert result.items[0].title == "Terraform module"
-    assert result.items[0].snippet == "A useful result."
-    assert result.items[0].rank == 1
-    assert result.items[1].snippet == ""
-    assert result.items[1].rank == 3
-    assert result.truncated is True
-    assert result.provider_metadata == {}
-    serialized = result.model_dump_json()
+    assert result.status == "succeeded"
+    assert result.observation is not None
+    assert result.failure is None
+    assert result.observation.tool.id == "tavily_web_search"
+    assert result.observation.tool.version == expected_tool.version
+    assert result.observation.tool.manifest_digest == expected_tool.manifest_digest
+    assert result.observation.query == "terraform module"
+    assert result.observation.returned_count == 2
+    assert result.observation.items[0].title == "Terraform module"
+    assert result.observation.items[0].snippet == "A useful result."
+    assert result.observation.items[0].rank == 1
+    assert result.observation.items[1].snippet == ""
+    assert result.observation.items[1].rank == 3
+    assert result.observation.truncated is True
+    assert result.observation.provider_metadata == {}
+    serialized = result.observation.model_dump_json()
     assert "must not be retained" not in serialized
     assert "0.97" not in serialized
     assert requested_bindings == ["TAVILY_API_KEY"]
@@ -175,14 +178,16 @@ async def test_missing_tavily_key_fails_before_http_without_using_brave(monkeypa
         {"BRAVE_SEARCH_API_KEY": "brave-key-must-not-be-used"}
     )
 
-    with pytest.raises(SearchToolError) as caught:
-        await search_tavily(
-            SearchArguments(query="query"), context, InvocationControl()
-        )
+    result = await search_tavily(
+        SearchArguments(query="query"), context, InvocationControl()
+    )
 
-    assert caught.value.code == "missing_credentials"
+    assert result.status == "failed"
+    assert result.observation is None
+    assert result.failure is not None
+    assert result.failure.code == "missing_credentials"
     assert requested_bindings == ["TAVILY_API_KEY"]
-    assert "brave-key-must-not-be-used" not in str(caught.value)
+    assert "brave-key-must-not-be-used" not in str(result.failure.message)
 
 
 @pytest.mark.asyncio
@@ -197,8 +202,11 @@ async def test_empty_success_and_rejected_tavily_key_have_fixed_outcomes(monkeyp
     empty = await search_tavily(
         SearchArguments(query="query"), context, InvocationControl()
     )
-    assert empty.items == ()
-    assert empty.truncated is False
+    assert empty.status == "succeeded"
+    assert empty.observation is not None
+    assert empty.failure is None
+    assert empty.observation.items == ()
+    assert empty.observation.truncated is False
 
     monkeypatch.setattr(
         "src.openship.tools.search.tavily.BoundedSearchHttp",
@@ -206,12 +214,14 @@ async def test_empty_success_and_rejected_tavily_key_have_fixed_outcomes(monkeyp
             endpoint, **kwargs, error=SearchToolError("authentication_error")
         ),
     )
-    with pytest.raises(SearchToolError) as caught:
-        await search_tavily(
-            SearchArguments(query="query"), context, InvocationControl()
-        )
-    assert caught.value.code == "authentication_error"
-    assert SENTINEL_KEY not in str(caught.value)
+    failed = await search_tavily(
+        SearchArguments(query="query"), context, InvocationControl()
+    )
+    assert failed.status == "failed"
+    assert failed.observation is None
+    assert failed.failure is not None
+    assert failed.failure.code == "authentication_error"
+    assert SENTINEL_KEY not in str(failed.failure.message)
 
 
 @pytest.mark.asyncio
@@ -226,8 +236,9 @@ async def test_malformed_tavily_envelope_or_result_is_rejected(monkeypatch, payl
         ),
     )
 
-    with pytest.raises(SearchToolError) as caught:
-        await search_tavily(
-            SearchArguments(query="query"), _context()[0], InvocationControl()
-        )
-    assert caught.value.code == "invalid_response"
+    result = await search_tavily(
+        SearchArguments(query="query"), _context()[0], InvocationControl()
+    )
+    assert result.status == "failed"
+    assert result.observation is None
+    assert result.failure.code == "invalid_response"
