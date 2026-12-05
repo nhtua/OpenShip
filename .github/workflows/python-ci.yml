@@ -158,7 +158,10 @@ jobs:
       # that carries that ref, not the default depth-1 shallow clone.
       - uses: actions/checkout@v4
         with:
-          depth: 0
+          # checkout@v4 names the full-history dial as fetch-depth; a `depth`
+          # key is silently ignored, leaving the default fetch-depth: 1 clone
+          # without the pinned BASE ref.
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v2
         with:
           enable-cache: true
