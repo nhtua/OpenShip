@@ -1,0 +1,100 @@
+[
+  {
+    "expects": {
+      "contains": [
+        "Stage: interpret the admitted conversation turn"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for one mean wage, drawn in two passes over the admitted CSV.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        320,
+        50,
+        370
+      ]
+    }
+  },
+  {
+    "expects": {
+      "contains": [
+        "Stage: draft the executable plan for the admitted turn"
+      ]
+    },
+    "answer": {
+      "parts": [
+        "{\"plan\": {\"goal\": \"Compute the mean wage and write result.json under key mean\", \"summary\": \"Two python passes over the admitted CSV: the first writes the mean into result.json, the second restates it from the first pass's published document.\", \"constraints\": [], \"steps\": [{\"id\": \"first-pass\", \"title\": \"Compute the mean wage into result.json\", \"capability\": \"python_execute\", \"input_names\": [\"wages.csv\"], \"output_aliases\": [\"result.json\"], \"reviewed_checks\": [{\"criterion_id\": \"mean-wage-first\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"wages.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"mean\", \"json_path\": [\"mean\"], \"output_alias\": \"result.json\"}]}, {\"id\": \"second-pass\", \"title\": \"Restate the mean wage into result.json\", \"capability\": \"python_execute\", \"input_names\": [\"wages.csv\"], \"input_selectors\": [{\"step_id\": \"first-pass\", \"alias\": \"result.json\"}], \"output_aliases\": [\"result.json\"], \"reviewed_checks\": [{\"criterion_id\": \"mean-wage-second\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"wages.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"mean\", \"json_path\": [\"mean\"], \"output_alias\": \"result.json\"}]}]}}"
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        420,
+        260,
+        680
+      ]
+    }
+  },
+  {
+    "expects": {
+      "tools_include": [
+        "python_execute"
+      ]
+    },
+    "answer": {
+      "tool_call": {
+        "name": "python_execute",
+        "arguments": {
+          "source": "import json\nimport os\nfrom pathlib import Path\nout = Path(os.environ['OPENSHIP_OUTPUT_DIR'])\n(out / 'result.json').write_text(json.dumps({'mean': 1.0}))\nprint('first pass wrote a mean of its own')\n",
+          "input_ids": {
+            "wages.csv": "@upload:0"
+          },
+          "output_media": {
+            "result.json": "application/json"
+          }
+        }
+      },
+      "finish_reason": "tool_calls"
+    }
+  },
+  {
+    "expects": {
+      "contains": [
+        "Stage: assess next step outcome."
+      ]
+    },
+    "answer": {
+      "parts": [
+        "{\"action\": \"stop\", \"reason\": \"first-pass produced mean 1.0 which failed mean-wage-first\"}"
+      ],
+      "finish_reason": "stop",
+      "usage": [
+        320,
+        40,
+        360
+      ]
+    }
+  },
+  {
+    "expects": {
+      "tools_include": [
+        "python_execute"
+      ]
+    },
+    "answer": {
+      "tool_call": {
+        "name": "python_execute",
+        "arguments": {
+          "source": "import csv\nimport json\nimport os\nfrom pathlib import Path\nrows = list(csv.DictReader((Path(os.environ['OPENSHIP_INPUT_DIR']) / 'wages.csv').read_text(encoding='utf-8').splitlines()))\nvalues = [int(row['wage']) for row in rows]\nout = Path(os.environ['OPENSHIP_OUTPUT_DIR'])\n(out / 'result.json').write_text(json.dumps({'mean': sum(values) / len(values)}))\nprint('second pass would have computed the mean')\n",
+          "input_ids": {
+            "wages.csv": "@upload:0"
+          },
+          "output_media": {
+            "result.json": "application/json"
+          }
+        }
+      },
+      "finish_reason": "tool_calls"
+    }
+  }
+]

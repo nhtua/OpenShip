@@ -1,0 +1,136 @@
+[
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    50,
+    370
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: draft_plan."
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"plan\": {\"goal\": \"List the AWS S3 buckets for this connector\", \"summary\": \"One AWS read publishes its observation; its normalized observation fields are verified.\", \"constraints\": [], \"steps\": [{\"id\": \"read\", \"title\": \"Read the AWS page\", \"capability\": \"aws_read\", \"output_aliases\": [\"aws-read-observation.json\"], \"reviewed_checks\": [{\"criterion_id\": \"aws-read-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"operation_id\", \"service\", \"operation\", \"data\", \"outcome\"], \"output_alias\": \"aws-read-observation.json\"}]}]}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    410,
+    120,
+    530
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "tools_include": [
+    "aws_read"
+   ]
+  },
+  "answer": {
+   "tool_call": {
+    "name": "aws_read",
+    "arguments": {
+     "connector_id": "@connector:0",
+     "service": "s3",
+     "operation": "list_buckets"
+    }
+   },
+   "finish_reason": "tool_calls"
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: assess next step outcome."
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"action\": \"finish\", \"reason\": \"The verified AWS read observation completes the task.\"}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    200,
+    30,
+    230
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: synthesize final verified answer"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The verified read step completed over the AWS connector."
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    160,
+    25,
+    185
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn",
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The turn asks about the bucket observation this conversation already produced.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    40,
+    360
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The AWS S3 observation is already published in this conversation.\nBasis: conversational"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    120,
+    20,
+    140
+   ]
+  }
+ }
+]

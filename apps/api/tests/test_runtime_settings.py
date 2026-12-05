@@ -28,7 +28,7 @@ def _settings(**overrides):
     )
 
 
-def _build_tool_execution(model_config, monkeypatch):
+def _build_tool_execution(model_config, monkeypatch, *, task_context=None):
     from src.openship.runs import service
 
     def no_configured_connector(*_args, **_kwargs):
@@ -39,7 +39,7 @@ def _build_tool_execution(model_config, monkeypatch):
     db = SessionLocal()
     try:
         execution, _policy_revision = service._tool_chat_execution(
-            db, uuid.uuid4(), model_config, (), {}
+            db, uuid.uuid4(), model_config, (), {}, task_context=task_context
         )
         return execution
     finally:
@@ -143,6 +143,58 @@ def test_tool_chat_honors_a_shorter_profile_deadline(monkeypatch):
     monkeypatch.setattr(service, "settings", installed)
     pinned = load_profiles(installed).pin_selection(None)
     assert _build_tool_execution(pinned, monkeypatch).loop_limits.deadline_seconds == 300
+
+
+def test_tool_task_snapshot_uses_effective_task_ceilings(monkeypatch):
+    from src.openship.runs import service
+    from src.openship.runs.tasks.contracts import TaskContext
+
+    installed = _settings()
+    installed.tool_enabled_ids = "brave_web_search"
+    monkeypatch.setattr(service, "settings", installed)
+    pinned = load_profiles(installed).pin_selection(None)
+    context = TaskContext(
+        root_run_id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        conversation_id=uuid.uuid4(),
+        initiator_id=uuid.uuid4(),
+        scope="conversation",
+        mode="auto",
+        graph_version=5,
+        original_intent="Search and summarize.",
+    )
+
+    execution = _build_tool_execution(pinned, monkeypatch, task_context=context)
+    assert execution.loop_limits.max_tool_calls == 16
+    assert execution.loop_limits.max_model_turns == 20
+    assert execution.loop_limits.max_generation_attempts == 3
+    assert execution.loop_limits.max_output_tokens_per_request == 4000
+    assert execution.loop_limits.max_total_output_tokens == 48000
+
+
+def test_tool_task_snapshot_applies_profile_attempt_and_output_caps(monkeypatch):
+    from src.openship.runs import service
+    from src.openship.runs.tasks.contracts import TaskContext
+
+    installed = _settings()
+    profile = json.loads(installed.model_profiles_json)[0]
+    profile["limits"] = {"max_attempts": 1, "max_output_tokens": 900}
+    installed.model_profiles_json = json.dumps([profile])
+    installed.tool_enabled_ids = "brave_web_search"
+    monkeypatch.setattr(service, "settings", installed)
+    pinned = load_profiles(installed).pin_selection(None)
+    execution = _build_tool_execution(
+        pinned,
+        monkeypatch,
+        task_context=TaskContext(
+            root_run_id=uuid.uuid4(), project_id=uuid.uuid4(),
+            conversation_id=uuid.uuid4(), initiator_id=uuid.uuid4(),
+            scope="conversation", mode="auto", graph_version=5,
+            original_intent="Search with bounded output.",
+        ),
+    )
+    assert execution.loop_limits.max_generation_attempts == 1
+    assert execution.loop_limits.max_output_tokens_per_request == 900
 
 
 @pytest.mark.asyncio

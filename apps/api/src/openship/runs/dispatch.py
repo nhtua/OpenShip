@@ -3,8 +3,10 @@
 from collections.abc import Callable
 
 from ..runs.tasks.contracts import ExecutionConfigV5
+from ..runs.tasks.v6_contracts import ExecutionConfigV6
 from .agent_graph import build_agent_graph
 from .analysis_graph import build_analysis_graph
+from .conversation_graph import build_conversation_graph
 from .graph import build_chat_graph
 from .task_graph import build_task_graph
 from .tool_graph import build_tool_graph
@@ -20,6 +22,7 @@ _GRAPH_FACTORIES: dict[tuple[str, int], Callable] = {
     ("chat", 3): build_agent_graph,
     ("chat", 4): build_agent_graph,
     ("chat", 5): build_task_graph,
+    ("chat", 6): build_conversation_graph,
     ("tool", 1): build_tool_graph,
     ("tool", 2): build_tool_graph,
     ("tool", 3): build_tool_graph,
@@ -56,6 +59,15 @@ def resolve_graph(
         raise UnsupportedGraphVersion(
             "chat graph 5 requires a pinned ExecutionConfigV5 snapshot"
         )
+    if (kind, graph_version) == ("chat", 6):
+        from ..config import settings
+
+        if not settings.planning_v2_enabled:
+            raise UnsupportedGraphVersion("planning v2 is disabled")
+        if not isinstance(execution, ExecutionConfigV6):
+            raise UnsupportedGraphVersion(
+                "chat graph 6 requires a pinned ExecutionConfigV6 snapshot"
+            )
     try:
         return _GRAPH_FACTORIES[(kind, graph_version)]
     except KeyError as exc:

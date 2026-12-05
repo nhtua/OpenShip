@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { TaskCardState, TaskStatus, TaskStepView } from '@/types'
+import type { TaskCardState, TaskStatus, TaskStepView, TaskSummaryV2 } from '@/types'
 
 interface Props {
   card?: TaskCardState | null
+  // The v6 task summary (TaskCardStateV2.progress) when the card carries one;
+  // its plan_revision/step_count prose renders as TEXT below. Legacy
+  // rendering above stays untouched when this is absent.
+  v6?: TaskSummaryV2 | null
 }
 
-const props = withDefaults(defineProps<Props>(), { card: null })
+const props = withDefaults(defineProps<Props>(), { card: null, v6: null })
 
 const STEP_WORD: Record<string, string> = {
   pending: 'Pending',
@@ -147,5 +151,8 @@ function stepLabel(status: string): string {
     >
       Completed
     </div>
+
+    <!-- The v6 prose: counts the durable summary names, as TEXT only. -->
+    <p v-if="v6" data-testid="task-plan-v6-summary" class="text-xs text-muted-foreground">Durable plan revision {{ v6.plan_revision }} · {{ v6.step_count }} steps recorded</p>
   </section>
 </template>

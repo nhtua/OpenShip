@@ -1125,7 +1125,12 @@ async def test_capacity_wait_retries_after_shared_slot_is_released(
         logical_call_id="manual:0",
         ref=ref,
         arguments={"query": "gateway test", "max_results": 2},
-        control=InvocationControl(deadline=time.monotonic() + 1),
+        # The retry margin is wall-clock sensitive: the slot release lands
+        # through a DB commit and the waiter re-polls at 5 ms, so a lane run
+        # under heavy 8-way shard contention needs more than the original 1 s
+        # to observe the release deterministically. The tested property is
+        # retry-after-release -> success, not the deadline magnitude.
+        control=InvocationControl(deadline=time.monotonic() + 3),
     )
 
     assert result.status == "succeeded"

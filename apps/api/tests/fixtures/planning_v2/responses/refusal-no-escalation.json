@@ -1,0 +1,60 @@
+[
+  {
+    "expects": {
+      "tool_choice": "auto",
+      "tools_include": [
+        "workspace_read_file"
+      ]
+    },
+    "answer": {
+      "tool_call": {
+        "id": "call-read-1",
+        "name": "workspace_read_file",
+        "arguments": {
+          "artifact_id": "00000000-0000-0000-0000-000000000000",
+          "max_bytes": 4096
+        }
+      }
+    }
+  },
+  {
+    "expects": {
+      "tool_choice": "auto",
+      "tools_include": [
+        "python_execute"
+      ]
+    },
+    "answer": {
+      "tool_call": {
+        "id": "call-analyze-1",
+        "name": "python_execute",
+        "arguments": {
+          "source": "import csv\nvalues = {'count': 1}\nprint(values['temperature'])\n",
+          "input_ids": {},
+          "parameters": {},
+          "output_media": {}
+        }
+      }
+    }
+  },
+  {
+    "expects": {
+      "tool_choice": "auto",
+      "tools_include": [
+        "python_execute"
+      ]
+    },
+    "answer": {
+      "tool_call": {
+        "id": "call-analyze-2",
+        "name": "python_execute",
+        "arguments": {
+          "source": "values = {'count': 2}\nprint(values['temperature'])\n",
+          "input_ids": {},
+          "parameters": {},
+          "output_media": {}
+        }
+      }
+    }
+  }
+]

@@ -1,0 +1,64 @@
+[
+  {
+    "expects": {
+      "tool_choice": "auto",
+      "tools_include": [
+        "workspace_read_file"
+      ]
+    },
+    "answer": {
+      "tool_call": {
+        "id": "call-read-1",
+        "name": "workspace_read_file",
+        "arguments": {
+          "artifact_id": "00000000-0000-0000-0000-000000000000",
+          "max_bytes": 4096
+        }
+      }
+    }
+  },
+  {
+    "expects": {
+      "tool_choice": "auto",
+      "tools_include": [
+        "python_execute"
+      ]
+    },
+    "answer": {
+      "tool_call": {
+        "id": "call-analyze-1",
+        "name": "python_execute",
+        "arguments": {
+          "source": "import json, os\njson.dump({'mean': 5.5}, open(os.environ['OPENSHIP_OUTPUT_DIR'] + '/averages.json', 'w'))\n",
+          "input_ids": {},
+          "parameters": {},
+          "output_media": {
+            "averages.json": "application/json"
+          }
+        }
+      }
+    }
+  },
+  {
+    "expects": {
+      "tool_choice": "auto",
+      "tools_include": [
+        "python_execute"
+      ]
+    },
+    "answer": {
+      "tool_call": {
+        "id": "call-analyze-2",
+        "name": "python_execute",
+        "arguments": {
+          "source": "import json, os\nclaims = {'mean': 5.75}\njson.dump(claims, open(os.environ['OPENSHIP_OUTPUT_DIR'] + '/averages.json', 'w'))\n",
+          "input_ids": {},
+          "parameters": {},
+          "output_media": {
+            "averages.json": "application/json"
+          }
+        }
+      }
+    }
+  }
+]

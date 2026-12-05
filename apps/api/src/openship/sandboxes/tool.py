@@ -265,14 +265,205 @@ def _execution_request(
     )
 
 
+def _unpinned_step_inputs(db, *, run, request: ExecutionRequest, pins) -> bool:
+    """True when the step this operation runs declares durable inputs the call never pinned.
+
+    A v6 python stage carries one pin per admitted input, but the request
+    naming none of them proves nothing about its step: the durable
+    :class:`TaskInputBinding` rows for the step this logical call is bound to
+    decide whether the step declared anything. Zero-input staging stays legal
+    exactly when the step declared nothing.
+    """
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.tasks.contracts import task_call_bindings_from_json
+    from src.openship.runs.tasks.models import TaskInputBinding
+    from src.openship.runs.tasks.v6_state import task_for_run
+
+    task = task_for_run(db, run.id)
+    if task is None or task.graph_version != 6:
+        return False
+    operation = (
+        db.query(ToolOperation)
+        .filter_by(id=getattr(request, "operation_id", None), run_id=run.id)
+        .populate_existing()
+        .first()
+    )
+    steps = []
+    if operation is not None:
+        try:
+            call_bindings = list(task_call_bindings_from_json(task.call_bindings_json))
+        except (TypeError, ValueError):
+            call_bindings = []
+        steps = [
+            item
+            for item in call_bindings
+            if item.logical_call_id == operation.logical_call_id
+            and item.plan_revision == task.current_revision
+        ]
+    if len(steps) != 1:
+        # The task never bound this call to a step, so no step's rows can be
+        # named to it: the call carries only the authority it claims, and a
+        # call that pinned nothing while the task's current plan revision
+        # declares durable input content reaches no pinned bytes at all.
+        if pins:
+            return False
+        return bool(
+            db.query(TaskInputBinding)
+            .filter_by(
+                task_id=task.id,
+                plan_revision=task.current_revision,
+                purpose="data",
+            )
+            .populate_existing()
+            .all()
+        )
+    rows = (
+        db.query(TaskInputBinding)
+        .filter_by(
+            task_id=task.id,
+            plan_revision=steps[0].plan_revision,
+            step_id=steps[0].step_id,
+            purpose="data",
+        )
+        .populate_existing()
+        .all()
+    )
+    return {str(row.id) for row in rows} != {str(pin.binding_id) for pin in pins}
+
+
 def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> PreparedFiles:
-    """Read the pinned current bytes for one execution request."""
-    run = db.query(Run).filter(Run.id == request.root_run_id).first()
+    """Read current bytes only for the live claim that owns this request."""
+    from fastapi import HTTPException
+
+    from src.openship.execution.admission import (
+        require_live_claim,
+        require_live_claim_at_db_clock,
+    )
+
+    if claim is None or request.root_run_id != claim.run_id:
+        raise ToolPublicationError("execution_interrupted")
+    run = (
+        db.query(Run)
+        .filter(Run.id == claim.run_id)
+        .populate_existing()
+        .first()
+    )
     if run is None:
         raise ToolPublicationError("execution_interrupted")
+    try:
+        require_live_claim(db, claim, lock=False)
+    except HTTPException:
+        raise ToolPublicationError("execution_interrupted") from None
+    run_identity = (
+        run.id,
+        run.status,
+        run.kind,
+        run.graph_version,
+        run.project_id,
+        run.conversation_id,
+        run.session_id,
+        run.fence,
+    )
+    if run.graph_version == 6:
+        if not settings.planning_v2_enabled:
+            raise ToolPublicationError("planning_v2_disabled")
+        pins = tuple(getattr(request, "task_input_pins", ()))
+        if len(pins) != len(request.inputs):
+            # A v6 python stage runs on the inputs its task step declared:
+            # admission resolved every admitted input to that step's durable
+            # TaskInputBinding row, so the stage must carry one pin per
+            # admitted input.
+            raise ToolPublicationError("task_input_authority_unavailable")
+        if _unpinned_step_inputs(db, run=run, request=request, pins=pins):
+            # The step this call is bound to has durable TaskInputBinding rows
+            # this request never pinned: a call that names its inputs only by
+            # name reaches no pinned content. Zero-input staging is legal only
+            # for a step that declared no inputs at all, which pins as the
+            # empty set.
+            raise ToolPublicationError("task_input_authority_unavailable")
+    else:
+        pins = ()
+    pin_by_id = {pin.artifact.id: pin for pin in pins}
+    if run.graph_version == 6 and (
+        len(pin_by_id) != len(pins) or request.source.id in pin_by_id
+        or any(pin_by_id.get(item.artifact.id) is None for item in request.inputs)
+    ):
+        raise ToolPublicationError("task_input_authority_unavailable")
 
-    def load(ref: ArtifactRef) -> bytes:
-        row = db.query(Artifact).filter(Artifact.id == ref.id).first()
+    def validate_task_pins(*, lock: bool) -> None:
+        if run.graph_version != 6:
+            return
+        from src.openship.artifacts.models import Artifact
+        from src.openship.runs.sessions.admission import (
+            SessionAdmissionError,
+            lock_session_claim,
+        )
+        from src.openship.runs.tasks.inputs import require_current_plan_step
+        from src.openship.runs.tasks.models import TaskInputBinding, TaskRecord
+
+        try:
+            session, current_run, _ = lock_session_claim(db, claim=claim) if lock else (None, run, None)
+        except SessionAdmissionError:
+            raise ToolPublicationError("execution_interrupted") from None
+        for pin in pins:
+            task_query = db.query(TaskRecord).filter_by(id=pin.task_id).populate_existing()
+            if lock:
+                task_query = task_query.with_for_update()
+            task = task_query.one_or_none()
+            if (task is None or task.project_id != run.project_id
+                    or task.conversation_id != run.conversation_id
+                    or task.graph_version != 6):
+                raise ToolPublicationError("task_input_binding_revoked")
+            try:
+                require_current_plan_step(
+                    db, task=task, plan_revision=pin.plan_revision,
+                    step_id=pin.step_id, lock=lock,
+                )
+            except HTTPException:
+                raise ToolPublicationError("task_input_plan_changed") from None
+            binding_query = db.query(TaskInputBinding).filter_by(
+                id=pin.binding_id, task_id=pin.task_id,
+                plan_revision=pin.plan_revision, step_id=pin.step_id,
+                artifact_id=pin.artifact.id, purpose="data",
+            ).populate_existing()
+            if lock:
+                binding_query = binding_query.with_for_update()
+            binding = binding_query.one_or_none()
+            if binding is None:
+                raise ToolPublicationError("task_input_binding_revoked")
+            if (binding.plan_id != pin.plan_id or binding.plan_digest != pin.plan_digest
+                    or binding.session_id != pin.session_id
+                    or binding.session_epoch != pin.session_epoch
+                    or binding.artifact != pin.artifact):
+                raise ToolPublicationError("task_input_authority_changed")
+            artifact_query = db.query(Artifact).filter_by(id=pin.artifact.id).populate_existing()
+            if lock:
+                artifact_query = artifact_query.with_for_update()
+            artifact = artifact_query.one_or_none()
+            if (artifact is None or artifact.status != "ready"
+                    or artifact.project_id != current_run.project_id
+                    or artifact.conversation_id != current_run.conversation_id
+                    or artifact.sha256 != pin.artifact.sha256
+                    or artifact.size_bytes != pin.artifact.size_bytes
+                    or artifact.media_type != pin.artifact.media_type):
+                raise ToolPublicationError("task_input_digest_changed")
+            if lock and (
+                session.id != pin.session_id or session.epoch != pin.session_epoch
+                or current_run.id != claim.run_id
+                or current_run.session_id != pin.session_id
+            ):
+                raise ToolPublicationError("task_input_session_changed")
+
+    validate_task_pins(lock=False)
+    task_input_errors = bool(pins)
+
+    def load(ref: ArtifactRef, *, task_input: bool = False) -> bytes:
+        row = (
+            db.query(Artifact)
+            .filter(Artifact.id == ref.id)
+            .populate_existing()
+            .first()
+        )
         if (
             row is None
             or row.conversation_id != run.conversation_id
@@ -280,24 +471,86 @@ def prepare_execution(db, *, claim, request: ExecutionRequest, store) -> Prepare
             or row.status != "ready"
             or row.sha256 != ref.sha256
             or row.size_bytes != ref.size_bytes
+            or row.media_type != ref.media_type
         ):
+            if task_input:
+                code = (
+                    "task_input_unavailable"
+                    if row is None or row.status != "ready"
+                    else "task_input_digest_changed"
+                )
+                raise ToolPublicationError(code)
             raise ToolPublicationError("artifact_not_found")
         try:
             with store.open_verified(row) as handle:
                 data = handle.read()
-        except ArtifactStorageError:
+        except ArtifactStorageError as exc:
+            if task_input and (
+                "changed" in str(exc)
+                or "digest" in str(exc)
+                or "size does not match" in str(exc)
+            ):
+                raise ToolPublicationError("task_input_digest_changed") from None
+            if task_input:
+                raise ToolPublicationError("task_input_bytes_unavailable") from None
             raise ToolPublicationError("artifact_unavailable") from None
         if (
             len(data) != row.size_bytes
             or hashlib.sha256(data).hexdigest() != row.sha256
         ):
+            if task_input:
+                raise ToolPublicationError("task_input_digest_changed")
             raise ToolPublicationError("artifact_unavailable")
         return data
 
-    return PreparedFiles(
+    prepared = PreparedFiles(
         source=load(request.source),
-        inputs={item.alias: load(item.artifact) for item in request.inputs},
+        inputs={
+            item.alias: load(item.artifact, task_input=task_input_errors)
+            for item in request.inputs
+        },
     )
+    validate_task_pins(lock=True)
+    current = (
+        db.query(Run)
+        .filter(Run.id == claim.run_id)
+        .populate_existing()
+        .first()
+    )
+    if current is None or (
+        current.id,
+        current.status,
+        current.kind,
+        current.graph_version,
+        current.project_id,
+        current.conversation_id,
+        current.session_id,
+        current.fence,
+    ) != run_identity:
+        raise ToolPublicationError("execution_interrupted")
+    try:
+        # This path is legacy-only: graph 6 returned above before storage I/O.
+        # Acquire run/job locks in canonical order only after I/O, then perform
+        # the database-clock lease check while those locks remain held.
+        locked_run = require_live_claim(db, claim, lock=True)
+        locked_identity = (
+            locked_run.id,
+            locked_run.status,
+            locked_run.kind,
+            locked_run.graph_version,
+            locked_run.project_id,
+            locked_run.conversation_id,
+            locked_run.session_id,
+            locked_run.fence,
+        )
+        if locked_run.graph_version == 6 and not settings.planning_v2_enabled:
+            raise ToolPublicationError("planning_v2_disabled")
+        if locked_identity != run_identity:
+            raise ToolPublicationError("execution_interrupted")
+        require_live_claim_at_db_clock(db, claim)
+    except HTTPException:
+        raise ToolPublicationError("execution_interrupted") from None
+    return prepared
 
 
 async def analysis_execute(arguments, invocation, control):
@@ -353,6 +606,15 @@ async def analysis_execute(arguments, invocation, control):
             sandbox_id=handle.sandbox_id,
             operation_id=invocation.operation_id,
         )
+        if any(item.startswith("invalid:") for item in result.output_findings):
+            raise OutputValidationFailed("declared sandbox output failed validation")
+        # The legacy analysis capability has no typed failed-report replay
+        # contract. Keep its historical failure vocabulary until v6 is enabled.
+        if (
+            result.exit_code != 0 or result.infrastructure_error is not None
+            or result.output_findings
+        ):
+            raise SandboxUnavailable("sandbox execution did not produce legacy outputs")
         outputs = validate_outputs(request, result)
         model_context = None
         if any(spec.kind == "source" for spec in request.outputs) and model_configuration:

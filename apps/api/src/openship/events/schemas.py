@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..artifacts.contracts import ArtifactSummary
 from ..capabilities.contracts import SHA256_PATTERN
-from ..execution.projections import OperationSummary
+from ..execution.projections import OperationSummary, PythonReportSummaryV2
 from ..runs.schemas import (
     AnalysisResumeSummary,
     AttemptSummary,
@@ -16,6 +16,7 @@ from ..runs.schemas import (
     ModelSummary,
     UsageSummary,
 )
+from ..runs.sessions.projections import SessionSummaryV1
 from ..runs.tasks.projections import (
     TaskArtifactLink,
     TaskPlanStepSummary,
@@ -23,6 +24,8 @@ from ..runs.tasks.projections import (
     TaskStepSummary,
     TaskSummary,
 )
+from ..runs.tasks.v6_contracts import TaskDecisionBindingV2
+from ..runs.tasks.v6_projections import TaskSummaryV2
 
 
 class TaskDecisionRequestedEvent(BaseModel):
@@ -82,7 +85,7 @@ class TaskPlanProposedEvent(BaseModel):
     revision: int = Field(ge=1)
     mode: Literal["auto", "copilot"]
     review_digest: str = Field(pattern=SHA256_PATTERN)
-    steps: list[TaskPlanStepSummary] = Field(min_length=1, max_length=8)
+    steps: list[TaskPlanStepSummary] = Field(min_length=1)
 
 
 class TaskProgressEvent(BaseModel):
@@ -105,8 +108,8 @@ class TaskProgressEvent(BaseModel):
         "failed",
         "cancelled",
     ]
-    steps: list[TaskStepSummary] = Field(default_factory=list, max_length=8)
-    skipped_steps: list[str] = Field(default_factory=list, max_length=8)
+    steps: list[TaskStepSummary] = Field(default_factory=list)
+    skipped_steps: list[str] = Field(default_factory=list)
     verified_outputs: list[TaskArtifactLink] = Field(
         default_factory=list, max_length=64
     )
@@ -139,6 +142,69 @@ class TaskDispositionEvent(BaseModel):
         "policy_revoked",
         "budget_exhausted",
     ]
+
+
+# --- v6 schema-2 envelopes (spec D2) -----------------------------------------
+#
+# These ride the same persisted ``Event(type, payload-JSON)`` rows as schema 1
+# (zero storage change): the payload JSON names schema_version 2 and carries
+# the SAME shared public contract the reload reads produce, so an emitted
+# event and a reloaded snapshot agree field-for-field. Events are server-minted
+# - no write API accepts an event payload - and like the schema-1 classes
+# above they stay frozen-vocabulary and extra-forbid.
+
+
+class SessionUpdatedEvent(BaseModel):
+    """The durable session row re-read as the public session summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[2]
+    session: SessionSummaryV1
+
+
+class TaskContinuationRequestedEvent(BaseModel):
+    """The v6 lane opened a continuation decision on this task's ledger."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[2]
+    task: TaskSummaryV2
+
+
+class TaskContinuedEvent(BaseModel):
+    """A consumed continuation decision resumed this task's lane."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[2]
+    task: TaskSummaryV2
+
+
+class TaskRepairExhaustedEvent(BaseModel):
+    """This task's repair cycle ran out under its pinned total."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[2]
+    task: TaskSummaryV2
+
+
+class PythonOperationOutcomeEvent(BaseModel):
+    """One terminal Python operation outcome as the shared reload contract.
+
+    The ``operation`` field is the same ``PythonReportSummaryV2`` the
+    operation-page reload projects - including the exit word and its
+    completion certainty - so an emitted event and a reloaded read agree
+    field-for-field (spec P15). No owner, fence, digest chain, checkpoint
+    state or raw diagnostic crosses this envelope: links only, plus the
+    bounded evidence words the projection itself admits.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[2]
+    operation: PythonReportSummaryV2
 
 
 class MessageAdmittedEvent(BaseModel):
@@ -183,6 +249,18 @@ TASK_EVENT_SCHEMAS = {
     "task.plan_proposed": TaskPlanProposedEvent,
     "task.progress": TaskProgressEvent,
     "task.disposition": TaskDispositionEvent,
+}
+
+#: The schema-2 v6 envelopes the emission helper owns (spec D2). Kept beside
+#: the classes - not inside the schema-1 door above - because the shared
+#: contracts are strict frozen models their JSON cannot re-enter, so the
+#: envelope is validated once, typed, at the emission door instead.
+V6_EVENT_SCHEMAS = {
+    "session.updated": SessionUpdatedEvent,
+    "task.continuation_requested": TaskContinuationRequestedEvent,
+    "task.continued": TaskContinuedEvent,
+    "task.repair_exhausted": TaskRepairExhaustedEvent,
+    "python.operation_outcome": PythonOperationOutcomeEvent,
 }
 
 
@@ -268,6 +346,18 @@ class SnapshotResponse(BaseModel):
     inbox: list[InboxMessageSummary] = Field(default_factory=list)
     artifacts: list[ArtifactSummary] = Field(default_factory=list)
     artifacts_next_cursor: str | None = None
+    # Planning v2 reload surfaces (spec D3): the conversation's current
+    # session projected by the shared projection, and task summaries keyed
+    # by task ID - a reload shows both, not only through run IDs. Both are
+    # new nullable keys; every legacy key above stays byte-unchanged.
+    session: SessionSummaryV1 | None = None
+    task_summaries: dict[UUID, TaskSummaryV2] = Field(default_factory=dict)
+    # 19D: the conversation's own OPEN v6 decision bindings, keyed by task
+    # ID and scoped by the task rows this snapshot already authorized -
+    # each is the persisted request row read through its validated allowlist
+    # (never raw ``request_json``). Absent tasks claim nothing; the key
+    # defaults empty, so legacy snapshot reads stay byte-identical (P5).
+    task_decisions: dict[UUID, TaskDecisionBindingV2] = Field(default_factory=dict)
 
 
 class StreamResponse(BaseModel):
@@ -276,3 +366,8 @@ class StreamResponse(BaseModel):
     conversation_id: str
     after_sequence: int
     events: list[EventRead]
+    # The same shared summaries the snapshot carries, so a reconnecting
+    # reader binds task and session state by ID without replaying the
+    # whole stream; both are new nullable keys over the legacy shape.
+    session: SessionSummaryV1 | None = None
+    task_summaries: dict[UUID, TaskSummaryV2] = Field(default_factory=dict)

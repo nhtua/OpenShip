@@ -1,0 +1,116 @@
+[
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    50,
+    370
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: draft_plan."
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"plan\": {\"goal\": \"Read the saved wages.csv file\", \"summary\": \"One bounded workspace read whose committed payload keys are verified.\", \"constraints\": [], \"steps\": [{\"id\": \"reading\", \"title\": \"Read the saved file\", \"capability\": \"workspace_read_file\", \"input_names\": [\"wages.csv\"], \"output_aliases\": [\"workspace-read.json\"], \"reviewed_checks\": [{\"criterion_id\": \"workspace-read-keys\", \"kind\": \"required_keys\", \"required\": true, \"keys\": [\"workspace_id\", \"artifact_id\", \"size_bytes\", \"content\"], \"output_alias\": \"workspace-read.json\"}]}]}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    410,
+    120,
+    530
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "tools_include": [
+    "workspace_read_file"
+   ]
+  },
+  "answer": {
+   "tool_call": {
+    "name": "workspace_read_file",
+    "arguments": {
+     "artifact_id": "@upload:0",
+     "max_bytes": 4096
+    }
+   },
+   "finish_reason": "tool_calls"
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: synthesize final verified answer"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The verified workspace read step published workspace-read.json."
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    160,
+    25,
+    185
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn",
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The turn asks about the result this conversation already produced.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    40,
+    360
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The conversation already read the saved wages.csv file.\nBasis: conversational"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    120,
+    20,
+    140
+   ]
+  }
+ }
+]

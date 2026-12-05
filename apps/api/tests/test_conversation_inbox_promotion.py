@@ -10,6 +10,22 @@ from src.openship.database.session import SessionLocal
 from src.openship.runs.models import ACTIVE_RUN_STATUSES, Run
 
 
+@pytest.fixture(autouse=True)
+def _rollout_gate_open_for_inbox_lane(monkeypatch):
+    """The inbox door now belongs to this runtime's native generation.
+
+    Task 1 put the agent door behind the rollout gate and the generation
+    marker: a closed gate refuses a new submission before any Message, inbox
+    or event row exists (its own evidence lives in
+    ``tests/test_v6_native_connected.py::test_disabled_new_submission_has_no_v5_fallback``),
+    and an older-generation conversation stays outside the door entirely.
+    Every inbox mechanism below - replay, ordering, clarification, promotion,
+    recovery, snapshots - is therefore pinned as an open-gate native scenario:
+    node IDs, fixtures and safety assertions are unchanged.
+    """
+    from src.openship.config import settings
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
 @pytest.mark.parametrize("resolution", ["rejected", "expired"])
 def test_recovery_promotes_after_decision_rejection_or_expiry(resolution):
     from src.openship.runs.inbox.admission import submit_message
@@ -223,7 +239,9 @@ def test_promotion_preserves_captured_mode_when_preferences_change(
         db.commit()
         run = promote_next_message(db, conversation_id=conv.id)
         assert run is not None
-        assert json.loads(run.model_selection)["agent_mode"] == "copilot"
+        assert (
+            json.loads(run.execution_configuration)["task_context"]["mode"] == "copilot"
+        )
 
 
 @pytest.mark.parametrize(
@@ -279,25 +297,80 @@ def test_queued_message_does_not_enter_active_run_context(
         for message in transport.seen_kwargs["messages"]
     )
     with SessionLocal() as db:
-        from src.openship.runs.models import RunJob
-
         promoted = (
             db.query(Run)
             .filter_by(conversation_id=run.conversation_id, status="queued")
             .one()
         )
         assert promoted.id != run.id
-        db.query(RunJob).filter_by(run_id=promoted.id).one().available_at = datetime(
-            1990, 1, 1, tzinfo=UTC
-        )
+        assert promoted.graph_version == 6
+        promoted_id = promoted.id
+    from src.openship.messaging.models import MessageTransportState
+    from src.openship.runs.models import Outbox
+    from src.openship.runs.queue import claim_run
+
+    with SessionLocal() as db:
+        transport_state = db.get(MessageTransportState, 1)
+        assert transport_state is not None
+        transport_state.active = True
+        transport_state.execution_open = True
         db.commit()
-    next_transport = _serve(
-        monkeypatch, chunks=[sdk_chunk(content="Next answer", finish_reason="stop")]
+    with SessionLocal() as db:
+        command = (
+            db.query(Outbox)
+            .filter(
+                Outbox.run_id == promoted_id,
+                Outbox.destination == "command",
+                Outbox.type == "run.execute",
+            )
+            .one()
+        )
+        decision = claim_run(
+            db,
+            run_id=promoted_id,
+            generation=command.dispatch_generation,
+            epoch=command.transport_epoch,
+            worker_id="inbox-lane-worker",
+            lease_seconds=600,
+        )
+    assert decision.kind == "claimed", (
+        f"the queue refused its own command: kind={decision.kind} "
+        f"code={decision.code}"
     )
-    _process(_claim())
+    next_transport = _serve(
+        monkeypatch,
+        chunks=[
+            sdk_chunk(
+                content='{"assessment": {"classification": "informational", '
+                '"failure": "none"}}',
+                finish_reason="stop",
+                model="changed-after-submission",
+            )
+        ],
+    )
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from src.openship.runs.worker import Worker
+    from tests.conftest import TestSessionLocal
+
+    worker = Worker(
+        worker_id="inbox-lane-worker",
+        session_factory=lambda: TestSessionLocal(),
+        checkpointer=InMemorySaver(),
+    )
+    try:
+        assert (
+            worker.process_job(decision.claim) is True
+        ), "the maintained worker refused its own native command"
+    finally:
+        worker.engine.dispose()
     messages = next_transport.seen_kwargs["messages"]
-    assert any(message.get("content") == "Answer" for message in messages)
-    assert messages[-1]["content"] == "FUTURE MESSAGE"
+    assert any(message.get("content") == "FUTURE MESSAGE" for message in messages)
+    # The durable answer stage names its admitted citation surface after the
+    # public transcript: the last PUBLIC line is still the turn being admitted.
+    assert messages[-2]["content"] == "FUTURE MESSAGE"
+    assert messages[-1]["role"] == "user"
+    assert messages[-1]["content"].startswith("Answer only from the admitted conversation")
 
 
 def test_queued_message_does_not_prevent_first_turn_title(monkeypatch):
@@ -370,7 +443,13 @@ def test_fifo_promotion_after_completion(client, authorized_client):
         for _ in messages:
             run = promote_next_message(db, conversation_id=uuid.UUID(conversation))
             assert run is not None
-            entry = db.query(ConversationInboxEntry).filter_by(run_id=run.id).one()
+            entry = (
+                db.query(ConversationInboxEntry)
+                .filter_by(run_id=run.id)
+                .order_by(ConversationInboxEntry.sequence.desc())
+                .first()
+            )
+            assert entry is not None
             promoted.append(str(entry.message_id))
             assert (
                 db.query(Run)

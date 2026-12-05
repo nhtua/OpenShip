@@ -60,6 +60,9 @@ _ERROR_MESSAGES = {
     "quota_exhausted": "The search service account has exhausted its configured quota.",
     "provider_timeout": "The search service did not respond within the allowed time.",
     "provider_unavailable": "The service this step depends on is temporarily unavailable.",
+    "python_exception": "The Python program ended with an unhandled exception.",
+    "python_process_failed": "The Python program exited with a failure status.",
+    "python_output_invalid": "The Python program completed but its declared outputs were invalid.",
     "aws_unavailable": "The AWS service is temporarily unavailable.",
     "aws_account_mismatch": "The AWS role belongs to a different account than the Connector.",
     "aws_identity_mismatch": "The AWS role identity does not match the Connector.",
@@ -101,6 +104,18 @@ _ERROR_MESSAGES = {
     "invalid_offset": "The requested byte offset is invalid.",
     "invalid_utf8_boundary": "The requested byte offset is not on a UTF-8 boundary.",
     "artifact_unavailable": "The saved file could not be verified in storage.",
+    "task_input_unavailable": "A bound task input is no longer available.",
+    "task_input_bytes_unavailable": "The stored bytes for a bound task input are unavailable.",
+    "task_input_digest_changed": "A bound task input no longer matches its approved digest.",
+    "task_input_authority_unavailable": "Task inputs are not authorized for sandbox staging.",
+    "task_input_binding_missing": "No current task binding authorizes this input.",
+    "task_input_binding_ambiguous": "More than one task binding authorizes this input.",
+    "task_input_binding_incomplete": "The task input binding is incomplete.",
+    "task_input_binding_revoked": "The task input binding was revoked or deleted.",
+    "task_input_authority_changed": "Task input authority changed before staging.",
+    "task_input_plan_changed": "The validated task plan changed before staging.",
+    "task_input_session_changed": "The task session changed before staging.",
+    "planning_v2_disabled": "Planning v2 task inputs are disabled.",
     "lease_lost": "The active run was interrupted before the result could be published.",
     "execution_interrupted": "The tool execution was interrupted and will not be repeated automatically.",
 }
@@ -425,7 +440,7 @@ def mark_tool_dispatching(
             allowed_media = ("text/plain", "application/json")
             if operation.capability_id == "python_execute":
                 # General python execution may declare validated image outputs.
-                allowed_media = ("image/jpeg", "image/png", "application/json", "text/plain")
+                allowed_media = ("image/jpeg", "image/png", "application/json", "text/plain", "text/csv")
             if (
                 (not declared and operation.capability_id != "python_execute")
                 or len(declared) > 8
@@ -656,14 +671,25 @@ def project_published_result(
             if operation.error_code in _ERROR_MESSAGES
             else "execution_interrupted"
         )
+        message = _ERROR_MESSAGES[code]
+        result = None
+        if operation.capability_id == "python_execute" and operation.result_json:
+            from .python_publication import failed_python_publication
+
+            decoded = failed_python_publication(operation.result_json)
+            if decoded is not None:
+                result, message = decoded
+        elif (
+            operation.capability_id == "sandbox_analysis" and operation.result_json
+        ):
+            result = get_tool_definition_by_id(
+                operation.capability_id
+            ).validate_public_result(json.loads(operation.result_json))
         return PublishedToolResult(
             operation_id=operation.id,
             status=operation.status,
-            result=(
-                get_tool_definition_by_id(operation.capability_id).validate_public_result(json.loads(operation.result_json))
-                if operation.capability_id == "sandbox_analysis" and operation.result_json else None
-            ),
-            error=ToolFailure(code=code, message=_ERROR_MESSAGES[code]),
+            result=result,
+            error=ToolFailure(code=code, message=message),
         )
     raise HTTPException(
         status_code=409,
@@ -894,7 +920,10 @@ def publish_python_result(db, claim, conversation, operation, attempt, observati
     else:
         refs = json.loads(operation.input_artifact_refs or "[]")
         if (arguments.source_id != source.id
-                or normalized.source.model_dump(mode="json") not in refs):
+                or normalized.source.model_dump(mode="json") not in [
+                    item.get("artifact") if isinstance(item, dict) and "artifact" in item else item
+                    for item in refs
+                ]):
             raise ToolPublicationError("invalid_tool_output")
     if len(staged_outputs) != len(normalized.outputs):
         raise ToolPublicationError("invalid_tool_output")
@@ -949,6 +978,9 @@ def publish_python_result(db, claim, conversation, operation, attempt, observati
         "capability_id": operation.capability_id, "status": "succeeded",
         "artifact_ids": [str(item) for item in ids], "result_digest": operation.result_digest,
     })
+    from .projections import append_python_operation_outcome
+
+    append_python_operation_outcome(db, operation=operation)
     db.flush()
     return PublishedToolResult(operation_id=operation.id, status="succeeded", result=result_data,
                                artifacts=(normalized.source, *(output_refs[key] for key in sorted(output_refs))))

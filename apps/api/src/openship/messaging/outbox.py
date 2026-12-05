@@ -7,10 +7,12 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import func
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from ..chat.models import Conversation
 from ..runs.models import Event, Outbox, Run, RunJob
+from ..runs.sessions.eligibility import RUNTIME_GENERATION
 from .models import MessageTransportState
 
 OUTBOX_MAX_PENDING = 10_000
@@ -194,15 +196,29 @@ def check_submission_capacity(db: Session) -> None:
         return
     if not state.admission_open:
         raise MessagingBacklogError("new message admission is closed")
+    active_runtime = or_(
+        Outbox.conversation_id.is_(None),
+        Outbox.conversation_id.in_(
+            select(Conversation.id).where(
+                Conversation.agent_runtime == RUNTIME_GENERATION
+            )
+        ),
+    )
     pending = db.query(func.count(Outbox.id)).filter(
-        Outbox.destination.in_(_PUBLISHABLE), Outbox.processed_at.is_(None)
+        Outbox.destination.in_(_PUBLISHABLE),
+        Outbox.processed_at.is_(None),
+        active_runtime,
     ).scalar()
     if pending >= OUTBOX_MAX_PENDING:
         raise MessagingBacklogError("messaging backlog has reached its pending limit")
 
     oldest = (
         db.query(Outbox.created_at)
-        .filter(Outbox.destination.in_(_PUBLISHABLE), Outbox.processed_at.is_(None))
+        .filter(
+            Outbox.destination.in_(_PUBLISHABLE),
+            Outbox.processed_at.is_(None),
+            active_runtime,
+        )
         .order_by(Outbox.created_at.asc())
         .limit(1)
         .scalar()

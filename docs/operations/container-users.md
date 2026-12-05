@@ -2,7 +2,7 @@
 type: operations
 summary: Non-root identities and writable storage for OpenShip application containers.
 status: current
-date: 2026-11-04
+date: 2026-12-03
 ---
 
 # OpenShip application container users
@@ -10,9 +10,12 @@ date: 2026-11-04
 Images built from `apps/api/Dockerfile` and `apps/web/Dockerfile` run their
 application processes as UID/GID `1000:1000`. This covers the API, worker,
 relay, migration/bootstrap commands, development web server, and production
-web server. Development/build steps that install dependencies run before the
-runtime user is selected. The production web server listens on container port
-8080 so it does not need a privileged port.
+web server. Dependency installs run as that same identity, so the application trees
+are owned by `1000` from creation and neither application image re-owns a
+populated tree recursively; `node:22-alpine` already provides the UID/GID 1000
+identity, so the web images reuse it instead of adding a second one. The
+production web server listens on container port 8080 so it does not need a
+privileged port.
 
 The standard PostgreSQL and NATS images retain their own supported runtime
 users. OpenSandbox is configured separately: only its manager receives the

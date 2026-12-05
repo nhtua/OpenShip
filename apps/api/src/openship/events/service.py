@@ -24,10 +24,21 @@ from ..runs.schemas import (
     _model_projection,
     _usage_projection,
 )
+from ..runs.sessions.models import ConversationSession
+from ..runs.sessions.projections import project_session_summary
+from ..runs.tasks.models import TaskRecord
 from ..runs.tasks.projections import read_task_summary
+from ..runs.tasks.v6_contracts import TaskDecisionBindingV2
+from ..runs.tasks.v6_decisions import TaskDecisionError
+from ..runs.tasks.v6_projections import (
+    TaskSummaryV2,
+    project_task_decision_binding_v2,
+    project_task_summary_v2,
+)
 from ..workspace.lifecycle import format_archive_timestamp
 from .schemas import (
     TASK_EVENT_SCHEMAS,
+    V6_EVENT_SCHEMAS,
     EventRead,
     MessageSummary,
     RunSummary,
@@ -135,13 +146,49 @@ def resolve_event_cursor(
     return decision(query)
 
 
+#: Event envelope schema versions this service can decode (spec D2): schema-1
+#: payloads are legacy bytes read exactly as stored, schema-2 envelopes carry
+#: the shared public contracts. A persisted row naming any other version is
+#: corrupt and refuses on the read path with the maintained coded family.
+_EVENT_SCHEMA_VERSIONS_SERVED = (1, 2)
+
+
+def _refuse_unreadable_envelope(payload) -> None:
+    """Refuse a persisted payload envelope this read cannot serve (spec D2).
+
+    Absent or served schema words keep the maintained pass-through byte-for-
+    byte, including the raw fallback for legacy non-JSON payloads (P5). An
+    envelope naming any other version raises the maintained decision-refusal
+    family with a private-free body: the stored payload never crosses into
+    the refusal, so a hand-crafted row cannot smuggle state out.
+    """
+    if not isinstance(payload, dict):
+        return
+    version = payload.get("schema_version")
+    if version is None or (
+        type(version) is int and version in _EVENT_SCHEMA_VERSIONS_SERVED
+    ):
+        return
+    raise TaskDecisionError(
+        "scope_mismatch",
+        "the stored event envelope is outside the schema versions this read can serve",
+    )
+
+
 def _event_to_read(ev: Event) -> EventRead:
-    """Convert Event model to EventRead schema."""
+    """Convert Event model to EventRead schema.
+
+    Schema-1 payload bytes and legacy non-JSON payloads decode exactly as
+    before (P5 byte-identical, raw fallback intact); schema-2 envelopes
+    decode the shared contracts unchanged; an envelope from an unserved
+    schema refuses before any read shape is built.
+    """
     payload = {}
     try:
         payload = json.loads(ev.payload) if ev.payload else {}
     except (json.JSONDecodeError, TypeError):
         payload = {"raw": ev.payload}
+    _refuse_unreadable_envelope(payload)
 
     return EventRead(
         id=str(ev.id),
@@ -278,6 +325,85 @@ def append_event(
 
     enqueue_event(db, event)
     return event
+
+
+def append_schema2_event(
+    db: Session,
+    conversation_id: uuid.UUID,
+    run_id: uuid.UUID | None,
+    event_type: str,
+    envelope,
+    actor_id: uuid.UUID | None = None,
+) -> Event:
+    """Append one server-minted schema-2 event from a typed envelope (spec D2).
+
+    The envelope is a schema-2 class from ``.schemas`` built by a server
+    caller from the shared ``project_*`` projections AT emit time, so the
+    stored payload is the same contract JSON the reload reads produce. The
+    envelope is checked against the mapped schema here - typed instances
+    pass as built, a raw payload presenting foreign schema versions or
+    values the strict contracts would not admit refuses at this door - and
+    ``append_event`` then mints the row with its schema-1 write door
+    unchanged. No write API accepts event payloads anywhere, so a client
+    never supplies a schema_version; the maintained v6 decision/
+    continuation doors in ``runs/tasks`` are the emission sites that call
+    this helper once those moments write events, and until they do, the
+    durable schema-2 rows are written only through here - which is also
+    what the test lanes seed through.
+    """
+    schema = V6_EVENT_SCHEMAS.get(event_type)
+    if schema is None:
+        raise TaskDecisionError(
+            "scope_mismatch",
+            "schema-2 emission is scoped to the declared v6 event types",
+        )
+    if not isinstance(envelope, schema):
+        envelope = schema.model_validate(envelope)
+    payload = envelope.model_dump(mode="json")
+    return append_event(db, conversation_id, run_id, event_type, payload, actor_id)
+
+
+def _reload_summaries(db: Session, conversation_id: uuid.UUID):
+    """The shared reload summaries one conversation read carries (spec D3).
+
+    The session summary is the conversation's current session row (its
+    highest epoch) through the maintained ``project_session_summary``, and
+    the task summaries are the conversation's v6 task rows keyed by task
+    ID - not only run ID - through the one ``project_task_summary_v2``.
+    Nothing is hand-assembled here, and conversations without planning v2
+    rows keep both new keys fully NULL/empty, so legacy reads stay
+    byte-identical (P5).
+    """
+    current = (
+        db.query(ConversationSession)
+        .filter(ConversationSession.conversation_id == conversation_id)
+        .order_by(ConversationSession.epoch.desc())
+        .first()
+    )
+    summaries: dict[uuid.UUID, TaskSummaryV2] = {}
+    bindings: dict[uuid.UUID, TaskDecisionBindingV2] = {}
+    for row in (
+        db.query(TaskRecord)
+        .filter(
+            TaskRecord.conversation_id == conversation_id,
+            TaskRecord.graph_version == 6,
+        )
+        .all()
+    ):
+        summary = project_task_summary_v2(db, task_id=row.id)
+        if summary is not None:
+            summaries[row.id] = summary
+        # 19D: the decision binding is the SAME shared scoped read over
+        # the SAME authorized v6 task rows - one projection, no
+        # independent authority a surface could cache or guess.
+        binding = project_task_decision_binding_v2(db, task_id=row.id)
+        if binding is not None:
+            bindings[row.id] = binding
+    return (
+        project_session_summary(db, current) if current is not None else None,
+        summaries,
+        bindings,
+    )
 
 
 def read_snapshot(
@@ -462,11 +588,31 @@ def read_snapshot(
         )
 
     # A reload shows the same plan and progress the events already showed.
+    # The schema-1 view belongs to legacy lanes; planning v6 members carry
+    # their summary below in ``task_summaries``, keyed by task ID, through
+    # the schema-2 projection (the plan JSON a v6 task stores is not the
+    # schema-1 shape this view reads).
+    # 17A-2 (α seam, closed with this note plus a pin - no new lane and no
+    # third discriminator invented): the two views key DIFFERENT records.
+    # This skip reads the RUN's ``graph_version`` word, while the task-based
+    # ``_reload_summaries`` projection below keys the TASK's. 046 pairs every
+    # v6 member run with a v6 task, so on durable lanes the words AGREE and
+    # the skip drops exactly what the task view projects; the words diverge
+    # only on a hand-corrupted lane whose run/task bindings disagree, and
+    # each view honestly keeps following its own key there (pinned by
+    # tests/test_planning_v2_public_api.py).
     task_summaries = []
     for run in runs:
+        if run.graph_version == 6:
+            continue
         summary = read_task_summary(db, run.id)
         if summary is not None:
             task_summaries.append(summary)
+
+    # Planning v2 reload surfaces (spec D3): the shared session and task
+    # projections, one shape for both read paths, plus 19D's decision
+    # bindings over the same authorized task rows.
+    session_summary, v6_task_summaries, v6_decision_bindings = _reload_summaries(db, conv_id)
 
     return SnapshotResponse(
         conversation_id=str(conv_id),
@@ -485,6 +631,9 @@ def read_snapshot(
             if artifacts_have_more and artifact_rows
             else None
         ),
+        session=session_summary,
+        task_summaries=v6_task_summaries,
+        task_decisions=v6_decision_bindings,
     )
 
 
@@ -560,8 +709,17 @@ def stream_events(
         .all()
     )
 
+    # The same shared summaries the snapshot carries, keyed by ID so a
+    # reconnecting reader binds task and session state without replaying
+    # the whole stream. The decision bindings come from the authenticated
+    # snapshot read (19D) - the stream stays byte-identical over the
+    # legacy shape, so this read path simply does not render them.
+    session_summary, v6_task_summaries, _stream_decision_bindings = _reload_summaries(db, conv_id)
+
     return StreamResponse(
         conversation_id=str(conv_id),
         after_sequence=after_sequence,
         events=[_event_to_read(ev) for ev in events],
+        session=session_summary,
+        task_summaries=v6_task_summaries,
     )

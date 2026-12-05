@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from src.openship.artifacts.contracts import ArtifactRef, StagedArtifact
 from src.openship.artifacts.filesystem import ArtifactStorageError
 from src.openship.artifacts.models import Artifact
+from src.openship.artifacts.service import release_artifact_reservation
 from src.openship.capabilities.catalog import (
     legacy_credential_binding,
     resolve_capability,
@@ -41,9 +42,10 @@ from src.openship.connectors.credentials.broker import (
 )
 from src.openship.execution.aws_transport import AwsRequestBudget, AwsSdkError
 from src.openship.providers.control import InvocationControl
-from src.openship.providers.errors import ProviderError
+from src.openship.providers.errors import SAFE_MESSAGES, ProviderError
 from src.openship.runs.models import Run
 from src.openship.runs.queue import Claim
+from src.openship.sandboxes.reports import PythonToolFailure
 
 from .admission import (
     acquire_execution_slot,
@@ -61,6 +63,7 @@ from .publication import (
     publish_local_tool_result,
     publish_tool_result,
 )
+from .python_publication import publish_python_report, stage_python_diagnostic
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +140,17 @@ _PRE_DISPATCH_MESSAGES = {
     "invalid_page_size": "The bucket inventory page size is invalid.",
     "inventory_unavailable": "The saved bucket inventory is unavailable.",
     "execution_interrupted": "The tool execution was interrupted and will not be repeated automatically.",
+    "python_exception": "The Python program ended with an unhandled exception.",
+    "python_process_failed": "The Python program exited with a failure status.",
+    "python_output_invalid": "The Python program completed but its declared outputs were invalid.",
 }
+_PRE_DISPATCH_MESSAGES.update(
+    {
+        code: message
+        for code, message in SAFE_MESSAGES.items()
+        if code.startswith("task_input_")
+    }
+)
 
 
 class _CombinedControl:
@@ -187,10 +200,12 @@ class ToolGateway:
         ref: CapabilityRef,
         arguments: dict,
         inputs: tuple[ArtifactRef, ...] = (),
+        task_step_context: dict | None = None,
         control: InvocationControl,
     ) -> PublishedToolResult:
         operation_id, status = self._admit(
-            claim, context, logical_call_id, ref, arguments, inputs
+            claim, context, logical_call_id, ref, arguments, inputs,
+            task_step_context,
         )
         if status != "admitted":
             with self._session_factory() as db:
@@ -452,6 +467,7 @@ class ToolGateway:
 
         dispatch_failure = None
         observation = None
+        python_failure = None
         try:
             validated_arguments = definition.validate_arguments(arguments)
             observation = await definition.handler(
@@ -467,6 +483,8 @@ class ToolGateway:
             )
         except ToolPublicationError as failure:
             dispatch_failure = failure.code
+        except PythonToolFailure as failure:
+            python_failure = failure
         except Exception as failure:  # noqa: BLE001 - adapter details stay private.
             dispatch_failure = definition.map_error(failure)
         finally:
@@ -476,6 +494,15 @@ class ToolGateway:
             except asyncio.CancelledError:
                 pass
             await runtime_context.close_runtime_accesses()
+        if python_failure is not None:
+            return self._publish_python_failure(
+                claim,
+                operation_id,
+                attempt_id,
+                python_failure,
+                store=store,
+                context=runtime_context,
+            )
         if dispatch_failure is not None:
             if manifest.id == "download_file" and artifact_id is not None:
                 self._remove_staging(store, artifact_id, context)
@@ -609,7 +636,8 @@ class ToolGateway:
             definition=definition,
         )
 
-    def _admit(self, claim, context, logical_call_id, ref, arguments, inputs):
+    def _admit(self, claim, context, logical_call_id, ref, arguments, inputs,
+               task_step_context=None):
         db = self._session_factory()
         try:
             operation = admit_operation(
@@ -620,6 +648,7 @@ class ToolGateway:
                 ref,
                 arguments,
                 inputs,
+                task_step_context,
             )
             operation_id = operation.id
             status = operation.status
@@ -644,7 +673,7 @@ class ToolGateway:
             except (ValidationError, TypeError, ValueError) as exc:
                 raise ToolPublicationError("changed") from exc
             is_manual_tool = run.kind == "tool" and run.graph_version in (1, 2, 3)
-            is_chat_tool = run.kind == "chat" and run.graph_version in (2, 3, 4, 5)
+            is_chat_tool = run.kind == "chat" and run.graph_version in (2, 3, 4, 5, 6)
             if (
                 context.execution != pinned
                 or not (is_manual_tool or is_chat_tool)
@@ -668,8 +697,9 @@ class ToolGateway:
                 definition = get_tool_definition(manifest)
             except LookupError:
                 raise ToolPublicationError("changed")
+            pinned_version = getattr(pinned, "schema_version", None)
             if (
-                getattr(pinned, "schema_version", None) == 5
+                pinned_version in (5, 6)
                 and manifest.id == "python_execute"
             ):
                 from src.openship.sandboxes.profiles import (
@@ -682,10 +712,12 @@ class ToolGateway:
                     arguments = json.loads(operation.arguments_json)
                     profile_id = arguments.get("profile_id")
                     if profile_id is None:
-                        raise TaskProfileError(
-                            "changed", "the selected sandbox profile is missing"
-                        )
-                    resolve_task_requirements(pinned, profile_id, runtime_catalog())
+                        if pinned_version == 5:
+                            raise TaskProfileError(
+                                "changed", "the selected sandbox profile is missing"
+                            )
+                    else:
+                        resolve_task_requirements(pinned, profile_id, runtime_catalog())
                 except TaskProfileError as refused:
                     raise ToolPublicationError(
                         "disabled" if refused.code == "disabled" else "changed"
@@ -881,6 +913,50 @@ class ToolGateway:
             status="interrupted",
             error=ToolFailure(code=code, message=_PRE_DISPATCH_MESSAGES[code]),
         )
+
+    def _publish_python_failure(self, claim, operation_id, attempt_id, failure, store, context):
+        """Publish a typed failed Python report as durable evidence."""
+        staged = None
+        try:
+            staged = stage_python_diagnostic(
+                context, claim, operation_id, failure.observation, failure.source
+            )
+        except Exception:  # noqa: BLE001 - evidence staging is best-effort.
+            staged = None
+        db = self._session_factory()
+        try:
+            result = publish_python_report(
+                db,
+                claim=claim,
+                operation_id=operation_id,
+                observation=failure.observation,
+                source=failure.source,
+            )
+            try:
+                db.commit()
+            except Exception:  # noqa: BLE001 - resolve the durable state before returning.
+                db.rollback()
+                return self._read_after_uncertain_commit(operation_id)
+            return result
+        except ToolPublicationError as refused:
+            db.rollback()
+            if staged is not None:
+                with self._session_factory() as cleanup_db:
+                    try:
+                        release_artifact_reservation(cleanup_db, staged.id)
+                        cleanup_db.commit()
+                    except Exception:  # noqa: BLE001 - reservation cleanup is best-effort.
+                        cleanup_db.rollback()
+            if refused.code == "lease_lost":
+                return self._interrupted(operation_id, refused.code)
+            return self._finish_failure(
+                claim, operation_id, attempt_id, refused.code
+            )
+        except Exception:  # noqa: BLE001 - never redispatch after uncertain state.
+            db.rollback()
+            return self._read_after_uncertain_commit(operation_id)
+        finally:
+            db.close()
 
     async def _renew_slot(self, claim, slot_id, slot_lost, parent_control):
         lease = max(1.0, float(getattr(settings, "worker_lease_seconds", 30)))

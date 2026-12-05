@@ -48,6 +48,7 @@ from ..runs.models import (
     RunJob,
     RunTranscriptRecord,
 )
+from ..runs.sessions import models as _session_models  # noqa: F401
 from ..runs.tasks import models as _task_models  # noqa: F401
 from ..sandboxes.models import WorkflowSandbox
 from ..workspace.models import ConversationWorkspace, Project

@@ -21,6 +21,7 @@ from ...sandboxes.models import WorkflowSandbox
 from ...workspace.models import Project
 from ..models import ACTIVE_RUN_STATUSES, Run, RunJob
 from ..queue import Claim
+from ..sessions.models import ConversationSession
 from .clock import close_active_window
 from .contracts import (
     ExecutionConfigV5,
@@ -34,6 +35,8 @@ from .models import (
     TaskDecisionCommandRecord,
     TaskDecisionRecord,
     TaskRecord,
+    TaskRepairCycle,
+    TaskRunBinding,
     TaskStepAttempt,
 )
 from .projections import TaskProgressProjection, recovery_summary
@@ -45,6 +48,8 @@ from .state import (
     _load_plan,
     _project,
 )
+from .task_context import TaskExecutionContext, current_task_context
+from .v6_contracts import ExecutionConfigV6
 
 _WAIT_STATUS = {
     "plan_confirmation": "waiting_plan",
@@ -102,6 +107,7 @@ def apply_decision(
     run_id: uuid.UUID,
     command: TaskDecisionCommand,
     now: datetime,
+    context: TaskExecutionContext | None = None,
 ) -> TaskProgress:
     """Consume a decision within the caller's transaction; never dispatch a tool."""
     if now.tzinfo is None or now.utcoffset() is None:
@@ -133,13 +139,19 @@ def apply_decision(
         .populate_existing()
         .one_or_none()
     )
-    task = (
-        db.query(TaskRecord)
-        .filter_by(run_id=run_id)
-        .with_for_update()
-        .populate_existing()
-        .one_or_none()
-    )
+    if run is not None and (run.graph_version or 1) == 6:
+        try:
+            context = context or current_task_context(db, run_id=run_id)
+        except (TypeError, ValueError):
+            raise _decision_error(409, "execution_unavailable") from None
+        binding = db.query(TaskRunBinding).filter_by(run_id=run_id).one_or_none()
+        task_query = db.query(TaskRecord).filter(
+            TaskRecord.id
+            == (binding.task_id if binding is not None else context.task_id)
+        )
+    else:
+        task_query = db.query(TaskRecord).filter_by(run_id=run_id)
+    task = task_query.with_for_update().populate_existing().one_or_none()
     if (
         run is None
         or job is None
@@ -208,7 +220,12 @@ def apply_decision(
     if decision.kind == "clarification" and command.action == "answer":
         raise HTTPException(
             status_code=409,
-            detail={"error": {"code": "clarification_requires_message", "message": "Submit a conversation message to answer this clarification."}},
+            detail={
+                "error": {
+                    "code": "clarification_requires_message",
+                    "message": "Submit a conversation message to answer this clarification.",
+                }
+            },
         )
     deadline = decision.expires_at
     if deadline.tzinfo is None:
@@ -237,7 +254,47 @@ def apply_decision(
     }
     if command.action not in actions.get(decision.kind, set()):
         raise _decision_error(409, "decision_action_unavailable")
-    if decision.kind == "recovery":
+    execution = None
+    if decision.kind == "recovery" and command.action != "abort":
+        try:
+            execution_type = (
+                ExecutionConfigV6
+                if (run.graph_version or 1) == 6
+                else ExecutionConfigV5
+            )
+            execution = execution_type.model_validate_json(
+                run.execution_configuration or ""
+            )
+        except (ValueError, TypeError, AttributeError):
+            raise _decision_error(409, "execution_unavailable") from None
+        if isinstance(execution, ExecutionConfigV6) and (
+            context is None
+            or context.task_id != task.id
+            or context.run_id != run.id
+            or context.pinned_configuration != execution
+        ):
+            raise _decision_error(409, "execution_unavailable")
+    if decision.kind == "recovery" and command.action != "abort":
+        if isinstance(execution, ExecutionConfigV6):
+            cycle = (
+                db.query(TaskRepairCycle)
+                .filter_by(task_id=task.id, status="active")
+                .order_by(TaskRepairCycle.ordinal.desc())
+                .first()
+            )
+            if cycle is None or cycle.ordinal > 1 or cycle.grant_id is not None:
+                raise _decision_error(409, "recovery_ineligible")
+            from .clock import effective_loop_limits
+
+            repair_limits = effective_loop_limits(
+                execution, cycle_total_attempts=cycle.total_attempts
+            )
+            cycle_total_attempts = cycle.total_attempts
+        else:
+            repair_limits = execution.task_limits
+            cycle_total_attempts = min(
+                3, execution.task_limits.max_repairs_per_step + 1
+            )
         try:
             report = TaskRecoveryReport.model_validate_json(
                 json.dumps(json.loads(decision.request_json)["recovery_report"])
@@ -270,10 +327,17 @@ def apply_decision(
         )
         if active_run is not None:
             raise _decision_error(409, "run_already_active")
+        member_run_ids = {task.run_id}
+        member_run_ids.update(
+            row.run_id
+            for row in db.query(TaskRunBinding.run_id)
+            .filter(TaskRunBinding.task_id == task.id)
+            .all()
+        )
         unsettled = (
             db.query(ToolOperation)
             .filter(
-                ToolOperation.run_id == run.id,
+                ToolOperation.run_id.in_(member_run_ids),
                 ToolOperation.status.in_(
                     ("admitted", "dispatching", "running", "interrupted")
                 ),
@@ -298,19 +362,33 @@ def apply_decision(
                         }
                     },
                 )
-            execution = ExecutionConfigV5.model_validate_json(
-                run.execution_configuration or ""
-            )
+            if execution is None:
+                execution_type = (
+                    ExecutionConfigV6
+                    if (run.graph_version or 1) == 6
+                    else ExecutionConfigV5
+                )
+                execution = execution_type.model_validate_json(
+                    run.execution_configuration or ""
+                )
             execution_digest = _execution_digest(run)
         except (ValueError, TypeError, AttributeError):
             raise _decision_error(409, "execution_unavailable") from None
-        context = execution.task_context
+        execution_task_context = execution.task_context
+        if isinstance(execution, ExecutionConfigV6) and (
+            context is None
+            or context.task_id != task.id
+            or context.run_id != run.id
+            or context.pinned_configuration != execution
+        ):
+            raise _decision_error(409, "execution_unavailable")
         execution_deadline = run.execution_deadline_at
         if execution_deadline is not None and execution_deadline.tzinfo is None:
             execution_deadline = execution_deadline.replace(tzinfo=UTC)
         if (
             request_data.get("execution_digest") != execution_digest
-            or context.model_dump(mode="json") != json.loads(task.context_json)
+            or execution_task_context.model_dump(mode="json")
+            != json.loads(task.context_json)
             or project.archived_at is not None
             or conversation.archived_at is not None
             or (execution_deadline is not None and execution_deadline <= now)
@@ -370,14 +448,14 @@ def apply_decision(
             ]
             attempts = (
                 db.query(TaskStepAttempt)
-                .filter_by(run_id=run.id, step_id=report.step_id)
+                .filter_by(task_id=task.id, step_id=report.step_id)
                 .with_for_update()
                 .populate_existing()
                 .all()
             )
             operation_attempt = (
                 db.query(TaskStepAttempt)
-                .filter_by(run_id=run.id, operation_id=report.operation_id)
+                .filter_by(task_id=task.id, operation_id=report.operation_id)
                 .with_for_update()
                 .populate_existing()
                 .one_or_none()
@@ -446,28 +524,27 @@ def apply_decision(
                 or (
                     command.action == "repeat_step"
                     and (
-                        report.attempt
-                        >= min(3, execution.task_limits.max_repairs_per_step + 1)
+                        report.attempt >= cycle_total_attempts
                         or progress.counters.repairs_by_step.get(report.step_id, 0)
-                        >= execution.task_limits.max_repairs_per_step
+                        >= repair_limits.max_repairs_per_step
                         or progress.counters.tool_calls
                         >= min(
-                            execution.task_limits.max_tool_calls,
+                            repair_limits.max_tool_calls,
                             execution.loop_limits.max_tool_calls,
                         )
                         or progress.counters.model_turns
                         >= min(
-                            execution.task_limits.max_model_turns,
+                            repair_limits.max_model_turns,
                             execution.loop_limits.max_model_turns,
                         )
                         or progress.counters.generation_attempts
                         >= min(
-                            execution.task_limits.max_generation_attempts,
+                            repair_limits.max_generation_attempts,
                             execution.loop_limits.max_generation_attempts,
                         )
                         or progress.counters.output_tokens
                         >= min(
-                            execution.task_limits.max_total_output_tokens,
+                            repair_limits.max_total_output_tokens,
                             execution.loop_limits.max_total_output_tokens,
                         )
                     )
@@ -572,6 +649,7 @@ def park_task_wait(
     prompt: str,
     now: datetime,
     recovery_report: TaskRecoveryReport | None = None,
+    context: TaskExecutionContext | None = None,
 ) -> TaskProgress:
     """Park an owned task, atomically recording its decision and fencing its worker."""
     if kind not in _WAIT_STATUS or now.tzinfo is None or now.utcoffset() is None:
@@ -586,7 +664,7 @@ def park_task_wait(
     if not isinstance(claim, Claim) or claim.user_id is None:
         raise TaskStateError("invalid_claim", "a worker claim is required")
     identity = (
-        db.query(Run.conversation_id, Run.project_id)
+        db.query(Run.conversation_id, Run.project_id, Run.session_id)
         .filter_by(id=claim.run_id)
         .one_or_none()
     )
@@ -606,32 +684,33 @@ def park_task_wait(
         .populate_existing()
         .one_or_none()
     )
-    run = (
-        db.query(Run)
-        .filter_by(id=claim.run_id)
-        .with_for_update()
-        .populate_existing()
-        .one_or_none()
-    )
-    job = (
-        db.query(RunJob)
-        .filter_by(run_id=claim.run_id)
-        .with_for_update()
-        .populate_existing()
-        .one_or_none()
-    )
-    task = (
-        db.query(TaskRecord)
-        .filter_by(run_id=claim.run_id)
-        .with_for_update()
-        .populate_existing()
-        .one_or_none()
-    )
+    session = None
+    if context is not None and context.graph_version == 6:
+        session = (
+            db.query(ConversationSession)
+            .filter_by(
+                id=context.session_id,
+                conversation_id=identity.conversation_id,
+                project_id=identity.project_id,
+            )
+            .with_for_update()
+            .populate_existing()
+            .one_or_none()
+        )
+    run = db.query(Run).filter_by(id=claim.run_id).one_or_none()
+    job = db.query(RunJob).filter_by(run_id=claim.run_id).one_or_none()
+    if context is not None and context.graph_version == 6:
+        binding = db.query(TaskRunBinding).filter_by(run_id=claim.run_id).one_or_none()
+        task_query = db.query(TaskRecord).filter(
+            TaskRecord.id
+            == (binding.task_id if binding is not None else context.task_id)
+        )
+    else:
+        task_query = db.query(TaskRecord).filter_by(run_id=claim.run_id)
+    task = task_query.one_or_none()
     decision = (
         db.query(TaskDecisionRecord)
         .filter_by(run_id=claim.run_id, state="open")
-        .with_for_update()
-        .populate_existing()
         .one_or_none()
     )
     if (
@@ -642,6 +721,8 @@ def park_task_wait(
         or run.conversation_id != conversation.id
     ):
         raise TaskStateError("claim_scope", "the claim scope is invalid")
+    if context is not None and context.graph_version == 6 and session is None:
+        raise TaskStateError("session_scope", "the conversation session is missing")
     request = {"prompt": prompt}
     if run is not None and run.execution_configuration:
         request["execution_digest"] = _execution_digest(run)
@@ -674,8 +755,17 @@ def park_task_wait(
             return _project(db, task)
         raise TaskStateError("decision_conflict", "another decision is already open")
 
-    state = _claim_state(db, claim)
+    state = _claim_state(db, claim, context)
     run, job, task = state.run, state.job, state.task
+    decision = (
+        db.query(TaskDecisionRecord)
+        .filter_by(run_id=claim.run_id, state="open")
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if decision is not None:
+        raise TaskStateError("decision_conflict", "another decision is already open")
     lease = job.lease_until
     if lease is not None and lease.tzinfo is None:
         lease = lease.replace(tzinfo=UTC)
@@ -693,10 +783,18 @@ def park_task_wait(
         or task.conversation_id != run.conversation_id
     ):
         raise TaskStateError("stale_claim", "the task fence or scope has moved")
+    member_run_ids = {task.run_id} if task is not None else {run.id}
+    if task is not None:
+        member_run_ids.update(
+            row.run_id
+            for row in db.query(TaskRunBinding.run_id)
+            .filter(TaskRunBinding.task_id == task.id)
+            .all()
+        )
     operations = (
         db.query(ToolOperation)
         .filter(
-            ToolOperation.run_id == run.id,
+            ToolOperation.run_id.in_(member_run_ids),
             ToolOperation.status.in_(("admitted", "dispatching", "running")),
         )
         .with_for_update()
@@ -706,7 +804,7 @@ def park_task_wait(
     interrupted_dispatches = (
         db.query(ToolOperation)
         .filter(
-            ToolOperation.run_id == run.id,
+            ToolOperation.run_id.in_(member_run_ids),
             ToolOperation.status == "interrupted",
         )
         .with_for_update()
@@ -738,6 +836,10 @@ def park_task_wait(
         )
         db.add(task)
         db.flush()
+        if task.graph_version == 6:
+            from .v6_state import bind_task_run
+
+            bind_task_run(db, task_id=task.id, run_id=run.id)
     if kind == "plan_confirmation" and task.current_revision == 0:
         raise TaskStateError("plan_missing", "plan confirmation requires a plan")
     if recovery_report is not None:
@@ -776,7 +878,10 @@ def park_task_wait(
         else:
             operation = (
                 db.query(ToolOperation)
-                .filter_by(id=report.operation_id, run_id=run.id)
+                .filter(
+                    ToolOperation.id == report.operation_id,
+                    ToolOperation.run_id.in_(member_run_ids),
+                )
                 .with_for_update()
                 .populate_existing()
                 .one_or_none()
@@ -797,13 +902,15 @@ def park_task_wait(
                 )
             attempt = (
                 db.query(TaskStepAttempt)
-                .filter_by(run_id=run.id, operation_id=operation.id)
+                .filter_by(task_id=task.id, operation_id=operation.id)
                 .one_or_none()
             )
             ordinal = (
                 db.query(TaskStepAttempt)
                 .filter_by(
-                    run_id=run.id, step_id=report.step_id, ordinal=report.attempt
+                    task_id=task.id,
+                    step_id=report.step_id,
+                    ordinal=report.attempt,
                 )
                 .one_or_none()
             )
@@ -899,7 +1006,12 @@ def expire_task_decisions(db: Session, *, now: datetime, batch_size: int = 100) 
         raise ValueError("an aware timestamp and positive batch size are required")
     now = now.astimezone(UTC)
     candidates = (
-        db.query(TaskDecisionRecord.id, Run.conversation_id, Run.project_id)
+        db.query(
+            TaskDecisionRecord.id,
+            Run.conversation_id,
+            Run.project_id,
+            Run.session_id,
+        )
         .join(Run, Run.id == TaskDecisionRecord.run_id)
         .filter(
             TaskDecisionRecord.state == "open", TaskDecisionRecord.expires_at <= now
@@ -909,7 +1021,7 @@ def expire_task_decisions(db: Session, *, now: datetime, batch_size: int = 100) 
         .all()
     )
     expired = 0
-    for decision_id, conversation_id, project_id in candidates:
+    for decision_id, conversation_id, project_id, session_id in candidates:
         conversation = (
             db.query(Conversation)
             .filter_by(id=conversation_id)
@@ -924,6 +1036,10 @@ def expire_task_decisions(db: Session, *, now: datetime, batch_size: int = 100) 
             .populate_existing()
             .one_or_none()
         )
+        if session_id is not None:
+            db.query(ConversationSession).filter_by(
+                id=session_id
+            ).with_for_update().populate_existing().one_or_none()
         identity = (
             db.query(TaskDecisionRecord.run_id).filter_by(id=decision_id).one_or_none()
         )
@@ -943,13 +1059,15 @@ def expire_task_decisions(db: Session, *, now: datetime, batch_size: int = 100) 
             .populate_existing()
             .one_or_none()
         )
-        task = (
-            db.query(TaskRecord)
-            .filter_by(run_id=identity.run_id)
-            .with_for_update()
-            .populate_existing()
-            .one_or_none()
+        binding = (
+            db.query(TaskRunBinding).filter_by(run_id=identity.run_id).one_or_none()
         )
+        task_query = (
+            db.query(TaskRecord).filter_by(id=binding.task_id)
+            if binding is not None
+            else db.query(TaskRecord).filter_by(run_id=identity.run_id)
+        )
+        task = task_query.with_for_update().populate_existing().one_or_none()
         decision = (
             db.query(TaskDecisionRecord)
             .filter_by(id=decision_id)
@@ -967,7 +1085,10 @@ def expire_task_decisions(db: Session, *, now: datetime, batch_size: int = 100) 
             and job.owner_id is None
             and job.lease_until is None
         )
-        evaluating = decision.kind == "clarification" and run.status in ("queued", "running")
+        evaluating = decision.kind == "clarification" and run.status in (
+            "queued",
+            "running",
+        )
         if (
             decision.state != "open"
             or deadline > now

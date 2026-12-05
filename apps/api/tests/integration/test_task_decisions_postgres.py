@@ -335,6 +335,7 @@ def test_cancel_serializes_before_concurrent_confirmation(
             ).pending_decision
             db.commit()
             user_id, run_id, conversation_id = user.id, run.id, run.conversation_id
+            project_id = run.project_id
         choice = TaskDecisionCommand(
             client_request_id=uuid.uuid4(),
             request_id=decision.request_id,
@@ -354,6 +355,13 @@ def test_cancel_serializes_before_concurrent_confirmation(
                 pids["cancel"] = db.execute(
                     text("SELECT pg_backend_pid()")
                 ).scalar_one()
+                # The pause holds the scope the cancellation door itself takes,
+                # in the order the doors take it: get_owned_conversation_scope
+                # and request_cancel both lock Project before Conversation, so
+                # a hand-rolled Conversation-first pause invents an order no
+                # door uses, and the two transactions form a cycle Postgres
+                # reports as DeadlockDetected on the confirmation leg.
+                db.query(Project).filter_by(id=project_id).with_for_update().one()
                 db.query(Conversation).filter_by(
                     id=conversation_id
                 ).with_for_update().one()

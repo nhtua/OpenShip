@@ -13,6 +13,7 @@ from ..auth.routes import require_jwt
 from ..chat.models import Conversation
 from ..database.session import SessionLocal, get_db
 from ..runs.models import Event
+from ..runs.tasks.v6_decisions import TaskDecisionError
 from .fanout import HEARTBEAT_SECONDS, BrokerUnavailable, EventFanout, SnapshotRequired
 from .schemas import SnapshotResponse, StreamResponse
 from .service import (
@@ -133,6 +134,21 @@ def _read_authorized_snapshot(
             artifact_cursor=artifact_cursor,
             operation_limit=operation_limit,
         )
+    except TaskDecisionError as refusal:
+        # 17A-5: a corrupt stored row refuses on the read path with the
+        # maintained coded family; carry the refusal across the HTTP face
+        # as a coded, leak-free 4xx - the family's default 409, mirroring
+        # the decision surface's mapping - with a fixed body that names no
+        # stored content, instead of an unhandled generic 500.
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": {
+                    "code": refusal.code,
+                    "message": "Snapshot unavailable",
+                }
+            },
+        ) from refusal
     finally:
         db.close()
 
@@ -164,7 +180,21 @@ async def get_events_after(
     user: User = Depends(require_jwt),
 ):
     """Get events after a sequence cursor (non-streaming)."""
-    return stream_events(db, user.id, conversation_id, after_sequence)
+    try:
+        return stream_events(db, user.id, conversation_id, after_sequence)
+    except TaskDecisionError as refusal:
+        # 17A-5: same mapping as the snapshot face - the corrupt-row refusal
+        # crosses as the coded, leak-free 409 with a fixed body, naming no
+        # stored content.
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": {
+                    "code": refusal.code,
+                    "message": "Events unavailable",
+                }
+            },
+        ) from refusal
 
 
 @router.get("/{conversation_id}/events/stream")

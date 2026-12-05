@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 from datetime import datetime
+from typing import Literal
 from uuid import uuid4
 
 import httpx
@@ -11,6 +12,7 @@ import httpx
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.capabilities.contracts import canonical_json
 from src.openship.providers.control import InvocationControl
+from src.openship.providers.errors import ProviderError
 
 from .contracts import (
     ExecutionRequest,
@@ -19,14 +21,44 @@ from .contracts import (
     RuntimeRequirements,
     SandboxHandle,
 )
+from .diagnostics import DiagnosticCapture, SanitizedDiagnostics
+from .outputs import OutputValidationFailed, validate_outputs
+from .reports import (
+    PythonExecutionReportV1,
+    PythonProcessObservationV1,
+    bind_python_execution_report,
+    observe_python_process,
+)
 
 
 class SandboxUnavailable(Exception):
     """Safe provider failure; never includes credentials or provider bodies."""
 
+    execution_report: PythonExecutionReportV1 | None = None
+
 
 class SandboxCommandUncertain(SandboxUnavailable):
     """The single command POST may have reached the provider without completion."""
+
+    def __init__(self, message: str, *, observation=None):
+        self.process_observation = observation
+        self.execution_report: PythonExecutionReportV1 | None = None
+        super().__init__(message)
+
+
+def _bounded_findings(findings) -> tuple[str, ...]:
+    iterator = iter(findings)
+    retained = []
+    for _ in range(8):
+        try:
+            retained.append(next(iterator))
+        except StopIteration:
+            return tuple(retained)
+    try:
+        next(iterator)
+    except StopIteration:
+        return tuple(retained)
+    return (*retained[:7], "additional output findings omitted")
 
 
 class OpenSandboxClient:
@@ -48,6 +80,7 @@ class OpenSandboxClient:
         self._http = http
         self._owns_http = owns_http
         self._command_uncertain = False
+        self._last_process_observation: PythonProcessObservationV1 | None = None
 
     @property
     def command_uncertain(self) -> bool:
@@ -107,9 +140,18 @@ class OpenSandboxClient:
     async def execute(
         self, handle: SandboxHandle, request: ExecutionRequest,
         files: PreparedFiles, control: InvocationControl,
+        *, diagnostics_mode: Literal["legacy", "typed"] = "legacy",
     ) -> ExecutionResult:
+        """Execute once; legacy callers keep the historical oversized-log rule.
+
+        Typed-report callers explicitly opt into clipping. V1-v5 tools continue
+        using the default until the separately gated v6 consumer is enabled.
+        """
         control.raise_if_stopped()
-        task = asyncio.create_task(self._execute(handle, request, files, control))
+        self._last_process_observation = None
+        task = asyncio.create_task(
+            self._execute(handle, request, files, control, diagnostics_mode=diagnostics_mode)
+        )
         try:
             while True:
                 done, _ = await asyncio.wait({task}, timeout=min(0.1, control.remaining_seconds()))
@@ -117,11 +159,62 @@ class OpenSandboxClient:
                 if control.remaining_seconds() <= 0:
                     raise SandboxUnavailable("sandbox invocation deadline exceeded")
                 if done:
-                    return task.result()
-        except BaseException:
+                    try:
+                        result = task.result()
+                    except SandboxUnavailable as failure:
+                        observation = getattr(failure, "process_observation", None)
+                        if observation is None:
+                            observation = PythonProcessObservationV1(
+                                completion_observed=False, exit_code=None,
+                                dispatch_possible=self.command_uncertain,
+                            )
+                        failure.execution_report = bind_python_execution_report(
+                            request, observation,
+                        )
+                        raise
+                    observation = observe_python_process(result)
+                    report = bind_python_execution_report(request, observation)
+                    result = result.model_copy(update={
+                        "execution_report": report.model_dump(mode="json"),
+                    })
+                    if diagnostics_mode == "legacy" and any(
+                        item.startswith("invalid:") for item in result.output_findings
+                    ):
+                        raise OutputValidationFailed(
+                            "declared sandbox output failed validation"
+                        )
+                    if diagnostics_mode == "legacy" and (
+                        result.exit_code != 0
+                        or result.infrastructure_error is not None
+                        or result.output_findings
+                    ):
+                        message = "sandbox command failed"
+                        if result.infrastructure_error:
+                            message = result.infrastructure_error
+                        elif any(item.startswith("oversized:") for item in result.output_findings):
+                            message = "sandbox output exceeded limit"
+                        failure = SandboxUnavailable(message)
+                        failure.execution_report = report
+                        raise failure
+                    return result
+        except BaseException as failure:
             if not task.done():
                 task.cancel()
             result = await asyncio.gather(task, return_exceptions=True)
+            if result and isinstance(result[0], BaseException):
+                report = getattr(result[0], "execution_report", None)
+                if report is None and self._last_process_observation is not None:
+                    observation = self._last_process_observation.model_copy(update={
+                        "infrastructure_error": "output evidence unavailable",
+                    })
+                    # Typed-carrier invariant: raised failures always carry a
+                    # PythonExecutionReportV1 model, never a dumped dict.
+                    report = bind_python_execution_report(request, observation)
+                if report is not None:
+                    try:
+                        failure.execution_report = report
+                    except (AttributeError, TypeError):
+                        pass
             if result and isinstance(result[0], SandboxCommandUncertain):
                 self._command_uncertain = True
             raise
@@ -135,6 +228,7 @@ class OpenSandboxClient:
     async def _execute(
         self, handle: SandboxHandle, request: ExecutionRequest,
         files: PreparedFiles, control: InvocationControl,
+        *, diagnostics_mode: Literal["legacy", "typed"],
     ) -> ExecutionResult:
         control.raise_if_stopped()
 
@@ -159,6 +253,9 @@ class OpenSandboxClient:
         inputs_dir = f"{directory}/inputs"
         outputs_dir = f"{directory}/outputs"
         source_path = f"{directory}/main.py"
+        captured = None
+        completion_settled = False
+        output_phase = "none"
         try:
             for attempt in range(30):
                 control.raise_if_stopped()
@@ -196,11 +293,43 @@ class OpenSandboxClient:
             body = {"argv": ["python", source_path], "timeout": 30000, "uid": 1000, "gid": 1000,
                     "cwd": directory, "envs": {"OPENSHIP_INPUT_DIR": inputs_dir,
                     "OPENSHIP_OUTPUT_DIR": outputs_dir, "OPENSHIP_PARAMETERS": f"{directory}/parameters.json"}}
-            stdout, stderr = [], []
-            diagnostic_bytes = 0
+            diagnostics = DiagnosticCapture()
             completed = False
+            exit_code = None
             command_dispatched = False
+            output_fetch_started = False
             buffer = b""
+
+            def consume_frame(line: bytes) -> None:
+                nonlocal completed, exit_code
+                if not line.strip():
+                    return
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise SandboxUnavailable("invalid sandbox command event")
+                kind = event.get("type")
+                if completed:
+                    raise SandboxUnavailable("sandbox event followed completion")
+                if kind in ("stdout", "stderr"):
+                    text = event["text"]
+                    if not isinstance(text, str):
+                        raise SandboxUnavailable("invalid sandbox command event")
+                    diagnostics.feed(kind, text)
+                elif kind == "execution_complete":
+                    if type(event.get("exit_code")) is not int:
+                        raise SandboxUnavailable("invalid sandbox completion")
+                    completed = True
+                    exit_code = event["exit_code"]
+                elif kind == "error":
+                    # Error frames are advisory; a later terminal event wins.
+                    return
+                if (
+                    kind in ("stdout", "stderr")
+                    and diagnostics_mode == "legacy"
+                    and diagnostics.input_bytes > 256 * 1024
+                ):
+                    raise SandboxUnavailable("sandbox diagnostics exceeded limit")
+
             try:
                 command_dispatched = True
                 async with self._http.stream(
@@ -210,55 +339,99 @@ class OpenSandboxClient:
                     response.raise_for_status()
                     if response.headers.get("content-encoding", "identity").lower() != "identity":
                         raise SandboxUnavailable("unsupported sandbox response encoding")
-                    async for chunk in response.aiter_bytes(chunk_size=65536):
-                        control.raise_if_stopped()
-                        buffer += chunk
-                        # JSON may encode a single diagnostic byte as six ASCII
-                        # bytes (for example, a NUL as \\u0000).
-                        if len(buffer) > 2 * 1024 * 1024:
-                            raise SandboxUnavailable("sandbox diagnostics exceeded limit")
-                        while b"\n" in buffer:
-                            line, buffer = buffer.split(b"\n", 1)
-                            if not line.strip():
-                                continue
-                            event = json.loads(line)
-                            if not isinstance(event, dict):
-                                raise SandboxUnavailable("invalid sandbox command event")
-                            kind = event.get("type")
-                            if kind in ("stdout", "stderr"):
-                                text = event["text"]
-                                if not isinstance(text, str):
-                                    raise SandboxUnavailable("invalid sandbox command event")
-                                diagnostic_bytes += len(text.encode("utf-8"))
-                                if diagnostic_bytes > 256 * 1024:
+                    async for chunk in response.aiter_bytes():
+                        offset = 0
+                        while offset < len(chunk):
+                            newline = chunk.find(b"\n", offset)
+                            if newline < 0:
+                                if len(buffer) + len(chunk) - offset > 2 * 1024 * 1024:
                                     raise SandboxUnavailable("sandbox diagnostics exceeded limit")
-                                (stdout if kind == "stdout" else stderr).append(text)
-                            elif kind == "execution_complete":
-                                if completed:
-                                    raise SandboxUnavailable("duplicate completion event")
-                                completed = True
-                                if type(event.get("exit_code")) is not int or event["exit_code"] != 0:
-                                    raise SandboxUnavailable("sandbox command failed")
-                            elif kind == "error":
-                                raise SandboxUnavailable("sandbox command failed")
+                                segment = chunk[offset:]
+                                buffer += segment
+                                break
+                            if len(buffer) + newline - offset > 2 * 1024 * 1024:
+                                raise SandboxUnavailable("sandbox diagnostics exceeded limit")
+                            segment = chunk[offset:newline]
+                            consume_frame(buffer + segment)
+                            buffer = b""
+                            offset = newline + 1
             except asyncio.CancelledError:
-                if command_dispatched and not completed:
+                if not completion_settled:
+                    diagnostics.discard()
+                if command_dispatched and not completion_settled:
                     self._command_uncertain = True
-                    raise
                 raise
             except Exception as failure:
-                if command_dispatched and not completed:
+                if command_dispatched and not completion_settled:
                     self._command_uncertain = True
+                    captured_partial = await diagnostics.finish(source_name="main.py")
+                    observation = PythonProcessObservationV1(
+                        completion_observed=False, dispatch_possible=True, exit_code=None,
+                        stdout=captured_partial.stdout, stderr=captured_partial.stderr,
+                        stdout_truncated=captured_partial.stdout_truncated,
+                        stderr_truncated=captured_partial.stderr_truncated,
+                        stdout_redacted=captured_partial.stdout_redacted,
+                        stderr_redacted=captured_partial.stderr_redacted,
+                        diagnostics_available=captured_partial.diagnostics_available,
+                    )
                     if isinstance(failure, httpx.HTTPError):
                         raise SandboxCommandUncertain(
-                            "sandbox command interrupted; completion is uncertain"
+                            "sandbox command interrupted; completion is uncertain",
+                            observation=observation,
                         ) from failure
+                    if isinstance(failure, SandboxUnavailable):
+                        failure.process_observation = observation
+                        raise
+                    wrapped = SandboxUnavailable(
+                        "sandbox command interrupted; completion is uncertain"
+                    )
+                    wrapped.process_observation = observation
+                    raise wrapped from None
                 raise
-            control.raise_if_stopped()
             if buffer.strip() or not completed:
-                if not completed:
-                    self._command_uncertain = True
-                raise SandboxUnavailable("sandbox command interrupted")
+                self._command_uncertain = True
+                captured_partial = await diagnostics.finish(source_name="main.py")
+                observation = PythonProcessObservationV1(
+                    completion_observed=False, dispatch_possible=True, exit_code=None,
+                    stdout=captured_partial.stdout, stderr=captured_partial.stderr,
+                    stdout_truncated=captured_partial.stdout_truncated,
+                    stderr_truncated=captured_partial.stderr_truncated,
+                    stdout_redacted=captured_partial.stdout_redacted,
+                    stderr_redacted=captured_partial.stderr_redacted,
+                    diagnostics_available=captured_partial.diagnostics_available,
+                )
+                failure = SandboxUnavailable("sandbox command interrupted")
+                failure.process_observation = observation
+                raise failure
+            completion_settled = True
+            self._command_uncertain = False
+            self._last_process_observation = PythonProcessObservationV1(
+                completion_observed=True, dispatch_possible=True, exit_code=exit_code,
+                diagnostics_available=False,
+            )
+            captured = await diagnostics.finish(source_name="main.py")
+            self._last_process_observation = PythonProcessObservationV1(
+                completion_observed=True, dispatch_possible=True, exit_code=exit_code,
+                stdout=captured.stdout, stderr=captured.stderr,
+                stdout_truncated=captured.stdout_truncated,
+                stderr_truncated=captured.stderr_truncated,
+                stdout_redacted=captured.stdout_redacted,
+                stderr_redacted=captured.stderr_redacted,
+                diagnostics_available=captured.diagnostics_available,
+            )
+            control.raise_if_stopped()
+            if exit_code != 0:
+                return ExecutionResult(
+                    exit_code=exit_code, stdout=captured.stdout, stderr=captured.stderr,
+                    outputs={}, completion_observed=True,
+                    stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    diagnostics_available=captured.diagnostics_available,
+                )
+            output_fetch_started = True
+            output_phase = "listing"
             async with self._http.stream(
                 "GET", f"{base}/directories/list", headers=self._headers,
                 params={"path": outputs_dir, "depth": 1},
@@ -272,26 +445,91 @@ class OpenSandboxClient:
                     control.raise_if_stopped()
                     listing.extend(chunk)
                     if len(listing) > 128 * 1024:
-                        raise SandboxUnavailable("sandbox output listing exceeded limit")
+                        return ExecutionResult(
+                            exit_code=0, stdout=captured.stdout, stderr=captured.stderr,
+                            outputs={}, completion_observed=True,
+                            stdout_truncated=captured.stdout_truncated,
+                            stderr_truncated=captured.stderr_truncated,
+                            stdout_redacted=captured.stdout_redacted,
+                            stderr_redacted=captured.stderr_redacted,
+                            diagnostics_available=captured.diagnostics_available,
+                            output_findings=("output listing exceeded limit",),
+                        )
             entries = json.loads(listing)
             control.raise_if_stopped()
-            if not isinstance(entries, list) or len(entries) != len(request.outputs):
-                raise SandboxUnavailable("unexpected sandbox output")
             expected = {f"{outputs_dir}/{spec.alias}": spec.alias for spec in request.outputs}
+            if not isinstance(entries, list):
+                return ExecutionResult(
+                    exit_code=0, stdout=captured.stdout, stderr=captured.stderr,
+                    outputs={}, output_findings=("invalid output listing",),
+                    stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    diagnostics_available=captured.diagnostics_available,
+                )
+            listed_paths = {
+                entry.get("path") for entry in entries if isinstance(entry, dict)
+            }
+            findings = []
+            for path in sorted(set(expected) - listed_paths):
+                findings.append(f"missing:{expected[path]}")
+            for path in sorted(listed_paths - set(expected)):
+                findings.append("unexpected output file")
+            if findings:
+                return ExecutionResult(
+                    exit_code=0, stdout=captured.stdout, stderr=captured.stderr, outputs={},
+                    completion_observed=True, stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    output_findings=_bounded_findings(findings),
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    diagnostics_available=captured.diagnostics_available,
+                )
             seen = set()
             sizes = {}
             for entry in entries:
                 if not isinstance(entry, dict):
-                    raise SandboxUnavailable("invalid sandbox output")
+                    return ExecutionResult(
+                        exit_code=0, stdout=captured.stdout, stderr=captured.stderr,
+                        outputs={}, completion_observed=True,
+                        stdout_truncated=captured.stdout_truncated,
+                        stderr_truncated=captured.stderr_truncated,
+                        stdout_redacted=captured.stdout_redacted,
+                        stderr_redacted=captured.stderr_redacted,
+                        diagnostics_available=captured.diagnostics_available,
+                        output_findings=("invalid output listing",),
+                    )
                 path = entry.get("path")
                 size = entry.get("size")
                 if (path not in expected or path in seen or entry.get("type") != "file"
-                        or type(size) is not int or size < 0 or size > 4 * 1024 * 1024):
-                    raise SandboxUnavailable("invalid sandbox output")
+                        or type(size) is not int or size < 0):
+                    return ExecutionResult(
+                        exit_code=0, stdout=captured.stdout, stderr=captured.stderr,
+                        outputs={}, completion_observed=True,
+                        stdout_truncated=captured.stdout_truncated,
+                        stderr_truncated=captured.stderr_truncated,
+                        stdout_redacted=captured.stdout_redacted,
+                        stderr_redacted=captured.stderr_redacted,
+                        diagnostics_available=captured.diagnostics_available,
+                        output_findings=("invalid output listing",),
+                    )
+                if size > 4 * 1024 * 1024:
+                    return ExecutionResult(
+                        exit_code=0, stdout=captured.stdout, stderr=captured.stderr,
+                        outputs={}, completion_observed=True,
+                        stdout_truncated=captured.stdout_truncated,
+                        stderr_truncated=captured.stderr_truncated,
+                        stdout_redacted=captured.stdout_redacted,
+                        stderr_redacted=captured.stderr_redacted,
+                        diagnostics_available=captured.diagnostics_available,
+                        output_findings=(f"oversized:{expected[path]}",),
+                    )
                 seen.add(path)
                 sizes[path] = size
             outputs = {}
             total = 0
+            output_phase = "download"
             for path, alias in expected.items():
                 control.raise_if_stopped()
                 data = bytearray()
@@ -310,13 +548,143 @@ class OpenSandboxClient:
                         data.extend(chunk)
                         total += len(chunk)
                         if len(data) > 4 * 1024 * 1024 or total > 8 * 1024 * 1024:
-                            raise SandboxUnavailable("sandbox output exceeded limit")
+                            return ExecutionResult(
+                                exit_code=0, stdout=captured.stdout, stderr=captured.stderr,
+                                outputs={}, completion_observed=True,
+                                stdout_truncated=captured.stdout_truncated,
+                                stderr_truncated=captured.stderr_truncated,
+                                stdout_redacted=captured.stdout_redacted,
+                                stderr_redacted=captured.stderr_redacted,
+                                diagnostics_available=captured.diagnostics_available,
+                                output_findings=(f"oversized:{alias}",),
+                            )
                 if len(data) != sizes[path]:
                     raise SandboxUnavailable("incomplete sandbox output")
                 outputs[alias] = bytes(data)
             control.raise_if_stopped()
-            return ExecutionResult(exit_code=0, stdout="".join(stdout), stderr="".join(stderr), outputs=outputs)
-        except (SandboxCommandUncertain, SandboxUnavailable):
+            result = ExecutionResult(
+                exit_code=0, stdout=captured.stdout, stderr=captured.stderr, outputs=outputs,
+                stdout_truncated=captured.stdout_truncated,
+                stderr_truncated=captured.stderr_truncated,
+                stdout_redacted=captured.stdout_redacted,
+                stderr_redacted=captured.stderr_redacted,
+                diagnostics_available=captured.diagnostics_available,
+            )
+            try:
+                validate_outputs(request, result)
+            except OutputValidationFailed as failure:
+                alias = failure.alias or "*"
+                return result.model_copy(update={
+                    "outputs": {},
+                    "output_findings": (f"invalid:{alias}:{failure.code}",),
+                })
+            return result
+        except (SandboxCommandUncertain, SandboxUnavailable) as failure:
+            if completion_settled and output_fetch_started and exit_code is not None:
+                captured = captured or SanitizedDiagnostics(diagnostics_available=False)
+                message = str(failure)
+                safe_error = {
+                    "unsupported sandbox response encoding":
+                        "unsupported sandbox response encoding",
+                    "incomplete sandbox output": "incomplete sandbox output",
+                    "sandbox output exceeded limit": "sandbox output exceeded limit",
+                }.get(message, "output evidence unavailable")
+                return ExecutionResult(
+                    exit_code=exit_code, stdout=captured.stdout, stderr=captured.stderr,
+                    outputs={}, completion_observed=True,
+                    stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    diagnostics_available=captured.diagnostics_available,
+                    infrastructure_error=safe_error,
+                )
             raise
-        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError):
+            if completion_settled and output_fetch_started and exit_code == 0:
+                captured = captured or SanitizedDiagnostics(diagnostics_available=False)
+                is_invalid_listing = output_phase == "listing"
+                return ExecutionResult(
+                    exit_code=0, stdout=captured.stdout, stderr=captured.stderr,
+                    outputs={}, completion_observed=True,
+                    stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    diagnostics_available=captured.diagnostics_available,
+                    output_findings=(("invalid output listing",) if is_invalid_listing else ()),
+                    infrastructure_error=(
+                        None if is_invalid_listing else "incomplete sandbox output"
+                    ),
+                )
+            raise
+        except httpx.HTTPError:
+            if completion_settled and output_fetch_started and exit_code is not None:
+                captured = captured or SanitizedDiagnostics(diagnostics_available=False)
+                return ExecutionResult(
+                    exit_code=exit_code, stdout=captured.stdout, stderr=captured.stderr,
+                    outputs={}, completion_observed=True,
+                    stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    diagnostics_available=captured.diagnostics_available,
+                    infrastructure_error="output evidence unavailable",
+                )
             raise SandboxUnavailable("sandbox execution interrupted") from None
+        except ProviderError as failure:
+            # Supervisor cancellation stays cancellation. A valid terminal
+            # command frame is not made uncertain just because collection stopped.
+            if completion_settled:
+                self._command_uncertain = False
+                diagnostics_finished = captured is not None
+                captured = captured or SanitizedDiagnostics(diagnostics_available=False)
+                observation = PythonProcessObservationV1(
+                    completion_observed=True, dispatch_possible=True, exit_code=exit_code,
+                    stdout=captured.stdout, stderr=captured.stderr,
+                    stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    diagnostics_available=captured.diagnostics_available,
+                    infrastructure_error=(
+                        "output evidence unavailable"
+                        if output_fetch_started or diagnostics_finished else None
+                    ),
+                )
+                failure.execution_report = bind_python_execution_report(request, observation)
+            raise
+        except asyncio.CancelledError as failure:
+            if completion_settled:
+                self._command_uncertain = False
+                diagnostics_finished = captured is not None
+                captured = captured or SanitizedDiagnostics(diagnostics_available=False)
+                observation = PythonProcessObservationV1(
+                    completion_observed=True, dispatch_possible=True, exit_code=exit_code,
+                    stdout=captured.stdout, stderr=captured.stderr,
+                    stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    diagnostics_available=captured.diagnostics_available,
+                    infrastructure_error=(
+                        "output evidence unavailable"
+                        if output_fetch_started or diagnostics_finished else None
+                    ),
+                )
+                failure.execution_report = bind_python_execution_report(request, observation)
+            raise
+        except Exception:
+            if completion_settled and output_fetch_started and exit_code is not None:
+                captured = captured or SanitizedDiagnostics(diagnostics_available=False)
+                return ExecutionResult(
+                    exit_code=exit_code, stdout=captured.stdout, stderr=captured.stderr,
+                    outputs={}, completion_observed=True,
+                    stdout_truncated=captured.stdout_truncated,
+                    stderr_truncated=captured.stderr_truncated,
+                    stdout_redacted=captured.stdout_redacted,
+                    stderr_redacted=captured.stderr_redacted,
+                    diagnostics_available=captured.diagnostics_available,
+                    infrastructure_error="output evidence unavailable",
+                )
+            raise

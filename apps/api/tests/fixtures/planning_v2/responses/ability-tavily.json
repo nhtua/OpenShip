@@ -1,0 +1,135 @@
+[
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    50,
+    370
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: draft_plan."
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"plan\": {\"goal\": \"Search the web for wages survey\", \"summary\": \"One Tavily search step whose published observation carries the search result fields.\", \"constraints\": [], \"steps\": [{\"id\": \"survey\", \"title\": \"Search the web\", \"capability\": \"tavily_web_search\", \"output_aliases\": [\"wages_survey.json\"], \"reviewed_checks\": [{\"criterion_id\": \"search-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"query\", \"items\", \"returned_count\"], \"output_alias\": \"wages_survey.json\"}]}]}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    410,
+    120,
+    530
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "tools_include": [
+    "tavily_web_search"
+   ]
+  },
+  "answer": {
+   "tool_call": {
+    "name": "tavily_web_search",
+    "arguments": {
+     "query": "wages survey",
+     "max_results": 3
+    }
+   },
+   "finish_reason": "tool_calls"
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: assess next step outcome."
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"action\": \"finish\", \"reason\": \"The verified Tavily search observation completes the task.\"}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    200,
+    30,
+    230
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: synthesize final verified answer"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The verified survey search step completed."
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    160,
+    25,
+    185
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn",
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The turn asks about the search results this conversation already produced.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    40,
+    360
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The Tavily search results are already published in this conversation.\nBasis: conversational"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    120,
+    20,
+    140
+   ]
+  }
+ }
+]

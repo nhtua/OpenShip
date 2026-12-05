@@ -6,6 +6,7 @@ import uuid
 from dataclasses import dataclass
 
 from fastapi import HTTPException
+from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -19,6 +20,7 @@ from src.openship.artifacts.service import (
 )
 from src.openship.chat.models import Conversation
 from src.openship.events.service import append_event
+from src.openship.runs.tasks.models import TaskInputBinding, TaskRecord, TaskStepAttempt
 
 from .models import ConversationWorkspace
 
@@ -76,6 +78,59 @@ def _purge_conflict(code: str, message: str) -> HTTPException:
     return HTTPException(status_code=409, detail={"error": {"code": code, "message": message}})
 
 
+def _session_lineage_artifact():
+    """Predicate: the artifact is bound to live session lineage.
+
+    Either it is the diagnostic snapshot of a v6 task attempt (the session's
+    task evidence) or a task input binding carries the session authority -
+    routine maintenance must never touch those bytes.
+    """
+    v6_diagnostic = (
+        select(TaskStepAttempt.id)
+        .where(
+            TaskStepAttempt.diagnostic_artifact_id == Artifact.id,
+            select(TaskRecord.id)
+            .where(
+                TaskRecord.id == TaskStepAttempt.task_id,
+                TaskRecord.graph_version == 6,
+            )
+            .exists(),
+        )
+        .exists()
+    )
+    session_authority = (
+        select(TaskInputBinding.id)
+        .where(
+            TaskInputBinding.artifact_id == Artifact.id,
+            TaskInputBinding.session_id.is_not(None),
+        )
+        .exists()
+    )
+    return or_(v6_diagnostic, session_authority)
+
+
+def _session_lineage_artifact_bound(db: Session, artifact: Artifact) -> bool:
+    """True when this exact artifact carries session lineage (see above)."""
+    diagnostic_hits = (
+        db.query(TaskStepAttempt)
+        .join(TaskRecord, TaskRecord.id == TaskStepAttempt.task_id)
+        .filter(
+            TaskStepAttempt.diagnostic_artifact_id == artifact.id,
+            TaskRecord.graph_version == 6,
+        )
+        .count()
+    )
+    binding_hits = (
+        db.query(TaskInputBinding)
+        .filter(
+            TaskInputBinding.artifact_id == artifact.id,
+            TaskInputBinding.session_id.is_not(None),
+        )
+        .count()
+    )
+    return diagnostic_hits > 0 or binding_hits > 0
+
+
 def _item(artifact: Artifact) -> PurgeItem:
     return PurgeItem(
         artifact_id=str(artifact.id),
@@ -125,6 +180,7 @@ def plan_workspace_purge(db: Session, workspace_id: uuid.UUID | str) -> PurgePla
             Artifact.conversation_id == workspace.conversation_id,
             Artifact.project_id == workspace.project_id,
             Artifact.status.in_(("ready", "unavailable", "deleting")),
+            ~_session_lineage_artifact(),
         )
         .order_by(Artifact.created_at, Artifact.id)
         .all()
@@ -229,6 +285,9 @@ def purge_workspace(
             .first()
         )
         if artifact is None or artifact.status == "deleted":
+            skipped += 1
+            continue
+        if _session_lineage_artifact_bound(db, artifact):
             skipped += 1
             continue
         if (

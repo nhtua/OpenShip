@@ -32,6 +32,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
+from sqlalchemy import event
+from sqlalchemy.orm import Session
 
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.artifacts.filesystem import LocalArtifactStore
@@ -69,6 +72,7 @@ from src.openship.runs.tasks.contracts import (
 from src.openship.runs.tasks.decisions import apply_decision
 from src.openship.runs.tasks.models import (
     TaskDecisionRecord,
+    TaskInputBinding,
     TaskRecord,
     TaskStepAttempt,
 )
@@ -257,7 +261,7 @@ def _call(call_id: str, name: str, arguments: dict) -> dict:
     }
 
 
-def _journey() -> list[dict]:
+def _journey(*, analyze_arguments=None) -> list[dict]:
     """Assessment, plan, then one tool call per plan step, in plan order."""
     return [
         _answer(_assessment_payload()),
@@ -270,7 +274,7 @@ def _journey() -> list[dict]:
         _call(
             "provider-analyze",
             "python_execute",
-            {"profile_id": "standard", "source": "pass"},
+            analyze_arguments or {"profile_id": "standard", "source": "pass"},
         ),
     ]
 
@@ -575,6 +579,8 @@ def _tool_context(lane) -> ToolInvocationContext:
         ),
         execution=lane.execution,
         credential_resolver=lambda _binding: "synthetic-tool-credential",
+        artifact_store=lane.store,
+        session_factory=lane.sessions,
     )
 
 
@@ -1103,6 +1109,115 @@ def save_growth(db, claim, catalog) -> None:
     )
 
 
+def test_unclassified_task_input_refusal_has_aggregate_projection():
+    from src.openship.providers.errors import SAFE_MESSAGES
+    from src.openship.runs.task_graph import _project_gateway_refusal
+
+    refused = HTTPException(
+        status_code=409,
+        detail={"error": {"code": "task_input_future_classification"}},
+    )
+
+    projected = _project_gateway_refusal(refused)
+
+    assert projected.code == "task_input_refusal_unclassified"
+    assert projected.safe_message == SAFE_MESSAGES["task_input_refusal_unclassified"]
+    assert projected.cause is refused
+
+
+@pytest.mark.parametrize(
+    "refusal_code",
+    ["tool_input_unavailable", "lease_lost"],
+)
+def test_real_gateway_refusal_projects_at_task_graph_dispatch(
+    monkeypatch, refusal_code
+):
+    from src.openship.execution.gateway import ToolGateway
+    from src.openship.providers.errors import SAFE_MESSAGES
+    from src.openship.tools.download import tool as download_tool
+
+    source_id = uuid.uuid4()
+    lane = Lane(
+        monkeypatch,
+        mode="auto",
+        behaviors=_journey(
+            analyze_arguments=(
+                {
+                    "profile_id": "standard",
+                    "source_id": str(source_id),
+                    "input_ids": {},
+                    "parameters": {},
+                    "output_media": {},
+                }
+                if refusal_code == "tool_input_unavailable"
+                else {"profile_id": "standard", "source": "pass"}
+            )
+        ),
+    )
+    lane.gateway = ToolGateway(lane.sessions)
+
+    async def download(url, control, write):
+        write(b"published through the real gateway\n")
+
+    monkeypatch.setattr(download_tool, "download_stream", download)
+    if refusal_code == "lease_lost":
+
+        def expire_after_call_record(session, _flush_context):
+            for row in session.dirty:
+                if not isinstance(row, TaskRecord):
+                    continue
+                try:
+                    bindings = json.loads(row.call_bindings_json)
+                except (TypeError, ValueError):
+                    continue
+                if any(item.get("step_id") == "analyze" for item in bindings):
+                    session.info["expire_task_lease_after_commit"] = True
+
+        def expire_persisted_lease(session):
+            if not session.info.pop("expire_task_lease_after_commit", False):
+                return
+            with TestSessionLocal() as db:
+                job = db.query(RunJob).filter_by(run_id=lane.run_id).one()
+                job.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+                db.commit()
+
+        event.listen(Session, "after_flush", expire_after_call_record)
+        event.listen(Session, "after_commit", expire_persisted_lease)
+    try:
+        with pytest.raises(ProviderError) as refused:
+            lane.invoke()
+    finally:
+        if refusal_code == "lease_lost":
+            event.remove(Session, "after_flush", expire_after_call_record)
+            event.remove(Session, "after_commit", expire_persisted_lease)
+            # The planted expired lease must not leak into the shared test DB:
+            # a later reconcile_expired would otherwise count it too.
+            with TestSessionLocal() as db:
+                db.query(RunJob).filter_by(run_id=lane.run_id).one().lease_until = None
+                db.commit()
+
+    assert refused.value.code == refusal_code, repr(refused.value.cause)
+    assert refused.value.safe_message == SAFE_MESSAGES[refusal_code]
+    assert isinstance(refused.value.cause, HTTPException)
+    durable = _durable(lane.run_id)
+    assert [(item.capability_id, item.status) for item in durable["operations"]] == [
+        ("download_file", "succeeded")
+    ]
+    assert all(item.step_id != "analyze" for item in durable["attempts"])
+    assert durable["task_status"] != "completed"
+    assert durable["progress"].call_bindings
+    with TestSessionLocal() as db:
+        task = db.query(TaskRecord).filter_by(run_id=lane.run_id).one()
+        assert db.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+        operation = db.query(ToolOperation).filter_by(run_id=lane.run_id).one()
+        artifact_ids = json.loads(operation.output_artifact_ids)
+        assert len(artifact_ids) == 1
+        artifact = db.get(Artifact, uuid.UUID(artifact_ids[0]))
+        assert artifact is not None and artifact.status == "ready"
+        with lane.store.open_verified(artifact) as published_bytes:
+            assert published_bytes.read() == b"published through the real gateway\n"
+
+
 def test_call_binding_survives_dispatch_without_result_checkpoint(monkeypatch):
     lane = Lane(monkeypatch, mode="auto", behaviors=_journey(), crash=True)
     with pytest.raises(ProviderError) as refused:
@@ -1145,7 +1260,10 @@ def _refused_plan_payload() -> dict:
 
 
 def test_assessment_and_plan_see_prior_conversation_not_system_prompt(monkeypatch):
-    lane = Lane(monkeypatch, behaviors=[_answer(_assessment_payload()), _answer(_plan_payload())])
+    lane = Lane(
+        monkeypatch,
+        behaviors=[_answer(_assessment_payload()), _answer(_plan_payload())],
+    )
     lane.state["messages"] = [
         {"role": "system", "content": "TITLE GENERATION SECRET"},
         {"role": "user", "content": "Earlier requested a weather chart"},
@@ -1184,8 +1302,10 @@ def test_context_limit_failure_is_not_silently_replaced_by_fallback(monkeypatch)
     from src.openship.providers.errors import ProviderError
 
     lane = Lane(monkeypatch, behaviors=[])
+
     def reject(*args, **kwargs):
         raise ProviderError("context_limit_exceeded")
+
     monkeypatch.setattr("src.openship.runs.task_graph.assess_task", reject)
     with pytest.raises(ProviderError) as error:
         lane.invoke()

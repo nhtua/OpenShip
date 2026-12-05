@@ -35,7 +35,8 @@ def test_lock_resolves_transitive_closure_and_verifies_hashes_offline(tmp_path, 
     sandbox = tmp_path / "deploy/sandbox"
     profile = sandbox / "profiles/standard"
     profile.mkdir(parents=True)
-    (sandbox / "pins.json").write_text(json.dumps({"uv_version": "0.12.23", "python_version": "3.12"}))
+    host_uv = subprocess.run(["uv", "--version"], check=True, capture_output=True, text=True).stdout.split()[1]
+    (sandbox / "pins.json").write_text(json.dumps({"uv_version": host_uv, "python_version": "3.12"}))
     (sandbox / "build-requirements.lock").write_text("# no build deps for fixture wheels\n")
     (profile / "requirements.in").write_text("fixture-parent\n")
     other = sandbox / "profiles/other/requirements.lock"
@@ -71,3 +72,25 @@ def test_lock_resolves_transitive_closure_and_verifies_hashes_offline(tmp_path, 
         check=True, capture_output=True,
     )
     subprocess.run([str(env / "bin/python"), "-c", "import fixture_parent, fixture_child"], check=True)
+
+
+def test_lock_refuses_when_host_resolver_differs_from_pinned_version(tmp_path, monkeypatch):
+    """A resolver that no longer matches the pinned provenance must refuse without writing."""
+    directory = tmp_path / "wheels"
+    directory.mkdir()
+    wheel(directory, "fixture_parent", ("fixture_child==1.0",))
+    wheel(directory, "fixture_child")
+    sandbox = tmp_path / "deploy/sandbox"
+    profile = sandbox / "profiles/standard"
+    profile.mkdir(parents=True)
+    host_uv = subprocess.run(["uv", "--version"], check=True, capture_output=True, text=True).stdout.split()[1]
+    (sandbox / "pins.json").write_text(
+        json.dumps({"uv_version": host_uv + "-drift", "python_version": "3.12"})
+    )
+    (sandbox / "build-requirements.lock").write_text("# no build deps for fixture wheels\n")
+    (profile / "requirements.in").write_text("fixture-parent\n")
+    monkeypatch.setenv("UV_NO_INDEX", "true")
+    monkeypatch.setenv("UV_FIND_LINKS", str(directory))
+    assert lock_sandbox_dependencies.main(["--root", str(tmp_path), "standard"]) == 1
+    assert not (profile / "requirements.lock").exists()
+    assert (sandbox / "build-requirements.lock").read_text() == "# no build deps for fixture wheels\n"

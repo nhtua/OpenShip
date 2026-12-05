@@ -53,6 +53,11 @@ class Run(Base):
         ForeignKey("projects.id", ondelete="CASCADE"),
         nullable=False,
     )
+    session_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("conversation_sessions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     graph_thread_id = Column(String(255), nullable=True)
     client_request_id = Column(String(255), nullable=True)
     status = Column(
@@ -100,6 +105,7 @@ class Run(Base):
         Index("ix_runs_project_id", "project_id"),
         Index("ix_runs_status", "status"),
         Index("ix_runs_ended_at", "ended_at"),
+        Index("ix_runs_session_id", "session_id"),
         Index(
             "uq_runs_project_conversation_id",
             "project_id",
@@ -371,10 +377,20 @@ class Outbox(Base):
 
 # Import the task tables for Alembic metadata discovery. They are declared in
 # their own module because they reference this module's tables by name only.
+from ..sandboxes.source_versions import SourceVersion  # noqa: F401
+from .sessions.models import (  # noqa: F401
+    ConversationSession,
+    SessionCheckpointReceipt,
+    SessionEntry,
+    SessionStageRecord,
+)
 from .tasks.models import (  # noqa: F401
     TaskDecisionCommandRecord,
     TaskDecisionRecord,
+    TaskInputBinding,
     TaskPlanRecord,
     TaskRecord,
+    TaskRepairCycle,
+    TaskRunBinding,
     TaskStepAttempt,
 )

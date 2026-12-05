@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -51,8 +52,20 @@ def setup_db(request):
     Skipped for migration integration tests that manage their own schema.
     """
     test_path = request.node.fspath.strpath
-    if "integration" in test_path and (
-        "test_phase2_migration" in test_path
+    if (
+        # Native lane modules declare their owned schema explicitly with the
+        # registered ``owned_planning_v2_scope`` marker: the autouse Alembic
+        # subprocess must never run for them. The marker is the contract, so an
+        # unmarked module still gets the global SQLite schema.
+        request.node.get_closest_marker("owned_planning_v2_scope") is not None
+        or
+        # Planning-v2 lane selection file: its PG modules manage their own
+        # scopes, so the autouse Alembic subprocess must never run for it.
+        "test_planning_v2_lane_selection" in test_path
+        or (
+            "integration" in test_path
+            and (
+                "test_phase2_migration" in test_path
         or "test_run_commands_pg" in test_path
         or "test_retention_pg" in test_path
         or "test_provider_pinning" in test_path
@@ -74,6 +87,21 @@ def setup_db(request):
         or "test_messaging_relay" in test_path
         or "test_phase7a_task_state_postgres" in test_path
         or "test_task_decisions_postgres" in test_path
+        or "test_session_restore_postgres" in test_path
+        or "test_planning_v2_migration_postgres" in test_path
+        # Task 19A: the remaining planning-v2 PG modules manage their own
+        # owned schemas; the autouse Alembic subprocess must not run for them.
+        or "test_session_checkpoints_postgres" in test_path
+        or "test_session_ownership_postgres" in test_path
+        or "test_task_continuation_postgres" in test_path
+        or "test_task_continuation_decisions_postgres" in test_path
+        or "test_v6_composed_worker_postgres" in test_path
+        # Task 19F: the qualification module manages its owned schema.
+        or "test_planning_v2_qualification_postgres" in test_path
+        # Task 19G: the JetStream planning lane manages its owned schema too.
+        or "test_planning_v2_jetstream" in test_path
+            )
+        )
     ):
         yield
         return
@@ -174,6 +202,48 @@ def restore_transport_gates(request, setup_db):
             if state is not None:
                 state.active, state.admission_open, state.execution_open = gates
                 db.commit()
+
+
+@pytest.fixture(autouse=True)
+def close_durable_backlog(setup_db):
+    """Close each test's queued transport work so it cannot age into a later door.
+
+    ``check_submission_capacity`` (messaging/outbox.py) refuses admission once a
+    pending publishable Outbox row is 300 seconds old. The lane shares one SQLite
+    DB per pytest process and runs no transport publisher, so a module longer than
+    five minutes carries its own queued publications into the next module's doors
+    and turns them into 503 ``messaging_unavailable``. The teardown closes exactly
+    the rows that gate counts (publishable destinations, unpublished, scoped to a
+    native runtime or unscoped); everything else on the durable ledger stays.
+    """
+    from sqlalchemy import or_, select
+
+    from src.openship.chat.models import Conversation
+    from src.openship.messaging.outbox import _PUBLISHABLE
+    from src.openship.runs.models import Outbox
+    from src.openship.runs.sessions.eligibility import RUNTIME_GENERATION
+
+    yield
+
+    with TestSessionLocal() as db:
+        gate = (
+            Outbox.destination.in_(_PUBLISHABLE),
+            Outbox.processed_at.is_(None),
+            or_(
+                Outbox.conversation_id.is_(None),
+                Outbox.conversation_id.in_(
+                    select(Conversation.id).where(
+                        Conversation.agent_runtime == RUNTIME_GENERATION
+                    )
+                ),
+            ),
+        )
+        try:
+            db.query(Outbox).filter(*gate).delete(synchronize_session=False)
+        except OperationalError:
+            db.rollback()
+        else:
+            db.commit()
 
 
 @pytest.fixture(autouse=True)
@@ -357,6 +427,33 @@ def declare_two_profiles(monkeypatch) -> None:
 def configured_model_profiles(monkeypatch):
     """Tests declare a synthetic installation instead of relying on host settings."""
     declare_two_profiles(monkeypatch)
+
+
+_LANE_CLOCK_MODULES = ("src.openship.runs.tasks.routes", "src.openship.runs.tasks.continuation")
+
+
+def pin_lane_clock(monkeypatch, instant: datetime) -> None:
+    """Pin the wall clock the v6 decision doors read, for one test.
+
+    Request expiry is wall-clock by design - ``routes.py`` and ``continuation.py``
+    re-read ``datetime.now(UTC)`` when they compare a request against its
+    ``expires_at`` - so a fixture that parks an OPEN request and means "still
+    before its expiry" has to state freshness against the clock the CODE reads.
+    Freezing that clock (rather than seeding with the host's real time) keeps
+    every timestamp in the test fixed, so the fixture means the same thing on
+    whatever day the lane runs, and a leg that restates ``expires_at`` into the
+    past still reads as expired.
+    """
+
+    class _FrozenClock(datetime):
+        """The module ``datetime`` binding with ``now`` pinned to ``instant``."""
+
+        @classmethod
+        def now(cls, tz=None):
+            return instant if tz is None else instant.astimezone(tz)
+
+    for module in _LANE_CLOCK_MODULES:
+        monkeypatch.setattr(f"{module}.datetime", _FrozenClock)
 
 
 def execute_test_run(run_id: str) -> None:

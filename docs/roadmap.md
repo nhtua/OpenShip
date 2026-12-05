@@ -2,7 +2,7 @@
 type: roadmap
 summary: Cumulative delivery phases that establish shared foundations with one working use case before expanding capabilities and deployment scale.
 status: proposed
-date: 2026-11-08
+date: 2026-11-13
 ---
 
 # OpenShip Delivery Roadmap
@@ -14,6 +14,8 @@ This roadmap is based on the [OpenShip Harness Architecture](./architects.md) in
 **Delivery baseline:** The user confirmed **Phases 1–5 complete**, **6A implemented** (PR #31 at `5fe6e03`), and **6B complete** (PR #32 at `60f0917`). Earlier descriptions/qualification records retain their historical evidence scope, not new deployment guarantees; the 6B operations record still distinguishes the verified chat-directed Python journey from pending analysis-specific journeys. The [provider support matrix](./provider-support.md) remains authoritative for provider/model qualification claims. **6C's implementation and local image validation are complete; dev-stack recreation, the live `logs-data` chart journey and user acceptance remain pending; Phases 7A, 7B and 8–21 remain pending delivery work.** The Phase 10B two-role direction is an agreed design, not implementation or acceptance.
 
 **Phase 7 split (requested 2026-11-08):** Add **7A — Outcome-Driven Agentic Planning and Execution** before the former Phase 7, now **7B — Typed Reusable Workflow Execution**. The former 7A/7B acceptance units become **7B.1/7B.2**. Historical references to Phase 7's saved workflows refer to 7B; later numbered phases are not renumbered. The new 7A requirements are proposals for collaborative spec/plan review, not an approved implementation design.
+
+**Phase 7A follow-up (agreed 2026-11-13):** [Planning V2](./superpowers/specs/2026-11-13-planning-v2-conversation-continuity-and-python-repair-design.md) improves persistent conversation continuity, Python sandbox diagnostics, versioned script repair and outcome validation. **Phase 7B is paused until these improvements are implemented, verified and accepted.** Phase IDs and saved-workflow scope remain unchanged. The user approved the written spec and starting allowances; the [implementation plan](./superpowers/plans/2026-11-13-planning-v2-conversation-continuity-and-python-repair.md) awaits review. No implementation or qualification is claimed. Compaction remains deferred.
 
 **Accepted forward architecture change:** NATS with JetStream is the main internal message broker. [Architecture §5](./architects.md#nats-messaging-foundation) defines routing, request/reply, and durable delivery. Phase **6A** introduces that transport and concurrent chat/SSE delivery; **6B** retains the generated-code/artifact milestone. This change applies from Phase 6 onward and does not rewrite or reopen Phases 1–5. Broker selection is accepted; implementation details and phase acceptance still require their normal review.
 
@@ -74,7 +76,7 @@ These are responsibility boundaries, not a requirement to implement future funct
 | Model/tool conversation loop | 4: one tool-capable provider/profile, one tool, bounded calls | Outcome-driven planning/verification and execution-context selection in 7A, discovery in 11, MCP in 12, agent steps in 15; each provider/profile requires qualification |
 | Connector credentials, scoped target references, timestamped observations | 5: one staging target and one read operation | Mutation in 10, Terraform bindings in 16–17, drift and further clouds in 18 |
 | Workflow revision, step identity, compiler/runtime compatibility | 7B: one sequential saved workflow | Wait nodes in 8, authoring in 9, additional node types in 15 |
-| Decision identity, eligible actor, digest binding, atomic consumption | 8: one durable input/approval request | Concrete mutation approval in 10, Terraform approval in 17, other clients in 19 |
+| Decision identity, eligible actor, digest binding, atomic consumption | 7A: task-specific clarification, plan confirmation and recovery | General reusable workflow input/approval nodes in 8, concrete mutation approval in 10, Terraform approval in 17, other clients in 19 |
 | External-event inbox, trigger identity, scoped initiator, admission deduplication | 13: one signed webhook and saved workflow | Schedules in 13B, alarm/broker adapters in 14, other sources in 19 |
 | Safe deployment and recovery | 2–3 baseline; extend whenever a store, worker, or privilege is added | Team and remote qualification in 20, Kubernetes packaging/scaling in 21 |
 | NATS internal commands/events, correlated responses, concurrent worker intake | 6A: migrate delivered chat/background dispatch and SSE delivery | Agentic continuation in 7A, saved workflows/waits in 7B–8, external admission in 13, source adapters in 14/19, operations/scaling in 20–21 |
@@ -96,7 +98,7 @@ Keep the phase IDs stable except for the explicit Phase 7 split above. Phases 4 
 | 5 | OpenShip inspects one real cloud environment safely | 4 | S–M |
 | 6 | NATS carries concurrent chat/events, generated code produces controlled artifacts, then prebuilt images expand offline tooling | 5; 6B builds on 6A; 6C builds on 6B | M per increment |
 | 7A | A request becomes a tool-aware plan that the agent executes through a verified outcome | 4, 6A, 6B; 6C for the expanded execution profiles | M per increment |
-| 7B | A saved, typed workflow can be run repeatedly | 4, 6, 7A | M per increment |
+| 7B | A saved, typed workflow can be run repeatedly — paused pending the 7A follow-up | 4, 6, 7A including accepted Planning V2 improvements | M per increment |
 | 8 | Workflows wait for input or approval across restarts | 7B | S–M |
 | 9 | Conversation becomes a reviewed, reusable workflow | 5, 7B, 8 | M |
 | 10 | One approved change, then scoped temporary maintenance authority | 5, 8, 9; 10B builds on 10A | M per increment |
@@ -411,11 +413,31 @@ Start with one credential-free Python standard-library profile and a fixed analy
 
 **Not yet:** Saved reusable workflows (7B), freeform-to-typed workflow authoring (9), unrestricted replanning, unbounded autonomy, parallel/subagent orchestration (15), portable skill/package discovery (11), general durable approval nodes (8), cloud mutation authority (10), networked/credentialed generated code or connected Terraform (16–17). A dynamically expanding conversation-wide LangGraph is a separate future proposal, not required for 7A: fixed nodes with durable plan/attempt/evidence/decision tracking suffice. These exclusions concern broader graph features, not a ban on implementing the agent loop or permission to mutate reviewed saved workflows.
 
-**Implementation-plan review:** Review revised Tasks 8–17 in the [plan](./superpowers/plans/2026-11-08-phase7a-agentic-planning-and-execution.md), including re-approval fallback, diagnosis and explicit recovery choices, skipped-step verification, additive schema and existing transaction/outbox integration. P1–P8 remain working limits; no recovery decision expands authority, provider lifetime or budgets. The selected subagent-driven method is preserved. The revision does not authorize live calls, stack recreation or deployment and does not establish acceptance.
+**Historical v5 implementation plan:** The [Phase 7A plan](./superpowers/plans/2026-11-08-phase7a-agentic-planning-and-execution.md) retains its task-local progress, qualification evidence and recorded execution choices. Its P1–P8 limits and recovery behavior remain the historical v5 contract; no recovery decision expands authority, provider lifetime or budgets. Do not use its old Task 8 restart instruction as the starting point for Planning V2. The follow-up needs its own reviewed implementation plan and execution handoff; this roadmap authorizes no live calls, stack recreation or deployment.
+
+##### Phase 7A Follow-Up — Planning V2
+
+**Status:** [Combined specification](./superpowers/specs/2026-11-13-planning-v2-conversation-continuity-and-python-repair-design.md) and starting allowances approved by the user on 2026-11-13; [implementation plan](./superpowers/plans/2026-11-13-planning-v2-conversation-continuity-and-python-repair.md) prepared and awaiting review and execution-method choice. Implementation has not started. Phase 7B remains paused until this follow-up is implemented, verified and accepted.
+
+**Milestone:** "The agent retains the conversation across bounded executions, explains Python failures, and repairs and validates its scripts without losing the goal or prior evidence."
+
+**Build on:** The existing 7A implementation and run/queue/checkpoint, gateway, artifact and inbox foundations. Extend them with explicit migration and compatibility boundaries rather than adding another scheduler or changing saved-workflow topology.
+
+**Scope**
+
+- Persist one fixed-topology conversation graph session across completed runs, durable waits and restarts; distinguish conversation state, logical task and bounded execution episodes.
+- Preserve access to admitted messages, plans, prior results and exact associated artifacts. Conversation continuity does not imply inheriting an earlier run's execution authority.
+- Retain actionable Python exit/traceback and output-validation diagnostics for both agent and user; capture corrected source as new immutable versions.
+- Complete the execution → validation → diagnosis → repair loop with configured attempt limits and an explicit user decision at exhaustion. V2 uses renewable execution allowances (32 steps, 64 tool calls, 128 model turns and 256 generation attempts initially): pause and ask Continue/Stop at a boundary, preserve cumulative usage and grant one more base block only after authorization. Python repair-cycle extensions are separately explicit; neither grant overrides operator/provider hard caps or changes legacy uncertainty recovery. These are approved design requirements, not delivered behavior.
+- Verify the requested outcome, not merely process exit or artifact existence; preserve completed unaffected work and never silently replay uncertain execution.
+
+**Resume gate for 7B:** Demonstrate continuing conversation context after completed runs and restart, a known Python failure followed by a versioned correction and verified result, bounded failure escalation, and the applicable migration/ownership/retention regressions. Record the evidence and user acceptance before resuming 7B.
+
+**Not yet:** Compaction, dynamically growing graph topology, general saved-workflow wait nodes (8), workflow branching/parallelism/composition (15), mutable-file editing, cloud mutation or broader sandbox authority. Persistent state with fixed nodes does not introduce the deferred dynamic conversation graph.
 
 #### Phase 7B — Typed Reusable Workflow Execution
 
-**Status:** Pending. Renamed from Phase 7 on 2026-11-08; saved-workflow scope is retained, with Phase 7A's agentic task foundation preceding it.
+**Status:** Paused by user direction on 2026-11-13 until the Phase 7A Planning V2 follow-up is implemented, verified and accepted. Renamed from Phase 7 on 2026-11-08; saved-workflow scope and acceptance units remain unchanged.
 
 **Milestone:** "I can run the same saved process with different inputs and inspect each step."
 
@@ -970,4 +992,4 @@ These distinctions should remain explicit throughout implementation:
 
 NATS with JetStream is the selected internal messaging foundation from Phase 6A. Stronger isolation providers, additional external broker adapters, a public marketplace, and alternative orchestration/storage systems remain follow-on choices justified by demonstrated needs—not prerequisites for this roadmap.
 
-**Next commitment:** Record the remaining Phase 6C live dev-stack/chart evidence and user acceptance separately from its completed image implementation/local validation. Review the revised Phase 7A Tasks 8–17, then resume the selected subagent-driven execution from Task 8's committed partial foundation. For uncertain execution, diagnosis precedes the user's abort/repeat/continue choice; dynamic conversation graph growth is deferred. Phase 7B retains saved typed workflows. Preserve Phases 1–6, legacy A/B semantics, provider-owned 30-minute lifetime and scoped reuse; do not introduce OpenShip-owned lifecycle management, mutable-file scope or a qualification platform as prerequisites. The Phase 10B maintenance-authority boundary remains unchanged.
+**Next commitment:** Review the [Planning V2 implementation plan](./superpowers/plans/2026-11-13-planning-v2-conversation-continuity-and-python-repair.md) and choose its execution method; the written specification and starting allowances are approved. Keep Phase 7B paused until the continuity and Python diagnostic/repair/validation improvements are implemented, verified and accepted. Record outstanding Phase 6C/7A live qualification and acceptance separately from historical implementation/fixture evidence; this prioritization does not mark those gates complete. For uncertain execution, diagnosis still precedes the user's abort/repeat/continue choice. Compaction and dynamic graph growth remain deferred; 7B retains saved typed workflows and Phase 8 generalizes task decisions into reusable workflow nodes. Preserve Phases 1–6, legacy A/B semantics, provider-owned 30-minute lifetime and scoped reuse; do not introduce OpenShip-owned lifecycle management, mutable-file scope or a qualification platform as prerequisites. The Phase 10B maintenance-authority boundary remains unchanged.

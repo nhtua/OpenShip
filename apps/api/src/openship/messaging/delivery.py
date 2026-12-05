@@ -17,7 +17,12 @@ from sqlalchemy.orm import Session
 from ..chat.models import Conversation
 from ..runs.models import Outbox, Run, RunJob
 from ..runs.queue import Claim, ClaimDecision
-from ..runs.tasks.models import TaskDecisionRecord, TaskRecord
+from ..runs.sessions.models import ConversationSession
+from ..runs.sessions.ownership import SessionOwner
+from ..runs.tasks.continuation import reconcile_wait_to_end
+from ..runs.tasks.models import TaskDecisionRecord
+from ..runs.tasks.v6_decisions import CONSUMED_STATE, TaskDecisionError
+from ..runs.tasks.v6_state import task_for_run
 from .command import (
     InvalidCommandEnvelope,
     RunCommand,
@@ -56,10 +61,15 @@ def durable_task_wait(db: Session, run: Run, job: RunJob) -> bool:
         or job.fence != run.fence
     ):
         return False
-    task = db.query(TaskRecord).filter_by(run_id=run.id).one_or_none()
+    # A successor run owns no TaskRecord of its own: the wait it parked belongs
+    # to the task its continuation binding names, so resolve through the task
+    # lineage instead of missing the park.
+    task = task_for_run(db, run.id)
+    allowed = kinds[run.status]
     decision = (
         db.query(TaskDecisionRecord)
         .filter_by(run_id=run.id, state="open")
+        .filter(TaskDecisionRecord.kind.in_(allowed))
         .one_or_none()
     )
     return bool(
@@ -68,8 +78,88 @@ def durable_task_wait(db: Session, run: Run, job: RunJob) -> bool:
         and task.status == "waiting"
         and task.fence == run.fence
         and decision.task_id == task.id
-        and decision.kind in kinds[run.status]
     )
+
+
+def resolved_wait_reconciliation(db: Session, run: Run) -> bool:
+    """P5's hook: a parked v6 wait whose request is RESOLVED reconciles
+    through the wait-to-END door - the settled cursor lets the entry admit
+    the next input while the old work stays closed.
+
+    RESOLVED means: an OPEN schema-2 request the wall clock already passed
+    (the disposition writes the durable ``expired`` word under authority), an
+    already-expired row, or a request consumed by a stop (the maintained
+    apply door cancels the task and grants nothing). A request still OPEN
+    BEFORE its expiry resolves NOTHING here - reconciliation refuses and the
+    maintained ``task_wait_incomplete`` reconciliation keeps governing the
+    lane (Review Focus 4's refusal from the delivery side). The authority is
+    the session's own persisted live owner; the disposition charges nothing,
+    grants nothing and never reopens the origin. The caller owns the commit.
+    """
+    task = task_for_run(db, run.id)
+    if task is None or task.graph_version != 6:
+        return False
+    rows = (
+        db.query(TaskDecisionRecord)
+        .filter_by(task_id=task.id)
+        .filter(TaskDecisionRecord.schema_version == 2)
+        .all()
+    )
+    # One native conversation owns one extending run, so a recorded successor
+    # that IS this run carries no second lineage: only another run's successor
+    # composes with the session-resume reconciler here.
+    resumed = [
+        row for row in rows if row.resuming_run_id not in (None, run.id)
+    ]
+    if resumed:
+        if len(resumed) > 1:
+            raise TaskDecisionError(
+                "policy_change_before_claim",
+                "the ledger already records several successors for this task",
+            )
+        # Composition with 16C: a recorded successor's pair is reconciled by
+        # the session-resume reconciler, not through this hook.
+        return False
+    # A multi-wait task legitimately records several historical schema-2 rows
+    # (one per wait it opened). The wait this run parked is the row that run
+    # owns and that no recorded resume has carried forward yet, so resolve by
+    # the run rather than assuming a single ledger row and crashing on
+    # ``one_or_none``.
+    current = [
+        row
+        for row in rows
+        if row.run_id == run.id and row.resuming_run_id is None
+    ]
+    if len(current) > 1:
+        raise TaskDecisionError(
+            "policy_change_before_claim",
+            "this run already records several schema-2 decision rows",
+        )
+    decision = current[0] if current else None
+    if decision is None:
+        return False
+    resolved = decision.state == "expired" or (
+        decision.state == CONSUMED_STATE and task.status == "cancelled"
+    )
+    if decision.state == "open":
+        expires_at = decision.expires_at
+        if expires_at.tzinfo is None or expires_at.utcoffset() is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        resolved = expires_at < datetime.now(UTC)
+    if not resolved or decision.resuming_run_id is not None:
+        return False
+    session = db.get(ConversationSession, run.session_id)
+    if session is None:
+        return False
+    reconcile_wait_to_end(
+        db,
+        owner=SessionOwner(
+            session.id, session.epoch, session.owner_run_id, session.owner_fence
+        ),
+        task_id=task.id,
+        run_id=run.id,
+    )
+    return True
 
 
 def _unclaimed(decision: ClaimDecision) -> DeliveryDisposition | None:
@@ -214,6 +304,8 @@ def _settle_locked(
         return DeliveryDisposition("reconcile", "connector_wait_incomplete")
     if run.status in {"waiting_plan", "waiting_input", "waiting_config"}:
         if durable_task_wait(db, run, job):
+            return complete("task_wait")
+        if resolved_wait_reconciliation(db, run):
             return complete("task_wait")
         return DeliveryDisposition("reconcile", "task_wait_incomplete")
     if job.dispatch_generation > command.dispatch_generation:

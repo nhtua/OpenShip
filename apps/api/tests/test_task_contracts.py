@@ -545,8 +545,9 @@ def test_progress_binds_pending_decision_to_revision_and_counters():
             step_ids=("inspect",),
             attempts=(TaskAttempt(step_id="render", attempt=1, status="failed"),),
         )
+    assert TaskCounters(repairs_by_step={"render": 23}).repairs_by_step["render"] == 23
     with pytest.raises(ValidationError):
-        TaskCounters(repairs_by_step={"render": 3})
+        TaskCounters(repairs_by_step={"render": 24})
     with pytest.raises(ValidationError):
         TaskCounters(repairs_by_step={"UPPER": 1})
 
@@ -640,7 +641,7 @@ def test_old_execution_versions_decode_without_task_fields():
         ExecutionConfigV3,
     )
     with pytest.raises(ValueError, match="unsupported execution configuration version"):
-        decode_execution_config({"schema_version": 6, "graph_kind": "chat"})
+        decode_execution_config({"schema_version": 99, "graph_kind": "chat"})
 
 
 def test_agent_runtime_responsibilities_are_not_registered_tools():

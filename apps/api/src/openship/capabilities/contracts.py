@@ -19,6 +19,7 @@ from src.openship.artifacts.contracts import ArtifactRef
 
 if TYPE_CHECKING:
     from src.openship.runs.tasks.contracts import ExecutionConfigV5
+    from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
 
 TOOL_ID_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
 SHA256_PATTERN = r"^[0-9a-f]{64}$"
@@ -264,6 +265,31 @@ class ExecutionConfig(FrozenModel):
     settings: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
 
 
+class OperationInputPin(FrozenModel):
+    """In-memory binding identity resolved for one task-owned operation."""
+
+    binding_id: UUID
+    task_id: UUID
+    plan_id: UUID
+    plan_digest: str = Field(pattern=SHA256_PATTERN)
+    plan_revision: int = Field(ge=1)
+    step_id: str
+    session_id: UUID
+    session_epoch: int = Field(ge=1)
+    artifact: ArtifactRef
+
+    @field_validator("step_id")
+    @classmethod
+    def _valid_task_step_id(cls, value: str) -> str:
+        import re
+
+        from ..runs.tasks.contracts import STEP_ID_PATTERN
+
+        if not re.fullmatch(STEP_ID_PATTERN, value):
+            raise ValueError("invalid task step identifier")
+        return value
+
+
 class ConnectorRef(FrozenModel):
     """A pinned connector configuration and its write-only credential version."""
 
@@ -327,6 +353,7 @@ ExecutionConfigLike: TypeAlias = Union[
     ExecutionConfigV3,
     ExecutionConfigV4,
     "ExecutionConfigV5",
+    "ExecutionConfigV6",
 ]
 
 
@@ -349,6 +376,10 @@ def decode_execution_config(
         from src.openship.runs.tasks.contracts import ExecutionConfigV5
 
         return ExecutionConfigV5.model_validate_json(encoded)
+    if version == 6:
+        from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+
+        return ExecutionConfigV6.model_validate_json(encoded)
     raise ValueError("unsupported execution configuration version")
 
 
@@ -358,6 +389,10 @@ def __getattr__(name: str) -> Any:
         from src.openship.runs.tasks.contracts import ExecutionConfigV5
 
         return ExecutionConfigV5
+    if name == "ExecutionConfigV6":
+        from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+
+        return ExecutionConfigV6
     raise AttributeError(name)
 
 

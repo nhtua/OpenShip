@@ -6,6 +6,7 @@ optimistic concurrency control for all status updates.
 """
 
 import json
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,10 @@ from sqlalchemy.orm import Session
 
 from ..chat.models import Conversation
 from ..config import settings
+from ..workspace.models import Project
 from .models import Outbox, Run, RunJob
+from .sessions.eligibility import RUNTIME_GENERATION, STATE_VERSION
+from .sessions.models import ConversationSession
 
 
 class ReleaseReason(Enum):
@@ -132,15 +136,56 @@ def _claim_run_exact(
     ):
         return ClaimDecision("disposed", code="identity_mismatch")
 
-    identity = db.query(Run.conversation_id).filter(Run.id == run_id).first()
+    identity = (
+        db.query(Run.conversation_id, Run.project_id, Run.session_id, Run.graph_version)
+        .filter(Run.id == run_id)
+        .first()
+    )
     if identity is None:
         return ClaimDecision("disposed", code="run_missing")
-    conversation = (
-        db.query(Conversation)
-        .filter(Conversation.id == identity.conversation_id)
+    project = (
+        db.query(Project)
+        .filter(
+            Project.id == identity.project_id,
+            Project.archived_at.is_(None),
+        )
         .with_for_update()
         .first()
     )
+    conversation = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == identity.conversation_id,
+            Conversation.project_id == identity.project_id,
+            Conversation.archived_at.is_(None),
+        )
+        .with_for_update()
+        .first()
+    )
+    session = None
+    if identity.graph_version == 6:
+        if identity.session_id is None:
+            return ClaimDecision("disposed", code="session_missing")
+        session = (
+            db.query(ConversationSession)
+            .filter(
+                ConversationSession.id == identity.session_id,
+                ConversationSession.conversation_id == identity.conversation_id,
+                ConversationSession.project_id == identity.project_id,
+                ConversationSession.status.in_(("active", "idle")),
+            )
+            .with_for_update()
+            .populate_existing()
+            .one_or_none()
+        )
+        if session is not None and session.state_version != STATE_VERSION:
+            # A session from an older state schema is never driven by this
+            # graph: its command is released, and no row or lease moves.
+            return ClaimDecision("disposed", code="session_generation_unavailable")
+    if conversation is not None and conversation.agent_runtime != RUNTIME_GENERATION:
+        # Old conversations stay outside this runtime's execution boundary: its
+        # commands are released, never claimed, finalized or expired.
+        return ClaimDecision("disposed", code="conversation_runtime_unavailable")
     run = (
         db.query(Run)
         .filter(Run.id == run_id)
@@ -157,9 +202,11 @@ def _claim_run_exact(
     )
     if (
         conversation is None
+        or project is None
         or run is None
         or job is None
         or row.conversation_id != conversation.id
+        or (identity.graph_version == 6 and session is None)
     ):
         return ClaimDecision("disposed", code="reference_mismatch")
     if (conversation_id is not None and run.conversation_id != conversation_id) or (
@@ -234,16 +281,74 @@ def _claim_run_exact(
         return ClaimDecision(
             "defer", delay=max(1.0, (available_at - now).total_seconds())
         )
-    fence = max(run.fence, job.fence) + 1
+    if identity.graph_version == 6 and run.execution_configuration is None:
+        # An approval-recorded v6 successor is born with its execution
+        # configuration unrecorded, so the worker's claim decode would refuse
+        # it before its first stage runs. The maintained admission door is the
+        # one writer of that pin and admits only a run still reading ``queued``
+        # -- exactly here, before the flip below, because after it the door
+        # would refuse with ``successor_started``. A refusal writes nothing and
+        # leaves this claim as HEAD had it, so an inadmissible successor still
+        # settles through the worker's own pinned ``configuration_error`` and
+        # dispatches nothing.
+        # shortcut: the claim surface carries no policy code of its own for a
+        # refusal, upgraded once it grows one.
+        from .tasks.continuation import admit_task_successor
+        from .tasks.models import TaskDecisionRecord, TaskRecord
+        from .tasks.v6_decisions import TaskDecisionError
+
+        recorded = (
+            db.query(TaskDecisionRecord)
+            .filter(
+                TaskDecisionRecord.schema_version == 2,
+                TaskDecisionRecord.resuming_run_id == run_id,
+            )
+            .first()
+        )
+        if recorded is not None:
+            task = db.get(TaskRecord, recorded.task_id)
+            try:
+                admit_task_successor(
+                    db,
+                    decision_id=recorded.id,
+                    task_id=recorded.task_id,
+                    principal_id=recorded.actor_id
+                    or (task.initiator_id if task is not None else None),
+                )
+            except TaskDecisionError as refused:
+                logging.getLogger(__name__).warning(
+                    f"v6 successor claim refused by admission: run={run_id} "
+                    f"decision={recorded.id} code={refused.code}"
+                )
+    previous_run_fence = run.fence
+    previous_job_fence = job.fence
+    fence = max(previous_run_fence, previous_job_fence) + 1
     job.fence = fence
     job.owner_id = worker_id
     job.lease_until = now + timedelta(seconds=lease_seconds)
     run.fence = fence
     run.status = "running"
     db.flush()
+    claim = Claim(run_id, fence, job.lease_until, worker_id, conversation.user_id)
+    if session is not None:
+        from .sessions.admission import (
+            SessionAdmissionError,
+            acquire_session_owner,
+        )
+
+        try:
+            acquire_session_owner(db, claim=claim)
+        except SessionAdmissionError:
+            run.status = "queued"
+            run.fence = previous_run_fence
+            job.fence = previous_job_fence
+            job.owner_id = None
+            job.lease_until = None
+            db.flush()
+            return ClaimDecision("defer", code="session_busy")
     return ClaimDecision(
         "claimed",
-        claim=Claim(run_id, fence, job.lease_until, worker_id, conversation.user_id),
+        claim=claim,
     )
 
 
@@ -287,6 +392,7 @@ def claim_next(db: Session, worker_id: str, lease_seconds: int | None = None) ->
         .join(Run)
         .filter(and_(
             Run.status == "queued",
+            Run.graph_version != 6,
             or_(
                 RunJob.lease_until.is_(None),
                 RunJob.lease_until < _db_now(),
@@ -432,6 +538,34 @@ def finalize(db: Session, run_id: uuid.UUID, fence: int, result: dict, commit: b
     return row is not None
 
 
+def _release_expired_session_writer(
+    db: Session, *, run: Run, session_rows: list, fence: int
+) -> None:
+    """Idle the session an expired lease owned, before any fence moves.
+
+    The release is a strict no-op unless the session still names this run and
+    this lease fence, so a takeover or a moved fence keeps its own writer.
+    Lock order follows the canonical project -> conversation -> session -> run
+    -> job: the caller holds those already, and the maintained door re-reads
+    them inside the same transaction.
+    """
+    from ..runs.sessions.admission import SessionAdmissionError, release_session_owner
+    from ..runs.sessions.ownership import SessionOwner
+
+    owned = next((item for item in session_rows if item.owner_run_id == run.id), None)
+    if owned is None or owned.owner_fence != fence or run.session_id != owned.id:
+        return
+    try:
+        release_session_owner(
+            db,
+            owner=SessionOwner(owned.id, owned.epoch, run.id, fence),
+            disposition="idle",
+        )
+    except SessionAdmissionError:
+        # A token whose owner or fence moved under us: another writer owns it.
+        pass
+
+
 def reconcile_expired(db: Session) -> int:
     """Reconcile expired claims by dispatch state in one caller transaction.
 
@@ -439,7 +573,7 @@ def reconcile_expired(db: Session) -> int:
     ``execution_interrupted``. Undispatched commands may be claimed again.
     Provider-only chat runs retain their historical ``model_interrupted``
     behavior, while chat-v2 tool dispatches are fenced like manual tools.
-    Locks follow conversation → run → job → operation.
+    Locks follow project → conversation → session → run → job → operation.
     """
     expired_ids = (
         db.query(RunJob.run_id)
@@ -460,14 +594,25 @@ def reconcile_expired(db: Session) -> int:
     reclaimed = 0
     now = _py_now()
     for (run_id,) in expired_ids:
-        identity = db.query(Run.conversation_id).filter(Run.id == run_id).first()
+        identity = db.query(Run.conversation_id, Run.project_id).filter(Run.id == run_id).first()
         if identity is None:
             continue
+        db.query(Project).filter(Project.id == identity.project_id).with_for_update().first()
         conversation = (
             db.query(Conversation)
             .filter(Conversation.id == identity.conversation_id)
             .with_for_update()
             .first()
+        )
+        if conversation is None or conversation.agent_runtime != RUNTIME_GENERATION:
+            # An older conversation's leases are never reconciled, failed or
+            # rewritten by this runtime: its rows stay exactly as they are.
+            continue
+        session_rows = (
+            db.query(ConversationSession)
+            .filter(ConversationSession.conversation_id == conversation.id)
+            .with_for_update()
+            .all()
         )
         run = (
             db.query(Run)
@@ -497,6 +642,11 @@ def reconcile_expired(db: Session) -> int:
         has_tool_dispatch = has_uncertain_tool_dispatch(db, run.id)
         from_tool_dispatch = has_tool_dispatch or run.provider_started_at is not None
         if not from_tool_dispatch:
+            # The writer this lease held is gone: idle its session before the
+            # command is re-queued, so a successor claim re-acquires it.
+            _release_expired_session_writer(
+                db, run=run, session_rows=session_rows, fence=old_fence
+            )
             run.status = "queued"
             run.error_code = None
             run.ended_at = None
@@ -517,6 +667,11 @@ def reconcile_expired(db: Session) -> int:
             reclaimed += 1
             continue
 
+        # The writer this expired lease held never comes back: idle its session
+        # before the terminal fence bump, so no stale owner stays on a failed run.
+        _release_expired_session_writer(
+            db, run=run, session_rows=session_rows, fence=old_fence
+        )
         error_code = "execution_interrupted" if has_tool_dispatch or run.kind == "tool" else "model_interrupted"
         if has_tool_dispatch or run.kind == "tool":
             mark_expired_tool_interrupted(
@@ -700,7 +855,7 @@ def begin_execution_window(
         or job is None
         or not (
             run.kind == "tool"
-            or (run.kind == "chat" and run.graph_version in (2, 3, 4, 5))
+            or (run.kind == "chat" and run.graph_version in (2, 3, 4, 5, 6))
         )
         or run.status != "running"
         or run.fence != claim.fence

@@ -72,6 +72,40 @@ const stepSummary = computed(() => {
   return names.length ? names.join(', ') : 'Python step'
 })
 
+// Task 17A's report lane on the wire (`ToolOperationSummary.python_report`,
+// set by execution/reads.py:194). A FAILED report is EVIDENCE, never a
+// deliverable (17B-D6/P2): its status and error words explain, its links stay
+// display TEXT, and no download affordance reaches them while `verified` is
+// false. Only a verified report's links get the normal artifact affordance;
+// the legacy output/download gate above stays exactly as it is today.
+const report = computed(() => props.operation.python_report ?? null)
+const reportLinkWords = computed(() => {
+  const lane = report.value
+  return lane ? [...lane.source_links, ...lane.report_links] : [] as string[]
+})
+const reportDownloadLinks = computed(() => {
+  const lane = report.value
+  return lane && lane.verified ? lane.report_links : [] as string[]
+})
+// 19D (P15 parity): the maintained lane is PythonReportSummaryV2
+// (execution/projections.py:230), which carries the exit WORD and its
+// completion CERTAINTY together — the projection's own validator refuses
+// them disagreeing. The card renders ONLY what the envelope observed: a lane
+// whose bytes never decoded an exit states NO exit word at all (never an
+// invented `exit 0`), and the schema-1 shape carries neither field.
+const exitWord = computed(() => {
+  const lane = report.value
+  if (!lane || lane.schema_version !== 2 || lane.exit_code === undefined || lane.exit_code === null) return null
+  return `exit ${lane.exit_code}`
+})
+const completionWord = computed(() => {
+  const lane = report.value
+  if (!lane || lane.schema_version !== 2 || lane.completion_observed === undefined) return null
+  return lane.completion_observed
+    ? 'completion observed'
+    : 'completion not observed'
+})
+
 const previewUrls = ref<Map<string, string>>(new Map())
 let previewGeneration = 0
 
@@ -200,6 +234,31 @@ onBeforeUnmount(revokePreviewUrls)
     >
       {{ stdoutText }}
     </pre>
+
+    <!-- The report lane's words are display text only — a hostile durable
+         literal survives as words and stays words (zero markup, zero
+         affordance while unverified). -->
+    <div v-if="report" data-testid="python-report-lane" class="mt-3 rounded-md bg-muted/30 px-2 py-1 text-xs">
+      <p data-testid="python-report-status">{{ report.status }}</p>
+      <p v-if="report.error_code" data-testid="python-report-error" role="note">{{ report.error_code }}</p>
+      <p v-if="completionWord" data-testid="python-report-certainty" class="text-muted-foreground">{{ completionWord }}</p>
+      <p v-if="exitWord" data-testid="python-report-exit">{{ exitWord }}</p>
+      <ul v-if="reportLinkWords.length" data-testid="python-report-links" class="ml-3 p-0 list-none">
+        <li v-for="link in reportLinkWords" :key="link" data-testid="python-report-link">{{ link }}</li>
+      </ul>
+      <Button
+        v-for="link in reportDownloadLinks"
+        :key="link"
+        type="button"
+        size="sm"
+        variant="outline"
+        class="mt-2 h-7 shrink-0 px-2 text-xs"
+        :aria-label="`Download ${link}`"
+        @click="emit('download', link, link)"
+      >
+        Download report {{ link }}
+      </Button>
+    </div>
 
     <div v-if="previewArtifacts.length" class="flex flex-wrap gap-2 px-3 py-2">
       <template v-for="artifact in previewArtifacts" :key="artifact.id">

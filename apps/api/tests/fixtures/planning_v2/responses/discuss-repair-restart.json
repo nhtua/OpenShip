@@ -1,0 +1,83 @@
+[
+  {
+    "expects": {
+      "contains": [
+        "Review the plan"
+      ]
+    },
+    "answer": {
+      "text": "confirm"
+    }
+  },
+  {
+    "expects": {
+      "tool_choice": "auto",
+      "tools_include": [
+        "workspace_read_file"
+      ]
+    },
+    "answer": {
+      "tool_call": {
+        "id": "call-read-1",
+        "name": "workspace_read_file",
+        "arguments": {
+          "artifact_id": "00000000-0000-0000-0000-000000000000",
+          "max_bytes": 4096
+        }
+      }
+    }
+  },
+  {
+    "expects": {
+      "tool_choice": "auto",
+      "tools_include": [
+        "python_execute"
+      ]
+    },
+    "answer": {
+      "tool_call": {
+        "id": "call-analyze-1",
+        "name": "python_execute",
+        "arguments": {
+          "source": "import csv\nvalues = {'count': 1}\nprint(values['temperature'])\n",
+          "input_ids": {},
+          "parameters": {},
+          "output_media": {}
+        }
+      }
+    }
+  },
+  {
+    "expects": {
+      "tool_choice": "auto",
+      "tools_include": [
+        "python_execute"
+      ]
+    },
+    "answer": {
+      "tool_call": {
+        "id": "call-analyze-2",
+        "name": "python_execute",
+        "arguments": {
+          "source": "import csv, json, os\nrows = list(csv.DictReader(open(os.environ['OPENSHIP_INPUT_DIR'] + '/observations.csv')))\nmean = sum(float(r['temperature']) for r in rows) / len(rows)\njson.dump({'mean': mean}, open(os.environ['OPENSHIP_OUTPUT_DIR'] + '/averages.json', 'w'))\nopen(os.environ['OPENSHIP_OUTPUT_DIR'] + '/chart.png', 'wb').write(bytes(range(64)))\n",
+          "input_ids": {},
+          "parameters": {},
+          "output_media": {
+            "averages.json": "application/json",
+            "chart.png": "image/png"
+          }
+        }
+      }
+    }
+  },
+  {
+    "expects": {
+      "contains": [
+        "Committed tool results"
+      ]
+    },
+    "answer": {
+      "text": "chart prepared: the observations are charted and the averages are reported."
+    }
+  }
+]

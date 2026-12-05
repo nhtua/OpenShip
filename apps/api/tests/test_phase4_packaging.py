@@ -97,16 +97,22 @@ def test_openship_application_images_run_as_uid_1000():
         "FROM runtime AS production", 1
     )[0]
     production = api_dockerfile.split("FROM runtime AS production", 1)[1]
-    assert "ENV HOME=/home/openship" not in runtime
+    # The runtime identity is created while /app is still empty and the uv layers
+    # run as that UID, so the tree is owned at creation rather than walked and
+    # re-owned afterwards: HOME is declared once in the shared runtime stage,
+    # before the first uv run that needs it, and no stage copies /app a second
+    # time to chown it recursively.
+    assert runtime.index("useradd --uid 1000 --gid 1000") < runtime.index(
+        "COPY pyproject.toml"
+    )
+    assert "chown -R 1000:1000 /app" not in api_dockerfile
+    assert "COPY --chown=1000:1000 src/ src/" in api_dockerfile
+    assert runtime.index("ENV HOME=/home/openship") < runtime.index(
+        "RUN uv sync --frozen --no-dev"
+    )
     assert re.findall(r"(?m)^USER (.+)$", development)[-1] == "1000:1000"
-    assert development.index("USER 1000:1000") > development.index(
+    assert development.index("USER 1000:1000") < development.index(
         "RUN uv sync --frozen --all-groups"
-    )
-    assert development.index("ENV HOME=/home/openship") > development.index(
-        "RUN uv sync --frozen --all-groups"
-    )
-    assert production.index("ENV HOME=/home/openship") < production.index(
-        "USER 1000:1000"
     )
     assert re.findall(r"(?m)^USER (.+)$", production)[-1] == "1000:1000"
 

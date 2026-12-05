@@ -751,6 +751,155 @@ def _run_alembic(ini: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def _seed_legacy_allowance_043(engine, *, active=False, reservation=False):
+    with engine.begin() as connection:
+        connection.execute(
+            text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+        )
+        connection.execute(text("INSERT INTO alembic_version VALUES ('planning043')"))
+        connection.execute(text("CREATE TABLE runs (id TEXT PRIMARY KEY)"))
+        connection.execute(
+            text(
+                "CREATE TABLE task_allowances ("
+                "task_id TEXT PRIMARY KEY, base_json TEXT NOT NULL, "
+                "consumed_json TEXT NOT NULL, reserved_json TEXT NOT NULL, "
+                "usage_json TEXT NOT NULL, revision INTEGER NOT NULL, count INTEGER NOT NULL, "
+                "active_started_at TEXT, active_deadline_at TEXT, active_ms INTEGER NOT NULL)"
+            )
+        )
+        connection.execute(
+            text(
+                "CREATE TABLE task_work_reservations ("
+                "id TEXT PRIMARY KEY, task_id TEXT NOT NULL, reservation_key TEXT NOT NULL, "
+                "charge_json TEXT NOT NULL, created_at TEXT NOT NULL, "
+                "CONSTRAINT uq_task_work_reservation_key UNIQUE(task_id, reservation_key))"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO task_allowances VALUES "
+                "('task-1', '{}', :consumed, '{}', '{}', 1, 1, "
+                ":started, :deadline, 37)"
+            ),
+            {
+                "consumed": '{"tool_calls":2}',
+                "started": "2026-01-01T00:00:00" if active else None,
+                "deadline": "2026-01-01T01:00:00" if active else None,
+            },
+        )
+        if reservation:
+            connection.execute(
+                text(
+                    "INSERT INTO task_work_reservations "
+                    "VALUES ('reservation-1', 'task-1', 'key-1', '{}', '2026-01-01')"
+                )
+            )
+
+
+def test_planning044_upgrades_populated_legacy_allowance_without_data_loss(tmp_path):
+    db_path = tmp_path / "legacy-allowance-043.db"
+    ini = _alembic_ini(tmp_path, db_path)
+    engine = create_engine(f"sqlite:///{db_path}")
+    _seed_legacy_allowance_043(engine)
+
+    result = _run_alembic(ini, "upgrade", "planning044")
+    assert result.returncode == 0, result.stderr
+    with engine.connect() as connection:
+        row = connection.execute(
+            text(
+                "SELECT active_ms, consumed_json, active_run_id, active_fence "
+                "FROM task_allowances WHERE task_id='task-1'"
+            )
+        ).one()
+        assert row.active_ms == 37
+        assert row.consumed_json == '{"tool_calls":2}'
+        assert row.active_run_id is None and row.active_fence is None
+        assert "run_id" in {
+            item["name"]
+            for item in inspect(engine).get_columns("task_work_reservations")
+        }
+        assert (
+            connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            == "planning044"
+        )
+    engine.dispose()
+
+
+def test_planning044_downgrade_restores_legacy_shape_without_losing_counters(tmp_path):
+    db_path = tmp_path / "legacy-allowance-044-downgrade.db"
+    ini = _alembic_ini(tmp_path, db_path)
+    engine = create_engine(f"sqlite:///{db_path}")
+    _seed_legacy_allowance_043(engine)
+    assert _run_alembic(ini, "upgrade", "planning044").returncode == 0
+
+    downgraded = _run_alembic(ini, "downgrade", "planning043")
+    assert downgraded.returncode == 0, downgraded.stderr
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT active_ms, consumed_json FROM task_allowances")
+        ).one()
+        assert row.active_ms == 37
+        assert row.consumed_json == '{"tool_calls":2}'
+        assert "active_run_id" not in {
+            item["name"] for item in inspect(engine).get_columns("task_allowances")
+        }
+        assert "active_fence" not in {
+            item["name"] for item in inspect(engine).get_columns("task_allowances")
+        }
+        assert "run_id" not in {
+            item["name"]
+            for item in inspect(engine).get_columns("task_work_reservations")
+        }
+        assert (
+            connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            == "planning043"
+        )
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("active", "reservation", "message"),
+    [
+        (True, False, "open active intervals with unknown run/fence provenance"),
+        (False, True, "reservations with unknown run provenance"),
+    ],
+)
+def test_planning044_refuses_unknown_legacy_provenance_without_mutation(
+    tmp_path, active, reservation, message
+):
+    db_path = tmp_path / f"legacy-refusal-{active}-{reservation}.db"
+    ini = _alembic_ini(tmp_path, db_path)
+    engine = create_engine(f"sqlite:///{db_path}")
+    _seed_legacy_allowance_043(engine, active=active, reservation=reservation)
+
+    result = _run_alembic(ini, "upgrade", "planning044")
+    assert result.returncode != 0
+    assert message in result.stderr
+    with engine.connect() as connection:
+        allowance = connection.execute(
+            text("SELECT active_ms, active_started_at FROM task_allowances")
+        ).one()
+        assert allowance.active_ms == 37
+        assert (allowance.active_started_at is not None) is active
+        assert "active_run_id" not in {
+            item["name"] for item in inspect(engine).get_columns("task_allowances")
+        }
+        assert connection.execute(
+            text("SELECT COUNT(*) FROM task_work_reservations")
+        ).scalar_one() == int(reservation)
+        assert (
+            connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            == "planning043"
+        )
+    engine.dispose()
+
+
 def _seed_legacy_run(engine) -> str:
     with engine.begin() as connection:
         user_id = "10000000-0000-0000-0000-000000000001"
@@ -978,7 +1127,7 @@ def test_guard_matrix_detects_missing_guard_in_isolated_copy(
 def test_recovery_downgrade_rejects_persisted_progress(tmp_path, column, value):
     db_path = tmp_path / "guard.db"
     ini = _alembic_ini(tmp_path, db_path)
-    assert _run_alembic(ini, "upgrade", "head").returncode == 0
+    assert _run_alembic(ini, "upgrade", "planning043").returncode == 0
     engine = create_engine(f"sqlite:///{db_path}")
     run_id = _seed_legacy_run(engine)
     with engine.begin() as connection:
@@ -1031,7 +1180,9 @@ def test_upgrade_keeps_old_history_without_fabricating_tasks(tmp_path):
         revision = connection.execute(
             text("SELECT version_num FROM alembic_version")
         ).scalar_one()
-        assert revision == "inbox038"
+        # The leg upgrades to the installed head, which this runtime's
+        # single-run migration moved to planning049.
+        assert revision == "planning049"
 
         # The nonterminal waiting statuses fit the existing 20-character column.
         for status in ("waiting_plan", "waiting_input", "waiting_config"):
@@ -1053,7 +1204,7 @@ def test_upgrade_keeps_old_history_without_fabricating_tasks(tmp_path):
 def test_downgrade_refuses_v5_rows(tmp_path):
     db_path = tmp_path / "phase7a-downgrade.db"
     ini = _alembic_ini(tmp_path, db_path)
-    assert _run_alembic(ini, "upgrade", "head").returncode == 0
+    assert _run_alembic(ini, "upgrade", "planning043").returncode == 0
     engine = create_engine(f"sqlite:///{db_path}")
     with engine.begin() as connection:
         user_id = "10000000-0000-0000-0000-000000000002"
@@ -1098,7 +1249,7 @@ def test_downgrade_refuses_v5_rows(tmp_path):
 def test_downgrade_cleans_up_when_no_v5_rows_exist(tmp_path):
     db_path = tmp_path / "phase7a-empty-downgrade.db"
     ini = _alembic_ini(tmp_path, db_path)
-    assert _run_alembic(ini, "upgrade", "head").returncode == 0
+    assert _run_alembic(ini, "upgrade", "planning043").returncode == 0
     downgraded = _run_alembic(ini, "downgrade", "phase6b030")
     assert downgraded.returncode == 0, downgraded.stderr
     engine = create_engine(f"sqlite:///{db_path}")
@@ -1108,4 +1259,169 @@ def test_downgrade_cleans_up_when_no_v5_rows_exist(tmp_path):
             text("SELECT version_num FROM alembic_version")
         ).scalar_one()
         assert revision == "phase6b030"
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "table,fragment",
+    [
+        ("conversation_sessions", "conversation-session"),
+        ("session_checkpoint_receipts", "checkpoint-receipt"),
+        ("session_entries", "session-entry"),
+        ("session_stage_records", "stage-record"),
+    ],
+)
+def test_planning039_downgrade_refuses_owned_session_rows_without_mutation(
+    tmp_path, table, fragment
+):
+    db_path = tmp_path / f"session-guard-039-{table}.db"
+    ini = _alembic_ini(tmp_path, db_path)
+    assert _run_alembic(ini, "upgrade", "planning039").returncode == 0
+    engine = create_engine(f"sqlite:///{db_path}")
+    session_id = "60000000-0000-0000-0000-000000000001"
+    if table == "conversation_sessions":
+        statement = (
+            "INSERT INTO conversation_sessions (id, conversation_id, project_id, "
+            "epoch, graph_version, state_version, input_frontier, status) "
+            "VALUES (:session, '20000000-0000-0000-0000-000000000001', "
+            "'30000000-0000-0000-0000-000000000001', 1, 6, 1, 0, 'active')"
+        )
+    elif table == "session_checkpoint_receipts":
+        statement = (
+            "INSERT INTO session_checkpoint_receipts "
+            "(id, session_id, parent_checkpoint_id, checkpoint_id, write_digest, "
+            "checkpoint_digest, accepted_at) "
+            "VALUES ('71000000-0000-0000-0000-000000000001', :session, NULL, "
+            "'checkpoint-1', 'write-digest', 'checkpoint-digest', "
+            "'2026-01-01T00:00:00')"
+        )
+    elif table == "session_entries":
+        statement = (
+            "INSERT INTO session_entries (id, session_id, stable_id, sequence, "
+            "provenance) VALUES (:session, :session, 'stable-1', 0, 'seed')"
+        )
+    else:
+        statement = (
+            "INSERT INTO session_stage_records (id, session_id, stage_key, digest) "
+            "VALUES (:session, :session, 'stage-1', 'd1')"
+        )
+    with engine.begin() as connection:
+        connection.execute(text(statement), {"session": session_id})
+
+    result = _run_alembic(ini, "downgrade", "inbox038")
+    assert result.returncode != 0
+    assert "refusing to downgrade" in result.stderr.lower()
+    assert fragment in result.stderr.lower()
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                text(f"SELECT COUNT(*) FROM {table}")
+            ).scalar_one()
+            == 1
+        )
+        assert (
+            connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            == "planning039"
+        )
+    engine.dispose()
+
+
+def test_planning039_downgrade_drops_empty_session_tables(tmp_path):
+    db_path = tmp_path / "session-clean-039.db"
+    ini = _alembic_ini(tmp_path, db_path)
+    assert _run_alembic(ini, "upgrade", "planning039").returncode == 0
+    downgraded = _run_alembic(ini, "downgrade", "inbox038")
+    assert downgraded.returncode == 0, downgraded.stderr
+    engine = create_engine(f"sqlite:///{db_path}")
+    assert (
+        {
+            "conversation_sessions",
+            "session_checkpoint_receipts",
+            "session_entries",
+            "session_stage_records",
+        }
+        .isdisjoint(set(inspect(engine).get_table_names()))
+    )
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            == "inbox038"
+        )
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "table,fragment",
+    [
+        ("task_allowances", "task allowance"),
+        ("task_work_reservations", "work-reservation"),
+    ],
+)
+def test_planning043_downgrade_refuses_owned_allowance_rows_without_mutation(
+    tmp_path, table, fragment
+):
+    db_path = tmp_path / f"allowance-guard-043-{table}.db"
+    ini = _alembic_ini(tmp_path, db_path)
+    assert _run_alembic(ini, "upgrade", "planning043").returncode == 0
+    engine = create_engine(f"sqlite:///{db_path}")
+    task_id = "50000000-0000-0000-0000-000000000001"
+    if table == "task_allowances":
+        statement = (
+            "INSERT INTO task_allowances (task_id, base_json, consumed_json, "
+            "reserved_json, usage_json, revision, count, active_ms) "
+            "VALUES (:task, '{}', '{}', '{}', '{}', 1, 1, 0)"
+        )
+    else:
+        statement = (
+            "INSERT INTO task_work_reservations (id, task_id, run_id, "
+            "reservation_key, charge_json, created_at) "
+            "VALUES ('70000000-0000-0000-0000-000000000001', :task, "
+            "'40000000-0000-0000-0000-000000000001', 'key-1', '{}', "
+            "'2026-01-01T00:00:00')"
+        )
+    with engine.begin() as connection:
+        connection.execute(text(statement), {"task": task_id})
+
+    result = _run_alembic(ini, "downgrade", "planning042")
+    assert result.returncode != 0
+    assert "refusing to downgrade" in result.stderr.lower()
+    assert fragment in result.stderr.lower()
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                text(f"SELECT COUNT(*) FROM {table}")
+            ).scalar_one()
+            == 1
+        )
+        assert (
+            connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            == "planning043"
+        )
+    engine.dispose()
+
+
+def test_planning043_downgrade_drops_empty_allowance_tables(tmp_path):
+    db_path = tmp_path / "allowance-clean-043.db"
+    ini = _alembic_ini(tmp_path, db_path)
+    assert _run_alembic(ini, "upgrade", "planning043").returncode == 0
+    downgraded = _run_alembic(ini, "downgrade", "planning042")
+    assert downgraded.returncode == 0, downgraded.stderr
+    engine = create_engine(f"sqlite:///{db_path}")
+    assert {
+        "task_allowances",
+        "task_work_reservations",
+    }.isdisjoint(set(inspect(engine).get_table_names()))
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            == "planning042"
+        )
     engine.dispose()

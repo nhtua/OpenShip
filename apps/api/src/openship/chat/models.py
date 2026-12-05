@@ -9,7 +9,6 @@ from sqlalchemy import (
     String,
     Text,
     func,
-    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 
@@ -34,6 +33,12 @@ class Conversation(Base):
         nullable=False,
     )
     title = Column(String(255), default="New Conversation")
+    #: Server-assigned runtime generation marker. NULL means "old conversation":
+    # never backfilled by the migration and never accepted from a client, so an
+    # existing row keeps its own value. The creation door writes exactly the
+    # generation in ``runs/sessions/eligibility.py``; no client schema carries
+    # this field, so an update can never set it.
+    agent_runtime = Column(String(32), nullable=True, default="v6-native-1")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now())
     archived_at = Column(DateTime(timezone=True), nullable=True)
@@ -61,12 +66,7 @@ class Message(Base):
     role = Column(String(20), nullable=False)
     message_kind = Column(String(24), nullable=False, server_default="primary")
     content = Column(Text, nullable=False)
+    #: A native v6 conversation re-queues one ``run_id`` across turns, so several
+    #: primary messages legitimately share it; planning049 drops the per-run
+    #: UNIQUE for the conversation's own run identity.
     created_at = Column(DateTime(timezone=True), server_default=func.now())
-
-    __table_args__ = (
-        Index(
-            "ix_messages_run_id_role", "run_id", "role", unique=True,
-            sqlite_where=text("run_id IS NOT NULL AND message_kind = 'primary'"),
-            postgresql_where=text("run_id IS NOT NULL AND message_kind = 'primary'"),
-        ),
-    )

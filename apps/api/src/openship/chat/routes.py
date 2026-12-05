@@ -11,6 +11,7 @@ from ..auth.routes import require_jwt
 from ..chat.lifecycle import (
     ConversationLifecycleError,
     archive_conversation,
+    delete_conversation,
     get_owned_conversation_scope,
     list_owned_conversations,
     restore_conversation,
@@ -18,6 +19,7 @@ from ..chat.lifecycle import (
 from ..chat.models import Conversation, Message
 from ..chat.schemas import ConversationResponse, conversation_response
 from ..database.session import get_db
+from ..runs.sessions.eligibility import RUNTIME_GENERATION
 from ..workspace.lifecycle import ArchiveStateError, archive_http_error
 from ..workspace.projects import ProjectLifecycleError, select_project_for_conversation
 
@@ -81,6 +83,9 @@ async def create_conversation(
         user_id=user.id,
         project_id=project.id,
         title=req.title,
+        # The creation door assigns this runtime's generation. Clients carry no
+        # such field, so an existing (older) conversation is never relabeled.
+        agent_runtime=RUNTIME_GENERATION,
     )
     db.add(conv)
     db.commit()
@@ -170,6 +175,35 @@ async def restore_conversation_route(
             db.rollback()
             logger.exception("inbox promotion after restore failed")
         return conversation_response(conversation, project)
+    except ArchiveStateError as exc:
+        db.rollback()
+        raise archive_http_error(exc) from None
+    except ConversationLifecycleError:
+        db.rollback()
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "code": "conversation_not_found",
+                    "message": "Conversation not found",
+                }
+            },
+        ) from None
+
+
+@router.delete("/conversations/{conversation_id}", status_code=204)
+async def delete_conversation_route(
+    conversation_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_jwt),
+):
+    try:
+        delete_conversation(
+            db,
+            owner_id=user.id,
+            conversation_id=conversation_id,
+        )
+        db.commit()
     except ArchiveStateError as exc:
         db.rollback()
         raise archive_http_error(exc) from None

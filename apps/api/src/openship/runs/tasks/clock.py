@@ -17,6 +17,7 @@ unfinished interval up to its deadline instead of crediting or resetting it.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.orm import Session
@@ -33,6 +34,18 @@ from .state import TaskStateError
 _DEFAULT_DEADLINE_SECONDS = LoopLimits().deadline_seconds
 
 
+@dataclass(frozen=True, slots=True)
+class _CurrentLoopLimits:
+    max_steps: int
+    max_tool_calls: int
+    max_model_turns: int
+    max_generation_attempts: int
+    max_output_tokens_per_request: int
+    max_total_output_tokens: int
+    max_repairs_per_step: int
+    decision_expiry_hours: int
+
+
 def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
@@ -42,6 +55,7 @@ def effective_loop_limits(
     *,
     profile_limits: RunLimits | None = None,
     max_generation_attempts: int | None = None,
+    cycle_total_attempts: int | None = None,
 ) -> TaskLimits:
     """The task ceilings a v5 budget charges against, lowering only.
 
@@ -50,7 +64,57 @@ def effective_loop_limits(
     profile cap or a deployment ceiling narrows a limit; it never widens one,
     and a limit nobody declared keeps the task ceiling.
     """
-    ceilings = execution.task_limits
+    if execution.graph_version == 6:
+        episode = execution.episode_limits
+        loop = execution.loop_limits
+        if cycle_total_attempts is None:
+            from ...config import settings
+
+            cycle_total_attempts = settings.planning_v2_total_attempts_per_cycle
+        if type(cycle_total_attempts) is not int or cycle_total_attempts < 1:
+            raise ValueError("the admitted repair-cycle allowance must be positive")
+        attempts = min(episode.max_generation_attempts, loop.max_generation_attempts)
+        attempts = min(attempts, cycle_total_attempts)
+        per_request = min(
+            episode.max_output_tokens,
+            loop.max_output_tokens_per_request,
+        )
+        if max_generation_attempts is not None:
+            attempts = min(attempts, max_generation_attempts)
+        if profile_limits is not None:
+            attempts = min(attempts, profile_limits.max_attempts)
+            per_request = min(per_request, profile_limits.max_output_tokens)
+        return _CurrentLoopLimits(
+            max_steps=episode.max_plan_steps,
+            max_tool_calls=min(episode.max_tool_calls, loop.max_tool_calls),
+            max_model_turns=min(episode.max_model_turns, loop.max_model_turns),
+            max_generation_attempts=attempts,
+            max_output_tokens_per_request=per_request,
+            max_total_output_tokens=min(
+                episode.max_output_tokens, loop.max_total_output_tokens
+            ),
+            max_repairs_per_step=max(0, attempts - 1),
+            decision_expiry_hours=24,
+        )
+    return task_ceilings(
+        execution.task_limits,
+        profile_limits=profile_limits,
+        max_generation_attempts=max_generation_attempts,
+    )
+
+
+def task_ceilings(
+    ceilings: TaskLimits,
+    *,
+    profile_limits: RunLimits | None = None,
+    max_generation_attempts: int | None = None,
+) -> TaskLimits:
+    """One lowering of declared task ceilings: caps narrow, never widen.
+
+    This is the single ceiling arithmetic both runtime shapes share: the v6
+    admission door has no execution snapshot to read ceilings out of, so it
+    lowers the task ceilings it resolved itself through this same body.
+    """
     attempts = ceilings.max_generation_attempts
     per_request = ceilings.max_output_tokens_per_request
     if max_generation_attempts is not None:
@@ -174,7 +238,11 @@ def charge_interrupted_window(db: Session, claim: Claim, *, now: datetime) -> No
     with the remaining active time rather than a reset clock.
     """
     task = _task_row(db, claim.run_id)
-    if task is None or task.active_started_at is None or task.active_deadline_at is None:
+    if (
+        task is None
+        or task.active_started_at is None
+        or task.active_deadline_at is None
+    ):
         return
     _close_active_window(task, now)
     db.flush()

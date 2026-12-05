@@ -23,6 +23,8 @@ from src.openship.artifacts.service import (
 )
 from src.openship.config import settings
 from src.openship.events.service import append_event
+from src.openship.runs.checkpoints import get_checkpointer
+from src.openship.runs.sessions.restore import audit_restored_sessions
 from src.openship.workspace.maintenance import (
     plan_workspace_purge,
     purge_workspace,
@@ -224,6 +226,42 @@ def _run_database_command(action, store: LocalArtifactStore):
         engine.dispose()
 
 
+@dataclass(frozen=True)
+class VerifyRestoredAggregate:
+    """The ``verify-restored`` result: reconciliation plus the session audit.
+
+    ``report`` is the existing reconciliation payload; ``sessions`` carries
+    one JSON-safe public audit dump per audited session (no owner tokens),
+    and ``blocked_sessions`` counts the sessions the audit SUSPENDED.
+    """
+
+    report: dict
+    sessions: tuple[dict, ...]
+    blocked_sessions: int
+
+
+def verify_restored_with_audit(db: Session, store: LocalArtifactStore) -> VerifyRestoredAggregate:
+    """Task 19F: audit every durable session BEFORE reconciling the volume.
+
+    ``verify-restored`` follows a coordinated restore, so the session audit
+    runs FIRST - no artifact reconciliation can change a ``ready`` row
+    before the audit - and every inconsistent session has already been
+    suspended (``block_inconsistent_session``, committed) when the report
+    returns: the next admission door refuses it whether or not the caller
+    reads this report.
+    """
+    with get_checkpointer(settings.database_url) as checkpointer:
+        sessions = audit_restored_sessions(
+            db, artifact_store=store, checkpointer=checkpointer
+        )
+    report = verify_restored_artifacts(db, store)
+    return VerifyRestoredAggregate(
+        report=asdict(report),
+        sessions=tuple(session.model_dump(mode="json") for session in sessions),
+        blocked_sessions=sum(1 for session in sessions if not session.consistent),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Manage local OpenShip conversation artifacts")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -246,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "verify":
             result = _run_database_command(verify_artifacts, store)
         elif args.command == "verify-restored":
-            result = _run_database_command(verify_restored_artifacts, store)
+            result = _run_database_command(verify_restored_with_audit, store)
         elif args.command == "purge":
             def purge_action(db, configured):
                 plan = plan_workspace_purge(db, args.workspace_id)
@@ -270,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
             not report.get("failed", 0)
             and not report.get("unavailable", 0)
             and not report.get("workspaces_unavailable", 0)
+            and not result.get("blocked_sessions", 0)
         ) else 2
     except HTTPException as exc:
         error = (exc.detail or {}).get("error", {}) if isinstance(exc.detail, dict) else {}

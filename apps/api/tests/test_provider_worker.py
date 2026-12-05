@@ -7,6 +7,7 @@ a completed status that lands without its message.
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -55,6 +56,74 @@ from .providers.conftest import (
     make_adapter,
     sdk_chunk,
 )
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "task_input_workspace_read_required",
+        "task_input_workspace_read_ambiguous",
+        "task_input_workspace_read_changed",
+        "task_input_workspace_read_incomplete",
+        "task_input_authority_changed",
+        "task_input_session_changed",
+        "tool_input_unavailable",
+        "task_input_committed_read_unavailable",
+        "task_input_workspace_read_invalid",
+        "task_input_workspace_read_not_found",
+        "task_input_authority_unavailable",
+        "task_input_scope_mismatch",
+        "task_input_plan_changed",
+        "task_input_digest_changed",
+        "task_input_bytes_unavailable",
+        "task_input_binding_revoked",
+        "task_input_binding_missing",
+        "task_input_binding_ambiguous",
+        "task_input_binding_incomplete",
+        "task_input_unavailable",
+        "task_input_changed",
+        "task_input_step_unapproved",
+        "task_input_producer_missing",
+        "task_input_reference_changed",
+        "task_input_refusal_unclassified",
+    ],
+)
+def test_task_input_refusal_codes_are_safe_nonretryable_provider_errors(code):
+    error = ProviderError(code)
+
+    assert error.code == code
+    assert error.safe_message == SAFE_MESSAGES[code]
+    assert error.retryable is False
+    assert error.public == {"code": code, "message": SAFE_MESSAGES[code]}
+
+
+def test_gateway_task_input_messages_are_single_sourced_from_provider_vocabulary():
+    from src.openship.execution.gateway import _PRE_DISPATCH_MESSAGES
+
+    assert {
+        code: message
+        for code, message in _PRE_DISPATCH_MESSAGES.items()
+        if code.startswith("task_input_")
+    } == {
+        code: message
+        for code, message in SAFE_MESSAGES.items()
+        if code.startswith("task_input_")
+    }
+
+
+def test_task_input_copy_never_exposes_its_internal_refusal_code():
+    snake_case_identifier = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+")
+    task_input_refusal_codes = tuple(
+        code for code in SAFE_MESSAGES if code.startswith("task_input_")
+    )
+
+    for code, message in SAFE_MESSAGES.items():
+        if code.startswith("task_input_"):
+            assert snake_case_identifier.search(message) is None, code
+            assert not any(
+                refusal_code in message for refusal_code in task_input_refusal_codes
+            ), code
+
 
 # --- The installation, a queued run, and one worker job ----------------------------
 
@@ -287,6 +356,154 @@ def _assistant(session, run_id) -> list[Message]:
         Message.run_id == run_id, Message.role == "assistant"
     ).all()
 
+
+def test_v6_guarded_saver_merges_url_connection_options(monkeypatch):
+    from psycopg.conninfo import conninfo_to_dict
+    from sqlalchemy import create_engine
+
+    from src.openship.runs.sessions import checkpointer as checkpointer_module
+
+    worker = Worker.__new__(Worker)
+    worker.engine = create_engine(
+        "postgresql+psycopg://user:password@localhost/openship"
+        "?connect_timeout=3&application_name=fixture"
+    )
+    worker.checkpointer = object()
+    worker._checkpointer_injected = False
+    connection = SimpleNamespace(close=lambda: None)
+    calls = []
+
+    def connect(conninfo, *, autocommit):
+        calls.append((conninfo, autocommit))
+        return connection
+
+    class Saver:
+        def __init__(self, conn, *, owner):
+            self.conn = conn
+            self.owner = owner
+
+    monkeypatch.setattr("psycopg.connect", connect)
+    monkeypatch.setattr(checkpointer_module, "GuardedPostgresSaver", Saver)
+    session = SimpleNamespace(id=uuid.uuid4(), epoch=1)
+    claim = SimpleNamespace(run_id=uuid.uuid4(), fence=2)
+
+    with worker._v6_saver_context(session, claim) as saver:
+        assert saver.conn is connection
+
+    options = conninfo_to_dict(calls[0][0])
+    assert calls[0][1] is True
+    assert options["connect_timeout"] == "3"
+    assert options["application_name"] == "fixture"
+
+
+def test_v6_guarded_saver_connection_failure_is_safely_translated(monkeypatch):
+    from sqlalchemy import create_engine
+
+    from src.openship.providers.errors import ProviderError
+
+    worker = Worker.__new__(Worker)
+    worker.engine = create_engine(
+        "postgresql+psycopg://user:credential-marker@localhost/openship"
+    )
+    worker.checkpointer = object()
+    worker._checkpointer_injected = False
+
+    def connect(_conninfo, *, autocommit=True):
+        assert autocommit is True
+        raise OSError("failed to connect using credential-marker")
+
+    monkeypatch.setattr("psycopg.connect", connect)
+    with pytest.raises(ProviderError) as refused, worker._v6_saver_context(
+        SimpleNamespace(id=uuid.uuid4(), epoch=1),
+        SimpleNamespace(run_id=uuid.uuid4(), fence=1),
+    ):
+        pytest.fail("connection failure must prevent saver construction")
+
+    assert refused.value.code == "configuration_error"
+    assert "credential-marker" not in refused.value.safe_message
+
+
+def test_v6_guarded_saver_operation_failure_is_safely_translated(monkeypatch):
+    import psycopg
+    from sqlalchemy import create_engine
+
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.sessions import checkpointer as checkpointer_module
+
+    worker = Worker.__new__(Worker)
+    worker.engine = create_engine("postgresql+psycopg://user:password@localhost/openship")
+    worker.checkpointer = object()
+    worker._checkpointer_injected = False
+    connection = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(
+        "psycopg.connect",
+        lambda _conninfo, *, autocommit: connection if autocommit else None,
+    )
+
+    class Saver:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setattr(checkpointer_module, "GuardedPostgresSaver", Saver)
+    with pytest.raises(ProviderError) as refused, worker._v6_saver_context(
+        SimpleNamespace(id=uuid.uuid4(), epoch=1),
+        SimpleNamespace(run_id=uuid.uuid4(), fence=1),
+    ):
+        raise psycopg.OperationalError("credential-marker")
+
+    assert refused.value.code == "configuration_error"
+    assert "credential-marker" not in refused.value.safe_message
+
+
+def test_v6_worker_rejects_null_production_saver():
+    from src.openship.providers.errors import ProviderError
+
+    worker = Worker.__new__(Worker)
+    worker.engine = None
+    worker.checkpointer = None
+    worker._checkpointer_injected = False
+
+    with pytest.raises(ProviderError) as refused:
+        worker._v6_saver_context(None, None)
+
+    assert refused.value.code == "configuration_error"
+
+
+def test_v6_checkpoint_disposition_distinguishes_interrupt_and_recovery():
+    interrupt = SimpleNamespace(
+        next=("wait",),
+        tasks=(SimpleNamespace(interrupts=(object(),)),),
+    )
+    recovery = SimpleNamespace(
+        next=("answer",),
+        tasks=(SimpleNamespace(interrupts=()),),
+    )
+    finished = SimpleNamespace(next=(), tasks=())
+
+    assert Worker._v6_checkpoint_disposition(interrupt) == "interrupt"
+    assert Worker._v6_checkpoint_disposition(recovery) == "recover"
+    assert Worker._v6_checkpoint_disposition(finished) == "new_input"
+
+
+def test_v6_published_entry_lookup_ignores_history_order():
+    from src.openship.providers.errors import ProviderError
+
+    old_id, answer_id = uuid.uuid4(), uuid.uuid4()
+    state = {
+        "entries": [
+            {"id": str(old_id), "message": {"role": "assistant", "content": "prior"}},
+            {"id": str(uuid.uuid4()), "message": {"role": "user", "content": "next"}},
+            {"id": str(answer_id), "message": {"role": "assistant", "content": "answer"}},
+        ],
+        "published_entry_id": str(answer_id),
+    }
+    assert Worker._v6_published_entry_id(state, "answer") == answer_id
+
+    with pytest.raises(ProviderError):
+        Worker._v6_published_entry_id({"entries": state["entries"]}, "answer")
+
+    single = {"entries": [state["entries"][-1]]}
+    assert Worker._v6_published_entry_id(single, "answer") == answer_id
 
 def test_title_marker_in_answer_prose_is_not_treated_as_generated_title():
     """Only a title marker on its own line can change conversation metadata."""

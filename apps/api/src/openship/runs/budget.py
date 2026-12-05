@@ -54,6 +54,14 @@ class RunBudget:
                 profile_limits=self._limits,
                 max_generation_attempts=settings.agentic_max_generation_attempts,
             )
+        if self._execution.graph_version == 6:
+            # The per-cycle repair allowance is the task ledger's; this budget
+            # spans the whole run, bounded by the episode's own attempts.
+            return effective_loop_limits(
+                self._execution,
+                profile_limits=self._limits,
+                cycle_total_attempts=self._execution.episode_limits.max_generation_attempts,
+            )
         return self._execution.loop_limits
 
     def reserve_generation(
@@ -78,7 +86,12 @@ class RunBudget:
             self._limits.max_attempts,
             loop.max_generation_attempts,
         )
-        if model_turn_ordinal < 0 or model_turn_ordinal >= loop.max_model_turns:
+        if model_turn_ordinal < 0:
+            raise ProviderError("budget_exceeded")
+        if (
+            self._execution.graph_version != 6
+            and model_turn_ordinal >= loop.max_model_turns
+        ):
             raise ProviderError("budget_exceeded")
         if requested_output_tokens < 1 or requested_output_tokens > output_limit:
             raise ProviderError(
@@ -107,7 +120,7 @@ class RunBudget:
             run = require_live_claim(db, self._claim, lock=True)
             if (
                 run.kind != "chat"
-                or run.graph_version not in (2, 3, 4, 5)
+                or run.graph_version not in (2, 3, 4, 5, 6)
                 or self._execution.graph_kind != "chat"
                 or self._execution.graph_version != run.graph_version
             ):
@@ -124,12 +137,29 @@ class RunBudget:
             if _utc(run.execution_deadline_at) <= now:
                 raise ProviderError("budget_exceeded")
 
-            attempts = (
-                db.query(ProviderAttempt)
-                .filter(ProviderAttempt.run_id == run.id)
-                .all()
+            attempts_query = db.query(ProviderAttempt).filter(
+                ProviderAttempt.run_id == run.id
             )
+            if run.graph_version == 6:
+                # One native run extends across turns: a turn's ceilings charge
+                # the attempts its own claim fence recorded, never the run's
+                # whole lifetime (the ordinals stay monotonic on the run).
+                attempts_query = attempts_query.filter(
+                    ProviderAttempt.fence == self._claim.fence
+                )
+            attempts = attempts_query.all()
             if len(attempts) >= attempt_limit:
+                raise ProviderError("budget_exceeded")
+            if run.graph_version == 6 and (
+                len(
+                    {
+                        row.model_turn_ordinal
+                        for row in attempts
+                        if row.model_turn_ordinal is not None
+                    }
+                )
+                >= loop.max_model_turns
+            ):
                 raise ProviderError("budget_exceeded")
             output_reserved = sum(
                 row.reserved_output_tokens
@@ -196,7 +226,9 @@ class RunBudget:
             # A tool result needs another model request to become an answer.
             # Decide from durable reservations, including earlier retries,
             # before sending this attempt to the provider.
-            tool_calls_allowed = (
+            # A v6 step dispatches its call through the gateway and needs no
+            # follow-up model turn; its next stage is admitted on its own.
+            tool_calls_allowed = run.graph_version == 6 or (
                 model_turn_ordinal < loop.max_tool_calls
                 and model_turn_ordinal + 1 < loop.max_model_turns
                 and len(attempts) + 1 < attempt_limit
@@ -221,7 +253,7 @@ class RunBudget:
             run = require_live_claim(db, self._claim, lock=True)
             if (
                 run.kind != "chat"
-                or run.graph_version not in (2, 3, 4, 5)
+                or run.graph_version not in (2, 3, 4, 5, 6)
                 or self._execution.graph_kind != "chat"
                 or self._execution.graph_version != run.graph_version
             ):

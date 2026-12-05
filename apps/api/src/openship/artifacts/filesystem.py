@@ -330,7 +330,7 @@ class LocalArtifactStore:
         self.verify()
         if expected.id != artifact_id:
             raise ArtifactStorageError("artifact ID does not match the expected reference")
-        if expected.media_type not in ("application/json", "text/plain", "image/jpeg", "image/png"):
+        if expected.media_type not in ("application/json", "text/plain", "image/jpeg", "image/png", "text/csv"):
             raise ArtifactStorageError("artifact media type is unsupported")
         # Image media is validated upstream (decode + format agreement); the
         # store verifies size and digest for binary payloads, not text shape.

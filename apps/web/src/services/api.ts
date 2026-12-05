@@ -18,6 +18,8 @@ import type {
   OperationPage,
   Run,
   Snapshot,
+  TaskDecisionCommandV2,
+  TaskDecisionResultV2,
   ToolCommandRequest,
   ToolPolicyResponse,
   TurnSubmitRequest,
@@ -180,6 +182,26 @@ export const taskDecisionApi = {
   ): Promise<{ data: { current_revision?: number; status?: string } }> =>
     api.post(`/runs/${encodeURIComponent(runId)}/task-decisions`, command),
 }
+
+// The v6 door, mirroring the maintained task-scoped route: the command names
+// its own request ids, so a retry of a lost response re-asks with the SAME
+// ones. This side never mints an identity and never rewrites the command;
+// submission order stays the caller's.
+export const taskDecisionV2Api = {
+  submit: (
+    taskId: string,
+    command: import('@/types').TaskDecisionCommandV2,
+  ): Promise<{ data: import('@/types').TaskDecisionResultV2 }> =>
+    api.post(`/tasks/${encodeURIComponent(taskId)}/decisions`, command),
+}
+
+// Thin promise over the door, for the composer: same command in, same result
+// out, request identity exactly as the caller carried it.
+export const submitTaskDecisionV2 = (
+  taskId: string,
+  command: TaskDecisionCommandV2,
+): Promise<TaskDecisionResultV2> =>
+  taskDecisionV2Api.submit(taskId, command).then((response) => response.data)
 
 // The installation's own model profiles: what may be selected, and nothing
 // secret. A browser names a profile and never an endpoint, adapter, or

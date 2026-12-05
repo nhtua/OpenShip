@@ -1,0 +1,115 @@
+[
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    50,
+    370
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: draft_plan."
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"plan\": {\"goal\": \"Download the answer JSON file\", \"summary\": \"One download step publishes the answer file and verifies its JSON shape.\", \"constraints\": [], \"steps\": [{\"id\": \"fetched\", \"title\": \"Fetch the answer file\", \"capability\": \"download_file\", \"output_aliases\": [\"answer.json\"], \"reviewed_checks\": [{\"criterion_id\": \"download-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"mean\"], \"output_alias\": \"answer.json\"}]}]}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    410,
+    120,
+    530
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "tools_include": [
+    "download_file"
+   ]
+  },
+  "answer": {
+   "tool_call": {
+    "name": "download_file",
+    "arguments": {
+     "url": "https://fixtures.test/answer.json"
+    }
+   },
+   "finish_reason": "tool_calls"
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: synthesize final verified answer"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The verified download step fetched and published answer.json."
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    160,
+    25,
+    185
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Stage: interpret the admitted conversation turn",
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "{\"assessment\": {\"classification\": \"informational\", \"explanation\": \"The turn asks about the result this conversation already produced.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    320,
+    40,
+    360
+   ]
+  }
+ },
+ {
+  "request_keyed": true,
+  "expects": {
+   "contains": [
+    "Summarize what you just produced"
+   ]
+  },
+  "answer": {
+   "parts": [
+    "The downloaded answer file is already in this conversation.\nBasis: conversational"
+   ],
+   "finish_reason": "stop",
+   "usage": [
+    120,
+    20,
+    140
+   ]
+  }
+ }
+]

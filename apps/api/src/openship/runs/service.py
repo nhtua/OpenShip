@@ -57,6 +57,8 @@ from ..providers.errors import ProviderError
 from ..providers.registry import load_profiles
 from ..resources.models import ConnectorBlocker
 from ..runs.models import ACTIVE_RUN_STATUSES, Run, RunJob
+from ..runs.sessions.eligibility import RUNTIME_GENERATION
+from ..runs.sessions.models import ConversationSession
 from ..sandboxes.profile_schema import catalog_digest
 from ..sandboxes.profiles import runtime_catalog
 from ..workspace.lifecycle import (
@@ -64,6 +66,7 @@ from ..workspace.lifecycle import (
     archive_http_error,
     assert_active_conversation,
 )
+from ..workspace.models import Project
 from .queue import fenced_update_run
 from .schemas import ResumeAnalysisRequest, ResumeChatPythonRequest
 from .tasks.contracts import ExecutionConfigV5, TaskContext, TaskLimits
@@ -506,15 +509,23 @@ def _legacy_search_ref(capability_id: str) -> CapabilityRef:
     )
 
 
-def _tool_chat_execution(
+def _chat_tool_authority(
     db: Session,
     project_id: uuid.UUID,
     model_config: RunModelConfig,
-    artifact_refs: tuple[ArtifactRef, ...],
     connector_selections: dict[str, uuid.UUID],
-    *,
-    task_context: TaskContext | None = None,
 ):
+    """Resolve the capability, connector and credential authority a chat
+    submission may hold, without pinning any execution snapshot.
+
+    Returns the authority (capabilities, connector refs, credential binding refs,
+    preferred search kind, policy revision) plus the two ceiling values an
+    episode charges against: the task ceilings this resolution declared and the
+    resolved snapshot caps lowered by the provider profile. The v6 agent door
+    builds its ``ExecutionConfigV6`` from this directly; only the manual (non-
+    agent) writer branch pins an older execution shape, and it pins it from this
+    same resolution.
+    """
     if model_config.fallbacks:
         raise HTTPException(
             status_code=422,
@@ -749,34 +760,112 @@ def _tool_chat_execution(
             )
             refs.sort(key=lambda ref: ref.id != preferred_id)
 
+    # The ceilings this episode may charge against, resolved where the authority
+    # is resolved: the door hands over the task ceilings it declared and the
+    # resolved snapshot caps, and admission lowers them once more by the profile
+    # snapshot. Nothing here pins an execution shape.
+    from .tasks.clock import task_ceilings
+
+    declared = TaskLimits()
+    base_deadline = min(
+        settings.workflow_run_timeout_seconds,
+        int(model_config.limits.run_timeout_seconds),
+    )
+    effective = task_ceilings(declared, profile_limits=model_config.limits)
+    return (
+        tuple(refs),
+        tuple(connector_refs),
+        tuple(binding_refs),
+        preferred_search_kind,
+        policy.revision,
+        declared,
+        LoopLimits(
+            deadline_seconds=base_deadline,
+            max_tool_calls=effective.max_tool_calls,
+            max_model_turns=effective.max_model_turns,
+            max_generation_attempts=effective.max_generation_attempts,
+            max_output_tokens_per_request=effective.max_output_tokens_per_request,
+            max_total_output_tokens=effective.max_total_output_tokens,
+        ),
+    )
+
+
+def _tool_chat_execution(
+    db: Session,
+    project_id: uuid.UUID,
+    model_config: RunModelConfig,
+    artifact_refs: tuple[ArtifactRef, ...],
+    connector_selections: dict[str, uuid.UUID],
+    *,
+    task_context: TaskContext | None = None,
+):
+    """Pin the manual (non-agent) chat execution snapshot.
+
+    The v6 agent door never passes through here: it resolves the same authority
+    through ``_chat_tool_authority`` and pins an ``ExecutionConfigV6``. This
+    writer branch stays for the manual chat and tool lanes only.
+    """
+    (
+        refs,
+        connector_refs,
+        binding_refs,
+        preferred_search_kind,
+        policy_revision,
+        _declared_ceilings,
+        _resolved_loop_limits,
+    ) = _chat_tool_authority(
+        db,
+        project_id,
+        model_config,
+        connector_selections,
+    )
+    search_connector_refs = [
+        item for item in connector_refs if item.kind in {"brave", "tavily"}
+    ]
     has_aws_discovery = any(
         ref.id in {"aws_read_catalog", "aws_read"} for ref in refs
     )
     if task_context is not None:
-        # v5 pins the same authority set plus the task context and the exact
-        # sandbox profile snapshot. Task-specific model/loop budgets arrive
-        # with Task 9; this admission does not invent them.
+        # Pin the effective task ceilings into the snapshot rather than leaving
+        # generic LoopLimits defaults that look stricter than task authority.
         catalog = runtime_catalog()
-        return (
-            ExecutionConfigV5(
-                allowed_capabilities=tuple(refs),
-                selected_artifacts=artifact_refs,
-                connector_refs=tuple(connector_refs),
-                credential_binding_refs=tuple(binding_refs),
-                preferred_search_kind=preferred_search_kind,
-                aws_read_catalog_digest=load_aws_read_catalog().digest,
-                loop_limits=LoopLimits(
-                    deadline_seconds=min(
-                        settings.workflow_run_timeout_seconds,
-                        int(model_config.limits.run_timeout_seconds),
-                    )
-                ),
-                task_context=task_context,
-                profile_catalog=catalog,
-                profile_catalog_digest=catalog_digest(catalog),
-            ),
-            policy.revision,
+        from .tasks.clock import effective_loop_limits
+        from .tasks.contracts import TaskLimits
+
+        base_deadline = min(
+            settings.workflow_run_timeout_seconds,
+            int(model_config.limits.run_timeout_seconds),
         )
+        execution = ExecutionConfigV5(
+            allowed_capabilities=tuple(refs),
+            selected_artifacts=artifact_refs,
+            connector_refs=tuple(connector_refs),
+            credential_binding_refs=tuple(binding_refs),
+            preferred_search_kind=preferred_search_kind,
+            aws_read_catalog_digest=load_aws_read_catalog().digest,
+            loop_limits=LoopLimits(deadline_seconds=base_deadline),
+            task_context=task_context,
+            profile_catalog=catalog,
+            profile_catalog_digest=catalog_digest(catalog),
+            task_limits=TaskLimits(),
+        )
+        effective = effective_loop_limits(
+            execution, profile_limits=model_config.limits
+        )
+        return execution.model_copy(
+            update={
+                "loop_limits": LoopLimits(
+                    deadline_seconds=base_deadline,
+                    max_tool_calls=effective.max_tool_calls,
+                    max_model_turns=effective.max_model_turns,
+                    max_generation_attempts=effective.max_generation_attempts,
+                    max_output_tokens_per_request=(
+                        effective.max_output_tokens_per_request
+                    ),
+                    max_total_output_tokens=effective.max_total_output_tokens,
+                )
+            }
+        ), policy_revision
     if has_aws_discovery:
         loop_limits = LoopLimits(
             deadline_seconds=min(
@@ -805,7 +894,7 @@ def _tool_chat_execution(
                 preferred_search_kind=preferred_search_kind,
                 aws_read_catalog_digest=load_aws_read_catalog().digest,
             ),
-            policy.revision,
+            policy_revision,
         )
 
     if search_connector_refs:
@@ -828,9 +917,9 @@ def _tool_chat_execution(
                     **execution_fields,
                     preferred_search_kind=preferred_search_kind,
                 ),
-                policy.revision,
+                policy_revision,
             )
-        return ExecutionConfigV2(**execution_fields), policy.revision
+        return ExecutionConfigV2(**execution_fields), policy_revision
 
     return (
         ExecutionConfig(
@@ -846,7 +935,7 @@ def _tool_chat_execution(
                 )
             ),
         ),
-        policy.revision,
+        policy_revision,
     )
 
 
@@ -906,6 +995,21 @@ def submit_turn(
         )
 
     conv = require_owned_conversation(db, user_id, conversation_id)
+    if conv.agent_runtime != RUNTIME_GENERATION:
+        # An older conversation is outside this runtime: the door refuses before
+        # it can write a Message, a run or a queue job, and changes nothing.
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": {
+                    "code": "conversation_runtime_unavailable",
+                    "message": (
+                        "That conversation belongs to an earlier runtime; this "
+                        "one never executes or rewrites it"
+                    ),
+                }
+            },
+        )
     if resource_binding_selections:
         raise HTTPException(
             status_code=422,
@@ -1331,6 +1435,12 @@ def submit_tool_run(
             raise _tool_command_error(
                 404, "conversation_not_found", "Conversation not found"
             )
+        if existing_conversation.agent_runtime != RUNTIME_GENERATION:
+            raise _tool_command_error(
+                409,
+                "conversation_runtime_unavailable",
+                "That conversation belongs to an earlier runtime",
+            )
         if existing.conversation_id != conversation_uuid:
             raise _tool_command_error(
                 409,
@@ -1356,6 +1466,15 @@ def submit_tool_run(
         raise _tool_command_error(
             404, "conversation_not_found", "Conversation not found"
         ) from None
+
+    if conversation.agent_runtime != RUNTIME_GENERATION:
+        # An older conversation is outside this runtime: the door refuses before
+        # it can admit a tool command, and changes nothing.
+        raise _tool_command_error(
+            409,
+            "conversation_runtime_unavailable",
+            "That conversation belongs to an earlier runtime",
+        )
 
     # Recheck after locking the conversation. On PostgreSQL this serializes
     # chat/tool admission for the same conversation across both command paths.
@@ -1393,6 +1512,23 @@ def submit_tool_run(
             409,
             "run_already_active",
             "Another run is already active on this conversation",
+        )
+
+    # A session in a durable non-writable disposition takes no manual tool run
+    # even when no run of this conversation is active any more: the parked
+    # blocked/waiting session and the archived one stay refused. A live owner
+    # still holding a run is refused by the maintained active-run door above.
+    session = (
+        db.query(ConversationSession)
+        .filter(ConversationSession.conversation_id == conversation.id)
+        .order_by(ConversationSession.epoch.desc())
+        .first()
+    )
+    if session is not None and session.status in ("blocked", "waiting", "archived"):
+        raise _tool_command_error(
+            409,
+            "session_not_writable",
+            "This conversation's session is not accepting a manual tool run",
         )
 
     from .inbox.models import ConversationInboxEntry
@@ -1802,12 +1938,13 @@ def request_cancel(db: Session, user_id: uuid.UUID, run_id: str) -> Run:
             },
         )
 
-    identity = db.query(Run.conversation_id).filter(Run.id == rid).first()
+    identity = db.query(Run.conversation_id, Run.project_id).filter(Run.id == rid).first()
     if identity is None:
         raise HTTPException(
             status_code=404,
             detail={"error": {"code": "run_not_found", "message": "Run not found"}},
         )
+    db.query(Project).filter(Project.id == identity.project_id).with_for_update().first()
     conv = (
         db.query(Conversation)
         .filter(
@@ -1825,6 +1962,12 @@ def request_cancel(db: Session, user_id: uuid.UUID, run_id: str) -> Run:
 
     # Cancellation and tool admission/publication share conversation → run →
     # job lock order. Refresh the run after waiting for the conversation lock.
+    session_rows = (
+        db.query(ConversationSession)
+        .filter(ConversationSession.conversation_id == conv.id)
+        .with_for_update()
+        .all()
+    )
     run = (
         db.query(Run)
         .filter(Run.id == rid)
@@ -1846,6 +1989,23 @@ def request_cancel(db: Session, user_id: uuid.UUID, run_id: str) -> Run:
     # sees the terminal run promptly and any late gateway publication fails
     # its live-claim check.
     prior_fence = run.fence
+    # The cancelled run was this session's writer: idle it before either fence
+    # moves, so a successor is not deferred by a stale owner token.
+    owned = next((item for item in session_rows if item.owner_run_id == run.id), None)
+    if owned is not None and owned.owner_fence == prior_fence:
+        from ..runs.sessions.admission import release_session_owner
+        from ..runs.sessions.ownership import SessionOwner
+
+        try:
+            release_session_owner(
+                db,
+                owner=SessionOwner(owned.id, owned.epoch, run.id, prior_fence),
+                disposition="idle",
+            )
+        except Exception as stale:  # noqa: BLE001 - keep release refusal details private.
+            logger.warning(
+                f"session writer release refused for cancelled run {rid}: {stale}"
+            )
     blocker = (
         db.query(ConnectorBlocker)
         .filter(ConnectorBlocker.run_id == rid, ConnectorBlocker.state == "waiting")
@@ -1864,9 +2024,10 @@ def request_cancel(db: Session, user_id: uuid.UUID, run_id: str) -> Run:
         job.owner_id = None
         job.lease_until = None
 
-    from .tasks.models import TaskDecisionRecord, TaskRecord
+    from .tasks.models import TaskDecisionRecord
+    from .tasks.v6_state import task_for_run
 
-    task = db.query(TaskRecord).filter_by(run_id=rid).with_for_update().first()
+    task = task_for_run(db, rid)
     if task is not None:
         task.status = "cancelled"
         task.fence = run.fence

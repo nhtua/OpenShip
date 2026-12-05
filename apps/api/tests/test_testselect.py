@@ -241,3 +241,94 @@ def test_a_module_imported_only_by_a_relative_import_is_not_a_full_lane() -> Non
 
     assert isinstance(plan, testselect.Selected)
     assert "apps/api/tests/test_task_graph.py" in plan.files
+
+
+# The node-package shape Task 1 will add (`runs/nodes/...` does not exist yet),
+# with the lane's own markers: credential-free guards and service-gated modules
+# that contribute no test to the credential-free lane.
+NATIVE_TREE: dict[str, str] = {
+    "src/openship/nodes/interpretation.py": "class Interpretation:\n    classification = 'task'\n",
+    "src/openship/nodes/publication.py": "def publish() -> None:\n    return None\n",
+    "tests/test_interpretation_nodes.py": (
+        "from src.openship.nodes.interpretation import Interpretation\n\n\n"
+        "def test_interpretation_carries_a_classification():\n    assert Interpretation.classification\n"
+    ),
+    "tests/test_publication_nodes.py": (
+        "from src.openship.nodes import publication\n\n\n"
+        "def test_publication_publishes():\n    assert publication.publish\n"
+    ),
+    "tests/test_mixed_marks.py": (
+        "import pytest\n\n"
+        "from src.openship.nodes.publication import publish\n\n\n"
+        "@pytest.mark.postgres\n"
+        "def test_needs_a_database():\n    assert publish\n\n\n"
+        "def test_runs_without_services():\n    assert publish\n"
+    ),
+    "tests/integration/test_publication_postgres.py": (
+        "import pytest\n\n"
+        "pytestmark = pytest.mark.postgres\n\n\n"
+        "def test_pg_publishes():\n    assert True\n"
+    ),
+    "tests/integration/test_guarded_publish_postgres.py": (
+        "import pytest\n\n"
+        "from src.openship.nodes.publication import publish\n\n"
+        "pytestmark = [pytest.mark.postgres]\n\n\n"
+        "def test_pg_guarded_publish():\n    assert publish\n"
+    ),
+}
+
+
+@pytest.fixture
+def native_root(tmp_path: Path) -> Path:
+    """A tree shaped like the node package Task 1 adds: node modules, guards, PG journeys."""
+    root = tmp_path / "apps" / "api"
+    for relative, body in NATIVE_TREE.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    return root
+
+
+def test_selection_maps_node_paths_to_their_tests(native_root: Path) -> None:
+    """Editing a `runs/nodes/...` module selects the test modules that import it.
+
+    The product package arrives in Task 1, so the fixture spells the layout: a
+    node edit keeps its credential-free guards and leaves the modules whose
+    tests all require credential lanes, because the credential-free lane runs
+    no test from them.
+    """
+    graph = testselect.build_graph(native_root)
+
+    assert testselect.tests_for_src(graph, "src.openship.nodes.interpretation", native_root) == {
+        "apps/api/tests/test_interpretation_nodes.py",
+    }
+
+    plan = select(["apps/api/src/openship/nodes/interpretation.py"], native_root)
+    assert plan.kind == "selected"
+    assert set(plan.files) == {"apps/api/tests/test_interpretation_nodes.py"}
+
+    plan = select(["apps/api/src/openship/nodes/publication.py"], native_root)
+    assert plan.kind == "selected"
+    assert set(plan.files) == {
+        "apps/api/tests/test_publication_nodes.py",
+        "apps/api/tests/test_mixed_marks.py",
+    }
+
+
+def test_a_selection_of_service_gated_tests_runs_the_guards_it_can(native_root: Path) -> None:
+    """Staging only a service-gated module runs the credential-free guards of its imports."""
+    plan = select(["apps/api/tests/integration/test_guarded_publish_postgres.py"], native_root)
+
+    assert plan.kind == "selected"
+    assert set(plan.files) == {
+        "apps/api/tests/test_publication_nodes.py",
+        "apps/api/tests/test_mixed_marks.py",
+    }
+
+
+def test_service_gated_tests_without_any_guard_force_the_full_lane(native_root: Path) -> None:
+    """Service-gated tests over sources no credential-free test imports: nothing can guard them."""
+    plan = select(["apps/api/tests/integration/test_publication_postgres.py"], native_root)
+
+    assert plan.kind == "full-lane"
+    assert "apps/api/tests/integration/test_publication_postgres.py" in plan.reason

@@ -5,6 +5,11 @@ reports what they prove. A logical call that was bound before dispatch but has
 no settled ``TaskStepAttempt`` is uncertainty, not absence, so the projection
 keeps it at the binding's ordinal and names the admitted operation only when
 one exists. Nothing here reads a checkpoint, a prompt or a provider response.
+
+The one write stays with the reads it belongs to: ``_close_interrupted_calls``
+closes an assistant call the records already proved unresolved, and it decides
+that call from the same durable progress rows ``prepare_task_recovery`` reads,
+so the graph never carries a second, drifting copy of that read.
 """
 
 from __future__ import annotations
@@ -19,8 +24,10 @@ from sqlalchemy.orm import Session
 from ...artifacts.models import Artifact
 from ...capabilities.contracts import canonical_digest
 from ...execution.models import ToolAttempt, ToolOperation
+from ...providers.contracts import ChatMessage
 from ...sandboxes.models import WorkflowSandbox
 from ..models import Run
+from ..transcript import append_transcript, read_transcript
 from .clock import attempt_ceiling_allows, effective_loop_limits
 from .contracts import (
     ExecutionConfigV5,
@@ -37,6 +44,7 @@ from .models import (
     TaskDecisionRecord,
     TaskPlanRecord,
     TaskRecord,
+    TaskRunBinding,
     TaskStepAttempt,
 )
 from .state import (
@@ -48,7 +56,10 @@ from .state import (
     _pending_decision,
     _verified_outputs,
     _verified_steps,
+    read_progress,
 )
+from .task_context import TaskExecutionContext
+from .v6_contracts import ExecutionConfigV6
 
 _UNSETTLED_STATUSES = ("admitted", "dispatching", "running", "interrupted")
 _EVIDENCE_ONLY_EXPLANATION = (
@@ -62,11 +73,24 @@ def _call_bindings(task: TaskRecord) -> tuple[TaskCallBinding, ...]:
     if not isinstance(raw, list):
         raise TaskStateError("state_corrupt", "call bindings are not a list")
     try:
-        bindings = tuple(TaskCallBinding.model_validate(item) for item in raw)
+        bindings = tuple(
+            TaskCallBinding.model_validate(
+                {
+                    **item,
+                    "run_id": UUID(item["run_id"]),
+                }
+                if isinstance(item, dict) and isinstance(item.get("run_id"), str)
+                else item
+            )
+            for item in raw
+        )
     except ValueError as exc:
         raise TaskStateError("state_corrupt", "a call binding is unreadable") from exc
-    if len({binding.logical_call_id for binding in bindings}) != len(bindings):
-        raise TaskStateError("state_corrupt", "call bindings repeat a logical call")
+    identities = {(binding.run_id, binding.logical_call_id) for binding in bindings}
+    if len(identities) != len(bindings):
+        raise TaskStateError(
+            "state_corrupt", "call bindings repeat a run-local logical call"
+        )
     return bindings
 
 
@@ -101,22 +125,40 @@ def _committed_attempts(
 
 
 def _operations_by_logical_call(
-    db: Session, run_id: UUID, logical_call_ids: set[str]
-) -> dict[str, ToolOperation]:
-    if not logical_call_ids:
+    db: Session, identities: set[tuple[UUID, str]]
+) -> dict[tuple[UUID, str], ToolOperation]:
+    if not identities:
         return {}
+    from sqlalchemy import tuple_
+
     rows = (
         db.query(ToolOperation)
         .filter(
-            ToolOperation.run_id == run_id,
-            ToolOperation.logical_call_id.in_(logical_call_ids),
+            tuple_(ToolOperation.run_id, ToolOperation.logical_call_id).in_(identities)
         )
         .all()
     )
-    return {row.logical_call_id: row for row in rows}
+    return {(row.run_id, row.logical_call_id): row for row in rows}
 
 
-def reconcile_task_projection(db: Session, *, run_id: UUID) -> TaskProgress:
+def _task_for_current_run(
+    db: Session, run_id: UUID, context: TaskExecutionContext | None
+) -> TaskRecord | None:
+    run = db.get(Run, run_id)
+    if run is not None and (run.graph_version or 1) == 6:
+        if context is None or context.run_id != run_id or context.graph_version != 6:
+            raise TaskStateError(
+                "task_context", "current v6 task membership is required for recovery"
+            )
+        from .state import _task_from_context
+
+        return _task_from_context(db, context)
+    return db.query(TaskRecord).filter(TaskRecord.run_id == run_id).one_or_none()
+
+
+def reconcile_task_projection(
+    db: Session, *, run_id: UUID, context: TaskExecutionContext | None = None
+) -> TaskProgress:
     """Read one task's truth from committed rows without writing anything.
 
     Attempts come from ``TaskStepAttempt`` rows. A call binding with no settled
@@ -125,7 +167,7 @@ def reconcile_task_projection(db: Session, *, run_id: UUID) -> TaskProgress:
     digest are reported, and otherwise both stay ``None``. No ordinal, step,
     digest or operation identity is ever derived from the plan or the model.
     """
-    task = db.query(TaskRecord).filter(TaskRecord.run_id == run_id).one_or_none()
+    task = _task_for_current_run(db, run_id, context)
     if task is None:
         raise TaskStateError(
             "task_missing", "no durable task record exists for this run"
@@ -149,23 +191,38 @@ def reconcile_task_projection(db: Session, *, run_id: UUID) -> TaskProgress:
             )
 
     committed, rows = _committed_attempts(db, task, step_ids)
-    settled_ordinals = {(row.step_id, row.ordinal) for row in rows}
+    settled_ordinals = {(row.run_id, row.step_id, row.ordinal) for row in rows}
     settled_operations = {row.operation_id for row in rows}
 
     pending = [
         binding
         for binding in bindings
-        if (binding.step_id, binding.attempt) not in settled_ordinals
+        if (
+            binding.run_id or task.run_id,
+            binding.step_id,
+            binding.attempt,
+        )
+        not in settled_ordinals
     ]
     operations = _operations_by_logical_call(
-        db, task.run_id, {binding.logical_call_id for binding in pending}
+        db,
+        {
+            (binding.run_id or task.run_id, binding.logical_call_id)
+            for binding in pending
+        },
     )
 
     uncertain: list[TaskAttempt] = []
     for binding in bindings:
-        if (binding.step_id, binding.attempt) in settled_ordinals:
+        if (
+            binding.run_id or task.run_id,
+            binding.step_id,
+            binding.attempt,
+        ) in settled_ordinals:
             continue
-        operation = operations.get(binding.logical_call_id)
+        operation = operations.get(
+            (binding.run_id or task.run_id, binding.logical_call_id)
+        )
         if operation is not None and operation.id in settled_operations:
             continue
         uncertain.append(
@@ -204,12 +261,12 @@ def reconcile_task_projection(db: Session, *, run_id: UUID) -> TaskProgress:
 
 
 def _subject(
-    db: Session, run_id: UUID
+    db: Session, run_id: UUID, context: TaskExecutionContext | None = None
 ) -> tuple[Run, TaskRecord, TaskPlanRecord, TaskPlan, tuple[TaskCallBinding, ...]]:
     run = db.query(Run).filter(Run.id == run_id).one_or_none()
     if run is None:
         raise TaskStateError("run_not_found", "the run does not exist")
-    task = db.query(TaskRecord).filter(TaskRecord.run_id == run_id).one_or_none()
+    task = _task_for_current_run(db, run_id, context)
     if task is None:
         raise TaskStateError(
             "task_missing", "no durable task record exists for this run"
@@ -274,11 +331,22 @@ class RecoveryEvidence:
         )
 
 
-def _unsettled_operations(db: Session, run: Run) -> list[ToolOperation]:
+def _unsettled_operations(
+    db: Session,
+    task: TaskRecord,
+    bindings: tuple[TaskCallBinding, ...],
+) -> list[ToolOperation]:
+    identities = {
+        (binding.run_id or task.run_id, binding.logical_call_id) for binding in bindings
+    }
+    if not identities:
+        return []
+    from sqlalchemy import tuple_
+
     return (
         db.query(ToolOperation)
         .filter(
-            ToolOperation.run_id == run.id,
+            tuple_(ToolOperation.run_id, ToolOperation.logical_call_id).in_(identities),
             ToolOperation.status.in_(_UNSETTLED_STATUSES),
         )
         .order_by(ToolOperation.id.asc())
@@ -291,16 +359,23 @@ def _unsettled_bindings(
 ) -> tuple[TaskCallBinding, ...]:
     """Bindings that still may have dispatched work, as 15A defines them."""
     rows = db.query(TaskStepAttempt).filter(TaskStepAttempt.task_id == task.id).all()
-    settled_ordinals = {(row.step_id, row.ordinal) for row in rows}
+    settled_ordinals = {(row.run_id, row.step_id, row.ordinal) for row in rows}
     settled_operations = {row.operation_id for row in rows}
     operations = _operations_by_logical_call(
-        db, task.run_id, {binding.logical_call_id for binding in bindings}
+        db,
+        {
+            (binding.run_id or task.run_id, binding.logical_call_id)
+            for binding in bindings
+        },
     )
     pending: list[TaskCallBinding] = []
     for binding in bindings:
-        if (binding.step_id, binding.attempt) in settled_ordinals:
+        binding_run_id = binding.run_id or task.run_id
+        if (binding_run_id, binding.step_id, binding.attempt) in settled_ordinals:
             continue
-        operation = operations.get(binding.logical_call_id)
+        operation = operations.get(
+            (binding.run_id or task.run_id, binding.logical_call_id)
+        )
         if operation is not None and operation.id in settled_operations:
             continue
         pending.append(binding)
@@ -312,8 +387,7 @@ def _artifact_rows(
 ) -> tuple[Artifact, ...]:
     """Scope-validate the operation and its ready output artifacts."""
     if (
-        operation.run_id != run.id
-        or operation.project_id != run.project_id
+        operation.project_id != run.project_id
         or operation.conversation_id != run.conversation_id
         or operation.principal_id != task.initiator_id
         or operation.status not in _UNSETTLED_STATUSES
@@ -398,7 +472,7 @@ def _resolve_target(
     tuple[Artifact, ...],
 ]:
     """The one unsettled operation or bound call, never a guess."""
-    operations = _unsettled_operations(db, run)
+    operations = _unsettled_operations(db, task, bindings)
     if len(operations) > 1:
         raise TaskStateError(
             "recovery_conflict",
@@ -408,10 +482,28 @@ def _resolve_target(
     plan_steps = {step.id for step in plan.steps}
     if operations:
         operation = operations[0]
+        operation_run = db.query(Run).filter(Run.id == operation.run_id).one_or_none()
+        member_run_ids = {task.run_id}
+        member_run_ids.update(
+            row.run_id
+            for row in db.query(TaskRunBinding.run_id)
+            .filter(TaskRunBinding.task_id == task.id)
+            .all()
+        )
+        if (
+            operation_run is None
+            or operation.run_id not in member_run_ids
+            or operation_run.project_id != run.project_id
+            or operation_run.conversation_id != run.conversation_id
+        ):
+            raise TaskStateError(
+                "recovery_conflict",
+                "the unsettled operation is not owned by a current task member",
+            )
         attempt = (
             db.query(TaskStepAttempt)
             .filter(
-                TaskStepAttempt.run_id == run.id,
+                TaskStepAttempt.run_id == operation.run_id,
                 TaskStepAttempt.operation_id == operation.id,
             )
             .one_or_none()
@@ -427,7 +519,8 @@ def _resolve_target(
             matches = [
                 binding
                 for binding in bindings
-                if binding.logical_call_id == operation.logical_call_id
+                if (binding.run_id or task.run_id) == operation.run_id
+                and binding.logical_call_id == operation.logical_call_id
             ]
             if len(matches) != 1:
                 raise TaskStateError(
@@ -439,7 +532,9 @@ def _resolve_target(
         same_attempt = [
             binding
             for binding in bindings
-            if binding.step_id == step_id and binding.attempt == ordinal
+            if (binding.run_id or task.run_id) == operation.run_id
+            and binding.step_id == step_id
+            and binding.attempt == ordinal
         ]
         if len(same_attempt) > 1:
             raise TaskStateError(
@@ -470,7 +565,7 @@ def _resolve_target(
                 "recovery_conflict",
                 "the affected step is not in the current plan",
             )
-        artifacts = _artifact_rows(db, run, task, operation)
+        artifacts = _artifact_rows(db, operation_run, task, operation)
         return (
             operation,
             step_id,
@@ -497,9 +592,14 @@ def _resolve_target(
     return None, binding.step_id, binding.attempt, binding, ()
 
 
-def capture_recovery_evidence(db: Session, *, run_id: UUID) -> RecoveryEvidence:
+def capture_recovery_evidence(
+    db: Session,
+    *,
+    run_id: UUID,
+    context: TaskExecutionContext | None = None,
+) -> RecoveryEvidence:
     """Capture the identities a diagnosis must still match before parking."""
-    run, task, plan_row, plan, bindings = _subject(db, run_id)
+    run, task, plan_row, plan, bindings = _subject(db, run_id, context)
     operation, step_id, ordinal, binding, artifacts = _resolve_target(
         db, run, task, plan, bindings
     )
@@ -523,7 +623,10 @@ def capture_recovery_evidence(db: Session, *, run_id: UUID) -> RecoveryEvidence:
 
 
 def confirmed_recovery_choice(
-    db: Session, *, run_id: UUID
+    db: Session,
+    *,
+    run_id: UUID,
+    context: TaskExecutionContext | None = None,
 ) -> tuple[str, str, int] | None:
     """The recovery choice this run already committed, while it still applies.
 
@@ -533,7 +636,7 @@ def confirmed_recovery_choice(
     cancelled. The read answers only while the durable rows still name the call
     that diagnosis bound, so a choice cannot drive a later, different one.
     """
-    run, task, plan_row, plan, bindings = _subject(db, run_id)
+    _run, task, plan_row, plan, bindings = _subject(db, run_id, context)
     decisions = (
         db.query(TaskDecisionRecord)
         .filter_by(run_id=run_id, kind="recovery", state="confirmed")
@@ -568,7 +671,9 @@ def confirmed_recovery_choice(
         return None
 
     attempts = (
-        db.query(TaskStepAttempt).filter_by(run_id=run_id, step_id=report.step_id).all()
+        db.query(TaskStepAttempt)
+        .filter_by(task_id=task.id, step_id=report.step_id)
+        .all()
     )
     skipped = [item for item in _json(task.skipped_steps_json, [])]
     if command.action == "repeat_step":
@@ -594,18 +699,21 @@ def confirmed_recovery_choice(
     if report.operation_id is not None:
         still_open = still_open and any(
             operation.id == report.operation_id
-            for operation in _unsettled_operations(db, run)
+            for operation in _unsettled_operations(db, task, bindings)
         )
     if not still_open:
         return None
     return command.action, report.step_id, report.attempt
 
 
-def _execution_config(run: Run) -> ExecutionConfigV5 | None:
+def _execution_config(run: Run) -> ExecutionConfigV5 | ExecutionConfigV6 | None:
     if not run.execution_configuration:
         return None
     try:
-        return ExecutionConfigV5.model_validate_json(run.execution_configuration)
+        execution_type = (
+            ExecutionConfigV6 if (run.graph_version or 1) == 6 else ExecutionConfigV5
+        )
+        return execution_type.model_validate_json(run.execution_configuration)
     except ValueError:
         return None
 
@@ -630,8 +738,9 @@ def _repeat_blockers(
     operation: ToolOperation,
     step,
     progress: TaskProgress,
-    execution: ExecutionConfigV5 | None,
+    execution: ExecutionConfigV5 | ExecutionConfigV6 | None,
     now: datetime,
+    cycle_total_attempts: int | None = None,
 ) -> list[str]:
     blockers: list[str] = []
     if operation.status != "admitted":
@@ -678,7 +787,19 @@ def _repeat_blockers(
         blockers.append("the pinned execution limits are unavailable")
         return blockers
 
-    limits = effective_loop_limits(execution)
+    if isinstance(execution, ExecutionConfigV6):
+        if cycle_total_attempts is None:
+            blockers.append("the admitted repair-cycle allowance is unavailable")
+            return blockers
+        try:
+            limits = effective_loop_limits(
+                execution, cycle_total_attempts=cycle_total_attempts
+            )
+        except ValueError:
+            blockers.append("the pinned execution limits are unavailable")
+            return blockers
+    else:
+        limits = effective_loop_limits(execution)
     if step is not None:
         if not attempt_ceiling_allows(progress, step.id, limits=limits):
             blockers.append("the step attempt ceiling is exhausted")
@@ -762,6 +883,7 @@ def prepare_task_recovery(
     assessment: TaskAssessment | None,
     now: datetime,
     snapshot: RecoveryEvidence | None = None,
+    context: TaskExecutionContext | None = None,
 ) -> TaskRecoveryReport:
     """Build one evidence-backed recovery report without writing or inferring.
 
@@ -782,7 +904,7 @@ def prepare_task_recovery(
 
     if snapshot is not None:
         try:
-            current = capture_recovery_evidence(db, run_id=run_id)
+            current = capture_recovery_evidence(db, run_id=run_id, context=context)
         except TaskStateError as error:
             if error.code == "recovery_conflict":
                 raise TaskStateError(
@@ -795,7 +917,7 @@ def prepare_task_recovery(
                 "recovery_superseded", "recovery evidence moved since the snapshot"
             )
 
-    run, task, plan_row, plan, bindings = _subject(db, run_id)
+    run, task, plan_row, plan, bindings = _subject(db, run_id, context)
     operation, step_id, ordinal, _binding, artifacts = _resolve_target(
         db, run, task, plan, bindings
     )
@@ -822,10 +944,29 @@ def prepare_task_recovery(
             )
         )
     else:
-        progress = reconcile_task_projection(db, run_id=run_id)
+        progress = reconcile_task_projection(db, run_id=run_id, context=context)
         execution = _execution_config(run)
+        cycle_total_attempts = None
+        if isinstance(execution, ExecutionConfigV6):
+            from .models import TaskRepairCycle
+
+            cycle = (
+                db.query(TaskRepairCycle)
+                .filter_by(task_id=task.id, status="active")
+                .order_by(TaskRepairCycle.ordinal.desc())
+                .first()
+            )
+            if cycle is not None and cycle.ordinal == 1 and cycle.grant_id is None:
+                cycle_total_attempts = cycle.total_attempts
         repeat_blockers = _repeat_blockers(
-            db, run, operation, step, progress, execution, now
+            db,
+            run,
+            operation,
+            step,
+            progress,
+            execution,
+            now,
+            cycle_total_attempts=cycle_total_attempts,
         )
         if repeat_blockers:
             blockers.extend(repeat_blockers)
@@ -866,3 +1007,72 @@ def prepare_task_recovery(
         eligible_actions=tuple(eligible),
         blockers=tuple(blockers),
     )
+
+
+def _close_interrupted_calls(
+    invocation, *, step_id: str, below_attempt: int
+) -> int:
+    """Close transcript calls a chosen repeat is about to supersede.
+
+    A worker that died after admitting a call leaves that call's assistant
+    turn open, and the transcript machinery refuses to continue a model
+    conversation over an unresolved call. The choice says the step runs
+    again, so the open turn is closed with what the records prove: no result
+    was committed, and nothing here states whether the call ran.
+
+    The task is read through the invocation's admitted context, which is how
+    a v6 successor run reaches its task: ``read_progress`` refuses to resolve
+    a v6 task from a bare run id, so a repeat on a v6 lane carries its
+    ``TaskExecutionContext`` and closes only the calls that same durable task
+    proves unresolved.
+    """
+    with invocation.session_factory() as db:
+        entries = read_transcript(db, invocation.claim.run_id)
+        progress = read_progress(
+            db,
+            invocation.claim.run_id,
+            context=getattr(invocation, "task_context", None),
+        )
+    settled = {(attempt.step_id, attempt.attempt) for attempt in progress.attempts}
+    owed = {
+        binding.logical_call_id
+        for binding in progress.call_bindings
+        if binding.step_id == step_id
+        and binding.attempt < below_attempt
+        and (binding.step_id, binding.attempt) not in settled
+    }
+    if not owed:
+        return 0
+    resolved = {
+        entry.message.tool_call_id
+        for entry in entries
+        if entry.message.role == "tool" and entry.message.tool_call_id
+    }
+    closed = 0
+    for entry in entries:
+        if entry.message.role != "assistant" or not entry.message.tool_calls:
+            continue
+        if not set(entry.logical_call_ids) & owed:
+            continue
+        for call in entry.message.tool_calls:
+            if call.provider_call_id in resolved:
+                continue
+            with invocation.session_factory() as db:
+                append_transcript(
+                    db,
+                    invocation.claim,
+                    entry.model_turn_ordinal,
+                    ChatMessage(
+                        role="tool",
+                        name=call.name,
+                        tool_call_id=call.provider_call_id,
+                        content=(
+                            '{"status":"interrupted","note":"The worker stopped '
+                            "before this call's result was committed; the records "
+                            'do not say whether it ran."}'
+                        ),
+                    ),
+                )
+                db.commit()
+            closed += 1
+    return closed

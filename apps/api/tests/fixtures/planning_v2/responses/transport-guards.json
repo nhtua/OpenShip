@@ -1,0 +1,10 @@
+[
+  {
+    "expects": {"contains": ["guard answer"]},
+    "answer": {"parts": ["guard answer"]}
+  },
+  {
+    "expects": {"contains": ["guard retry"]},
+    "answer": {"parts": ["guard retry"]}
+  }
+]

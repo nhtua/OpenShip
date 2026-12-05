@@ -7,6 +7,9 @@ import type {
   RunModelSummary as Model,
   UsageSummary as Usage,
   TaskCardState,
+  TaskCardStateV2,
+  TaskSummaryV2,
+  TaskDecisionResultV2,
 } from '@/types'
 
 // A card is only ever what a run read said. Nothing here is filled in for a
@@ -385,5 +388,78 @@ describe('RunCard', () => {
     expect(wrapper.text()).toContain(
       'The answer hit the limit set for this profile.',
     )
+  })
+
+  it('mounts the v6 applied-result surface for the task group its audit entry is filed under', () => {
+    // COMPLEMENTARY component-level evidence (19D fix 2 Minor): RunCard's
+    // RESULT surface with `cardV2` supplied directly. The parent-tree
+    // integration — the ChatView RunCard child call site receiving the card
+    // through the store's NAMED linkage after a real submission/read-back —
+    // is pinned in `PlanningV2Mount.test.ts` (see 'the actual ChatView tree's
+    // RunCard subtree…' test).
+    const taskId = '11111111-1111-1111-1111-111111111111'
+    const originRun = '22222222-2222-2222-2222-222222222222'
+    const successorRun = '33333333-3333-3333-3333-333333333333'
+    const summary: TaskSummaryV2 = {
+      schema_version: 2,
+      task_id: taskId,
+      origin_run_id: originRun,
+      current_run_id: successorRun,
+      plan_revision: 2,
+      disposition: 'partial',
+      step_count: 3,
+      attempt_count: 2,
+      cycle_count: 1,
+      source_links: ['source-artifact-1'],
+      report_links: ['report-artifact-1'],
+      verified_outputs: [],
+      allowance_lines: [],
+      pending_decision_id: null,
+    }
+    const applied: TaskDecisionResultV2 = {
+      schema_version: 2,
+      request_id: '44444444-4444-4444-4444-444444444444',
+      task_id: taskId,
+      originating_run_id: originRun,
+      resuming_run_id: successorRun,
+      grant_id: '55555555-5555-5555-5555-555555555555',
+      allowance_revision: 2,
+      task: summary,
+    }
+    const v6: TaskCardStateV2 = {
+      task_id: taskId,
+      origin_run_id: originRun,
+      current_run_id: successorRun,
+      sequence: 9,
+      currentRevision: 2,
+      progress: summary,
+      pendingDecision: null,
+      decisionError: null,
+      readOnly: false,
+      submitting: false,
+      decisionBinding: null,
+      lastResult: applied,
+    }
+    const wrapper = mount(RunCard, {
+      props: {
+        card: card({ run_id: successorRun, status: 'succeeded' }),
+        cardV2: v6,
+        laneTaskId: taskId,
+      },
+    })
+    // One task group: the audit entry stays its own run's entry but names the
+    // SAME durable task the timeline entry filed it under…
+    expect(wrapper.get('[data-testid="run-lane-task"]').text()).toBe(`Task group ${taskId}`)
+    // …and the applied result renders from cardV2.lastResult (the RESULT
+    // surface, `task-decision-result`) — the task's own durable disposition
+    // word, quoted from the result's read-back.
+    expect(wrapper.get('[data-testid="task-decision-result"]').text()).toBe('Applied result · Partial')
+    // Grant wording stays NEUTRAL (finding 6a): the result's grant_id confirms
+    // only that this result carried a grant — no KIND is claimed from the id.
+    expect(wrapper.get('[data-testid="task-decision-result-grant"]').text()).toBe('Grant confirmed by this result')
+    expect(wrapper.text().includes('continuation')).toBe(false)
+    // Audit identity unchanged by the added surface.
+    expect(wrapper.get('[data-testid="run-summary"]').text()).toContain('Completed')
+    wrapper.unmount()
   })
 })

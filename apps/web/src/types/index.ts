@@ -430,6 +430,42 @@ export interface TaskCardState {
   submitting?: boolean
 }
 
+// The v6 sibling card, keyed by the TASK id the durable lane names — the
+// schema-1 lane above keys by run (chat.ts:838-842 folds schema-1 task
+// views from run reads), but v6's identity is the task: origin and current
+// run lineage stay exactly as the shared projection names them, never a
+// run-guesswork linkage. progress IS the maintained TaskSummaryV2 the event
+// envelopes and reload snapshots agree on field-for-field; the snapshot
+// stays authoritative over the fold. pendingDecision keeps a pending-decision
+// DISPLAY slot for presentation (17B3's): no maintained surface delivers a
+// schema-2 pending-decision record yet, so the fold never fabricates one —
+// waiting linkage reads progress.pending_decision_id, and a waiting session's
+// blocker attaches here in the already-public SessionBlockerSummary words.
+export interface TaskCardStateV2 {
+  task_id: string
+  origin_run_id: string
+  current_run_id: string
+  sequence: number
+  currentRevision: number
+  progress: TaskSummaryV2
+  pendingDecision: TaskPendingDecision | SessionBlockerSummary | null
+  decisionError: string | null
+  readOnly: boolean
+  submitting?: boolean
+  // 19D: the card's OPEN decision binding — hydrates ONLY from the
+  // authenticated snapshot read (task_decisions), never from an event's
+  // pending id alone; a read naming nothing open re-binds to null.
+  decisionBinding?: TaskDecisionBindingV2 | null
+  // The applied v6 RESULT the door read back (TaskDecisionResultV2): the ONLY
+  // place a grant_id is ever NAMED, so grant claims quote this record.
+  lastResult?: TaskDecisionResultV2 | null
+  // 19D fix 4 (Important 3): retryable UI STATE — the bounded coalescing burst
+  // ended with the highest requested moment still beyond the attested cursor,
+  // so the next qualifying event re-arms the authenticated read. Card-state
+  // display only: never serialized into any payload, never an authority.
+  decisionPendingRefresh?: boolean
+}
+
 // Every user response to a parked decision: bound to the exact request, the
 // plan revision under review and the digest that review or diagnosis made.
 export interface TaskDecisionCommand {
@@ -439,6 +475,148 @@ export interface TaskDecisionCommand {
   expected_digest: string
   action: 'confirm' | 'reject' | 'answer' | 'resume_configuration' | RecoveryAction
   answer?: string | null
+}
+
+// One dimension of the task's allowance ledger as the projection reports it:
+// what's spent, what's promised, and the two limits the durable door enforces.
+export interface AllowanceLine {
+  dimension: string
+  consumed: number
+  reserved: number
+  effective_limit: number
+  hard_cap: number
+}
+
+// The browser's view of a v6 task, mirrored field-for-field from the ONE
+// durable projection: identity, the plan revision under review, the
+// disposition WORD the records hold, ledger counts, already-public links, and
+// the one open decision. Nothing here names an operation, a fence or a grant
+// ledger — those stay in the ledgers the task indexes.
+export interface TaskSummaryV2 {
+  schema_version: 2
+  task_id: string
+  origin_run_id: string
+  current_run_id: string
+  plan_revision: number
+  // Read, never inferred: a succeeded run never makes a task `verified`.
+  disposition: 'pending' | 'verified' | 'partial' | 'blocked' | 'stopped'
+  step_count: number
+  attempt_count: number
+  cycle_count: number
+  source_links: string[]
+  report_links: string[]
+  verified_outputs: ArtifactRef[]
+  allowance_lines: AllowanceLine[]
+  // The open schema-2 request's public request_id; absent when nothing waits.
+  pending_decision_id?: string | null
+}
+
+// One v6 task-level decision command, mirrored as the HTTP boundary body
+// (`TaskDecisionCommandV2Body` carries these same fields). It re-states the
+// exact request, session, plan revision and digest the card showed, so a
+// retry of a lost response re-sends the SAME ids rather than a new identity.
+// The twelve actions are the maintained vocabulary; bounded text crosses only
+// on `answer` and `provide_guidance`, the two actions the design admits text
+// on — every other action carries none.
+export interface TaskDecisionCommandV2 {
+  schema_version: 2
+  client_request_id: string
+  request_id: string
+  session_id: string
+  epoch: number
+  task_id: string
+  originating_run_id: string
+  plan_revision: number
+  expected_digest: string
+  allowance_revision: number
+  action:
+    | 'confirm'
+    | 'reject'
+    | 'answer'
+    | 'resume_configuration'
+    | 'abort'
+    | 'repeat_step'
+    | 'continue_next'
+    | 'continue_execution'
+    | 'authorize_repair_cycle'
+    | 'continue_and_repair'
+    | 'stop_task'
+    | 'provide_guidance'
+  answer?: string | null
+}
+
+// One persisted OPEN decision request, as the authenticated snapshot read
+// reports it (events/schemas.py: `SnapshotResponse.task_decisions` values of
+// `TaskDecisionBindingV2.request`, mirrored from v6_contracts.py:253).
+// `expected_digest` is THIS command's binding — the digest the review or
+// diagnosis made — never a checkpoint or receipt digest.
+export interface TaskDecisionRequestV2 {
+  schema_version: 2
+  request_id: string
+  task_id: string
+  origin_run_id: string
+  kind: string
+  state: string
+  plan_revision: number
+  expected_digest: string
+  expires_at: string
+}
+
+// The authenticated snapshot's decision BINDING for one v6 task (19D): the
+// persisted OPEN request row read through the row's validated allowlist.
+// `session_id`, `epoch` and `allowance_revision` cross ONLY from those three
+// allowlist keys inside the row's payload (v6_projections.py's read whitelists
+// `session_id`/`session_epoch`/`allowance_revision` and nothing else) — raw
+// payloads, private allocation bodies and owner columns never cross. This is a
+// READ: it mints no request and recomputes no authority.
+export interface TaskDecisionBindingV2 {
+  schema_version: 2
+  request: TaskDecisionRequestV2
+  session_id: string
+  epoch: number
+  allowance_revision: number
+}
+
+// Applying one v6 command, read back from the ledger: the ids the command
+// carried, the successor run and grant the action authorized when it granted
+// one, the ledger revision after grant minting (never a client number), and
+// the task summary as the shared projection read it after the commit.
+export interface TaskDecisionResultV2 {
+  schema_version: 2
+  request_id: string
+  task_id: string
+  originating_run_id: string
+  resuming_run_id?: string | null
+  grant_id?: string | null
+  allowance_revision: number
+  task: TaskSummaryV2
+}
+
+// One connector blocker in exactly the already-public blocker words — the same
+// public shape the run card's connector blocker already carries.
+export interface SessionBlockerSummary {
+  id: string
+  request_id: string
+  reason: string
+  configuration_digest: string
+  expires_at: string
+  connector_kind: string
+  connector_visibility: string
+  connector_revision: number
+  connector_id: string
+}
+
+// The public session snapshot: identity, the status WORD, lineage, and the
+// blocker when one waits. Words are read from the records — an `idle` session
+// is not a completed conversation and nothing here guesses a status.
+export interface SessionSummaryV1 {
+  schema_version: 1
+  session_id: string
+  epoch: number
+  status: 'idle' | 'executing' | 'waiting' | 'blocked' | 'archived'
+  run_id?: string | null
+  task_id?: string | null
+  blocker?: SessionBlockerSummary | null
 }
 
 export interface Snapshot {
@@ -453,6 +631,20 @@ export interface Snapshot {
   inbox?: InboxMessageSummary[]
   artifacts?: ArtifactSummary[]
   artifacts_next_cursor?: string | null
+  // Planning v2 reload surfaces: the API `SnapshotResponse` gained these two
+  // nullable keys (events/schemas.py:334-335 — session is the conversation's
+  // current session projected by the shared projection, task_summaries are
+  // the v6 task reads keyed by TASK id, FastAPI serializing dict[UUID, …] as
+  // a JSON object keyed by the UUID string). Every legacy key above stays
+  // byte-identical; conversations without planning v2 rows read both NULL/
+  // empty, so a legacy reload stays byte-identical (P5).
+  session?: SessionSummaryV1 | null
+  task_summaries?: Record<string, TaskSummaryV2>
+  // 19D: the conversation's own OPEN v6 decision bindings, keyed by TASK id
+  // (events/schemas.py: SnapshotResponse defaults the key empty, so legacy
+  // snapshot reads stay byte-identical, P5). Each value is the persisted
+  // request row read through its validated allowlist — never raw payload.
+  task_decisions?: Record<string, TaskDecisionBindingV2>
 }
 
 // One durable message admission: which run or clarification owns it and what
@@ -616,6 +808,15 @@ export interface ResourceObservationPage {
   next_cursor: string | null
 }
 
+// One artifact reference as the wire carries it: identity, digest, size, kind.
+// The maintained contract the task summaries name their links by.
+export interface ArtifactRef {
+  id: string
+  sha256: string
+  size_bytes: number
+  media_type: string
+}
+
 export interface ArtifactSummary {
   id: string
   sha256: string
@@ -651,6 +852,40 @@ export interface ToolAttemptSummary {
   finished_at: string | null
   outcome: string
   error_code: string | null
+}
+
+// One durable Python report lane as the projection reports it — never stored,
+// and `verified: false` means its links stay inert, never a download.
+export interface PythonReportSummaryV1 {
+  schema_version: 1
+  report_id?: string | null
+  operation_id: string
+  status: string
+  error_code?: string | null
+  source_links: string[]
+  report_links: string[]
+  verified: boolean
+}
+
+// The SAME lane as the maintained projection now reports it
+// (execution/projections.py:230 `PythonReportSummaryV2`): V2 adds the exit
+// WORD and its completion CERTAINTY, and the projection's own validator keeps
+// them in agreement — a lane whose envelope bytes never decoded keeps
+// `exit_code: null` / `completion_observed: false` rather than inventing an
+// exit. The event envelope (events/schemas.py:207) carries this exact shape,
+// so an emitted outcome and a reloaded operation read agree field-for-field
+// (spec P15).
+export interface PythonReportSummaryV2 {
+  schema_version: 2
+  report_id?: string | null
+  operation_id: string
+  status: string
+  error_code?: string | null
+  source_links: string[]
+  report_links: string[]
+  verified: boolean
+  completion_observed: boolean
+  exit_code?: number | null
 }
 
 export interface ToolOperationSummary {
@@ -716,6 +951,14 @@ export interface ToolOperationSummary {
     bucket_verified?: boolean
     checked_at?: string
   } | null
+  // The python report lane for this operation, when the read carries one
+  // (execution/reads.py sets python_report=project_python_report(…) on the
+  // operation summary — the maintained projection is PythonReportSummaryV2,
+  // execution/projections.py:230); absent on legacy snapshots and unreported
+  // operations. The schema-2 outcome EVENT envelope (events/schemas.py:207)
+  // carries this same shape, so the event fold and the operation read agree
+  // field-for-field (spec P15).
+  python_report?: PythonReportSummaryV2 | null
   artifacts: ArtifactSummary[]
   attempts: ToolAttemptSummary[]
   created_at: string | null

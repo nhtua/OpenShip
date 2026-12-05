@@ -8,13 +8,14 @@ Handles durable workspace data retention policies:
 - 30-day terminal checkpoint retention
 - Messages and run summaries kept until explicit delete policy
 - Retention as a worker maintenance command with dry-run metrics
+- Session-durable events (live session lineage, v6 task origin runs) protected
 """
 
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.orm import Session
 
 from ..chat.models import Conversation
@@ -27,9 +28,54 @@ from ..messaging.models import (
     RetentionTask,
 )
 from ..runs.models import Event, Outbox, Run
+from ..runs.sessions.eligibility import RUNTIME_GENERATION
+from ..runs.tasks.models import TaskRecord
 
 logger = logging.getLogger(__name__)
 _TERMINAL_RUN_STATES = ("completed", "failed", "cancelled", "timed_out")
+
+# A live durable session keeps its origin run's events forever: the session's
+# checkpoint thread and transcript reference them, so routine retention must
+# never prune them even when the run itself is terminal and old. The session
+# binding (``Run.session_id``) and the v6 task origin (``TaskRecord.graph_version
+# == 6``) are the two maintained proof lines; runs without either stay prunable.
+_SESSION_DURABLE_TASK_GRAPH_VERSION = 6
+
+
+def _v6_task_origin_exists(run_column):
+    """EXISTS predicate: ``run_column`` names a v6 task's origin run."""
+    return (
+        select(TaskRecord.run_id)
+        .where(
+            TaskRecord.run_id == run_column,
+            TaskRecord.graph_version == _SESSION_DURABLE_TASK_GRAPH_VERSION,
+        )
+        .exists()
+    )
+
+
+def _session_bound_run_exists(run_column):
+    """EXISTS predicate (queries without a joined ``Run``): the named run is
+    session-bound.
+    """
+    return (
+        select(Run.id)
+        .where(Run.id == run_column, Run.session_id.is_not(None))
+        .exists()
+    )
+
+
+def _session_durable_event(event_column):
+    """Protection filter for Event queries: session-bound run or v6 origin.
+
+    Uses the correlated EXISTS form; call sites that already JOIN ``Run``
+    inline ``Run.session_id`` directly instead (a correlated EXISTS would
+    collapse there).
+    """
+    return or_(
+        _session_bound_run_exists(event_column),
+        _v6_task_origin_exists(event_column),
+    )
 
 
 def _event_has_unpublished_outbox(event_id):
@@ -37,6 +83,26 @@ def _event_has_unpublished_outbox(event_id):
         select(Outbox.id)
         .where(Outbox.event_id == event_id, Outbox.processed_at.is_(None))
         .exists()
+    )
+
+
+def _owned_conversation(run_column=Run.conversation_id):
+    """Predicate: this run belongs to a conversation this runtime may sweep.
+
+    A conversation created outside this runtime keeps its rows byte-identically:
+    no retention sweep here prunes, finalizes or rewrites anything bound to it.
+
+    Membership is POSITIVE on purpose: only conversations explicitly carrying
+    this runtime's marker may be swept. SQL three-valued logic makes a
+    ``!=`` exclusion useless for the NULL-generation rows every older
+    conversation has - they would match neither side - so an unmarked or
+    unknown-marker row must never land inside the sweep set.
+    """
+    return or_(
+        run_column.is_(None),
+        run_column.in_(
+            select(Conversation.id).where(Conversation.agent_runtime == RUNTIME_GENERATION)
+        ),
     )
 
 
@@ -56,6 +122,7 @@ def _message_disposition_retention_filter(cutoff):
             MessageDisposition.disposition.in_(
                 ("completed", "disposed", "quarantined")
             ),
+            _owned_conversation(Run.conversation_id),
         )
         .exists()
     )
@@ -80,6 +147,7 @@ def _message_disposition_retention_filter(cutoff):
             MessageDisposition.disposition.in_(
                 ("completed", "disposed", "quarantined")
             ),
+            _owned_conversation(Outbox.conversation_id),
         )
         .exists()
     )
@@ -91,6 +159,54 @@ def _message_disposition_retention_filter(cutoff):
             acknowledged_maintenance_exists,
             settled_event_notice_exists,
         ),
+    )
+
+
+def _exhaustion_attribution_filter():
+    """Sweep an exhaustion only when its run's conversation is this runtime's.
+
+    Audited columns: ``MessageExhaustion`` carries ``run_id`` and ``message_id``
+    but no ``conversation_id``, so attribution goes through ``Run``. A row with
+    ``run_id IS NULL`` is not conversation-attributable and keeps its
+    historical sweepability - the same unlinked branch semantics as
+    :func:`_owned_conversation`.
+    """
+    return or_(
+        MessageExhaustion.run_id.is_(None),
+        select(Run.id)
+        .where(
+            Run.id == MessageExhaustion.run_id,
+            _owned_conversation(Run.conversation_id),
+        )
+        .exists(),
+    )
+
+
+def _failure_conflict_attribution_filter():
+    """Sweep a conflict only when its attribution does not name an old lane.
+
+    Audited columns: ``MessageFailureConflict`` carries no conversation/run
+    column; its only conversation linkage is the shared MessageFailure source
+    key set ``(installation_id, source_transport_epoch, source_stream,
+    source_sequence)``. A conflict with no matching failure row is not
+    conversation-attributable and stays sweepable; one whose matching failure
+    belongs to a conversation outside this runtime must survive.
+    """
+    matching = (
+        MessageFailure.installation_id == MessageFailureConflict.installation_id,
+        MessageFailure.source_transport_epoch
+        == MessageFailureConflict.source_transport_epoch,
+        MessageFailure.source_stream == MessageFailureConflict.source_stream,
+        MessageFailure.source_sequence == MessageFailureConflict.source_sequence,
+    )
+    return or_(
+        not_(select(MessageFailure.id).where(*matching).exists()),
+        select(MessageFailure.id)
+        .where(
+            *matching,
+            _owned_conversation(MessageFailure.conversation_id),
+        )
+        .exists(),
     )
 
 
@@ -111,6 +227,9 @@ def prune_events(db: Session, conversation_id: str | uuid.UUID, keep_count: int 
     conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
     if not conv:
         return 0
+    if conv.agent_runtime != RUNTIME_GENERATION:
+        # An older conversation's history is never a prune candidate here.
+        return 0
 
     # Find the cutoff sequence (oldest to keep)
     total = conv.next_event_sequence
@@ -118,12 +237,15 @@ def prune_events(db: Session, conversation_id: str | uuid.UUID, keep_count: int 
     if prune_count <= 0:
         return 0
 
-    # Delete events before the cutoff
+    # Delete events before the cutoff; session-durable events (the live
+    # session's lineage) are never prune candidates, even outside the keep
+    # window.
     result = (
         db.query(Event)
         .filter(
             Event.conversation_id == conversation_id,
             Event.sequence < prune_count,
+            ~_session_durable_event(Event.run_id),
         )
         .delete(synchronize_session=False)
     )
@@ -180,17 +302,30 @@ def dry_run_retention(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < cutoff,
             ~_event_has_unpublished_outbox(Event.id),
+            not_(
+                or_(
+                    Run.session_id.is_not(None),
+                    _v6_task_origin_exists(Event.run_id),
+                )
+            ),
+            _owned_conversation(Run.conversation_id),
         )
         .count()
     )
 
     # Eligible checkpoints: from terminal runs older than checkpoint_cutoff
-    # (count runs; actual checkpoint deletion uses checkpointer API)
+    # (count runs; actual checkpoint deletion uses checkpointer API). A v6 task
+    # origin run keeps its session-owned checkpoint thread even when the session
+    # link is gone - the task row is the second proof line, and the metric must
+    # agree with the deletion site below.
     eligible_checkpoints = (
         db.query(Run)
         .filter(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < checkpoint_cutoff,
+            Run.session_id.is_(None),
+            not_(_v6_task_origin_exists(Run.id)),
+            _owned_conversation(Run.conversation_id),
         )
         .count()
     )
@@ -201,6 +336,9 @@ def dry_run_retention(
         .filter(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < cutoff,
+            Run.session_id.is_(None),
+            ~_v6_task_origin_exists(Run.id),
+            _owned_conversation(Run.conversation_id),
         )
         .count()
     )
@@ -218,12 +356,16 @@ def dry_run_retention(
                 MessageExhaustion.resolved_at, MessageExhaustion.updated_at
             )
             < messaging_cutoff,
+            _exhaustion_attribution_filter(),
         )
         .count()
     )
     eligible_message_failure_conflicts = (
         db.query(MessageFailureConflict)
-        .filter(MessageFailureConflict.created_at < messaging_cutoff)
+        .filter(
+            MessageFailureConflict.created_at < messaging_cutoff,
+            _failure_conflict_attribution_filter(),
+        )
         .count()
     )
     eligible_message_failures = (
@@ -233,6 +375,7 @@ def dry_run_retention(
             Outbox.destination == "failure",
             Outbox.processed_at < messaging_cutoff,
             MessageFailure.created_at < messaging_cutoff,
+            _owned_conversation(MessageFailure.conversation_id),
         )
         .count()
     )
@@ -256,6 +399,8 @@ def dry_run_retention(
             Outbox.processed_at < messaging_cutoff,
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < messaging_cutoff,
+            _owned_conversation(Run.conversation_id),
+            _owned_conversation(Outbox.conversation_id),
         )
         .count()
     )
@@ -264,6 +409,7 @@ def dry_run_retention(
         .filter(
             Outbox.destination == "event",
             Outbox.processed_at < messaging_cutoff,
+            _owned_conversation(Outbox.conversation_id),
         )
         .count()
     )
@@ -370,6 +516,13 @@ def run_retention(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < cutoff,
             ~_event_has_unpublished_outbox(Event.id),
+            not_(
+                or_(
+                    Run.session_id.is_not(None),
+                    _v6_task_origin_exists(Event.run_id),
+                )
+            ),
+            _owned_conversation(Run.conversation_id),
         )
         .order_by(Event.created_at.asc(), Event.id.asc())
     )
@@ -387,6 +540,12 @@ def run_retention(
         .filter(
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < checkpoint_cutoff,
+            Run.session_id.is_(None),
+            # Same predicate as the eligible_checkpoints metric: a v6 task
+            # origin run's session thread is never deleted, even once the
+            # session link is gone.
+            not_(_v6_task_origin_exists(Run.id)),
+            _owned_conversation(Run.conversation_id),
         )
         .order_by(Run.ended_at.asc(), Run.id.asc())
     )
@@ -430,12 +589,14 @@ def run_retention(
             MessageExhaustion.resolved_at, MessageExhaustion.updated_at
         )
         < messaging_cutoff,
+        _exhaustion_attribution_filter(),
         order_by=(MessageExhaustion.updated_at, MessageExhaustion.id),
     )
     conflicts_pruned = delete_limited(
         MessageFailureConflict.id,
         MessageFailureConflict,
         MessageFailureConflict.created_at < messaging_cutoff,
+        _failure_conflict_attribution_filter(),
         order_by=(MessageFailureConflict.created_at, MessageFailureConflict.id),
     )
 
@@ -446,6 +607,7 @@ def run_retention(
             Outbox.destination == "failure",
             Outbox.processed_at < messaging_cutoff,
             MessageFailure.created_at < messaging_cutoff,
+            _owned_conversation(MessageFailure.conversation_id),
         )
         .order_by(MessageFailure.created_at, MessageFailure.id)
     )
@@ -460,6 +622,7 @@ def run_retention(
                 delete(Outbox).where(
                     Outbox.destination == "failure",
                     Outbox.failure_id.in_(failure_ids),
+                    _owned_conversation(Outbox.conversation_id),
                 )
             ).rowcount
             or 0
@@ -479,6 +642,8 @@ def run_retention(
             Outbox.processed_at < messaging_cutoff,
             Run.status.in_(_TERMINAL_RUN_STATES),
             Run.ended_at < messaging_cutoff,
+            _owned_conversation(Run.conversation_id),
+            _owned_conversation(Outbox.conversation_id),
         )
         .order_by(Outbox.processed_at, Outbox.id)
     )
@@ -497,6 +662,7 @@ def run_retention(
         .where(
             Outbox.destination == "event",
             Outbox.processed_at < messaging_cutoff,
+            _owned_conversation(Outbox.conversation_id),
         )
         .order_by(Outbox.processed_at, Outbox.id)
     )

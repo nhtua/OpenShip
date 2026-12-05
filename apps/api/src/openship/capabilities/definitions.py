@@ -229,6 +229,19 @@ def _aws_error(error: Exception) -> str | None:
     return error.code if isinstance(error, AwsToolError) else None
 
 
+def _python_error(error: Exception) -> str | None:
+    """Keep known Python failures typed; availability stays the fallback."""
+    from src.openship.sandboxes.reports import PythonToolFailure
+
+    if isinstance(error, PythonToolFailure):
+        return {
+            "python_exception": "python_exception",
+            "process_failed": "python_process_failed",
+            "output_invalid": "python_output_invalid",
+        }.get(getattr(error.report, "outcome", None))
+    return None
+
+
 def _aws_check_output(operation: Any, value: Any) -> Any:
     from src.openship.execution.publication import ToolPublicationError
 
@@ -719,6 +732,7 @@ def _builtin_definition(manifest: CapabilityManifestLike) -> ToolDefinitionEntry
                 *sorted(args.input_ids.values()),
             ),
             artifact_kind="analysis_output", safe_failure_code="provider_unavailable",
+            error_mapper=_python_error,
         )
     elif manifest.id == "download_file":
         from src.openship.tools.download.contracts import (

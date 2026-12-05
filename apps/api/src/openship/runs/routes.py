@@ -33,9 +33,23 @@ from .schemas import (
 )
 from .service import get_run, request_cancel, submit_tool_run, submit_turn
 from .tasks.projections import read_task_summary
+from .tasks.v6_projections import project_task_summary_v2
+from .tasks.v6_state import task_for_run
 
 logger = logging.getLogger("runs.routes")
 router = APIRouter(prefix="/api/runs", tags=["runs"])
+
+
+def public_task_projection(db: Session, run):
+    """The shared task view one run read carries: v6 member runs resolve
+    through the maintained ``task_for_run`` accessor into the ONE
+    ``project_task_summary_v2`` - so origin and successor reads carry the
+    same task identity - while every other lane keeps its maintained
+    schema-1 read byte-for-byte (spec D3, P5, P9)."""
+    task_row = task_for_run(db, run.id)
+    if task_row is not None and task_row.graph_version == 6:
+        return project_task_summary_v2(db, task_id=task_row.id)
+    return read_task_summary(db, run.id)
 
 
 @router.post(
@@ -124,7 +138,11 @@ async def get_run_status(
         operations = read_operation_page(db, run.id)
         blocker = waiting_blocker(db, run.id)
         return project_run_response(
-            run, attempts, operations, blocker=blocker, task=read_task_summary(db, run.id)
+            run,
+            attempts,
+            operations,
+            blocker=blocker,
+            task=public_task_projection(db, run),
         )
     except HTTPException:
         raise

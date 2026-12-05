@@ -4,6 +4,8 @@ import json
 import uuid
 from datetime import UTC, datetime
 
+import pytest
+
 from src.openship.events.service import read_snapshot
 from src.openship.runs.inbox.admission import submit_message
 from src.openship.runs.inbox.contracts import MessageAdmissionRequest
@@ -35,6 +37,24 @@ def _admitted_event(db, run_id, message_id):
     )
 
 
+
+
+@pytest.fixture(autouse=True)
+def _rollout_gate_open_for_inbox_lane(monkeypatch):
+    """The inbox door now belongs to this runtime's native generation.
+
+    Task 1 put the agent door behind the rollout gate and the generation
+    marker: a closed gate refuses a new submission before any Message, inbox
+    or event row exists (its own evidence lives in
+    ``tests/test_v6_native_connected.py::test_disabled_new_submission_has_no_v5_fallback``),
+    and an older-generation conversation stays outside the door entirely.
+    Every inbox mechanism below - replay, ordering, clarification, promotion,
+    recovery, snapshots - is therefore pinned as an open-gate native scenario:
+    node IDs, fixtures and safety assertions are unchanged.
+    """
+    from src.openship.config import settings
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
 def test_snapshot_matches_inbox_admission_events():
     with TestSessionLocal() as db:
         user, _project, conversation, _run, _claim = _identity(db)

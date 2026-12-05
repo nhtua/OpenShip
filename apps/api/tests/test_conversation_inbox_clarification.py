@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy.exc import IntegrityError
 
 from src.openship.chat.models import Message
 from src.openship.providers.contracts import ProviderTurnResult
@@ -15,6 +14,10 @@ from src.openship.runs.inbox.admission import submit_message
 from src.openship.runs.inbox.contracts import MessageAdmissionRequest
 from src.openship.runs.inbox.models import ConversationInboxEntry
 from src.openship.runs.models import Outbox, Run, RunJob
+from src.openship.runs.sessions.admission import (
+    RESTORE_BLOCKED_REASON,
+    SessionAdmissionError,
+)
 from src.openship.runs.tasks.clarification import (
     apply_clarification_assessment,
     clarification_replies,
@@ -39,6 +42,22 @@ from tests.test_task_decisions import _pinned_execution
 from tests.test_task_state import _identity
 
 
+@pytest.fixture(autouse=True)
+def _rollout_gate_open_for_inbox_lane(monkeypatch):
+    """The inbox door now belongs to this runtime's native generation.
+
+    Task 1 put the agent door behind the rollout gate and the generation
+    marker: a closed gate refuses a new submission before any Message, inbox
+    or event row exists (its own evidence lives in
+    ``tests/test_v6_native_connected.py::test_disabled_new_submission_has_no_v5_fallback``),
+    and an older-generation conversation stays outside the door entirely.
+    Every inbox mechanism below - replay, ordering, clarification, promotion,
+    recovery, snapshots - is therefore pinned as an open-gate native scenario:
+    node IDs, fixtures and safety assertions are unchanged.
+    """
+    from src.openship.config import settings
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
 def test_multiple_replies_keep_request_open():
     from src.openship.runs.tasks.clarification import clarification_replies
 
@@ -258,6 +277,7 @@ def test_expired_clarification_does_not_claim_new_message():
 
 
 def test_primary_message_uniqueness_survives_clarification_support():
+    """One extending run_id may own multiple primary messages of a role (049)."""
     with TestSessionLocal() as db:
         _, _, conversation, run, _ = _identity(db)
         db.add(
@@ -268,17 +288,21 @@ def test_primary_message_uniqueness_survives_clarification_support():
                 content="one",
             )
         )
-        db.flush()
-        with pytest.raises(IntegrityError), db.begin_nested():
-            db.add(
-                Message(
-                    conversation_id=conversation.id,
-                    run_id=run.id,
-                    role="assistant",
-                    content="duplicate",
-                )
+        db.add(
+            Message(
+                conversation_id=conversation.id,
+                run_id=run.id,
+                role="assistant",
+                content="two",
             )
-            db.flush()
+        )
+        db.flush()
+        assert (
+            db.query(Message)
+            .filter_by(run_id=run.id, role="assistant", message_kind="primary")
+            .count()
+            == 2
+        )
 
 
 @pytest.mark.parametrize("state", ["queued", "running"])
@@ -802,3 +826,58 @@ def test_graph_assesses_clarification_before_planning(monkeypatch):
             ("not sure", "the morning CSV"),
         ]
         assert db.query(Run).filter_by(conversation_id=conversation.id).count() == 1
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "planning v2 execution is disabled",
+        "session writer is busy; input remains queued",
+        RESTORE_BLOCKED_REASON,
+    ],
+    ids=["rollout-off", "writer-busy", "restore-blocked"],
+)
+def test_transient_admission_refusal_keeps_inbox_entry_queued(
+    refusal, client, authorized_client, monkeypatch
+):
+    """A transient admission refusal is not a verdict on the input."""
+    from src.openship.config import settings
+    from src.openship.runs.inbox.models import ConversationInboxEntry
+    from src.openship.runs.inbox.promotion import promote_next_message
+
+    conversation = client.post(
+        "/api/conversations", json={"title": "queued"}, headers=authorized_client
+    ).json()["id"]
+    first = client.post(
+        f"/api/runs/{conversation}/turns",
+        json={"content": "first", "client_request_id": str(uuid.uuid4())},
+        headers=authorized_client,
+    )
+    queued = client.post(
+        f"/api/runs/{conversation}/messages",
+        json={"content": "second", "client_request_id": str(uuid.uuid4())},
+        headers=authorized_client,
+    )
+    assert first.status_code == queued.status_code == 202
+    with TestSessionLocal() as db:
+        db.get(Run, uuid.UUID(first.json()["id"])).status = "completed"
+        db.commit()
+    if refusal == "planning v2 execution is disabled":
+        monkeypatch.setattr(settings, "planning_v2_enabled", False)
+    else:
+
+        def refuse(*args, **kwargs):
+            raise SessionAdmissionError(refusal)
+
+        monkeypatch.setattr(
+            "src.openship.runs.sessions.admission.admit_session_input", refuse
+        )
+    with TestSessionLocal() as db:
+        assert promote_next_message(db, conversation_id=uuid.UUID(conversation)) is None
+        entries = db.query(ConversationInboxEntry).filter_by(
+            conversation_id=uuid.UUID(conversation)
+        ).all()
+    statuses = sorted(entry.status for entry in entries)
+    assert "queued" in statuses
+    assert "failed" not in statuses
+    assert all(entry.failure_code is None for entry in entries)

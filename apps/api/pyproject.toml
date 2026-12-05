@@ -65,6 +65,7 @@ markers = [
     "provider_live: contacts a real provider; opt-in via explicit OPENSHIP_LIVE_* selector",
     "full_stack: starts the real application stack with synthetic external services",
     "jetstream: requires a real authenticated NATS JetStream broker",
+    "owned_planning_v2_scope: native modules owning their own lane schema; the global SQLite setup never runs for them",
 ]
 
 [dependency-groups]

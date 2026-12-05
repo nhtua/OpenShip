@@ -93,10 +93,11 @@ class Lane:
 
     sessions: ClassVar[list] = []
 
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, session_factory=None):
         self.store = LocalArtifactStore(tmp_path / "store", _uuid.uuid4())
         self.store.initialize()
-        self.db = SessionLocal()
+        self.session_factory = session_factory or SessionLocal
+        self.db = self.session_factory()
         self.sessions.append(self.db)
         self.user = User(
             username=f"sandbox_{_uuid.uuid4().hex[:12]}",
@@ -171,7 +172,7 @@ class Lane:
             execution=self.execution,
             credential_resolver=lambda _name: None,
             artifact_store=self.store,
-            session_factory=SessionLocal,
+            session_factory=self.session_factory,
             claim=self.claim,
         )
 

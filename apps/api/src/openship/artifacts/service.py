@@ -84,8 +84,8 @@ def _validate_media_type(media_type: str, *, allow_images: bool = False) -> str:
     normalized = media_type.split(";", 1)[0].strip().lower()
     allowed = ["application/json", "text/plain"]
     if allow_images:
-        # Tool-owned reservations may hold validated PNG/JPEG outputs.
-        allowed += ["image/jpeg", "image/png"]
+        # Tool-owned reservations may hold validated PNG/JPEG outputs and CSV data.
+        allowed += ["image/jpeg", "image/png", "text/csv"]
     if normalized not in allowed:
         raise _error(415, "unsupported_artifact_type", "Only plain text and JSON artifacts are supported")
     return normalized
@@ -390,7 +390,11 @@ def require_artifact_not_pinned(db: Session, artifact: Artifact) -> None:
             refs = json.loads(operation.input_artifact_refs or "[]")
         except (json.JSONDecodeError, TypeError):
             continue
-        if any(item.get("id") == artifact_text_id for item in refs if isinstance(item, dict)):
+        if any(
+            (item.get("artifact", item)).get("id") == artifact_text_id
+            for item in refs
+            if isinstance(item, dict)
+        ):
             raise _error(409, "artifact_is_pinned", "Artifact is selected by an active run")
 
 

@@ -16,7 +16,9 @@ import uuid as uuidlib
 from pathlib import Path
 
 import pytest
-from sqlalchemy import MetaData, create_engine, inspect, text
+from sqlalchemy import MetaData, create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
 from tests.integration.postgres import bounded_postgres_url
@@ -31,19 +33,44 @@ PHASE2_HEAD = "ghi789"
 def database_url(request, tmp_path):
     """One database to run the migration against.
 
-    SQLite is built fresh for each test. PostgreSQL is opt-in: it is the same
-    scratch database across tests, and the ``alembic_ini`` fixture returns it
-    to a clean Phase 2 schema before each one runs.
+    SQLite is built fresh for each test. PostgreSQL is opt-in, and it is a
+    schema of its own inside the scratch service rather than the service's
+    default schema: the walk below reads the tables a *previous* revision
+    wrote (``task_allowance_migration_044`` records what 044 itself added,
+    ``messaging_state`` is 015's installation-wide gate row), so it has to
+    start from a schema the chain built from empty. Reusing the shared
+    default schema and clearing it afterwards cannot recover those rows,
+    because ``upgrade head`` on a schema already at head stamps nothing and
+    inserts nothing.
     """
     if request.param == "sqlite":
-        return f"sqlite:///{tmp_path / 'phase3.db'}"
-    url = os.environ.get("TEST_POSTGRES_URL")
-    if not url:
+        yield f"sqlite:///{tmp_path / 'phase3.db'}"
+        return
+    service_url = os.environ.get("TEST_POSTGRES_URL")
+    if not service_url:
         pytest.skip(
             "no TEST_POSTGRES_URL; the PostgreSQL lane is opt-in and SQLite "
             "is not substituted for it"
         )
-    return bounded_postgres_url(url)
+    parsed_url = make_url(bounded_postgres_url(service_url))
+    schema = f"phase3_provider_pinning_{uuidlib.uuid4().hex}"
+    admin_engine = create_engine(parsed_url, poolclass=NullPool)
+    try:
+        with admin_engine.begin() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+    except SQLAlchemyError:
+        admin_engine.dispose()
+        pytest.skip("configured PostgreSQL service is unavailable")
+    options = parsed_url.query.get("options", "")
+    scoped_url = parsed_url.update_query_dict(
+        {"options": f"{options} -csearch_path={schema}".strip()}
+    ).render_as_string(hide_password=False)
+    try:
+        yield scoped_url
+    finally:
+        with admin_engine.begin() as connection:
+            connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        admin_engine.dispose()
 
 
 def _engine(url: str):
@@ -131,46 +158,29 @@ datefmt = %H:%M:%S
 
 @pytest.fixture
 def phase2_db(database_url, alembic_ini):
-    """A database at Phase 2, empty, ready for one test to fill."""
+    """A database at Phase 2, empty, ready for one test to fill.
+
+    Nothing here clears rows: the PostgreSQL fixture handed over a schema the
+    Alembic chain built from empty, so the schema is already empty at head and
+    every revision's own bookkeeping (044's marker row, 015's gate row) is
+    present for the downgrade walk to read.
+    """
     _upgrade(alembic_ini, "head")
-    engine = _engine(database_url)
-    try:
-        with engine.begin() as conn:
-            if conn.dialect.name == "postgresql":
-                tables = [
-                    name
-                    for name in inspect(conn).get_table_names()
-                    if name not in {"alembic_version", "messaging_state"}
-                ]
-                if tables:
-                    names = ", ".join(
-                        conn.dialect.identifier_preparer.quote(name)
-                        for name in tables
-                    )
-                    # The migration lane is disposable. TRUNCATE avoids
-                    # violating append-only row triggers while clearing data
-                    # left by earlier integration modules on the shared lane.
-                    conn.execute(text(f"TRUNCATE TABLE {names} CASCADE"))
-                # The current head's downgrade safety check requires the
-                # installation-wide messaging gate row to remain present.
+    if database_url.startswith("postgresql"):
+        engine = _engine(database_url)
+        try:
+            with engine.connect() as conn:
+                # The head's own downgrade safety check refuses while this
+                # installation-wide gate row is missing, so the walk is only
+                # honest when 015's row is still there.
                 assert (
                     conn.execute(
                         text("SELECT active FROM messaging_state WHERE id = 1")
                     ).scalar_one()
                     is False
                 )
-            else:
-                for table in (
-                    "provider_attempts",
-                    "messages",
-                    "runs",
-                    "conversations",
-                    "projects",
-                    "users",
-                ):
-                    conn.execute(text(f"DELETE FROM {table}"))
-    finally:
-        engine.dispose()
+        finally:
+            engine.dispose()
     result = _alembic(alembic_ini, "downgrade", PHASE2_HEAD)
     assert result.returncode == 0, f"cannot return the lane to Phase 2: {result.stderr}"
     return database_url

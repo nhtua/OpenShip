@@ -7,7 +7,11 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.openship.artifacts.contracts import ArtifactRef
-from src.openship.capabilities.contracts import canonical_digest, canonical_json
+from src.openship.capabilities.contracts import (
+    OperationInputPin,
+    canonical_digest,
+    canonical_json,
+)
 
 
 class Contract(BaseModel):
@@ -46,7 +50,7 @@ class InputFile(Contract):
 
 class OutputSpec(Contract):
     alias: str
-    media_type: Literal["text/plain", "application/json", "image/png", "image/jpeg"]
+    media_type: Literal["text/plain", "text/csv", "application/json", "image/png", "image/jpeg"]
     kind: Literal["data", "source"]
     expectation: str | None = None
 
@@ -68,6 +72,7 @@ class ExecutionRequest(Contract):
     requirements: RuntimeRequirements
     source: ArtifactRef
     inputs: tuple[InputFile, ...] = Field(max_length=8)
+    task_input_pins: tuple[OperationInputPin, ...] = Field(default=(), max_length=8)
     parameters: dict[str, Any]
     outputs: tuple[OutputSpec, ...] = Field(max_length=8)
 
@@ -107,6 +112,15 @@ class ExecutionResult(Contract):
     stdout: str
     stderr: str
     outputs: dict[str, bytes]
+    completion_observed: bool = True
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    stdout_redacted: bool = False
+    stderr_redacted: bool = False
+    diagnostics_available: bool = True
+    infrastructure_error: str | None = None
+    output_findings: tuple[str, ...] = ()
+    execution_report: dict[str, Any] | None = None
 
 
 class ReviewDecision(Contract):

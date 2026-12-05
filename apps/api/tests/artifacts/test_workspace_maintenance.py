@@ -277,6 +277,76 @@ def test_restore_verifies_existing_bytes_and_marks_missing_or_changed_files_unav
         assert db.query(Outbox).count() == commands_before
 
 
+def test_restore_audit_suspends_a_session_whose_restored_refs_are_gone(tmp_path):
+    """Task 19F credential-free composition: the audit names the EXACT refs.
+
+    The restored volume lost one artifact, so the audit reports its public
+    ref, and the audit door suspends the session with one audit row; the
+    execution gate then refuses it. No thread fabrication: the checkpointer
+    stands in for the maintained saver (the real-saver leg lives in the
+    PG-marked qualification module).
+    """
+    from src.openship.runs.sessions.models import (
+        ConversationSession,
+        SessionStageRecord,
+    )
+    from src.openship.runs.sessions.restore import (
+        RESTORE_SUSPENSION_STAGE_KEY,
+        RestoreExecutionRefusal,
+        audit_restored_sessions,
+        ensure_execution_allowed,
+    )
+
+    class _ThreadReader:
+        def get_tuple(self, config):
+            return {"checkpoint": {}}
+
+    with _isolated_session() as db:
+        user, project, conversation = _conversation(db)
+        original = LocalArtifactStore(tmp_path / "original", uuid.uuid4())
+        original.initialize()
+        ensure_workspace(db, user.id, conversation.id, original)
+        good = _saved_artifact(db, original, project, conversation, b"kept bytes", "good.txt")
+        lost = _saved_artifact(db, original, project, conversation, b"lost bytes", "lost.txt")
+        session = ConversationSession(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="idle",
+            accepted_checkpoint_id="ckpt-head",
+        )
+        db.add(session)
+        db.flush()
+        db.commit()
+
+        restored = LocalArtifactStore(tmp_path / "restored", original.storage_id)
+        restored.initialize()
+        target = restored.root / good.relative_storage_key
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original.root / good.relative_storage_key, target)
+
+        reports = audit_restored_sessions(db, artifact_store=restored, checkpointer=_ThreadReader())
+        assert len(reports) == 1, len(reports)
+        report = reports[0]
+        assert not report.consistent
+        assert report.report_classes == ("missing_artifact_refs",)
+        assert [ref.id for ref in report.missing_artifact_refs] == [lost.id]
+        with pytest.raises(RestoreExecutionRefusal) as refusal:
+            ensure_execution_allowed(report)
+        assert refusal.value.code == "missing_artifact_refs"
+
+        session = db.get(ConversationSession, session.id)
+        assert session.status == "blocked", session.status
+        audits = db.query(SessionStageRecord).filter(
+            SessionStageRecord.session_id == session.id
+        ).all()
+        assert len(audits) == 1, len(audits)
+        assert audits[0].stage_key == RESTORE_SUSPENSION_STAGE_KEY
+        assert good.id not in {ref.id for ref in report.missing_artifact_refs}
+
+
 def test_restore_with_wrong_storage_identity_fails_closed_without_rebinding(tmp_path):
     from src.openship.workspace.maintenance import verify_restored_artifacts
 

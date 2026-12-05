@@ -190,7 +190,7 @@ class TaskPlan(FrozenModel):
     revision: int = Field(ge=1)
     intent: str
     constraints: tuple[str, ...] = Field(default=(), max_length=16)
-    steps: tuple[TaskStep, ...] = Field(min_length=1, max_length=8)
+    steps: tuple[TaskStep, ...] = Field(min_length=1)
     available_capabilities: tuple[CapabilityRef, ...] = Field(default=(), max_length=32)
     available_profiles: tuple[ProfileId, ...] = Field(default=(), max_length=4)
     status: Literal["proposed", "validated"] = "proposed"
@@ -377,7 +377,7 @@ class TaskAssessment(FrozenModel):
 class TaskAttempt(FrozenModel):
     schema_version: Literal[1] = 1
     step_id: str = Field(pattern=STEP_ID_PATTERN)
-    attempt: int = Field(ge=1, le=3)
+    attempt: int = Field(ge=1)
     status: Literal["running", "succeeded", "failed", "interrupted", "uncertain"]
     operation_id: UUID | None = None
     input_digest: str | None = Field(default=None, pattern=SHA256_PATTERN)
@@ -405,7 +405,7 @@ class TaskRecoveryReport(FrozenModel):
     plan_revision: int = Field(ge=1)
     plan_digest: str = Field(pattern=SHA256_PATTERN)
     step_id: str = Field(pattern=STEP_ID_PATTERN)
-    attempt: int = Field(ge=1, le=3)
+    attempt: int = Field(ge=1)
     operation_id: UUID | None = None
     explanation: str
     evidence_refs: tuple[str, ...] = Field(default=(), max_length=16)
@@ -443,10 +443,32 @@ class TaskRecoveryReport(FrozenModel):
 
 class TaskCallBinding(FrozenModel):
     schema_version: Literal[1] = 1
+    run_id: UUID | None = None
     plan_revision: int = Field(ge=1)
     step_id: str = Field(pattern=STEP_ID_PATTERN)
-    attempt: int = Field(ge=1, le=3)
+    attempt: int = Field(ge=1)
     logical_call_id: str = Field(pattern=r"^model:[0-9]+:call:[0-9]+$")
+
+
+def task_call_bindings_from_json(call_bindings_json: str) -> tuple[TaskCallBinding, ...]:
+    """Decode the durable binding list one committed record writes.
+
+    A UUID persisted as its canonical string is the same identity: the record
+    (``task_records.call_bindings_json``) stores the digest-ready JSON form, so
+    every reader normalizes that field before the strict model check, which
+    stays the authority for everything else.
+    """
+    data = json.loads(call_bindings_json)
+    if not isinstance(data, list):
+        raise TypeError("task call bindings are not a list")
+    return tuple(
+        TaskCallBinding.model_validate(
+            {**item, "run_id": UUID(item["run_id"])}
+            if isinstance(item, dict) and isinstance(item.get("run_id"), str)
+            else item
+        )
+        for item in data
+    )
 
 
 class ClarificationAssessment(FrozenModel):
@@ -502,14 +524,14 @@ class TaskCounters(FrozenModel):
     model_turns: int = Field(default=0, ge=0)
     generation_attempts: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
-    repairs_by_step: dict[str, int] = Field(default_factory=dict, max_length=8)
+    repairs_by_step: dict[str, int] = Field(default_factory=dict)
 
     @field_validator("repairs_by_step")
     @classmethod
     def _repairs_by_step(cls, value: dict[str, int]) -> dict[str, int]:
         for step_id, attempts in value.items():
             _step_id(step_id)
-            if not 0 <= attempts <= 2:
+            if not 0 <= attempts <= 23:
                 raise ValueError("repairs per step exceed the task ceiling")
         return value
 
@@ -597,12 +619,12 @@ class TaskProgress(FrozenModel):
         "failed",
         "cancelled",
     ] = "unknown"
-    step_ids: tuple[str, ...] = Field(default=(), max_length=8)
-    attempts: tuple[TaskAttempt, ...] = Field(default=(), max_length=24)
+    step_ids: tuple[str, ...] = Field(default=())
+    attempts: tuple[TaskAttempt, ...] = Field(default=())
     verified_outputs: tuple[ArtifactRef, ...] = Field(default=(), max_length=64)
-    verified_steps: tuple[str, ...] = Field(default=(), max_length=8)
-    skipped_steps: tuple[str, ...] = Field(default=(), max_length=8)
-    call_bindings: tuple[TaskCallBinding, ...] = Field(default=(), max_length=16)
+    verified_steps: tuple[str, ...] = Field(default=())
+    skipped_steps: tuple[str, ...] = Field(default=())
+    call_bindings: tuple[TaskCallBinding, ...] = Field(default=())
     pending_decision: TaskDecision | None = None
     counters: TaskCounters = Field(default_factory=TaskCounters)
     last_disposition: Literal[
@@ -643,10 +665,13 @@ class TaskProgress(FrozenModel):
             raise ValueError(
                 "skipped steps must belong to the plan and not be verified"
             )
-        if len({binding.logical_call_id for binding in self.call_bindings}) != len(
-            self.call_bindings
-        ):
-            raise ValueError("logical call IDs must be unique")
+        if len(
+            {
+                (binding.run_id, binding.logical_call_id)
+                for binding in self.call_bindings
+            }
+        ) != len(self.call_bindings):
+            raise ValueError("run-local logical call IDs must be unique")
         if any(attempt.step_id not in plan_steps for attempt in self.attempts):
             raise ValueError("attempts must belong to the current plan")
         if (

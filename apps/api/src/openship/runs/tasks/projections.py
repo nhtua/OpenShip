@@ -28,9 +28,9 @@ from .contracts import RecoveryAction, TaskAttempt, TaskProgress, TaskRecoveryRe
 from .models import (
     TaskDecisionRecord,
     TaskPlanRecord,
-    TaskRecord,
     TaskStepAttempt,
 )
+from .v6_state import task_for_run
 
 
 class TaskStepProgress(FrozenModel):
@@ -127,7 +127,7 @@ class TaskPlanSummary(PublicView):
 
     revision: int = Field(ge=1)
     review_digest: str = Field(pattern=SHA256_PATTERN)
-    steps: tuple[TaskPlanStepSummary, ...] = Field(min_length=1, max_length=8)
+    steps: tuple[TaskPlanStepSummary, ...] = Field(min_length=1)
 
 
 class TaskArtifactLink(PublicView):
@@ -144,7 +144,7 @@ class TaskStepSummary(PublicView):
 
     id: str
     status: _STEP_STATUSES = "pending"
-    attempt_count: int = Field(default=0, ge=0, le=3)
+    attempt_count: int = Field(default=0, ge=0)
     evidence_refs: tuple[str, ...] = Field(default=(), max_length=16)
     outputs: tuple[TaskArtifactLink, ...] = Field(default=(), max_length=16)
 
@@ -160,7 +160,7 @@ class TaskRecoverySummary(PublicView):
     plan_revision: int = Field(ge=1)
     plan_digest: str = Field(pattern=SHA256_PATTERN)
     step_id: str
-    attempt: int = Field(ge=1, le=3)
+    attempt: int = Field(ge=1)
     explanation: str
     evidence_refs: tuple[str, ...] = Field(default=(), max_length=16)
     unknowns: tuple[str, ...] = Field(default=(), max_length=16)
@@ -175,9 +175,7 @@ class TaskPendingDecisionSummary(PublicView):
     """The one open decision this run waits on."""
 
     request_id: UUID
-    kind: Literal[
-        "plan_confirmation", "clarification", "configuration", "recovery"
-    ]
+    kind: Literal["plan_confirmation", "clarification", "configuration", "recovery"]
     plan_revision: int = Field(ge=0)
     expected_digest: str | None = Field(default=None, pattern=SHA256_PATTERN)
     prompt: str | None = Field(default=None, max_length=10_000)
@@ -194,8 +192,8 @@ class TaskSummary(PublicView):
     revision: int = Field(default=0, ge=0)
     plan: TaskPlanSummary | None = None
     status: _TASK_STATUSES = "unknown"
-    steps: tuple[TaskStepSummary, ...] = Field(default=(), max_length=8)
-    skipped_steps: tuple[str, ...] = Field(default=(), max_length=8)
+    steps: tuple[TaskStepSummary, ...] = Field(default=())
+    skipped_steps: tuple[str, ...] = Field(default=())
     verified_outputs: tuple[TaskArtifactLink, ...] = Field(default=(), max_length=64)
     last_disposition: _DISPOSITIONS = "none"
     pending_decision: TaskPendingDecisionSummary | None = None
@@ -266,7 +264,7 @@ def read_task_summary(db, run_id: UUID) -> TaskSummary | None:
     shows. A pending recovery contributes its diagnosis, never a
     continuation.
     """
-    task = db.query(TaskRecord).filter_by(run_id=run_id).one_or_none()
+    task = task_for_run(db, run_id)
     if task is None:
         return None
 
@@ -286,11 +284,13 @@ def read_task_summary(db, run_id: UUID) -> TaskSummary | None:
             steps=tuple(
                 TaskPlanStepSummary(
                     id=step["id"],
-                    intent=step["intent"],
-                    depends_on=tuple(step.get("depends_on", [])),
+                    intent=step.get("intent") or step.get("title") or "",
+                    depends_on=tuple(step.get("depends_on") or step.get("dependencies") or ()),
                 )
                 for step in plan_steps
-                if isinstance(step, dict) and "id" in step and "intent" in step
+                if isinstance(step, dict)
+                and "id" in step
+                and ("intent" in step or "title" in step)
             ),
         )
 
@@ -338,9 +338,9 @@ def read_task_summary(db, run_id: UUID) -> TaskSummary | None:
     if published:
         by_id = {
             row.id: row
-            for row in db.query(Artifact).filter(
-                Artifact.id.in_([artifact_id for artifact_id, _item in published])
-            ).all()
+            for row in db.query(Artifact)
+            .filter(Artifact.id.in_([artifact_id for artifact_id, _item in published]))
+            .all()
         }
         for artifact_id, item in published:
             row = by_id.get(artifact_id)
@@ -378,7 +378,9 @@ def read_task_summary(db, run_id: UUID) -> TaskSummary | None:
             kind=decision_row.kind,
             plan_revision=decision_row.plan_revision,
             expected_digest=decision_row.expected_digest,
-            prompt=request.get("prompt") if isinstance(request.get("prompt"), str) else None,
+            prompt=request.get("prompt")
+            if isinstance(request.get("prompt"), str)
+            else None,
             expires_at=(
                 (
                     expires_at.replace(tzinfo=UTC)
@@ -392,7 +394,7 @@ def read_task_summary(db, run_id: UUID) -> TaskSummary | None:
         )
 
     return TaskSummary(
-        run_id=task.run_id,
+        run_id=run_id,
         mode=task.mode if task.mode in ("auto", "copilot") else "copilot",
         revision=task.current_revision,
         plan=plan_summary,
