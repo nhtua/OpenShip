@@ -76,10 +76,11 @@ services:
     command: ["pnpm", "run", "dev", "--host", "0.0.0.0"]
     environment:
       VITE_API_PROXY_TARGET: http://api:8000
-      # pnpm 11 defaults verify-deps-before-run to "install", but /app is
-      # mounted read-only and node_modules lives in a named volume, so the
-      # install can never succeed. Dependency changes require rebuilding this
-      # image and recreating the web_node_modules volume.
+      # pnpm 11 defaults verify-deps-before-run to "install"; runc 1.5.3 also
+      # cannot mkdirat the node_modules mountpoint under an ":ro" /app parent,
+      # so the bind stays writable while node_modules remains isolated in the
+      # named volume. Dependency changes require rebuilding this image and
+      # recreating the web_node_modules volume.
       pnpm_config_verify_deps_before_run: "false"
       # Force polling where the host bind mount does not relay filesystem events.
       OPENSHIP_VITE_WATCH_POLLING: "1"
@@ -87,7 +88,7 @@ services:
     # docker-compose.dev-ports.yml so Compose can interpolate its .env values.
     ports: !reset []
     volumes:
-      - ./apps/web:/app:ro
+      - ./apps/web:/app
       - web_node_modules:/app/node_modules
 
 volumes:
