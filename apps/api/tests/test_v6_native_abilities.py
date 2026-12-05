@@ -2202,7 +2202,7 @@ def test_all_v6_stages_enforce_run_budget_and_post_prompt_context_limits(
                     {
                         "assessment": {
                             "classification": "task",
-                            "explanation": "run python",
+                            "explanation": "reasoning: multi-step — run python",
                             "evidence_refs": [],
                             "missing_information": [],
                             "failure": "none",

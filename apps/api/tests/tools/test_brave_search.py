@@ -114,16 +114,19 @@ async def test_brave_uses_exact_binding_endpoint_and_maps_web_results(monkeypatc
     expected_tool = next(
         item for item in list_capability_manifests() if item.id == "brave_web_search"
     )
-    assert result.tool.id == "brave_web_search"
-    assert result.tool.version == expected_tool.version
-    assert result.tool.manifest_digest == expected_tool.manifest_digest
-    assert result.query == "deploy gVisor"
-    assert result.requested_count == 2
-    assert result.returned_count == 1
-    assert result.items[0].title == "First result"
-    assert result.items[0].snippet == "A useful snippet & more."
-    assert result.items[0].rank == 1
-    assert result.truncated is True
+    assert result.status == "succeeded"
+    assert result.observation is not None
+    assert result.failure is None
+    assert result.observation.tool.id == "brave_web_search"
+    assert result.observation.tool.version == expected_tool.version
+    assert result.observation.tool.manifest_digest == expected_tool.manifest_digest
+    assert result.observation.query == "deploy gVisor"
+    assert result.observation.requested_count == 2
+    assert result.observation.returned_count == 1
+    assert result.observation.items[0].title == "First result"
+    assert result.observation.items[0].snippet == "A useful snippet & more."
+    assert result.observation.items[0].rank == 1
+    assert result.observation.truncated is True
     assert len(calls) == 1
     assert calls[0]["params"] == {
         "q": "deploy gVisor",
@@ -148,15 +151,17 @@ async def test_missing_brave_key_fails_before_http_and_does_not_fallback(monkeyp
         "src.openship.tools.search.brave.BoundedSearchHttp", unexpected_http
     )
 
-    with pytest.raises(SearchToolError) as caught:
-        await search_brave(
-            SearchArguments(query="query"),
-            _context(credential=None),
-            InvocationControl(),
-        )
+    result = await search_brave(
+        SearchArguments(query="query"),
+        _context(credential=None),
+        InvocationControl(),
+    )
 
-    assert caught.value.code == "missing_credentials"
-    assert SENTINEL_KEY not in str(caught.value)
+    assert result.status == "failed"
+    assert result.observation is None
+    assert result.failure is not None
+    assert result.failure.code == "missing_credentials"
+    assert SENTINEL_KEY not in str(result.failure.message)
 
 
 @pytest.mark.asyncio
@@ -170,9 +175,12 @@ async def test_empty_success_is_valid_and_malformed_envelope_is_rejected(monkeyp
     empty = await search_brave(
         SearchArguments(query="query"), _context(), InvocationControl()
     )
-    assert empty.items == ()
-    assert empty.returned_count == 0
-    assert empty.truncated is False
+    assert empty.status == "succeeded"
+    assert empty.observation is not None
+    assert empty.failure is None
+    assert empty.observation.items == ()
+    assert empty.observation.returned_count == 0
+    assert empty.observation.truncated is False
 
     monkeypatch.setattr(
         "src.openship.tools.search.brave.BoundedSearchHttp",
@@ -180,11 +188,13 @@ async def test_empty_success_is_valid_and_malformed_envelope_is_rejected(monkeyp
             endpoint, **kwargs, payload={"web": {"results": "bad"}}
         ),
     )
-    with pytest.raises(SearchToolError) as caught:
-        await search_brave(
-            SearchArguments(query="query"), _context(), InvocationControl()
-        )
-    assert caught.value.code == "invalid_response"
+    failed = await search_brave(
+        SearchArguments(query="query"), _context(), InvocationControl()
+    )
+    assert failed.status == "failed"
+    assert failed.observation is None
+    assert failed.failure is not None
+    assert failed.failure.code == "invalid_response"
 
 
 @pytest.mark.asyncio
@@ -210,9 +220,12 @@ async def test_provider_echoed_credential_is_not_persisted_in_results(monkeypatc
         SearchArguments(query="query"), _context(), InvocationControl()
     )
 
-    assert result.items == ()
-    assert result.truncated is True
-    assert SENTINEL_KEY not in result.model_dump_json()
+    assert result.status == "succeeded"
+    assert result.observation is not None
+    assert result.failure is None
+    assert result.observation.items == ()
+    assert result.observation.truncated is True
+    assert SENTINEL_KEY not in result.observation.model_dump_json()
 
 
 @pytest.mark.asyncio
@@ -226,11 +239,13 @@ async def test_rejected_key_is_a_fixed_error_with_no_provider_or_fallback_detail
         ),
     )
 
-    with pytest.raises(SearchToolError) as caught:
-        await search_brave(
-            SearchArguments(query="query"), _context(), InvocationControl()
-        )
+    result = await search_brave(
+        SearchArguments(query="query"), _context(), InvocationControl()
+    )
 
-    assert caught.value.code == "authentication_error"
-    assert SENTINEL_KEY not in str(caught.value)
+    assert result.status == "failed"
+    assert result.observation is None
+    assert result.failure is not None
+    assert result.failure.code == "authentication_error"
+    assert SENTINEL_KEY not in str(result.failure.message)
     assert len(calls) == 1

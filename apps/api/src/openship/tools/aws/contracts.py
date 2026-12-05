@@ -14,10 +14,15 @@ from pydantic import (
     StrictFloat,
     StrictInt,
     field_validator,
+    model_validator,
 )
 
 from src.openship.artifacts.contracts import ArtifactRef
-from src.openship.capabilities.contracts import CapabilityRef, canonical_json
+from src.openship.capabilities.contracts import (
+    CapabilityRef,
+    ToolFailure,
+    canonical_json,
+)
 from src.openship.resources.contracts import ResourceBindingSummary
 
 _SHA256 = r"^[0-9a-f]{64}$"
@@ -115,6 +120,28 @@ class AwsReadObservation(AwsToolContract):
         if len(canonical_json(value)) > 64 * 1024:
             raise ValueError("AWS normalized evidence exceeds the storage limit")
         return value
+
+
+class AwsEnvelope(AwsToolContract):
+    """Explicit success/failure discriminant for the AWS read capability."""
+
+    status: Literal["succeeded", "failed"]
+    observation: AwsReadObservation | None = None
+    failure: ToolFailure | None = None
+
+    @model_validator(mode="after")
+    def _status_matches_payloads(self) -> AwsEnvelope:
+        if self.status == "succeeded":
+            if self.observation is None:
+                raise ValueError("succeeded envelope requires an observation")
+            if self.failure is not None:
+                raise ValueError("succeeded envelope must not carry a failure")
+        else:
+            if self.observation is not None:
+                raise ValueError("failed envelope must not carry an observation")
+            if self.failure is None:
+                raise ValueError("failed envelope requires a failure")
+        return self
 
 
 class AwsReadResult(AwsToolContract):

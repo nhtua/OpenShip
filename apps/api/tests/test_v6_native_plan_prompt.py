@@ -129,3 +129,12 @@ def test_envelope_requires_a_read_origin_before_a_consumer() -> None:
     text = _envelope_text()
     assert "workspace_read_file" in text, "a consumer must select an earlier read step"
     assert "download is not a read" in text.lower(), "a download alone never authorizes bytes"
+
+
+def test_envelope_bounds_image_structure_floors_to_the_step_canvas() -> None:
+    text = _envelope_text()
+    assert "minimum_width" in text, "the reviewed-check line still names the floor fields"
+    assert "at or below its own step's rendered canvas" in text, (
+        "an image_structure floor the code cannot render fails the judge honestly"
+    )
+    assert "(figsize*dpi)" in text, "the floor must match the code's figsize*dpi canvas"

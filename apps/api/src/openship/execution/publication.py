@@ -34,6 +34,7 @@ from src.openship.runs.models import Event
 from src.openship.runs.queue import Claim
 from src.openship.tools.search.contracts import (
     SearchArguments,
+    SearchEnvelope,
     SearchObservation,
     SearchToolResult,
 )
@@ -727,6 +728,18 @@ def publish_tool_result(
     generic_publication = (
         definition is not None and definition.external_publication_hook is not None
     )
+    if (
+        definition is not None
+        and definition.handler_result_model is SearchEnvelope
+        and hasattr(observation, "status")
+    ):
+        try:
+            envelope = SearchEnvelope.model_validate(observation)
+        except ValidationError as exc:
+            raise ToolPublicationError("invalid_tool_output") from exc
+        if envelope.status == "failed":
+            raise ToolPublicationError(envelope.failure.code)
+        observation = envelope.observation
     normalized = (
         validate_search_observation(operation, observation)
         if definition is None

@@ -40,6 +40,11 @@ from src.openship.execution.models import ToolOperation
 from src.openship.providers.errors import ProviderError
 from src.openship.runs.models import Run, RunJob
 from src.openship.runs.queue import Claim
+from src.openship.runs.sessions.evidence import (
+    EvidenceCatalog,
+    EvidenceRef,
+    _catalog_digest,
+)
 from src.openship.runs.sessions.models import ConversationSession
 from src.openship.runs.tasks.contracts import (
     TaskContext,
@@ -103,6 +108,29 @@ def _python_ref():
 def _execution_for(lane):
     """The pinned snapshot the lane's Run carries, rebuilt for the doors."""
     return ExecutionConfigV6.model_validate_json(lane["execution_json"])
+
+
+def _draft_catalog(lane):
+    """The stage receipt naming the admitted request and the upload."""
+    msg_id = uuid.uuid4()
+    payload = {
+        "session_id": lane["session_id"],
+        "run_id": lane["run_id"],
+        "admitted_message_ids": (msg_id,),
+        "message_refs": (EvidenceRef(kind="message", id=msg_id, text=_GOAL),),
+        "artifact_refs": (
+            EvidenceRef(
+                kind="artifact",
+                id=lane["uploaded_id"],
+                sha256=WAGES_SHA,
+                size_bytes=len(WAGES_CSV),
+                media_type="text/plain",
+                display_name="wages.csv",
+            ),
+        ),
+        "result_refs": (),
+    }
+    return EvidenceCatalog(**payload, digest=_catalog_digest(payload))
 
 
 def _store(monkeypatch, tmp_path):
@@ -889,6 +917,84 @@ def test_model_selected_target_cannot_change_requested_goal(monkeypatch, tmp_pat
             catalog=None,
         )
     assert refused.value.code == "invalid_response"
+
+
+def test_required_semantic_draft_without_reviewed_predicate_is_refused(monkeypatch, tmp_path):
+    """A plan whose required semantic check is a bare question is refused."""
+    lane = _lane(monkeypatch, tmp_path)
+    draft = {
+        "goal": _GOAL,
+        "summary": "One step reports the mean.",
+        "constraints": [],
+        "steps": [
+            {
+                "id": "produce",
+                "title": "Publish result.json",
+                "capability": "python_execute",
+                "input_names": ["wages.csv"],
+                "output_aliases": ["result"],
+                "reviewed_checks": [
+                    {
+                        "criterion_id": "meaning",
+                        "kind": "semantic",
+                        "required": True,
+                        "question": "Does result.json report the requested mean wage?",
+                    }
+                ],
+            }
+        ],
+    }
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            draft,
+            task_id=lane["task_id"],
+            revision=1,
+            execution=_execution_for(lane),
+            catalog=_draft_catalog(lane),
+        )
+    assert refused.value.code == "invalid_response"
+    assert "reviewed predicate" in refused.value.safe_message
+
+
+def test_required_semantic_draft_with_reviewed_predicate_validates(monkeypatch, tmp_path):
+    """An attached closed-set predicate reaches the judge, never a method abstention."""
+    lane = _lane(monkeypatch, tmp_path)
+    draft = {
+        "goal": _GOAL,
+        "summary": "One step reports the mean.",
+        "constraints": [],
+        "steps": [
+            {
+                "id": "produce",
+                "title": "Publish result.json",
+                "capability": "python_execute",
+                "input_names": ["wages.csv"],
+                "output_aliases": ["result"],
+                "reviewed_checks": [
+                    {
+                        "criterion_id": "meaning",
+                        "kind": "semantic",
+                        "required": True,
+                        "question": "Does result.json report the requested mean wage?",
+                        "output_alias": "result",
+                        "predicate": "equal_normalized",
+                        "left_path": ["mean"],
+                        "right_path": ["result", "mean"],
+                    }
+                ],
+            }
+        ],
+    }
+    plan = validate_plan_draft(
+        draft,
+        task_id=lane["task_id"],
+        revision=1,
+        execution=_execution_for(lane),
+        catalog=_draft_catalog(lane),
+    )
+    check = plan.steps[0].completion_criteria[0]
+    assert check.predicate == "equal_normalized"
+    assert check.evidence_bindings
 
 
 def test_required_semantic_without_reviewed_method_stays_unverified(monkeypatch, tmp_path):

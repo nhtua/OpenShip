@@ -95,7 +95,9 @@ def _interpret_entry(classification: str, explanation: str) -> dict:
                     {
                         "assessment": {
                             "classification": classification,
-                            "explanation": explanation,
+                            "explanation": f"reasoning: multi-step — {explanation}"
+                            if classification == "task"
+                            else explanation,
                             "evidence_refs": [],
                             "missing_information": [],
                             "failure": "none",

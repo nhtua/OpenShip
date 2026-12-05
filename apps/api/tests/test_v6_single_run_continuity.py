@@ -85,7 +85,9 @@ def _interpret_entry(classification: str, explanation: str, missing: list[str] |
                     {
                         "assessment": {
                             "classification": classification,
-                            "explanation": explanation,
+                            "explanation": f"reasoning: multi-step — {explanation}"
+                            if classification == "task"
+                            else explanation,
                             "evidence_refs": [],
                             "missing_information": missing or [],
                             "failure": "none",
