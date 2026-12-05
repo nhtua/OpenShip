@@ -1,7 +1,7 @@
 ---
 type: guide
 summary: Development setup details, sandbox images, native/custom services, tests, and contributor checks.
-date: 2026-11-07
+date: 2026-12-04
 status: current
 ---
 
@@ -301,6 +301,60 @@ port 8000. API docs are at [http://localhost:8000/docs](http://localhost:8000/do
 The dependency command also starts local NATS NUI at
 [http://localhost:31311](http://localhost:31311). Its imported operator profile
 can modify broker state; keep it on a trusted workstation.
+
+## Implementing new tools: result contract
+
+Built-in tool families define their result contract in
+`apps/api/src/openship/tools/<family>/contracts.py`. New tools must ship the
+frozen envelope vocabulary already in force so the gateway and orchestrator
+map outcomes uniformly: `status: Literal["succeeded", "failed"]`, and the
+`observation`/`failure` payloads are populated if and only if the status
+matches — a `succeeded` envelope carries an observation and never a failure,
+a `failed` envelope carries a failure and never an observation. The `ToolFailure.code`
+vocabulary is unchanged: `invalid_response`, `missing_credentials`, `cancelled`,
+`provider_unavailable`, `authentication_error`, `output_limit_exceeded`.
+See [tool availability](operations/tool-availability.md) for which tools a
+deployment exposes.
+
+**Sanitize, do not raise:** text re-encodes use `errors="replace"`, so a
+populated payload never raises `invalid_response` for an encoding edge case.
+Never raise `invalid_response` for encoding problems on populated data —
+sanitize the text and keep the result `succeeded`.
+
+The envelope shape, verbatim from `tools/search/contracts.py`:
+
+```python
+class SearchEnvelope(SearchContract):
+    status: Literal["succeeded", "failed"]
+    observation: SearchObservation | None = None
+    failure: ToolFailure | None = None
+
+    @model_validator(mode="after")
+    def _status_matches_payloads(self) -> SearchEnvelope:
+        if self.status == "succeeded":
+            if self.observation is None:
+                raise ValueError("succeeded envelope requires an observation")
+            if self.failure is not None:
+                raise ValueError("succeeded envelope must not carry a failure")
+        else:
+            if self.observation is not None:
+                raise ValueError("failed envelope must not carry an observation")
+            if self.failure is None:
+                raise ValueError("failed envelope requires a failure")
+        return self
+```
+
+Checklist for adding a new tool:
+
+1. Define the envelope in the family's `contracts.py` with the same
+   `status`/`observation`/`failure` mutual-population validator.
+2. Return `succeeded`/`failed` envelopes; never raise the family's tool error
+   (e.g. `SearchToolError`) for payload-shape issues — encode them as a
+   `failed` envelope with a `ToolFailure.code`.
+3. Wire the gateway status so transport reports derive from
+   `envelope.status`, not from exceptions.
+4. Add tests covering both branches: `succeeded` carries an observation and
+   no failure, `failed` carries a failure and no observation.
 
 ## Tests and contributor checks
 

@@ -50,7 +50,7 @@ from src.openship.tools.aws.s3_storage import (
 from src.openship.tools.search.brave import search_brave
 from src.openship.tools.search.contracts import (
     SearchArguments,
-    SearchObservation,
+    SearchEnvelope,
     SearchToolResult,
 )
 from src.openship.tools.search.http import SearchToolError
@@ -604,7 +604,7 @@ def _builtin_definition(manifest: CapabilityManifestLike) -> ToolDefinitionEntry
             argument_model=SearchArguments,
             result_model=SearchToolResult,
             handler=handler,
-            handler_result_model=SearchObservation,
+            handler_result_model=SearchEnvelope,
             query_projector=lambda arguments: arguments.query,
             output_validator=_search_output,
             error_mapper=_search_error,

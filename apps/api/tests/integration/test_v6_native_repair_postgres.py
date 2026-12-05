@@ -315,7 +315,7 @@ def _interpret_task_response(intent="Compute the mean wage into result.json"):
                     {
                         "assessment": {
                             "classification": "task",
-                            "explanation": intent,
+                            "explanation": f"reasoning: multi-step — {intent}",
                             "evidence_refs": [],
                             "missing_information": [],
                             "failure": "none",

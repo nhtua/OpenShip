@@ -1001,7 +1001,7 @@ def test_bounded_envelope_correction_and_truthful_plan_refusal_code(monkeypatch,
     interp_answers = iter(
         [
             "not json at all",
-            json.dumps({"assessment": {"classification": "task", "explanation": "ok", "evidence_refs": [], "missing_information": []}}),
+            json.dumps({"assessment": {"classification": "task", "explanation": "reasoning: multi-step — ok", "evidence_refs": [], "missing_information": []}}),
         ]
     )
 
@@ -1258,7 +1258,7 @@ def _interpret_task_response(intent: str = "Compute the mean wage into result.js
                     {
                         "assessment": {
                             "classification": "task",
-                            "explanation": intent,
+                            "explanation": f"reasoning: multi-step — {intent}",
                             "evidence_refs": [],
                             "missing_information": [],
                             "failure": "none",

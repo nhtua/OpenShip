@@ -151,7 +151,9 @@ def _interpretation_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) ->
             citations.prompt,
             (
                 "classification is one of informational|clarification|task|blocked; "
-                "failure is one of none|known|material|uncertain|denied|policy|budget."
+                "failure is one of none|known|material|uncertain|denied|policy|budget. "
+                "Begin explanation with 'reasoning: single-hop|multi-step — ' "
+                "before classifying."
             ),
             (
                 f"The capabilities this run may use: {capabilities}. "
@@ -167,6 +169,43 @@ def _interpretation_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) ->
             ),
         )
     )
+
+
+def _plan_stage_of(classification: str, explanation: str) -> str:
+    """The cursor stage an interpreted turn earns: ``task`` only for multi-step.
+
+    The classification vocabulary stays intact, but the forced reasoning
+    block inside ``explanation`` owns the plan route: only a ``multi-step``
+    verdict — a multi-tool or multi-stage intent such as search -> fetch ->
+    process -> continue — emits the ``task`` stage the graph routes to
+    ``plan``. A single-hop turn stays on its classification's own stage
+    (``answer`` even for a ``task`` classification, never ``not_ready``
+    aside from clarification/blocked), so an informational answer never
+    starts a plan and dispatches nothing.
+    """
+    routing = {
+        "informational": "answer",
+        "clarification": "not_ready",
+        "task": "answer",
+        "blocked": "not_ready",
+    }[classification]
+    return "task" if _reasoning_is_multi_step(explanation) else routing
+
+
+def _reasoning_is_multi_step(explanation: str) -> bool:
+    """Was the forced reasoning block's verdict multi-step?
+
+    The envelope accepts no extra keys, so the reasoning verdict rides inside
+    ``explanation``: the prompt requires it to open with
+    ``reasoning: single-hop|multi-step — <complexity assessment>``. Only an
+    explicit ``multi-step`` verdict — a multi-tool or multi-stage intent such
+    as search -> fetch -> process -> continue — earns the ``task`` stage; a
+    single-hop turn stays on the ``answer`` route even when it was
+    classified as work, because nothing here invents a plan.
+    """
+    head, _, _ = explanation.partition("—")
+    marker, _, verdict = head.partition(":")
+    return "reasoning" in marker and "multi-step" in verdict
 
 
 def _assessment_of(envelope: dict) -> Interpretation:
@@ -382,16 +421,11 @@ def build_nodes(
                     "prompt": prompt,
                 },
             }
-        routing = {
-            "informational": "answer",
-            "clarification": "not_ready",
-            "task": "task",
-            "blocked": "not_ready",
-        }[classification]
+        stage = _plan_stage_of(classification, payload.get("explanation") or "")
         result: dict = {
             "interpretation": payload,
             "cursor": {
-                "stage": routing,
+                "stage": stage,
                 "run_id": str(runtime.run_id),
                 # The receipt this stage committed: planning replays exactly
                 # this admission instead of re-deriving - and drifting - its
@@ -400,10 +434,10 @@ def build_nodes(
                 # A fresh user turn plans a brand-new revision: it never owes
                 # the previous turn's step set, so planning skips the revision
                 # classifier for it.
-                "new_turn_plan": routing == "task",
+                "new_turn_plan": stage == "task",
             },
         }
-        if routing in ("answer", "task"):
+        if stage in ("answer", "task"):
             result["task_cursor"] = None
         return result
 

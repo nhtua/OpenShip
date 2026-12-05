@@ -1933,7 +1933,7 @@ def _master_interpret_task() -> dict:
                     {
                         "assessment": {
                             "classification": "task",
-                            "explanation": "Chart the named wage table.",
+                            "explanation": "reasoning: multi-step — Chart the named wage table.",
                             "evidence_refs": [],
                             "missing_information": [],
                             "failure": "none",

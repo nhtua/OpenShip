@@ -7,7 +7,7 @@
     },
     "answer": {
       "parts": [
-        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"The turn asks for a chart drawn over the supplied wage observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step — The turn asks for a chart drawn over the supplied wage observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
       ],
       "finish_reason": "stop",
       "usage": [
