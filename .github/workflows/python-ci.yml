@@ -153,7 +153,12 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
+      # The migration test pins a reviewed BASE commit and proves the alembic
+      # tree byte-for-byte against it, so this lane needs the full history
+      # that carries that ref, not the default depth-1 shallow clone.
       - uses: actions/checkout@v4
+        with:
+          depth: 0
       - uses: astral-sh/setup-uv@v2
         with:
           enable-cache: true
