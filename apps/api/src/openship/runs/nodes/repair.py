@@ -64,8 +64,9 @@ def validate_optional_citations(catalog, text: str) -> None:
         require_citations(catalog, tokens)
     except EvidenceReferenceError as invalid:
         raise ProviderError(
-            "evidence_reference_invalid",
+            "invalid_response",
             safe_message=str(invalid),
+            cause=invalid,
         ) from invalid
 
 

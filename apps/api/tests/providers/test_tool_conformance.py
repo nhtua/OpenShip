@@ -446,7 +446,7 @@ def test_duplicate_tool_definitions_are_rejected():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("adapter", ("anthropic", "google", "openai_compatible"))
+@pytest.mark.parametrize("adapter", ("anthropic", "google"))
 async def test_unqualified_adapters_reject_tool_requests_before_dispatch(adapter):
     case = adapter_case(
         adapter=adapter,

@@ -220,6 +220,46 @@ def test_model_specific_tool_reasoning_option_is_scoped_to_openai():
         )
 
 
+def test_reasoning_options_are_scoped_to_openai_compatible():
+    """openai_compatible accepts reasoning_budget_tokens (>=0) and reasoning_effort."""
+    from src.openship.providers.contracts import AdapterOptions
+
+    for budget in (4000, 0):
+        options = AdapterOptions(
+            adapter="openai_compatible",
+            endpoint_implementation="chat-completions",
+            authentication="none",
+            stream_usage_supported=True,
+            output_limit_parameter="max_tokens",
+            reasoning_budget_tokens=budget,
+            reasoning_effort="medium",
+        )
+        assert options.reasoning_budget_tokens == budget
+        assert options.reasoning_effort == "medium"
+
+    with pytest.raises(ValidationError):
+        AdapterOptions(
+            adapter="openai_compatible",
+            endpoint_implementation="chat-completions",
+            authentication="none",
+            stream_usage_supported=True,
+            output_limit_parameter="max_tokens",
+            reasoning_budget_tokens=-1,
+        )
+
+    for kwargs in (
+        {"adapter": "openai", "output_limit_parameter": "max_tokens"},
+        {"adapter": "anthropic", "server_side_fallback": False},
+        {
+            "adapter": "google",
+            "native_api_version": "v1",
+            "automatic_function_calling": False,
+        },
+    ):
+        with pytest.raises(ValidationError):
+            AdapterOptions(**kwargs, reasoning_budget_tokens=4000)
+
+
 def test_message_order_and_content_survive_a_json_round_trip():
     """Conversation turns keep role, text, and order — the input to every adapter."""
     messages = (

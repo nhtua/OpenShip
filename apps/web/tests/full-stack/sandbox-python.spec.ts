@@ -27,8 +27,10 @@ test('lets a chat turn download a CSV, chart it with sandbox Python, and preview
   const card = page.getByTestId('python-operation').last()
   await expect(card).toBeVisible()
   await expect(card.getByTestId('python-operation-status')).toContainText('Completed', { timeout: 180_000 })
+  await card.getByTestId('python-operation-toggle').click()
   await expect(card.getByTestId('python-stdout')).toContainText('4 rows charted')
 
+  await card.getByRole('button', { name: 'Show chart.png' }).click()
   await expect(card.getByTestId('chart-preview')).toBeVisible()
   await expect(card.getByTestId('chart-preview')).toHaveAttribute('alt', 'chart.png preview')
   await expect(card.getByTestId('preview-unavailable')).toHaveCount(0)
@@ -39,5 +41,6 @@ test('lets a chat turn download a CSV, chart it with sandbox Python, and preview
   await expect(resumeButton).toBeEnabled()
   await resumeButton.click()
   await expect(card.getByTestId('python-operation-status')).toContainText('Completed', { timeout: 120_000 })
+  await card.getByRole('button', { name: 'Show chart.png' }).click()
   await expect(card.getByTestId('chart-preview')).toBeVisible()
 })

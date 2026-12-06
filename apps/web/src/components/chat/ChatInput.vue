@@ -162,7 +162,7 @@ const automaticToolDisabledReason = computed(() => {
   }
   if (
     !effectiveProfile.value?.available ||
-    effectiveProfile.value.adapter !== 'openai' ||
+    (effectiveProfile.value.adapter !== 'openai' && effectiveProfile.value.adapter !== 'openai_compatible') ||
     effectiveProfile.value.capabilities.tool_calls !== true ||
     effectiveProfile.value.capabilities.parallel_tool_calls === true
   ) return 'Choose a model with sequential tool-call support.'

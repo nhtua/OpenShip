@@ -46,6 +46,7 @@ def test_single_hop_question_stays_on_answer_stage():
     )
     assert not _reasoning_is_multi_step(explanation)
     assert _plan_stage_of("informational", explanation) == "answer"
+    assert _plan_stage_of("task", explanation) == "task"
 
 
 def test_reasoning_marker_cannot_escape_explanation_shape():

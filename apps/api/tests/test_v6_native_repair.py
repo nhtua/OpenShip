@@ -2509,3 +2509,24 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
     assert len(assistant_msgs) == 1
     assert "35.0" in assistant_msgs[0]
 
+
+def test_validate_optional_citations_raises_valid_provider_error_on_unadmitted_token():
+    """Unadmitted citation tokens must raise ProviderError('invalid_response'), not ValueError."""
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.nodes.repair import validate_optional_citations
+    from src.openship.runs.sessions.evidence import EvidenceCatalog, _catalog_digest
+
+    payload = {
+        "session_id": uuid.uuid4(),
+        "run_id": uuid.uuid4(),
+        "admitted_message_ids": (),
+        "message_refs": (),
+        "artifact_refs": (),
+        "result_refs": (),
+    }
+    catalog = EvidenceCatalog(**payload, digest=_catalog_digest(payload))
+    with pytest.raises(ProviderError) as caught:
+        validate_optional_citations(catalog, "bad ref message:00000000-0000-0000-0000-000000000000")
+    assert caught.value.code == "invalid_response"
+
+

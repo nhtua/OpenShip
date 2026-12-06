@@ -98,29 +98,119 @@ function chartedOperation(overrides: Record<string, unknown> = {}): Record<strin
 }
 
 describe('PythonOperation', () => {
-  it('shows progress, safe failure copy, and stdout for a fileless run', async () => {
-    const running = mount(PythonOperation, { props: { operation: operation({ status: 'running' }) } })
+  it('ticks live duration while running and stops when settled', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-11-05T00:00:02.000Z'))
+      const wrapper = mount(PythonOperation, {
+        props: {
+          operation: operation({
+            status: 'running',
+            attempts: [
+              {
+                id: 'attempt-1',
+                operation_id: 'operation-1',
+                ordinal: 1,
+                fence: 1,
+                dispatch_started_at: '2026-11-05T00:00:00.000Z',
+                finished_at: null,
+                outcome: 'started',
+                error_code: null,
+              },
+            ],
+            created_at: '2026-11-05T00:00:00.000Z',
+            finished_at: null,
+          }),
+        },
+      })
+      expect(wrapper.get('[data-testid="python-operation-duration"]').text()).toBe('2.0s')
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(wrapper.get('[data-testid="python-operation-duration"]').text()).toBe('5.0s')
+      await wrapper.setProps({
+        operation: operation({
+          status: 'succeeded',
+          created_at: '2026-11-05T00:00:00.000Z',
+          finished_at: '2026-11-05T00:00:03.400Z',
+        }),
+      })
+      expect(wrapper.get('[data-testid="python-operation-duration"]').text()).toBe('3.4s')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('starts collapsed by default, shows duration, and reveals stdout and error output when expanded', async () => {
+    const running = mount(PythonOperation, {
+      props: {
+        operation: operation({
+          status: 'running',
+          created_at: '2026-11-05T00:00:00Z',
+          updated_at: '2026-11-05T00:00:00Z',
+          finished_at: null,
+        }),
+      },
+    })
     expect(running.get('[data-testid="python-operation-status"]').text()).toBe('Running')
+    expect(running.get('[data-testid="python-sandbox-icon"]').classes()).toContain('pi-shield')
+    expect(running.get('[data-testid="python-operation-toggle"]').classes()).toContain('cursor-pointer')
+    expect(running.get('[data-testid="python-operation-duration"]').text()).toMatch(/^\d+(\.\d+)?s$|^\d+m \d+s$|^\d+h \d+m$/)
+    expect(running.find('[data-testid="python-operation-details"]').exists()).toBe(false)
+    await running.get('[data-testid="python-operation-toggle"]').trigger('click')
     expect(running.find('[data-testid="python-stdout"]').exists()).toBe(false)
+    running.unmount()
+
+    const withProfile = mount(PythonOperation, {
+      props: {
+        operation: operation({
+          profile_id: 'logs-data',
+          query: 'a'.repeat(80),
+          created_at: '2026-11-05T00:00:00Z',
+          finished_at: '2026-11-05T00:00:02.100Z',
+        }),
+      },
+    })
+    expect(withProfile.get('[data-testid="python-operation-toggle"]').text()).toContain('Python Execution')
+    expect(withProfile.get('[data-testid="python-sandbox-profile"]').text()).toBe('Logs and data')
+    expect(withProfile.get('[data-testid="python-operation-params"]').text()).toBe(`${'a'.repeat(59)}…`)
+    withProfile.unmount()
 
     const failed = mount(PythonOperation, {
       props: {
         operation: operation({
           status: 'failed',
-          error_code: 'sandbox_timeout',
-          error: { code: 'sandbox_timeout', message: 'The sandbox command timed out.' },
+          error_code: 'python_exception',
+          error: { code: 'python_exception', message: 'Python exited with code 1: FileNotFoundError' },
+          result: {
+            diagnostic_excerpt: 'Traceback (most recent call last):\n  File "main.py", line 5\nFileNotFoundError: OPENSHIP_INPUT_DIR/read_csv',
+            exception_type: 'FileNotFoundError',
+            exception_message: 'OPENSHIP_INPUT_DIR/read_csv',
+          },
+          created_at: '2026-11-05T00:00:00.000Z',
+          finished_at: '2026-11-05T00:00:04.250Z',
         }),
       },
     })
     expect(failed.get('[data-testid="python-operation-status"]').text()).toBe('Failed')
-    expect(failed.get('[role="alert"]').text()).toContain('timed out')
+    expect(failed.get('[data-testid="python-operation-duration"]').text()).toBe('4.3s')
+    expect(failed.find('[data-testid="python-error-output"]').exists()).toBe(false)
+    await failed.get('[data-testid="python-operation-toggle"]').trigger('click')
+    expect(failed.get('[role="alert"]').text()).toContain('FileNotFoundError')
+    expect(failed.get('[data-testid="python-error-output"]').text()).toContain('Traceback (most recent call last):')
+    expect(failed.get('[data-testid="python-error-output"]').text()).toContain('OPENSHIP_INPUT_DIR/read_csv')
+    failed.unmount()
 
     const plain = operation({
       result: { source: ref('source-artifact', 'text/plain'), outputs: {}, exit_code: 0, stdout: '42\nhttps://model-mentioned.example/not-linked.png\n', stderr: '' },
+      created_at: '2026-11-05T00:00:00Z',
+      finished_at: '2026-11-05T00:01:05Z',
     })
     const settled = mount(PythonOperation, { props: { operation: plain } })
     await flushPromises()
     expect(settled.get('[data-testid="python-operation-status"]').text()).toBe('Completed')
+    expect(settled.get('[data-testid="python-operation-duration"]').text()).toBe('1m 5s')
+    expect(settled.find('[data-testid="python-stdout"]').exists()).toBe(false)
+    await settled.get('[data-testid="python-operation-toggle"]').trigger('click')
     expect(settled.get('[data-testid="python-stdout"]').text()).toContain('42')
     const images = settled.findAll('img')
     expect(images).toHaveLength(0)
@@ -128,13 +218,30 @@ describe('PythonOperation', () => {
     expect(anchoredExternal).toHaveLength(0)
     // The mentioned URL must stay text, never a resource the browser fetches.
     expect(settled.html().includes('src="http')).toBe(false)
+    settled.unmount()
   })
 
-  it('previews only owned PNG and JPEG outputs of the operation', async () => {
+  it('keeps output files collapsed by default and lazy-loads previews only when expanded', async () => {
     vi.mocked(runsApi.resumeChatPython).mockReset()
-    vi.mocked(artifactsApi.download).mockReset().mockReturnValue({ data: new Blob([Uint8Array.from([139, 80, 78, 71])]) })
+    vi.mocked(artifactsApi.download).mockReset().mockImplementation((id: string) =>
+      id === 'report-artifact'
+        ? Promise.resolve({ data: new Blob(['report output body']) })
+        : Promise.resolve({ data: new Blob([Uint8Array.from([139, 80, 78, 71])]) }),
+    )
     const wrapper = mount(PythonOperation, { props: { operation: chartedOperation() } })
     await flushPromises()
+    expect(artifactsApi.download).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="python-operation-toggle"]').trigger('click')
+    expect(wrapper.findAll('[data-testid="chart-preview"]')).toHaveLength(0)
+    expect(wrapper.findAll('[data-testid="text-preview"]')).toHaveLength(0)
+    expect(artifactsApi.download).not.toHaveBeenCalled()
+
+    await wrapper.get('button[aria-label="Show chart.png"]').trigger('click')
+    await wrapper.get('button[aria-label="Show photo.jpg"]').trigger('click')
+    await wrapper.get('button[aria-label="Show report.txt"]').trigger('click')
+    await flushPromises()
+
     const previews = wrapper.findAll('[data-testid="chart-preview"]')
     expect(previews).toHaveLength(2)
     expect(previews.map((node) => node.attributes('alt'))).toEqual(['chart.png preview', 'photo.jpg preview'])
@@ -143,8 +250,12 @@ describe('PythonOperation', () => {
     }
     expect(wrapper.find('img[alt="report.txt preview"]').exists()).toBe(false)
     expect(wrapper.find('img[alt="python-step.py preview"]').exists()).toBe(false)
-    const downloadButtons = wrapper.findAll('button', (node) => String(node.attributes('aria-label') ?? '').startsWith('Download '))
+    const textPreviews = wrapper.findAll('[data-testid="text-preview"]')
+    expect(textPreviews).toHaveLength(1)
+    expect(textPreviews[0].text()).toBe('report output body')
+    const downloadButtons = wrapper.findAll('button').filter((node) => String(node.attributes('aria-label') ?? '').startsWith('Download '))
     expect(downloadButtons.map((node) => node.attributes('aria-label'))).toEqual(['Download chart.png', 'Download photo.jpg', 'Download report.txt'])
+    wrapper.unmount()
   })
 
   it('revokes replaced and unmounted preview URLs', async () => {
@@ -156,6 +267,8 @@ describe('PythonOperation', () => {
       artifacts: [artifact('source-artifact', 'python-step.py', 'text/plain'), artifact('chart-artifact', 'chart.png', 'image/png')],
     })
     const wrapper = mount(PythonOperation, { props: { operation: first } })
+    await wrapper.get('[data-testid="python-operation-toggle"]').trigger('click')
+    await wrapper.get('button[aria-label="Show chart.png"]').trigger('click')
     await flushPromises()
     expect(wrapper.findAll('[data-testid="chart-preview"]')).toHaveLength(1)
     const replaced = operation({
@@ -165,6 +278,7 @@ describe('PythonOperation', () => {
       artifacts: [artifact('source-artifact', 'python-step.py', 'text/plain'), artifact('other-chart', 'other-chart.jpg', 'image/jpeg')],
     })
     await wrapper.setProps({ operation: replaced })
+    await wrapper.get('button[aria-label="Show other-chart.jpg"]').trigger('click')
     await flushPromises()
     expect(wrapper.findAll('[data-testid="chart-preview"]')).toHaveLength(1)
     expect(revokedUrls).toEqual([createdUrls[0]])
@@ -189,6 +303,8 @@ describe('PythonOperation', () => {
       artifacts: [artifact('source-artifact', 'python-step.py', 'text/plain'), artifact('chart-artifact', 'chart.png', 'image/png')],
     })
     const wrapper = mount(PythonOperation, { props: { operation: singleChart } })
+    await wrapper.get('[data-testid="python-operation-toggle"]').trigger('click')
+    await wrapper.get('button[aria-label="Show chart.png"]').trigger('click')
     const moved = operation({ id: 'operation-2', conversation_id: 'conversation-2' })
     await wrapper.setProps({ operation: moved })
     resolve({ data: new Blob([Uint8Array.from([2])]) })
@@ -196,16 +312,21 @@ describe('PythonOperation', () => {
     expect(wrapper.findAll('[data-testid="chart-preview"]')).toHaveLength(0)
     expect(createdUrls).toHaveLength(0)
     expect(vi.mocked(artifactsApi.download).mock.calls.map((call) => String(call[0]))).toEqual(['chart-artifact'])
+    wrapper.unmount()
   })
 
   it('offers the retained chart download without re-executing', async () => {
     vi.mocked(artifactsApi.download).mockReset().mockReturnValue({ data: new Blob([Uint8Array.from([9])]) })
     const wrapper = mount(PythonOperation, { props: { operation: chartedOperation() } })
+    await wrapper.get('[data-testid="python-operation-toggle"]').trigger('click')
+    await wrapper.get('button[aria-label="Show chart.png"]').trigger('click')
+    await wrapper.get('button[aria-label="Show photo.jpg"]').trigger('click')
     await flushPromises()
     expect(artifactsApi.download).toHaveBeenCalledTimes(2)
     await wrapper.get('button[aria-label="Download chart.png"]').trigger('click')
     expect(wrapper.emitted('download')?.[0]).toEqual(['chart-artifact', 'chart.png'])
     expect(artifactsApi.download).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
   })
 
   it('submits one continuation and disables duplicate resume submissions', async () => {
@@ -215,6 +336,7 @@ describe('PythonOperation', () => {
     vi.mocked(runsApi.resumeChatPython).mockReset().mockImplementation(() => new Promise((done) => { resolve = done; return undefined }))
     vi.mocked(artifactsApi.download).mockReset().mockReturnValue({ data: new Blob([Uint8Array.from([3])]) })
     const wrapper = mount(PythonOperation, { props: { operation: chartedOperation(), canResume: true } })
+    await wrapper.get('[data-testid="python-operation-toggle"]').trigger('click')
     await wrapper.get('[data-testid="resume-last-step"]').trigger('click')
     await wrapper.get('[data-testid="resume-last-step"]').trigger('click')
     expect(runsApi.resumeChatPython).toHaveBeenCalledTimes(1)
@@ -227,6 +349,7 @@ describe('PythonOperation', () => {
     expect(runsApi.resumeChatPython).toHaveBeenCalledTimes(1)
     expect(wrapper.get('[data-testid="resume-last-step"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="resume-beginning"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
   })
 
   it('renders python operations as python cards inside the tool card', async () => {
@@ -271,6 +394,7 @@ describe('PythonOperation', () => {
       },
     })
     const wrapper = mount(PythonOperation, { props: { operation: failedReport } })
+    await wrapper.get('[data-testid="python-operation-toggle"]').trigger('click')
     await flushPromises()
     // The lane states its own status word and error words, from the record.
     expect(wrapper.get('[data-testid="python-report-status"]').text()).toBe('failed')
@@ -281,7 +405,7 @@ describe('PythonOperation', () => {
     const linkWords = wrapper.findAll('[data-testid="python-report-link"]')
     expect(linkWords.map((node) => node.text())).toEqual(['source-artifact-1', 'report-lane-1'])
     // No affordance ever reaches those failed links.
-    expect(wrapper.findAll('button', (node) => String(node.attributes('aria-label') ?? '').startsWith('Download '))).toHaveLength(0)
+    expect(wrapper.findAll('button').filter((node) => String(node.attributes('aria-label') ?? '').startsWith('Download '))).toHaveLength(0)
     expect(wrapper.emitted('download')).toBeUndefined()
     wrapper.unmount()
   })
@@ -290,6 +414,7 @@ describe('PythonOperation', () => {
     const HOSTILE = '<img onerror=alert(1) on src=x>'
     const hostileReport = operation({
       status: 'failed',
+      result: { diagnostic_excerpt: HOSTILE },
       python_report: {
         schema_version: 2,
         operation_id: 'operation-1',
@@ -303,10 +428,12 @@ describe('PythonOperation', () => {
       },
     })
     const wrapper = mount(PythonOperation, { props: { operation: hostileReport } })
+    await wrapper.get('[data-testid="python-operation-toggle"]').trigger('click')
     await flushPromises()
     // The durable literal survives the fold as words — and stays words on the
     // page: display text, never markup.
     expect(wrapper.get('[data-testid="python-report-error"]').text()).toContain(HOSTILE)
+    expect(wrapper.get('[data-testid="python-error-output"]').text()).toContain(HOSTILE)
     expect(wrapper.findAll('[data-testid="python-report-link"]').map((node) => node.text())).toEqual([HOSTILE])
     expect(wrapper.html().includes('<img')).toBe(false)
     expect(wrapper.findAll('img')).toHaveLength(0)
@@ -336,6 +463,7 @@ describe('PythonOperation', () => {
       },
     })
     const wrapper = mount(PythonOperation, { props: { operation: succeededReport } })
+    await wrapper.get('[data-testid="python-operation-toggle"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="python-report-status"]').text()).toBe('succeeded')
     expect(wrapper.get('[data-testid="python-report-exit"]').text()).toBe('exit 0')
@@ -356,6 +484,7 @@ describe('PythonOperation', () => {
       },
     })
     const unknown = mount(PythonOperation, { props: { operation: unknownExit } })
+    await unknown.get('[data-testid="python-operation-toggle"]').trigger('click')
     await flushPromises()
     expect(unknown.find('[data-testid="python-report-exit"]').exists()).toBe(false)
     unknown.unmount()

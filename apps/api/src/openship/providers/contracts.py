@@ -41,6 +41,7 @@ _OPTION_NAMES = (
     "output_limit_parameter",
     "tool_call_reasoning_effort",
     "reasoning_effort",
+    "reasoning_budget_tokens",
     "token_counter_id",
     "server_side_fallback",
     "automatic_function_calling",
@@ -265,6 +266,7 @@ class AdapterOptions(BaseModel):
     output_limit_parameter: Literal["max_tokens", "max_completion_tokens", "max_output_tokens"] | None = None
     tool_call_reasoning_effort: Literal["none"] | None = None
     reasoning_effort: Literal["none", "low", "medium", "high", "xhigh"] | None = None
+    reasoning_budget_tokens: int | None = Field(default=None, ge=0)
     token_counter_id: str | None = Field(default=None, min_length=1, max_length=128)
     server_side_fallback: bool | None = None
     automatic_function_calling: bool | None = None
@@ -295,6 +297,8 @@ class AdapterOptions(BaseModel):
         allowed = set(required) | {"token_counter_id"}
         if self.adapter == "openai":
             allowed.update({"tool_call_reasoning_effort", "reasoning_effort"})
+        elif self.adapter == "openai_compatible":
+            allowed.update({"reasoning_budget_tokens", "reasoning_effort"})
         unexpected = sorted(present - allowed)
         if unexpected:
             raise ValueError(
@@ -625,12 +629,12 @@ def validate_request(request: ModelRequest, profile: PinnedProviderConfig) -> No
     )
     if asks_for_tools:
         required.add("tool_calls")
-        if profile.adapter != "openai":
+        if profile.adapter not in ("openai", "openai_compatible"):
             raise ProviderError(
                 "unsupported_capability",
                 safe_message=(
                     f"profile {profile.id!r} uses adapter {profile.adapter!r}, which has not "
-                    "qualified tool calls; choose an OpenAI Chat Completions profile"
+                    "qualified tool calls; choose an OpenAI or OpenAI-compatible Chat Completions profile"
                 ),
             )
     missing = sorted(required - declared_capabilities(profile))

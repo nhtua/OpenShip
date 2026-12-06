@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from collections.abc import Callable
 
@@ -55,6 +56,8 @@ from ..tasks.v6_contracts import TaskPlanV2, read_canonical_plan
 from ..tasks.v6_decisions import PROMPT_LIMIT
 from ..tasks.v6_state import task_for_run
 from .execution import _allowance_refusal
+
+logger = logging.getLogger(__name__)
 
 
 def _digest(value) -> str:
@@ -144,7 +147,9 @@ def _sandbox_profile_lines(execution) -> tuple[str, ...]:
 #: fail-closed: the prompt states the contract the door already enforces.
 _DRAFT_ENVELOPE_LINES = (
     (
-        "Its only top-level key is plan, whose value names goal, summary, constraints "
+        "Its only top-level key is plan, whose value names goal (a brief restatement "
+        "using the user's request terms; put step/implementation details in summary), "
+        "summary, constraints "
         "and steps. Each step names id, title, optional intent, optional profile_id "
         "(an available sandbox profile), capability (one of {capabilities}), "
         "input_names (when used, only names of the admitted artifacts above), dependencies (ids of "
@@ -170,7 +175,14 @@ _DRAFT_ENVELOPE_LINES = (
         "and it publishes an output alias of its own. The consuming step's input_selectors "
         "then name that read step and that alias. A download is not a read "
         "origin, so a plan that runs python over a downloaded file plans download, then "
-        "the workspace read, then the python step."
+        "the workspace read, then the python step. A download_file or "
+        "workspace_read_file step publishes a single file: declare at most one "
+        "output_alias (referenced by output_alias or input_selectors, never "
+        "input_names or evidence_ref), and leave reviewed_checks empty ([]) "
+        "(row_count and date_coverage checks cannot verify CSV files without "
+        "header/column disambiguation and halt as needs_input; reserve "
+        "reviewed_checks for JSON or PNG outputs using json_shape, required_keys, "
+        "image_structure, numeric_value, or predicated semantic checks)."
     ),
     (
         "A reviewed check is one FLAT object: criterion_id, required, kind as a bare "
@@ -181,16 +193,18 @@ _DRAFT_ENVELOPE_LINES = (
         "binding object. An image_structure check reads criterion_id chart_size, "
         "required true, kind image_structure, output_alias chart_png, minimum_width 800, "
         "minimum_height 500 as six flat keys. Each kind names only its own "
-        "fields, and names the ones it needs: json_shape a non-empty required_keys; "
-        "required_keys a non-empty keys; row_count integer minimum and maximum; "
+        "fields, and names the ones it needs: json_shape a non-empty required_keys "
+        "(top-level keys of a JSON object, never a top-level array or nested-only item keys—for a list/table use a top-level wrapper key like top5); "
+        "required_keys a non-empty keys (top-level JSON object keys); row_count integer minimum and maximum; "
         "date_coverage start and end; image_structure integer minimum_width and minimum_height "
         "at or below its own step's rendered canvas (figsize*dpi); "
         "semantic a non-empty question that a required one must pair with a reviewed predicate "
         "- one of equal_normalized|contains|set_inclusion|field_match|numeric_agree - at least "
         "one binding and that predicate's fields: contains left_path and expected_values, "
         "set_inclusion column and expected_values, equal_normalized and numeric_agree left_path "
-        "and right_path, field_match left_path and right_path or right_column; never a bare "
-        "criterion or question. numeric_value csv_input (one of the step's input_names), "
+        "and right_path, field_match left_path and right_path or right_column; never emit a "
+        "required semantic check without a predicate (it cannot be verified and halts the run). "
+        "numeric_value csv_input (one of the step's input_names), "
         "csv_column, csv_operation in count|sum|mean|min|max, json_path and output_alias. "
         "A check never names a literal numeric target."
     ),
@@ -210,21 +224,25 @@ def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
     """The one question the planning stage asks, in the conversation shape."""
     capabilities = ", ".join(sorted(ref.id for ref in runtime.execution.allowed_capabilities))
     citations = render_stage_prompt(catalog, purpose="draft_plan")
-    return "\n".join(
+    lines = [
+        "Stage: draft the executable plan for the admitted turn.",
+        citations.prompt,
         (
-            "Stage: draft the executable plan for the admitted turn.",
-            citations.prompt,
-            (
-                "You are the planning stage of one continuing conversation run. "
-                "Answer with text only, exactly one JSON object and no prose around it."
-            ),
-            *(
-                line.format(capabilities=capabilities)
-                for line in _DRAFT_ENVELOPE_LINES
-            ),
-            *_sandbox_profile_lines(runtime.execution),
+            "You are the planning stage of one continuing conversation run. "
+            "Answer with text only, exactly one JSON object and no prose around it."
+        ),
+        *(
+            line.format(capabilities=capabilities)
+            for line in _DRAFT_ENVELOPE_LINES
+        ),
+        *_sandbox_profile_lines(runtime.execution),
+    ]
+    if not catalog.artifact_refs:
+        lines.append(
+            "This turn has zero admitted artifacts: omit input_names (or pass []) on every "
+            "step and wire downloaded or produced files strictly via input_selectors."
         )
-    )
+    return "\n".join(lines)
 
 
 def build_nodes(
@@ -428,6 +446,14 @@ def build_nodes(
                 settle_draft()
                 break
             except Unreadable as refused:
+                logger.warning(
+                    "draft_plan refused (run_id=%s, attempt=%s, code=%s): %s (cause=%r)",
+                    runtime.run_id,
+                    attempt,
+                    refused.code,
+                    refused.error.safe_message,
+                    refused.error.cause,
+                )
                 if attempt >= corrections:
                     # The draft is not one this stage declares: the turn ends
                     # truthfully with no task row and no dispatch.
@@ -517,15 +543,16 @@ def build_nodes(
                     task_id=None,
                     plan_revision=0,
                 )
+            new_turn_plan = bool((state.get("cursor") or {}).get("new_turn_plan"))
             projection = save_plan(
                 db,
                 runtime.claim,
                 plan,
                 expected_revision=expected_revision,
                 context=context,
+                new_turn_plan=new_turn_plan,
             )
             db.commit()
-        new_turn_plan = bool((state.get("cursor") or {}).get("new_turn_plan"))
         revision_class = (
             None
             if new_turn_plan

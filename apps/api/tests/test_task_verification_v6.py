@@ -33,6 +33,7 @@ from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.artifacts.filesystem import LocalArtifactStore
 from src.openship.artifacts.models import Artifact
 from src.openship.auth.models import User
+from src.openship.capabilities.contracts import CapabilityRef
 from src.openship.chat.models import Conversation
 from src.openship.config import settings
 from src.openship.execution.models import ToolOperation
@@ -47,12 +48,15 @@ from src.openship.runs.tasks.v6_contracts import (
     EvidenceBinding,
     JsonShapeCriterion,
     NumericValueCriterion,
+    PlannedInput,
     RequiredKeysCriterion,
+    RowCountCriterion,
     SemanticCriterion,
+    StepOutputRef,
     TaskPlanV2,
     TaskStepV2,
 )
-from src.openship.runs.tasks.v6_verification import verify_step_v6
+from src.openship.runs.tasks.v6_verification import resolve_step_outputs, verify_step_v6
 from src.openship.workspace.models import Project
 from tests.conftest import TestSessionLocal
 
@@ -83,8 +87,17 @@ def _store(monkeypatch, tmp_path):
     return store
 
 
-def _operation(db, run, user_id, *, status="succeeded", result_json, logical_call_id):
-    """One committed python operation with its own result identity."""
+def _operation(
+    db,
+    run,
+    user_id,
+    *,
+    status="succeeded",
+    result_json,
+    logical_call_id,
+    capability_id="python_execute",
+):
+    """One committed operation with its own result identity."""
     payload = json.dumps(result_json)
     operation = ToolOperation(
         run_id=run.id,
@@ -92,7 +105,7 @@ def _operation(db, run, user_id, *, status="succeeded", result_json, logical_cal
         conversation_id=run.conversation_id,
         principal_id=user_id,
         logical_call_id=logical_call_id,
-        capability_id="python_execute",
+        capability_id=capability_id,
         capability_version="1.0.0",
         manifest_digest="b" * 64,
         arguments_json='{"source": "pass"}',
@@ -1505,3 +1518,314 @@ def test_reviewed_semantic_judge_cites_evidence_only(monkeypatch, tmp_path):
     result = evaluate_criterion(check, evidence=evidence)
     assert result.status == "failed", "beyond the tolerance the cited numbers disagree"
     assert set(result.evidence_refs) == {left_ref, far_ref}
+
+
+def _seed_download_plan_lane(
+    db,
+    store,
+    *,
+    artifacts: list[tuple[str, bytes]],
+    declared_aliases: tuple[str, ...],
+    bound_alias: str,
+):
+    """Seed a download_file -> workspace_read_file v6 lane for step_output alias tests."""
+    suffix = uuid.uuid4().hex[:8]
+    user = User(
+        username=f"v6dl_{suffix}",
+        email=f"v6dl_{suffix}@test",
+        password_hash="x",
+    )
+    db.add(user)
+    db.flush()
+    project = Project(owner_user_id=user.id, name=suffix)
+    db.add(project)
+    db.flush()
+    conversation = Conversation(
+        user_id=user.id, project_id=project.id, title="v6-download-alias"
+    )
+    db.add(conversation)
+    db.flush()
+    run = Run(
+        conversation_id=conversation.id,
+        project_id=project.id,
+        status="running",
+        kind="chat",
+        graph_version=6,
+        fence=1,
+    )
+    db.add(run)
+    db.flush()
+
+    download_op = _operation(
+        db,
+        run,
+        user.id,
+        capability_id="download_file",
+        logical_call_id="model:0:call:download",
+        result_json={"name": artifacts[0][0], "format": "csv"},
+    )
+    published = [
+        _publish(
+            db,
+            store,
+            run,
+            download_op,
+            name=name,
+            media_type="text/plain",
+            data=data,
+        )
+        for name, data in artifacts
+    ]
+    read_op = _operation(
+        db,
+        run,
+        user.id,
+        capability_id="workspace_read_file",
+        logical_call_id="model:0:call:read",
+        result_json={"name": artifacts[0][0], "rows": 2},
+    )
+
+    selector = StepOutputRef(step_id="download_cars", alias=bound_alias)
+    self_check = RowCountCriterion(
+        criterion_id="cars-row-count",
+        kind="row_count",
+        required=True,
+        minimum=2,
+        maximum=3,
+        evidence_bindings=(EvidenceBinding(kind="step_output", selector=selector),),
+    )
+    downstream_check = SemanticCriterion(
+        criterion_id="downstream-cars-makes",
+        kind="semantic",
+        required=True,
+        question="Does the downloaded CSV list toyota and honda makes?",
+        predicate="set_inclusion",
+        column="make",
+        expected_values=("toyota", "honda"),
+        evidence_bindings=(EvidenceBinding(kind="step_output", selector=selector),),
+    )
+    plan = TaskPlanV2(
+        revision=1,
+        goal="Download cars.csv and read it.",
+        summary="Download cars.csv, then read it in the workspace.",
+        steps=(
+            TaskStepV2(
+                id="download_cars",
+                title="Download cars.csv",
+                capability=CapabilityRef(
+                    id="download_file",
+                    version="1.0.0",
+                    manifest_digest="b" * 64,
+                ),
+                output_aliases=declared_aliases,
+                completion_criteria=(self_check,),
+            ),
+            TaskStepV2(
+                id="read_cars",
+                title="Read cars.csv",
+                capability=CapabilityRef(
+                    id="workspace_read_file",
+                    version="1.0.0",
+                    manifest_digest="b" * 64,
+                ),
+                dependencies=("download_cars",),
+                input_bindings=(
+                    PlannedInput(
+                        binding_id=uuid.uuid4(),
+                        kind="step_output",
+                        selector=selector,
+                    ),
+                ),
+                output_aliases=("cars_table",),
+                completion_criteria=(downstream_check,),
+            ),
+        ),
+    )
+    plan_json = plan.model_dump_json()
+    plan_digest = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
+    task = TaskRecord(
+        run_id=run.id,
+        project_id=project.id,
+        conversation_id=conversation.id,
+        initiator_id=user.id,
+        scope="conversation",
+        mode="auto",
+        graph_version=6,
+        current_revision=1,
+        status="planned",
+        digest=plan_digest,
+        verified_steps_json="[]",
+    )
+    db.add(task)
+    db.flush()
+    db.add(
+        TaskPlanRecord(
+            task_id=task.id,
+            run_id=run.id,
+            revision=1,
+            digest=plan_digest,
+            status="validated",
+            plan_json=plan_json,
+        )
+    )
+    db.add(
+        TaskStepAttempt(
+            task_id=task.id,
+            run_id=run.id,
+            plan_revision=1,
+            step_id="download_cars",
+            ordinal=1,
+            graph_version=6,
+            status="succeeded",
+            operation_id=download_op.id,
+            result_digest=download_op.result_digest,
+        )
+    )
+    db.add(
+        TaskStepAttempt(
+            task_id=task.id,
+            run_id=run.id,
+            plan_revision=1,
+            step_id="read_cars",
+            ordinal=1,
+            graph_version=6,
+            status="succeeded",
+            operation_id=read_op.id,
+            result_digest=read_op.result_digest,
+        )
+    )
+    db.commit()
+    claim = Claim(
+        run_id=run.id,
+        fence=1,
+        lease_until=datetime.now(UTC) + timedelta(minutes=5),
+        worker_id="v6-download-alias-worker",
+        user_id=user.id,
+    )
+    return task, plan, claim, published
+
+
+def test_download_file_single_output_alias_resolves_self_and_downstream(
+    monkeypatch, tmp_path
+):
+    """A single download_file artifact resolves its single declared logical output_alias."""
+    store = _store(monkeypatch, tmp_path)
+    cars_bytes = b"make,model\ntoyota,corolla\nhonda,civic\n"
+
+    with TestSessionLocal() as db:
+        task, plan, claim, published = _seed_download_plan_lane(
+            db,
+            store,
+            artifacts=[("cars.csv", cars_bytes)],
+            declared_aliases=("cars_csv",),
+            bound_alias="cars_csv",
+        )
+        cars_artifact = published[0]
+
+        self_report = verify_step_v6(
+            db, claim=claim, task_id=task.id, step_id="download_cars"
+        )
+        assert self_report.outcomes[0].evidence_refs == (cars_artifact.id,)
+        assert "CSV has 3 records" in self_report.outcomes[0].explanation
+        assert "bound evidence is missing" not in self_report.outcomes[0].explanation
+
+        task.verified_steps_json = json.dumps(["download_cars"])
+        db.commit()
+
+        resolved = resolve_step_outputs(
+            db,
+            task=task,
+            task_id=task.id,
+            plan=plan,
+            step=plan.steps[1],
+            skipped=set(),
+            verified={"download_cars"},
+            pool={},
+        )
+        assert resolved["selectors"][("download_cars", "cars_csv")] == cars_artifact.id
+        assert resolved["selectors"][("download_cars", "cars.csv")] == cars_artifact.id
+        assert resolved["evidence"][cars_artifact.id] == cars_bytes
+
+        downstream_report = verify_step_v6(
+            db, claim=claim, task_id=task.id, step_id="read_cars"
+        )
+        assert downstream_report.status == "passed"
+        assert [outcome.status for outcome in downstream_report.outcomes] == ["passed"]
+        assert downstream_report.outcomes[0].evidence_refs == (cars_artifact.id,)
+
+
+def test_download_file_alias_resolution_fails_closed_on_ambiguity(
+    monkeypatch, tmp_path
+):
+    """Multiple artifacts or multiple aliases stay needs_input without display_name match."""
+    store = _store(monkeypatch, tmp_path)
+    cars_bytes = b"make,model\ntoyota,corolla\nhonda,civic\n"
+    trucks_bytes = b"make,model\nford,f150\nram,1500\n"
+
+    with TestSessionLocal() as db:
+        multi_artifact_task, multi_artifact_plan, multi_artifact_claim, _ = (
+            _seed_download_plan_lane(
+                db,
+                store,
+                artifacts=[("cars.csv", cars_bytes), ("trucks.csv", trucks_bytes)],
+                declared_aliases=("cars_csv",),
+                bound_alias="cars_csv",
+            )
+        )
+        multi_artifact_report = verify_step_v6(
+            db,
+            claim=multi_artifact_claim,
+            task_id=multi_artifact_task.id,
+            step_id="download_cars",
+        )
+        assert multi_artifact_report.status == "needs_input"
+        assert [outcome.status for outcome in multi_artifact_report.outcomes] == [
+            "needs_input"
+        ]
+        assert multi_artifact_report.outcomes[0].evidence_refs == ()
+        assert "bound evidence is missing" in multi_artifact_report.outcomes[0].explanation
+        multi_resolved = resolve_step_outputs(
+            db,
+            task=multi_artifact_task,
+            task_id=multi_artifact_task.id,
+            plan=multi_artifact_plan,
+            step=multi_artifact_plan.steps[1],
+            skipped=set(),
+            verified={"download_cars"},
+            pool={},
+        )
+        assert ("download_cars", "cars_csv") not in multi_resolved["selectors"]
+
+    with TestSessionLocal() as db:
+        multi_alias_task, multi_alias_plan, multi_alias_claim, _ = (
+            _seed_download_plan_lane(
+                db,
+                store,
+                artifacts=[("cars.csv", cars_bytes)],
+                declared_aliases=("cars_csv", "backup_csv"),
+                bound_alias="cars_csv",
+            )
+        )
+        multi_alias_report = verify_step_v6(
+            db,
+            claim=multi_alias_claim,
+            task_id=multi_alias_task.id,
+            step_id="download_cars",
+        )
+        assert multi_alias_report.status == "needs_input"
+        assert [outcome.status for outcome in multi_alias_report.outcomes] == [
+            "needs_input"
+        ]
+        assert multi_alias_report.outcomes[0].evidence_refs == ()
+        assert "bound evidence is missing" in multi_alias_report.outcomes[0].explanation
+        multi_alias_resolved = resolve_step_outputs(
+            db,
+            task=multi_alias_task,
+            task_id=multi_alias_task.id,
+            plan=multi_alias_plan,
+            step=multi_alias_plan.steps[1],
+            skipped=set(),
+            verified={"download_cars"},
+            pool={},
+        )
+        assert ("download_cars", "cars_csv") not in multi_alias_resolved["selectors"]

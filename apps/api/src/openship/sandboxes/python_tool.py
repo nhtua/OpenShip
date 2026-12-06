@@ -65,7 +65,9 @@ class PythonArguments(BaseModel):
             "the file named exactly <alias> inside the directory given by the "
             "OPENSHIP_OUTPUT_DIR environment variable; files written anywhere "
             "else (for example /tmp) are never collected or published. Read "
-            "staged inputs from OPENSHIP_INPUT_DIR named by their alias."
+            "staged inputs from the directory given by the OPENSHIP_INPUT_DIR "
+            "environment variable (for example os.path.join(os.environ['OPENSHIP_INPUT_DIR'], "
+            "'<alias>')), never as a literal 'OPENSHIP_INPUT_DIR/<alias>' path."
         ),
     )
     source_id: UUID | None = Field(
@@ -76,7 +78,8 @@ class PythonArguments(BaseModel):
     input_ids: dict[str, UUID] = Field(
         default_factory=dict,
         description="Alias -> conversation artifact reference; each input is "
-        "staged as the file OPENSHIP_INPUT_DIR/<alias>.",
+        "staged at os.path.join(os.environ['OPENSHIP_INPUT_DIR'], '<alias>') "
+        "(use os.environ['OPENSHIP_INPUT_DIR'], not a literal folder name).",
     )
     parameters: dict[str, Any] = Field(
         default_factory=dict,

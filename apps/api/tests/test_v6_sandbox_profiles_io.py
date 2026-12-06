@@ -227,6 +227,47 @@ def test_unmounted_catalog_offers_no_profiles_and_no_default():
     assert "Sandbox profile:" not in instruction
 
 
+def test_step_instruction_renders_completion_criteria_contract():
+    from src.openship.runs.tasks.v6_contracts import (
+        EvidenceBinding,
+        JsonShapeCriterion,
+        StepOutputRef,
+    )
+
+    step = SimpleNamespace(
+        input_bindings=(),
+        id="find_top5",
+        title="Find top 5",
+        intent=None,
+        profile_id=None,
+        output_aliases=("top5_fastest",),
+        completion_criteria=(
+            JsonShapeCriterion(
+                criterion_id="top5_shape",
+                kind="json_shape",
+                required=True,
+                evidence_bindings=(
+                    EvidenceBinding(
+                        kind="step_output",
+                        selector=StepOutputRef(step_id="find_top5", alias="top5_fastest"),
+                    ),
+                ),
+                required_keys=("top5",),
+            ),
+        ),
+    )
+    instruction = _step_instruction(
+        SimpleNamespace(steps=(step,)),
+        step,
+        catalog=_catalog_receipt(),
+        execution=SimpleNamespace(
+            connector_refs=(),
+            profile_catalog=ProfileCatalog(schema_version=1, profiles={}),
+        ),
+    )
+    assert "Required output check (top5_shape -> top5_fastest): write a JSON object (not an array) with top-level keys [top5]." in instruction
+
+
 def test_every_managed_profile_resolves_its_exact_runtime_requirements(monkeypatch):
     """No profile collapses onto another image, tag, or legacy installation."""
     _sandbox_identity(monkeypatch)
