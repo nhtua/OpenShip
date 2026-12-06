@@ -18,20 +18,36 @@ stated before the network.
 from __future__ import annotations
 
 import json
+import logging
 
 from httpx import AsyncClient, HTTPStatusError, TransportError
+from pydantic import ValidationError
 
 from src.openship.providers.configuration import resolve_credential
 from src.openship.providers.contracts import (
     ModelRequest,
     ProviderEvent,
     TokenUsage,
+    ToolCall,
+    ToolCallDelta,
     validate_request,
 )
 from src.openship.providers.errors import ProviderError
+from src.openship.providers.openai_schemas import (
+    normalize_arguments,
+    unique_json_object,
+    wire_schema,
+)
 from src.openship.providers.registry import register_adapter
 
 CHAT_COMPLETIONS_PATH = "/chat/completions"
+
+logger = logging.getLogger(__name__)
+_MAX_TOOL_ARGUMENT_BYTES = 64 * 1024
+_SEQUENTIAL_TOOL_CALL_INSTRUCTION = (
+    "Call at most one tool per response (parallel_tool_calls=false). "
+    "Never emit multiple tool calls in a single turn."
+)
 
 #: The one endpoint implementation this adapter has qualified. A profile that
 #: names another speaks a different API, and the gap is stated before the
@@ -44,11 +60,94 @@ _END_REASON = {
     "stop": "stop",
     "length": "length",
     "content_filter": "refusal",
-    # This build never runs a tool, but the end is a fact the provider stated,
-    # and claiming the answer was malformed would be a different claim.
+    "refusal": "refusal",
     "tool_calls": "tool_calls",
     "function_call": "tool_calls",
 }
+
+
+def _wire_messages(request: ModelRequest) -> list[dict]:
+    """Serialize normalized chat and tool turns to Chat Completions messages."""
+    messages = []
+    for message in request.messages:
+        if message.role == "assistant" and message.tool_calls:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": message.content or None,
+                    "tool_calls": [
+                        {
+                            "id": call.provider_call_id,
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": json.dumps(
+                                    call.arguments,
+                                    ensure_ascii=False,
+                                    allow_nan=False,
+                                    separators=(",", ":"),
+                                ),
+                            },
+                        }
+                        for call in message.tool_calls
+                    ],
+                }
+            )
+        elif message.role == "tool":
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": message.tool_call_id,
+                    "name": message.name,
+                    "content": message.content,
+                }
+            )
+        else:
+            messages.append({"role": message.role, "content": message.content})
+    return messages
+
+
+def _wire_tools(request: ModelRequest) -> list[dict]:
+    """Serialize the exact registered function IDs and strict wire schemas."""
+    result = []
+    for tool in request.tools:
+        parameters, strict = wire_schema(tool.parameters)
+        result.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": parameters,
+                    "strict": strict,
+                },
+            }
+        )
+    return result
+
+
+def _invalid_tool_response(cause: BaseException | str) -> ProviderError:
+    """A provider returned a malformed or unauthorized function call."""
+    reason = cause if isinstance(cause, str) else type(cause).__name__
+    logger.warning("openai_compatible invalid tool response: %s", reason)
+    return ProviderError(
+        "invalid_response", cause=RuntimeError("invalid tool call response")
+    )
+
+
+def _with_sequential_tool_instruction(messages: list[dict]) -> list[dict]:
+    """Enforce single-tool-call turns via system prompt for endpoints that ignore parallel_tool_calls=false."""
+    if messages and messages[0].get("role") == "system":
+        first = dict(messages[0])
+        existing = first.get("content") or ""
+        if _SEQUENTIAL_TOOL_CALL_INSTRUCTION not in existing:
+            first["content"] = (
+                f"{existing}\n\n{_SEQUENTIAL_TOOL_CALL_INSTRUCTION}"
+                if existing
+                else _SEQUENTIAL_TOOL_CALL_INSTRUCTION
+            )
+        return [first, *messages[1:]]
+    return [{"role": "system", "content": _SEQUENTIAL_TOOL_CALL_INSTRUCTION}, *messages]
 
 
 def request_body(request: ModelRequest, config) -> dict:
@@ -58,17 +157,31 @@ def request_body(request: ModelRequest, config) -> dict:
     Chat Completions is, is a claim about this body - and about the one
     option an endpoint that will not report counts is never asked for.
     """
+    messages = _wire_messages(request)
+    if (
+        request.tools
+        and request.tool_choice != "none"
+        and not config.capabilities.parallel_tool_calls
+    ):
+        messages = _with_sequential_tool_instruction(messages)
     body = {
         "model": config.model,
-        "messages": [
-            {"role": message.role, "content": message.content}
-            for message in request.messages
-        ],
+        "messages": messages,
         config.adapter_options.output_limit_parameter: request.max_output_tokens,
         "stream": True,
     }
     if config.adapter_options.stream_usage_supported:
         body["stream_options"] = {"include_usage": True}
+    if config.adapter_options.reasoning_budget_tokens is not None:
+        body["reasoning_budget_tokens"] = config.adapter_options.reasoning_budget_tokens
+    if config.adapter_options.reasoning_effort is not None:
+        body["reasoning_effort"] = config.adapter_options.reasoning_effort
+    if request.tools:
+        body["tools"] = _wire_tools(request)
+        body["tool_choice"] = request.tool_choice
+        body["parallel_tool_calls"] = False
+    if "structured_output" in request.required_capabilities:
+        body["response_format"] = {"type": "json_object"}
     return body
 
 
@@ -172,6 +285,7 @@ class OpenAICompatibleAdapter:
         actual_model: str | None = None
         produced_text = False
         ended = False
+        tool_fragments: dict[int, dict[str, str]] = {}
         try:
             async with client.stream(
                 "POST",
@@ -208,11 +322,13 @@ class OpenAICompatibleAdapter:
                         try:
                             chunk = json.loads(payload)
                         except json.JSONDecodeError:
+                            logger.warning("openai_compatible invalid response (profile=%s): malformed chunk", config.id)
                             raise ProviderError(
                                 "invalid_response",
                                 cause=RuntimeError("malformed chunk"),
                             ) from None
                         if not isinstance(chunk, dict):
+                            logger.warning("openai_compatible invalid response (profile=%s): chunk without fields", config.id)
                             raise ProviderError(
                                 "invalid_response",
                                 cause=RuntimeError("chunk without fields"),
@@ -224,12 +340,87 @@ class OpenAICompatibleAdapter:
                             )
                         for choice in chunk.get("choices") or []:
                             delta = choice.get("delta") or {}
+                            if delta.get("refusal"):
+                                finish_reason = "refusal"
+                            if delta.get("reasoning_content") or delta.get("reasoning"):
+                                yield ProviderEvent(type="activity")
                             if delta.get("content"):
                                 produced_text = True
                                 yield ProviderEvent(
                                     type="text_delta", text=delta["content"]
                                 )
-                            if choice.get("finish_reason"):
+                            for fragment in delta.get("tool_calls") or ():
+                                if not isinstance(fragment, dict):
+                                    raise _invalid_tool_response(
+                                        "tool call fragment must be an object"
+                                    )
+                                index = fragment.get("index")
+                                if (
+                                    isinstance(index, bool)
+                                    or not isinstance(index, int)
+                                    or index < 0
+                                ):
+                                    raise _invalid_tool_response("invalid tool call index")
+                                values = tool_fragments.get(index)
+                                if values is None:
+                                    if tool_fragments:
+                                        raise _invalid_tool_response(
+                                            "parallel tool calls are not qualified"
+                                        )
+                                    values = {"id": "", "name": "", "arguments": ""}
+                                    tool_fragments[index] = values
+
+                                fragment_type = fragment.get("type")
+                                if fragment_type not in (None, "function"):
+                                    raise _invalid_tool_response(
+                                        "unsupported tool call type"
+                                    )
+                                function = fragment.get("function")
+                                if not isinstance(function, dict):
+                                    raise _invalid_tool_response(
+                                        "tool call fragment has no function"
+                                    )
+                                pieces = {
+                                    "id": fragment.get("id"),
+                                    "name": function.get("name"),
+                                    "arguments": function.get("arguments"),
+                                }
+                                if any(
+                                    value is not None and not isinstance(value, str)
+                                    for value in pieces.values()
+                                ):
+                                    raise _invalid_tool_response(
+                                        "tool call fragment fields must be text"
+                                    )
+                                pieces = {key: value or "" for key, value in pieces.items()}
+                                limits = {"id": 128, "name": 64}
+                                for key, piece in pieces.items():
+                                    combined = values[key] + piece
+                                    if key in limits and len(combined) > limits[key]:
+                                        raise _invalid_tool_response(
+                                            "tool call identifier is too long"
+                                        )
+                                    if (
+                                        key == "arguments"
+                                        and len(combined.encode("utf-8"))
+                                        > _MAX_TOOL_ARGUMENT_BYTES
+                                    ):
+                                        raise _invalid_tool_response(
+                                            "tool arguments exceed the size limit"
+                                        )
+                                    values[key] = combined
+
+                                if any(pieces.values()):
+                                    yield ProviderEvent(
+                                        type="tool_call_delta",
+                                        tool_call_delta=ToolCallDelta(
+                                            index=index,
+                                            id_delta=pieces["id"],
+                                            name_delta=pieces["name"],
+                                            arguments_delta=pieces["arguments"],
+                                        ),
+                                    )
+                            if choice.get("finish_reason") and finish_reason != "refusal":
                                 finish_reason = choice["finish_reason"]
                         if chunk.get("model"):
                             actual_model = chunk["model"]
@@ -240,21 +431,29 @@ class OpenAICompatibleAdapter:
 
             control.raise_if_stopped()
             if not ended:
+                logger.warning("openai_compatible invalid response (profile=%s): no terminal marker", config.id)
                 raise ProviderError(
                     "invalid_response", cause=RuntimeError("no terminal marker")
                 )
             if finish_reason is None:
+                logger.warning("openai_compatible invalid response (profile=%s): no finish marker", config.id)
                 raise ProviderError(
                     "invalid_response", cause=RuntimeError("no finish marker")
                 )
-            if not produced_text and finish_reason == "stop":
-                raise ProviderError("invalid_response", cause=RuntimeError("empty answer"))
             reason = _END_REASON.get(finish_reason)
             if reason is None:
+                logger.warning("openai_compatible invalid response (profile=%s): unknown finish reason %r", config.id, finish_reason)
                 raise ProviderError(
                     "invalid_response",
                     cause=RuntimeError(f"this build has not seen the end {finish_reason!r}"),
                 )
+            if bool(tool_fragments) != (reason == "tool_calls"):
+                raise _invalid_tool_response(
+                    f"tool call content and finish reason do not match (has_tools={bool(tool_fragments)}, reason={reason})"
+                )
+            if not produced_text and not tool_fragments and reason == "stop":
+                logger.warning("openai_compatible invalid response (profile=%s): empty answer", config.id)
+                raise ProviderError("invalid_response", cause=RuntimeError("empty answer"))
             if (
                 actual_model
                 and actual_model != config.model
@@ -264,7 +463,64 @@ class OpenAICompatibleAdapter:
                     type="stream_finished", reason=reason, actual_model=actual_model
                 )
                 raise ProviderError("unexpected_model", cause=RuntimeError("served model"))
-            yield ProviderEvent(type="stream_finished", reason=reason, actual_model=actual_model)
+
+            if tool_fragments:
+                if request.tool_choice == "none":
+                    raise ProviderError("tool_limit_exceeded")
+                allowed = {tool.name: tool for tool in request.tools}
+                call_ids = set()
+                ready_calls = []
+                for _index, fragments in sorted(tool_fragments.items()):
+                    provider_call_id = fragments["id"]
+                    name = fragments["name"]
+                    if not provider_call_id or not name:
+                        raise _invalid_tool_response(
+                            "tool call is missing its ID or function name"
+                        )
+                    if provider_call_id in call_ids:
+                        raise _invalid_tool_response(
+                            "provider returned duplicate tool call IDs"
+                        )
+                    call_ids.add(provider_call_id)
+                    definition = allowed.get(name)
+                    if definition is None:
+                        raise _invalid_tool_response(
+                            "provider returned a function outside the allowlist"
+                        )
+                    try:
+                        arguments = json.loads(
+                            fragments["arguments"],
+                            parse_constant=lambda _value: (_ for _ in ()).throw(
+                                ValueError()
+                            ),
+                            object_pairs_hook=unique_json_object,
+                        )
+                        if not isinstance(arguments, dict):
+                            raise TypeError("tool arguments must be a JSON object")
+                        _, strict = wire_schema(definition.parameters)
+                        arguments = normalize_arguments(
+                            definition.parameters, arguments, strict=strict
+                        )
+                        ready_calls.append(
+                            ToolCall(
+                                provider_call_id=provider_call_id,
+                                name=name,
+                                arguments=arguments,
+                            )
+                        )
+                    except (json.JSONDecodeError, TypeError, ValueError) as error:
+                        raise _invalid_tool_response(error) from error
+                    except ValidationError as error:
+                        # Pydantic rejects invalid contract fields with its own
+                        # exception type; keep that provider detail contained.
+                        raise _invalid_tool_response(error) from error
+
+                for call in ready_calls:
+                    yield ProviderEvent(type="tool_call_ready", tool_call=call)
+
+            yield ProviderEvent(
+                type="stream_finished", reason=reason, actual_model=actual_model
+            )
         except (TransportError, HTTPStatusError) as error:
             raise _http_failure(error) from error
 

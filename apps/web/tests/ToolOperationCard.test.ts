@@ -55,10 +55,15 @@ describe('ToolOperationCard', () => {
     expect(wrapper.text()).toContain('terraform modules')
     expect(wrapper.text()).toContain('Completed')
     expect(wrapper.text()).toContain('2 results')
+    expect(wrapper.get('[data-testid="operation-duration"]').text()).toBe('0.0s')
+    const toggle = wrapper.get('button[aria-label="Show results for terraform modules"]')
+    expect(toggle.classes()).toContain('cursor-pointer')
+    expect(toggle.find('i.pi-chevron-down').exists()).toBe(true)
     expect(wrapper.findAll('[data-testid="operation-status"]')).toHaveLength(1)
     expect(wrapper.find('a[href="https://docs.example.test/modules"]').exists()).toBe(false)
 
-    await wrapper.get('button[aria-label="Show results for terraform modules"]').trigger('click')
+    await toggle.trigger('click')
+    expect(wrapper.get('button[aria-label="Hide results for terraform modules"] i.pi-chevron-up').exists()).toBe(true)
 
     expect(wrapper.get('[data-testid="operation-provenance"]').text()).toContain('brave_web_search@1.0.0')
     expect(wrapper.get('[data-testid="operation-provenance"]').text()).toContain('operation-1')

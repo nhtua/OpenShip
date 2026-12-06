@@ -263,6 +263,7 @@ def _producer_alias(
     verified: set[str],
     skipped: set[str],
     require_verified: bool = True,
+    declared_aliases: tuple[str, ...] = (),
 ) -> dict[str, UUID]:
     """Map one producer's published aliases to artifacts - only once verified.
 
@@ -310,12 +311,17 @@ def _producer_alias(
     ):
         return {}
     aliases: dict[str, UUID] = {}
+    valid_rows = []
     for row in _published_rows(db, operation):
         if not _artifact_covers(row, operation):
             continue
         data = _stored_bytes(row)
-        if data is not None and row.display_name:
-            aliases[row.display_name] = row.id
+        if data is not None:
+            valid_rows.append(row)
+            if row.display_name:
+                aliases[row.display_name] = row.id
+    if len(valid_rows) == 1 and len(declared_aliases) == 1 and declared_aliases[0]:
+        aliases.setdefault(declared_aliases[0], valid_rows[0].id)
     return aliases
 
 
@@ -342,6 +348,11 @@ def resolve_step_outputs(
     evidence: dict[UUID, bytes] = {}
     selectors: dict[tuple[str, str], UUID] = {}
 
+    declared_by_step = {
+        plan_step.id: tuple(getattr(plan_step, "output_aliases", ()) or ())
+        for plan_step in plan.steps
+    }
+
     def _alias_map(producer_id: str, *, require_verified: bool = True) -> dict[str, UUID]:
         return _producer_alias(
             db,
@@ -352,6 +363,7 @@ def resolve_step_outputs(
             verified=verified,
             skipped=skipped,
             require_verified=require_verified,
+            declared_aliases=declared_by_step.get(producer_id, ()),
         )
 
     # The step's own published aliases (a criterion may cite its own output).

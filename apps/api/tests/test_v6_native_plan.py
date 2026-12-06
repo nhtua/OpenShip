@@ -684,6 +684,25 @@ def test_referenced_step_cannot_disappear(monkeypatch, tmp_path):
             )
         assert refused.value.code == "recovery_history_conflict"
 
+        # A fresh user turn (new_turn_plan=True) with no pending decision may
+        # supersede a stopped turn's unresolved step with distinct step IDs.
+        projection = save_plan(
+            db,
+            lane["claim"],
+            replacement,
+            expected_revision=1,
+            context=TaskExecutionContext.from_admitted(
+                run_id=lane["run_id"],
+                execution=lane["execution"],
+                task_id=task_id,
+                plan_revision=1,
+                plan_digest=digest,
+            ),
+            new_turn_plan=True,
+        )
+        assert projection.current_revision == 2
+        assert projection.step_ids == ("other",)
+
 
 def test_plan_draft_rejects_foreign_capability(monkeypatch, tmp_path):
     """A capability the catalog never registered is refused at validation."""

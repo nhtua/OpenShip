@@ -153,16 +153,16 @@ def _interpretation_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) ->
                 "classification is one of informational|clarification|task|blocked; "
                 "failure is one of none|known|material|uncertain|denied|policy|budget. "
                 "Begin explanation with 'reasoning: single-hop|multi-step — ' "
-                "before classifying."
+                "before classifying (single-hop = direct text, no tools; "
+                "multi-step = needs tools)."
             ),
             (
                 f"The capabilities this run may use: {capabilities}. "
                 "Name none of them in your answer."
             ),
             (
-                "Answer with exactly one JSON object and nothing around it. Its only "
-                "top-level key is assessment, whose value is that object itself. "
-                "An assessment names classification, failure, optional explanation, "
+                "Only top-level key: assessment, wrapping the fields below: "
+                "classification, failure, optional explanation, "
                 "optional evidence_refs (the citation tokens above it cites) and "
                 "optional missing_information; nothing outside these keys is accepted. "
                 "Never capabilities, never source, never task."
@@ -186,7 +186,7 @@ def _plan_stage_of(classification: str, explanation: str) -> str:
     routing = {
         "informational": "answer",
         "clarification": "not_ready",
-        "task": "answer",
+        "task": "task",
         "blocked": "not_ready",
     }[classification]
     return "task" if _reasoning_is_multi_step(explanation) else routing

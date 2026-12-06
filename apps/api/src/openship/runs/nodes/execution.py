@@ -279,6 +279,43 @@ def _project_gateway_refusal(
     )
 
 
+def _criterion_contract_lines(step) -> list[str]:
+    """Render each step completion criterion so execution matches verification."""
+    lines: list[str] = []
+    for criterion in getattr(step, "completion_criteria", ()) or ():
+        bindings = [
+            binding.selector.alias if binding.selector is not None else str(binding.ref)
+            for binding in (getattr(criterion, "evidence_bindings", ()) or ())
+        ]
+        target = ", ".join(bindings) or "output"
+        kind = getattr(criterion, "kind", None)
+        cid = getattr(criterion, "criterion_id", "check")
+        if kind == "json_shape":
+            keys = ", ".join(criterion.required_keys)
+            lines.append(
+                f"Required output check ({cid} -> {target}): write a JSON object (not an array) with top-level keys [{keys}]."
+            )
+        elif kind == "required_keys":
+            keys = ", ".join(criterion.keys)
+            lines.append(
+                f"Required output check ({cid} -> {target}): write a JSON object (not an array) with top-level keys [{keys}]."
+            )
+        elif kind == "image_structure":
+            lines.append(
+                f"Required output check ({cid} -> {target}): PNG image at least {criterion.minimum_width}x{criterion.minimum_height} px."
+            )
+        elif kind == "numeric_value":
+            path = ".".join(criterion.json_path or ())
+            lines.append(
+                f"Required output check ({cid} -> {target}): JSON numeric path {path} matching {criterion.csv_operation}({criterion.csv_column})."
+            )
+        elif kind == "semantic":
+            lines.append(
+                f"Required output check ({cid} -> {target}): {criterion.predicate or 'semantic'} — {criterion.question}"
+            )
+    return lines
+
+
 def _step_instruction(
     plan: TaskPlanV2,
     step: TaskStepV2,
@@ -307,6 +344,7 @@ def _step_instruction(
         lines.append(f"Prior attempt diagnosis: {repair_diagnosis}")
     lines.append(f"Declared inputs: {', '.join(declared_inputs) or 'none'}")
     lines.append(f"Output aliases: {', '.join(step.output_aliases) or 'none'}")
+    lines.extend(_criterion_contract_lines(step))
     connectors = ", ".join(f"{ref.kind}:{ref.id}" for ref in execution.connector_refs) or "none"
     lines.append(f"Available connectors: {connectors}")
     eligible = eligible_profiles(execution.profile_catalog, MANAGED_PROFILE_IDS)

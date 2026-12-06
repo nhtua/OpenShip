@@ -538,13 +538,13 @@ def _chat_tool_authority(
         )
     profiles = (model_config.primary,)
     for profile in profiles:
-        if profile.adapter != "openai" or not profile.capabilities.tool_calls:
+        if profile.adapter not in ("openai", "openai_compatible") or not profile.capabilities.tool_calls:
             raise HTTPException(
                 status_code=422,
                 detail={
                     "error": {
                         "code": "unsupported_capability",
-                        "message": "Tool-enabled chat requires a qualified OpenAI profile with tool-call support",
+                        "message": "Tool-enabled chat requires a qualified OpenAI or OpenAI-compatible profile with tool-call support",
                     }
                 },
             )

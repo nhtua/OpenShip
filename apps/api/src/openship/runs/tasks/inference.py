@@ -26,7 +26,7 @@ from pydantic import ValidationError
 from ...capabilities.contracts import PublishedToolResult
 from ...capabilities.definitions import get_tool_definition_by_id
 from ...providers.contracts import ChatMessage, ModelRequest
-from ...providers.errors import ProviderError
+from ...providers.errors import ProviderError, describe_validation
 from ...providers.openai_schemas import unique_json_object
 from ...providers.runner import run_model_turn
 from ...sandboxes.profiles import MANAGED_PROFILE_IDS, eligible_profiles
@@ -170,7 +170,11 @@ def _envelope(text: str) -> dict:
             parse_constant=_reject_constant,
         )
     except (ValueError, TypeError, RecursionError) as invalid:
-        raise ProviderError("invalid_response", cause=invalid) from invalid
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"The envelope is not valid strict JSON ({type(invalid).__name__}).",
+            cause=invalid,
+        ) from invalid
     if not isinstance(payload, dict):
         raise ProviderError(
             "invalid_response", safe_message="The envelope is not one JSON object."
@@ -299,7 +303,8 @@ def _correction_prompt(refusal: ProviderError) -> str:
     return (
         "The previous answer was refused: "
         f"{refusal.safe_message} Answer again with exactly one JSON object in the shape"
-        " above, citing only the evidence refs and capability names you were given."
+        " above, keeping any goal grounded in the original user request and citing only"
+        " the evidence refs and capability names you were given."
     )
 
 
@@ -406,7 +411,11 @@ def _assessment_of(
     try:
         return TaskAssessment(**_tuples(data))
     except ValidationError as invalid:
-        raise ProviderError("invalid_response", cause=invalid) from invalid
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Criterion schema validation failed: {describe_validation(invalid)}",
+            cause=invalid,
+        ) from invalid
 
 
 def _plan_of(payload: dict, execution, progress: TaskProgress) -> TaskPlan:
@@ -476,7 +485,11 @@ def _plan_of(payload: dict, execution, progress: TaskProgress) -> TaskPlan:
         try:
             built.append(TaskStep(**_tuples(rebuilt)))
         except ValidationError as invalid:
-            raise ProviderError("invalid_response", cause=invalid) from invalid
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Plan step schema validation failed: {describe_validation(invalid)}",
+                cause=invalid,
+            ) from invalid
 
     if len({step.id for step in built}) != len(built):
         raise ProviderError(
@@ -500,7 +513,13 @@ def _plan_of(payload: dict, execution, progress: TaskProgress) -> TaskPlan:
             available_profiles=profiles,
             status="validated",
         )
-    except (KeyError, TypeError, ValidationError) as invalid:
+    except ValidationError as invalid:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Plan schema validation failed: {describe_validation(invalid)}",
+            cause=invalid,
+        ) from invalid
+    except (KeyError, TypeError) as invalid:
         raise ProviderError("invalid_response", cause=invalid) from invalid
 
 
@@ -660,7 +679,11 @@ def assess_clarification(
     try:
         return ClarificationAssessment.model_validate(data)
     except ValidationError as invalid:
-        raise ProviderError("invalid_response", cause=invalid) from invalid
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Criterion schema validation failed: {describe_validation(invalid)}",
+            cause=invalid,
+        ) from invalid
 
 
 def _clarification_prompt(execution, *, question: str, replies: tuple[str, ...]) -> str:
@@ -1098,7 +1121,11 @@ def validate_plan_draft(
                 )
             )
         except ValidationError as invalid:
-            raise ProviderError("invalid_response", cause=invalid) from invalid
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Plan step schema validation failed: {describe_validation(invalid)}",
+                cause=invalid,
+            ) from invalid
 
     if len({step.id for step in built}) != len(built):
         raise ProviderError("invalid_response", safe_message="Plan step identifiers must be distinct.")
@@ -1113,7 +1140,13 @@ def validate_plan_draft(
             constraints=tuple(constraints),
             steps=tuple(built),
         )
-    except (KeyError, TypeError, ValidationError) as invalid:
+    except ValidationError as invalid:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Plan schema validation failed: {describe_validation(invalid)}",
+            cause=invalid,
+        ) from invalid
+    except (KeyError, TypeError) as invalid:
         raise ProviderError("invalid_response", cause=invalid) from invalid
 
 
@@ -2051,4 +2084,8 @@ def _rebuild_criterion(
             json_path=tuple(json_path),
         )
     except ValidationError as invalid:
-        raise ProviderError("invalid_response", cause=invalid) from invalid
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Criterion schema validation failed: {describe_validation(invalid)}",
+            cause=invalid,
+        ) from invalid

@@ -61,6 +61,21 @@ def _bounded_findings(findings) -> tuple[str, ...]:
     return (*retained[:7], "additional output findings omitted")
 
 
+def _error_frame_exit_code(event: dict[str, object]) -> int | None:
+    """Extract a non-zero exit code from a terminal OpenSandbox error frame."""
+    payload = event.get("error")
+    if not isinstance(payload, dict):
+        return None
+    raw_code = payload.get("exit_code")
+    if type(raw_code) is int and raw_code != 0:
+        return raw_code
+    if payload.get("ename") == "CommandExecError":
+        evalue = payload.get("evalue")
+        if isinstance(evalue, str) and evalue.isdigit() and int(evalue) != 0:
+            return int(evalue)
+    return None
+
+
 class OpenSandboxClient:
     def __init__(
         self,
@@ -296,12 +311,13 @@ class OpenSandboxClient:
             diagnostics = DiagnosticCapture()
             completed = False
             exit_code = None
+            error_exit_code: int | None = None
             command_dispatched = False
             output_fetch_started = False
             buffer = b""
 
             def consume_frame(line: bytes) -> None:
-                nonlocal completed, exit_code
+                nonlocal completed, exit_code, error_exit_code
                 if not line.strip():
                     return
                 event = json.loads(line)
@@ -321,7 +337,11 @@ class OpenSandboxClient:
                     completed = True
                     exit_code = event["exit_code"]
                 elif kind == "error":
-                    # Error frames are advisory; a later terminal event wins.
+                    # execd emits an error frame without execution_complete on non-zero exit;
+                    # retain its exit code unless a later execution_complete overrides it.
+                    frame_exit_code = _error_frame_exit_code(event)
+                    if frame_exit_code is not None:
+                        error_exit_code = frame_exit_code
                     return
                 if (
                     kind in ("stdout", "stderr")
@@ -388,6 +408,14 @@ class OpenSandboxClient:
                     wrapped.process_observation = observation
                     raise wrapped from None
                 raise
+            if (
+                not completed
+                and not buffer.strip()
+                and diagnostics_mode == "typed"
+                and error_exit_code is not None
+            ):
+                completed = True
+                exit_code = error_exit_code
             if buffer.strip() or not completed:
                 self._command_uncertain = True
                 captured_partial = await diagnostics.finish(source_name="main.py")

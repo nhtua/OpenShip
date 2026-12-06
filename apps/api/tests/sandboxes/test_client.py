@@ -419,6 +419,72 @@ async def test_malformed_or_duplicate_completion_remains_uncertain(stream):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stream,expected_code",
+    [
+        (
+            (
+                '{"type":"stderr","text":"FileNotFoundError\\n"}\n'
+                '{"type":"error","error":{"ename":"CommandExecError","evalue":"2","exit_code":2}}\n\n'
+            ),
+            2,
+        ),
+        (
+            (
+                '{"type":"stderr","text":"FileNotFoundError\\n"}\n'
+                '{"type":"error","error":{"ename":"CommandExecError","evalue":"3"}}\n\n'
+            ),
+            3,
+        ),
+    ],
+)
+async def test_typed_execute_treats_terminal_error_frame_as_nonzero_completion(stream, expected_code):
+    def handler(req):
+        if req.url.path.endswith("/command"):
+            return httpx.Response(200, text=stream)
+        return httpx.Response(200, json=[])
+
+    req = request()
+    handle = SandboxHandle(
+        provider_id="local", sandbox_id="sbx-1", requirements_key=req.requirements.key,
+        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenSandboxClient("http://sandbox.test", "test-key", http=http)
+        result = await client.execute(
+            handle, req, PreparedFiles(source=b"print('hello')", inputs={}),
+            InvocationControl(), diagnostics_mode="typed",
+        )
+    assert result.completion_observed
+    assert result.exit_code == expected_code
+    assert result.stderr == "FileNotFoundError\n"
+    assert not result.outputs
+    assert not client.command_uncertain
+
+
+@pytest.mark.asyncio
+async def test_typed_execute_keeps_untyped_error_frame_uncertain():
+    def handler(req):
+        if req.url.path.endswith("/command"):
+            return httpx.Response(200, text='{"type":"error","error":{"message":"synthetic"}}\n\n')
+        return httpx.Response(200, json=[])
+
+    req = request()
+    handle = SandboxHandle(
+        provider_id="local", sandbox_id="sbx-1", requirements_key=req.requirements.key,
+        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenSandboxClient("http://sandbox.test", "test-key", http=http)
+        with pytest.raises(SandboxUnavailable):
+            await client.execute(
+                handle, req, PreparedFiles(source=b"print('hello')", inputs={}),
+                InvocationControl(), diagnostics_mode="typed",
+            )
+    assert client.command_uncertain
+
+
+@pytest.mark.asyncio
 async def test_execute_collects_declared_regular_output():
     def handler(req):
         if req.url.path.endswith("/command"):

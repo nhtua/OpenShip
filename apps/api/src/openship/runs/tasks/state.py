@@ -796,6 +796,7 @@ def _save_plan(
     *,
     expected_revision: int,
     context: TaskExecutionContext | None = None,
+    new_turn_plan: bool = False,
 ) -> TaskProgressProjection:
     """Persist one validated plan revision, refusing stale or rewritten plans.
 
@@ -921,17 +922,27 @@ def _save_plan(
         # conversation, and its committed artifacts stay in the conversation's
         # artifact store; a new step that names a dropped step's output is
         # refused by the plan contract instead of silently re-pointing at it.
+        new_step_ids = {step.id for step in plan.steps}
         unresolved = (live_bindings - verified) | skipped
-        dropped = referenced - {step.id for step in plan.steps}
-        if dropped & unresolved or (
+        dropped = referenced - new_step_ids
+        if (not new_turn_plan and (dropped & unresolved)) or (
             progress.pending_decision is not None and dropped
         ):
             # Dropping rows while a wait is owed would orphan the resume, so an
-            # open decision keeps the whole drop refused.
+            # open decision keeps the whole drop refused. Mid-turn revisions
+            # also cannot drop unresolved/skipped steps; only a fresh user turn
+            # (new_turn_plan=True, no pending decision) starts a clean step set.
             raise TaskStateError(
                 "recovery_history_conflict",
                 "a new plan cannot drop steps with unresolved recovery history",
             )
+        if new_turn_plan and dropped:
+            retained_skipped = [
+                step_id
+                for step_id in _json(task.skipped_steps_json, [])
+                if step_id in new_step_ids
+            ]
+            task.skipped_steps_json = json.dumps(retained_skipped, sort_keys=True)
         _invalidate_revision_verdicts(db, task, plan)
 
     db.add(
@@ -1054,6 +1065,7 @@ def save_plan(
     *,
     expected_revision: int,
     context: TaskExecutionContext | None = None,
+    new_turn_plan: bool = False,
 ) -> TaskProgressProjection:
     """Persist a plan, owning an isolated transaction for v6 authority."""
     return _run_mutation(
@@ -1065,6 +1077,7 @@ def save_plan(
             plan,
             expected_revision=expected_revision,
             context=context,
+            new_turn_plan=new_turn_plan,
         ),
     )
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Badge, Button } from '@/components/ui'
+import { Badge, Button, Icon } from '@/components/ui'
+import { useOperationDuration } from '@/lib/operationDuration'
 import type { Run, SearchResultItem, ToolOperationSummary } from '@/types'
 import S3StorageObservation from './S3StorageObservation.vue'
 import S3MetadataObservation from './S3MetadataObservation.vue'
@@ -22,6 +23,7 @@ const emit = defineEmits<{
 
 const expanded = ref(false)
 const fullSnippets = ref(false)
+const { durationText } = useOperationDuration(() => props.operation)
 const isStorageObservation = computed(() => props.operation.capability_id === 'aws_s3_bucket_storage')
 const isMetadataObservation = computed(() => props.operation.capability_id === 'aws_s3_bucket_metadata')
 const isConnectionCheck = computed(() => props.operation.capability_id === 'aws_check_connection')
@@ -137,11 +139,12 @@ function toggleSnippets() {
       @download="(artifactId, name) => emit('download', artifactId, name)"
       @cancel="emit('cancel', $event)"
       @resumed="emit('resumed', $event)"
+      @layout-change="emit('layout-change')"
     />
     <div v-else class="flex min-w-0 items-center gap-2 px-3 py-2">
       <button
         type="button"
-        class="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        class="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         :aria-label="toggleLabel"
         :aria-expanded="expanded"
         @click="toggleExpanded"
@@ -154,9 +157,17 @@ function toggleSnippets() {
         <span v-if="operation.status === 'succeeded' && !isStorageObservation && !isMetadataObservation && !isConnectionCheck && !isAwsRead && !isAwsReadCatalog" class="shrink-0 text-xs text-muted-foreground">
           {{ results.length }} {{ results.length === 1 ? 'result' : 'results' }}
         </span>
+        <span
+          v-if="durationText"
+          data-testid="operation-duration"
+          class="shrink-0 text-xs tabular-nums text-muted-foreground"
+        >
+          {{ durationText }}
+        </span>
         <Badge :variant="statusVariant" data-testid="operation-status" class="h-5 shrink-0 text-[10px]">
           {{ statusLabel }}
         </Badge>
+        <Icon :name="expanded ? 'chevron-up' : 'chevron-down'" class="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
       </button>
       <Button
         v-if="canCancel"

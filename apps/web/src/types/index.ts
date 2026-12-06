@@ -901,6 +901,7 @@ export interface ToolOperationSummary {
   error: ToolFailureSummary | null
   // Added with the owned operation summary; absent on legacy snapshots.
   query?: string | null
+  profile_id?: string | null
   result: {
     operation_id?: string
     connector_id?: string
@@ -947,6 +948,11 @@ export interface ToolOperationSummary {
     exit_code?: number
     stdout?: string
     stderr?: string
+    diagnostic_excerpt?: string
+    stderr_truncated?: boolean
+    exception_type?: string | null
+    exception_message?: string | null
+    findings?: string[]
     role_arn?: string
     bucket_verified?: boolean
     checked_at?: string

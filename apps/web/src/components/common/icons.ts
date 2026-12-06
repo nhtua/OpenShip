@@ -41,6 +41,7 @@ export const PRIME_ICON_NAMES = [
   'bell',
   'cog',
   'bolt',
+  'shield',
 ] as const
 
 export type PrimeIconName = (typeof PRIME_ICON_NAMES)[number]

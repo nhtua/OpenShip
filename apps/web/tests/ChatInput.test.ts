@@ -672,4 +672,37 @@ describe('ChatInput', () => {
     ])
     wrapper.unmount()
   })
+
+  it('allows automatic tool mode for qualified openai_compatible profiles', async () => {
+    const compatibleProfiles: ModelProfileItem[] = [
+      {
+        ...toolCapableProfiles[0],
+        profile_id: 'qwen-local',
+        adapter: 'openai_compatible',
+        capabilities: {
+          ...toolCapableProfiles[0].capabilities,
+          tool_calls: true,
+          parallel_tool_calls: false,
+        },
+      },
+    ]
+    const wrapper = mount(ChatInput, {
+      props: {
+        profiles: compatibleProfiles,
+        defaultProfileId: 'qwen-local',
+        selectedProfileId: 'qwen-local',
+        fallbackIds: [],
+        catalogError: null,
+        selectionDisabled: false,
+        capabilities,
+        submissionError: null,
+      },
+    })
+
+    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
+    const automaticMode = wrapper.get('[data-testid="automatic-tool-mode"]')
+    expect(automaticMode.attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="automatic-tool-chip"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })
