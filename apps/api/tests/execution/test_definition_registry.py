@@ -12,12 +12,17 @@ from src.openship.capabilities.catalog import (
     resolve_capability,
 )
 from src.openship.capabilities.contracts import (
+    CapabilityDescriptor,
+    CapabilityIOTraits,
     CapabilityManifestV2,
     CapabilityRef,
     ConnectorRef,
     ExecutionConfig,
     ExecutionConfigV2,
+    ProfileRequirement,
     ResourceBindingRef,
+    SkillDescriptor,
+    ToolFailureReportV1,
     canonical_digest,
     decode_capability_manifest,
     decode_execution_config,
@@ -25,6 +30,7 @@ from src.openship.capabilities.contracts import (
 from src.openship.capabilities.definitions import (
     ToolDefinitionEntry,
     get_tool_definition,
+    get_tool_definition_by_id,
     implementation_digest_for,
     register_tool_definition,
     unregister_tool_definition,
@@ -176,3 +182,180 @@ def test_capability_manifest_decoder_preserves_v1_and_reads_connector_requiremen
 def test_execution_config_decoder_rejects_unknown_versions():
     with pytest.raises(ValueError, match="unsupported execution configuration version"):
         decode_execution_config({"schema_version": 99, "graph_kind": "tool"})
+
+
+def test_custom_minimal_entry_to_descriptor_and_fallback_failure_projection():
+    manifest = _manifest()
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description="A" * 200,
+        argument_model=ArgumentsModel,
+        result_model=PublicResultModel,
+        handler=lambda arguments, _context, _control: arguments,
+        implementation_files=("tests/execution/test_definition_registry.py",),
+    )
+    # Minimal custom entry with manifest.description differing only for truncation test:
+    # test direct descriptor derivation first.
+    descriptor = entry.to_descriptor()
+    assert isinstance(descriptor, CapabilityDescriptor)
+    assert descriptor.id == manifest.id
+    assert descriptor.version == manifest.version
+    assert descriptor.manifest_digest == manifest.manifest_digest
+    assert len(descriptor.summary) == 160
+    assert descriptor.summary.endswith("...")
+    assert descriptor.risk_tier == "read_only_local"
+    assert descriptor.verification_mode == "execution_outcome"
+    assert descriptor.profile_requirement == ProfileRequirement()
+    assert descriptor.io_traits == CapabilityIOTraits()
+
+    # Register minimal entry matching manifest description via public registry.
+    registered_entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description=manifest.description,
+        argument_model=ArgumentsModel,
+        result_model=PublicResultModel,
+        handler=lambda arguments, _context, _control: arguments,
+        implementation_files=("tests/execution/test_definition_registry.py",),
+    )
+    register_tool_definition(registered_entry)
+    try:
+        looked_up = get_tool_definition_by_id(manifest.id)
+        assert looked_up is registered_entry
+        looked_up_desc = looked_up.to_descriptor()
+        assert looked_up_desc.summary == manifest.description
+        report = looked_up.project_failure(RuntimeError("transient error"))
+        assert isinstance(report, ToolFailureReportV1)
+        assert report.capability_id == manifest.id
+        assert report.error_code == "provider_unavailable"
+        assert report.retryable is True
+        assert "transient error" in report.summary
+        overridden = looked_up.project_failure(
+            RuntimeError("bad"), capability_id="custom_override"
+        )
+        assert overridden.capability_id == "custom_override"
+    finally:
+        unregister_tool_definition(manifest.id)
+
+
+def test_builtin_descriptors_match_declarative_traits():
+    descriptors = {}
+    for manifest in list_capability_manifests():
+        entry = get_tool_definition(manifest)
+        assert entry.diagnostic_projector is not None
+        descriptor = entry.to_descriptor()
+        assert 1 <= len(descriptor.summary) <= 160
+        descriptors[descriptor.id] = descriptor
+
+    for search_id, connector_kind in (
+        ("brave_web_search", "brave"),
+        ("tavily_web_search", "tavily"),
+    ):
+        search = descriptors[search_id]
+        assert search.io_traits.exposes_iterable_path == "$.results[*].url"
+        assert search.risk_tier == "read_only_external"
+        assert search.verification_mode == "execution_outcome"
+        assert search.connector_kinds == (connector_kind,)
+
+    download = descriptors["download_file"]
+    assert download.io_traits.produces_artifact is True
+    assert download.io_traits.max_output_aliases == 1
+    assert download.risk_tier == "read_only_external"
+    assert download.verification_mode == "execution_outcome"
+
+    ws_read = descriptors["workspace_read_file"]
+    assert ws_read.io_traits.produces_artifact is True
+    assert ws_read.io_traits.max_output_aliases == 1
+    assert ws_read.risk_tier == "read_only_local"
+    assert ws_read.verification_mode == "execution_outcome"
+
+    py = descriptors["python_execute"]
+    assert py.io_traits.produces_artifact is True
+    assert py.io_traits.max_output_aliases == 16
+    assert py.io_traits.requires_prior_read is True
+    assert py.profile_requirement == ProfileRequirement(required=True)
+    assert py.risk_tier == "read_only_local"
+    assert py.verification_mode == "artifact_criteria"
+
+
+def test_python_execute_projects_execution_reports_and_exceptions():
+    from src.openship.sandboxes.reports import (
+        DiagnosticSummaryV1,
+        PythonExecutionReportV1,
+        PythonProcessObservationV1,
+        PythonToolFailure,
+    )
+
+    py_entry = get_tool_definition_by_id("python_execute")
+    report = PythonExecutionReportV1(
+        operation_id=uuid.uuid4(),
+        run_id=uuid.uuid4(),
+        source_artifact_id=uuid.uuid4(),
+        source_digest="a" * 64,
+        outcome="python_exception",
+        completion_observed=True,
+        exit_code=1,
+        diagnostics=DiagnosticSummaryV1(
+            stderr="Traceback...\nValueError: bad column\n",
+            exception_type="ValueError",
+            exception_message="bad column",
+            source_line=12,
+        ),
+    )
+    projected_report = py_entry.project_failure(report)
+    assert projected_report.capability_id == "python_execute"
+    assert projected_report.error_code == "python_exception"
+    assert projected_report.retryable is True
+    assert "ValueError: bad column (line 12)" in projected_report.summary
+    assert projected_report.detail["source_line"] == 12
+
+    failure = PythonToolFailure(
+        report=report,
+        observation=PythonProcessObservationV1(
+            completion_observed=True,
+            dispatch_possible=True,
+            exit_code=1,
+            stderr="ValueError: bad column",
+        ),
+    )
+    projected_failure = py_entry.project_failure(failure)
+    assert projected_failure == projected_report
+
+    uncertain = PythonExecutionReportV1(
+        operation_id=uuid.uuid4(),
+        run_id=uuid.uuid4(),
+        source_artifact_id=uuid.uuid4(),
+        source_digest="b" * 64,
+        outcome="execution_uncertain",
+        completion_observed=False,
+        exit_code=None,
+        diagnostics=DiagnosticSummaryV1(diagnostics_available=False),
+    )
+    projected_uncertain = py_entry.project_failure(uncertain)
+    assert projected_uncertain.error_code == "execution_uncertain"
+    assert projected_uncertain.retryable is False
+
+    generic = py_entry.project_failure(RuntimeError("sandbox offline"))
+    assert generic.capability_id == "python_execute"
+    assert generic.error_code == "provider_unavailable"
+    assert generic.retryable is True
+
+
+def test_skill_descriptor_placeholder_is_strict_and_validatable():
+    skill = SkillDescriptor(
+        id="csv_profiler",
+        version="1.0.0",
+        digest="c" * 64,
+        description="Placeholder descriptor.",
+    )
+    assert SkillDescriptor.model_validate_json(skill.model_dump_json()) == skill
+    with pytest.raises(ValidationError):
+        SkillDescriptor(id="bad", version="1.0.0", digest="not-a-sha256")
+    with pytest.raises(ValidationError):
+        SkillDescriptor.model_validate(
+            {
+                "id": "csv_profiler",
+                "version": "1.0.0",
+                "digest": "c" * 64,
+                "extra": "forbidden",
+            }
+        )

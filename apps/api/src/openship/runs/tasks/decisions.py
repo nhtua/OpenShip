@@ -385,10 +385,20 @@ def apply_decision(
         execution_deadline = run.execution_deadline_at
         if execution_deadline is not None and execution_deadline.tzinfo is None:
             execution_deadline = execution_deadline.replace(tzinfo=UTC)
+        raw_task_context = json.loads(task.context_json)
+        comparable_task_context = (
+            {
+                key: value
+                for key, value in raw_task_context.items()
+                if key != "working_memory"
+            }
+            if isinstance(raw_task_context, dict)
+            else raw_task_context
+        )
         if (
             request_data.get("execution_digest") != execution_digest
             or execution_task_context.model_dump(mode="json")
-            != json.loads(task.context_json)
+            != comparable_task_context
             or project.archived_at is not None
             or conversation.archived_at is not None
             or (execution_deadline is not None and execution_deadline <= now)

@@ -282,6 +282,181 @@ def test_plan_revision_cannot_remove_recovery_referenced_step(field):
         assert json.loads(getattr(task, field)) == value
 
 
+def test_save_plan_v3_rejects_initial_or_unverified_archived_step_ids():
+    from src.openship.runs.tasks.v6_contracts import (
+        CriterionOutcomeV2,
+        MilestoneV3,
+        TaskPlanV3,
+        TaskStepV2,
+        VerificationReportV2,
+        completion_stop_v6,
+    )
+
+    with TestSessionLocal() as db:
+        _, _, _, _, claim = _identity(db)
+
+        s1 = TaskStepV2(id="s1", title="Step 1", milestone_id="m1")
+        s2 = TaskStepV2(
+            id="s2",
+            title="Step 2",
+            milestone_id="m2",
+            dependencies=("s1",),
+        )
+        s3 = TaskStepV2(
+            id="s3",
+            title="Step 3",
+            milestone_id="m3",
+            dependencies=("s2",),
+        )
+        m1_pending = MilestoneV3(id="m1", title="M1", phase="explore", status="active")
+        m1_archived = MilestoneV3(
+            id="m1",
+            title="M1",
+            phase="explore",
+            status="completed",
+            archived_step_ids=("s1",),
+        )
+        m2_pending = MilestoneV3(id="m2", title="M2", phase="inspect", status="pending")
+        m2_archived = MilestoneV3(
+            id="m2",
+            title="M2",
+            phase="inspect",
+            status="completed",
+            archived_step_ids=("s2",),
+        )
+        m3_active = MilestoneV3(id="m3", title="M3", phase="act", status="active")
+
+        # 1) Initial revision (task is None) cannot pre-archive steps.
+        initial_with_archive = TaskPlanV3(
+            task_id=uuid.uuid4(),
+            revision=1,
+            goal="Verify archival rules",
+            summary="Rev 1",
+            milestones=(
+                MilestoneV3(
+                    id="m1",
+                    title="M1",
+                    phase="explore",
+                    status="completed",
+                    archived_step_ids=("s0",),
+                ),
+                m2_pending,
+            ),
+            steps=(s2.model_copy(update={"dependencies": ("s0",)}),),
+        )
+        with pytest.raises(TaskStateError) as init_err:
+            save_plan(db, claim, initial_with_archive, expected_revision=0)
+        assert init_err.value.code == "recovery_history_conflict"
+        db.rollback()
+
+        # Save clean rev 1 (task now exists, s1 is unverified).
+        task_id = uuid.uuid4()
+        rev1 = TaskPlanV3(
+            task_id=task_id,
+            revision=1,
+            goal="Verify archival rules",
+            summary="Rev 1",
+            milestones=(m1_pending, m2_pending),
+            steps=(s1,),
+        )
+        save_plan(db, claim, rev1, expected_revision=0)
+        db.commit()
+
+        # 2) Rev 2 archiving unverified s1, skipped s1, or nonexistent step ID is rejected.
+        rev2_archive_s1 = TaskPlanV3(
+            task_id=task_id,
+            revision=2,
+            goal="Verify archival rules",
+            summary="Rev 2",
+            milestones=(m1_archived, m2_pending),
+            steps=(s2,),
+        )
+        with pytest.raises(TaskStateError) as unverified_err:
+            save_plan(db, claim, rev2_archive_s1, expected_revision=1)
+        assert unverified_err.value.code == "recovery_history_conflict"
+        db.rollback()
+
+        rev2_archive_bogus = TaskPlanV3(
+            task_id=task_id,
+            revision=2,
+            goal="Verify archival rules",
+            summary="Rev 2",
+            milestones=(
+                MilestoneV3(
+                    id="m1",
+                    title="M1",
+                    phase="explore",
+                    status="completed",
+                    archived_step_ids=("nonexistent",),
+                ),
+                m2_pending,
+            ),
+            steps=(s1, s2),
+        )
+        with pytest.raises(TaskStateError) as bogus_err:
+            save_plan(db, claim, rev2_archive_bogus, expected_revision=1)
+        assert bogus_err.value.code == "recovery_history_conflict"
+        db.rollback()
+
+        task = db.get(TaskRecord, task_id)
+        assert task is not None
+        task.verified_steps_json = "[]"
+        task.skipped_steps_json = json.dumps(["s1"])
+        db.commit()
+        with pytest.raises(TaskStateError) as skipped_err:
+            save_plan(db, claim, rev2_archive_s1, expected_revision=1)
+        assert skipped_err.value.code == "recovery_history_conflict"
+        db.rollback()
+
+        # 3) Once s1 is genuinely verified (and not skipped), rev 2 succeeds.
+        task = db.get(TaskRecord, task_id)
+        assert task is not None
+        task.verified_steps_json = json.dumps(["s1"])
+        task.skipped_steps_json = "[]"
+        db.commit()
+        proj2 = save_plan(db, claim, rev2_archive_s1, expected_revision=1)
+        assert proj2.archived_step_ids == ("s1",)
+        db.commit()
+
+        # 4) Rev 3 preserves already-archived s1 and archives newly verified s2.
+        task = db.get(TaskRecord, task_id)
+        assert task is not None
+        task.verified_steps_json = json.dumps(["s2"])
+        db.commit()
+        rev3 = TaskPlanV3(
+            task_id=task_id,
+            revision=3,
+            goal="Verify archival rules",
+            summary="Rev 3",
+            milestones=(m1_archived, m2_archived, m3_active),
+            steps=(s3,),
+        )
+        proj3 = save_plan(db, claim, rev3, expected_revision=2)
+        assert proj3.archived_step_ids == ("s1", "s2")
+        db.commit()
+
+        # 5) Belt-and-suspenders: completion_stop_v6 satisfies archived dependencies
+        #    without treating archived steps as active step verification.
+        report_s2 = VerificationReportV2(
+            task_id=task_id,
+            plan_revision=2,
+            step_id="s2",
+            status="passed",
+            outcomes=(
+                CriterionOutcomeV2(criterion_id="execution_outcome", status="passed"),
+            ),
+        )
+        assert (
+            completion_stop_v6(
+                plan=rev2_archive_s1,
+                step_id="s2",
+                report=report_s2,
+                verified_step_ids=(),
+            )
+            is None
+        )
+
+
 def test_plan_revision_is_immutable_and_fenced():
     db = TestSessionLocal()
     try:

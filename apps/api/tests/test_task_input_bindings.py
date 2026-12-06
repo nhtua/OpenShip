@@ -2228,3 +2228,244 @@ def test_step_naming_no_inputs_admits_its_call_side_binding(tmp_path, monkeypatc
         )
     finally:
         lane.db.close()
+
+
+def test_custom_descriptor_read_origin_and_input_extraction(tmp_path, monkeypatch):
+    """Descriptor traits drive input extraction and read-origin enforcement with zero tool-ID hardcoding."""
+    import json
+
+    from pydantic import BaseModel, ConfigDict
+
+    from src.openship.capabilities.contracts import (
+        CapabilityIOTraits,
+        CapabilityManifestV2,
+        ProfileRequirement,
+        canonical_digest,
+    )
+    from src.openship.capabilities.definitions import (
+        ToolDefinitionEntry,
+        implementation_digest_for,
+        register_tool_definition,
+        unregister_tool_definition,
+    )
+    from src.openship.execution.models import ToolOperation
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.nodes.execution import (
+        _bind_workspace_inputs_for_step,
+        _selected_task_input_ids,
+    )
+    from src.openship.runs.tasks.inputs import bind_workspace_reads_for_step
+    from src.openship.runs.tasks.models import TaskStepAttempt
+
+    class CustomReaderArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        target_doc: uuid.UUID
+
+    class CustomReaderResult(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        artifact_id: uuid.UUID
+        sha256: str
+        size_bytes: int
+        media_type: str
+
+    class CustomConsumerNoReadArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        doc_ref: uuid.UUID
+
+    class CustomConsumerNeedsReadArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        source_doc: uuid.UUID
+
+    class CustomConsumerResult(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        ok: bool
+
+    impl_files = ("tests/test_task_input_bindings.py",)
+    impl_digest = implementation_digest_for(impl_files)
+
+    def _make_manifest(cap_id: str, arg_model, res_model, desc: str) -> CapabilityManifestV2:
+        fields = {
+            "schema_version": 2,
+            "id": cap_id,
+            "version": "1.0.0",
+            "implementation_digest": impl_digest,
+            "description": desc,
+            "input_schema": arg_model.model_json_schema(),
+            "output_schema": res_model.model_json_schema(),
+            "effect": "read_only_local",
+            "enablement_requirements": ("operator_enabled",),
+            "limits": {"timeout_seconds": 5},
+            "outputs": (),
+            "connector_kinds": (),
+            "operations": (),
+            "target_kinds": (),
+            "execution_kind": "maintained",
+        }
+        return CapabilityManifestV2(**fields, manifest_digest=canonical_digest(fields))
+
+    reader_entry = ToolDefinitionEntry(
+        manifest=_make_manifest(
+            "custom_local_reader",
+            CustomReaderArgs,
+            CustomReaderResult,
+            "Read a local artifact via a custom descriptor.",
+        ),
+        description="Read a local artifact via a custom descriptor.",
+        argument_model=CustomReaderArgs,
+        result_model=CustomReaderResult,
+        handler=lambda args, _ctx, _ctl: args,
+        input_artifact_ids=lambda args: (args.target_doc,),
+        implementation_files=impl_files,
+        risk_tier="read_only_local",
+        profile_requirement=ProfileRequirement(required=False),
+        io_traits=CapabilityIOTraits(
+            produces_artifact=True,
+            media_types=("text/plain",),
+            max_output_aliases=1,
+            requires_prior_read=False,
+        ),
+    )
+    no_read_consumer = ToolDefinitionEntry(
+        manifest=_make_manifest(
+            "custom_consumer_no_read",
+            CustomConsumerNoReadArgs,
+            CustomConsumerResult,
+            "Consume an artifact reference without requiring a prior read.",
+        ),
+        description="Consume an artifact reference without requiring a prior read.",
+        argument_model=CustomConsumerNoReadArgs,
+        result_model=CustomConsumerResult,
+        handler=lambda args, _ctx, _ctl: {"ok": True},
+        input_artifact_ids=lambda args: (args.doc_ref,),
+        implementation_files=impl_files,
+        risk_tier="read_only_local",
+        profile_requirement=ProfileRequirement(required=False),
+        io_traits=CapabilityIOTraits(produces_artifact=False, requires_prior_read=False),
+    )
+    needs_read_consumer = ToolDefinitionEntry(
+        manifest=_make_manifest(
+            "custom_consumer_needs_read",
+            CustomConsumerNeedsReadArgs,
+            CustomConsumerResult,
+            "Consume an artifact that requires a prior read origin.",
+        ),
+        description="Consume an artifact that requires a prior read origin.",
+        argument_model=CustomConsumerNeedsReadArgs,
+        result_model=CustomConsumerResult,
+        handler=lambda args, _ctx, _ctl: {"ok": True},
+        input_artifact_ids=lambda args: (args.source_doc,),
+        implementation_files=impl_files,
+        risk_tier="read_only_local",
+        profile_requirement=ProfileRequirement(required=False),
+        io_traits=CapabilityIOTraits(produces_artifact=False, requires_prior_read=True),
+    )
+
+    for entry in (reader_entry, no_read_consumer, needs_read_consumer):
+        register_tool_definition(entry)
+    lane = Lane(tmp_path)
+    try:
+        task, _ = _v6_step_declaring_inputs(lane, monkeypatch, ())
+        payload = b"custom reader bytes"
+        artifact = lane.store_artifact(payload)
+        artifact.originating_run_id = lane.run.id
+        lane.db.commit()
+
+        # 1. Input extraction uses entry.input_artifact_ids over custom arg keys.
+        assert _selected_task_input_ids(
+            {"doc_ref": str(artifact.id)}, entry=no_read_consumer
+        ) == (artifact.id,)
+        assert _selected_task_input_ids(
+            {"source_doc": str(artifact.id)}, entry=needs_read_consumer
+        ) == (artifact.id,)
+
+        # 2. requires_prior_read=False skips read-origin enforcement.
+        assert (
+            _bind_workspace_inputs_for_step(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                capability_id="custom_consumer_no_read",
+                selected_artifact_ids=(artifact.id,),
+                requires_prior_read=False,
+            )
+            == ()
+        )
+
+        # 3. requires_prior_read=True enforces prior read-origin before any read commits.
+        with pytest.raises(ProviderError) as refused:
+            _bind_workspace_inputs_for_step(
+                lane.db,
+                claim=lane.claim,
+                task_id=task.id,
+                plan_revision=1,
+                step_id="analyze",
+                capability_id="custom_consumer_needs_read",
+                selected_artifact_ids=(artifact.id,),
+                requires_prior_read=True,
+            )
+        assert refused.value.code == "task_input_workspace_read_required"
+
+        # 4. A committed custom read-origin capability satisfies inputs.py without "workspace_read_file".
+        result_json = json.dumps(
+            {
+                "artifact_id": str(artifact.id),
+                "sha256": artifact.sha256,
+                "size_bytes": artifact.size_bytes,
+                "media_type": artifact.media_type,
+            }
+        )
+        op = ToolOperation(
+            run_id=lane.run.id,
+            project_id=lane.project.id,
+            conversation_id=lane.conversation.id,
+            principal_id=lane.user.id,
+            logical_call_id="custom-read-call-0",
+            capability_id="custom_local_reader",
+            capability_version="1.0.0",
+            manifest_digest=reader_entry.manifest.manifest_digest,
+            arguments_json=json.dumps({"target_doc": str(artifact.id)}),
+            arguments_digest="a" * 64,
+            request_digest="b" * 64,
+            configuration_revision="test",
+            execution_bundle_digest="c" * 64,
+            status="succeeded",
+            result_json=result_json,
+            result_digest=hashlib.sha256(result_json.encode("utf-8")).hexdigest(),
+            output_artifact_ids="[]",
+        )
+        lane.db.add(op)
+        lane.db.flush()
+        lane.db.add(
+            TaskStepAttempt(
+                task_id=task.id,
+                run_id=lane.run.id,
+                plan_revision=1,
+                step_id="analyze",
+                ordinal=1,
+                graph_version=6,
+                status="succeeded",
+                operation_id=op.id,
+            )
+        )
+        lane.db.commit()
+
+        bound_directly = bind_workspace_reads_for_step(
+            lane.db,
+            claim=lane.claim,
+            task_id=task.id,
+            plan_revision=1,
+            step_id="analyze",
+            selected_artifact_ids=(artifact.id,),
+        )
+        assert len(bound_directly) == 1
+        assert bound_directly[0].artifact_id == artifact.id
+    finally:
+        lane.db.close()
+        for cap_id in (
+            "custom_local_reader",
+            "custom_consumer_no_read",
+            "custom_consumer_needs_read",
+        ):
+            unregister_tool_definition(cap_id)

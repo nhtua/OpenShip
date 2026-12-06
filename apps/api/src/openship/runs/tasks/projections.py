@@ -57,6 +57,7 @@ class TaskProgressProjection(TaskProgress):
     """``TaskProgress`` plus the per-step grouping readers need."""
 
     steps: tuple[TaskStepProgress, ...] = ()
+    archived_step_ids: tuple[str, ...] = ()
 
 
 # --- Browser-facing public projection --------------------------------------

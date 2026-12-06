@@ -761,3 +761,138 @@ def test_post_verify_assess_next_actions_and_natural_reviewed_checks(
     assert any(
         "Step needs_step verified" in prompt for prompt in assess_prompts
     ), "needs_step's verified moment chose no needs_input action"
+
+
+def test_publish_plan_scope_and_mode_gating(monkeypatch, tmp_path):
+    """publish_plan gates expanded_scope in both modes, material/initial in copilot, never material/repair in auto."""
+    from types import SimpleNamespace
+
+    from src.openship.capabilities.catalog import list_capability_manifests
+    from src.openship.capabilities.contracts import CapabilityRef
+    from src.openship.providers.contracts import RunLimits, RunModelConfig
+    from src.openship.runs.nodes.planning import build_nodes as build_planning_nodes
+    from src.openship.runs.sessions.runtime import SessionRuntime
+    from src.openship.runs.tasks.v6_contracts import TaskPlanV2, TaskStepV2
+    from tests.test_v6_native_plan import _lane
+
+    manifests = {item.id: item for item in list_capability_manifests()}
+
+    def _ref(cap_id: str) -> CapabilityRef:
+        m = manifests[cap_id]
+        return CapabilityRef(id=m.id, version=m.version, manifest_digest=m.manifest_digest)
+
+    search_ref = _ref("brave_web_search")
+    read_ref = _ref("workspace_read_file")
+
+    def _run_publish_sequence(mode: str):
+        lane = _lane(monkeypatch, tmp_path, with_upload=False, content="Research Dell laptops")
+        execution = lane["execution"].model_copy(
+            update={
+                "allowed_capabilities": (search_ref, read_ref),
+                "task_context": lane["execution"].task_context.model_copy(update={"mode": mode}),
+            }
+        )
+        with TestSessionLocal() as db:
+            run_row = db.get(Run, lane["run_id"])
+            run_row.execution_configuration = execution.model_dump_json()
+            db.commit()
+
+        runtime = SessionRuntime(
+            owner=None,
+            claim=lane["claim"],
+            execution=execution,
+            model_config=RunModelConfig.model_construct(
+                schema_version=1,
+                primary=SimpleNamespace(id="primary", profile_revision="r" * 64, model="fixture"),
+                fallbacks=(),
+                limits=RunLimits(),
+            ),
+            session_factory=TestSessionLocal,
+            clients=SimpleNamespace(),
+            run_id=lane["run_id"],
+        )
+        plan_nodes = build_planning_nodes(runtime_factory=lambda: runtime)
+        task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["run_id"]))
+
+        p1 = TaskPlanV2(
+            task_id=task_id,
+            revision=1,
+            goal="Research Dell laptops",
+            summary="Initial search",
+            steps=(
+                TaskStepV2(
+                    id="s1",
+                    title="Search Dell",
+                    capability=search_ref,
+                    runtime_params={"query": "dell"},
+                ),
+            ),
+        )
+        out1 = plan_nodes["publish_plan"](
+            {"task_id": str(task_id), "plan": p1.model_dump(mode="json"), "cursor": {"new_turn_plan": True}}
+        )
+
+        # Repair: runtime_params refinement only
+        p2 = p1.model_copy(
+            update={
+                "revision": 2,
+                "steps": (
+                    p1.steps[0].model_copy(update={"runtime_params": {"query": "refurbished dell"}}),
+                ),
+            }
+        )
+        out2 = plan_nodes["publish_plan"](
+            {"task_id": str(task_id), "plan": p2.model_dump(mode="json"), "cursor": {"new_turn_plan": False}}
+        )
+
+        # Material: adding read-only step using already-present capability (brave_web_search)
+        p3 = p2.model_copy(
+            update={
+                "revision": 3,
+                "steps": (
+                    p2.steps[0],
+                    TaskStepV2(
+                        id="s2",
+                        title="Second search",
+                        dependencies=("s1",),
+                        capability=search_ref,
+                        runtime_params={"query": "dell latitude"},
+                    ),
+                ),
+            }
+        )
+        out3 = plan_nodes["publish_plan"](
+            {"task_id": str(task_id), "plan": p3.model_dump(mode="json"), "cursor": {"new_turn_plan": False}}
+        )
+
+        # Expanded scope: adding a new capability ID (workspace_read_file) not in p3
+        p4 = p3.model_copy(
+            update={
+                "revision": 4,
+                "steps": (
+                    *p3.steps,
+                    TaskStepV2(
+                        id="s3",
+                        title="Read file",
+                        dependencies=("s2",),
+                        capability=read_ref,
+                    ),
+                ),
+            }
+        )
+        out4 = plan_nodes["publish_plan"](
+            {"task_id": str(task_id), "plan": p4.model_dump(mode="json"), "cursor": {"new_turn_plan": False}}
+        )
+        return out1, out2, out3, out4
+
+    auto_1, auto_2, auto_3, auto_4 = _run_publish_sequence("auto")
+    assert auto_1["cursor"]["stage"] == "task_step"
+    assert auto_2["cursor"]["stage"] == "task_step" and auto_2["cursor"]["revision_class"] == "repair"
+    assert auto_3["cursor"]["stage"] == "task_step" and auto_3["cursor"]["revision_class"] == "material"
+    assert auto_4["cursor"]["stage"] == "plan_gate" and auto_4["cursor"]["revision_class"] == "expanded_scope"
+
+    cop_1, cop_2, cop_3, cop_4 = _run_publish_sequence("copilot")
+    assert cop_1["cursor"]["stage"] == "plan_gate"
+    assert cop_2["cursor"]["stage"] == "task_step" and cop_2["cursor"]["revision_class"] == "repair"
+    assert cop_3["cursor"]["stage"] == "plan_gate" and cop_3["cursor"]["revision_class"] == "material"
+    assert cop_4["cursor"]["stage"] == "plan_gate" and cop_4["cursor"]["revision_class"] == "expanded_scope"

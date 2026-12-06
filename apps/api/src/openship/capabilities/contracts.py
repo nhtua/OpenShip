@@ -493,6 +493,65 @@ class ToolFailure(FrozenModel):
     message: str = Field(min_length=1, max_length=512)
 
 
+RiskTier: TypeAlias = Literal[
+    "read_only_local",
+    "read_only_external",
+    "mutating_local",
+    "mutating_external",
+]
+VerificationMode: TypeAlias = Literal[
+    "execution_outcome",
+    "artifact_criteria",
+    "observation_schema",
+]
+
+
+class CapabilityIOTraits(FrozenModel):
+    produces_artifact: bool = False
+    media_types: tuple[str, ...] = ()
+    max_output_aliases: int = Field(default=0, ge=0, le=16)
+    requires_prior_read: bool = False
+    exposes_iterable_path: str | None = None
+
+
+class ProfileRequirement(FrozenModel):
+    required: bool = False
+    default_profile_id: str | None = None
+
+
+class CapabilityDescriptor(FrozenModel):
+    id: str = Field(min_length=1)
+    version: str = Field(min_length=1)
+    manifest_digest: str = Field(pattern=SHA256_PATTERN)
+    summary: str = Field(min_length=1, max_length=160)
+    prompt_hints: str = ""
+    risk_tier: RiskTier
+    connector_kinds: tuple[str, ...] = ()
+    profile_requirement: ProfileRequirement = Field(default_factory=ProfileRequirement)
+    input_schema: dict[str, Any]
+    output_schema: dict[str, Any] | None = None
+    io_traits: CapabilityIOTraits = Field(default_factory=CapabilityIOTraits)
+    verification_mode: VerificationMode = "execution_outcome"
+
+
+class SkillDescriptor(FrozenModel):
+    """Placeholder contract for future skill support; no runtime engine in v6-adaptive."""
+
+    id: str = Field(min_length=1, max_length=64)
+    version: str = Field(min_length=1, max_length=32)
+    digest: str = Field(pattern=SHA256_PATTERN)
+    description: str = Field(default="", max_length=240)
+
+
+class ToolFailureReportV1(FrozenModel):
+    schema_version: Literal[1] = 1
+    capability_id: str = Field(min_length=1)
+    error_code: str = Field(min_length=1)
+    retryable: bool
+    summary: str = Field(max_length=500)
+    detail: dict[str, Any] = Field(default_factory=dict)
+
+
 class PublishedToolResult(FrozenModel):
     operation_id: UUID
     status: Literal["succeeded", "failed", "cancelled", "interrupted"]

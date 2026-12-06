@@ -66,6 +66,7 @@ def test_catalog_auth_and_secret_redaction(monkeypatch):
         "sandbox_analysis",
         "download_file",
         "python_execute",
+        "web_fetch",
     }
     assert all(not item.available for item in summary)
     assert by_id["brave_web_search"].unavailable_reason == "runtime_unavailable"

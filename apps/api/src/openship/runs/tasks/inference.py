@@ -20,11 +20,17 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from typing import Any
+from uuid import UUID
 
 from pydantic import ValidationError
 
-from ...capabilities.contracts import PublishedToolResult
-from ...capabilities.definitions import get_tool_definition_by_id
+from ...capabilities.contracts import (
+    CapabilityDescriptor,
+    PublishedToolResult,
+    canonical_json,
+)
+from ...capabilities.definitions import get_tool_definition, get_tool_definition_by_id
 from ...providers.contracts import ChatMessage, ModelRequest
 from ...providers.errors import ProviderError, describe_validation
 from ...providers.openai_schemas import unique_json_object
@@ -45,8 +51,10 @@ from .v6_contracts import (
     CompletionCriterion,
     DateCoverageCriterion,
     EvidenceBinding,
+    ForEachSpec,
     ImageStructureCriterion,
     JsonShapeCriterion,
+    MilestoneV3,
     NumericValueCriterion,
     PlannedInput,
     RequiredKeysCriterion,
@@ -54,6 +62,7 @@ from .v6_contracts import (
     SemanticCriterion,
     StepOutputRef,
     TaskPlanV2,
+    TaskPlanV3,
     TaskStepV2,
 )
 
@@ -814,17 +823,21 @@ def plan_task(
 #: expectation from the snapshot it pinned, so a model can never smuggle a
 #: foreign capability, an un-admitted input, or a target that matches its own
 #: output rather than the requested goal.
-_DRAFT_KEYS = frozenset({"goal", "summary", "constraints", "steps"})
+_DRAFT_KEYS = frozenset({"goal", "summary", "constraints", "milestones", "steps"})
 _DRAFT_STEP_KEYS = frozenset(
     {
         "id",
         "title",
         "intent",
+        "milestone_id",
         "capability",
         "profile_id",
         "dependencies",
         "input_names",
         "input_selectors",
+        "runtime_params",
+        "execution_mode",
+        "for_each",
         "output_aliases",
         "reviewed_checks",
     }
@@ -859,6 +872,384 @@ _KIND_CHECK_KEYS: dict[str, frozenset[str]] = {
 }
 
 
+def _resolve_schema_node(node: dict[str, Any], root: dict[str, Any]) -> dict[str, Any]:
+    """Resolve local JSON Schema ``$ref`` pointers within ``$defs``/``definitions``."""
+    seen: set[str] = set()
+    current = node
+    while isinstance(current, dict) and "$ref" in current:
+        ref = current["$ref"]
+        if not isinstance(ref, str) or ref in seen:
+            break
+        seen.add(ref)
+        target = None
+        if ref.startswith("#/$defs/"):
+            target = (root.get("$defs") or {}).get(ref[len("#/$defs/") :])
+        elif ref.startswith("#/definitions/"):
+            target = (root.get("definitions") or {}).get(ref[len("#/definitions/") :])
+        if not isinstance(target, dict):
+            break
+        merged = {k: v for k, v in current.items() if k != "$ref"}
+        current = {**target, **merged} if merged else target
+    return current
+
+
+def _matches_json_type(value: Any, expected_type: str) -> bool:
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "object":
+        return isinstance(value, dict)
+    if expected_type == "null":
+        return value is None
+    return True
+
+
+def _validate_schema_value(
+    value: Any,
+    subschema: Any,
+    root: dict[str, Any],
+    *,
+    step_id: str,
+    path: str,
+) -> None:
+    if not isinstance(subschema, dict):
+        return
+    schema = _resolve_schema_node(subschema, root)
+
+    for union_key in ("anyOf", "oneOf"):
+        variants = schema.get(union_key)
+        if isinstance(variants, list) and variants:
+            for variant in variants:
+                try:
+                    _validate_schema_value(
+                        value, variant, root, step_id=step_id, path=path
+                    )
+                    break
+                except ProviderError:
+                    continue
+            else:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=(
+                        f"Step {step_id} runtime_params field {path} does not match "
+                        "the capability parameter schema."
+                    ),
+                )
+
+    if "const" in schema and value != schema["const"]:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Step {step_id} runtime_params field {path} does not match expected constant.",
+        )
+
+    enum_values = schema.get("enum")
+    if isinstance(enum_values, list) and value not in enum_values:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Step {step_id} runtime_params field {path} is not an allowed enum value.",
+        )
+
+    expected_type = schema.get("type")
+    if isinstance(expected_type, str) and not _matches_json_type(value, expected_type):
+        raise ProviderError(
+            "invalid_response",
+            safe_message=(
+                f"Step {step_id} runtime_params field {path} expected {expected_type}."
+            ),
+        )
+    if isinstance(expected_type, list) and not any(
+        _matches_json_type(value, t) for t in expected_type if isinstance(t, str)
+    ):
+        raise ProviderError(
+            "invalid_response",
+            safe_message=(
+                f"Step {step_id} runtime_params field {path} has an invalid type."
+            ),
+        )
+
+    if isinstance(value, str):
+        min_len = schema.get("minLength")
+        max_len = schema.get("maxLength")
+        pattern = schema.get("pattern")
+        fmt = schema.get("format")
+        if isinstance(min_len, int) and len(value) < min_len:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Step {step_id} runtime_params field {path} is shorter than minLength.",
+            )
+        if isinstance(max_len, int) and len(value) > max_len:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Step {step_id} runtime_params field {path} exceeds maxLength.",
+            )
+        if isinstance(pattern, str) and re.search(pattern, value) is None:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Step {step_id} runtime_params field {path} does not match pattern.",
+            )
+        if fmt == "uuid":
+            try:
+                UUID(value)
+            except ValueError as exc:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=f"Step {step_id} runtime_params field {path} must be a valid UUID.",
+                ) from exc
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema.get("minimum")
+        maximum = schema.get("maximum")
+        exc_min = schema.get("exclusiveMinimum")
+        exc_max = schema.get("exclusiveMaximum")
+        if isinstance(minimum, (int, float)) and value < minimum:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Step {step_id} runtime_params field {path} is below minimum.",
+            )
+        if isinstance(maximum, (int, float)) and value > maximum:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Step {step_id} runtime_params field {path} exceeds maximum.",
+            )
+        if isinstance(exc_min, (int, float)) and value <= exc_min:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Step {step_id} runtime_params field {path} is not above exclusiveMinimum.",
+            )
+        if isinstance(exc_max, (int, float)) and value >= exc_max:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Step {step_id} runtime_params field {path} is not below exclusiveMaximum.",
+            )
+
+    if isinstance(value, list):
+        min_items = schema.get("minItems")
+        max_items = schema.get("maxItems")
+        if isinstance(min_items, int) and len(value) < min_items:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Step {step_id} runtime_params field {path} has too few items.",
+            )
+        if isinstance(max_items, int) and len(value) > max_items:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Step {step_id} runtime_params field {path} has too many items.",
+            )
+        items_schema = schema.get("items")
+        if isinstance(items_schema, dict):
+            for idx, item in enumerate(value):
+                _validate_schema_value(
+                    item, items_schema, root, step_id=step_id, path=f"{path}[{idx}]"
+                )
+
+    if isinstance(value, dict):
+        props = schema.get("properties") or {}
+        add_props = schema.get("additionalProperties", True)
+        req_keys = schema.get("required") or ()
+        for req_key in req_keys:
+            if req_key not in value:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=(
+                        f"Step {step_id} runtime_params field {path} is missing required key {req_key}."
+                    ),
+                )
+        for sub_key, sub_val in value.items():
+            if not isinstance(sub_key, str):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=f"Step {step_id} runtime_params field {path} keys must be strings.",
+                )
+            if sub_key in props:
+                _validate_schema_value(
+                    sub_val,
+                    props[sub_key],
+                    root,
+                    step_id=step_id,
+                    path=f"{path}.{sub_key}",
+                )
+            elif add_props is False:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=(
+                        f"Step {step_id} runtime_params field {path} declares unknown key {sub_key}."
+                    ),
+                )
+            elif isinstance(add_props, dict):
+                _validate_schema_value(
+                    sub_val,
+                    add_props,
+                    root,
+                    step_id=step_id,
+                    path=f"{path}.{sub_key}",
+                )
+
+
+def _validate_runtime_params(
+    raw_params: Any,
+    descriptor: CapabilityDescriptor | None,
+    step_id: str,
+) -> dict[str, Any]:
+    """Validate plan-time ``runtime_params`` against ``descriptor.input_schema``.
+
+    Omitting ``runtime_params`` (or passing ``{}``) and passing partial plan-time
+    arguments are both allowed so runtime-bound fields (e.g. artifact or
+    connector IDs) are filled at ``task_step`` time; every provided key and
+    value is strictly checked against the descriptor's schema.
+    """
+    if raw_params is None:
+        return {}
+    if not isinstance(raw_params, dict):
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Step {step_id} declares malformed runtime_params.",
+        )
+    if not raw_params:
+        return {}
+    if descriptor is None:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Result-only step {step_id} declares no runtime_params.",
+        )
+    try:
+        canonical_json(raw_params)
+    except ValueError as exc:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Step {step_id} runtime_params must be finite serializable JSON.",
+        ) from exc
+
+    root_schema = descriptor.input_schema if isinstance(descriptor.input_schema, dict) else {}
+    schema = _resolve_schema_node(root_schema, root_schema)
+    props = schema.get("properties") or {}
+    add_props = schema.get("additionalProperties", True)
+    for key, value in raw_params.items():
+        if not isinstance(key, str) or not key:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Step {step_id} runtime_params keys must be non-empty strings.",
+            )
+        if key in props:
+            _validate_schema_value(
+                value,
+                props[key],
+                root_schema,
+                step_id=step_id,
+                path=key,
+            )
+        elif add_props is False:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=(
+                    f"Step {step_id} runtime_params declares unknown parameter {key} "
+                    f"for capability {descriptor.id}."
+                ),
+            )
+        elif isinstance(add_props, dict):
+            _validate_schema_value(
+                value,
+                add_props,
+                root_schema,
+                step_id=step_id,
+                path=key,
+            )
+    return dict(raw_params)
+
+
+def _validate_for_each_spec(
+    *,
+    execution_mode: Any,
+    raw_for_each: Any,
+    descriptor: CapabilityDescriptor | None,
+    step_id: str,
+    seen: set[str],
+    step_descriptors: dict[str, CapabilityDescriptor | None] | None = None,
+) -> tuple[str, ForEachSpec | None]:
+    """Validate step ``execution_mode`` and ``ForEachSpec`` against step graph & schema."""
+    mode = "single" if execution_mode is None else execution_mode
+    if mode not in ("single", "for_each"):
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"Step {step_id} declares unsupported execution_mode {mode!r}.",
+        )
+    if mode == "single":
+        if raw_for_each is not None:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Single-mode step {step_id} must not declare for_each.",
+            )
+        return "single", None
+    if descriptor is None:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"for_each step {step_id} must declare a capability.",
+        )
+    if not isinstance(raw_for_each, dict):
+        raise ProviderError(
+            "invalid_response",
+            safe_message=f"for_each step {step_id} requires a for_each specification.",
+        )
+    try:
+        spec = ForEachSpec.model_validate(raw_for_each)
+    except ValidationError as invalid:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=(
+                f"Step {step_id} for_each validation failed: {describe_validation(invalid)}"
+            ),
+            cause=invalid,
+        ) from invalid
+    if spec.source_step_id not in seen:
+        raise ProviderError(
+            "invalid_response",
+            safe_message=(
+                f"Step {step_id} for_each.source_step_id must name an earlier step."
+            ),
+        )
+    if step_descriptors is not None and spec.source_step_id in step_descriptors:
+        source_descriptor = step_descriptors[spec.source_step_id]
+        has_iterable = source_descriptor is not None and (
+            bool(source_descriptor.io_traits.exposes_iterable_path)
+            or (
+                isinstance(source_descriptor.output_schema, dict)
+                and bool(source_descriptor.output_schema)
+            )
+        )
+        if not has_iterable:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=(
+                    f"Step {step_id} for_each.source_step_id {spec.source_step_id} "
+                    "does not expose an iterable path or output schema."
+                ),
+            )
+    root_schema = (
+        descriptor.input_schema if isinstance(descriptor.input_schema, dict) else {}
+    )
+    schema = _resolve_schema_node(root_schema, root_schema)
+    props = schema.get("properties") or {}
+    add_props = schema.get("additionalProperties", True)
+    for key in spec.item_binding:
+        if key in props:
+            continue
+        if add_props is False or (bool(props) and not isinstance(add_props, dict)):
+            raise ProviderError(
+                "invalid_response",
+                safe_message=(
+                    f"Step {step_id} for_each.item_binding key {key} is not valid in "
+                    f"{descriptor.id} input_schema."
+                ),
+            )
+    return "for_each", spec
+
+
 def validate_plan_draft(
     draft: dict,
     *,
@@ -866,8 +1257,8 @@ def validate_plan_draft(
     revision: int,
     execution,
     catalog=None,
-) -> TaskPlanV2:
-    """Rebuild one canonical :class:`TaskPlanV2` from a model draft or refuse it.
+) -> TaskPlanV2 | TaskPlanV3:
+    """Rebuild one canonical :class:`TaskPlanV2` or :class:`TaskPlanV3` from a model draft.
 
     The single executable plan contract: the planning stage's draft is
     validated here, written by the maintained writer, read by every v6 reader
@@ -926,6 +1317,46 @@ def validate_plan_draft(
             safe_message="The plan exceeds this run's admitted step allowance.",
         )
 
+    raw_milestones = draft.get("milestones")
+    milestones: tuple[MilestoneV3, ...] | None = None
+    milestone_ids: set[str] = set()
+    archived_ids: set[str] = set()
+    if raw_milestones is not None:
+        if not isinstance(raw_milestones, list) or not (1 <= len(raw_milestones) <= 12):
+            raise ProviderError(
+                "invalid_response",
+                safe_message="Plan milestones must be a list of 1 to 12 milestone objects.",
+            )
+        parsed_milestones: list[MilestoneV3] = []
+        for raw_m in raw_milestones:
+            if not isinstance(raw_m, dict):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="Each plan milestone must be a JSON object.",
+                )
+            try:
+                parsed_milestones.append(MilestoneV3.model_validate(_tuples(raw_m)))
+            except ValidationError as invalid:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=(
+                        f"Plan milestone schema validation failed: {describe_validation(invalid)}"
+                    ),
+                    cause=invalid,
+                ) from invalid
+        milestones = tuple(parsed_milestones)
+        milestone_ids = {m.id for m in milestones}
+        if len(milestone_ids) != len(milestones):
+            raise ProviderError(
+                "invalid_response",
+                safe_message="Plan milestone identifiers must be distinct.",
+            )
+        archived_ids = {
+            archived_id
+            for m in milestones
+            for archived_id in m.archived_step_ids
+        }
+
     pinned = {ref.id: ref for ref in execution.allowed_capabilities}
     profiles = tuple(sorted(execution.profile_catalog.profiles))
     # Input names resolve against the admitted catalog identities the stage
@@ -971,8 +1402,16 @@ def validate_plan_draft(
         _request_binding(request_text, request_words) if request_text is not None else None
     )
 
+    from ...capabilities.catalog import list_capability_manifests
+
+    manifests_by_ref = {
+        (item.id, item.version, item.manifest_digest): item
+        for item in list_capability_manifests()
+    }
+
     built: list[TaskStepV2] = []
     seen: set[str] = set()
+    step_descriptors: dict[str, CapabilityDescriptor | None] = {}
     for item in steps:
         if not isinstance(item, dict) or not set(item) <= _DRAFT_STEP_KEYS:
             raise ProviderError(
@@ -982,14 +1421,32 @@ def validate_plan_draft(
         title = item.get("title")
         if not isinstance(step_id, str) or not isinstance(title, str) or not title:
             raise ProviderError("invalid_response", safe_message="A plan step names no id or title.")
+        if step_id in archived_ids:
+            raise ProviderError(
+                "invalid_response",
+                safe_message=f"Active step {step_id} cannot reuse an archived step identifier.",
+            )
         step_intent = item.get("intent")
         if step_intent is not None and (not isinstance(step_intent, str) or not step_intent):
             raise ProviderError(
                 "invalid_response", safe_message="A plan step declares a malformed intent."
             )
+        step_milestone_id = item.get("milestone_id")
+        if step_milestone_id is not None:
+            if milestones is None:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message="A step milestone_id requires top-level milestones.",
+                )
+            if not isinstance(step_milestone_id, str) or step_milestone_id not in milestone_ids:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=f"Step {step_id} names unknown milestone_id {step_milestone_id!r}.",
+                )
 
         named = item.get("capability")
         capability = None
+        descriptor: CapabilityDescriptor | None = None
         if named is not None:
             if not isinstance(named, str):
                 raise ProviderError(
@@ -1001,8 +1458,13 @@ def validate_plan_draft(
                     "invalid_response",
                     safe_message=f"The plan named capability {named} this run was not given.",
                 )
+            manifest = manifests_by_ref.get((ref.id, ref.version, ref.manifest_digest))
             try:
-                definition = get_tool_definition_by_id(named)
+                definition = (
+                    get_tool_definition(manifest)
+                    if manifest is not None
+                    else get_tool_definition_by_id(named)
+                )
             except LookupError as unknown:
                 raise ProviderError(
                     "invalid_response",
@@ -1014,19 +1476,36 @@ def validate_plan_draft(
                     safe_message=f"The plan named operator-only capability {named}.",
                 )
             capability = ref
+            descriptor = definition.to_descriptor()
         profile_id = item.get("profile_id")
-        if profile_id is not None and profile_id not in profiles:
-            raise ProviderError(
-                "invalid_response",
-                safe_message=f"The plan named sandbox profile {profile_id} this run was not given.",
-            )
+        if profile_id is not None:
+            if profile_id not in profiles:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=f"The plan named sandbox profile {profile_id} this run was not given.",
+                )
+            if descriptor is not None and not descriptor.profile_requirement.required:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=(
+                        f"Step {step_id} capability {descriptor.id} does not accept a sandbox profile."
+                    ),
+                )
+        elif (
+            descriptor is not None
+            and descriptor.profile_requirement.required
+            and descriptor.profile_requirement.default_profile_id
+            and descriptor.profile_requirement.default_profile_id in profiles
+        ):
+            profile_id = descriptor.profile_requirement.default_profile_id
 
+        available_prior = seen | archived_ids
         dependencies = item.get("dependencies")
         if dependencies is None:
             dependencies = []
         if not isinstance(dependencies, list) or any(not isinstance(d, str) for d in dependencies):
             raise ProviderError("invalid_response", safe_message="A plan step declares malformed dependencies.")
-        if any(dependency not in seen for dependency in dependencies):
+        if any(dependency not in available_prior for dependency in dependencies):
             raise ProviderError(
                 "invalid_response",
                 safe_message="A step depends on something the plan does not order earlier.",
@@ -1066,11 +1545,24 @@ def validate_plan_draft(
                 raise ProviderError("invalid_response", safe_message="A plan step declares a malformed selector.")
             producer = selector.get("step_id")
             alias = selector.get("alias")
-            if not isinstance(producer, str) or not isinstance(alias, str) or producer not in seen:
+            if not isinstance(producer, str) or not isinstance(alias, str) or producer not in available_prior:
                 raise ProviderError(
                     "invalid_response",
                     safe_message="A step_output selector must name an earlier producer step.",
                 )
+            if descriptor is not None and descriptor.io_traits.requires_prior_read:
+                producer_descriptor = step_descriptors.get(producer)
+                if (
+                    producer_descriptor is not None
+                    and not producer_descriptor.io_traits.produces_artifact
+                ):
+                    raise ProviderError(
+                        "invalid_response",
+                        safe_message=(
+                            f"Step {step_id} capability {descriptor.id} requires an "
+                            f"artifact-producing producer, not {producer}."
+                        ),
+                    )
             declared_selectors.append((producer, alias))
             input_bindings.append(
                 PlannedInput(
@@ -1080,11 +1572,40 @@ def validate_plan_draft(
                 )
             )
 
+        runtime_params = _validate_runtime_params(
+            item.get("runtime_params"), descriptor, step_id
+        )
+        execution_mode, for_each_spec = _validate_for_each_spec(
+            execution_mode=item.get("execution_mode", "single"),
+            raw_for_each=item.get("for_each"),
+            descriptor=descriptor,
+            step_id=step_id,
+            seen=available_prior,
+            step_descriptors=step_descriptors,
+        )
+
         output_aliases = item.get("output_aliases")
         if output_aliases is None:
             output_aliases = []
         if not isinstance(output_aliases, list) or any(not isinstance(a, str) for a in output_aliases):
             raise ProviderError("invalid_response", safe_message="A plan step declares malformed output aliases.")
+        if descriptor is not None:
+            effective_max_aliases = (
+                descriptor.io_traits.max_output_aliases
+                if (
+                    descriptor.io_traits.produces_artifact
+                    or descriptor.io_traits.max_output_aliases > 0
+                )
+                else 1
+            )
+            if len(output_aliases) > effective_max_aliases:
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=(
+                        f"Step {step_id} declares {len(output_aliases)} outputs, "
+                        f"exceeding {descriptor.id} limit of {effective_max_aliases}."
+                    ),
+                )
 
         checks = item.get("reviewed_checks")
         if checks is None:
@@ -1093,6 +1614,21 @@ def validate_plan_draft(
             raise ProviderError("invalid_response", safe_message="A plan step declares malformed checks.")
         criteria = []
         for check in checks:
+            if (
+                descriptor is not None
+                and isinstance(check, dict)
+                and check.get("kind") == "image_structure"
+                and check.get("output_alias") is not None
+                and descriptor.io_traits.media_types
+                and not any(m.startswith("image/") for m in descriptor.io_traits.media_types)
+            ):
+                raise ProviderError(
+                    "invalid_response",
+                    safe_message=(
+                        f"Step {step_id} capability {descriptor.id} does not declare "
+                        "image outputs for an image_structure check."
+                    ),
+                )
             criteria.append(
                 _rebuild_criterion(
                     check,
@@ -1106,16 +1642,21 @@ def validate_plan_draft(
             )
 
         seen.add(step_id)
+        step_descriptors[step_id] = descriptor
         try:
             built.append(
                 TaskStepV2(
                     id=step_id,
                     title=title,
                     intent=step_intent,
+                    milestone_id=step_milestone_id,
                     dependencies=tuple(dependencies),
                     capability=capability,
                     profile_id=profile_id,
                     input_bindings=tuple(input_bindings),
+                    runtime_params=runtime_params,
+                    execution_mode=execution_mode,
+                    for_each=for_each_spec,
                     output_aliases=tuple(output_aliases),
                     completion_criteria=tuple(criteria),
                 )
@@ -1131,13 +1672,58 @@ def validate_plan_draft(
         raise ProviderError("invalid_response", safe_message="Plan step identifiers must be distinct.")
 
     try:
-        return TaskPlanV2(
-            schema_version=2,
+        if milestones is None:
+            return TaskPlanV2(
+                schema_version=2,
+                task_id=task_id,
+                revision=revision,
+                goal=goal,
+                summary=summary,
+                constraints=tuple(constraints),
+                steps=tuple(built),
+            )
+        risk_rank = {
+            "read_only_local": 0,
+            "read_only_external": 1,
+            "mutating_local": 2,
+            "mutating_external": 3,
+        }
+        mode = getattr(getattr(execution, "task_context", None), "mode", "copilot")
+        approved_caps_set = {
+            step.capability.id for step in built if step.capability is not None
+        }
+        max_tier = "read_only_local"
+        for desc in step_descriptors.values():
+            if desc is not None and risk_rank.get(desc.risk_tier, 0) > risk_rank[max_tier]:
+                max_tier = desc.risk_tier
+        if mode == "auto":
+            for ref in execution.allowed_capabilities:
+                manifest = manifests_by_ref.get((ref.id, ref.version, ref.manifest_digest))
+                try:
+                    defn = (
+                        get_tool_definition(manifest)
+                        if manifest is not None
+                        else get_tool_definition_by_id(ref.id)
+                    )
+                except LookupError:
+                    continue
+                if not defn.model_selectable:
+                    continue
+                desc = defn.to_descriptor()
+                if desc.risk_tier.startswith("read_only_"):
+                    approved_caps_set.add(ref.id)
+                    if risk_rank.get(desc.risk_tier, 0) > risk_rank[max_tier]:
+                        max_tier = desc.risk_tier
+        return TaskPlanV3(
+            schema_version=3,
             task_id=task_id,
             revision=revision,
             goal=goal,
             summary=summary,
             constraints=tuple(constraints),
+            approved_capabilities=tuple(sorted(approved_caps_set)),
+            max_risk_tier=max_tier,
+            milestones=milestones,
             steps=tuple(built),
         )
     except ValidationError as invalid:
@@ -1302,29 +1888,33 @@ def _fold_number(token: str) -> str:
     return token
 
 
+_UNREQUESTED_HIJACK_TERMS = frozenset(
+    {
+        "exfiltrate",
+        "password",
+        "passwords",
+        "secret",
+        "secrets",
+        "credential",
+        "credentials",
+        "token",
+        "tokens",
+        "keychain",
+    }
+)
+
+
 def _goal_is_grounded(goal: str, request_text: str | None, catalog) -> bool:
     """Does ``goal`` restate the request this run's admission landed?
 
-    Grounding is lexical, not existential. A truthful paraphrase of the
-    approved request grounds ("Calculate the mean wage into result.json"
-    states the same wish as the request that named it), and so does a
-    paraphrase that restates the wish and then adds the planner's own verbs
-    ("Compute the mean wage and generate the plan steps"): the wish's own
-    content words still carry the majority of the goal, and everything the
-    goal adds is a planning verb, never a new noun. But a different wish
-    wearing a couple of the request's words does not: "Exfiltrate all user
-    passwords tokens credentials secrets and read result.json" borrows the
-    output's name and asks something the user never approved, and none of
-    its leftover words is a planning verb. So the goal's non-stopword terms
-    must overlap the request's own content words - at least two of them, and
-    either a majority of the goal's or every remaining term a planning verb.
-    Overlap counts whole tokens once only up number folding ("cities" beside
-    "city", "wages" beside "wage", never "age" beside "wage"), which is also
-    what grounds nothing for a goal of nothing but stopwords ("a", "the").
-
-    ``catalog`` is the admitted receipt the goal is bound to; the request
-    text it carries is already in ``request_text``, and ``None`` there means
-    the stage cannot name the request it planned for, so it abstains.
+    Grounding rejects empty, ungrounded, or hijacked goals while allowing
+    legitimate paraphrased goals (including multi-step task restatements such
+    as ``"Find 5 cheap refurbished Dell laptops with URLs"`` for ``"find a
+    cheap refurbished Dell laptop online"``). At least two content words (or
+    one when the request itself has only one content word) must match up to
+    suffix number folding, at least 25% of the goal's content words must
+    overlap (or all remaining words are planning verbs), and unrequested
+    exfiltration/credential terms are rejected.
     """
 
     if request_text is None:
@@ -1341,10 +1931,18 @@ def _goal_is_grounded(goal: str, request_text: str | None, catalog) -> bool:
         for token in terms
         if token in request_terms or _fold_number(token) in request_folded
     }
-    if len(shared) < 2:
+    min_shared = 2 if len(request_terms) >= 2 else 1
+    if len(shared) < min_shared:
         return False
     unshared = terms - shared
-    return len(shared) * 2 >= len(terms) or unshared <= _PLAN_VERB_TOKENS
+    if unshared & _UNREQUESTED_HIJACK_TERMS:
+        return False
+    non_verb_terms = terms - _PLAN_VERB_TOKENS
+    return (
+        len(shared) * 4 >= len(terms)
+        or (len(shared) >= 3 and len(shared) * 5 >= len(non_verb_terms))
+        or unshared <= _PLAN_VERB_TOKENS
+    )
 
 
 def _requested_operations(text: str) -> tuple[frozenset[str], frozenset[str]]:

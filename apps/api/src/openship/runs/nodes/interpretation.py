@@ -172,24 +172,23 @@ def _interpretation_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) ->
 
 
 def _plan_stage_of(classification: str, explanation: str) -> str:
-    """The cursor stage an interpreted turn earns: ``task`` only for multi-step.
+    """The cursor stage an interpreted turn earns.
 
-    The classification vocabulary stays intact, but the forced reasoning
-    block inside ``explanation`` owns the plan route: only a ``multi-step``
-    verdict — a multi-tool or multi-stage intent such as search -> fetch ->
-    process -> continue — emits the ``task`` stage the graph routes to
-    ``plan``. A single-hop turn stays on its classification's own stage
-    (``answer`` even for a ``task`` classification, never ``not_ready``
-    aside from clarification/blocked), so an informational answer never
-    starts a plan and dispatches nothing.
+    Any ``task`` classification ALWAYS routes directly to ``task``
+    (``draft_plan``), regardless of whether ``explanation`` includes a
+    ``reasoning:`` sentinel. An ``informational`` classification escalates to
+    ``task`` only when the forced reasoning block reports ``multi-step``;
+    single-hop informational turns stay on ``answer``, and ``clarification`` /
+    ``blocked`` stay on ``not_ready``.
     """
-    routing = {
-        "informational": "answer",
+    if classification == "task":
+        return "task"
+    if classification == "informational":
+        return "task" if _reasoning_is_multi_step(explanation) else "answer"
+    return {
         "clarification": "not_ready",
-        "task": "task",
         "blocked": "not_ready",
     }[classification]
-    return "task" if _reasoning_is_multi_step(explanation) else routing
 
 
 def _reasoning_is_multi_step(explanation: str) -> bool:

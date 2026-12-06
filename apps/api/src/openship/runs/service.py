@@ -8,6 +8,7 @@ import json
 import logging
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
@@ -788,6 +789,56 @@ def _chat_tool_authority(
             max_total_output_tokens=effective.max_total_output_tokens,
         ),
     )
+
+
+def _build_capability_configs(
+    allowed_capabilities: tuple[CapabilityRef, ...],
+    *,
+    connector_refs: tuple[ConnectorRef, ...] = (),
+    preferred_search_kind: str | None = None,
+    aws_read_catalog_digest: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build per-capability config metadata from resolved run authority."""
+    manifests_by_key = {
+        (manifest.id, manifest.manifest_digest): manifest
+        for manifest in (*list_legacy_search_manifests(), *list_capability_manifests())
+    }
+    manifests_by_id = {
+        manifest.id: manifest
+        for manifest in (*list_legacy_search_manifests(), *list_capability_manifests())
+    }
+    connectors_by_kind: dict[str, ConnectorRef] = {}
+    for connector in connector_refs:
+        connectors_by_kind.setdefault(connector.kind, connector)
+
+    configs: dict[str, dict[str, Any]] = {}
+    for ref in allowed_capabilities:
+        manifest = manifests_by_key.get((ref.id, ref.manifest_digest)) or manifests_by_id.get(
+            ref.id
+        )
+        entry_cfg: dict[str, Any] = {}
+        connector_kinds = tuple(getattr(manifest, "connector_kinds", ()))
+        for kind in connector_kinds:
+            connector = connectors_by_kind.get(kind)
+            if connector is not None:
+                entry_cfg["connector_kind"] = connector.kind
+                entry_cfg["connector_id"] = str(connector.id)
+                break
+        catalog_digest_val = getattr(manifest, "aws_read_catalog_digest", None)
+        if catalog_digest_val:
+            entry_cfg["catalog_digest"] = catalog_digest_val
+        elif aws_read_catalog_digest and "aws" in connector_kinds and "catalog" in ref.id:
+            entry_cfg["catalog_digest"] = aws_read_catalog_digest
+        operations = tuple(getattr(manifest, "operations", ()))
+        if preferred_search_kind is not None and (
+            "web_search" in operations or ref.id in {"brave_web_search", "tavily_web_search"}
+        ):
+            entry_cfg["preferred_search_kind"] = preferred_search_kind
+            if connector_kinds:
+                entry_cfg["preferred"] = preferred_search_kind in connector_kinds
+        if entry_cfg:
+            configs[ref.id] = entry_cfg
+    return configs
 
 
 def _tool_chat_execution(

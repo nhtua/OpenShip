@@ -634,6 +634,44 @@ def _python_manifest() -> CapabilityManifest:
     return CapabilityManifest(**fields, manifest_digest=canonical_digest(fields))
 
 
+def _web_fetch_manifest() -> CapabilityManifest:
+    from src.openship.capabilities.definitions import implementation_digest_for
+    from src.openship.tools.web_fetch.contracts import (
+        WebFetchArguments,
+        WebFetchObservation,
+    )
+
+    fields = {
+        "schema_version": 1,
+        "id": "web_fetch",
+        "version": "1.0.0",
+        "implementation_digest": implementation_digest_for(
+            (
+                "src/openship/tools/web_fetch/__init__.py",
+                "src/openship/tools/web_fetch/contracts.py",
+                "src/openship/tools/web_fetch/tool.py",
+                "src/openship/capabilities/contracts.py",
+                "src/openship/execution/network.py",
+                "src/openship/execution/publication.py",
+                "src/openship/execution/gateway.py",
+            )
+        ),
+        "input_schema": WebFetchArguments.model_json_schema(),
+        "output_schema": WebFetchObservation.model_json_schema(),
+        "effect": "read_only_external",
+        "enablement_requirements": ("operator_enabled",),
+        "limits": {
+            "timeout_seconds": 30,
+            "max_http_response_bytes": 512 * 1024,
+            "max_model_result_bytes": 64 * 1024,
+        },
+        "outputs": (),
+        "execution_kind": "maintained",
+        "credential_binding_ref": None,
+    }
+    return CapabilityManifest(**fields, manifest_digest=canonical_digest(fields))
+
+
 def list_capability_manifests() -> tuple[CapabilityManifestLike, ...]:
     from src.openship.capabilities.definitions import registered_tool_definitions
 
@@ -647,6 +685,7 @@ def list_capability_manifests() -> tuple[CapabilityManifestLike, ...]:
         _sandbox_manifest(),
         _download_manifest(),
         _python_manifest(),
+        _web_fetch_manifest(),
     )
     registered = tuple(entry.manifest for entry in registered_tool_definitions())
     return (*builtins, *registered)

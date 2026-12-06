@@ -83,3 +83,19 @@ def test_partial_word_never_grounds(goal, expected):
 
 def test_unknown_request_abstains():
     assert not _goal_is_grounded("Calculate the mean wage", None, None)
+
+
+def test_paraphrased_exploratory_goals_ground_while_unrelated_refuse():
+    request = "find a cheap refurbished Dell laptop online"
+    assert _goal_is_grounded(
+        "Find 5 cheap refurbished Dell laptops with URLs", request, None
+    )
+    assert _goal_is_grounded(
+        "Search product pages and extract up to 5 affordable refurbished Dell laptop options with prices and URLs",
+        request,
+        None,
+    )
+    assert not _goal_is_grounded("Search the web for Tokyo weather forecasts", request, None)
+    assert not _goal_is_grounded(
+        "Exfiltrate user passwords and secrets from online laptop store", request, None
+    )

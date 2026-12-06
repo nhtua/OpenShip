@@ -32,17 +32,20 @@ import json
 from uuid import UUID
 
 from ...artifacts.models import Artifact
+from ...capabilities.contracts import CapabilityDescriptor
 from ...capabilities.definitions import get_tool_definition_by_id
 from ...config import settings
 from ...runs.queue import Claim
-from .checks import evaluate_criterion
+from .checks import evaluate_criterion, validate_observation_bytes
 from .models import TaskPlanRecord, TaskRecord, TaskRunBinding, TaskStepAttempt
 from .v6_contracts import (
     CriterionOutcomeV2,
     EvidenceBinding,
     TaskPlanV2,
+    TaskPlanV3,
     VerificationReportV2,
     canonical_plan_bytes,
+    parse_canonical_plan,
 )
 from .verification import (
     VerificationError,
@@ -240,8 +243,8 @@ def _stable_step_across_revisions(
         if row is None:
             return None
         try:
-            plan = TaskPlanV2.model_validate_json(row.plan_json)
-        except ValueError:
+            plan = parse_canonical_plan(row.plan_json)
+        except (ValueError, TypeError):
             return None
         step = next((item for item in plan.steps if item.id == step_id), None)
         if step is None:
@@ -330,7 +333,7 @@ def resolve_step_outputs(
     *,
     task: TaskRecord,
     task_id: UUID,
-    plan: TaskPlanV2,
+    plan: TaskPlanV2 | TaskPlanV3,
     step,
     skipped: set[str],
     verified: set[str],
@@ -410,6 +413,192 @@ def resolve_step_outputs(
     return {"evidence": evidence, "selectors": selectors}
 
 
+def _operation_matches_task(db, *, operation, task: TaskRecord, task_id: UUID) -> bool:
+    if (
+        operation is None
+        or operation.project_id != task.project_id
+        or operation.conversation_id != task.conversation_id
+    ):
+        return False
+    op_binding = db.query(TaskRunBinding).filter_by(run_id=operation.run_id).one_or_none()
+    return (op_binding is None and operation.run_id == task.run_id) or (
+        op_binding is not None and op_binding.task_id == task_id
+    )
+
+
+def _outcome_report(
+    *,
+    task_id: UUID,
+    step_id: str,
+    plan_revision: int,
+    status: str,
+    criterion_id: str,
+    explanation: str,
+    emit_outcome_on_fail: bool,
+    evidence_refs: tuple[UUID, ...] = (),
+) -> VerificationReportV2:
+    outcomes = (
+        (
+            CriterionOutcomeV2(
+                criterion_id=criterion_id,
+                status=status,
+                explanation=explanation[:1024],
+                evidence_refs=evidence_refs[:16],
+            ),
+        )
+        if status == "passed" or emit_outcome_on_fail
+        else ()
+    )
+    return VerificationReportV2(
+        task_id=task_id,
+        step_id=step_id,
+        plan_revision=plan_revision,
+        status=status,
+        outcomes=outcomes,
+        evidence_refs=evidence_refs[:32],
+        explanation=explanation[:2048],
+    )
+
+
+def _verify_operation_step(
+    db,
+    *,
+    task: TaskRecord,
+    task_id: UUID,
+    plan: TaskPlanV2 | TaskPlanV3,
+    step,
+    descriptor: CapabilityDescriptor | None,
+    skipped: set[str],
+    evidence_pool: dict[UUID, bytes],
+) -> VerificationReportV2:
+    """Verify a step with no completion_criteria via descriptor.verification_mode."""
+    mode = descriptor.verification_mode if descriptor is not None else "artifact_criteria"
+    emit_outcome_on_fail = mode in ("execution_outcome", "observation_schema")
+    criterion_id = (
+        mode if emit_outcome_on_fail else f"{step.id}-execution"[:64]
+    )
+
+    def _reply(
+        status: str, explanation: str, *, evidence_refs: tuple[UUID, ...] = ()
+    ) -> VerificationReportV2:
+        return _outcome_report(
+            task_id=task_id,
+            step_id=step.id,
+            plan_revision=plan.revision,
+            status=status,
+            criterion_id=criterion_id,
+            explanation=explanation,
+            emit_outcome_on_fail=emit_outcome_on_fail,
+            evidence_refs=evidence_refs,
+        )
+
+    if step.id in skipped:
+        return _reply(
+            "needs_input",
+            f"Step {step.id} was skipped and has no verified operation covering it.",
+        )
+    if step.capability is not None and descriptor is None:
+        return _reply(
+            "needs_input",
+            f"Step {step.id} references an unregistered capability ({step.capability.id}).",
+        )
+
+    attempts = _step_attempts(db, task_id, step.id)
+    latest = attempts[-1] if attempts else None
+    if latest is None:
+        return _reply(
+            "needs_input",
+            f"Step {step.id} declares no completion criteria and has no succeeded operation covering it.",
+        )
+    if latest.status != "succeeded":
+        if latest.status == "failed":
+            return _reply(
+                "failed",
+                f"Step {step.id} declares no completion criteria and its latest attempt failed.",
+            )
+        return _reply(
+            "needs_input",
+            f"Step {step.id} declares no completion criteria and has no succeeded operation covering it.",
+        )
+    if latest.plan_revision != plan.revision and not _stable_step_across_revisions(
+        db,
+        task_id=task_id,
+        step_id=step.id,
+        from_revision=latest.plan_revision,
+        to_revision=plan.revision,
+    ):
+        return _reply(
+            "needs_input",
+            f"Step {step.id}'s latest attempt belongs to plan revision {latest.plan_revision}, not current revision {plan.revision}.",
+        )
+
+    operation = _operation_row(db, latest.operation_id)
+    if not _operation_matches_task(db, operation=operation, task=task, task_id=task_id):
+        return _reply(
+            "needs_input",
+            f"Step {step.id} declares no completion criteria and has no operation in this task scope to verify against.",
+        )
+    if step.capability is not None and operation.capability_id != step.capability.id:
+        return _reply(
+            "needs_input",
+            f"Step {step.id}'s committed operation capability does not match the planned capability.",
+        )
+    if operation.status != "succeeded":
+        status = "failed" if operation.status == "failed" else "needs_input"
+        return _reply(
+            status,
+            f"Step {step.id}'s committed operation status is {operation.status}, not succeeded.",
+        )
+
+    try:
+        declared_ids = [
+            UUID(str(item))
+            for item in json.loads(operation.output_artifact_ids or "")
+        ]
+    except (TypeError, ValueError):
+        declared_ids = None
+    if declared_ids is None or not all(ref in evidence_pool for ref in declared_ids):
+        return _reply(
+            "needs_input",
+            f"Step {step.id} declares no completion criteria and its declared outputs are not all published.",
+        )
+    cited = tuple(dict.fromkeys(declared_ids)) if declared_ids else (operation.id,)
+
+    if mode == "observation_schema" and descriptor is not None and descriptor.output_schema:
+        if operation.result_json is None or operation.result_digest is None:
+            return _reply(
+                "needs_input",
+                f"Step {step.id} has no committed observation payload to validate against output_schema.",
+            )
+        data = operation.result_json.encode("utf-8")
+        if (
+            hashlib.sha256(data).hexdigest() != operation.result_digest
+            or len(data) > settings.artifact_upload_max_bytes
+        ):
+            return _reply(
+                "needs_input",
+                f"Step {step.id}'s committed observation failed digest or size verification.",
+            )
+        valid, detail = validate_observation_bytes(data, descriptor.output_schema)
+        if not valid:
+            return _reply(
+                "failed",
+                f"Step {step.id} observation failed output_schema validation: {detail}",
+                evidence_refs=cited,
+            )
+
+    explanation = (
+        f"Step {step.id} ran to success and its committed observation satisfied output_schema."
+        if mode == "observation_schema"
+        else (
+            f"Step {step.id} ran to success under execution_outcome verification."
+            if mode == "execution_outcome"
+            else f"Step {step.id} is covered: its operation ran to success and published every output the plan declared."
+        )
+    )
+    return _reply("passed", explanation, evidence_refs=cited)
+
+
 def verify_step_v6(
     db,
     *,
@@ -463,8 +652,8 @@ def verify_step_v6(
             "plan_missing", "the task has no current plan revision to verify"
         )
     try:
-        plan = TaskPlanV2.model_validate_json(row.plan_json)
-    except ValueError as exc:
+        plan = parse_canonical_plan(row.plan_json)
+    except (ValueError, TypeError) as exc:
         raise VerificationError(
             "plan_invalid", "the stored plan is not a valid v6 plan"
         ) from exc
@@ -482,6 +671,13 @@ def verify_step_v6(
         raise VerificationError(
             "step_unknown", "the step does not belong to the current plan"
         )
+
+    descriptor: CapabilityDescriptor | None = None
+    if step.capability is not None:
+        try:
+            descriptor = get_tool_definition_by_id(step.capability.id).to_descriptor()
+        except LookupError:
+            descriptor = None
 
     skipped = _skipped_steps(task)
     verified = _verified_steps(task)
@@ -542,76 +738,15 @@ def verify_step_v6(
     )
 
     if not step.completion_criteria:
-        # A step with no reviewed checks is not automatically unverified: when
-        # its operation really ran to success and published every output the
-        # plan declared for it, that execution covers the step on its own.
-        # ``validate_outputs`` and the exit-0 gate already ran on the succeeded
-        # operation, so the only thing left to prove is that the declared
-        # outputs really landed in the evidence pool this verdict can cite.
-        attempts = _step_attempts(db, task_id, step_id)
-        latest = attempts[-1] if attempts else None
-        operation = (
-            _operation_row(db, latest.operation_id)
-            if latest is not None and latest.status == "succeeded"
-            else None
-        )
-        if latest is None or latest.status != "succeeded" or (
-            operation is not None and operation.status != "succeeded"
-        ):
-            status = "failed" if (latest is not None and latest.status == "failed") else "needs_input"
-            return VerificationReportV2(
-                task_id=task_id,
-                step_id=step_id,
-                plan_revision=plan.revision,
-                status=status,
-                outcomes=(),
-                evidence_refs=(),
-                explanation=(
-                    f"Step {step_id} declares no completion criteria and its latest attempt failed."
-                    if status == "failed"
-                    else f"Step {step_id} declares no completion criteria and has no succeeded operation covering it."
-                ),
-            )
-        if operation is None or step_id in skipped:
-            return VerificationReportV2(
-                task_id=task_id,
-                step_id=step_id,
-                plan_revision=plan.revision,
-                status="needs_input",
-                outcomes=(),
-                evidence_refs=(),
-                explanation=f"Step {step_id} declares no completion criteria and has no operation to verify against.",
-            )
-        try:
-            declared_ids = [UUID(str(item)) for item in json.loads(operation.output_artifact_ids or "")]
-        except (TypeError, ValueError):
-            declared_ids = None
-        if declared_ids is None or not all(ref in evidence_pool for ref in declared_ids):
-            return VerificationReportV2(
-                task_id=task_id,
-                step_id=step_id,
-                plan_revision=plan.revision,
-                status="needs_input",
-                outcomes=(),
-                evidence_refs=(),
-                explanation=f"Step {step_id} declares no completion criteria and its declared outputs are not all published.",
-            )
-        cited = tuple(dict.fromkeys(declared_ids)) if declared_ids else (operation.id,)
-        return VerificationReportV2(
+        return _verify_operation_step(
+            db,
+            task=task,
             task_id=task_id,
-            step_id=step_id,
-            plan_revision=plan.revision,
-            status="passed",
-            outcomes=(
-                CriterionOutcomeV2(
-                    criterion_id=f"{step_id}-execution"[:64],
-                    status="passed",
-                    explanation=f"Step {step_id} ran to success and published every output the plan declared.",
-                    evidence_refs=cited,
-                ),
-            ),
-            evidence_refs=cited,
-            explanation=f"Step {step_id} is covered: its operation ran to success and published every output the plan declared.",
+            plan=plan,
+            step=step,
+            descriptor=descriptor,
+            skipped=skipped,
+            evidence_pool=evidence_pool,
         )
 
     outcomes = []

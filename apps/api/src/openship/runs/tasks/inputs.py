@@ -24,13 +24,13 @@ from sqlalchemy.pool import NullPool, QueuePool
 from ...artifacts.contracts import ArtifactRef
 from ...artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
 from ...artifacts.models import Artifact
+from ...capabilities.definitions import get_tool_definition_by_id
 from ...config import settings
 from ...execution.admission import require_live_claim
 from ...execution.models import ToolOperation
 from ...runs.models import Run
 from ...runs.queue import Claim
 from ...runs.sessions.models import ConversationSession
-from ...workspace.schemas import WorkspaceReadResult
 from .contracts import TaskPlan
 from .models import (
     TaskInputBinding,
@@ -874,7 +874,7 @@ def _bind_workspace_read_input(
             column.name: getattr(persisted, column.name)
             for column in ToolOperation.__table__.columns
         }
-    if operation["capability_id"] != "workspace_read_file":
+    if not _is_read_origin_capability(operation["capability_id"]):
         raise _refused(
             "task_input_workspace_read_required",
             "The selected operation is not a workspace read",
@@ -893,34 +893,11 @@ def _bind_workspace_read_input(
             "task_input_scope_mismatch",
             "The workspace read is outside the current consumer scope",
         )
-    if not operation["result_json"]:
-        raise _refused(
-            "task_input_workspace_read_invalid",
-            "The committed workspace read has no result",
-        )
-    try:
-        encoded = operation["result_json"].encode("utf-8")
-        if hashlib.sha256(encoded).hexdigest() != operation["result_digest"]:
-            raise ValueError("operation result digest mismatch")
-        result = WorkspaceReadResult.model_validate_json(operation["result_json"])
-        arguments = json.loads(operation["arguments_json"])
-        if (
-            not isinstance(arguments, dict)
-            or result.artifact_id != result.version_id
-            or arguments.get("artifact_id") != str(result.artifact_id)
-            or result.offset != arguments.get("offset", 0)
-        ):
-            raise ValueError("workspace result does not match the operation")
-    except (TypeError, ValueError, ValidationError, json.JSONDecodeError):
-        raise _refused(
-            "task_input_workspace_read_invalid",
-            "The committed workspace read result is invalid",
-        ) from None
-    reference = ArtifactRef(
-        id=result.artifact_id,
-        sha256=result.sha256,
-        size_bytes=result.size_bytes,
-        media_type=result.media_type,
+    reference = _read_origin_reference_from_payload(
+        capability_id=operation["capability_id"],
+        result_json=operation["result_json"],
+        result_digest=operation["result_digest"],
+        arguments_json=operation["arguments_json"],
     )
     if expected_reference is not None and reference != expected_reference:
         raise _refused(
@@ -1013,22 +990,65 @@ def bind_workspace_reads_for_step(
             raise
 
 
-def _workspace_read_reference(operation: ToolOperation) -> ArtifactRef:
+def _is_read_origin_capability(capability_id: str) -> bool:
+    """Return whether a capability is an admitted read-origin producer."""
     try:
-        encoded = operation.result_json.encode("utf-8")
-        if hashlib.sha256(encoded).hexdigest() != operation.result_digest:
+        descriptor = get_tool_definition_by_id(capability_id).to_descriptor()
+    except LookupError:
+        return False
+    return (
+        descriptor.risk_tier == "read_only_local"
+        and descriptor.io_traits.produces_artifact
+        and not descriptor.io_traits.requires_prior_read
+    )
+
+
+def _read_origin_reference_from_payload(
+    *,
+    capability_id: str,
+    result_json: str | None,
+    result_digest: str | None,
+    arguments_json: str | None,
+) -> ArtifactRef:
+    try:
+        if not result_json:
+            raise ValueError("missing operation result")
+        encoded = result_json.encode("utf-8")
+        if hashlib.sha256(encoded).hexdigest() != result_digest:
             raise ValueError("operation result digest mismatch")
-        result = WorkspaceReadResult.model_validate_json(operation.result_json)
-        arguments = json.loads(operation.arguments_json)
+        entry = get_tool_definition_by_id(capability_id)
+        result = entry.result_model.model_validate_json(result_json)
+        arguments = json.loads(arguments_json)
+        if not isinstance(arguments, dict):
+            raise TypeError("operation arguments must be a JSON object")
+        if hasattr(result, "version_id") and result.artifact_id != result.version_id:
+            raise ValueError("workspace result does not match the operation")
         if (
-            not isinstance(arguments, dict)
-            or result.artifact_id != result.version_id
-            or arguments.get("artifact_id") != str(result.artifact_id)
-            or result.offset != arguments.get("offset", 0)
+            "artifact_id" in entry.argument_model.model_fields
+            and arguments.get("artifact_id") != str(result.artifact_id)
         ):
             raise ValueError("workspace result does not match the operation")
+        if hasattr(result, "offset") and result.offset != arguments.get("offset", 0):
+            raise ValueError("workspace result does not match the operation")
+        if (
+            hasattr(result, "artifact_id")
+            and hasattr(result, "sha256")
+            and hasattr(result, "size_bytes")
+            and hasattr(result, "media_type")
+        ):
+            return ArtifactRef(
+                id=result.artifact_id,
+                sha256=result.sha256,
+                size_bytes=result.size_bytes,
+                media_type=result.media_type,
+            )
+        artifact = getattr(result, "artifact", None)
+        if isinstance(artifact, ArtifactRef):
+            return artifact
+        raise ValueError("read result does not expose an artifact reference")
     except (
         AttributeError,
+        LookupError,
         TypeError,
         ValueError,
         ValidationError,
@@ -1038,11 +1058,14 @@ def _workspace_read_reference(operation: ToolOperation) -> ArtifactRef:
             "task_input_workspace_read_invalid",
             "The committed workspace read result is invalid",
         ) from None
-    return ArtifactRef(
-        id=result.artifact_id,
-        sha256=result.sha256,
-        size_bytes=result.size_bytes,
-        media_type=result.media_type,
+
+
+def _workspace_read_reference(operation: ToolOperation) -> ArtifactRef:
+    return _read_origin_reference_from_payload(
+        capability_id=operation.capability_id,
+        result_json=operation.result_json,
+        result_digest=operation.result_digest,
+        arguments_json=operation.arguments_json,
     )
 
 
@@ -1064,7 +1087,6 @@ def _select_workspace_read_origins(
             ToolOperation.run_id == run.id,
             ToolOperation.project_id == run.project_id,
             ToolOperation.conversation_id == run.conversation_id,
-            ToolOperation.capability_id == "workspace_read_file",
             ToolOperation.status == "succeeded",
         )
     )
@@ -1072,15 +1094,21 @@ def _select_workspace_read_origins(
         requested_operation = eligible_operations.filter(
             ToolOperation.id == requested_operation_id
         ).one_or_none()
-        if requested_operation is None:
+        if requested_operation is None or not _is_read_origin_capability(
+            requested_operation.capability_id
+        ):
             raise _refused(
                 "task_input_workspace_read_required",
                 "Every selected task input must have a committed workspace-read origin",
             )
         _workspace_read_reference(requested_operation)
-    operations = eligible_operations.order_by(
-        ToolOperation.created_at, ToolOperation.id
-    ).all()
+    operations = [
+        operation
+        for operation in eligible_operations.order_by(
+            ToolOperation.created_at, ToolOperation.id
+        ).all()
+        if _is_read_origin_capability(operation.capability_id)
+    ]
     references_by_id: dict[uuid.UUID, list[tuple[uuid.UUID, ArtifactRef]]] = {}
     for operation in operations:
         reference = _workspace_read_reference(operation)

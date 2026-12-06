@@ -1914,3 +1914,443 @@ def test_plan_draft_refuses_cross_kind_and_extra_check_keys(monkeypatch, tmp_pat
                 catalog=catalog,
             )
         assert refused.value.code == "invalid_response"
+
+
+def test_registered_dummy_tool_plans_and_validates_with_runtime_params_and_zero_artifacts(
+    monkeypatch, tmp_path
+):
+    """Registering a brand-new tool solely via register_tool_definition works end-to-end
+    through draft_plan + validate_plan_draft with runtime_params and zero artifacts."""
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from src.openship.capabilities.contracts import (
+        CapabilityIOTraits,
+        CapabilityManifestV2,
+        ProfileRequirement,
+        canonical_digest,
+    )
+    from src.openship.capabilities.definitions import (
+        ToolDefinitionEntry,
+        implementation_digest_for,
+        register_tool_definition,
+        unregister_tool_definition,
+    )
+    from src.openship.config import Settings
+    from src.openship.providers.contracts import RunLimits
+    from src.openship.providers.registry import load_profiles
+    from src.openship.runs.nodes.interpretation import _plan_stage_of
+    from src.openship.runs.nodes.planning import build_nodes as build_planning_nodes
+    from src.openship.runs.sessions.runtime import SessionRuntime
+    from tests.conftest import profile_spec
+
+    class DummyInventoryArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        query: str = Field(min_length=1, max_length=120)
+        limit: int = Field(default=5, ge=1, le=20)
+        include_used: bool = False
+
+    class DummyInventoryResult(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        items: list[dict[str, str]]
+
+    tool_id = "dummy_inventory_lookup"
+    impl_files = ("tests/test_v6_native_plan.py",)
+    fields = {
+        "schema_version": 2,
+        "id": tool_id,
+        "version": "1.0.0",
+        "implementation_digest": implementation_digest_for(impl_files),
+        "description": "Search synthetic refurbished hardware listings.",
+        "input_schema": DummyInventoryArgs.model_json_schema(),
+        "output_schema": DummyInventoryResult.model_json_schema(),
+        "effect": "read_only_external",
+        "enablement_requirements": ("operator_enabled",),
+        "limits": {"timeout_seconds": 10},
+        "outputs": (),
+        "connector_kinds": ("dummy",),
+        "operations": ("lookup",),
+        "target_kinds": (),
+        "execution_kind": "maintained",
+    }
+    manifest = CapabilityManifestV2(**fields, manifest_digest=canonical_digest(fields))
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description=manifest.description,
+        argument_model=DummyInventoryArgs,
+        result_model=DummyInventoryResult,
+        handler=lambda args, _ctx, _ctrl: {"items": [{"query": args.query}]},
+        implementation_files=impl_files,
+        summary="Search synthetic refurbished hardware listings.",
+        prompt_hints="Pass query and optional limit (1..20).",
+        risk_tier="read_only_external",
+        profile_requirement=ProfileRequirement(required=False),
+        io_traits=CapabilityIOTraits(
+            produces_artifact=False,
+            max_output_aliases=0,
+            requires_prior_read=False,
+            exposes_iterable_path="$.items[*].url",
+        ),
+        verification_mode="execution_outcome",
+    )
+
+    register_tool_definition(entry)
+    try:
+        # 1) Interpretation routes classification=="task" directly to draft_plan even without sentinel.
+        assert _plan_stage_of("task", "Needs hardware lookup tool.") == "task"
+        assert _plan_stage_of("informational", "Single-hop text response.") == "answer"
+        assert _plan_stage_of("informational", "reasoning: multi-step — needs tool chain") == "task"
+
+        request = "find a cheap refurbished Dell laptop online"
+        lane = _lane(monkeypatch, tmp_path, with_upload=False, content=request)
+        dummy_ref = CapabilityRef(
+            id=manifest.id,
+            version=manifest.version,
+            manifest_digest=manifest.manifest_digest,
+        )
+        execution = lane["execution"].model_copy(
+            update={"allowed_capabilities": (dummy_ref,)}
+        )
+        with TestSessionLocal() as db:
+            run_row = db.get(Run, lane["run_id"])
+            run_row.execution_configuration = execution.model_dump_json()
+            db.commit()
+
+        profile = profile_spec("v6plan-dummy")
+        profile["capabilities"]["tool_calls"] = True
+        deployment = Settings(
+            _env_file=None,
+            model_profiles_json=json.dumps([profile]),
+            model_default_profile_id="v6plan-dummy",
+        )
+        model_config = load_profiles(deployment).resolve_task(
+            None,
+            (),
+            task_limits=RunLimits(
+                max_attempts=8,
+                max_output_tokens=4_000,
+                run_timeout_seconds=1_800,
+                max_context_bytes=2 * 1024 * 1024,
+            ),
+        )
+
+        captured_prompts: list[str] = []
+
+        class _StageClients:
+            def draft_plan(self, req):
+                captured_prompts.append(req.messages[-1].content)
+                return {
+                    "text": json.dumps(
+                        {
+                            "plan": {
+                                "goal": "Find 5 cheap refurbished Dell laptops with URLs",
+                                "summary": "Look up refurbished Dell laptops via dummy_inventory_lookup.",
+                                "constraints": [],
+                                "steps": [
+                                    {
+                                        "id": "lookup",
+                                        "title": "Search refurbished Dell laptops",
+                                        "capability": tool_id,
+                                        "input_names": [],
+                                        "runtime_params": {
+                                            "query": "cheap refurbished Dell laptop",
+                                            "limit": 5,
+                                        },
+                                        "output_aliases": [],
+                                        "reviewed_checks": [],
+                                    }
+                                ],
+                            }
+                        }
+                    )
+                }
+
+        runtime = SessionRuntime(
+            owner=None,
+            claim=lane["claim"],
+            execution=execution,
+            model_config=model_config,
+            session_factory=lambda: TestSessionLocal(),
+            clients=_StageClients(),
+            run_id=lane["run_id"],
+        )
+
+        # Commit stage-input receipt via interpretation's stage-input key shape so draft_plan admits it.
+        from src.openship.runs.sessions.context import build_stage_context
+        from src.openship.runs.sessions.eligibility import STATE_VERSION
+        from src.openship.runs.sessions.stages import StageKey, commit_stage_input
+        from src.openship.runs.sessions.state import (
+            ConversationEntry,
+            ConversationState,
+        )
+
+        entries = [
+            {
+                "id": str(uuid.uuid4()),
+                "sequence": 0,
+                "provenance": {
+                    "kind": "message",
+                    "record_id": str(lane["message_id"]),
+                    "run_id": str(lane["run_id"]),
+                },
+                "message": {"role": "user", "content": request},
+            }
+        ]
+        conv_state = ConversationState(
+            session_id=lane["session_id"],
+            conversation_id=lane["conversation_id"],
+            project_id=lane["project_id"],
+            epoch=1,
+            graph_version=6,
+            state_version=STATE_VERSION,
+            entries=(ConversationEntry.model_validate_json(json.dumps(entries[0])),),
+            input_frontier=1,
+            artifact_refs=(),
+        )
+        with TestSessionLocal() as db:
+            stage_ctx = build_stage_context(
+                db, state=conv_state, runtime=runtime, purpose="interpret"
+            )
+            input_key = StageKey(
+                session_id=lane["session_id"],
+                epoch=1,
+                run_id=lane["run_id"],
+                purpose="stage-input",
+                plan_revision=0,
+                step_id=None,
+                attempt=None,
+                input_digest=stage_ctx.input_digest,
+                evidence_digest=stage_ctx.evidence_digest,
+                model_binding=stage_ctx.model_binding,
+            )
+            input_ref = commit_stage_input(db, key=input_key, context=stage_ctx)
+            db.commit()
+
+        planning_nodes = build_planning_nodes(runtime_factory=lambda: runtime)
+        drafted = planning_nodes["draft_plan"](
+            {
+                "entries": entries,
+                "cursor": {"stage": "task", "stage_input_ref": input_ref, "new_turn_plan": True},
+            }
+        )
+        assert drafted["cursor"]["stage"] == "publish_plan"
+        assert drafted["plan"]["steps"][0]["runtime_params"] == {
+            "query": "cheap refurbished Dell laptop",
+            "limit": 5,
+        }
+        assert drafted["plan"]["steps"][0]["input_bindings"] == []
+
+        assert len(captured_prompts) == 1
+        prompt = captured_prompts[0]
+        for forbidden in ("download_file", "workspace_read_file", "python_execute"):
+            assert forbidden not in prompt
+        assert tool_id in prompt
+        assert "exposes_iterable_path=$.items[*].url" in prompt
+        assert "Pass query and optional limit (1..20)." not in prompt  # Tier-2 stays out of Tier-1
+
+        # 2) Validate negative schema & descriptor checks on runtime_params, profile, and output aliases.
+        task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+        catalog = _stage_catalog({**lane, "execution": execution})
+
+        for bad_step in (
+            # Unknown runtime_params key with additionalProperties: false
+            {
+                "id": "lookup",
+                "title": "Bad extra param",
+                "capability": tool_id,
+                "runtime_params": {"query": "dell", "bogus": 1},
+            },
+            # Invalid runtime_params type / bounds
+            {
+                "id": "lookup",
+                "title": "Bad limit type",
+                "capability": tool_id,
+                "runtime_params": {"query": "dell", "limit": "five"},
+            },
+            {
+                "id": "lookup",
+                "title": "Bad limit max",
+                "capability": tool_id,
+                "runtime_params": {"query": "dell", "limit": 99},
+            },
+            # Exceeding max_output_aliases
+            {
+                "id": "lookup",
+                "title": "Too many outputs",
+                "capability": tool_id,
+                "runtime_params": {"query": "dell"},
+                "output_aliases": ["a.json", "b.json"],
+            },
+        ):
+            with pytest.raises(ProviderError) as refused:
+                validate_plan_draft(
+                    {
+                        "goal": "Find 5 cheap refurbished Dell laptops with URLs",
+                        "summary": "Negative check",
+                        "constraints": [],
+                        "steps": [bad_step],
+                    },
+                    task_id=task_id,
+                    revision=1,
+                    execution=execution,
+                    catalog=catalog,
+                )
+            assert refused.value.code == "invalid_response"
+    finally:
+        unregister_tool_definition(tool_id)
+
+
+def test_descriptor_driven_prior_read_and_profile_requirements(monkeypatch, tmp_path):
+    """requires_prior_read and profile_requirement are enforced purely from CapabilityDescriptor."""
+    from pydantic import BaseModel, ConfigDict
+
+    from src.openship.capabilities.contracts import (
+        CapabilityIOTraits,
+        CapabilityManifestV2,
+        ProfileRequirement,
+        canonical_digest,
+    )
+    from src.openship.capabilities.definitions import (
+        ToolDefinitionEntry,
+        implementation_digest_for,
+        register_tool_definition,
+        unregister_tool_definition,
+    )
+
+    class DummyNoArg(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+    class DummyNoRes(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        ok: bool = True
+
+    impl_files = ("tests/test_v6_native_plan.py",)
+    digest = implementation_digest_for(impl_files)
+
+    def _make_entry(tool_id: str, *, io_traits: CapabilityIOTraits, profile_req: ProfileRequirement):
+        fields = {
+            "schema_version": 2,
+            "id": tool_id,
+            "version": "1.0.0",
+            "implementation_digest": digest,
+            "description": f"Synthetic tool {tool_id}.",
+            "input_schema": DummyNoArg.model_json_schema(),
+            "output_schema": DummyNoRes.model_json_schema(),
+            "effect": "read_only_local",
+            "enablement_requirements": ("operator_enabled",),
+            "limits": {"timeout_seconds": 10},
+            "outputs": (),
+            "connector_kinds": (),
+            "operations": ("run",),
+            "target_kinds": (),
+            "execution_kind": "maintained",
+        }
+        manifest = CapabilityManifestV2(**fields, manifest_digest=canonical_digest(fields))
+        return manifest, ToolDefinitionEntry(
+            manifest=manifest,
+            description=manifest.description,
+            argument_model=DummyNoArg,
+            result_model=DummyNoRes,
+            handler=lambda _args, _ctx, _ctrl: {"ok": True},
+            implementation_files=impl_files,
+            summary=f"Synthetic tool {tool_id}.",
+            risk_tier="read_only_local",
+            profile_requirement=profile_req,
+            io_traits=io_traits,
+            verification_mode="execution_outcome",
+        )
+
+    non_art_id = "dummy_non_artifact_producer"
+    art_id = "dummy_artifact_producer"
+    cons_id = "dummy_prior_read_consumer"
+    m_non, e_non = _make_entry(
+        non_art_id,
+        io_traits=CapabilityIOTraits(produces_artifact=False, max_output_aliases=0),
+        profile_req=ProfileRequirement(required=False),
+    )
+    m_art, e_art = _make_entry(
+        art_id,
+        io_traits=CapabilityIOTraits(produces_artifact=True, max_output_aliases=1),
+        profile_req=ProfileRequirement(required=False),
+    )
+    m_cons, e_cons = _make_entry(
+        cons_id,
+        io_traits=CapabilityIOTraits(
+            produces_artifact=True, max_output_aliases=2, requires_prior_read=True
+        ),
+        profile_req=ProfileRequirement(required=False),
+    )
+
+    for entry in (e_non, e_art, e_cons):
+        register_tool_definition(entry)
+    try:
+        request = "run synthetic artifact consumer pipeline"
+        lane = _lane(monkeypatch, tmp_path, with_upload=False, content=request)
+        refs = tuple(
+            CapabilityRef(id=m.id, version=m.version, manifest_digest=m.manifest_digest)
+            for m in (m_non, m_art, m_cons)
+        )
+        execution = lane["execution"].model_copy(update={"allowed_capabilities": refs})
+        task_id = uuid.uuid5(lane["session_id"], "task:" + str(lane["message_id"]))
+        catalog = _stage_catalog({**lane, "execution": execution})
+
+        # Consumer with requires_prior_read=True refuses selecting a non-artifact producer.
+        with pytest.raises(ProviderError) as refused:
+            validate_plan_draft(
+                {
+                    "goal": request,
+                    "summary": "Reject non-artifact producer for requires_prior_read consumer.",
+                    "constraints": [],
+                    "steps": [
+                        {
+                            "id": "p",
+                            "title": "Produce non-artifact",
+                            "capability": non_art_id,
+                            "output_aliases": ["obs.json"],
+                        },
+                        {
+                            "id": "c",
+                            "title": "Consume",
+                            "capability": cons_id,
+                            "dependencies": ["p"],
+                            "input_selectors": [{"step_id": "p", "alias": "obs.json"}],
+                        },
+                    ],
+                },
+                task_id=task_id,
+                revision=1,
+                execution=execution,
+                catalog=catalog,
+            )
+        assert refused.value.code == "invalid_response"
+
+        # Consumer accepts selecting an artifact-producing step.
+        plan = validate_plan_draft(
+            {
+                "goal": request,
+                "summary": "Accept artifact producer for requires_prior_read consumer.",
+                "constraints": [],
+                "steps": [
+                    {
+                        "id": "p",
+                        "title": "Produce artifact",
+                        "capability": art_id,
+                        "output_aliases": ["data.json"],
+                    },
+                    {
+                        "id": "c",
+                        "title": "Consume",
+                        "capability": cons_id,
+                        "dependencies": ["p"],
+                        "input_selectors": [{"step_id": "p", "alias": "data.json"}],
+                    },
+                ],
+            },
+            task_id=task_id,
+            revision=1,
+            execution=execution,
+            catalog=catalog,
+        )
+        assert len(plan.steps) == 2
+    finally:
+        for tid in (non_art_id, art_id, cons_id):
+            unregister_tool_definition(tid)

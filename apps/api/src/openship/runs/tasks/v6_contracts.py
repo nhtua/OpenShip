@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import Field, field_validator, model_validator
@@ -16,6 +16,8 @@ from ...capabilities.contracts import (
     ExecutionLimits,
     FrozenModel,
     LoopLimits,
+    RiskTier,
+    SkillDescriptor,
 )
 from ...sandboxes.profile_schema import ProfileCatalog
 from .contracts import STEP_ID_PATTERN, ConversationArtifact, TaskContext
@@ -52,6 +54,8 @@ class ExecutionConfigV6(FrozenModel):
     conversation_artifacts: tuple[ConversationArtifact, ...] = ()
     preferred_search_kind: Literal["brave", "tavily"] | None = None
     aws_read_catalog_digest: str = Field(pattern=SHA256_PATTERN)
+    capability_configs: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    admitted_skills: tuple[SkillDescriptor, ...] = ()
     limits: ExecutionLimits = Field(default_factory=ExecutionLimits)
     loop_limits: LoopLimits = Field(default_factory=LoopLimits)
     task_context: TaskContext
@@ -403,14 +407,34 @@ class PlannedInput(FrozenModel):
         return self
 
 
+class ForEachSpec(FrozenModel):
+    """Bounded deterministic fan-out over items produced by an earlier step."""
+
+    source_step_id: str = Field(pattern=STEP_ID_PATTERN)
+    items_path: str = Field(min_length=1, max_length=128)
+    item_binding: dict[str, str] = Field(min_length=1)
+    max_items: int = Field(ge=1, le=20)
+    on_item_error: Literal["skip", "fail"] = "skip"
+
+    @model_validator(mode="after")
+    def _valid_item_binding(self) -> ForEachSpec:
+        if any(not k.strip() or not v.strip() for k, v in self.item_binding.items()):
+            raise ValueError("item_binding keys and values must be non-empty")
+        return self
+
+
 class TaskStepV2(FrozenModel):
     id: str = Field(pattern=STEP_ID_PATTERN)
     title: str = Field(min_length=1, max_length=512)
     intent: str | None = Field(default=None, min_length=1, max_length=1024)
+    milestone_id: str | None = Field(default=None, pattern=STEP_ID_PATTERN)
     dependencies: tuple[str, ...] = Field(default=(), max_length=64)
     capability: CapabilityRef | None = None
     profile_id: str | None = Field(default=None, min_length=1, max_length=128)
     input_bindings: tuple[PlannedInput, ...] = Field(default=(), max_length=64)
+    runtime_params: dict[str, Any] = Field(default_factory=dict)
+    execution_mode: Literal["single", "for_each"] = "single"
+    for_each: ForEachSpec | None = None
     output_aliases: tuple[str, ...] = Field(default=(), max_length=16)
     completion_criteria: tuple[CompletionCriterion, ...] = Field(default=(), max_length=16)
 
@@ -424,6 +448,10 @@ class TaskStepV2(FrozenModel):
             raise ValueError("output aliases must be unique")
         if self.capability is None and self.profile_id is not None:
             raise ValueError("a result-only step declares no profile")
+        if self.execution_mode == "for_each" and self.for_each is None:
+            raise ValueError("a for_each step requires a for_each specification")
+        if self.execution_mode == "single" and self.for_each is not None:
+            raise ValueError("a single-mode step must not carry a for_each specification")
         return self
 
 
@@ -454,11 +482,133 @@ class TaskPlanV2(FrozenModel):
                     raise ValueError(
                         "a step_output selector must name an earlier producer step"
                     )
+            if (
+                step.for_each is not None
+                and step.for_each.source_step_id not in seen
+            ):
+                raise ValueError(
+                    "for_each.source_step_id must refer to an earlier step"
+                )
             seen.add(step.id)
         return self
 
 
-def canonical_plan_bytes(plan: TaskPlanV2 | TaskStepV2) -> bytes:
+class MilestoneV3(FrozenModel):
+    """One rolling-horizon milestone in a TaskPlanV3."""
+
+    id: str = Field(pattern=STEP_ID_PATTERN)
+    title: str = Field(min_length=1, max_length=160)
+    phase: Literal["explore", "inspect", "act", "verify", "synthesize"]
+    status: Literal["pending", "active", "completed", "skipped"] = "pending"
+    archived_step_ids: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _unique_archived_steps(self) -> MilestoneV3:
+        if len(set(self.archived_step_ids)) != len(self.archived_step_ids):
+            raise ValueError("archived_step_ids must be unique within a milestone")
+        return self
+
+
+class TaskPlanV3(FrozenModel):
+    """Rolling-horizon executable plan contract with milestones and active frontier."""
+
+    schema_version: Literal[3] = 3
+    task_id: UUID | None = None
+    revision: int = Field(ge=1)
+    goal: str = Field(min_length=1, max_length=10_000)
+    summary: str = Field(min_length=1, max_length=2_000)
+    constraints: tuple[str, ...] = Field(default=(), max_length=32)
+    approved_capabilities: tuple[str, ...] = ()
+    max_risk_tier: RiskTier = "read_only_local"
+    milestones: tuple[MilestoneV3, ...] = Field(min_length=1, max_length=12)
+    steps: tuple[TaskStepV2, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _valid_horizon_graph(self) -> TaskPlanV3:
+        milestone_ids = {milestone.id for milestone in self.milestones}
+        if len(milestone_ids) != len(self.milestones):
+            raise ValueError("milestone identifiers must be unique")
+        archived: set[str] = set()
+        for milestone in self.milestones:
+            for archived_id in milestone.archived_step_ids:
+                if archived_id in archived:
+                    raise ValueError("archived step identifiers must be unique across milestones")
+                archived.add(archived_id)
+        seen: set[str] = set()
+        for step in self.steps:
+            if step.id in seen:
+                raise ValueError("step identifiers must be unique")
+            if step.id in archived:
+                raise ValueError("an active step cannot reuse an archived step identifier")
+            if step.milestone_id is not None and step.milestone_id not in milestone_ids:
+                raise ValueError("step milestone_id must reference a declared milestone")
+            if len(set(step.dependencies)) != len(step.dependencies):
+                raise ValueError("dependencies must be unique")
+            prior_or_archived = seen | archived
+            if any(dependency not in prior_or_archived for dependency in step.dependencies):
+                raise ValueError("dependencies must refer to earlier or archived steps")
+            for binding in step.input_bindings:
+                if (
+                    binding.selector is not None
+                    and binding.selector.step_id not in prior_or_archived
+                ):
+                    raise ValueError(
+                        "a step_output selector must name an earlier or archived producer step"
+                    )
+            if (
+                step.for_each is not None
+                and step.for_each.source_step_id not in prior_or_archived
+            ):
+                raise ValueError(
+                    "for_each.source_step_id must refer to an earlier or archived step"
+                )
+            seen.add(step.id)
+        return self
+
+
+def _normalize_canonical_step(step: dict[str, Any]) -> None:
+    if step.get("intent") is None:
+        step.pop("intent", None)
+    if step.get("milestone_id") is None:
+        step.pop("milestone_id", None)
+    if not step.get("runtime_params"):
+        step.pop("runtime_params", None)
+    if step.get("execution_mode") == "single":
+        step.pop("execution_mode", None)
+    if step.get("for_each") is None:
+        step.pop("for_each", None)
+
+
+def parse_canonical_plan(
+    raw: str | bytes | bytearray | dict[str, Any] | TaskPlanV2 | TaskPlanV3,
+) -> TaskPlanV2 | TaskPlanV3:
+    """Validate a stored or serialized canonical plan (TaskPlanV2 or TaskPlanV3)."""
+    import json
+
+    if isinstance(raw, (TaskPlanV2, TaskPlanV3)):
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        payload = raw.decode("utf-8")
+        data = json.loads(payload)
+    elif isinstance(raw, str):
+        payload = raw
+        data = json.loads(payload)
+    elif isinstance(raw, dict):
+        data = raw
+        payload = json.dumps(raw)
+    else:
+        raise TypeError("canonical plan must be a JSON string, mapping, or plan model")
+    if not isinstance(data, dict):
+        raise TypeError("canonical plan must decode to a JSON object")
+    version = data.get("schema_version")
+    if version == 3:
+        return TaskPlanV3.model_validate_json(payload)
+    if version in (None, 2):
+        return TaskPlanV2.model_validate_json(payload)
+    raise ValueError(f"unsupported canonical plan schema_version {version!r}")
+
+
+def canonical_plan_bytes(plan: TaskPlanV2 | TaskPlanV3 | TaskStepV2) -> bytes:
     """The one canonical byte form the writer stores and the verifier hashes.
 
     A stable, key-sorted, non-ASCII-preserving JSON encoding of the validated
@@ -471,12 +621,11 @@ def canonical_plan_bytes(plan: TaskPlanV2 | TaskStepV2) -> bytes:
 
     dumped = plan.model_dump(mode="json")
     if isinstance(plan, TaskStepV2):
-        if dumped.get("intent") is None:
-            dumped.pop("intent", None)
+        _normalize_canonical_step(dumped)
     elif isinstance(dumped.get("steps"), list):
         for step in dumped["steps"]:
-            if isinstance(step, dict) and step.get("intent") is None:
-                step.pop("intent", None)
+            if isinstance(step, dict):
+                _normalize_canonical_step(step)
     return json.dumps(
         dumped,
         sort_keys=True,
@@ -485,14 +634,14 @@ def canonical_plan_bytes(plan: TaskPlanV2 | TaskStepV2) -> bytes:
     ).encode("utf-8")
 
 
-def read_canonical_plan(row) -> TaskPlanV2 | None:
+def read_canonical_plan(row) -> TaskPlanV2 | TaskPlanV3 | None:
     """The integrity-checked read of one stored plan row's canonical bytes.
 
     A row only answers when its own ``digest`` is the SHA-256 of exactly the
     ``plan_json`` it carries - matching a row digest to a task digest does not
     establish that either names the stored bytes - and when those bytes
-    re-validate as the canonical :class:`TaskPlanV2`. Anything else is not a
-    canonical plan row and reads as nothing.
+    re-validate as the canonical :class:`TaskPlanV2` or :class:`TaskPlanV3`.
+    Anything else is not a canonical plan row and reads as nothing.
     """
 
     import hashlib
@@ -502,8 +651,8 @@ def read_canonical_plan(row) -> TaskPlanV2 | None:
     if row.digest != hashlib.sha256(row.plan_json.encode("utf-8")).hexdigest():
         return None
     try:
-        return TaskPlanV2.model_validate_json(row.plan_json)
-    except ValueError:
+        return parse_canonical_plan(row.plan_json)
+    except (ValueError, TypeError):
         return None
 
 
@@ -684,9 +833,40 @@ def _first_required_criterion(step: TaskStepV2) -> str | None:
     return step.completion_criteria[0].criterion_id if step.completion_criteria else None
 
 
+def _step_verification_label(step: TaskStepV2) -> str | None:
+    """Return the required criterion ID, or the descriptor verification mode."""
+    criterion = _first_required_criterion(step)
+    if criterion is not None:
+        return criterion
+    if step.capability is not None:
+        try:
+            from ...capabilities.definitions import get_tool_definition_by_id
+
+            mode = get_tool_definition_by_id(step.capability.id).verification_mode
+            if mode in ("execution_outcome", "observation_schema"):
+                return mode
+        except LookupError:
+            pass
+    return None
+
+
+def _unverified_step_message(step_id: str, label: str | None) -> str:
+    if label in ("execution_outcome", "observation_schema"):
+        return (
+            f"Step {step_id} is not verified yet: {label} verification "
+            "has no passing verdict, so the task cannot complete."
+        )[:512]
+    if label is not None:
+        return (
+            f"Step {step_id} is not verified yet: criterion {label} "
+            "has no passing verdict, so the task cannot complete."
+        )[:512]
+    return f"Step {step_id} declares no criterion that could verify it."[:512]
+
+
 def completion_stop_v6(
     *,
-    plan: TaskPlanV2,
+    plan: TaskPlanV2 | TaskPlanV3,
     step_id: str,
     report: VerificationReportV2 | None = None,
     verified_step_ids: tuple[str, ...] = (),
@@ -697,10 +877,11 @@ def completion_stop_v6(
     settled attempt is not one of them, so a dependency that only ran its
     operation cannot stand in for a verified dependency path. ``None`` is
     returned only when the task may complete: this step's report passed, every
-    plan step is verified - so every required criterion passed - and every
-    dependency of every step is verified with it. Every refusal reuses an
-    existing ``TaskProgressV2`` kind, never ``uncertain``, and names the one
-    criterion that blocks. Nothing here dispatches or charges anything.
+    plan step is verified - so every required criterion (or outcome/schema
+    verification) passed - and every dependency of every step is verified with
+    it. Every refusal reuses an existing ``TaskProgressV2`` kind, never
+    ``uncertain``, and names the one criterion that blocks. Nothing here
+    dispatches or charges anything.
     """
     current = next((step for step in plan.steps if step.id == step_id), None)
     if current is None or (report is not None and report.step_id != step_id):
@@ -734,18 +915,25 @@ def completion_stop_v6(
                 None,
             )
         if blocking is None:
-            criterion = _first_required_criterion(current)
+            criterion = _step_verification_label(current)
+            if criterion in ("execution_outcome", "observation_schema"):
+                message = (
+                    f"Step {step_id} cannot complete: {criterion} verification "
+                    "carries no passing verdict."
+                )
+            elif criterion is not None:
+                message = (
+                    f"Step {step_id} cannot complete: criterion {criterion} "
+                    "carries no verdict the records could resolve."
+                )
+            else:
+                message = f"Step {step_id} declares no criterion that could verify it."
             return TaskStopV6(
                 disposition="blocked",
                 reason="needs_input",
                 step_id=step_id,
                 criterion_id=criterion,
-                message=(
-                    f"Step {step_id} cannot complete: criterion {criterion} "
-                    "carries no verdict the records could resolve."
-                    if criterion is not None
-                    else f"Step {step_id} declares no criterion that could verify it."
-                )[:512],
+                message=message[:512],
             )
         return TaskStopV6(
             disposition="blocked",
@@ -762,36 +950,49 @@ def completion_stop_v6(
             )[:512],
         )
 
+    archived = (
+        {
+            archived_id
+            for milestone in plan.milestones
+            for archived_id in milestone.archived_step_ids
+        }
+        if isinstance(plan, TaskPlanV3)
+        else set()
+    )
     verified = set(verified_step_ids) | {step_id}
+    satisfied = verified | archived
     for step in plan.steps:
         if step.id in verified:
             continue
-        criterion = _first_required_criterion(step)
+        criterion = _step_verification_label(step)
         return TaskStopV6(
             disposition="blocked",
             reason="needs_input",
             step_id=step.id,
             criterion_id=criterion,
-            message=(
-                f"Step {step.id} is not verified yet: criterion {criterion} "
-                "has no passing verdict, so the task cannot complete."
-                if criterion is not None
-                else f"Step {step.id} declares no criterion that could verify it."
-            )[:512],
+            message=_unverified_step_message(step.id, criterion),
         )
     for step in plan.steps:
         for dependency in step.dependencies:
-            if dependency not in verified:
-                criterion = _first_required_criterion(step)
+            if dependency not in satisfied:
+                criterion = _step_verification_label(step)
+                message = (
+                    (
+                        f"Step {step.id} waits on step {dependency}: criterion "
+                        f"{criterion} needs that dependency path verified, and a "
+                        "settled operation is not a verified dependency."
+                    )
+                    if criterion is not None
+                    else (
+                        f"Step {step.id} waits on step {dependency}: that "
+                        "dependency path must be verified before the task can complete."
+                    )
+                )
                 return TaskStopV6(
                     disposition="blocked",
                     reason="needs_input",
                     step_id=step.id,
                     criterion_id=criterion,
-                    message=(
-                        f"Step {step.id} waits on step {dependency}: criterion "
-                        f"{criterion} needs that dependency path verified, and a "
-                        "settled operation is not a verified dependency."
-                    )[:512],
+                    message=message[:512],
                 )
     return None

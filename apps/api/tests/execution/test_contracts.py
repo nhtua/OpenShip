@@ -52,6 +52,7 @@ def test_tool_ids_and_connector_kinds_are_independent():
         "sandbox_analysis",
         "download_file",
         "python_execute",
+        "web_fetch",
     }
     analysis = manifests["sandbox_analysis"]
     assert analysis.effect == "read_only_external"

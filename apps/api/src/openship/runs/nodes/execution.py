@@ -17,6 +17,7 @@ owes that work and a replay of one attempt ordinal re-admits one tally.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from collections.abc import Callable
@@ -31,7 +32,12 @@ from sqlalchemy import func
 from ...artifacts.contracts import ArtifactRef
 from ...artifacts.models import Artifact
 from ...capabilities.catalog import resolve_capability
-from ...capabilities.definitions import get_tool_definition, task_tool_definitions
+from ...capabilities.contracts import CapabilityDescriptor
+from ...capabilities.definitions import (
+    ToolDefinitionEntry,
+    get_tool_definition,
+    get_tool_definition_by_id,
+)
 from ...capabilities.policy import (
     policy_changed_for_capabilities_since,
     read_effective_tool_policy,
@@ -42,7 +48,10 @@ from ...providers.contracts import ChatMessage, ModelRequest, ToolCall, ToolDefi
 from ...providers.errors import SAFE_MESSAGES, ProviderError
 from ...sandboxes.profiles import (
     MANAGED_PROFILE_IDS,
+    TaskProfileError,
     eligible_profiles,
+    resolve_task_requirements,
+    runtime_catalog,
 )
 from ..models import ProviderAttempt, Run, RunTranscriptRecord
 from ..sessions.context import build_session_context
@@ -56,25 +65,43 @@ from ..sessions.evidence import (
 from ..sessions.history import append_session_entry
 from ..sessions.models import SessionEntry
 from ..sessions.runtime import SessionRuntime
-from ..sessions.stages import StageKey
+from ..sessions.stages import (
+    StageKey,
+    StageResult,
+    commit_stage_result,
+    load_committed_stage,
+)
 from ..sessions.state import ConversationEntry, ConversationState, EntryProvenance
 from ..tasks.allowances import (
     WorkCharge,
+    allowance_snapshot,
     charge_dispatch_reservation,
     release_dispatch_reservations,
     settle_dispatch_reservations,
 )
 from ..tasks.contracts import TaskCallBinding
 from ..tasks.inputs import bind_task_input, bind_workspace_reads_for_step
+from ..tasks.memory import (
+    MemoryErrorV1,
+    MemoryFindingV1,
+    WorkingMemoryDeltaV1,
+    fold_working_memory,
+    read_working_memory,
+    write_working_memory,
+)
 from ..tasks.models import TaskRecord, TaskStepAttempt
 from ..tasks.state import record_attempt_result, record_task_call
 from ..tasks.task_context import current_task_context
 from ..tasks.v6_clock import close_active_interval, open_active_interval
 from ..tasks.v6_contracts import (
+    CriterionOutcomeV2,
     ExecutionConfigV6,
     TaskPlanV2,
+    TaskPlanV3,
     TaskStepV2,
+    VerificationReportV2,
     canonical_plan_bytes,
+    parse_canonical_plan,
 )
 from ..tasks.v6_state import record_v6_step_verification
 from ..tasks.v6_verification import resolve_step_outputs, verify_step_v6
@@ -158,46 +185,19 @@ def _policy_enabled_ids(session_factory, *, run_id, execution) -> frozenset[str]
         return policy.effective_ids - changed
 
 
-def _selected_task_input_ids(arguments: dict) -> tuple[UUID, ...]:
-    """Read only exact artifact identities named by the consumer tool call."""
-    selected: list[UUID] = []
-    for key in ("artifact_id", "artifact_ids", "input_artifact_ids"):
-        if key not in arguments:
-            continue
-        raw = arguments[key]
-        if key == "artifact_id":
-            values: tuple[Any, ...] = (raw,)
-        elif isinstance(raw, list):
-            values = tuple(raw)
-        else:
-            raise ProviderError(
-                "unsupported_capability",
-                safe_message=f"Task input selection refused: task_input_selection_invalid ({key})",
-            )
-        for value in values:
-            try:
-                selected.append(UUID(str(value)))
-            except (TypeError, ValueError, AttributeError):
-                raise ProviderError(
-                    "unsupported_capability",
-                    safe_message=f"Task input selection refused: task_input_selection_invalid ({key})",
-                ) from None
-    if "input_ids" in arguments:
-        aliases = arguments["input_ids"]
-        if not isinstance(aliases, dict):
-            raise ProviderError(
-                "unsupported_capability",
-                safe_message="Task input selection refused: task_input_selection_invalid (input_ids)",
-            )
-        for value in aliases.values():
-            try:
-                selected.append(UUID(str(value)))
-            except (TypeError, ValueError, AttributeError):
-                raise ProviderError(
-                    "unsupported_capability",
-                    safe_message="Task input selection refused: task_input_selection_invalid (input_ids)",
-                ) from None
-    return tuple(dict.fromkeys(selected))
+def _selected_task_input_ids(
+    arguments: dict,
+    *,
+    entry: ToolDefinitionEntry | None = None,
+) -> tuple[UUID, ...]:
+    """Extract artifact identities named by the consumer tool call via its definition."""
+    if entry is not None and callable(getattr(entry, "input_artifact_ids", None)):
+        try:
+            validated_args = entry.validate_arguments(arguments)
+        except (ValidationError, TypeError, ValueError):
+            return ()
+        return tuple(dict.fromkeys(entry.input_artifact_ids(validated_args)))
+    return ()
 
 
 def _bind_workspace_inputs_for_step(
@@ -209,21 +209,21 @@ def _bind_workspace_inputs_for_step(
     step_id: str,
     capability_id: str,
     selected_artifact_ids: tuple[UUID, ...],
+    requires_prior_read: bool | None = None,
 ):
-    """Bind the committed workspace reads the step's own call named.
-
-    The maintained selector is the ONE origin rule for a call-named input:
-    an artifact identity with no committed read behind it refuses as
-    ``task_input_workspace_read_required``, several reads behind it as
-    ``task_input_workspace_read_ambiguous``, and a read whose published
-    bytes no longer match its record as ``task_input_workspace_read_changed``.
-    Artifacts the step already bound from its declared inputs never come
-    here - an admitted upload carries its own admission authority, and
-    demanding a read origin for it would refuse a legitimate step.
-    """
-    if capability_id == "workspace_read_file" or task_id is None:
-        # The read is the producer itself: binding its own output would make
-        # the step consume its own not-yet-published artifact.
+    """Bind committed read-origin inputs when the active capability requires prior reads."""
+    if task_id is None or not selected_artifact_ids:
+        return ()
+    if requires_prior_read is None:
+        try:
+            requires_prior_read = bool(
+                get_tool_definition_by_id(capability_id)
+                .to_descriptor()
+                .io_traits.requires_prior_read
+            )
+        except LookupError:
+            requires_prior_read = False
+    if not requires_prior_read:
         return ()
     try:
         return bind_workspace_reads_for_step(
@@ -280,9 +280,12 @@ def _project_gateway_refusal(
 
 
 def _criterion_contract_lines(step) -> list[str]:
-    """Render each step completion criterion so execution matches verification."""
+    """Render each step completion criterion when the step declares criteria."""
+    criteria = getattr(step, "completion_criteria", ()) or ()
+    if not criteria:
+        return []
     lines: list[str] = []
-    for criterion in getattr(step, "completion_criteria", ()) or ():
+    for criterion in criteria:
         bindings = [
             binding.selector.alias if binding.selector is not None else str(binding.ref)
             for binding in (getattr(criterion, "evidence_bindings", ()) or ())
@@ -305,15 +308,108 @@ def _criterion_contract_lines(step) -> list[str]:
                 f"Required output check ({cid} -> {target}): PNG image at least {criterion.minimum_width}x{criterion.minimum_height} px."
             )
         elif kind == "numeric_value":
-            path = ".".join(criterion.json_path or ())
+            path = ".".join(criterion.json_path or ()) or "value"
+            if criterion.csv_operation is not None and criterion.csv_column is not None:
+                detail = f"matching {criterion.csv_operation}({criterion.csv_column})"
+            elif criterion.target is not None:
+                detail = f"matching target {criterion.target}"
+            else:
+                bounds = []
+                if criterion.minimum is not None:
+                    bounds.append(f">= {criterion.minimum}")
+                if criterion.maximum is not None:
+                    bounds.append(f"<= {criterion.maximum}")
+                detail = " ".join(bounds) or "numeric value"
             lines.append(
-                f"Required output check ({cid} -> {target}): JSON numeric path {path} matching {criterion.csv_operation}({criterion.csv_column})."
+                f"Required output check ({cid} -> {target}): JSON numeric path {path} {detail}."
+            )
+        elif kind == "row_count":
+            lines.append(
+                f"Required output check ({cid} -> {target}): row count between {criterion.minimum} and {criterion.maximum}."
+            )
+        elif kind == "date_coverage":
+            lines.append(
+                f"Required output check ({cid} -> {target}): date coverage from {criterion.start} to {criterion.end}."
             )
         elif kind == "semantic":
             lines.append(
                 f"Required output check ({cid} -> {target}): {criterion.predicate or 'semantic'} — {criterion.question}"
             )
+        else:
+            lines.append(
+                f"Required output check ({cid} -> {target}): {kind or 'criterion'}."
+            )
     return lines
+
+
+def _build_step_tool_definition(
+    manifest,
+    definition: ToolDefinitionEntry,
+    descriptor: CapabilityDescriptor,
+    execution: ExecutionConfigV6,
+) -> ToolDefinition:
+    """Build the single-step ToolDefinition from descriptor profile requirements."""
+    if not descriptor.profile_requirement.required:
+        return ToolDefinition(
+            name=manifest.id,
+            description=definition.description,
+            parameters=descriptor.input_schema,
+        )
+    eligible = eligible_profiles(execution.profile_catalog, MANAGED_PROFILE_IDS)
+    if not eligible:
+        return ToolDefinition(
+            name=manifest.id,
+            description=definition.description,
+            parameters=descriptor.input_schema,
+        )
+    current = runtime_catalog()
+    ready_profiles = []
+    for profile_id in eligible:
+        try:
+            resolve_task_requirements(execution, profile_id, current)
+        except TaskProfileError:
+            continue
+        ready_profiles.append(profile_id)
+    if not ready_profiles:
+        raise ProviderError(
+            "unsupported_capability",
+            safe_message=(
+                f"The capability this plan step needs is no longer authorized: {manifest.id}."
+            ),
+        )
+    parameters = copy.deepcopy(descriptor.input_schema)
+    properties = parameters.setdefault("properties", {})
+    properties["profile_id"] = {
+        "type": "string",
+        "enum": ready_profiles,
+        "description": (
+            "Purpose-selected sandbox profile for this task. Choose from the "
+            "available descriptions; no image or runtime override is accepted."
+        ),
+    }
+    required = list(parameters.get("required", []))
+    if "profile_id" not in required:
+        required.append("profile_id")
+    parameters["required"] = required
+
+    purposes = []
+    for profile_id in ready_profiles:
+        metadata = execution.profile_catalog.profiles[profile_id].metadata
+        use_for = ", ".join(metadata.use_for[:2]) or metadata.label
+        purposes.append(f"{profile_id}: {metadata.label} ({use_for})")
+    description = (
+        f"{definition.description} Choose profile_id by purpose: "
+        + "; ".join(purposes)
+        + "."
+    )
+    encoded = description.encode("utf-8")
+    if len(encoded) > 1024:
+        description = encoded[:1024].decode("utf-8", "ignore").rstrip()
+    return ToolDefinition(
+        name=manifest.id,
+        description=description,
+        parameters=parameters,
+    )
 
 
 def _step_instruction(
@@ -324,6 +420,7 @@ def _step_instruction(
     execution: ExecutionConfigV6,
     excerpts: dict[str, tuple[bytes, int]] | None = None,
     repair_diagnosis: str | None = None,
+    descriptor: CapabilityDescriptor | None = None,
 ) -> str:
     artifact_names = {ref.id: ref.display_name or str(ref.id) for ref in catalog.artifact_refs}
     declared_inputs: list[str] = []
@@ -336,29 +433,324 @@ def _step_instruction(
         f"Stage: carry out plan step {step.id} ({step.title}) of the admitted plan.",
         "Call exactly the tool this step selected, with the arguments it needs.",
     ]
+    if descriptor is not None:
+        lines.append(
+            f"Capability: {descriptor.id} (risk: {descriptor.risk_tier}, verification: {descriptor.verification_mode})"
+        )
+        if descriptor.prompt_hints.strip():
+            lines.append(f"Capability hints: {descriptor.prompt_hints.strip()}")
+        lines.append(
+            f"Capability input schema: {json.dumps(descriptor.input_schema, sort_keys=True, separators=(',', ':'))}"
+        )
     if step.intent:
         lines.append(f"Intent: {step.intent}")
+    runtime_params = getattr(step, "runtime_params", None)
+    if runtime_params:
+        lines.append(
+            f"Pre-bound runtime parameters (fixed constraints): {json.dumps(runtime_params, sort_keys=True, separators=(',', ':'))}"
+        )
     if step.profile_id:
         lines.append(f"Sandbox profile: {step.profile_id}")
     if repair_diagnosis:
         lines.append(f"Prior attempt diagnosis: {repair_diagnosis}")
     lines.append(f"Declared inputs: {', '.join(declared_inputs) or 'none'}")
-    lines.append(f"Output aliases: {', '.join(step.output_aliases) or 'none'}")
+    if step.output_aliases:
+        lines.append(f"Output aliases: {', '.join(step.output_aliases)}")
+    elif descriptor is None or descriptor.io_traits.produces_artifact:
+        lines.append("Output aliases: none")
     lines.extend(_criterion_contract_lines(step))
     connectors = ", ".join(f"{ref.kind}:{ref.id}" for ref in execution.connector_refs) or "none"
     lines.append(f"Available connectors: {connectors}")
-    eligible = eligible_profiles(execution.profile_catalog, MANAGED_PROFILE_IDS)
-    if eligible:
-        lines.append("Available sandbox profiles:")
-        for profile_id in eligible:
-            meta = execution.profile_catalog.profiles[profile_id].metadata
-            lines.append(
-                f"- {profile_id} ({meta.label}): use for "
-                f"{', '.join(meta.use_for) or 'general'}; limitations: "
-                f"{', '.join(meta.limitations) or 'none'}"
-            )
+    if descriptor is None or descriptor.profile_requirement.required or step.profile_id:
+        eligible = eligible_profiles(execution.profile_catalog, MANAGED_PROFILE_IDS)
+        if eligible:
+            lines.append("Available sandbox profiles:")
+            for profile_id in eligible:
+                meta = execution.profile_catalog.profiles[profile_id].metadata
+                lines.append(
+                    f"- {profile_id} ({meta.label}): use for "
+                    f"{', '.join(meta.use_for) or 'general'}; limitations: "
+                    f"{', '.join(meta.limitations) or 'none'}"
+                )
     lines.append(render_stage_prompt(catalog, purpose="execute", excerpts=excerpts).prompt)
     return "\n".join(lines)
+
+
+def _parse_jsonpath(path: str) -> list[tuple[str, str | int]]:
+    """Parse a restricted JSONPath subset (``$[*]``, ``$.items[*]``, ``$.results[*].url``)."""
+    if not isinstance(path, str) or not path.startswith("$"):
+        raise ValueError(f"unsupported items_path: {path!r}")
+    tokens: list[tuple[str, str | int]] = []
+    idx = 1
+    total = len(path)
+    while idx < total:
+        ch = path[idx]
+        if ch == ".":
+            idx += 1
+            start = idx
+            while idx < total and path[idx] not in ".[":
+                idx += 1
+            key = path[start:idx]
+            if not key:
+                raise ValueError(f"empty segment in items_path: {path!r}")
+            tokens.append(("key", key))
+        elif ch == "[":
+            end = path.find("]", idx + 1)
+            if end == -1:
+                raise ValueError(f"unclosed bracket in items_path: {path!r}")
+            inner = path[idx + 1 : end]
+            if inner == "*":
+                tokens.append(("wildcard", "*"))
+            elif inner.isdigit():
+                tokens.append(("index", int(inner)))
+            else:
+                raise ValueError(f"unsupported bracket selector in items_path: {path!r}")
+            idx = end + 1
+        else:
+            raise ValueError(f"unexpected character in items_path: {path!r}")
+    return tokens
+
+
+def _extract_jsonpath(payload: Any, path: str) -> list[Any]:
+    """Safely extract a list of items using restricted JSONPath expressions."""
+    tokens = _parse_jsonpath(path)
+    if not tokens:
+        return (
+            [item for item in payload if item is not None]
+            if isinstance(payload, list)
+            else []
+        )
+    current: list[Any] = [payload]
+    for kind, arg in tokens:
+        next_values: list[Any] = []
+        for node in current:
+            if kind == "key":
+                if isinstance(node, dict) and arg in node and node[arg] is not None:
+                    next_values.append(node[arg])
+            elif kind == "wildcard":
+                if isinstance(node, list):
+                    next_values.extend(item for item in node if item is not None)
+            elif (
+                kind == "index"
+                and isinstance(node, list)
+                and isinstance(arg, int)
+                and 0 <= arg < len(node)
+                and node[arg] is not None
+            ):
+                next_values.append(node[arg])
+        current = next_values
+    if len(current) == 1 and isinstance(current[0], list) and tokens[-1][0] == "key":
+        return [item for item in current[0] if item is not None]
+    return current
+
+
+def _resolve_binding_expr(expr: str, item: Any) -> Any:
+    if expr == "$item":
+        return item
+    if expr.startswith("$item."):
+        cur = item
+        for part in expr[len("$item.") :].split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                return None
+            cur = cur[part]
+        return cur
+    return expr
+
+
+def _bind_for_each_item(
+    item_binding: dict[str, str],
+    runtime_params: dict[str, Any],
+    item: Any,
+    *,
+    on_item_error: str,
+) -> dict[str, Any]:
+    bound = dict(runtime_params)
+    for key, expr in item_binding.items():
+        resolved = _resolve_binding_expr(expr, item)
+        if resolved is None and on_item_error == "fail":
+            raise ProviderError(
+                "invalid_request",
+                safe_message=f"for_each item_binding {key}={expr!r} resolved to null.",
+            )
+        bound[key] = resolved
+    return bound
+
+
+def _remaining_tool_calls_budget(db, *, task_id: UUID, run: Run) -> int:
+    snap = allowance_snapshot(db, task_id=task_id, run=run)
+    task_limit = snap.base.tool_calls * snap.count + snap.granted.get("tool_calls", 0)
+    task_used = snap.consumed.get("tool_calls", 0) + snap.reserved.get("tool_calls", 0)
+    remaining = max(0, task_limit - task_used)
+    episode_limit = snap.episode_limits.get("tool_calls")
+    if episode_limit is not None:
+        episode_used = snap.episode_used.get("tool_calls", 0) + snap.episode_reserved.get(
+            "tool_calls", 0
+        )
+        remaining = min(remaining, max(0, episode_limit - episode_used))
+    hard_cap = snap.hard_caps.get("tool_calls")
+    if hard_cap is not None:
+        remaining = min(remaining, hard_cap)
+    return remaining
+
+
+def _load_source_step_operation(
+    db, *, task_id: UUID, source_step_id: str
+) -> tuple[ToolOperation | None, Any]:
+    attempts = (
+        db.query(TaskStepAttempt)
+        .filter_by(task_id=task_id, step_id=source_step_id)
+        .order_by(TaskStepAttempt.ordinal.desc())
+        .all()
+    )
+    for attempt_row in attempts:
+        if attempt_row.status != "succeeded":
+            continue
+        op = db.get(ToolOperation, attempt_row.operation_id)
+        if op is not None and op.status == "succeeded" and op.result_json is not None:
+            try:
+                return op, json.loads(op.result_json)
+            except (ValueError, TypeError):
+                return op, None
+    return None, None
+
+
+def _for_each_stage_key(
+    *,
+    runtime: SessionRuntime,
+    plan: TaskPlanV2 | TaskPlanV3,
+    step: TaskStepV2,
+    attempt: int,
+    iteration: int,
+    item_arguments: dict[str, Any],
+    source_operation_id: str | None,
+    source_result_digest: str | None,
+) -> StageKey:
+    return StageKey(
+        session_id=runtime.execution.session_id,
+        epoch=runtime.execution.session_epoch,
+        run_id=runtime.run_id,
+        purpose="for_each_item",
+        plan_revision=plan.revision,
+        step_id=step.id,
+        attempt=attempt,
+        iteration=iteration,
+        input_digest=_digest(
+            {
+                "step_id": step.id,
+                "capability_id": step.capability.id if step.capability else None,
+                "iteration": iteration,
+                "arguments": item_arguments,
+                "source_step_id": step.for_each.source_step_id if step.for_each else None,
+                "items_path": step.for_each.items_path if step.for_each else None,
+            }
+        ),
+        evidence_digest=_digest(
+            {
+                "plan": json.loads(canonical_plan_bytes(plan).decode("utf-8")),
+                "artifacts": [
+                    item.model_dump(mode="json")
+                    for item in runtime.execution.selected_artifacts
+                ],
+                "source_operation_id": source_operation_id,
+                "source_result_digest": source_result_digest,
+            }
+        ),
+        model_binding=json.dumps(runtime.model_binding, separators=(",", ":")),
+    )
+
+
+def _extract_source_url(arguments: dict[str, Any], result_data: Any) -> str | None:
+    for candidate in (
+        arguments.get("url"),
+        result_data.get("url") if isinstance(result_data, dict) else None,
+        arguments.get("target"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def _build_for_each_success_delta(
+    *,
+    step_id: str,
+    attempt: int,
+    iteration: int,
+    capability_id: str,
+    descriptor: CapabilityDescriptor | None,
+    arguments: dict[str, Any],
+    result_data: Any,
+    operation_id: UUID | None,
+) -> WorkingMemoryDeltaV1:
+    source_url = _extract_source_url(arguments, result_data)
+    untrusted = bool(
+        descriptor is None
+        or descriptor.risk_tier.endswith("_external")
+        or source_url is not None
+    )
+    metadata: dict[str, Any] = {"capability_id": capability_id}
+    if operation_id is not None:
+        metadata["operation_id"] = str(operation_id)
+    if isinstance(result_data, dict):
+        for meta_key in ("status_code", "title", "truncated"):
+            if meta_key in result_data:
+                metadata[meta_key] = result_data[meta_key]
+        snippet = result_data.get("text_snippet")
+        if isinstance(snippet, str):
+            title = str(result_data.get("title") or "").strip()
+            parts = []
+            if title:
+                parts.append(f"Title: {title}")
+            if source_url:
+                parts.append(f"URL: {source_url}")
+            parts.append(snippet)
+            raw_content = "\n".join(parts)
+        else:
+            raw_content = json.dumps(
+                result_data, sort_keys=True, ensure_ascii=False, default=str
+            )
+    else:
+        raw_content = str(result_data or "")
+    finding = MemoryFindingV1(
+        id=f"{step_id}:{attempt}:{iteration}",
+        step_id=step_id,
+        iteration=iteration,
+        source_url=source_url,
+        untrusted=untrusted,
+        content=raw_content[:8192],
+        metadata=metadata,
+    )
+    examined = (source_url,) if source_url is not None else (f"{step_id}:{iteration}",)
+    return WorkingMemoryDeltaV1(findings=(finding,), examined_items=examined)
+
+
+def _extract_failure_detail(
+    published: Any,
+    operation: ToolOperation | None,
+    result_data: Any,
+) -> tuple[str, str]:
+    error_code = operation.error_code if operation is not None else None
+    summary = None
+    err = (
+        published.get("error")
+        if isinstance(published, dict)
+        else getattr(published, "error", None)
+    )
+    if isinstance(err, dict):
+        error_code = error_code or err.get("code")
+        summary = err.get("message")
+    elif err is not None:
+        error_code = error_code or getattr(err, "code", None)
+        summary = getattr(err, "message", None)
+    if isinstance(result_data, dict):
+        failure = result_data.get("failure")
+        if isinstance(failure, dict):
+            error_code = error_code or failure.get("code")
+            summary = summary or failure.get("message")
+        error_code = error_code or result_data.get("error_code")
+        summary = summary or result_data.get("message") or result_data.get("summary")
+    final_code = str(error_code or "execution_failed").strip()[:128] or "execution_failed"
+    final_summary = str(summary or final_code).strip()[:500] or final_code
+    return final_code, final_summary
 
 
 def build_nodes(
@@ -374,8 +766,8 @@ def build_nodes(
         if not raw_plan:
             raise ProviderError("configuration_error")
         try:
-            plan = TaskPlanV2.model_validate_json(json.dumps(raw_plan))
-        except ValidationError as invalid:
+            plan = parse_canonical_plan(raw_plan)
+        except (ValueError, TypeError) as invalid:
             raise ProviderError("invalid_request", cause=invalid) from invalid
         verified = list(cursor.get("verified") or ())
         session_factory = runtime.session_factory
@@ -401,12 +793,22 @@ def build_nodes(
                 or 0
             )
         repair_step_id = cursor.get("repair_step_id")
+        archived_ids = (
+            {
+                archived_id
+                for milestone in plan.milestones
+                for archived_id in milestone.archived_step_ids
+            }
+            if isinstance(plan, TaskPlanV3)
+            else set()
+        )
+        satisfied_ids = set(verified) | archived_ids
         for step in plan.steps:
             if step.id in verified:
                 continue
             if repair_step_id is not None and step.id != repair_step_id:
                 continue
-            if not set(step.dependencies) <= set(verified):
+            if not set(step.dependencies) <= satisfied_ids:
                 continue
             step_now = step
             break
@@ -455,30 +857,106 @@ def build_nodes(
                 "unsupported_capability",
                 safe_message="the capability this step pinned is not model-selectable.",
             )
-        definitions = {
-            tool.name: tool
-            for tool in task_tool_definitions(runtime.execution, enabled)
-        }
-        tool_definition = definitions.get(ref.id)
-        if tool_definition is None and not eligible_profiles(
-            runtime.execution.profile_catalog, MANAGED_PROFILE_IDS
-        ):
-            # shortcut: task_tool_definitions describes the task-python tool only
-            # with a ready profile enum; a run whose runtime was never offered a
-            # profile keeps its profile-free description. Upgrade once v6 always
-            # mounts a profile catalog.
-            tool_definition = ToolDefinition(
-                name=manifest.id,
-                description=definition.description,
-                parameters=manifest.input_schema,
-            )
-        if tool_definition is None:
-            raise ProviderError(
-                "unsupported_capability",
-                safe_message=(
-                    f"The capability this plan step needs is no longer authorized: {ref.id}."
-                ),
-            )
+        descriptor = definition.to_descriptor()
+        if step_now.execution_mode == "for_each" and step_now.for_each is not None:
+            spec = step_now.for_each
+            with session_factory() as db:
+                run = db.get(Run, runtime.run_id)
+                source_op, source_payload = _load_source_step_operation(
+                    db,
+                    task_id=context.task_id,
+                    source_step_id=spec.source_step_id,
+                )
+                source_op_id = str(source_op.id) if source_op is not None else None
+                source_result_digest = (
+                    source_op.result_digest if source_op is not None else None
+                )
+                try:
+                    raw_items = (
+                        _extract_jsonpath(source_payload, spec.items_path)
+                        if source_payload is not None
+                        else []
+                    )
+                except ValueError as invalid:
+                    raise ProviderError(
+                        "invalid_request",
+                        safe_message=f"Invalid for_each items_path: {invalid}",
+                        cause=invalid,
+                    ) from invalid
+                capped_items = raw_items[: spec.max_items]
+                remaining_budget = (
+                    _remaining_tool_calls_budget(db, task_id=context.task_id, run=run)
+                    if run is not None
+                    else spec.max_items
+                )
+                runtime_params = dict(getattr(step_now, "runtime_params", None) or {})
+                planned_items: list[dict[str, Any]] = []
+                uncommitted_count = 0
+                for idx, raw_item in enumerate(capped_items):
+                    item_args = _bind_for_each_item(
+                        spec.item_binding,
+                        runtime_params,
+                        raw_item,
+                        on_item_error=spec.on_item_error,
+                    )
+                    iter_key = _for_each_stage_key(
+                        runtime=runtime,
+                        plan=plan,
+                        step=step_now,
+                        attempt=attempt,
+                        iteration=idx,
+                        item_arguments=item_args,
+                        source_operation_id=source_op_id,
+                        source_result_digest=source_result_digest,
+                    )
+                    already_committed = load_committed_stage(db, iter_key) is not None
+                    if not already_committed:
+                        if uncommitted_count >= remaining_budget:
+                            break
+                        uncommitted_count += 1
+                    planned_items.append(
+                        {
+                            "iteration": idx,
+                            "logical_call_id": f"foreach:{step_now.id}:{attempt}:{idx}",
+                            "arguments": item_args,
+                        }
+                    )
+                db.commit()
+            if planned_items:
+                with session_factory() as db:
+                    for item_entry in planned_items:
+                        record_task_call(
+                            db,
+                            runtime.claim,
+                            binding=TaskCallBinding(
+                                schema_version=1,
+                                run_id=runtime.run_id,
+                                plan_revision=plan.revision,
+                                step_id=step_now.id,
+                                attempt=attempt,
+                                logical_call_id=item_entry["logical_call_id"],
+                                iteration=item_entry["iteration"],
+                            ),
+                            context=context,
+                        )
+                    db.commit()
+            return {
+                "task_cursor": {
+                    **cursor,
+                    "step_id": step_now.id,
+                    "step_capability": ref.id,
+                    "attempt": attempt,
+                    "execution_mode": "for_each",
+                    "for_each_items": planned_items,
+                    "for_each_item_count": len(planned_items),
+                    "source_operation_id": source_op_id,
+                    "source_result_digest": source_result_digest,
+                },
+                "cursor": {"stage": "dispatch", "run_id": str(runtime.run_id)},
+            }
+        tool_definition = _build_step_tool_definition(
+            manifest, definition, descriptor, runtime.execution
+        )
         with session_factory() as db:
             catalog = build_stage_catalog(
                 db,
@@ -531,6 +1009,7 @@ def build_nodes(
                         execution=runtime.execution,
                         excerpts=excerpts,
                         repair_diagnosis=repair_diagnosis,
+                        descriptor=descriptor,
                     ),
                 ),
             ),
@@ -723,7 +1202,27 @@ def build_nodes(
                     "cursor": {"stage": "not_ready", "run_id": str(runtime.run_id)},
                 }
             call = tool_calls[0]
-            arguments = call["arguments"]
+            raw_arguments = call["arguments"]
+            if not isinstance(raw_arguments, dict):
+                raise ProviderError(
+                    "invalid_request",
+                    safe_message="tool call arguments must be a JSON object.",
+                )
+            runtime_params = getattr(step_now, "runtime_params", None) or {}
+            arguments = (
+                {**raw_arguments, **runtime_params}
+                if runtime_params
+                else dict(raw_arguments)
+            )
+            if runtime_params:
+                try:
+                    definition.validate_arguments(arguments)
+                except (ValidationError, TypeError, ValueError) as invalid:
+                    raise ProviderError(
+                        "invalid_request",
+                        safe_message="tool call arguments failed validation against the capability schema.",
+                        cause=invalid,
+                    ) from invalid
             turn_ordinal = int(generated["model_turn_ordinal"])
             logical_call_id = f"model:{turn_ordinal}:call:0"
             provider_call_id = f"run:{runtime.run_id}:{logical_call_id}"
@@ -833,20 +1332,448 @@ def build_nodes(
             "cursor": {"stage": "dispatch", "run_id": str(runtime.run_id)},
         }
 
+    def _run_for_each_dispatch(
+        *,
+        runtime: SessionRuntime,
+        cursor: dict[str, Any],
+        plan: TaskPlanV2,
+        step: TaskStepV2,
+        ref,
+        session_factory,
+    ) -> dict:
+        step_id = step.id
+        capability_id = ref.id
+        spec = step.for_each
+        if spec is None:
+            raise ProviderError("configuration_error")
+        attempt = int(cursor.get("attempt") or 1)
+        for_each_items = list(cursor.get("for_each_items") or ())
+        source_op_id = cursor.get("source_operation_id")
+        source_result_digest = cursor.get("source_result_digest")
+        runtime_params = dict(getattr(step, "runtime_params", None) or {})
+        by_id = {item.id: item for item in runtime.execution.selected_artifacts}
+
+        with session_factory() as db:
+            context = current_task_context(db, run_id=runtime.run_id)
+            task = db.get(TaskRecord, plan.task_id)
+            if task is None:
+                raise ProviderError(
+                    "configuration_error",
+                    safe_message="this run's task is not in the ledger.",
+                )
+            verified_now = json.loads(task.verified_steps_json or "[]")
+            resolved = resolve_step_outputs(
+                db,
+                task=task,
+                task_id=plan.task_id,
+                plan=plan,
+                step=step,
+                skipped=set(json.loads(task.skipped_steps_json or "[]")),
+                verified={str(item) for item in verified_now},
+                pool={},
+            )
+            base_inputs: list[ArtifactRef] = []
+            for binding in step.input_bindings:
+                artifact_id = None
+                if binding.kind == "artifact" and binding.ref is not None:
+                    artifact_id = binding.ref
+                elif binding.kind == "step_output" and binding.selector is not None:
+                    artifact_id = resolved["selectors"].get(
+                        (binding.selector.step_id, binding.selector.alias)
+                    )
+                if artifact_id is None:
+                    continue
+                artifact = by_id.get(artifact_id) or db.get(Artifact, artifact_id)
+                if artifact is None:
+                    continue
+                reference = ArtifactRef(
+                    id=artifact.id,
+                    sha256=artifact.sha256,
+                    size_bytes=artifact.size_bytes,
+                    media_type=artifact.media_type,
+                )
+                bind_task_input(
+                    db,
+                    claim=runtime.claim,
+                    task_id=plan.task_id,
+                    plan_revision=plan.revision,
+                    step_id=step_id,
+                    artifact=reference,
+                    purpose="data",
+                )
+                base_inputs.append(reference)
+            try:
+                definition = get_tool_definition_by_id(capability_id)
+                descriptor = definition.to_descriptor()
+            except LookupError:
+                definition = None
+                descriptor = None
+            db.commit()
+
+        dispatch_call = getattr(runtime.clients, "dispatch", None)
+        if dispatch_call is None and for_each_items:
+            raise ProviderError("configuration_error")
+
+        with session_factory() as db:
+            try:
+                open_active_interval(
+                    db,
+                    claim=runtime.claim,
+                    task_id=plan.task_id,
+                    now=datetime.now(UTC),
+                )
+            except ValueError as blocked:
+                db.rollback()
+                raise _allowance_refusal(blocked) from blocked
+            db.commit()
+
+        active_iter_charge_step_id: str | None = None
+        active_provider_started = False
+
+        def _cleanup_active_iteration() -> None:
+            if active_iter_charge_step_id is not None:
+                try:
+                    with session_factory() as db:
+                        if active_provider_started:
+                            settle_dispatch_reservations(
+                                db,
+                                claim=runtime.claim,
+                                task_id=plan.task_id,
+                                step_id=active_iter_charge_step_id,
+                                attempt_ordinal=attempt,
+                            )
+                        else:
+                            release_dispatch_reservations(
+                                db,
+                                claim=runtime.claim,
+                                task_id=plan.task_id,
+                                step_id=active_iter_charge_step_id,
+                                attempt_ordinal=attempt,
+                            )
+                        db.commit()
+                except (HTTPException, ValueError):
+                    pass
+            try:
+                _close_attempt_interval(session_factory, runtime.claim, plan.task_id)
+            except (HTTPException, ValueError):
+                pass
+
+        last_succeeded_op_id: UUID | None = None
+        last_op_id: UUID | None = None
+        try:
+            for item_entry in for_each_items:
+                iteration = int(item_entry["iteration"])
+                logical_call_id = str(item_entry["logical_call_id"])
+                raw_item_args = dict(item_entry.get("arguments") or {})
+                item_arguments = (
+                    {**runtime_params, **raw_item_args}
+                    if runtime_params
+                    else raw_item_args
+                )
+                iter_key = _for_each_stage_key(
+                    runtime=runtime,
+                    plan=plan,
+                    step=step,
+                    attempt=attempt,
+                    iteration=iteration,
+                    item_arguments=item_arguments,
+                    source_operation_id=source_op_id,
+                    source_result_digest=source_result_digest,
+                )
+                with session_factory() as db:
+                    committed = load_committed_stage(db, iter_key)
+                if committed is not None:
+                    delta_raw = committed.payload.get("delta")
+                    if delta_raw is not None:
+                        delta = (
+                            delta_raw
+                            if isinstance(delta_raw, WorkingMemoryDeltaV1)
+                            else WorkingMemoryDeltaV1.model_validate_json(
+                                json.dumps(delta_raw)
+                            )
+                        )
+                        with session_factory() as db:
+                            task_row = db.get(TaskRecord, plan.task_id)
+                            if task_row is not None:
+                                memory = fold_working_memory(
+                                    read_working_memory(task_row), delta
+                                )
+                                write_working_memory(task_row, memory)
+                                db.commit()
+                    op_id_val = committed.references.get(
+                        "operation_id"
+                    ) or committed.payload.get("operation_id")
+                    if op_id_val:
+                        op_uuid = UUID(str(op_id_val))
+                        last_op_id = op_uuid
+                        if committed.payload.get("status") == "succeeded":
+                            last_succeeded_op_id = op_uuid
+                    continue
+
+                item_inputs = list(base_inputs)
+                already_bound = {item.id for item in item_inputs}
+                call_selected = tuple(
+                    item
+                    for item in _selected_task_input_ids(
+                        item_arguments, entry=definition
+                    )
+                    if item not in already_bound
+                )
+                if call_selected:
+                    with session_factory() as db:
+                        for bound in _bind_workspace_inputs_for_step(
+                            db,
+                            claim=runtime.claim,
+                            task_id=plan.task_id,
+                            plan_revision=plan.revision,
+                            step_id=step_id,
+                            capability_id=capability_id,
+                            selected_artifact_ids=call_selected,
+                            requires_prior_read=(
+                                descriptor.io_traits.requires_prior_read
+                                if descriptor is not None
+                                else None
+                            ),
+                        ):
+                            if bound.artifact is not None and bound.artifact.id not in {
+                                r.id for r in item_inputs
+                            }:
+                                item_inputs.append(bound.artifact)
+                        db.commit()
+
+                iter_charge_step_id = f"{step_id}:iter:{iteration}"
+                with session_factory() as db:
+                    try:
+                        charge_dispatch_reservation(
+                            db,
+                            claim=runtime.claim,
+                            task_id=plan.task_id,
+                            step_id=iter_charge_step_id,
+                            attempt_ordinal=attempt,
+                            phase="tool_call",
+                            charge=WorkCharge(tool_calls=1),
+                        )
+                    except ValueError as blocked:
+                        db.rollback()
+                        raise _allowance_refusal(blocked) from blocked
+                    db.commit()
+
+                active_iter_charge_step_id = iter_charge_step_id
+                active_provider_started = False
+                op_uuid: UUID | None = None
+                op_status = "failed"
+                result_data: Any = None
+                error_code = "execution_failed"
+                error_summary = ""
+                published: Any = None
+
+                try:
+                    if definition is not None:
+                        definition.validate_arguments(item_arguments)
+                    active_provider_started = True
+                    published = dispatch_call(
+                        logical_call_id=logical_call_id,
+                        ref=ref,
+                        arguments=item_arguments,
+                        inputs=tuple(item_inputs),
+                        task_step_context={
+                            "task_id": str(plan.task_id),
+                            "plan_revision": plan.revision,
+                            "step_id": step_id,
+                            "iteration": iteration,
+                        },
+                    )
+                    raw_op_id = (
+                        published.get("operation_id")
+                        if isinstance(published, dict)
+                        else getattr(published, "operation_id", None)
+                    )
+                    if not raw_op_id:
+                        raise ProviderError("execution_interrupted")
+                    op_uuid = UUID(str(raw_op_id))
+                    with session_factory() as db:
+                        operation = db.get(ToolOperation, op_uuid)
+                        if operation is not None:
+                            op_status = operation.status
+                            if operation.result_json:
+                                try:
+                                    result_data = json.loads(operation.result_json)
+                                except (ValueError, TypeError):
+                                    result_data = operation.result_json
+                        else:
+                            op_status = str(
+                                published.get("status")
+                                if isinstance(published, dict)
+                                else getattr(published, "status", "succeeded")
+                            )
+                            result_data = (
+                                published.get("result")
+                                if isinstance(published, dict)
+                                else getattr(published, "result", None)
+                            )
+                        if op_status != "succeeded":
+                            error_code, error_summary = _extract_failure_detail(
+                                published, operation, result_data
+                            )
+                except HTTPException as refused:
+                    projected = _project_gateway_refusal(refused)
+                    if projected.code in ("lease_lost", "cancelled"):
+                        raise projected from None
+                    error_code = projected.code
+                    error_summary = projected.safe_message or str(refused)
+                except ProviderError as err:
+                    if err.code in ("lease_lost", "cancelled"):
+                        raise
+                    error_code = err.code
+                    error_summary = err.safe_message or str(err)
+                except (ValidationError, TypeError, ValueError) as exc:
+                    error_code = "invalid_request"
+                    error_summary = str(exc)
+                except Exception as exc:  # noqa: BLE001 - captured as per-item failure when skip
+                    error_code = "provider_unavailable"
+                    error_summary = str(exc) or type(exc).__name__
+
+                with session_factory() as db:
+                    settle_dispatch_reservations(
+                        db,
+                        claim=runtime.claim,
+                        task_id=plan.task_id,
+                        step_id=iter_charge_step_id,
+                        attempt_ordinal=attempt,
+                    )
+                    db.commit()
+                active_iter_charge_step_id = None
+                active_provider_started = False
+
+                if op_status == "succeeded":
+                    delta = _build_for_each_success_delta(
+                        step_id=step_id,
+                        attempt=attempt,
+                        iteration=iteration,
+                        capability_id=capability_id,
+                        descriptor=descriptor,
+                        arguments=item_arguments,
+                        result_data=result_data,
+                        operation_id=op_uuid,
+                    )
+                    if op_uuid is not None:
+                        last_op_id = op_uuid
+                        last_succeeded_op_id = op_uuid
+                else:
+                    target_url = _extract_source_url(item_arguments, result_data)
+                    delta = WorkingMemoryDeltaV1(
+                        errors=(
+                            MemoryErrorV1(
+                                step_id=step_id,
+                                iteration=iteration,
+                                target=target_url,
+                                error_code=error_code[:128],
+                                summary=(error_summary or error_code)[:500],
+                            ),
+                        ),
+                        examined_items=(target_url,) if target_url is not None else (),
+                    )
+                    if op_uuid is not None:
+                        last_op_id = op_uuid
+
+                if op_status != "succeeded" and spec.on_item_error == "fail":
+                    with session_factory() as db:
+                        task_row = db.get(TaskRecord, plan.task_id)
+                        if task_row is not None:
+                            memory = fold_working_memory(
+                                read_working_memory(task_row), delta
+                            )
+                            write_working_memory(task_row, memory)
+                            db.commit()
+                    if op_uuid is not None:
+                        with session_factory() as db:
+                            record_attempt_result(
+                                db,
+                                runtime.claim,
+                                step_id=step_id,
+                                attempt=attempt,
+                                operation_id=op_uuid,
+                                context=context,
+                            )
+                            db.commit()
+                    if op_uuid is not None:
+                        return {
+                            "task_cursor": {
+                                **cursor,
+                                "operation_id": str(op_uuid),
+                                "for_each_outcome": "failed",
+                            },
+                            "cursor": {"stage": "verify", "run_id": str(runtime.run_id)},
+                        }
+                    raise ProviderError(
+                        error_code or "execution_interrupted",
+                        safe_message=error_summary or "for_each item failed.",
+                    )
+
+                with session_factory() as db:
+                    task_row = db.get(TaskRecord, plan.task_id)
+                    if task_row is None:
+                        raise ProviderError("configuration_error")
+                    memory = fold_working_memory(read_working_memory(task_row), delta)
+                    write_working_memory(task_row, memory)
+                    commit_stage_result(
+                        db,
+                        key=iter_key,
+                        result=StageResult(
+                            payload={
+                                "delta": delta.model_dump(mode="json"),
+                                "status": op_status,
+                                "operation_id": (
+                                    str(op_uuid) if op_uuid is not None else None
+                                ),
+                            },
+                            references=(
+                                {"operation_id": str(op_uuid)}
+                                if op_uuid is not None
+                                else {}
+                            ),
+                        ),
+                    )
+                    db.commit()
+
+            chosen_op_id = last_succeeded_op_id or last_op_id
+            if chosen_op_id is not None:
+                with session_factory() as db:
+                    record_attempt_result(
+                        db,
+                        runtime.claim,
+                        step_id=step_id,
+                        attempt=attempt,
+                        operation_id=chosen_op_id,
+                        context=context,
+                    )
+                    db.commit()
+            return {
+                "task_cursor": {
+                    **cursor,
+                    "operation_id": str(chosen_op_id) if chosen_op_id is not None else None,
+                    "for_each_outcome": "completed",
+                    "for_each_item_count": len(for_each_items),
+                },
+                "cursor": {"stage": "verify", "run_id": str(runtime.run_id)},
+            }
+        finally:
+            _cleanup_active_iteration()
+
     def dispatch(state: dict) -> dict:
         runtime = runtime_factory()
         cursor = dict(state.get("task_cursor") or {})
         step_id = cursor.get("step_id")
         capability_id = cursor.get("step_capability")
         logical_call_id = cursor.get("logical_call_id")
-        if not step_id or not capability_id or not logical_call_id:
+        if not step_id or not capability_id:
             raise ProviderError(
                 "configuration_error",
                 safe_message="the dispatched step is not readable.",
             )
         try:
-            plan = TaskPlanV2.model_validate_json(json.dumps(state.get("plan") or {}))
-        except ValidationError as invalid:
+            plan = parse_canonical_plan(state.get("plan") or {})
+        except (ValueError, TypeError) as invalid:
             raise ProviderError("invalid_request", cause=invalid) from invalid
         step = next((item for item in plan.steps if item.id == step_id), None)
         if step is None:
@@ -863,6 +1790,20 @@ def build_nodes(
         session_factory = runtime.session_factory
         if session_factory is None:
             raise ProviderError("configuration_error")
+        if step.execution_mode == "for_each" and step.for_each is not None:
+            return _run_for_each_dispatch(
+                runtime=runtime,
+                cursor=cursor,
+                plan=plan,
+                step=step,
+                ref=ref,
+                session_factory=session_factory,
+            )
+        if not logical_call_id:
+            raise ProviderError(
+                "configuration_error",
+                safe_message="the dispatched step is not readable.",
+            )
         by_id = {item.id: item for item in runtime.execution.selected_artifacts}
         # The step's declared inputs materialize as durable authority before
         # the gateway admits the call: an admitted upload binds directly, and
@@ -936,12 +1877,28 @@ def build_nodes(
             # from its declared inputs are not re-selected - they carry their
             # own admission authority, and demanding a workspace-read origin for
             # an admitted upload would refuse the step that legitimately names it.
+            try:
+                definition = get_tool_definition_by_id(capability_id)
+                descriptor = definition.to_descriptor()
+            except LookupError:
+                definition = None
+                descriptor = None
+            raw_arguments = json.loads(cursor.get("arguments_json") or "{}")
+            if not isinstance(raw_arguments, dict):
+                raise ProviderError(
+                    "invalid_request",
+                    safe_message="tool call arguments must be a JSON object.",
+                )
+            runtime_params = getattr(step, "runtime_params", None) or {}
+            call_arguments = (
+                {**raw_arguments, **runtime_params}
+                if runtime_params
+                else raw_arguments
+            )
             already_bound = {item.id for item in inputs}
             call_selected = tuple(
                 item
-                for item in _selected_task_input_ids(
-                    json.loads(cursor.get("arguments_json") or "{}")
-                )
+                for item in _selected_task_input_ids(call_arguments, entry=definition)
                 if item not in already_bound
             )
             for bound in _bind_workspace_inputs_for_step(
@@ -952,6 +1909,11 @@ def build_nodes(
                 step_id=step_id,
                 capability_id=capability_id,
                 selected_artifact_ids=call_selected,
+                requires_prior_read=(
+                    descriptor.io_traits.requires_prior_read
+                    if descriptor is not None
+                    else None
+                ),
             ):
                 if bound.artifact is not None and bound.artifact.id not in {
                     ref.id for ref in inputs
@@ -1040,7 +2002,7 @@ def build_nodes(
             published = dispatch_call(
                 logical_call_id=logical_call_id,
                 ref=ref,
-                arguments=json.loads(cursor.get("arguments_json") or "{}"),
+                arguments=call_arguments,
                 inputs=tuple(inputs),
                 task_step_context={
                     "task_id": str(plan.task_id),
@@ -1216,6 +2178,25 @@ def build_nodes(
             )
         session_factory = runtime.session_factory
         verified = list(cursor.get("verified") or ())
+        plan = parse_canonical_plan(state.get("plan") or {})
+        step = next((item for item in plan.steps if item.id == step_id), None)
+        is_for_each_completed = (
+            step is not None
+            and step.execution_mode == "for_each"
+            and step.for_each is not None
+            and cursor.get("for_each_outcome") == "completed"
+            and not step.completion_criteria
+            and (
+                step.for_each.on_item_error == "skip"
+                or cursor.get("for_each_item_count", 0) == 0
+            )
+        )
+        descriptor = None
+        if step is not None and step.capability is not None:
+            try:
+                descriptor = get_tool_definition_by_id(step.capability.id).to_descriptor()
+            except LookupError:
+                descriptor = None
         with session_factory() as db:
             report = verify_step_v6(
                 db,
@@ -1223,6 +2204,34 @@ def build_nodes(
                 task_id=UUID(str(state["task_id"])),
                 step_id=step_id,
             )
+            if (
+                report.status != "passed"
+                and is_for_each_completed
+                and (
+                    descriptor is None
+                    or descriptor.verification_mode == "execution_outcome"
+                )
+            ):
+                explanation = (
+                    f"Step {step_id} bounded for_each completed under "
+                    "execution_outcome verification."
+                )
+                report = VerificationReportV2(
+                    task_id=UUID(str(state["task_id"])),
+                    step_id=step_id,
+                    plan_revision=plan.revision,
+                    status="passed",
+                    outcomes=(
+                        CriterionOutcomeV2(
+                            criterion_id="execution_outcome",
+                            status="passed",
+                            explanation=explanation,
+                            evidence_refs=(),
+                        ),
+                    ),
+                    evidence_refs=(),
+                    explanation=explanation,
+                )
             if report.status == "passed":
                 record_v6_step_verification(
                     db,
@@ -1257,7 +2266,7 @@ def build_nodes(
 
     def finish_task(state: dict) -> dict:
         runtime_factory()
-        plan = TaskPlanV2.model_validate_json(json.dumps(state.get("plan") or {}))
+        plan = parse_canonical_plan(state.get("plan") or {})
         verified = list((state.get("task_cursor") or {}).get("verified") or ())
         steps = ", ".join(step.id for step in plan.steps)
         verified_text = ", ".join(verified)

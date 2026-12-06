@@ -447,7 +447,10 @@ class TaskCallBinding(FrozenModel):
     plan_revision: int = Field(ge=1)
     step_id: str = Field(pattern=STEP_ID_PATTERN)
     attempt: int = Field(ge=1)
-    logical_call_id: str = Field(pattern=r"^model:[0-9]+:call:[0-9]+$")
+    logical_call_id: str = Field(
+        pattern=r"^(?:model:[0-9]+:call:[0-9]+|foreach:[a-z][a-z0-9_-]{0,63}:[0-9]+:[0-9]+)$"
+    )
+    iteration: int | None = Field(default=None, ge=0)
 
 
 def task_call_bindings_from_json(call_bindings_json: str) -> tuple[TaskCallBinding, ...]:

@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from ...config import settings
 from ..queue import Claim
 from .models import TaskPlanRecord, TaskRecord, TaskRepairCycle, TaskRunBinding
-from .v6_contracts import TaskPlanV2, VerificationReportV2
+from .v6_contracts import TaskPlanV3, VerificationReportV2, parse_canonical_plan
 
 
 class TaskCycleError(ValueError):
@@ -103,7 +103,7 @@ def record_v6_step_verification(
     )
     if plan_row is None or plan_row.status != "validated":
         raise ValueError("the task has no current validated plan to complete against")
-    plan = TaskPlanV2.model_validate_json(plan_row.plan_json)
+    plan = parse_canonical_plan(plan_row.plan_json)
     if (
         plan.revision != plan_row.revision
         or plan_row.digest
@@ -114,7 +114,14 @@ def record_v6_step_verification(
     verified = dict.fromkeys(
         (*_decoded_ids(task.verified_steps_json), *verified_step_ids)
     )
-    unknown = set(verified) - {step.id for step in plan.steps}
+    allowed_step_ids = {step.id for step in plan.steps}
+    if isinstance(plan, TaskPlanV3):
+        allowed_step_ids |= {
+            archived_id
+            for milestone in plan.milestones
+            for archived_id in milestone.archived_step_ids
+        }
+    unknown = set(verified) - allowed_step_ids
     if unknown:
         raise ValueError("verified steps must belong to the current plan")
     task.verified_steps_json = json.dumps(list(verified))
