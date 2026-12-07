@@ -47,10 +47,19 @@ _PG_PLAN_JSON = json.dumps(
             "goal": "Compute the mean wage and write result.json under key avg_wage",
             "summary": "Run one python step over wages.csv and write result.json.",
             "constraints": [],
+            "milestones": [
+                {
+                    "id": "m1",
+                    "title": "Compute mean wage",
+                    "phase": "act",
+                    "status": "active",
+                }
+            ],
             "steps": [
                 {
                     "id": "compute",
                     "title": "Compute mean wage",
+                    "milestone_id": "m1",
                     "capability": "python_execute",
                     "input_names": ["wages.csv"],
                     "output_aliases": ["result.json"],
