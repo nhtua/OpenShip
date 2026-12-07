@@ -50,10 +50,14 @@ _DRAFT_PLAN_JSON = json.dumps(
             "goal": "Compute the mean wage and write chart.json under key avg_wage",
             "summary": "Run one python step over wages.csv and write chart.json.",
             "constraints": [],
+            "milestones": [
+                {"id": "m1", "title": "Compute and chart", "phase": "act", "status": "active"}
+            ],
             "steps": [
                 {
                     "id": "chart",
                     "title": "Draw the wage chart",
+                    "milestone_id": "m1",
                     "capability": "python_execute",
                     "input_names": ["wages.csv"],
                     "output_aliases": ["chart-data.csv", "chart.json"],

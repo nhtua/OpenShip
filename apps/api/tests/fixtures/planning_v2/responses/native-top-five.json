@@ -7,7 +7,7 @@
     },
     "answer": {
       "parts": [
-        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step — The turn asks for a chart drawn over the supplied wage observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step \u2014 The turn asks for a chart drawn over the supplied wage observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
       ],
       "finish_reason": "stop",
       "usage": [
@@ -25,7 +25,7 @@
     },
     "answer": {
       "parts": [
-        "{\"plan\": {\"goal\": \"Compute the mean wage and write chart.json under key mean\", \"summary\": \"One python step draws the wage chart: it restates the admitted CSV as the chart data and writes the chart document with its mean.\", \"constraints\": [], \"steps\": [{\"id\": \"chart\", \"title\": \"Draw the wage chart\", \"capability\": \"python_execute\", \"input_names\": [\"wages.csv\"], \"output_aliases\": [\"chart-data.csv\", \"chart.json\"], \"reviewed_checks\": [{\"criterion_id\": \"mean-wage\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"wages.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"mean\", \"json_path\": [\"mean\"], \"output_alias\": \"chart.json\"}]}]}}"
+        "{\"plan\": {\"goal\": \"Compute the mean wage and write chart.json under key mean\", \"summary\": \"One python step draws the wage chart: it restates the admitted CSV as the chart data and writes the chart document with its mean.\", \"constraints\": [], \"steps\": [{\"id\": \"chart\", \"title\": \"Draw the wage chart\", \"capability\": \"python_execute\", \"input_names\": [\"wages.csv\"], \"output_aliases\": [\"chart-data.csv\", \"chart.json\"], \"reviewed_checks\": [{\"criterion_id\": \"mean-wage\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"wages.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"mean\", \"json_path\": [\"mean\"], \"output_alias\": \"chart.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
       ],
       "finish_reason": "stop",
       "usage": [
@@ -84,7 +84,7 @@
     },
     "answer": {
       "parts": [
-        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step — The turn asks for a ranking computed over the admitted chart data.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step \u2014 The turn asks for a ranking computed over the admitted chart data.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
       ],
       "finish_reason": "stop",
       "usage": [
@@ -102,7 +102,7 @@
     },
     "answer": {
       "parts": [
-        "{\"plan\": {\"goal\": \"List the five cities with the highest wage, most first, into top-five.json under key highest\", \"summary\": \"One python step ranks the admitted chart data by wage, most first, and writes the top five with the highest wage it saw.\", \"constraints\": [], \"steps\": [{\"id\": \"rank\", \"title\": \"Rank the top five wages\", \"capability\": \"python_execute\", \"input_names\": [\"chart-data.csv\"], \"output_aliases\": [\"top-five.json\"], \"reviewed_checks\": [{\"criterion_id\": \"top-five-shape\", \"kind\": \"json_shape\", \"required\": true, \"output_alias\": \"top-five.json\", \"required_keys\": [\"highest\", \"cities\"]}]}]}}"
+        "{\"plan\": {\"goal\": \"List the five cities with the highest wage, most first, into top-five.json under key highest\", \"summary\": \"One python step ranks the admitted chart data by wage, most first, and writes the top five with the highest wage it saw.\", \"constraints\": [], \"steps\": [{\"id\": \"rank\", \"title\": \"Rank the top five wages\", \"capability\": \"python_execute\", \"input_names\": [\"chart-data.csv\"], \"output_aliases\": [\"top-five.json\"], \"reviewed_checks\": [{\"criterion_id\": \"top-five-shape\", \"kind\": \"json_shape\", \"required\": true, \"output_alias\": \"top-five.json\", \"required_keys\": [\"highest\", \"cities\"]}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
       ],
       "finish_reason": "stop",
       "usage": [

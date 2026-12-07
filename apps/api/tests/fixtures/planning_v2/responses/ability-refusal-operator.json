@@ -8,7 +8,7 @@
   },
   "answer": {
    "parts": [
-    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step — The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step \u2014 The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -27,7 +27,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"Analyze the wages file in the sandbox\", \"summary\": \"The draft names an operator-only capability.\", \"constraints\": [], \"steps\": [{\"id\": \"analysis\", \"title\": \"Analyze in the sandbox\", \"capability\": \"sandbox_analysis\"}]}}"
+    "{\"plan\": {\"goal\": \"Analyze the wages file in the sandbox\", \"summary\": \"The draft names an operator-only capability.\", \"constraints\": [], \"steps\": [{\"id\": \"analysis\", \"title\": \"Analyze in the sandbox\", \"capability\": \"sandbox_analysis\", \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -47,7 +47,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"Analyze the wages file in the sandbox\", \"summary\": \"The corrected draft still names an operator-only capability.\", \"constraints\": [], \"steps\": [{\"id\": \"analysis\", \"title\": \"Analyze in the sandbox\", \"capability\": \"sandbox_analysis\"}]}}"
+    "{\"plan\": {\"goal\": \"Analyze the wages file in the sandbox\", \"summary\": \"The corrected draft still names an operator-only capability.\", \"constraints\": [], \"steps\": [{\"id\": \"analysis\", \"title\": \"Analyze in the sandbox\", \"capability\": \"sandbox_analysis\", \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
    ],
    "finish_reason": "stop",
    "usage": [

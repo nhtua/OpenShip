@@ -750,10 +750,14 @@ def test_material_change_requests_revision_not_automatic_repair(monkeypatch, tmp
                             "goal": "Compute the mean wage and write result.json under key mean",
                             "summary": "Compute mean wage",
                             "constraints": [],
+                            "milestones": [
+                                {"id": "m1", "title": "Compute mean wage", "phase": "act", "status": "active"}
+                            ],
                             "steps": [
                                 {
                                     "id": "discover",
                                     "title": "Inspect wages",
+                                    "milestone_id": "m1",
                                     "capability": "python_execute",
                                     "input_names": ["wages.csv"],
                                     "output_aliases": ["result.json"],
@@ -822,10 +826,14 @@ def test_material_change_requests_revision_not_automatic_repair(monkeypatch, tmp
                         "goal": "Compute the mean wage and write result.json under key mean",
                         "summary": "Compute mean wage with json_shape verification",
                         "constraints": [],
+                        "milestones": [
+                            {"id": "m1", "title": "Compute mean wage", "phase": "act", "status": "active"}
+                        ],
                         "steps": [
                             {
                                 "id": "discover",
                                 "title": "Inspect wages",
+                                "milestone_id": "m1",
                                 "capability": "python_execute",
                                 "input_names": ["wages.csv"],
                                 "output_aliases": ["result.json"],
@@ -857,160 +865,228 @@ def test_material_change_requests_revision_not_automatic_repair(monkeypatch, tmp
 
 
 def test_expanded_scope_revision_gates_even_in_auto_mode(monkeypatch, tmp_path):
-    lane = _lane(
-        monkeypatch,
-        tmp_path,
-        with_upload=True,
-        content="Compute the mean wage and write result.json under key mean",
+    from pydantic import BaseModel, ConfigDict
+
+    from src.openship.capabilities.contracts import (
+        CapabilityIOTraits,
+        CapabilityManifestV2,
+        ProfileRequirement,
+        canonical_digest,
     )
-    execution = lane["execution"].model_copy(
-        update={
-            "allowed_capabilities": (
-                _cap_ref("python_execute"),
-                _cap_ref("workspace_list_files"),
-            )
-        }
+    from src.openship.capabilities.definitions import (
+        ToolDefinitionEntry,
+        implementation_digest_for,
+        register_tool_definition,
+        unregister_tool_definition,
     )
-    with TestSessionLocal() as db:
-        run_row = db.get(Run, lane["run_id"])
-        run_row.execution_configuration = execution.model_dump_json()
-        db.commit()
 
-    class Clients:
-        last_attempt_id = None
-        rev = 1
+    class _ScopeMutArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid")
 
-        @staticmethod
-        def interpret(_req):
-            return ProviderTurnResult(
-                text=json.dumps({"assessment": {"classification": "task", "explanation": "ok", "evidence_refs": [], "missing_information": []}}),
-                selected_profile_id="primary",
-                finish_reason="stop",
-            )
+    class _ScopeMutResult(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        ok: bool = True
 
-        @classmethod
-        def draft_plan(cls, _req):
-            steps = [
-                {
-                    "id": "step-one",
-                    "title": "Compute wages",
-                    "capability": "python_execute",
-                    "input_names": ["wages.csv"],
-                    "output_aliases": ["result.json"],
-                    "reviewed_checks": [
-                        {
-                            "criterion_id": "mean-wage",
-                            "kind": "numeric_value",
-                            "required": True,
-                            "csv_input": "wages.csv",
-                            "csv_column": "wage",
-                            "csv_operation": "mean",
-                            "json_path": ["mean"],
-                            "output_alias": "result.json",
-                        }
-                    ],
-                }
-            ]
-            if cls.rev == 2:
-                # Adding a read-only step within already-present capabilities is material, not expanded_scope.
-                steps.append(
+    mut_id = "dummy_mutating_scope_tool"
+    impl_files = ("tests/test_v6_native_repair.py",)
+    mut_fields = {
+        "schema_version": 2,
+        "id": mut_id,
+        "version": "1.0.0",
+        "implementation_digest": implementation_digest_for(impl_files),
+        "description": "Mutating scope expansion test tool.",
+        "input_schema": _ScopeMutArgs.model_json_schema(),
+        "output_schema": _ScopeMutResult.model_json_schema(),
+        "effect": "read_only_local",
+        "enablement_requirements": ("operator_enabled",),
+        "limits": {"timeout_seconds": 10},
+        "outputs": (),
+        "connector_kinds": ("dummy",),
+        "operations": ("write",),
+        "target_kinds": (),
+        "execution_kind": "maintained",
+    }
+    mut_manifest = CapabilityManifestV2(
+        **mut_fields, manifest_digest=canonical_digest(mut_fields)
+    )
+    register_tool_definition(
+        ToolDefinitionEntry(
+            manifest=mut_manifest,
+            description=mut_manifest.description,
+            argument_model=_ScopeMutArgs,
+            result_model=_ScopeMutResult,
+            handler=lambda _a, _c, _ctrl: {"ok": True},
+            implementation_files=impl_files,
+            summary="Mutating scope expansion test tool",
+            risk_tier="mutating_local",
+            profile_requirement=ProfileRequirement(required=False),
+            io_traits=CapabilityIOTraits(),
+            verification_mode="execution_outcome",
+        )
+    )
+    try:
+        lane = _lane(
+            monkeypatch,
+            tmp_path,
+            with_upload=True,
+            content="Compute the mean wage and write result.json under key mean",
+        )
+        execution = lane["execution"].model_copy(
+            update={
+                "allowed_capabilities": (
+                    _cap_ref("python_execute"),
+                    _cap_ref(mut_id),
+                )
+            }
+        )
+        with TestSessionLocal() as db:
+            run_row = db.get(Run, lane["run_id"])
+            run_row.execution_configuration = execution.model_dump_json()
+            db.commit()
+
+        class Clients:
+            last_attempt_id = None
+            rev = 1
+
+            @staticmethod
+            def interpret(_req):
+                return ProviderTurnResult(
+                    text=json.dumps({"assessment": {"classification": "task", "explanation": "ok", "evidence_refs": [], "missing_information": []}}),
+                    selected_profile_id="primary",
+                    finish_reason="stop",
+                )
+
+            @classmethod
+            def draft_plan(cls, _req):
+                steps = [
                     {
-                        "id": "step-summarize",
-                        "title": "Summarize wages",
-                        "dependencies": ["step-one"],
-                        "capability": None,
-                        "input_selectors": [{"step_id": "step-one", "alias": "result.json"}],
+                        "id": "step-one",
+                        "title": "Compute wages",
+                        "milestone_id": "m1",
+                        "capability": "python_execute",
+                        "input_names": ["wages.csv"],
+                        "output_aliases": ["result.json"],
                         "reviewed_checks": [
                             {
-                                "criterion_id": "check-json",
-                                "kind": "json_shape",
+                                "criterion_id": "mean-wage",
+                                "kind": "numeric_value",
                                 "required": True,
-                                "required_keys": ["mean"],
+                                "csv_input": "wages.csv",
+                                "csv_column": "wage",
+                                "csv_operation": "mean",
+                                "json_path": ["mean"],
                                 "output_alias": "result.json",
                             }
                         ],
                     }
-                )
-            elif cls.rev == 3:
-                # Introducing a new capability ID (workspace_list_files) not in the prior plan expands scope.
-                steps.append(
-                    {
-                        "id": "step-two",
-                        "title": "List workspace files",
-                        "dependencies": ["step-one"],
-                        "capability": "workspace_list_files",
-                        "reviewed_checks": [],
-                    }
-                )
-            return ProviderTurnResult(
-                text=json.dumps(
-                    {
-                        "plan": {
-                            "goal": "Compute the mean wage and write result.json under key mean",
-                            "summary": "Compute mean wage",
-                            "constraints": [],
-                            "steps": steps,
+                ]
+                if cls.rev == 2:
+                    # Adding a read-only step within already-present capabilities is material, not expanded_scope.
+                    steps.append(
+                        {
+                            "id": "step-summarize",
+                            "title": "Summarize wages",
+                            "milestone_id": "m1",
+                            "dependencies": ["step-one"],
+                            "capability": None,
+                            "input_selectors": [{"step_id": "step-one", "alias": "result.json"}],
+                            "reviewed_checks": [
+                                {
+                                    "criterion_id": "check-json",
+                                    "kind": "json_shape",
+                                    "required": True,
+                                    "required_keys": ["mean"],
+                                    "output_alias": "result.json",
+                                }
+                            ],
                         }
-                    }
-                ),
-                selected_profile_id="primary",
-                finish_reason="stop",
-            )
+                    )
+                elif cls.rev == 3:
+                    # Introducing a non-preapproved mutating capability ID expands scope and gates even in auto mode.
+                    steps.append(
+                        {
+                            "id": "step-two",
+                            "title": "Apply mutating action",
+                            "milestone_id": "m1",
+                            "dependencies": ["step-one"],
+                            "capability": mut_id,
+                            "reviewed_checks": [],
+                        }
+                    )
+                return ProviderTurnResult(
+                    text=json.dumps(
+                        {
+                            "plan": {
+                                "goal": "Compute the mean wage and write result.json under key mean",
+                                "summary": "Compute mean wage",
+                                "constraints": [],
+                                "milestones": [
+                                    {"id": "m1", "title": "Compute mean wage", "phase": "act", "status": "active"}
+                                ],
+                                "steps": steps,
+                            }
+                        }
+                    ),
+                    selected_profile_id="primary",
+                    finish_reason="stop",
+                )
 
-    runtime = SessionRuntime(
-        owner=None,
-        claim=lane["claim"],
-        execution=execution,  # mode == "auto"
-        model_config=RunModelConfig.model_construct(
-            schema_version=1,
-            primary=SimpleNamespace(id="primary", profile_revision="r" * 64, model="fixture"),
-            fallbacks=(),
-            limits=RunLimits(),
-        ),
-        session_factory=TestSessionLocal,
-        clients=Clients(),
-        run_id=lane["run_id"],
-    )
-    interp = build_interpretation_nodes(runtime_factory=lambda: runtime)
-    plan_nodes = build_planning_nodes(runtime_factory=lambda: runtime)
-    entries = [
-        ConversationEntry(
-            id=uuid.uuid4(),
-            sequence=0,
-            provenance=EntryProvenance(kind="message", record_id=lane["message_id"], run_id=lane["run_id"]),
-            message={"role": "user", "content": "Compute the mean wage and write result.json under key mean"},
-        ).model_dump(mode="json")
-    ]
-    interp_out = interp["interpret"]({"entries": entries})
-    draft_v1 = plan_nodes["draft_plan"]({"entries": entries, "cursor": interp_out["cursor"]})
-    pub_v1 = plan_nodes["publish_plan"](draft_v1)
-    assert pub_v1["cursor"]["stage"] == "task_step"
+        runtime = SessionRuntime(
+            owner=None,
+            claim=lane["claim"],
+            execution=execution,  # mode == "auto"
+            model_config=RunModelConfig.model_construct(
+                schema_version=1,
+                primary=SimpleNamespace(id="primary", profile_revision="r" * 64, model="fixture"),
+                fallbacks=(),
+                limits=RunLimits(),
+            ),
+            session_factory=TestSessionLocal,
+            clients=Clients(),
+            run_id=lane["run_id"],
+        )
+        interp = build_interpretation_nodes(runtime_factory=lambda: runtime)
+        plan_nodes = build_planning_nodes(runtime_factory=lambda: runtime)
+        entries = [
+            ConversationEntry(
+                id=uuid.uuid4(),
+                sequence=0,
+                provenance=EntryProvenance(kind="message", record_id=lane["message_id"], run_id=lane["run_id"]),
+                message={"role": "user", "content": "Compute the mean wage and write result.json under key mean"},
+            ).model_dump(mode="json")
+        ]
+        interp_out = interp["interpret"]({"entries": entries})
+        draft_v1 = plan_nodes["draft_plan"]({"entries": entries, "cursor": interp_out["cursor"]})
+        pub_v1 = plan_nodes["publish_plan"](draft_v1)
+        assert pub_v1["cursor"]["stage"] == "task_step"
 
-    with TestSessionLocal() as db:
-        task = db.get(TaskRecord, uuid.UUID(pub_v1["task_id"]))
-        task.verified_steps_json = json.dumps(["step-one"])
-        db.commit()
+        with TestSessionLocal() as db:
+            task = db.get(TaskRecord, uuid.UUID(pub_v1["task_id"]))
+            task.verified_steps_json = json.dumps(["step-one"])
+            db.commit()
 
-    # Revision 2: adding a read-only step with no new capability classifies as material and does not stall auto mode.
-    Clients.rev = 2
-    draft_v2 = plan_nodes["draft_plan"]({"entries": entries, "cursor": {}})
-    assert draft_v2["plan"]["revision"] == 2
-    pub_v2 = plan_nodes["publish_plan"](draft_v2)
-    assert pub_v2["cursor"]["stage"] == "task_step"
-    assert pub_v2["cursor"]["revision_class"] == "material"
-    assert pub_v2["task_cursor"]["verified"] == ["step-one"]
+        # Revision 2: adding a read-only step with no new capability classifies as material and does not stall auto mode.
+        Clients.rev = 2
+        draft_v2 = plan_nodes["draft_plan"]({"entries": entries, "cursor": {}})
+        assert draft_v2["plan"]["revision"] == 2
+        pub_v2 = plan_nodes["publish_plan"](draft_v2)
+        assert pub_v2["cursor"]["stage"] == "task_step"
+        assert pub_v2["cursor"]["revision_class"] == "material"
+        assert pub_v2["task_cursor"]["verified"] == ["step-one"]
 
-    # Revision 3: adding a new capability ID triggers expanded_scope and gates even in auto mode.
-    Clients.rev = 3
-    draft_v3 = plan_nodes["draft_plan"]({"entries": entries, "cursor": {}})
-    assert draft_v3["plan"]["revision"] == 3
-    pub_v3 = plan_nodes["publish_plan"](draft_v3)
-    assert pub_v3["cursor"]["stage"] == "plan_gate"
-    assert pub_v3["cursor"]["revision_class"] == "expanded_scope"
-    assert pub_v3["task_cursor"]["verified"] == ["step-one"]
-    gate_out = plan_nodes["plan_gate"](pub_v3)
-    assert gate_out["cursor"] is None
-    assert "expanded_scope" in gate_out["assistant_response"] or "approval" in gate_out["assistant_response"].lower()
+        # Revision 3: adding a new capability ID triggers expanded_scope and gates even in auto mode.
+        Clients.rev = 3
+        draft_v3 = plan_nodes["draft_plan"]({"entries": entries, "cursor": {}})
+        assert draft_v3["plan"]["revision"] == 3
+        pub_v3 = plan_nodes["publish_plan"](draft_v3)
+        assert pub_v3["cursor"]["stage"] == "plan_gate"
+        assert pub_v3["cursor"]["revision_class"] == "expanded_scope"
+        assert pub_v3["task_cursor"]["verified"] == ["step-one"]
+        gate_out = plan_nodes["plan_gate"](pub_v3)
+        assert gate_out["cursor"] is None
+        assert "expanded_scope" in gate_out["assistant_response"] or "approval" in gate_out["assistant_response"].lower()
+    finally:
+        unregister_tool_definition(mut_id)
 
 
 def test_bounded_envelope_correction_and_truthful_plan_refusal_code(monkeypatch, tmp_path):
@@ -1110,6 +1186,9 @@ def test_bounded_envelope_correction_and_truthful_plan_refusal_code(monkeypatch,
                             "goal": "Compute the mean wage and write result.json under key mean",
                             "summary": "Uses unadmitted capability",
                             "constraints": [],
+                            "milestones": [
+                                {"id": "m1", "title": "Search", "phase": "explore", "status": "active"}
+                            ],
                             "steps": [
                                 {
                                     "id": "bad",
@@ -1185,6 +1264,9 @@ def test_bounded_envelope_correction_and_truthful_plan_refusal_code(monkeypatch,
                             "goal": "Compute the mean wage and write result.json under key mean",
                             "summary": "Cites unadmitted file",
                             "constraints": [],
+                            "milestones": [
+                                {"id": "m1", "title": "Compute", "phase": "act", "status": "active"}
+                            ],
                             "steps": [
                                 {
                                     "id": "bad",
@@ -1319,6 +1401,7 @@ def _single_python_plan_response(
         {
             "id": step_id,
             "title": "Compute the mean wage into result.json",
+            "milestone_id": "m1",
             "capability": "python_execute",
             "profile_id": "standard",
             "input_names": ["wages.csv"],
@@ -1335,7 +1418,10 @@ def _single_python_plan_response(
         }
     ]
     if extra_steps:
-        steps.extend(extra_steps)
+        steps.extend(
+            step if "milestone_id" in step else {**step, "milestone_id": "m1"}
+            for step in extra_steps
+        )
     return {
         "expects": {"contains": ["Stage: draft the executable plan"]},
         "answer": {
@@ -1346,6 +1432,9 @@ def _single_python_plan_response(
                             "goal": "Compute the mean wage into result.json under key mean",
                             "summary": "Read wages.csv and write result.json",
                             "constraints": [],
+                            "milestones": [
+                                {"id": "m1", "title": "Compute mean wage", "phase": "act", "status": "active"}
+                            ],
                             "steps": steps,
                         }
                     }
@@ -1859,6 +1948,7 @@ def test_default_ceiling_dispatch_charge_refusal_under_repair_accounting(
         {
             "id": f"step-{idx}",
             "title": f"Compute step {idx}",
+            "milestone_id": "m1",
             "dependencies": [f"step-{idx - 1}"] if idx > 1 else [],
             "capability": "python_execute",
             "profile_id": "standard",
@@ -1888,6 +1978,9 @@ def test_default_ceiling_dispatch_charge_refusal_under_repair_accounting(
                                 "goal": "Run seven compute steps under default limits",
                                 "summary": "Multi-step computation",
                                 "constraints": [],
+                                "milestones": [
+                                    {"id": "m1", "title": "Run compute steps", "phase": "act", "status": "active"}
+                                ],
                                 "steps": steps,
                             }
                         }
@@ -2082,10 +2175,14 @@ def test_connected_keyerror_repair_same_step(
                                 "goal": "Compute the mean wage and draw a wage chart",
                                 "summary": "Publish result.json and a chart.png",
                                 "constraints": [],
+                                "milestones": [
+                                    {"id": "m1", "title": "Compute and chart", "phase": "act", "status": "active"}
+                                ],
                                 "steps": [
                                     {
                                         "id": "compute",
                                         "title": "Compute the mean wage and draw a wage chart",
+                                        "milestone_id": "m1",
                                         "capability": "python_execute",
                                         "profile_id": "standard",
                                         "input_names": ["wages.csv"],
@@ -2353,10 +2450,14 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
                             "goal": "Read the saved wages.csv and compute the mean wage",
                             "summary": "A workspace read discovers the wages data first",
                             "constraints": [],
+                            "milestones": [
+                                {"id": "m1", "title": "Read and compute", "phase": "act", "status": "active"}
+                            ],
                             "steps": [
                                 {
                                     "id": "read",
                                     "title": "Read the saved wages.csv",
+                                    "milestone_id": "m1",
                                     "intent": "discover the wages data in the workspace",
                                     "capability": "workspace_read_file",
                                     "input_names": ["wages.csv"],
@@ -2379,6 +2480,7 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
                                 {
                                     "id": "compute",
                                     "title": "Compute the mean wage into result.json",
+                                    "milestone_id": "m1",
                                     "capability": "python_execute",
                                     "profile_id": "standard",
                                     "output_aliases": ["result.json"],
@@ -2414,10 +2516,14 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
                             "goal": "Read the saved wages.csv and compute the mean wage",
                             "summary": "A workspace read discovers the wages data first",
                             "constraints": [],
+                            "milestones": [
+                                {"id": "m1", "title": "Read and compute", "phase": "act", "status": "active"}
+                            ],
                             "steps": [
                                 {
                                     "id": "read",
                                     "title": "Read the saved wages.csv",
+                                    "milestone_id": "m1",
                                     "intent": "discover the wages data in the workspace",
                                     "capability": "workspace_read_file",
                                     "input_names": ["wages.csv"],
@@ -2440,6 +2546,7 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
                                 {
                                     "id": "compute",
                                     "title": "Compute the mean wage into result.json",
+                                    "milestone_id": "m1",
                                     "capability": "python_execute",
                                     "profile_id": "standard",
                                     "output_aliases": ["result.json"],

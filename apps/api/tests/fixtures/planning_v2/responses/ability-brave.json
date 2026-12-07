@@ -8,7 +8,7 @@
   },
   "answer": {
    "parts": [
-    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step — The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step \u2014 The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -27,7 +27,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"Search the web for wages survey\", \"summary\": \"One Brave search step whose published observation carries the search result fields.\", \"constraints\": [], \"steps\": [{\"id\": \"survey\", \"title\": \"Search the web\", \"capability\": \"brave_web_search\", \"output_aliases\": [\"wages_survey.json\"], \"reviewed_checks\": [{\"criterion_id\": \"search-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"query\", \"items\", \"returned_count\"], \"output_alias\": \"wages_survey.json\"}]}]}}"
+    "{\"plan\": {\"goal\": \"Search the web for wages survey\", \"summary\": \"One Brave search step whose published observation carries the search result fields.\", \"constraints\": [], \"steps\": [{\"id\": \"survey\", \"title\": \"Search the web\", \"capability\": \"brave_web_search\", \"output_aliases\": [\"wages_survey.json\"], \"reviewed_checks\": [{\"criterion_id\": \"search-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"query\", \"items\", \"returned_count\"], \"output_alias\": \"wages_survey.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
    ],
    "finish_reason": "stop",
    "usage": [

@@ -58,6 +58,7 @@ from src.openship.runs.tasks.v6_contracts import (
     TaskPlanV2,
     TaskStepV2,
     canonical_plan_bytes,
+    read_canonical_plan,
 )
 from src.openship.runs.tasks.v6_decisions import (
     TaskDecisionError,
@@ -184,7 +185,7 @@ def test_copilot_plan_approval_executes_exact_reviewed_digest(
             db.query(TaskPlanRecord).filter_by(task_id=task.id, revision=plan_revision).one()
         )
         executed = current_task_context(db, run_id=successor_run_id)
-    verified_plan = TaskPlanV2.model_validate_json(approved_row.plan_json)
+    verified_plan = read_canonical_plan(approved_row)
     verified_digest = hashlib.sha256(canonical_plan_bytes(verified_plan)).hexdigest()
     assert approved_row.digest == executed.plan_digest == verified_digest
     assert verified_plan.revision == plan_revision

@@ -57,6 +57,7 @@ from src.openship.runs.sessions.eligibility import (
     native_conversation_predicate,
 )
 from src.openship.runs.sessions.models import ConversationSession, SessionEntry
+from src.openship.runs.tasks.v6_contracts import read_canonical_plan
 from src.openship.workspace.models import Project
 from tests.conftest import TestSessionLocal
 from tests.fixtures.planning_v2.native_journey import NativeJourney
@@ -1305,7 +1306,6 @@ def test_real_planner_to_verified_end_without_seeded_rows(
         TaskRecord,
         TaskStepAttempt,
     )
-    from src.openship.runs.tasks.v6_contracts import TaskPlanV2
 
     wages = "city,wage\nAlder,10\nBirch,20\nCedar,30\nDogwood,40\nElm,50\nFir,60\n"
     journey = _lane(
@@ -1369,8 +1369,8 @@ def test_real_planner_to_verified_end_without_seeded_rows(
     assert task.status == "completed"
     assert json.loads(task.verified_steps_json) == ["compute"]
     assert attempt.step_id == "compute" and attempt.status == "succeeded"
-    plan = TaskPlanV2.model_validate_json(row.plan_json)
-    assert plan.schema_version == 2
+    plan = read_canonical_plan(row)
+    assert plan.schema_version == 3
     assert plan.revision == row.revision
     assert row.digest == hashlib.sha256(row.plan_json.encode("utf-8")).hexdigest()
     assert uploaded is not None
@@ -1564,7 +1564,6 @@ def test_result_only_step_verifies_from_the_products_own_producer(
         TaskRecord,
         TaskStepAttempt,
     )
-    from src.openship.runs.tasks.v6_contracts import TaskPlanV2
 
     wages = "city,wage\nAlder,10\nBirch,20\nCedar,30\nDogwood,40\nElm,50\nFir,60\n"
     journey = _lane(
@@ -1642,7 +1641,7 @@ def test_result_only_step_verifies_from_the_products_own_producer(
     assert json.loads(task.verified_steps_json) == ["produce", "consume"]
     assert len(attempts) == 1
     assert attempts[0].step_id == "produce" and attempts[0].status == "succeeded"
-    plan = TaskPlanV2.model_validate_json(row.plan_json)
+    plan = read_canonical_plan(row)
     assert [step.id for step in plan.steps] == ["produce", "consume"]
     assert plan.steps[1].capability is None
     assert plan.steps[1].input_bindings[1].kind == "step_output"
@@ -1800,10 +1799,14 @@ def _master_chart_plan() -> dict:
             "goal": "Compute the mean wage and draw a wage chart",
             "summary": "Publish result.json and a chart.png over the admitted CSV.",
             "constraints": [],
+            "milestones": [
+                {"id": "m1", "title": "Compute and draw", "phase": "act", "status": "active"}
+            ],
             "steps": [
                 {
                     "id": "compute",
                     "title": "Compute the mean wage and draw a wage chart",
+                    "milestone_id": "m1",
                     "capability": "python_execute",
                     "profile_id": "standard",
                     "input_names": ["wages.csv"],
@@ -1847,11 +1850,13 @@ def _master_blue_plan() -> dict:
             "goal": chart["goal"],
             "summary": chart["summary"],
             "constraints": chart["constraints"],
+            "milestones": chart["milestones"],
             "steps": [
                 chart["steps"][0],
                 {
                     "id": "blue",
                     "title": "Draw the wage chart with blue bars",
+                    "milestone_id": "m1",
                     "capability": "python_execute",
                     "profile_id": "standard",
                     "input_names": ["wages.csv"],
