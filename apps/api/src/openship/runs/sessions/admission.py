@@ -439,6 +439,7 @@ def admit_session_input(
     from ...sandboxes.profile_schema import catalog_digest
     from ...sandboxes.profiles import runtime_catalog
     from ..service import (
+        _build_capability_configs,
         _chat_tool_authority,
         _owned_artifact_refs,
         _resolve_task_selection,
@@ -638,6 +639,7 @@ def admit_session_input(
         .scalar()
     )
     entry_sequence = last_sequence + 1 if last_sequence is not None else 0
+    aws_digest = load_aws_read_catalog().digest
     execution = ExecutionConfigV6(
         runtime_generation=RUNTIME_GENERATION,
         session_id=session.id,
@@ -650,7 +652,13 @@ def admit_session_input(
         admitted_context_message_ids=(),
         conversation_artifacts=conversation_artifacts,
         preferred_search_kind=preferred_search_kind,
-        aws_read_catalog_digest=load_aws_read_catalog().digest,
+        aws_read_catalog_digest=aws_digest,
+        capability_configs=_build_capability_configs(
+            allowed_capabilities,
+            connector_refs=connector_refs,
+            preferred_search_kind=preferred_search_kind,
+            aws_read_catalog_digest=aws_digest,
+        ),
         limits=ExecutionLimits(),
         loop_limits=v6_loop_limits,
         task_context=task_context,

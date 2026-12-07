@@ -478,7 +478,7 @@ def _emit_repair_exhausted(invocation, task_id: UUID) -> None:
     from ..service import _lock_active_conversation_scope
     from .contracts import TaskPlan
     from .models import TaskPlanRecord, TaskRecord
-    from .v6_contracts import TaskPlanV2
+    from .v6_contracts import parse_canonical_plan
     from .v6_projections import project_task_summary_v2
     from .verification import VerificationError
 
@@ -514,8 +514,8 @@ def _emit_repair_exhausted(invocation, task_id: UUID) -> None:
             if plan_row is not None:
                 plan_is_v6 = True
                 try:
-                    TaskPlanV2.model_validate_json(plan_row.plan_json)
-                except (TypeError, ValidationError):
+                    parse_canonical_plan(plan_row.plan_json)
+                except (TypeError, ValueError):
                     plan_is_v6 = False
                 if plan_is_v6:
                     summary = project_task_summary_v2(db, task_id=task_id)

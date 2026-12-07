@@ -261,3 +261,313 @@ def test_switch_does_not_infer_or_dispatch():
     assert not hasattr(routing_module, "dispatch_tool")
     assert not hasattr(routing_module, "invoke_model")
     assert routing_module.select_action.__module__ == "src.openship.runs.tasks.routing"
+
+
+def _register_mutating_dummy(tool_id: str, *, risk_tier: str = "mutating_external"):
+    from pydantic import BaseModel, ConfigDict
+
+    from src.openship.capabilities.contracts import (
+        CapabilityIOTraits,
+        CapabilityManifestV2,
+        CapabilityRef,
+        canonical_digest,
+    )
+    from src.openship.capabilities.definitions import (
+        ToolDefinitionEntry,
+        implementation_digest_for,
+        register_tool_definition,
+    )
+
+    class _Args(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        target: str = "staging"
+
+    class _Res(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        ok: bool = True
+
+    impl_files = ("tests/test_task_routing.py",)
+    fields = {
+        "schema_version": 2,
+        "id": tool_id,
+        "version": "1.0.0",
+        "implementation_digest": implementation_digest_for(impl_files),
+        "description": "Synthetic mutating capability for routing tests.",
+        "input_schema": _Args.model_json_schema(),
+        "output_schema": _Res.model_json_schema(),
+        "effect": "read_only_local",
+        "enablement_requirements": ("operator_enabled",),
+        "limits": {"timeout_seconds": 10},
+        "outputs": (),
+        "connector_kinds": (),
+        "operations": ("apply",),
+        "target_kinds": (),
+        "execution_kind": "maintained",
+    }
+    manifest = CapabilityManifestV2(**fields, manifest_digest=canonical_digest(fields))
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description=manifest.description,
+        argument_model=_Args,
+        result_model=_Res,
+        handler=lambda _a, _c, _k: {"ok": True},
+        implementation_files=impl_files,
+        summary="Mutating test tool.",
+        risk_tier=risk_tier,
+        io_traits=CapabilityIOTraits(max_output_aliases=2),
+        verification_mode="execution_outcome",
+    )
+    register_tool_definition(entry)
+    return CapabilityRef(
+        id=manifest.id, version=manifest.version, manifest_digest=manifest.manifest_digest
+    )
+
+
+def test_classify_revision_v2_gates_on_capability_scope_risk_tier_and_mutating_targets():
+    from src.openship.capabilities.catalog import list_capability_manifests
+    from src.openship.capabilities.contracts import CapabilityRef
+    from src.openship.capabilities.definitions import unregister_tool_definition
+    from src.openship.runs.tasks.routing import classify_revision
+    from src.openship.runs.tasks.v6_contracts import TaskPlanV2, TaskStepV2
+
+    manifests = {item.id: item for item in list_capability_manifests()}
+
+    def _ref(cap_id: str) -> CapabilityRef:
+        m = manifests[cap_id]
+        return CapabilityRef(id=m.id, version=m.version, manifest_digest=m.manifest_digest)
+
+    search_ref = _ref("brave_web_search")
+    py_ref = _ref("python_execute")
+    read_ref = _ref("workspace_read_file")
+    mut_id = "dummy_mutating_deploy"
+    mut_ref = _register_mutating_dummy(mut_id, risk_tier="mutating_external")
+
+    try:
+        base_search = TaskStepV2(
+            id="s1",
+            title="Search",
+            capability=search_ref,
+            runtime_params={"query": "dell"},
+        )
+        base_plan = TaskPlanV2(
+            revision=1,
+            goal="Research laptops",
+            summary="Search and summarize",
+            steps=(base_search,),
+        )
+
+        # 1) Repair: only runtime_params change on read_only_* step.
+        repaired_search = base_search.model_copy(
+            update={"runtime_params": {"query": "refurbished dell"}}
+        )
+        assert (
+            classify_revision(
+                base_plan,
+                base_plan.model_copy(
+                    update={"revision": 2, "steps": (repaired_search,)}
+                ),
+            )
+            == "repair"
+        )
+
+        # 2) Material (NOT expanded_scope): adding new read_only_* step IDs & output_aliases
+        # within already-present capabilities and <= max risk tier.
+        extra_search = TaskStepV2(
+            id="s2",
+            title="Follow-up search",
+            dependencies=("s1",),
+            capability=search_ref,
+            runtime_params={"query": "dell latitude"},
+        )
+        synth_step = TaskStepV2(
+            id="s3",
+            title="Synthesize",
+            dependencies=("s2",),
+            capability=None,
+        )
+        assert (
+            classify_revision(
+                base_plan,
+                base_plan.model_copy(
+                    update={"revision": 2, "steps": (base_search, extra_search, synth_step)}
+                ),
+            )
+            == "material"
+        )
+
+        py_step = TaskStepV2(
+            id="s1",
+            title="Analyze",
+            capability=py_ref,
+            output_aliases=("a.json",),
+        )
+        py_plan = TaskPlanV2(
+            revision=1,
+            goal="Analyze",
+            summary="Analyze",
+            steps=(py_step,),
+        )
+        assert (
+            classify_revision(
+                py_plan,
+                py_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (py_step.model_copy(update={"output_aliases": ("a.json", "b.json")}),),
+                    }
+                ),
+            )
+            == "material"
+        )
+
+        # 3) expanded_scope (a): adding a capability ID not present in previous.
+        assert (
+            classify_revision(
+                py_plan,
+                py_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (
+                            py_step,
+                            TaskStepV2(
+                                id="s2",
+                                title="Read",
+                                capability=read_ref,
+                            ),
+                        ),
+                    }
+                ),
+            )
+            == "expanded_scope"
+        )
+
+        # 4) expanded_scope (b): escalating risk_tier above previous max (read_only_local -> read_only_external).
+        assert (
+            classify_revision(
+                py_plan,
+                py_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (
+                            py_step,
+                            TaskStepV2(id="s2", title="Search", capability=search_ref),
+                        ),
+                    }
+                ),
+            )
+            == "expanded_scope"
+        )
+
+        # 5) expanded_scope (c): mutating_* escalation, addition, removal, runtime_params, or aliases.
+        mut_step = TaskStepV2(
+            id="m1",
+            title="Deploy",
+            capability=mut_ref,
+            runtime_params={"target": "staging"},
+            output_aliases=("deploy.json",),
+        )
+        mut_plan = TaskPlanV2(
+            revision=1,
+            goal="Deploy",
+            summary="Deploy",
+            steps=(base_search, mut_step),
+        )
+        # Escalating read-only s1 into mutating_* even when mut_ref is already in plan:
+        assert (
+            classify_revision(
+                mut_plan,
+                mut_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (base_search.model_copy(update={"capability": mut_ref}), mut_step),
+                    }
+                ),
+            )
+            == "expanded_scope"
+        )
+        # Adding a new mutating_* step:
+        assert (
+            classify_revision(
+                mut_plan,
+                mut_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (
+                            base_search,
+                            mut_step,
+                            TaskStepV2(id="m2", title="Deploy 2", capability=mut_ref),
+                        ),
+                    }
+                ),
+            )
+            == "expanded_scope"
+        )
+        # Removing a mutating_* step:
+        assert (
+            classify_revision(
+                mut_plan,
+                mut_plan.model_copy(update={"revision": 2, "steps": (base_search,)}),
+            )
+            == "expanded_scope"
+        )
+        # Changing runtime_params on a mutating_* step:
+        assert (
+            classify_revision(
+                mut_plan,
+                mut_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (
+                            base_search,
+                            mut_step.model_copy(update={"runtime_params": {"target": "prod"}}),
+                        ),
+                    }
+                ),
+            )
+            == "expanded_scope"
+        )
+        # Changing output_aliases on a mutating_* step:
+        assert (
+            classify_revision(
+                mut_plan,
+                mut_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (
+                            base_search,
+                            mut_step.model_copy(
+                                update={"output_aliases": ("deploy.json", "audit.json")}
+                            ),
+                        ),
+                    }
+                ),
+            )
+            == "expanded_scope"
+        )
+        # Unknown capability safely defaults to read_only_local (addition within same unknown cap is material):
+        unknown_ref = CapabilityRef(
+            id="unregistered_read_tool", version="1.0.0", manifest_digest="a" * 64
+        )
+        unk_plan = TaskPlanV2(
+            revision=1,
+            goal="Unknown",
+            summary="Unknown",
+            steps=(TaskStepV2(id="u1", title="U1", capability=unknown_ref),),
+        )
+        assert (
+            classify_revision(
+                unk_plan,
+                unk_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (
+                            TaskStepV2(id="u1", title="U1", capability=unknown_ref),
+                            TaskStepV2(id="u2", title="U2", capability=unknown_ref),
+                        ),
+                    }
+                ),
+            )
+            == "material"
+        )
+    finally:
+        unregister_tool_definition(mut_id)

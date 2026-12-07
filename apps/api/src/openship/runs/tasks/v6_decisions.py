@@ -65,8 +65,8 @@ from .v6_contracts import (
     TaskDecisionCommandV2,
     TaskDecisionRequestV2,
     TaskDecisionResultV2,
-    TaskPlanV2,
     TaskSummaryV2,
+    parse_canonical_plan,
 )
 from .v6_state import TaskCycleError, validate_attempt_cycle
 
@@ -553,7 +553,7 @@ def _task_summary(db: Session, *, task: TaskRecord, origin: Run) -> TaskSummaryV
         .one_or_none()
     )
     step_count = (
-        len(TaskPlanV2.model_validate_json(plan_row.plan_json).steps)
+        len(parse_canonical_plan(plan_row.plan_json).steps)
         if plan_row is not None
         else 0
     )

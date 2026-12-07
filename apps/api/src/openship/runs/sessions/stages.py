@@ -23,13 +23,19 @@ class StageKey(FrozenModel):
     plan_revision: int = Field(ge=0)
     step_id: str | None = None
     attempt: int | None = Field(default=None, ge=1)
+    iteration: int | None = Field(default=None, ge=0)
     input_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     evidence_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     model_binding: str = Field(min_length=1, max_length=255)
 
     @property
     def identity(self) -> str:
-        encoded = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        exclude = {"iteration"} if self.iteration is None else None
+        encoded = json.dumps(
+            self.model_dump(mode="json", exclude=exclude),
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         return hashlib.sha256(encoded.encode()).hexdigest()
 
 

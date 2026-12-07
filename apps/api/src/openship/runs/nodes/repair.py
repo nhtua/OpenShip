@@ -7,10 +7,13 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any
 from uuid import UUID
 
 from ...artifacts.maintenance import configured_store
 from ...artifacts.models import Artifact
+from ...capabilities.contracts import ToolFailureReportV1, canonical_digest
+from ...capabilities.definitions import get_tool_definition_by_id
 from ...execution.models import ToolOperation
 from ...execution.python_publication import decode_python_report
 from ...providers.contracts import ChatMessage, ModelRequest
@@ -47,8 +50,10 @@ from ..tasks.repair import (
 )
 from ..tasks.v6_contracts import (
     TaskPlanV2,
+    TaskPlanV3,
     VerificationReportV2,
     completion_stop_v6,
+    parse_canonical_plan,
     read_canonical_plan,
 )
 from .execution import _allowance_refusal, entries_of
@@ -152,7 +157,7 @@ class StepSnapshot:
     """Detached-safe scalar snapshot of the latest step attempt and evidence."""
 
     task_status: str | None
-    plan: TaskPlanV2 | None
+    plan: TaskPlanV2 | TaskPlanV3 | None
     plan_digest: str | None
     attempt_id: UUID | None
     attempt_ordinal: int | None
@@ -178,7 +183,7 @@ def load_latest_step_context(
     """Read durable task, plan, attempt, operation, diagnostic, and source fields safely."""
 
     task = db.get(TaskRecord, task_id)
-    plan: TaskPlanV2 | None = None
+    plan: TaskPlanV2 | TaskPlanV3 | None = None
     plan_digest: str | None = None
     if task is not None:
         plan_row = (
@@ -251,9 +256,45 @@ def load_latest_step_context(
     )
 
 
+def _project_non_python_failure(
+    snap: StepSnapshot, *, step_id: str
+) -> ToolFailureReportV1 | None:
+    """Project a ToolFailureReportV1 from settled operation fields for non-Python steps."""
+    if snap.plan is None:
+        return None
+    step = next((item for item in snap.plan.steps if item.id == step_id), None)
+    capability_id = (
+        step.capability.id
+        if step is not None and step.capability is not None
+        else None
+    )
+    if capability_id is None or capability_id == "python_execute":
+        return None
+    if snap.op_error_code is None and not snap.op_result_json:
+        return None
+    try:
+        entry = get_tool_definition_by_id(capability_id)
+    except LookupError:
+        return None
+
+    detail: dict[str, Any] = {}
+    if snap.op_result_json:
+        try:
+            parsed = json.loads(snap.op_result_json)
+            if isinstance(parsed, dict):
+                detail.update(parsed)
+            else:
+                detail["result"] = str(parsed)
+        except (ValueError, TypeError):
+            detail["raw_result"] = snap.op_result_json[:500]
+    if snap.op_error_code:
+        detail["error_code"] = snap.op_error_code
+    return entry.project_failure(detail, capability_id=capability_id)
+
+
 def _format_retained_diagnostic_stop(
     *,
-    plan: TaskPlanV2 | None,
+    plan: TaskPlanV2 | TaskPlanV3 | None,
     step_id: str,
     verified: tuple[str, ...],
     snap: StepSnapshot | None,
@@ -374,20 +415,40 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
         attempt_ordinal = int(snap.attempt_ordinal or attempt_num)
 
         # Session closed before reading artifact store bytes.
-        store = getattr(runtime, "artifact_store", None) or configured_store()
-        report = decode_report_from_artifact(snap.diag_artifact, store)
+        report: PythonExecutionReportV1 | None = None
+        if snap.diag_artifact is not None:
+            store = getattr(runtime, "artifact_store", None) or configured_store()
+            report = decode_report_from_artifact(snap.diag_artifact, store)
+        tool_report: ToolFailureReportV1 | None = None
+        if report is None or snap.diagnostic_digest is None:
+            tool_report = _project_non_python_failure(snap, step_id=step_id)
+            if tool_report is None:
+                return {
+                    "task_cursor": {**cursor, "stopped": "missing_diagnostic_report"},
+                    "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+                }
+
         inspected = read_projected_bytes(projection)
         stamped = stage_context.catalog.stamp_inspection(frozenset(inspected))
-        if report is None or snap.diagnostic_digest is None:
-            return {
-                "task_cursor": {**cursor, "stopped": "missing_diagnostic_report"},
-                "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
-            }
 
         def _sha256(label: str) -> str:
             return hashlib.sha256(label.encode("utf-8")).hexdigest()
 
-        fp = failure_fingerprint(report, ())
+        if report is not None and snap.diagnostic_digest is not None:
+            fp = failure_fingerprint(report, ())
+            effective_report_digest = snap.diagnostic_digest
+        else:
+            assert tool_report is not None
+            effective_report_digest = canonical_digest(
+                tool_report.model_dump(mode="json")
+            )
+            fp = canonical_digest(
+                {
+                    "task_id": str(task_id),
+                    "step_id": step_id,
+                    "report": tool_report.model_dump(mode="json"),
+                }
+            )
         check_digest = hashlib.sha256(
             json.dumps(
                 [c.model_dump(mode="json") for s in plan.steps if s.id == step_id for c in s.completion_criteria],
@@ -408,13 +469,13 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
             attempt_digest=_sha256(f"attempt:{snap.attempt_id}"),
             source_digest=source_digest,
             input_digest=stage_context.input_digest,
-            report_digest=snap.diagnostic_digest,
+            report_digest=effective_report_digest,
             check_digest=check_digest,
             evidence_digest=stage_context.evidence_digest,
         )
         if not repair_assessment_is_current(
             assessment_key,
-            latest_report_digest=snap.diagnostic_digest,
+            latest_report_digest=effective_report_digest,
             latest_check_digest=check_digest,
             latest_plan_digest=effective_plan_digest,
             latest_source_digest=source_digest,
@@ -453,22 +514,45 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
             commit_stage_input(db, key=input_key, context=stage_context)
             db.commit()
 
-        citations = render_stage_prompt(
-            stamped,
-            purpose="diagnose the settled step failure over the published diagnostic report",
-            excerpts=inspected,
-        ).prompt
-        failure_summary = (
-            f"Stage: diagnose settled failure on step {step_id} (attempt {attempt_ordinal}).\n"
-            f"Outcome: {report.outcome}; exit_code={report.exit_code}; "
-            f"fingerprint={fp}.\n"
-            f"Exception: {report.diagnostics.exception_type}: "
-            f"{report.diagnostics.exception_message}\n"
-            f"Stderr: {report.diagnostics.stderr[:2000]}\n"
-            f"{citations}\n"
-            "Respond with JSON containing keys `diagnosis`, `corrected_approach`, and "
-            "optional `evidence_tokens` citing admitted evidence tokens."
-        )
+        if report is not None:
+            citations = render_stage_prompt(
+                stamped,
+                purpose="diagnose the settled step failure over the published diagnostic report",
+                excerpts=inspected,
+            ).prompt
+            failure_summary = (
+                f"Stage: diagnose settled failure on step {step_id} (attempt {attempt_ordinal}).\n"
+                f"Outcome: {report.outcome}; exit_code={report.exit_code}; "
+                f"fingerprint={fp}.\n"
+                f"Exception: {report.diagnostics.exception_type}: "
+                f"{report.diagnostics.exception_message}\n"
+                f"Stderr: {report.diagnostics.stderr[:2000]}\n"
+                f"{citations}\n"
+                "Respond with JSON containing keys `diagnosis`, `corrected_approach`, and "
+                "optional `evidence_tokens` citing admitted evidence tokens."
+            )
+        else:
+            assert tool_report is not None
+            citations = render_stage_prompt(
+                stamped,
+                purpose="diagnose the settled step failure over the projected tool failure report",
+                excerpts=inspected,
+            ).prompt
+            detail_json = (
+                json.dumps(tool_report.detail, sort_keys=True)
+                if tool_report.detail
+                else "{}"
+            )
+            failure_summary = (
+                f"Stage: diagnose settled failure on step {step_id} (attempt {attempt_ordinal}).\n"
+                f"Capability: {tool_report.capability_id}; error_code={tool_report.error_code}; "
+                f"retryable={tool_report.retryable}; fingerprint={fp}.\n"
+                f"Summary: {tool_report.summary}\n"
+                f"Detail: {detail_json[:2000]}\n"
+                f"{citations}\n"
+                "Respond with JSON containing keys `diagnosis`, `corrected_approach`, and "
+                "optional `evidence_tokens` citing admitted evidence tokens."
+            )
         messages: list[ChatMessage] = [
             ChatMessage(
                 role="system",
@@ -619,9 +703,9 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
             else None
         )
         task_id_raw = state.get("task_id")
-        plan: TaskPlanV2 | None = None
+        plan: TaskPlanV2 | TaskPlanV3 | None = None
         if state.get("plan"):
-            plan = TaskPlanV2.model_validate_json(json.dumps(state["plan"]))
+            plan = parse_canonical_plan(state["plan"])
         snap: StepSnapshot | None = None
         if task_id_raw is not None:
             task_id = UUID(str(task_id_raw))
@@ -639,10 +723,10 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
                     task_row.status = "blocked"
                     task_row.updated_at = datetime.now(UTC)
                     db.commit()
-        store = getattr(runtime, "artifact_store", None) or configured_store()
-        report = decode_report_from_artifact(
-            snap.diag_artifact if snap is not None else None, store
-        )
+        report: PythonExecutionReportV1 | None = None
+        if snap is not None and snap.diag_artifact is not None:
+            store = getattr(runtime, "artifact_store", None) or configured_store()
+            report = decode_report_from_artifact(snap.diag_artifact, store)
         summary = _format_retained_diagnostic_stop(
             plan=plan,
             step_id=step_id,

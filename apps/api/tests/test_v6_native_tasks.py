@@ -551,3 +551,476 @@ def test_replayed_stage_context_answers_with_the_committed_receipt(
             input_ref=refs[0],
         )
     assert refused.value.code == "invalid_request"
+
+
+def test_custom_descriptor_tool_with_runtime_params_and_no_prior_read_dispatches_cleanly(
+    monkeypatch, tmp_path
+):
+    """A custom CapabilityDescriptor with runtime_params and requires_prior_read=False
+    injects Tier-2 hints/schema only for the active step and dispatches cleanly with
+    zero edits to execution.py or inputs.py.
+    """
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from src.openship.capabilities.contracts import (
+        AuthorizationContext,
+        CapabilityIOTraits,
+        CapabilityManifestV2,
+        CapabilityRef,
+        ProfileRequirement,
+        ToolInvocationContext,
+        canonical_digest,
+    )
+    from src.openship.capabilities.definitions import (
+        ToolDefinitionEntry,
+        implementation_digest_for,
+        register_tool_definition,
+        unregister_tool_definition,
+    )
+    from src.openship.execution.gateway import ToolGateway
+    from src.openship.providers.contracts import (
+        AdapterOptions,
+        PinnedProviderConfig,
+        ProviderCapabilities,
+        ProviderTurnResult,
+        RunLimits,
+        RunModelConfig,
+        ToolCall,
+    )
+    from src.openship.providers.control import InvocationControl
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.nodes.execution import (
+        _criterion_contract_lines,
+    )
+    from src.openship.runs.nodes.execution import (
+        build_nodes as build_execution_nodes,
+    )
+    from src.openship.runs.nodes.planning import build_nodes as build_planning_nodes
+    from src.openship.runs.sessions.runtime import SessionRuntime
+    from src.openship.runs.tasks.models import TaskRecord, TaskStepAttempt
+    from src.openship.runs.tasks.v6_contracts import (
+        DateCoverageCriterion,
+        EvidenceBinding,
+        NumericValueCriterion,
+        RowCountCriterion,
+        TaskPlanV2,
+        TaskStepV2,
+    )
+    from tests.test_v6_native_plan import _lane
+
+    class CustomQueryArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        query: str
+        mode: str
+        limit: int = Field(ge=1, le=20)
+        context_doc_id: uuid.UUID | None = None
+
+    class CustomQueryResult(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        matched_query: str
+        mode: str
+        limit: int
+
+    class DecoyArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        note: str
+
+    class DecoyResult(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        ok: bool
+
+    impl_files = ("tests/test_v6_native_tasks.py",)
+    impl_digest = implementation_digest_for(impl_files)
+
+    def _manifest(cap_id: str, arg_model, res_model, desc: str) -> CapabilityManifestV2:
+        fields = {
+            "schema_version": 2,
+            "id": cap_id,
+            "version": "1.0.0",
+            "implementation_digest": impl_digest,
+            "description": desc,
+            "input_schema": arg_model.model_json_schema(),
+            "output_schema": res_model.model_json_schema(),
+            "effect": "read_only_local",
+            "enablement_requirements": ("operator_enabled",),
+            "limits": {"timeout_seconds": 5},
+            "outputs": (),
+            "connector_kinds": (),
+            "operations": (),
+            "target_kinds": (),
+            "execution_kind": "maintained",
+        }
+        return CapabilityManifestV2(**fields, manifest_digest=canonical_digest(fields))
+
+    dispatched_args: list[dict] = []
+
+    async def _custom_handler(
+        arguments: CustomQueryArgs, _context, _control
+    ) -> CustomQueryResult:
+        dispatched_args.append(arguments.model_dump(mode="json"))
+        return CustomQueryResult(
+            matched_query=arguments.query,
+            mode=arguments.mode,
+            limit=arguments.limit,
+        )
+
+    async def _decoy_handler(_args, _ctx, _ctl) -> DecoyResult:
+        return DecoyResult(ok=True)
+
+    custom_entry = ToolDefinitionEntry(
+        manifest=_manifest(
+            "custom_descriptor_query",
+            CustomQueryArgs,
+            CustomQueryResult,
+            "Run a bounded custom query.",
+        ),
+        description="Run a bounded custom query.",
+        argument_model=CustomQueryArgs,
+        result_model=CustomQueryResult,
+        handler=_custom_handler,
+        input_artifact_ids=lambda args: (
+            (args.context_doc_id,) if args.context_doc_id is not None else ()
+        ),
+        implementation_files=impl_files,
+        summary="Run a bounded custom query.",
+        prompt_hints="ACTIVE_STEP_HINT: pass concise query terms.",
+        risk_tier="read_only_local",
+        profile_requirement=ProfileRequirement(required=False),
+        io_traits=CapabilityIOTraits(produces_artifact=False, requires_prior_read=False),
+        verification_mode="execution_outcome",
+    )
+    decoy_entry = ToolDefinitionEntry(
+        manifest=_manifest(
+            "decoy_unselected_tool",
+            DecoyArgs,
+            DecoyResult,
+            "An unselected decoy capability.",
+        ),
+        description="An unselected decoy capability.",
+        argument_model=DecoyArgs,
+        result_model=DecoyResult,
+        handler=_decoy_handler,
+        implementation_files=impl_files,
+        summary="An unselected decoy capability.",
+        prompt_hints="DECOY_HINT_MUST_NOT_APPEAR",
+        risk_tier="read_only_local",
+        profile_requirement=ProfileRequirement(required=False),
+        io_traits=CapabilityIOTraits(produces_artifact=False, requires_prior_read=False),
+        verification_mode="execution_outcome",
+    )
+
+    register_tool_definition(custom_entry)
+    register_tool_definition(decoy_entry)
+    try:
+        goal = "Run the custom descriptor query"
+        lane = _lane(monkeypatch, tmp_path, with_upload=True, content=goal, max_model_turns=6)
+        custom_ref = CapabilityRef(
+            id=custom_entry.manifest.id,
+            version=custom_entry.manifest.version,
+            manifest_digest=custom_entry.manifest.manifest_digest,
+        )
+        decoy_ref = CapabilityRef(
+            id=decoy_entry.manifest.id,
+            version=decoy_entry.manifest.version,
+            manifest_digest=decoy_entry.manifest.manifest_digest,
+        )
+        execution = lane["execution"].model_copy(
+            update={"allowed_capabilities": (custom_ref, decoy_ref)}
+        )
+        with TestSessionLocal() as db:
+            run = db.get(Run, lane["run_id"])
+            assert run is not None
+            run.execution_configuration = execution.model_dump_json()
+            upload = db.query(Artifact).filter_by(conversation_id=lane["conversation_id"]).one()
+            upload_id = upload.id
+            db.commit()
+
+        task_id = uuid.uuid5(lane["session_id"], f"task:{lane['message_id']}")
+        plan = TaskPlanV2(
+            task_id=task_id,
+            revision=1,
+            goal=goal,
+            summary="Execute custom_descriptor_query with pre-bound runtime_params.",
+            steps=(
+                TaskStepV2(
+                    id="query_step",
+                    title="Execute custom descriptor query",
+                    capability=custom_ref,
+                    runtime_params={"mode": "strict", "limit": 5},
+                    output_aliases=(),
+                    completion_criteria=(),
+                ),
+            ),
+        )
+        # Empty completion_criteria emits zero check instructions; non-empty renders non-file kinds too.
+        assert _criterion_contract_lines(plan.steps[0]) == []
+        rendered_extra = _criterion_contract_lines(
+            SimpleNamespace(
+                completion_criteria=(
+                    RowCountCriterion(
+                        criterion_id="rows",
+                        kind="row_count",
+                        required=True,
+                        evidence_bindings=(
+                            EvidenceBinding(kind="artifact", ref=upload_id),
+                        ),
+                        minimum=1,
+                        maximum=10,
+                    ),
+                    DateCoverageCriterion(
+                        criterion_id="dates",
+                        kind="date_coverage",
+                        required=True,
+                        evidence_bindings=(
+                            EvidenceBinding(kind="artifact", ref=upload_id),
+                        ),
+                        start="2026-01-01",
+                        end="2026-12-31",
+                    ),
+                    NumericValueCriterion(
+                        criterion_id="num",
+                        kind="numeric_value",
+                        required=True,
+                        evidence_bindings=(
+                            EvidenceBinding(kind="artifact", ref=upload_id),
+                        ),
+                        json_path=("score",),
+                        target=42.0,
+                    ),
+                )
+            )
+        )
+        assert any("row count between 1 and 10" in line for line in rendered_extra)
+        assert any("date coverage from 2026-01-01 to 2026-12-31" in line for line in rendered_extra)
+        assert any("matching target 42.0" in line for line in rendered_extra)
+
+        entries = [
+            {
+                "id": str(uuid.uuid4()),
+                "sequence": 0,
+                "provenance": {
+                    "kind": "message",
+                    "record_id": str(lane["message_id"]),
+                    "run_id": str(lane["run_id"]),
+                },
+                "message": {"role": "user", "content": goal},
+            }
+        ]
+        captured_requests = []
+        gateway = ToolGateway(TestSessionLocal)
+
+        def step_turn(request):
+            captured_requests.append(request)
+            return ProviderTurnResult(
+                text="",
+                tool_calls=(
+                    ToolCall(
+                        provider_call_id="call_custom_0",
+                        name="custom_descriptor_query",
+                        arguments={
+                            "query": "refurbished dell",
+                            "mode": "attempted_override",
+                            "context_doc_id": str(upload_id),
+                        },
+                    ),
+                ),
+                selected_profile_id="primary-fixture",
+                finish_reason="tool_calls",
+            )
+
+        def dispatch_call(*, logical_call_id, ref, arguments, inputs, task_step_context=None):
+            context = ToolInvocationContext(
+                authorization=AuthorizationContext(
+                    principal_id=lane["user_id"],
+                    project_id=lane["project_id"],
+                    conversation_id=lane["conversation_id"],
+                    action="execute_tool",
+                    target_id=str(lane["run_id"]),
+                ),
+                execution=execution,
+                credential_resolver=lambda _name: None,
+                session_factory=TestSessionLocal,
+            )
+            return asyncio.run(
+                gateway.execute_tool(
+                    claim=lane["claim"],
+                    context=context,
+                    logical_call_id=logical_call_id,
+                    ref=ref,
+                    arguments=arguments,
+                    inputs=inputs,
+                    task_step_context=task_step_context,
+                    control=InvocationControl(),
+                )
+            )
+
+        model_config = RunModelConfig(
+            schema_version=1,
+            primary=PinnedProviderConfig(
+                id="primary-fixture",
+                label="Primary",
+                adapter="openai",
+                model="gpt-5-mini",
+                endpoint="https://example.invalid/v1",
+                api_version="chat-completions",
+                credential_ref="TEST",
+                capabilities=ProviderCapabilities(
+                    streaming=True,
+                    usage_reporting=True,
+                    context_tokens=32_768,
+                    max_output_tokens=4_096,
+                    tool_calls=True,
+                ),
+                adapter_options=AdapterOptions(
+                    adapter="openai", output_limit_parameter="max_tokens"
+                ),
+                profile_revision="r" * 64,
+            ),
+            fallbacks=(),
+            limits=RunLimits(),
+        )
+        clients = SimpleNamespace(step_turn=step_turn, dispatch=dispatch_call)
+
+        def runtime_factory():
+            return SessionRuntime(
+                owner=SimpleNamespace(stop=lambda: False),
+                claim=lane["claim"],
+                execution=execution,
+                model_config=model_config,
+                session_factory=TestSessionLocal,
+                clients=clients,
+                run_id=lane["run_id"],
+            )
+
+        plan_nodes = build_planning_nodes(runtime_factory=runtime_factory)
+        exec_nodes = build_execution_nodes(runtime_factory=runtime_factory)
+        pub_out = plan_nodes["publish_plan"](
+            {"plan": json.loads(plan.model_dump_json()), "task_id": str(task_id)}
+        )
+        step_out = exec_nodes["task_step"](
+            {
+                "entries": entries,
+                "plan": pub_out["plan"],
+                "task_cursor": pub_out["task_cursor"],
+            }
+        )
+        assert step_out["cursor"]["stage"] == "dispatch"
+        assert len(captured_requests) == 1
+        step_prompt = captured_requests[0].messages[-1].content
+        assert "ACTIVE_STEP_HINT: pass concise query terms." in step_prompt
+        assert "DECOY_HINT_MUST_NOT_APPEAR" not in step_prompt
+        assert json.dumps(
+            custom_entry.to_descriptor().input_schema, sort_keys=True, separators=(",", ":")
+        ) in step_prompt
+        assert '"limit":5' in step_prompt and '"mode":"strict"' in step_prompt
+        assert "Available sandbox profiles:" not in step_prompt
+        assert "Required output check" not in step_prompt
+
+        merged_args = json.loads(step_out["task_cursor"]["arguments_json"])
+        assert merged_args == {
+            "query": "refurbished dell",
+            "mode": "strict",
+            "limit": 5,
+            "context_doc_id": str(upload_id),
+        }
+
+        dispatch_out = exec_nodes["dispatch"](
+            {
+                "entries": entries + step_out["entries"],
+                "plan": pub_out["plan"],
+                "task_cursor": step_out["task_cursor"],
+            }
+        )
+        assert dispatch_out["cursor"]["stage"] == "verify"
+        assert dispatched_args == [
+            {
+                "query": "refurbished dell",
+                "mode": "strict",
+                "limit": 5,
+                "context_doc_id": str(upload_id),
+            }
+        ]
+        with TestSessionLocal() as db:
+            task_row = db.get(TaskRecord, task_id)
+            assert task_row is not None
+            attempts = db.query(TaskStepAttempt).filter_by(task_id=task_id).all()
+            assert len(attempts) == 1
+            assert attempts[0].status == "succeeded"
+
+        # Invalid merged runtime_params fail schema validation before recording TaskCallBinding.
+        bad_lane = _lane(monkeypatch, tmp_path, with_upload=False, content=goal, max_model_turns=6)
+        bad_execution = bad_lane["execution"].model_copy(
+            update={"allowed_capabilities": (custom_ref,)}
+        )
+        with TestSessionLocal() as db:
+            bad_run = db.get(Run, bad_lane["run_id"])
+            assert bad_run is not None
+            bad_run.execution_configuration = bad_execution.model_dump_json()
+            db.commit()
+        bad_task_id = uuid.uuid5(bad_lane["session_id"], f"task:{bad_lane['message_id']}")
+        bad_plan = TaskPlanV2(
+            task_id=bad_task_id,
+            revision=1,
+            goal=goal,
+            summary="Invalid runtime_params must fail validation before TaskCallBinding.",
+            steps=(
+                TaskStepV2(
+                    id="bad_query_step",
+                    title="Invalid runtime_params",
+                    capability=custom_ref,
+                    runtime_params={"limit": 999},
+                    output_aliases=(),
+                    completion_criteria=(),
+                ),
+            ),
+        )
+        bad_clients = SimpleNamespace(step_turn=step_turn, dispatch=dispatch_call)
+
+        def bad_runtime_factory():
+            return SessionRuntime(
+                owner=SimpleNamespace(stop=lambda: False),
+                claim=bad_lane["claim"],
+                execution=bad_execution,
+                model_config=model_config,
+                session_factory=TestSessionLocal,
+                clients=bad_clients,
+                run_id=bad_lane["run_id"],
+            )
+
+        bad_plan_nodes = build_planning_nodes(runtime_factory=bad_runtime_factory)
+        bad_exec_nodes = build_execution_nodes(runtime_factory=bad_runtime_factory)
+        bad_entries = [
+            {
+                "id": str(uuid.uuid4()),
+                "sequence": 0,
+                "provenance": {
+                    "kind": "message",
+                    "record_id": str(bad_lane["message_id"]),
+                    "run_id": str(bad_lane["run_id"]),
+                },
+                "message": {"role": "user", "content": goal},
+            }
+        ]
+        bad_pub = bad_plan_nodes["publish_plan"](
+            {"plan": json.loads(bad_plan.model_dump_json()), "task_id": str(bad_task_id)}
+        )
+        with pytest.raises(ProviderError) as invalid_args:
+            bad_exec_nodes["task_step"](
+                {
+                    "entries": bad_entries,
+                    "plan": bad_pub["plan"],
+                    "task_cursor": bad_pub["task_cursor"],
+                }
+            )
+        assert invalid_args.value.code == "invalid_request"
+        with TestSessionLocal() as db:
+            refreshed = db.get(TaskRecord, bad_task_id)
+            bindings = json.loads(refreshed.call_bindings_json or "[]")
+            assert not any(b.get("step_id") == "bad_query_step" for b in bindings)
+    finally:
+        unregister_tool_definition("custom_descriptor_query")
+        unregister_tool_definition("decoy_unselected_tool")

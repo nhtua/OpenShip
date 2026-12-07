@@ -863,6 +863,18 @@ def test_expanded_scope_revision_gates_even_in_auto_mode(monkeypatch, tmp_path):
         with_upload=True,
         content="Compute the mean wage and write result.json under key mean",
     )
+    execution = lane["execution"].model_copy(
+        update={
+            "allowed_capabilities": (
+                _cap_ref("python_execute"),
+                _cap_ref("workspace_list_files"),
+            )
+        }
+    )
+    with TestSessionLocal() as db:
+        run_row = db.get(Run, lane["run_id"])
+        run_row.execution_configuration = execution.model_dump_json()
+        db.commit()
 
     class Clients:
         last_attempt_id = None
@@ -900,9 +912,10 @@ def test_expanded_scope_revision_gates_even_in_auto_mode(monkeypatch, tmp_path):
                 }
             ]
             if cls.rev == 2:
+                # Adding a read-only step within already-present capabilities is material, not expanded_scope.
                 steps.append(
                     {
-                        "id": "step-two",
+                        "id": "step-summarize",
                         "title": "Summarize wages",
                         "dependencies": ["step-one"],
                         "capability": None,
@@ -916,6 +929,17 @@ def test_expanded_scope_revision_gates_even_in_auto_mode(monkeypatch, tmp_path):
                                 "output_alias": "result.json",
                             }
                         ],
+                    }
+                )
+            elif cls.rev == 3:
+                # Introducing a new capability ID (workspace_list_files) not in the prior plan expands scope.
+                steps.append(
+                    {
+                        "id": "step-two",
+                        "title": "List workspace files",
+                        "dependencies": ["step-one"],
+                        "capability": "workspace_list_files",
+                        "reviewed_checks": [],
                     }
                 )
             return ProviderTurnResult(
@@ -936,7 +960,7 @@ def test_expanded_scope_revision_gates_even_in_auto_mode(monkeypatch, tmp_path):
     runtime = SessionRuntime(
         owner=None,
         claim=lane["claim"],
-        execution=lane["execution"],  # mode == "auto"
+        execution=execution,  # mode == "auto"
         model_config=RunModelConfig.model_construct(
             schema_version=1,
             primary=SimpleNamespace(id="primary", profile_revision="r" * 64, model="fixture"),
@@ -967,14 +991,24 @@ def test_expanded_scope_revision_gates_even_in_auto_mode(monkeypatch, tmp_path):
         task.verified_steps_json = json.dumps(["step-one"])
         db.commit()
 
+    # Revision 2: adding a read-only step with no new capability classifies as material and does not stall auto mode.
     Clients.rev = 2
     draft_v2 = plan_nodes["draft_plan"]({"entries": entries, "cursor": {}})
     assert draft_v2["plan"]["revision"] == 2
     pub_v2 = plan_nodes["publish_plan"](draft_v2)
-    assert pub_v2["cursor"]["stage"] == "plan_gate"
-    assert pub_v2["cursor"]["revision_class"] == "expanded_scope"
+    assert pub_v2["cursor"]["stage"] == "task_step"
+    assert pub_v2["cursor"]["revision_class"] == "material"
     assert pub_v2["task_cursor"]["verified"] == ["step-one"]
-    gate_out = plan_nodes["plan_gate"](pub_v2)
+
+    # Revision 3: adding a new capability ID triggers expanded_scope and gates even in auto mode.
+    Clients.rev = 3
+    draft_v3 = plan_nodes["draft_plan"]({"entries": entries, "cursor": {}})
+    assert draft_v3["plan"]["revision"] == 3
+    pub_v3 = plan_nodes["publish_plan"](draft_v3)
+    assert pub_v3["cursor"]["stage"] == "plan_gate"
+    assert pub_v3["cursor"]["revision_class"] == "expanded_scope"
+    assert pub_v3["task_cursor"]["verified"] == ["step-one"]
+    gate_out = plan_nodes["plan_gate"](pub_v3)
     assert gate_out["cursor"] is None
     assert "expanded_scope" in gate_out["assistant_response"] or "approval" in gate_out["assistant_response"].lower()
 
@@ -2528,5 +2562,228 @@ def test_validate_optional_citations_raises_valid_provider_error_on_unadmitted_t
     with pytest.raises(ProviderError) as caught:
         validate_optional_citations(catalog, "bad ref message:00000000-0000-0000-0000-000000000000")
     assert caught.value.code == "invalid_response"
+
+
+def _seed_non_python_failed_step(
+    monkeypatch,
+    tmp_path,
+    *,
+    error_code: str | None,
+    result_json: str | None,
+):
+    from src.openship.runs.tasks.models import TaskPlanRecord
+    from src.openship.runs.tasks.v6_contracts import canonical_plan_bytes
+
+    lane = _lane(
+        monkeypatch,
+        tmp_path,
+        with_upload=False,
+        content="Search for refurbished Dell laptops",
+    )
+    task_id = uuid.uuid4()
+    op_id = uuid.uuid4()
+    cap_ref = _cap_ref("brave_web_search")
+    plan = _v2_plan(
+        task_id=task_id,
+        goal="Search for refurbished Dell laptops",
+        steps=(
+            TaskStepV2(
+                id="search",
+                title="Search web for Dell laptops",
+                capability=cap_ref,
+                dependencies=(),
+                output_aliases=(),
+                completion_criteria=(),
+            ),
+        ),
+    )
+    plan_bytes = canonical_plan_bytes(plan)
+    plan_digest = hashlib.sha256(plan_bytes).hexdigest()
+
+    with TestSessionLocal() as db:
+        db.add(
+            TaskRecord(
+                id=task_id,
+                run_id=lane["run_id"],
+                conversation_id=lane["conversation_id"],
+                project_id=lane["project_id"],
+                initiator_id=lane["user_id"],
+                scope="conversation",
+                mode="auto",
+                graph_version=6,
+                current_revision=1,
+                status="running",
+                digest=plan_digest,
+            )
+        )
+        db.add(
+            TaskPlanRecord(
+                task_id=task_id,
+                run_id=lane["run_id"],
+                revision=1,
+                digest=plan_digest,
+                status="validated",
+                plan_json=plan_bytes.decode("utf-8"),
+            )
+        )
+        db.add(
+            ToolOperation(
+                id=op_id,
+                run_id=lane["run_id"],
+                conversation_id=lane["conversation_id"],
+                project_id=lane["project_id"],
+                principal_id=lane["user_id"],
+                logical_call_id="search:1:1",
+                capability_id="brave_web_search",
+                capability_version=cap_ref.version,
+                manifest_digest=cap_ref.manifest_digest,
+                arguments_json='{"query":"refurbished Dell laptop"}',
+                arguments_digest=_digest("args"),
+                request_digest=_digest("req"),
+                configuration_revision="rev-1",
+                execution_bundle_digest=_digest("bundle"),
+                status="failed",
+                error_code=error_code,
+                result_json=result_json,
+            )
+        )
+        db.flush()
+        db.add(
+            TaskStepAttempt(
+                task_id=task_id,
+                run_id=lane["run_id"],
+                plan_revision=1,
+                step_id="search",
+                ordinal=1,
+                graph_version=6,
+                cycle_id=uuid.uuid4(),
+                cycle_ordinal=1,
+                operation_id=op_id,
+                status="failed",
+                diagnostic_artifact_id=None,
+                diagnostic_digest=None,
+                finished_at=datetime.now(UTC),
+            )
+        )
+        db.commit()
+    return lane, task_id, op_id
+
+
+def test_non_python_tool_failure_diagnoses_via_tool_failure_report(monkeypatch, tmp_path):
+    """Non-Python steps without diag_artifact project ToolFailureReportV1 in diagnose_failure."""
+    from src.openship.runs.nodes.repair import build_nodes as build_repair_nodes
+
+    lane, task_id, op_id = _seed_non_python_failed_step(
+        monkeypatch,
+        tmp_path,
+        error_code="rate_limited",
+        result_json=json.dumps({"message": "429 Too Many Requests"}),
+    )
+    captured_requests = []
+
+    class Clients:
+        last_attempt_id = None
+
+        @staticmethod
+        def diagnose_failure(req):
+            captured_requests.append(req)
+            return ProviderTurnResult(
+                text=json.dumps(
+                    {
+                        "diagnosis": "Search provider rate limited the request.",
+                        "corrected_approach": "Retry search with a narrower query.",
+                    }
+                ),
+                selected_profile_id="primary",
+                finish_reason="stop",
+            )
+
+    runtime = SessionRuntime(
+        owner=None,
+        claim=lane["claim"],
+        execution=lane["execution"],
+        model_config=RunModelConfig.model_construct(
+            schema_version=1,
+            primary=SimpleNamespace(id="primary", profile_revision="r" * 64, model="fixture"),
+            fallbacks=(),
+            limits=RunLimits(),
+        ),
+        session_factory=TestSessionLocal,
+        clients=Clients(),
+        run_id=lane["run_id"],
+    )
+    repair_nodes = build_repair_nodes(runtime_factory=lambda: runtime)
+    entries = [
+        ConversationEntry(
+            id=uuid.uuid4(),
+            sequence=0,
+            provenance=EntryProvenance(
+                kind="message", record_id=lane["message_id"], run_id=lane["run_id"]
+            ),
+            message={"role": "user", "content": "Search for refurbished Dell laptops"},
+        ).model_dump(mode="json")
+    ]
+    out = repair_nodes["diagnose_failure"](
+        {
+            "task_id": str(task_id),
+            "entries": entries,
+            "task_cursor": {"step_id": "search", "attempt": 1, "operation_id": str(op_id)},
+        }
+    )
+    assert out["cursor"]["stage"] == "prepare_repair"
+    assert "stopped" not in out["task_cursor"]
+    assert out["task_cursor"]["repair_step_id"] == "search"
+    assert "Search provider rate limited" in out["task_cursor"]["repair_diagnosis"]
+    assert out["task_cursor"]["failure_fingerprint"]
+    assert len(captured_requests) == 1
+    prompt_text = captured_requests[0].messages[-1].content
+    assert "Capability: brave_web_search; error_code=rate_limited; retryable=True" in prompt_text
+    assert "Summary: 429 Too Many Requests" in prompt_text
+
+
+def test_diagnose_failure_missing_diagnostic_report_guard(monkeypatch, tmp_path):
+    """missing_diagnostic_report still fires when neither diag_artifact nor op error/result exists."""
+    from src.openship.runs.nodes.repair import build_nodes as build_repair_nodes
+
+    lane, task_id, op_id = _seed_non_python_failed_step(
+        monkeypatch,
+        tmp_path,
+        error_code=None,
+        result_json=None,
+    )
+    runtime = SessionRuntime(
+        owner=None,
+        claim=lane["claim"],
+        execution=lane["execution"],
+        model_config=RunModelConfig.model_construct(
+            schema_version=1,
+            primary=SimpleNamespace(id="primary", profile_revision="r" * 64, model="fixture"),
+            fallbacks=(),
+            limits=RunLimits(),
+        ),
+        session_factory=TestSessionLocal,
+        clients=SimpleNamespace(last_attempt_id=None),
+        run_id=lane["run_id"],
+    )
+    repair_nodes = build_repair_nodes(runtime_factory=lambda: runtime)
+    entries = [
+        ConversationEntry(
+            id=uuid.uuid4(),
+            sequence=0,
+            provenance=EntryProvenance(
+                kind="message", record_id=lane["message_id"], run_id=lane["run_id"]
+            ),
+            message={"role": "user", "content": "Search for refurbished Dell laptops"},
+        ).model_dump(mode="json")
+    ]
+    out = repair_nodes["diagnose_failure"](
+        {
+            "task_id": str(task_id),
+            "entries": entries,
+            "task_cursor": {"step_id": "search", "attempt": 1, "operation_id": str(op_id)},
+        }
+    )
+    assert out["task_cursor"]["stopped"] == "missing_diagnostic_report"
+    assert out["cursor"]["stage"] == "repair_stop"
 
 

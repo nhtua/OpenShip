@@ -11,7 +11,14 @@ from collections.abc import Iterable
 from typing import Literal
 
 from .contracts import TaskAction, TaskAssessment, TaskLimits, TaskPlan, TaskProgress
-from .v6_contracts import TaskPlanV2, canonical_plan_bytes
+from .v6_contracts import TaskPlanV2, TaskPlanV3, TaskStepV2, canonical_plan_bytes
+
+_RISK_TIER_RANK: dict[str, int] = {
+    "read_only_local": 0,
+    "read_only_external": 1,
+    "mutating_local": 2,
+    "mutating_external": 3,
+}
 
 _LIMITS = TaskLimits()
 _TERMINAL_STATUSES = frozenset({"unknown", "blocked", "failed", "cancelled"})
@@ -90,40 +97,143 @@ def _repair_made_no_progress(progress: TaskProgress, step_id: str) -> bool:
     )
 
 
-def classify_revision(
-    previous: TaskPlan | TaskPlanV2, proposed: TaskPlan | TaskPlanV2
-) -> Literal["repair", "material", "expanded_scope"]:
-    """Which revision boundary a proposed plan crosses.
+def _is_mutating_tier(risk_tier: str) -> bool:
+    return risk_tier.startswith("mutating_")
 
-    A repair keeps the same steps, capabilities and profile choices and changes
-    only what a step works on, so it stays inside the reviewed scope. Re-choosing
-    a capability, a profile or the dependency shape is a different approach and
-    therefore material: it needs a new review. Adding or removing steps, or
-    reaching beyond the previous plan's pinned capability, profile and output
-    sets, expands scope and always asks the user, in either mode.
-    """
-    if isinstance(previous, TaskPlanV2) or isinstance(proposed, TaskPlanV2):
-        if not isinstance(previous, TaskPlanV2) or not isinstance(proposed, TaskPlanV2):
+
+def _step_risk_tier(step: TaskStepV2) -> str:
+    """Resolve one step's CapabilityDescriptor risk_tier, defaulting read_only_local."""
+    if step.capability is None:
+        return "read_only_local"
+    try:
+        from ...capabilities.definitions import get_tool_definition_by_id
+
+        return get_tool_definition_by_id(step.capability.id).to_descriptor().risk_tier
+    except LookupError:
+        return "read_only_local"
+
+
+def _classify_v6_revision(
+    previous: TaskPlanV2 | TaskPlanV3, proposed: TaskPlanV2 | TaskPlanV3
+) -> Literal["repair", "material", "expanded_scope"]:
+    if type(previous) is not type(proposed):
+        return "expanded_scope"
+
+    prior = {step.id: step for step in previous.steps}
+    proposed_by_id = {step.id: step for step in proposed.steps}
+
+    prior_cap_ids = {
+        step.capability.id for step in previous.steps if step.capability is not None
+    }
+    if isinstance(previous, TaskPlanV3):
+        prior_cap_ids |= set(previous.approved_capabilities)
+    proposed_cap_ids = {
+        step.capability.id for step in proposed.steps if step.capability is not None
+    }
+    if isinstance(proposed, TaskPlanV3):
+        proposed_cap_ids |= set(proposed.approved_capabilities)
+    if not proposed_cap_ids <= prior_cap_ids:
+        return "expanded_scope"
+
+    prior_tiers = {step.id: _step_risk_tier(step) for step in previous.steps}
+    proposed_tiers = {step.id: _step_risk_tier(step) for step in proposed.steps}
+    prev_max_rank = max(
+        (_RISK_TIER_RANK.get(tier, 0) for tier in prior_tiers.values()),
+        default=0,
+    )
+    if isinstance(previous, TaskPlanV3):
+        prev_max_rank = max(prev_max_rank, _RISK_TIER_RANK.get(previous.max_risk_tier, 0))
+    if isinstance(proposed, TaskPlanV3) and (
+        _RISK_TIER_RANK.get(proposed.max_risk_tier, 0) > prev_max_rank
+    ):
+        return "expanded_scope"
+
+    for step in proposed.steps:
+        tier = proposed_tiers[step.id]
+        if _RISK_TIER_RANK.get(tier, 0) > prev_max_rank:
             return "expanded_scope"
-        prior = {step.id: step for step in previous.steps}
-        if {step.id for step in proposed.steps} != set(prior):
+        if step.execution_mode == "for_each" and _is_mutating_tier(tier):
             return "expanded_scope"
-        material = (
-            proposed.goal != previous.goal
-            or proposed.constraints != previous.constraints
+        earlier = prior.get(step.id)
+        if _is_mutating_tier(tier) and (
+            earlier is None or not _is_mutating_tier(prior_tiers[earlier.id])
+        ):
+            return "expanded_scope"
+
+    archived_ids = (
+        {
+            archived_id
+            for milestone in proposed.milestones
+            for archived_id in milestone.archived_step_ids
+        }
+        if isinstance(proposed, TaskPlanV3)
+        else set()
+    )
+    for step_id, earlier in prior.items():
+        if not _is_mutating_tier(prior_tiers[step_id]):
+            continue
+        if step_id in archived_ids and step_id not in proposed_by_id:
+            continue
+        current = proposed_by_id.get(step_id)
+        if current is None or not _is_mutating_tier(proposed_tiers[step_id]):
+            return "expanded_scope"
+        if (
+            current.runtime_params != earlier.runtime_params
+            or current.output_aliases != earlier.output_aliases
+        ):
+            return "expanded_scope"
+
+    material = (
+        proposed.goal != previous.goal
+        or proposed.constraints != previous.constraints
+        or set(proposed_by_id) != set(prior)
+        or (
+            isinstance(previous, TaskPlanV3)
+            and isinstance(proposed, TaskPlanV3)
+            and proposed.milestones != previous.milestones
         )
+    )
+    if not material:
         for step in proposed.steps:
             earlier = prior[step.id]
-            if not set(step.output_aliases) <= set(earlier.output_aliases):
-                return "expanded_scope"
             if (
                 step.dependencies != earlier.dependencies
                 or step.capability != earlier.capability
                 or step.profile_id != earlier.profile_id
                 or step.completion_criteria != earlier.completion_criteria
+                or step.output_aliases != earlier.output_aliases
+                or step.execution_mode != earlier.execution_mode
+                or step.for_each != earlier.for_each
+                or step.milestone_id != earlier.milestone_id
             ):
                 material = True
-        return "material" if material else "repair"
+                break
+    return "material" if material else "repair"
+
+
+def classify_revision(
+    previous: TaskPlan | TaskPlanV2 | TaskPlanV3,
+    proposed: TaskPlan | TaskPlanV2 | TaskPlanV3,
+) -> Literal["repair", "material", "expanded_scope"]:
+    """Which revision boundary a proposed plan crosses.
+
+    A repair keeps the same steps, capabilities and profile choices and changes
+    only what a step works on, so it stays inside the reviewed scope. For
+    ``TaskPlanV2`` / ``TaskPlanV3``, ``expanded_scope`` triggers only when a
+    new capability ID is introduced (outside ``approved_capabilities``), a step
+    escalates risk tier (into ``mutating_*`` or above the previous maximum),
+    ``for_each`` is used on a ``mutating_*`` step, or a ``mutating_*`` step is
+    added, removed (without archival), or has its ``runtime_params`` or aliases
+    changed; refining or adding ``read_only_*`` steps within already-approved
+    capabilities classifies as ``material`` (or ``repair`` when step definitions
+    stay intact).
+    """
+    is_v6_prev = isinstance(previous, (TaskPlanV2, TaskPlanV3))
+    is_v6_prop = isinstance(proposed, (TaskPlanV2, TaskPlanV3))
+    if is_v6_prev or is_v6_prop:
+        if not is_v6_prev or not is_v6_prop:
+            return "expanded_scope"
+        return _classify_v6_revision(previous, proposed)
 
     prior = {step.id: step for step in previous.steps}
     if {step.id for step in proposed.steps} != set(prior):
@@ -154,31 +264,47 @@ def classify_revision(
 
 
 def partition_revision_steps(
-    previous: TaskPlanV2,
-    proposed: TaskPlanV2,
+    previous: TaskPlanV2 | TaskPlanV3,
+    proposed: TaskPlanV2 | TaskPlanV3,
     *,
     verified_step_ids: Iterable[str] = (),
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return ``(unaffected_verified, invalidated)`` across a ``TaskPlanV2`` revision.
+    """Return ``(unaffected_verified, invalidated)`` across a v6 plan revision.
 
     A verified step stays unaffected only when its own canonical step definition
     is byte-identical to ``previous``, every ancestor in ``proposed`` is too, and
-    plan-level goal/summary/constraints did not move. Any changed step or
-    descendant of a changed step is invalidated.
+    plan-level goal/summary/constraints did not move — or, for ``TaskPlanV3``
+    rolling-horizon archival, when the step was settled and explicitly archived
+    into ``milestone.archived_step_ids`` while goal and constraints stayed intact.
+    Any changed step or descendant of a changed step is invalidated.
     """
-    plan_level_changed = (
+    goal_or_constraints_changed = (
         proposed.goal != previous.goal
-        or proposed.summary != previous.summary
         or proposed.constraints != previous.constraints
     )
+    plan_level_changed = goal_or_constraints_changed or proposed.summary != previous.summary
     prior_steps = {step.id: step for step in previous.steps}
     new_steps = {step.id: step for step in proposed.steps}
+    archived_ids = (
+        {
+            archived_id
+            for milestone in proposed.milestones
+            for archived_id in milestone.archived_step_ids
+        }
+        if isinstance(proposed, TaskPlanV3)
+        else set()
+    )
+    verified = [step_id for step_id in verified_step_ids if isinstance(step_id, str)]
+    verified_set = set(verified)
     affected_cache: dict[str, bool] = {}
 
     def _is_affected(step_id: str) -> bool:
         cached = affected_cache.get(step_id)
         if cached is not None:
             return cached
+        if step_id in archived_ids and step_id in verified_set and not goal_or_constraints_changed:
+            affected_cache[step_id] = False
+            return False
         if plan_level_changed:
             affected_cache[step_id] = True
             return True
@@ -191,7 +317,6 @@ def partition_revision_steps(
         affected_cache[step_id] = affected
         return affected
 
-    verified = [step_id for step_id in verified_step_ids if isinstance(step_id, str)]
     kept = tuple(
         step_id
         for step_id in verified
@@ -201,7 +326,11 @@ def partition_revision_steps(
     invalidated = tuple(
         dict.fromkeys(
             [
-                *(step_id for step_id in verified if step_id not in kept_set),
+                *(
+                    step_id
+                    for step_id in verified
+                    if step_id not in kept_set and step_id not in archived_ids
+                ),
                 *(step.id for step in proposed.steps if _is_affected(step.id)),
             ]
         )

@@ -118,9 +118,9 @@ from ..runs.tasks.v6_contracts import (
     ExecutionConfigV6,
     SettledFailure,
     TaskAttemptV2,
-    TaskPlanV2,
     TaskProgressV2,
     completion_stop_v6,
+    parse_canonical_plan,
 )
 from ..runs.tasks.v6_state import record_v6_step_verification
 from ..runs.tasks.v6_verification import verify_step_v6
@@ -1842,7 +1842,7 @@ def build_task_graph(
                         .one_or_none()
                     )
                     plan = (
-                        TaskPlanV2.model_validate_json(plan_row.plan_json)
+                        parse_canonical_plan(plan_row.plan_json)
                         if plan_row is not None
                         else None
                     )

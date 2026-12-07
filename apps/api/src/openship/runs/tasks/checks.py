@@ -12,12 +12,14 @@ import hashlib
 import io
 import json
 import math
+import re
 import struct
 import warnings
 import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
+from typing import Any
 from uuid import UUID
 
 from PIL import Image, UnidentifiedImageError
@@ -751,3 +753,340 @@ def evaluate_criterion(
             f"evidence could not be safely parsed ({type(exc).__name__})",
             ref,
         )
+
+
+_MAX_OBSERVATION_SCHEMA_DEPTH = 16
+
+
+def _json_equal(left: object, right: object) -> bool:
+    """Compare decoded JSON values without treating bool as int."""
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(_json_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
+def _matches_json_type(value: object, expected_type: str) -> bool:
+    if expected_type == "null":
+        return value is None
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        )
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "object":
+        return isinstance(value, dict)
+    return False
+
+
+def _resolve_schema_ref(
+    ref: str, root_schema: Mapping[str, Any]
+) -> Mapping[str, Any] | None:
+    if ref == "#":
+        return root_schema
+    if not ref.startswith("#/"):
+        return None
+    target: object = root_schema
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(target, Mapping) or part not in target:
+            return None
+        target = target[part]
+    return target if isinstance(target, Mapping) else None
+
+
+def _validate_numeric_bounds(
+    value: float, schema: Mapping[str, Any], path: str
+) -> str | None:
+    if not math.isfinite(value):
+        return f"{path} must be a finite number"
+    minimum = schema.get("minimum")
+    if isinstance(minimum, (int, float)) and not isinstance(minimum, bool) and value < minimum:
+        return f"{path} is below minimum {minimum}"
+    maximum = schema.get("maximum")
+    if isinstance(maximum, (int, float)) and not isinstance(maximum, bool) and value > maximum:
+        return f"{path} exceeds maximum {maximum}"
+    excl_min = schema.get("exclusiveMinimum")
+    if isinstance(excl_min, (int, float)) and not isinstance(excl_min, bool) and value <= excl_min:
+        return f"{path} must be greater than {excl_min}"
+    excl_max = schema.get("exclusiveMaximum")
+    if isinstance(excl_max, (int, float)) and not isinstance(excl_max, bool) and value >= excl_max:
+        return f"{path} must be less than {excl_max}"
+    return None
+
+
+def _validate_string_bounds(
+    value: str, schema: Mapping[str, Any], path: str
+) -> str | None:
+    min_len = schema.get("minLength")
+    if isinstance(min_len, int) and not isinstance(min_len, bool) and len(value) < min_len:
+        return f"{path} length is below minLength {min_len}"
+    max_len = schema.get("maxLength")
+    if isinstance(max_len, int) and not isinstance(max_len, bool) and len(value) > max_len:
+        return f"{path} length exceeds maxLength {max_len}"
+    pattern = schema.get("pattern")
+    if isinstance(pattern, str):
+        try:
+            if re.search(pattern, value) is None:
+                return f"{path} does not match pattern {pattern!r}"
+        except re.error:
+            return f"{path} has an invalid schema pattern"
+    return None
+
+
+def _validate_schema_node(
+    value: object,
+    schema: Mapping[str, Any],
+    *,
+    root_schema: Mapping[str, Any],
+    path: str,
+    depth: int,
+    active_refs: frozenset[str],
+) -> str | None:
+    if depth > _MAX_OBSERVATION_SCHEMA_DEPTH:
+        return f"{path} exceeds maximum schema validation depth"
+
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        if ref in active_refs:
+            return f"{path} contains a cyclic schema reference {ref}"
+        resolved = _resolve_schema_ref(ref, root_schema)
+        if resolved is None:
+            return f"{path} references unknown schema {ref}"
+        err = _validate_schema_node(
+            value,
+            resolved,
+            root_schema=root_schema,
+            path=path,
+            depth=depth + 1,
+            active_refs=active_refs | {ref},
+        )
+        if err is not None:
+            return err
+
+    if "const" in schema and not _json_equal(value, schema["const"]):
+        return f"{path} does not match const {schema['const']!r}"
+
+    enum_values = schema.get("enum")
+    if isinstance(enum_values, (list, tuple)) and not any(
+        _json_equal(value, item) for item in enum_values
+    ):
+        return f"{path} is not one of the allowed enum values"
+
+    expected_type = schema.get("type")
+    if isinstance(expected_type, str):
+        if not _matches_json_type(value, expected_type):
+            return f"{path} expected type {expected_type}"
+    elif isinstance(expected_type, (list, tuple)) and not any(
+        isinstance(item, str) and _matches_json_type(value, item)
+        for item in expected_type
+    ):
+        return f"{path} expected one of types {list(expected_type)}"
+
+    for key in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(key)
+        if not isinstance(branches, (list, tuple)):
+            continue
+        if key == "allOf":
+            for branch in branches:
+                if isinstance(branch, Mapping):
+                    err = _validate_schema_node(
+                        value,
+                        branch,
+                        root_schema=root_schema,
+                        path=path,
+                        depth=depth + 1,
+                        active_refs=active_refs,
+                    )
+                    if err is not None:
+                        return err
+        elif key == "anyOf":
+            if not any(
+                isinstance(branch, Mapping)
+                and _validate_schema_node(
+                    value,
+                    branch,
+                    root_schema=root_schema,
+                    path=path,
+                    depth=depth + 1,
+                    active_refs=active_refs,
+                )
+                is None
+                for branch in branches
+            ):
+                return f"{path} does not satisfy anyOf"
+        else:
+            matches = sum(
+                1
+                for branch in branches
+                if isinstance(branch, Mapping)
+                and _validate_schema_node(
+                    value,
+                    branch,
+                    root_schema=root_schema,
+                    path=path,
+                    depth=depth + 1,
+                    active_refs=active_refs,
+                )
+                is None
+            )
+            if matches != 1:
+                return f"{path} must satisfy exactly one oneOf branch"
+
+    not_schema = schema.get("not")
+    if isinstance(not_schema, Mapping) and (
+        _validate_schema_node(
+            value,
+            not_schema,
+            root_schema=root_schema,
+            path=path,
+            depth=depth + 1,
+            active_refs=active_refs,
+        )
+        is None
+    ):
+        return f"{path} must not match disallowed schema"
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        err = _validate_numeric_bounds(value, schema, path)
+        if err is not None:
+            return err
+
+    if isinstance(value, str):
+        err = _validate_string_bounds(value, schema, path)
+        if err is not None:
+            return err
+
+    if isinstance(value, list):
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and not isinstance(min_items, bool) and len(value) < min_items:
+            return f"{path} has fewer than minItems {min_items}"
+        max_items = schema.get("maxItems")
+        if isinstance(max_items, int) and not isinstance(max_items, bool) and len(value) > max_items:
+            return f"{path} has more than maxItems {max_items}"
+        prefix_items = schema.get("prefixItems")
+        start_idx = 0
+        if isinstance(prefix_items, (list, tuple)):
+            for idx, item_schema in enumerate(prefix_items):
+                if idx >= len(value):
+                    break
+                if isinstance(item_schema, Mapping):
+                    err = _validate_schema_node(
+                        value[idx],
+                        item_schema,
+                        root_schema=root_schema,
+                        path=f"{path}[{idx}]",
+                        depth=depth + 1,
+                        active_refs=active_refs,
+                    )
+                    if err is not None:
+                        return err
+                start_idx = idx + 1
+        items_schema = schema.get("items")
+        if isinstance(items_schema, Mapping):
+            for idx in range(start_idx, len(value)):
+                err = _validate_schema_node(
+                    value[idx],
+                    items_schema,
+                    root_schema=root_schema,
+                    path=f"{path}[{idx}]",
+                    depth=depth + 1,
+                    active_refs=active_refs,
+                )
+                if err is not None:
+                    return err
+
+    if isinstance(value, dict):
+        required = schema.get("required")
+        if isinstance(required, (list, tuple)):
+            missing = [
+                key
+                for key in required
+                if isinstance(key, str) and key not in value
+            ]
+            if missing:
+                return f"{path} missing required keys: {', '.join(missing)}"
+        properties = schema.get("properties")
+        prop_map = properties if isinstance(properties, Mapping) else {}
+        for key, item in value.items():
+            subschema = prop_map.get(key)
+            if isinstance(subschema, Mapping):
+                err = _validate_schema_node(
+                    item,
+                    subschema,
+                    root_schema=root_schema,
+                    path=f"{path}.{key}",
+                    depth=depth + 1,
+                    active_refs=active_refs,
+                )
+                if err is not None:
+                    return err
+        additional = schema.get("additionalProperties")
+        if additional is False:
+            extras = [key for key in value if key not in prop_map]
+            if extras:
+                return f"{path} has unexpected properties: {', '.join(extras)}"
+        elif isinstance(additional, Mapping):
+            for key, item in value.items():
+                if key in prop_map:
+                    continue
+                err = _validate_schema_node(
+                    item,
+                    additional,
+                    root_schema=root_schema,
+                    path=f"{path}.{key}",
+                    depth=depth + 1,
+                    active_refs=active_refs,
+                )
+                if err is not None:
+                    return err
+
+    return None
+
+
+def validate_observation_schema(
+    value: object, schema: Mapping[str, Any] | None
+) -> tuple[bool, str]:
+    """Validate a decoded JSON observation against a bounded JSON schema subset."""
+    if not schema:
+        return True, "no output schema constraints declared"
+    if not isinstance(schema, Mapping):
+        return False, "observation output_schema must be a JSON object"
+    err = _validate_schema_node(
+        value,
+        schema,
+        root_schema=schema,
+        path="$",
+        depth=0,
+        active_refs=frozenset(),
+    )
+    if err is not None:
+        return False, err
+    return True, "observation matches output_schema"
+
+
+def validate_observation_bytes(
+    data: bytes, schema: Mapping[str, Any] | None
+) -> tuple[bool, str]:
+    """Decode strict JSON observation bytes and validate against ``schema``."""
+    try:
+        value = _json(data)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OverflowError, RecursionError) as exc:
+        return False, f"observation is not valid strict JSON ({type(exc).__name__})"
+    return validate_observation_schema(value, schema)

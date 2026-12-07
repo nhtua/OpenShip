@@ -1575,3 +1575,442 @@ def test_non_string_check_kind_is_an_invalid_response_not_a_type_error():
             input_selectors=(),
         )
     assert refused.value.code == "invalid_response"
+
+
+def _seed_operation_verification_lane(
+    monkeypatch,
+    tmp_path,
+    *,
+    capability_id: str,
+    attempt_status: str = "succeeded",
+    operation_status: str = "succeeded",
+    result_payload: dict | None = None,
+    tamper_digest: bool = False,
+    foreign_task: bool = False,
+    skipped: bool = False,
+    step_revision: int = 1,
+    current_revision: int = 1,
+    extra_step: bool = False,
+):
+    from src.openship.capabilities.definitions import get_tool_definition_by_id
+
+    _store(monkeypatch, tmp_path)
+    entry = get_tool_definition_by_id(capability_id)
+    cap_ref = CapabilityRef(
+        id=entry.manifest.id,
+        version=entry.manifest.version,
+        manifest_digest=entry.manifest.manifest_digest,
+    )
+    payload_dict = result_payload if result_payload is not None else {"ok": True}
+    payload_bytes = json.dumps(payload_dict).encode("utf-8")
+    payload_digest = (
+        hashlib.sha256(b'{"tampered": true}').hexdigest()
+        if tamper_digest
+        else hashlib.sha256(payload_bytes).hexdigest()
+    )
+    with TestSessionLocal() as db:
+        suffix = uuid.uuid4().hex[:8]
+        user = User(username=f"v6mode_{suffix}", email=f"v6mode_{suffix}@test", password_hash="x")
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name=suffix)
+        db.add(project)
+        db.flush()
+        conversation = Conversation(user_id=user.id, project_id=project.id, title="v6-mode")
+        db.add(conversation)
+        db.flush()
+        session = ConversationSession(
+            id=uuid.uuid4(),
+            conversation_id=conversation.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="active",
+            input_frontier=1,
+        )
+        db.add(session)
+        db.flush()
+        run = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            session_id=session.id,
+            graph_thread_id=str(session.id),
+            status="running",
+            kind="chat",
+            graph_version=6,
+            fence=1,
+            attempt=1,
+            execution_configuration="{}",
+        )
+        db.add(run)
+        db.flush()
+        other_run = None
+        if foreign_task:
+            other_conv = Conversation(user_id=user.id, project_id=project.id, title="v6-mode-other")
+            db.add(other_conv)
+            db.flush()
+            other_session = ConversationSession(
+                id=uuid.uuid4(),
+                conversation_id=other_conv.id,
+                project_id=project.id,
+                epoch=1,
+                graph_version=6,
+                state_version=1,
+                status="active",
+                input_frontier=1,
+            )
+            db.add(other_session)
+            db.flush()
+            other_run = Run(
+                conversation_id=other_conv.id,
+                project_id=project.id,
+                session_id=other_session.id,
+                graph_thread_id=str(other_session.id),
+                status="running",
+                kind="chat",
+                graph_version=6,
+                fence=1,
+                attempt=1,
+                execution_configuration="{}",
+            )
+            db.add(other_run)
+            db.flush()
+
+        task_id = uuid.uuid5(session.id, "task:" + str(run.id))
+        steps = [
+            TaskStepV2(
+                id="run-op",
+                title="Execute tool step",
+                capability=cap_ref,
+                completion_criteria=(),
+            )
+        ]
+        if extra_step:
+            steps.append(
+                TaskStepV2(
+                    id="follow-up",
+                    title="Follow up",
+                    dependencies=("run-op",),
+                    capability=cap_ref,
+                    completion_criteria=(),
+                )
+            )
+        plan = TaskPlanV2(
+            schema_version=2,
+            task_id=task_id,
+            revision=current_revision,
+            goal="Verify descriptor verification_mode dispatch",
+            summary="Verify step without completion_criteria.",
+            steps=tuple(steps),
+        )
+        stored = canonical_plan_bytes(plan)
+        digest = hashlib.sha256(stored).hexdigest()
+        db.add(
+            TaskRecord(
+                id=task_id,
+                run_id=run.id,
+                project_id=project.id,
+                conversation_id=conversation.id,
+                initiator_id=user.id,
+                scope="conversation",
+                mode="auto",
+                graph_version=6,
+                current_revision=current_revision,
+                status="running",
+                digest=digest,
+                skipped_steps_json=json.dumps(["run-op"]) if skipped else "[]",
+            )
+        )
+        db.flush()
+        if step_revision != current_revision:
+            old_plan = plan.model_copy(
+                update={
+                    "revision": step_revision,
+                    "steps": (
+                        TaskStepV2(
+                            id="run-op",
+                            title="Execute tool step (previous revision)",
+                            capability=cap_ref,
+                            completion_criteria=(),
+                        ),
+                    ),
+                }
+            )
+            old_bytes = canonical_plan_bytes(old_plan)
+            db.add(
+                TaskPlanRecord(
+                    task_id=task_id,
+                    run_id=run.id,
+                    revision=step_revision,
+                    digest=hashlib.sha256(old_bytes).hexdigest(),
+                    status="validated",
+                    plan_json=old_bytes.decode("utf-8"),
+                )
+            )
+        db.add(
+            TaskPlanRecord(
+                task_id=task_id,
+                run_id=run.id,
+                revision=current_revision,
+                digest=digest,
+                status="validated",
+                plan_json=stored.decode("utf-8"),
+            )
+        )
+        db.flush()
+        op = None
+        if attempt_status != "missing":
+            op = ToolOperation(
+                run_id=other_run.id if other_run is not None else run.id,
+                project_id=project.id,
+                conversation_id=conversation.id,
+                principal_id=user.id,
+                logical_call_id="op:1",
+                capability_id=capability_id,
+                capability_version=cap_ref.version,
+                manifest_digest=cap_ref.manifest_digest,
+                arguments_json="{}",
+                arguments_digest="a" * 64,
+                request_digest=uuid.uuid4().hex + "0" * 32,
+                input_artifact_refs="[]",
+                configuration_revision="1",
+                execution_bundle_digest="f" * 64,
+                status=operation_status,
+                result_json=payload_bytes.decode("utf-8"),
+                result_digest=payload_digest,
+                output_artifact_ids="[]",
+            )
+            db.add(op)
+            db.flush()
+            db.add(
+                TaskStepAttempt(
+                    task_id=task_id,
+                    run_id=run.id,
+                    plan_revision=step_revision,
+                    step_id="run-op",
+                    ordinal=1,
+                    graph_version=6,
+                    status=attempt_status,
+                    operation_id=op.id,
+                    result_digest=payload_digest,
+                )
+            )
+            db.flush()
+        db.commit()
+        claim = Claim(
+            run_id=run.id,
+            fence=1,
+            lease_until=datetime.now(UTC) + timedelta(minutes=5),
+            worker_id="v6-mode-worker",
+            user_id=user.id,
+        )
+        return {
+            "task_id": task_id,
+            "claim": claim,
+            "plan": plan,
+            "operation_id": op.id if op is not None else None,
+        }
+
+
+def test_execution_outcome_verification_mode_and_completion_stop(monkeypatch, tmp_path):
+    """execution_outcome verifies without completion_criteria and passes completion_stop_v6."""
+    from src.openship.runs.tasks.v6_contracts import completion_stop_v6
+
+    lane = _seed_operation_verification_lane(
+        monkeypatch,
+        tmp_path,
+        capability_id="brave_web_search",
+        result_payload={"results": [{"url": "https://example.com"}]},
+    )
+    with TestSessionLocal() as db:
+        report = verify_step_v6(db, claim=lane["claim"], task_id=lane["task_id"], step_id="run-op")
+    assert report.status == "passed"
+    assert len(report.outcomes) == 1
+    assert report.outcomes[0].criterion_id == "execution_outcome"
+    assert report.outcomes[0].status == "passed"
+    assert report.evidence_refs == (lane["operation_id"],)
+    assert completion_stop_v6(plan=lane["plan"], step_id="run-op", report=report) is None
+
+    # Failed attempt -> failed report + completion_stop_v6 blocks cleanly.
+    failed = _seed_operation_verification_lane(
+        monkeypatch,
+        tmp_path,
+        capability_id="brave_web_search",
+        attempt_status="failed",
+        operation_status="failed",
+    )
+    with TestSessionLocal() as db:
+        failed_report = verify_step_v6(
+            db, claim=failed["claim"], task_id=failed["task_id"], step_id="run-op"
+        )
+    assert failed_report.status == "failed"
+    assert failed_report.outcomes[0].criterion_id == "execution_outcome"
+    stop = completion_stop_v6(plan=failed["plan"], step_id="run-op", report=failed_report)
+    assert stop is not None and stop.disposition == "blocked"
+    assert stop.criterion_id == "execution_outcome"
+
+    # Skipped, missing attempt, foreign operation, and stale changed revision all stay needs_input.
+    for kwargs in (
+        {"skipped": True},
+        {"attempt_status": "missing"},
+        {"foreign_task": True},
+        {"step_revision": 1, "current_revision": 2},
+    ):
+        bad = _seed_operation_verification_lane(
+            monkeypatch, tmp_path, capability_id="brave_web_search", **kwargs
+        )
+        with TestSessionLocal() as db:
+            bad_report = verify_step_v6(
+                db, claim=bad["claim"], task_id=bad["task_id"], step_id="run-op"
+            )
+        assert bad_report.status == "needs_input"
+        assert bad_report.outcomes[0].status == "needs_input"
+
+    # Multi-step plan with execution_outcome: unverified second step blocks cleanly without "criterion None".
+    multi = _seed_operation_verification_lane(
+        monkeypatch, tmp_path, capability_id="brave_web_search", extra_step=True
+    )
+    with TestSessionLocal() as db:
+        multi_report = verify_step_v6(
+            db, claim=multi["claim"], task_id=multi["task_id"], step_id="run-op"
+        )
+    assert multi_report.status == "passed"
+    multi_stop = completion_stop_v6(
+        plan=multi["plan"], step_id="run-op", report=multi_report, verified_step_ids=()
+    )
+    assert multi_stop is not None
+    assert multi_stop.step_id == "follow-up"
+    assert "None" not in multi_stop.message
+    assert (
+        completion_stop_v6(
+            plan=multi["plan"],
+            step_id="run-op",
+            report=multi_report,
+            verified_step_ids=("follow-up",),
+        )
+        is None
+    )
+
+
+def test_observation_schema_verification_mode_validates_output_schema(monkeypatch, tmp_path):
+    """observation_schema validates committed result_json against descriptor.output_schema."""
+    from pydantic import BaseModel, ConfigDict, Field
+
+    from src.openship.capabilities.contracts import (
+        CapabilityIOTraits,
+        CapabilityManifestV2,
+        canonical_digest,
+    )
+    from src.openship.capabilities.definitions import (
+        ToolDefinitionEntry,
+        implementation_digest_for,
+        register_tool_definition,
+        unregister_tool_definition,
+    )
+    from src.openship.runs.tasks.checks import validate_observation_schema
+    from src.openship.runs.tasks.v6_contracts import completion_stop_v6
+
+    class ObsItem(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        name: str
+        count: int = Field(ge=1)
+
+    class ObsArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        query: str = "x"
+
+    class ObsResult(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        items: list[ObsItem]
+        total: int = Field(ge=0)
+        note: str | None = None
+
+    tool_id = "dummy_obs_schema_tool"
+    impl_files = ("tests/test_v6_native_plan_verification.py",)
+    fields = {
+        "schema_version": 2,
+        "id": tool_id,
+        "version": "1.0.0",
+        "implementation_digest": implementation_digest_for(impl_files),
+        "description": "Synthetic tool with observation_schema verification.",
+        "input_schema": ObsArgs.model_json_schema(),
+        "output_schema": ObsResult.model_json_schema(),
+        "effect": "read_only_local",
+        "enablement_requirements": ("operator_enabled",),
+        "limits": {"timeout_seconds": 10},
+        "outputs": (),
+        "connector_kinds": (),
+        "operations": ("inspect",),
+        "target_kinds": (),
+        "execution_kind": "maintained",
+    }
+    manifest = CapabilityManifestV2(**fields, manifest_digest=canonical_digest(fields))
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description=manifest.description,
+        argument_model=ObsArgs,
+        result_model=ObsResult,
+        handler=lambda _a, _c, _k: {"items": [], "total": 0},
+        implementation_files=impl_files,
+        summary="Observation schema test tool.",
+        risk_tier="read_only_local",
+        io_traits=CapabilityIOTraits(),
+        verification_mode="observation_schema",
+    )
+    register_tool_definition(entry)
+    try:
+        valid_lane = _seed_operation_verification_lane(
+            monkeypatch,
+            tmp_path,
+            capability_id=tool_id,
+            result_payload={"items": [{"name": "lat", "count": 2}], "total": 1, "note": None},
+        )
+        with TestSessionLocal() as db:
+            ok_report = verify_step_v6(
+                db, claim=valid_lane["claim"], task_id=valid_lane["task_id"], step_id="run-op"
+            )
+        assert ok_report.status == "passed"
+        assert ok_report.outcomes[0].criterion_id == "observation_schema"
+        assert completion_stop_v6(plan=valid_lane["plan"], step_id="run-op", report=ok_report) is None
+
+        # Schema violations fail verification: missing required key, wrong type (bool for int), bound violation.
+        for bad_payload in (
+            {"items": []},  # missing total
+            {"items": [{"name": "lat", "count": True}], "total": 1},  # bool is not int
+            {"items": [{"name": "lat", "count": 0}], "total": 1},  # count < 1
+            {"items": [], "total": 0, "unexpected": 1},  # additionalProperties: false
+        ):
+            bad_lane = _seed_operation_verification_lane(
+                monkeypatch, tmp_path, capability_id=tool_id, result_payload=bad_payload
+            )
+            with TestSessionLocal() as db:
+                bad_report = verify_step_v6(
+                    db, claim=bad_lane["claim"], task_id=bad_lane["task_id"], step_id="run-op"
+                )
+            assert bad_report.status == "failed"
+            assert bad_report.outcomes[0].criterion_id == "observation_schema"
+            assert bad_report.outcomes[0].status == "failed"
+
+        # Tampered digest fails closed with needs_input.
+        tampered = _seed_operation_verification_lane(
+            monkeypatch,
+            tmp_path,
+            capability_id=tool_id,
+            result_payload={"items": [], "total": 0},
+            tamper_digest=True,
+        )
+        with TestSessionLocal() as db:
+            tampered_report = verify_step_v6(
+                db, claim=tampered["claim"], task_id=tampered["task_id"], step_id="run-op"
+            )
+        assert tampered_report.status == "needs_input"
+
+        # Direct validator safety checks: cyclic $ref and bool/int enum discrimination.
+        cyclic = {"$defs": {"A": {"$ref": "#/$defs/A"}}, "$ref": "#/$defs/A"}
+        ok_cyc, msg_cyc = validate_observation_schema({}, cyclic)
+        assert not ok_cyc and "cyclic" in msg_cyc
+        ok_enum, _ = validate_observation_schema(True, {"enum": [1]})
+        assert not ok_enum
+    finally:
+        unregister_tool_definition(tool_id)

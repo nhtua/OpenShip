@@ -694,3 +694,529 @@ def test_pinned_v6_allowance_snapshot_answers_the_head_contract(guarded_lane):
         " creation door writes"
     )
     assert admitted.graph_version == 6 and admitted.schema_version == 6
+
+
+def test_task_plan_v3_for_each_stage_key_iteration_and_working_memory_postgres_replay(
+    guarded_lane, monkeypatch, tmp_path
+):
+    """Verify TaskPlanV3 replan_horizon, for_each StageKey.iteration replay, and WorkingMemoryV1 on PostgreSQL."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.openship.auth.models import User
+    from src.openship.capabilities.contracts import (
+        AuthorizationContext,
+        CapabilityRef,
+        ToolInvocationContext,
+    )
+    from src.openship.capabilities.definitions import (
+        TOOL_HANDLER_OVERRIDES,
+        get_tool_definition_by_id,
+    )
+    from src.openship.chat.models import Conversation, Message
+    from src.openship.execution.gateway import ToolGateway
+    from src.openship.providers.contracts import (
+        AdapterOptions,
+        PinnedProviderConfig,
+        ProviderCapabilities,
+        ProviderTurnResult,
+        RunLimits,
+        RunModelConfig,
+        ToolCall,
+    )
+    from src.openship.providers.control import InvocationControl
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.nodes.execution import build_nodes as build_execution_nodes
+    from src.openship.runs.nodes.interpretation import (
+        build_nodes as build_interpretation_nodes,
+    )
+    from src.openship.runs.nodes.planning import build_nodes as build_planning_nodes
+    from src.openship.runs.nodes.reasoning import build_nodes as build_reasoning_nodes
+    from src.openship.runs.queue import Claim
+    from src.openship.runs.sessions.models import SessionStageRecord
+    from src.openship.runs.sessions.runtime import SessionRuntime
+    from src.openship.runs.tasks.allowances import TaskAllowanceRecord
+    from src.openship.runs.tasks.contracts import TaskContext
+    from src.openship.runs.tasks.memory import read_working_memory
+    from src.openship.runs.tasks.v6_contracts import (
+        ConversationEpisodeLimits,
+        TaskPlanV3,
+        read_canonical_plan,
+    )
+    from src.openship.sandboxes.profile_schema import catalog_digest
+    from src.openship.sandboxes.profiles import reset_runtime_catalog, runtime_catalog
+    from src.openship.tools.web_fetch.contracts import (
+        WebFetchEnvelope,
+        WebFetchObservation,
+    )
+
+    scope = guarded_lane
+    reset_runtime_catalog()
+    monkeypatch.setattr(settings, "artifact_storage_id", "test-store")
+    monkeypatch.setattr(settings, "artifact_root", tmp_path / "artifacts")
+
+    def _cap_ref(cap_id: str) -> CapabilityRef:
+        manifest = get_tool_definition_by_id(cap_id).manifest
+        return CapabilityRef(
+            id=manifest.id,
+            version=manifest.version,
+            manifest_digest=manifest.manifest_digest,
+        )
+
+    search_ref = _cap_ref("brave_web_search")
+    fetch_ref = _cap_ref("web_fetch")
+    goal = "Find cheap refurbished Dell laptops online"
+    urls = [
+        "https://deals.example/pg-dell-0",
+        "https://deals.example/pg-dell-1",
+        "https://deals.example/pg-dell-2",
+    ]
+    suffix = uuid.uuid4().hex[:8]
+    catalog = runtime_catalog()
+
+    with scope.sessions() as db:
+        user = User(
+            username=f"pg_v3_{suffix}",
+            email=f"pg_v3_{suffix}@test",
+            password_hash="x",
+        )
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name=f"pg_v3_{suffix}")
+        db.add(project)
+        db.flush()
+        conversation = Conversation(
+            user_id=user.id, project_id=project.id, title="pg-v3-adaptive"
+        )
+        db.add(conversation)
+        db.flush()
+        session = ConversationSession(
+            id=uuid.uuid4(),
+            conversation_id=conversation.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="active",
+            input_frontier=1,
+        )
+        db.add(session)
+        db.flush()
+        run = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            session_id=session.id,
+            graph_thread_id=str(session.id),
+            status="running",
+            kind="chat",
+            graph_version=6,
+            fence=1,
+            attempt=1,
+            execution_configuration="{}",
+        )
+        db.add(run)
+        db.flush()
+        db.add(
+            RunJob(
+                run_id=run.id,
+                fence=1,
+                owner_id="pg-v3-worker",
+                lease_until=datetime.now(UTC) + timedelta(minutes=5),
+            )
+        )
+        message = Message(
+            conversation_id=conversation.id,
+            role="user",
+            content=goal,
+            created_at=datetime.now(UTC),
+            run_id=run.id,
+        )
+        db.add(message)
+        db.flush()
+        execution = ExecutionConfigV6(
+            runtime_generation=RUNTIME_GENERATION,
+            session_id=session.id,
+            session_epoch=1,
+            input_frontier=1,
+            allowed_capabilities=(search_ref, fetch_ref),
+            aws_read_catalog_digest="a" * 64,
+            task_context=TaskContext(
+                root_run_id=run.id,
+                project_id=project.id,
+                conversation_id=conversation.id,
+                initiator_id=user.id,
+                scope="conversation",
+                mode="auto",
+                graph_version=6,
+                original_intent=goal,
+            ),
+            profile_catalog=catalog,
+            profile_catalog_digest=catalog_digest(catalog),
+            episode_limits=ConversationEpisodeLimits(
+                max_plan_steps=8,
+                max_tool_calls=4,
+                max_model_turns=16,
+                max_generation_attempts=20,
+                max_output_tokens=16_000,
+            ),
+        )
+        run.execution_configuration = execution.model_dump_json()
+        session.owner_run_id = run.id
+        session.owner_fence = 1
+        db.commit()
+
+        user_id = user.id
+        project_id = project.id
+        conv_id = conversation.id
+        session_id = session.id
+        run_id = run.id
+        message_id = message.id
+
+    claim = Claim(
+        run_id=run_id,
+        fence=1,
+        lease_until=datetime.now(UTC) + timedelta(minutes=5),
+        worker_id="pg-v3-worker",
+        user_id=user_id,
+    )
+    model_cfg = RunModelConfig(
+        schema_version=1,
+        primary=PinnedProviderConfig(
+            id="primary-pg",
+            label="Primary",
+            adapter="openai",
+            model="gpt-5-mini",
+            endpoint="https://example.invalid/v1",
+            api_version="chat-completions",
+            credential_ref="TEST",
+            capabilities=ProviderCapabilities(
+                streaming=True,
+                usage_reporting=True,
+                context_tokens=32_768,
+                max_output_tokens=4_096,
+                tool_calls=True,
+            ),
+            adapter_options=AdapterOptions(
+                adapter="openai", output_limit_parameter="max_tokens"
+            ),
+            profile_revision="r" * 64,
+        ),
+        fallbacks=(),
+        limits=RunLimits(),
+    )
+
+    frontier_1 = {
+        "goal": goal,
+        "summary": "Frontier 1: web search for Dell laptops.",
+        "constraints": [],
+        "milestones": [
+            {"id": "m1", "title": "Search", "phase": "explore", "status": "active"},
+            {"id": "m2", "title": "Fetch", "phase": "inspect", "status": "pending"},
+            {"id": "m3", "title": "Synthesize", "phase": "synthesize", "status": "pending"},
+        ],
+        "steps": [
+            {
+                "id": "s1",
+                "title": "Search web",
+                "milestone_id": "m1",
+                "capability": "brave_web_search",
+                "runtime_params": {"query": "cheap refurbished Dell laptop"},
+                "dependencies": [],
+                "output_aliases": [],
+                "reviewed_checks": [],
+            }
+        ],
+    }
+    frontier_2 = {
+        "goal": goal,
+        "summary": "Frontier 2: bounded for_each web_fetch over search URLs.",
+        "constraints": [],
+        "milestones": [
+            {
+                "id": "m1",
+                "title": "Search",
+                "phase": "explore",
+                "status": "completed",
+                "archived_step_ids": ["s1"],
+            },
+            {"id": "m2", "title": "Fetch", "phase": "inspect", "status": "active"},
+            {"id": "m3", "title": "Synthesize", "phase": "synthesize", "status": "pending"},
+        ],
+        "steps": [
+            {
+                "id": "s2",
+                "title": "Fetch candidate URLs",
+                "milestone_id": "m2",
+                "capability": "web_fetch",
+                "dependencies": ["s1"],
+                "runtime_params": {"max_chars": 2048},
+                "execution_mode": "for_each",
+                "for_each": {
+                    "source_step_id": "s1",
+                    "items_path": "$.results[*].url",
+                    "item_binding": {"url": "$item"},
+                    "max_items": 5,
+                    "on_item_error": "skip",
+                },
+                "output_aliases": [],
+                "reviewed_checks": [],
+            }
+        ],
+    }
+    draft_iter = iter([frontier_1, frontier_2])
+    assess_iter = iter(
+        [
+            {"action": "continue", "reason": "Search complete; replan fetch frontier."},
+            {"action": "synthesize_answer", "reason": "All 3 listings verified."},
+        ]
+    )
+    fetch_counts = {url: 0 for url in urls}
+    crash_armed = {"flag": True}
+    gateway = ToolGateway(scope.sessions)
+
+    async def _fetch_handler(arguments, _context, _control):
+        fetch_counts[arguments.url] += 1
+        return WebFetchEnvelope(
+            status="succeeded",
+            observation=WebFetchObservation(
+                url=arguments.url,
+                status_code=200,
+                title=f"Dell PG ({arguments.url.rsplit('-', 1)[-1]})",
+                text_snippet=f"Dell Latitude $349 at {arguments.url}",
+                truncated=False,
+            ),
+        )
+
+    def _dispatch(*, logical_call_id, ref, arguments, inputs, task_step_context=None):
+        if (
+            crash_armed["flag"]
+            and task_step_context
+            and task_step_context.get("step_id") == "s2"
+            and task_step_context.get("iteration") == 2
+        ):
+            crash_armed["flag"] = False
+            raise ProviderError("lease_lost", safe_message="simulated pg worker crash")
+        if ref.id == "brave_web_search":
+            op_id = uuid.uuid4()
+            payload = {
+                "query": arguments.get("query", ""),
+                "results": [
+                    {"title": f"Dell {i}", "url": url, "snippet": f"Snippet {i}"}
+                    for i, url in enumerate(urls)
+                ],
+            }
+            encoded_res = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            encoded_args = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+            with scope.sessions() as db:
+                db.add(
+                    ToolOperation(
+                        id=op_id,
+                        run_id=run_id,
+                        project_id=project_id,
+                        conversation_id=conv_id,
+                        principal_id=user_id,
+                        logical_call_id=logical_call_id,
+                        capability_id=ref.id,
+                        capability_version=ref.version,
+                        manifest_digest=ref.manifest_digest,
+                        arguments_digest=hashlib.sha256(encoded_args.encode()).hexdigest(),
+                        request_digest=hashlib.sha256(encoded_args.encode()).hexdigest(),
+                        arguments_json=encoded_args,
+                        configuration_revision="rev1",
+                        execution_bundle_digest=hashlib.sha256(b"bundle").hexdigest(),
+                        status="succeeded",
+                        result_json=encoded_res,
+                        result_digest=hashlib.sha256(encoded_res.encode()).hexdigest(),
+                        output_artifact_ids="[]",
+                    )
+                )
+                db.commit()
+            return {"operation_id": str(op_id), "status": "succeeded", "result": payload}
+        inv_ctx = ToolInvocationContext(
+            authorization=AuthorizationContext(
+                principal_id=user_id,
+                project_id=project_id,
+                conversation_id=conv_id,
+                action="execute_tool",
+                target_id=str(run_id),
+            ),
+            execution=execution,
+            credential_resolver=lambda _name: None,
+            session_factory=scope.sessions,
+        )
+        return asyncio.run(
+            gateway.execute_tool(
+                claim=claim,
+                context=inv_ctx,
+                logical_call_id=logical_call_id,
+                ref=ref,
+                arguments=arguments,
+                inputs=inputs,
+                task_step_context=task_step_context,
+                control=InvocationControl(),
+            )
+        )
+
+    clients = SimpleNamespace(
+        interpret=lambda _req: SimpleNamespace(
+            text=json.dumps(
+                {
+                    "assessment": {
+                        "classification": "task",
+                        "failure": "none",
+                        "explanation": "Search and inspect Dell laptop listings.",
+                        "evidence_refs": [],
+                        "missing_information": [],
+                    }
+                }
+            )
+        ),
+        draft_plan=lambda _req: SimpleNamespace(
+            text=json.dumps({"plan": next(draft_iter)})
+        ),
+        step_turn=lambda _req: ProviderTurnResult(
+            text="",
+            tool_calls=(
+                ToolCall(
+                    provider_call_id="call_pg_search",
+                    name="brave_web_search",
+                    arguments={"query": "cheap refurbished Dell laptop"},
+                ),
+            ),
+            selected_profile_id="primary-pg",
+            finish_reason="tool_calls",
+        ),
+        assess_next=lambda _req: SimpleNamespace(text=json.dumps(next(assess_iter))),
+        synthesize_answer=lambda _req: SimpleNamespace(
+            text="Verified 3 Dell deals: " + ", ".join(urls)
+        ),
+        dispatch=_dispatch,
+    )
+
+    def runtime_factory():
+        return SessionRuntime(
+            owner=SimpleNamespace(stop=lambda: False),
+            claim=claim,
+            execution=execution,
+            model_config=model_cfg,
+            session_factory=scope.sessions,
+            clients=clients,
+            run_id=run_id,
+        )
+
+    TOOL_HANDLER_OVERRIDES["web_fetch"] = _fetch_handler
+    try:
+        interp_nodes = build_interpretation_nodes(runtime_factory=runtime_factory)
+        plan_nodes = build_planning_nodes(runtime_factory=runtime_factory)
+        exec_nodes = build_execution_nodes(runtime_factory=runtime_factory)
+        reason_nodes = build_reasoning_nodes(runtime_factory=runtime_factory)
+
+        state = {
+            "entries": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "sequence": 0,
+                    "provenance": {
+                        "kind": "message",
+                        "record_id": str(message_id),
+                        "run_id": str(run_id),
+                    },
+                    "message": {"role": "user", "content": goal},
+                }
+            ],
+            "task_cursor": {},
+        }
+        state.update(interp_nodes["interpret"](state))
+        assert state["cursor"]["stage"] == "task"
+
+        # Frontier 1: draft_plan -> publish_plan (auto) -> s1 (search) -> verify -> assess_next -> replan
+        state.update(plan_nodes["draft_plan"](state))
+        pub1 = plan_nodes["publish_plan"](state)
+        assert pub1["cursor"]["stage"] == "task_step"
+        state.update(pub1)
+
+        s1_step = exec_nodes["task_step"](state)
+        state["entries"] = [*state["entries"], *s1_step["entries"]]
+        state["task_cursor"] = s1_step["task_cursor"]
+        s1_disp = exec_nodes["dispatch"](state)
+        state["entries"] = [*state["entries"], *s1_disp["entries"]]
+        state["task_cursor"] = s1_disp["task_cursor"]
+        state["task_cursor"] = exec_nodes["verify"](state)["task_cursor"]
+
+        assessed_1 = reason_nodes["assess_next"](state)
+        assert assessed_1["cursor"]["stage"] == "draft_plan"
+        state.update(assessed_1)
+
+        # Frontier 2: replan_horizon -> publish_plan (archives s1 cleanly) -> for_each s2 crashes on iter 2
+        state.update(plan_nodes["draft_plan"](state))
+        pub2 = plan_nodes["publish_plan"](state)
+        assert pub2["cursor"]["stage"] == "task_step"
+        state.update(pub2)
+
+        pre_crash_cursor = dict(state["task_cursor"])
+        s2_step_1 = exec_nodes["task_step"](state)
+        state["task_cursor"] = s2_step_1["task_cursor"]
+        with pytest.raises(ProviderError) as crash_exc:
+            exec_nodes["dispatch"](state)
+        assert crash_exc.value.code == "lease_lost"
+        assert fetch_counts == {urls[0]: 1, urls[1]: 1, urls[2]: 0}
+
+        task_id = uuid.UUID(str(state["task_id"]))
+        with scope.sessions() as db:
+            task_mid = db.get(TaskRecord, task_id)
+            assert task_mid is not None
+            mid_memory = read_working_memory(task_mid)
+            assert [f.iteration for f in mid_memory.findings] == [0, 1]
+            # Roll back pre-crash unsettled reservation for iter 2 before replay.
+            allowance = db.get(TaskAllowanceRecord, task_id)
+            assert allowance is not None
+            consumed = json.loads(allowance.consumed_json)
+            consumed["tool_calls"] = 3
+            allowance.consumed_json = json.dumps(consumed, sort_keys=True)
+            usage = json.loads(allowance.usage_json)
+            usage["tool_calls"] = 3
+            usage[f"run:{run_id}"]["tool_calls"] = 3
+            allowance.usage_json = json.dumps(usage, sort_keys=True)
+            db.commit()
+
+        # Replay on PostgreSQL: iterations 0 & 1 load from SessionStageRecord; only iter 2 invokes web_fetch!
+        state["task_cursor"] = pre_crash_cursor
+        state["task_cursor"] = exec_nodes["task_step"](state)["task_cursor"]
+        state["task_cursor"] = exec_nodes["dispatch"](state)["task_cursor"]
+        state["task_cursor"] = exec_nodes["verify"](state)["task_cursor"]
+        assert fetch_counts == {urls[0]: 1, urls[1]: 1, urls[2]: 1}
+
+        assessed_2 = reason_nodes["assess_next"](state)
+        assert assessed_2["cursor"]["stage"] == "synthesize_answer"
+        synthesized = reason_nodes["synthesize_answer"](state)
+        assert synthesized["finish_reason"] == "verified"
+        assert all(url in synthesized["assistant_response"] for url in urls)
+
+        with scope.sessions() as db:
+            task_final = db.get(TaskRecord, task_id)
+            assert task_final is not None
+            assert task_final.current_revision == 2
+            assert task_final.status == "completed"
+            final_mem = read_working_memory(task_final)
+            assert [f.source_url for f in final_mem.findings] == urls
+            assert [f.iteration for f in final_mem.findings] == [0, 1, 2]
+            plan_rows = (
+                db.query(TaskPlanRecord)
+                .filter_by(task_id=task_id)
+                .order_by(TaskPlanRecord.revision.asc())
+                .all()
+            )
+            assert [row.revision for row in plan_rows] == [1, 2]
+            rev2_plan = read_canonical_plan(plan_rows[1])
+            assert isinstance(rev2_plan, TaskPlanV3)
+            assert rev2_plan.milestones[0].archived_step_ids == ("s1",)
+            iter_stages = (
+                db.query(SessionStageRecord)
+                .filter_by(session_id=session_id)
+                .all()
+            )
+            refs_text = "\n".join(row.result_reference or "" for row in iter_stages)
+            assert '"delta"' in refs_text
+            assert all(url in refs_text for url in urls)
+    finally:
+        TOOL_HANDLER_OVERRIDES.clear()

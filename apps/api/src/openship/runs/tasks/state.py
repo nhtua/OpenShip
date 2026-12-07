@@ -54,7 +54,13 @@ from .models import (
 )
 from .projections import TaskProgressProjection, TaskStepProgress, read_task_summary
 from .task_context import TaskExecutionContext
-from .v6_contracts import ExecutionConfigV6, TaskPlanV2, canonical_plan_bytes
+from .v6_contracts import (
+    ExecutionConfigV6,
+    TaskPlanV2,
+    TaskPlanV3,
+    canonical_plan_bytes,
+    parse_canonical_plan,
+)
 from .v6_decisions import TaskDecisionError, consume_repair_cycle_grant
 from .v6_state import TaskCycleError, task_for_run, validate_attempt_cycle
 
@@ -154,7 +160,7 @@ def _stored_plan_digest(payload: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _load_plan(row: TaskPlanRecord) -> TaskPlan | TaskPlanV2:
+def _load_plan(row: TaskPlanRecord) -> TaskPlan | TaskPlanV2 | TaskPlanV3:
     """Read one plan row through its stored identity - v1 shape or v6 shape.
 
     Both documents expose the step identities every reader below needs
@@ -166,8 +172,8 @@ def _load_plan(row: TaskPlanRecord) -> TaskPlan | TaskPlanV2:
         plan = TaskPlan.model_validate_json(row.plan_json)
     except ValueError:
         try:
-            plan = TaskPlanV2.model_validate_json(row.plan_json)
-        except ValueError as exc:
+            plan = parse_canonical_plan(row.plan_json)
+        except (ValueError, TypeError) as exc:
             raise TaskStateError("state_corrupt", "stored plan is invalid") from exc
         if plan.revision != row.revision or row.digest != _stored_plan_digest(row.plan_json):
             raise TaskStateError(
@@ -348,7 +354,22 @@ def _project(db, task: TaskRecord | None) -> TaskProgressProjection:
         return TaskProgressProjection(current_revision=0, status="unknown")
     plan_row = _current_plan(db, task)
     plan = _load_plan(plan_row) if plan_row is not None else None
-    verified_steps = _verified_steps(task)
+    active_ids = {step.id for step in plan.steps} if plan is not None else set()
+    archived_ids = (
+        tuple(
+            archived_id
+            for milestone in plan.milestones
+            for archived_id in milestone.archived_step_ids
+        )
+        if isinstance(plan, TaskPlanV3)
+        else ()
+    )
+    verified_steps = tuple(
+        step_id for step_id in _verified_steps(task) if step_id in active_ids
+    )
+    skipped_steps = tuple(
+        step_id for step_id in _json(task.skipped_steps_json, []) if step_id in active_ids
+    )
 
     rows_by_step: dict[str, list[TaskStepAttempt]] = {}
     if plan is not None:
@@ -402,12 +423,13 @@ def _project(db, task: TaskRecord | None) -> TaskProgressProjection:
         attempts=tuple(flat_attempts),
         verified_outputs=_verified_outputs(task),
         verified_steps=verified_steps,
-        skipped_steps=tuple(_json(task.skipped_steps_json, [])),
+        skipped_steps=skipped_steps,
         call_bindings=_call_bindings(task),
         pending_decision=_pending_decision(db, task),
         counters=_counters(task),
         last_disposition=task.last_disposition,
         steps=tuple(steps),
+        archived_step_ids=archived_ids,
     )
 
 
@@ -536,7 +558,7 @@ def _progress_payload(db, task: TaskRecord, run_id: uuid.UUID) -> dict:
 
 def read_plan(
     db, run_id: uuid.UUID | None = None, *, context: TaskExecutionContext | None = None
-) -> TaskPlan | None:
+) -> TaskPlan | TaskPlanV2 | TaskPlanV3 | None:
     """The plan this run is on, as its durable record says, without locking.
 
     A resumed graph invocation has no checkpoint draft to read, so the step
@@ -792,7 +814,7 @@ def _default_context(run: Run, claim: Claim) -> dict:
 def _save_plan(
     db,
     claim: Claim,
-    plan: TaskPlan,
+    plan: TaskPlan | TaskPlanV2 | TaskPlanV3,
     *,
     expected_revision: int,
     context: TaskExecutionContext | None = None,
@@ -801,13 +823,13 @@ def _save_plan(
     """Persist one validated plan revision, refusing stale or rewritten plans.
 
     The canonical v6 document is the single executable plan contract: a
-    :class:`TaskPlanV2` is stored as its canonical bytes and its digest is the
-    SHA-256 of exactly those bytes, so approval, execution and verification
-    share one identity. The v5 branch stays only for inventoried maintained
-    manual callers, never as an agent fallback.
+    :class:`TaskPlanV2` or :class:`TaskPlanV3` is stored as its canonical bytes
+    and its digest is the SHA-256 of exactly those bytes, so approval, execution
+    and verification share one identity. The v5 branch stays only for inventoried
+    maintained manual callers, never as an agent fallback.
     """
-    canonical = isinstance(plan, TaskPlanV2)
-    if not isinstance(plan, (TaskPlan, TaskPlanV2)):
+    canonical = isinstance(plan, (TaskPlanV2, TaskPlanV3))
+    if not isinstance(plan, (TaskPlan, TaskPlanV2, TaskPlanV3)):
         raise TaskStateError("invalid_plan", "a strict task plan is required")
     if not canonical and plan.status != "validated":
         raise TaskStateError(
@@ -841,11 +863,26 @@ def _save_plan(
             "plan_limit", "the plan exceeds the admitted task step allowance"
         )
 
+    archived_step_ids = (
+        {
+            step_id
+            for milestone in plan.milestones
+            for step_id in milestone.archived_step_ids
+        }
+        if isinstance(plan, TaskPlanV3)
+        else set()
+    )
+
     if task is None:
         if expected_revision != 0 or plan.revision != 1:
             raise TaskStateError(
                 "stale_revision",
                 "a new task starts at revision 1 with expected_revision 0",
+            )
+        if archived_step_ids:
+            raise TaskStateError(
+                "recovery_history_conflict",
+                "an initial plan revision cannot archive prior steps",
             )
         task_defaults = _default_context(state.run, claim)
         task = TaskRecord(
@@ -904,6 +941,12 @@ def _save_plan(
         progress = _project(db, task)
         verified = set(progress.verified_steps)
         skipped = set(progress.skipped_steps)
+        previously_archived = set(progress.archived_step_ids)
+        if archived_step_ids - ((verified - skipped) | previously_archived):
+            raise TaskStateError(
+                "recovery_history_conflict",
+                "only verified steps may be archived into TaskPlanV3 milestones",
+            )
         # Only the CURRENT plan revision's committed call bindings are live
         # recovery state: a binding tagged to a revision the task has already
         # left was adjudicated when that revision was superseded, so it is
@@ -924,13 +967,14 @@ def _save_plan(
         # refused by the plan contract instead of silently re-pointing at it.
         new_step_ids = {step.id for step in plan.steps}
         unresolved = (live_bindings - verified) | skipped
-        dropped = referenced - new_step_ids
+        dropped = referenced - (new_step_ids | archived_step_ids)
         if (not new_turn_plan and (dropped & unresolved)) or (
-            progress.pending_decision is not None and dropped
+            progress.pending_decision is not None and (referenced - new_step_ids)
         ):
             # Dropping rows while a wait is owed would orphan the resume, so an
             # open decision keeps the whole drop refused. Mid-turn revisions
-            # also cannot drop unresolved/skipped steps; only a fresh user turn
+            # also cannot drop unresolved/skipped steps unless explicitly
+            # archived into TaskPlanV3 milestones; only a fresh user turn
             # (new_turn_plan=True, no pending decision) starts a clean step set.
             raise TaskStateError(
                 "recovery_history_conflict",
@@ -943,6 +987,14 @@ def _save_plan(
                 if step_id in new_step_ids
             ]
             task.skipped_steps_json = json.dumps(retained_skipped, sort_keys=True)
+        existing_context = _json(task.context_json, {})
+        if isinstance(existing_context, dict) and "working_memory" in existing_context:
+            task.context_json = json.dumps(
+                existing_context,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
         _invalidate_revision_verdicts(db, task, plan)
 
     db.add(
@@ -1015,7 +1067,10 @@ def _invalidate_revision_verdicts(db, task: TaskRecord, plan) -> None:
     if prior is None:
         return
     prior_plan = _load_plan(prior)
-    if not isinstance(plan, TaskPlanV2) or not isinstance(prior_plan, TaskPlanV2):
+    if (
+        not isinstance(plan, (TaskPlanV2, TaskPlanV3))
+        or not isinstance(prior_plan, (TaskPlanV2, TaskPlanV3))
+    ):
         return
     from .routing import partition_revision_steps
 
@@ -1026,8 +1081,17 @@ def _invalidate_revision_verdicts(db, task: TaskRecord, plan) -> None:
     kept = list(kept_tuple)
     task.verified_steps_json = json.dumps(kept)
 
-    # A verified output stays only while the step that produced it stays current.
-    kept_set = set(kept)
+    # A verified output stays while its owning step stays current or archived.
+    archived_ids = (
+        {
+            archived_id
+            for milestone in plan.milestones
+            for archived_id in milestone.archived_step_ids
+        }
+        if isinstance(plan, TaskPlanV3)
+        else set()
+    )
+    kept_set = set(kept) | archived_ids
     outputs = _json(task.verified_outputs_json, [])
     if isinstance(outputs, list):
         survivors = []
@@ -1061,7 +1125,7 @@ def _producing_step(db, task: TaskRecord, artifact_id) -> str | None:
 def save_plan(
     db,
     claim: Claim,
-    plan: TaskPlan,
+    plan: TaskPlan | TaskPlanV2 | TaskPlanV3,
     *,
     expected_revision: int,
     context: TaskExecutionContext | None = None,

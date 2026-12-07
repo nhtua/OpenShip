@@ -16,8 +16,9 @@ import logging
 import uuid
 from collections.abc import Callable
 
-from pydantic import ValidationError
-
+from ...capabilities.catalog import list_capability_manifests
+from ...capabilities.contracts import CapabilityDescriptor, CapabilityRef
+from ...capabilities.definitions import get_tool_definition, get_tool_definition_by_id
 from ...providers.contracts import ChatMessage, ModelRequest
 from ...providers.errors import ProviderError
 from ...sandboxes.profiles import (
@@ -48,11 +49,17 @@ from ..tasks.inference import (
     _unwrap,
     validate_plan_draft,
 )
+from ..tasks.memory import read_working_memory, render_working_memory_prompt
 from ..tasks.models import TaskPlanRecord
-from ..tasks.routing import classify_revision
+from ..tasks.routing import _is_mutating_tier, _step_risk_tier, classify_revision
 from ..tasks.state import save_plan
 from ..tasks.task_context import TaskExecutionContext
-from ..tasks.v6_contracts import TaskPlanV2, read_canonical_plan
+from ..tasks.v6_contracts import (
+    TaskPlanV2,
+    TaskPlanV3,
+    parse_canonical_plan,
+    read_canonical_plan,
+)
 from ..tasks.v6_decisions import PROMPT_LIMIT
 from ..tasks.v6_state import task_for_run
 from .execution import _allowance_refusal
@@ -149,11 +156,18 @@ _DRAFT_ENVELOPE_LINES = (
     (
         "Its only top-level key is plan, whose value names goal (a brief restatement "
         "using the user's request terms; put step/implementation details in summary), "
-        "summary, constraints "
-        "and steps. Each step names id, title, optional intent, optional profile_id "
-        "(an available sandbox profile), capability (one of {capabilities}), "
-        "input_names (when used, only names of the admitted artifacts above), dependencies (ids of "
-        "earlier steps), input_selectors (objects with exactly step_id and "
+        "summary, constraints, optional milestones (rolling-horizon list of objects with "
+        "id, title, phase in explore|inspect|act|verify|synthesize, optional status in "
+        "pending|active|completed|skipped, and optional archived_step_ids) "
+        "and steps. Each step names id, title, optional intent, optional milestone_id "
+        "(one declared milestone id when milestones are present), optional profile_id "
+        "(an available sandbox profile when profile_required=true), capability (one of {capabilities}), "
+        "input_names (when used, ONLY names of the admitted artifacts above), "
+        "runtime_params (optional JSON object for query, URL, or parameter arguments), "
+        "optional execution_mode (single or for_each, default single), "
+        "optional for_each (required when execution_mode is for_each: source_step_id, "
+        "items_path, item_binding, max_items 1..20, on_item_error skip|fail), "
+        "dependencies (ids of earlier steps), input_selectors (objects with exactly step_id and "
         "alias), output_aliases and reviewed_checks."
     ),
     (
@@ -161,28 +175,27 @@ _DRAFT_ENVELOPE_LINES = (
         "nothing else. Never depends_on, expected_outputs or completion_checks."
     ),
     (
-        "An input_names entry names only an admitted artifact - the display name above or its "
+        "An input_names entry names ONLY an admitted artifact - the display name above or its "
         "artifact:<id>:<sha> token - never a message: or operation: token: those "
         "cite the turn in prose, and the validator resolves an input against the "
-        "admitted artifacts exactly once. A step that consumes an earlier step's output "
-        "names that producer and alias in input_selectors instead."
+        "admitted artifacts exactly once. Pass query, URL, or parameter arguments in "
+        "runtime_params (matching the capability's parameters), never in input_names. "
+        "A step that consumes an earlier step's output names that producer and alias in "
+        "input_selectors instead."
     ),
     (
-        "A step that consumes a file's bytes - python_execute or any CSV work - "
-        "selects an earlier workspace_read_file step, never the step that only stored it: "
-        "the read step's capability is workspace_read_file, its input_names "
-        "name the admitted artifact or its input_selectors name the earlier step's alias, "
-        "and it publishes an output alias of its own. The consuming step's input_selectors "
-        "then name that read step and that alias. A download is not a read "
-        "origin, so a plan that runs python over a downloaded file plans download, then "
-        "the workspace read, then the python step. A download_file or "
-        "workspace_read_file step publishes a single file: declare at most one "
-        "output_alias (referenced by output_alias or input_selectors, never "
-        "input_names or evidence_ref), and leave reviewed_checks empty ([]) "
-        "(row_count and date_coverage checks cannot verify CSV files without "
-        "header/column disambiguation and halt as needs_input; reserve "
-        "reviewed_checks for JSON or PNG outputs using json_shape, required_keys, "
-        "image_structure, numeric_value, or predicated semantic checks)."
+        "Follow each capability's declared Tier-1 traits: declare at most max_output_aliases "
+        "entries in output_aliases (referenced by output_alias or input_selectors, never "
+        "input_names or evidence_ref). When a capability declares requires_prior_read=true "
+        "and consumes an earlier step via input_selectors, select a producer step whose "
+        "capability has produces_artifact=true. Set profile_id only when profile_required=true. "
+        "Use execution_mode=for_each with a bounded for_each spec only when fanning out over "
+        "an earlier step whose exposes_iterable_path is not none, binding item_binding keys "
+        "such as $item against the capability parameters. "
+        "When verification_mode is execution_outcome or observation_schema, leave "
+        "reviewed_checks empty ([]) unless explicit output criteria are required; reserve "
+        "reviewed_checks for explicit checks such as json_shape, required_keys, "
+        "image_structure, numeric_value, or predicated semantic."
     ),
     (
         "A reviewed check is one FLAT object: criterion_id, required, kind as a bare "
@@ -220,9 +233,67 @@ _DRAFT_ENVELOPE_LINES = (
 )
 
 
-def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
+def _capability_descriptor_for_ref(ref: CapabilityRef) -> tuple[bool, CapabilityDescriptor | None]:
+    """Resolve a pinned capability ref to (model_selectable, CapabilityDescriptor)."""
+    manifests_by_id = {
+        (item.id, item.version, item.manifest_digest): item
+        for item in list_capability_manifests()
+    }
+    manifest = manifests_by_id.get((ref.id, ref.version, ref.manifest_digest))
+    try:
+        entry = (
+            get_tool_definition(manifest)
+            if manifest is not None
+            else get_tool_definition_by_id(ref.id)
+        )
+    except LookupError:
+        return True, None
+    return entry.model_selectable, entry.to_descriptor()
+
+
+def _tier1_capability_catalog(
+    execution,
+) -> tuple[str, tuple[str, ...]]:
+    """Return (comma_joined_ids, Tier-1 capability summary lines) for allowed_capabilities."""
+    selectable_ids: list[str] = []
+    catalog_lines: list[str] = []
+    for ref in sorted(execution.allowed_capabilities, key=lambda item: item.id):
+        selectable, descriptor = _capability_descriptor_for_ref(ref)
+        if not selectable:
+            continue
+        selectable_ids.append(ref.id)
+        if descriptor is None:
+            catalog_lines.append(f"- {ref.id}")
+            continue
+        iterable = descriptor.io_traits.exposes_iterable_path or "none"
+        catalog_lines.append(
+            f"- {descriptor.id}: {descriptor.summary} "
+            f"[risk_tier={descriptor.risk_tier}, "
+            f"produces_artifact={str(descriptor.io_traits.produces_artifact).lower()}, "
+            f"max_output_aliases={descriptor.io_traits.max_output_aliases}, "
+            f"requires_prior_read={str(descriptor.io_traits.requires_prior_read).lower()}, "
+            f"exposes_iterable_path={iterable}, "
+            f"verification_mode={descriptor.verification_mode}, "
+            f"profile_required={str(descriptor.profile_requirement.required).lower()}]"
+        )
+    header = (
+        ("Admitted capability catalog (Tier-1 summaries):", *catalog_lines)
+        if catalog_lines
+        else ("Admitted capability catalog (Tier-1 summaries): none.",)
+    )
+    return (", ".join(selectable_ids) or "none"), header
+
+
+def _draft_prompt(
+    runtime: SessionRuntime,
+    catalog: EvidenceCatalog,
+    *,
+    working_memory_prompt: str = "",
+    existing_plan: TaskPlanV2 | TaskPlanV3 | None = None,
+    revision_reason: str | None = None,
+) -> str:
     """The one question the planning stage asks, in the conversation shape."""
-    capabilities = ", ".join(sorted(ref.id for ref in runtime.execution.allowed_capabilities))
+    capabilities, tier1_lines = _tier1_capability_catalog(runtime.execution)
     citations = render_stage_prompt(catalog, purpose="draft_plan")
     lines = [
         "Stage: draft the executable plan for the admitted turn.",
@@ -235,13 +306,38 @@ def _draft_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
             line.format(capabilities=capabilities)
             for line in _DRAFT_ENVELOPE_LINES
         ),
+        *tier1_lines,
         *_sandbox_profile_lines(runtime.execution),
     ]
     if not catalog.artifact_refs:
         lines.append(
             "This turn has zero admitted artifacts: omit input_names (or pass []) on every "
-            "step and wire downloaded or produced files strictly via input_selectors."
+            "step; pass query, URL, or parameter arguments in runtime_params and wire "
+            "prior step outputs via input_selectors."
         )
+    if revision_reason:
+        lines.append(f"Replan horizon reason: {revision_reason}")
+    if isinstance(existing_plan, TaskPlanV3):
+        lines.append(
+            "Existing rolling-horizon milestones (preserve milestone IDs, mark completed "
+            "milestones as completed, and list settled prior step IDs in archived_step_ids):"
+        )
+        for milestone in existing_plan.milestones:
+            archived = (
+                ", ".join(milestone.archived_step_ids)
+                if milestone.archived_step_ids
+                else "none"
+            )
+            lines.append(
+                f"- {milestone.id} [phase={milestone.phase}, status={milestone.status}, "
+                f"archived_step_ids={archived}]: {milestone.title}"
+            )
+        lines.append(
+            "Prior frontier steps: "
+            + ", ".join(step.id for step in existing_plan.steps)
+        )
+    if working_memory_prompt:
+        lines.append(working_memory_prompt)
     return "\n".join(lines)
 
 
@@ -280,6 +376,8 @@ def build_nodes(
             input_frontier=runtime.execution.input_frontier,
             artifact_refs=runtime.execution.selected_artifacts,
         )
+        existing_plan: TaskPlanV2 | TaskPlanV3 | None = None
+        working_memory_prompt = ""
         with ledger as db:
             existing_task = task_for_run(db, runtime.run_id)
             if existing_task is not None and existing_task.current_revision >= 1:
@@ -290,6 +388,18 @@ def build_nodes(
                 # so the shell's first plan lands on the task it already owns.
                 next_revision = existing_task.current_revision + 1
                 task_id = existing_task.id
+                prior_row = (
+                    db.query(TaskPlanRecord)
+                    .filter_by(
+                        task_id=existing_task.id,
+                        revision=existing_task.current_revision,
+                    )
+                    .one_or_none()
+                )
+                existing_plan = read_canonical_plan(prior_row)
+                working_memory_prompt = render_working_memory_prompt(
+                    read_working_memory(existing_task)
+                )
                 stage_context = build_stage_context(
                     db,
                     state=conversation_state,
@@ -320,7 +430,16 @@ def build_nodes(
                     f"task:{stage_context.catalog.admitted_message_ids[0]}",
                 )
         catalog = stage_context.catalog
-        prompt = _draft_prompt(runtime, catalog)
+        revision_reason = (state.get("task_cursor") or {}).get("revision_reason")
+        prompt = _draft_prompt(
+            runtime,
+            catalog,
+            working_memory_prompt=working_memory_prompt,
+            existing_plan=existing_plan,
+            revision_reason=(
+                str(revision_reason) if isinstance(revision_reason, str) else None
+            ),
+        )
         # A post-task replanning turn (revision > 1) owes the task's cumulative
         # allowance beside the run budget the stage door pays; a pre-task rev-1
         # draft has no task allowance pinned yet and stays on the run budget.
@@ -508,15 +627,15 @@ def build_nodes(
         if not raw_plan or not raw_task_id:
             raise ProviderError("configuration_error")
         try:
-            plan = TaskPlanV2.model_validate_json(json.dumps(raw_plan))
-        except ValidationError as invalid:
+            plan = parse_canonical_plan(raw_plan)
+        except (ValueError, TypeError) as invalid:
             raise ProviderError("invalid_request", cause=invalid) from invalid
         session_factory = runtime.session_factory
         if session_factory is None:
             raise ProviderError("configuration_error")
         with session_factory() as db:
             existing_task = task_for_run(db, runtime.run_id)
-            previous_plan: TaskPlanV2 | None = None
+            previous_plan: TaskPlanV2 | TaskPlanV3 | None = None
             if existing_task is not None and existing_task.current_revision >= 1:
                 prior_row = (
                     db.query(TaskPlanRecord)
@@ -562,9 +681,15 @@ def build_nodes(
                 else None
             )
         )
+        has_mutating_for_each = any(
+            step.execution_mode == "for_each"
+            and _is_mutating_tier(_step_risk_tier(step))
+            for step in plan.steps
+        )
         mode = runtime.execution.task_context.mode
         requires_gate = (
             revision_class == "expanded_scope"
+            or has_mutating_for_each
             or (revision_class == "material" and mode == "copilot")
             or (revision_class is None and mode == "copilot")
         )
@@ -607,7 +732,7 @@ def build_nodes(
         raw_plan = state.get("plan")
         if not raw_plan:
             raise ProviderError("configuration_error")
-        plan = TaskPlanV2.model_validate_json(json.dumps(raw_plan))
+        plan = parse_canonical_plan(raw_plan)
         steps = ", ".join(step.id for step in plan.steps)
         revision_class = (state.get("cursor") or {}).get("revision_class")
         if revision_class is not None:

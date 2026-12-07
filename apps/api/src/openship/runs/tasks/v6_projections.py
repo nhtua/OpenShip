@@ -93,7 +93,7 @@ def project_task_summary_v2(db: Session, *, task_id: UUID) -> TaskSummaryV2 | No
         TaskRunBinding,
         TaskStepAttempt,
     )
-    from .v6_contracts import TaskPlanV2
+    from .v6_contracts import parse_canonical_plan
     from .v6_decisions import TASK_DISPOSITION
 
     task = db.get(TaskRecord, task_id)
@@ -107,7 +107,7 @@ def project_task_summary_v2(db: Session, *, task_id: UUID) -> TaskSummaryV2 | No
         .one_or_none()
     )
     step_count = (
-        len(TaskPlanV2.model_validate_json(plan_row.plan_json).steps)
+        len(parse_canonical_plan(plan_row.plan_json).steps)
         if plan_row is not None
         else 0
     )

@@ -32,12 +32,19 @@ The two chart-turn drifts pinned here (same fail-closed doors, stated contract):
   input without a committed read origin.
 """
 
-from src.openship.runs.nodes.planning import _DRAFT_ENVELOPE_LINES
+from types import SimpleNamespace
+from uuid import uuid4
+
+from src.openship.capabilities.catalog import list_capability_manifests
+from src.openship.capabilities.contracts import CapabilityRef
+from src.openship.runs.nodes.planning import _DRAFT_ENVELOPE_LINES, _draft_prompt
+from src.openship.runs.sessions.evidence import EvidenceCatalog, _catalog_digest
 from src.openship.runs.tasks.inference import (
     _DRAFT_STEP_KEYS,
     _KIND_CHECK_KEYS,
     _OPERATION_WORDS,
 )
+from src.openship.sandboxes.profiles import reset_runtime_catalog, runtime_catalog
 
 
 def _envelope_text() -> str:
@@ -125,10 +132,72 @@ def test_envelope_names_every_field_each_check_kind_accepts() -> None:
     assert unnamed == [], f"envelope omits check fields {unnamed}"
 
 
-def test_envelope_requires_a_read_origin_before_a_consumer() -> None:
+def test_envelope_states_descriptor_driven_rules_with_no_hardcoded_tools() -> None:
     text = _envelope_text()
-    assert "workspace_read_file" in text, "a consumer must select an earlier read step"
-    assert "download is not a read" in text.lower(), "a download alone never authorizes bytes"
+    for hardcoded in ("download_file", "workspace_read_file", "python_execute"):
+        assert hardcoded not in text, f"envelope must not hardcode tool {hardcoded}"
+    for trait in (
+        "max_output_aliases",
+        "requires_prior_read",
+        "produces_artifact",
+        "profile_required",
+        "verification_mode",
+        "runtime_params",
+    ):
+        assert trait in text, f"envelope must state schema-driven rule for {trait}"
+
+
+def test_draft_prompt_renders_tier1_catalog_without_hardcoded_tools() -> None:
+    reset_runtime_catalog()
+    manifest = next(
+        item for item in list_capability_manifests() if item.id == "brave_web_search"
+    )
+    ref = CapabilityRef(
+        id=manifest.id,
+        version=manifest.version,
+        manifest_digest=manifest.manifest_digest,
+    )
+    runtime = SimpleNamespace(
+        execution=SimpleNamespace(
+            allowed_capabilities=(ref,),
+            profile_catalog=runtime_catalog(),
+        )
+    )
+    session_id = uuid4()
+    run_id = uuid4()
+    catalog = EvidenceCatalog(
+        session_id=session_id,
+        run_id=run_id,
+        admitted_message_ids=(),
+        message_refs=(),
+        artifact_refs=(),
+        result_refs=(),
+        digest=_catalog_digest(
+            {
+                "session_id": str(session_id),
+                "run_id": str(run_id),
+                "admitted_message_ids": [],
+                "message_refs": [],
+                "artifact_refs": [],
+                "result_refs": [],
+            }
+        ),
+    )
+    prompt = _draft_prompt(runtime, catalog)
+    for forbidden in ("download_file", "workspace_read_file", "python_execute"):
+        assert forbidden not in prompt
+    assert "brave_web_search:" in prompt
+    assert "Search the public web with Brave Search." in prompt
+    assert "risk_tier=read_only_external" in prompt
+    assert "produces_artifact=false" in prompt
+    assert "max_output_aliases=0" in prompt
+    assert "requires_prior_read=false" in prompt
+    assert "exposes_iterable_path=$.results[*].url" in prompt
+    assert "verification_mode=execution_outcome" in prompt
+    assert "profile_required=false" in prompt
+    assert "Returns up to 10 ranked web search results" not in prompt
+    assert "runtime_params" in prompt
+    assert "zero admitted artifacts" in prompt
 
 
 def test_envelope_bounds_image_structure_floors_to_the_step_canvas() -> None:
@@ -138,3 +207,103 @@ def test_envelope_bounds_image_structure_floors_to_the_step_canvas() -> None:
         "an image_structure floor the code cannot render fails the judge honestly"
     )
     assert "(figsize*dpi)" in text, "the floor must match the code's figsize*dpi canvas"
+
+
+def test_envelope_documents_for_each_and_milestones_and_replan_prompt() -> None:
+    from src.openship.runs.tasks.memory import (
+        MemoryFindingV1,
+        WorkingMemoryV1,
+        render_working_memory_prompt,
+    )
+    from src.openship.runs.tasks.v6_contracts import (
+        MilestoneV3,
+        TaskPlanV3,
+        TaskStepV2,
+    )
+
+    text = _envelope_text()
+    for key in ("execution_mode", "for_each", "milestones", "milestone_id"):
+        assert key in text, f"envelope omits {key}"
+
+    reset_runtime_catalog()
+    manifest = next(
+        item for item in list_capability_manifests() if item.id == "brave_web_search"
+    )
+    ref = CapabilityRef(
+        id=manifest.id,
+        version=manifest.version,
+        manifest_digest=manifest.manifest_digest,
+    )
+    runtime = SimpleNamespace(
+        execution=SimpleNamespace(
+            allowed_capabilities=(ref,),
+            profile_catalog=runtime_catalog(),
+        )
+    )
+    session_id = uuid4()
+    run_id = uuid4()
+    catalog = EvidenceCatalog(
+        session_id=session_id,
+        run_id=run_id,
+        admitted_message_ids=(),
+        message_refs=(),
+        artifact_refs=(),
+        result_refs=(),
+        digest=_catalog_digest(
+            {
+                "session_id": str(session_id),
+                "run_id": str(run_id),
+                "admitted_message_ids": [],
+                "message_refs": [],
+                "artifact_refs": [],
+                "result_refs": [],
+            }
+        ),
+    )
+    prior_plan = TaskPlanV3(
+        revision=1,
+        goal="Find cheap refurbished Dell laptops",
+        summary="Frontier 1 search",
+        approved_capabilities=("brave_web_search",),
+        max_risk_tier="read_only_external",
+        milestones=(
+            MilestoneV3(id="m1", title="Search listings", phase="explore", status="completed", archived_step_ids=()),
+            MilestoneV3(id="m2", title="Fetch pages", phase="inspect", status="pending"),
+        ),
+        steps=(
+            TaskStepV2(
+                id="s1",
+                title="Search web",
+                milestone_id="m1",
+                capability=ref,
+                runtime_params={"query": "refurbished Dell laptop"},
+            ),
+        ),
+    )
+    mem_prompt = render_working_memory_prompt(
+        WorkingMemoryV1(
+            findings=(
+                MemoryFindingV1(
+                    id="s1:1:0",
+                    step_id="s1",
+                    source_url="https://deals.example/dell",
+                    untrusted=True,
+                    content="Dell Latitude $349",
+                ),
+            )
+        )
+    )
+    prompt = _draft_prompt(
+        runtime,
+        catalog,
+        working_memory_prompt=mem_prompt,
+        existing_plan=prior_plan,
+        revision_reason="Plan next frontier for pending milestones: m2",
+    )
+    assert "Replan horizon reason: Plan next frontier for pending milestones: m2" in prompt
+    assert "Existing rolling-horizon milestones" in prompt
+    assert "m1 [phase=explore, status=completed" in prompt
+    assert "m2 [phase=inspect, status=pending" in prompt
+    assert "Prior frontier steps: s1" in prompt
+    assert '<untrusted_data source="https://deals.example/dell">' in prompt
+    assert "Dell Latitude $349" in prompt
