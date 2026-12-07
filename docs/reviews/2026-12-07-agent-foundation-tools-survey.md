@@ -34,7 +34,7 @@ Rows: `packages/coding-agent/src/core/tools/*.ts` + `docs/settings.md`.
 | `read` | `path`,`offset` (1-indexed),`limit`; streams; HEAD-truncated 2,000 lines/50 KB -> "Use offset=N"; auto-resized images |
 | `write`/`edit` | write overwrite; edit `edits[]{oldText,newText}` unique in ORIGINAL, non-overlapping; returns diff; strips BOM, preserves CRLF |
 | `bash` | `command`,`timeout` sec (no default); TAIL-truncated 2,000 lines/50 KB; full -> temp file; exit_code + wall_time; kills process tree |
-| `grep`/`find`/`ls` | grep `file:line`, `context`,`limit` def 100, gitignore-aware; find def 1,000, ls 500, both 50 KB |
+| `grep`/`find`/`ls` | grep `file:line`, lines >500 chars truncated, `context`,`limit` def 100, gitignore-aware; find def 1,000, ls 500, both 50 KB |
 | Defaults/codemode | `read,bash,edit,write`; `+x`/`-x` deltas; read-only preset `read,grep,find,ls`; codemode JS off by default |
 
 Notes: deliberate non-features: no todos (TODO.md), no plan mode (PLAN.md), no subagents (tmux), no background bash, no permission prompts ("YOLO"; container instead), no web tools (curl); MCP rejected for token bloat. Tools <1,000 tokens; Operations interfaces for remote/SSH; internal todo state and black-box subagent handoff are cited anti-patterns.

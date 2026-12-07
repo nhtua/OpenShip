@@ -150,7 +150,7 @@ Shared conventions:
 | --- | --- |
 | Args | `profile_id: str` (validated enabled profile); `command: str`; `workdir: str \| None` (logical sandbox path); `timeout_seconds: int = 30` (1..1800); `yield_ms: int = 10000` (250..30000); `background: bool = False` |
 | Result | `session_id`; `status: "running"\|"exited"`; `exit_code: int \| None`; `stdout`/`stderr` previews; `stdout_artifact_id`/`stderr_artifact_id`; `truncated`; `next_cursor` |
-| Errors | `sandbox_unavailable`, `profile_unavailable`, `command_rejected` (proposed), `command_timeout` (proposed), `output_too_large` (proposed) |
+| Errors | `sandbox_unavailable`, `profile_unavailable` (proposed), `command_rejected` (proposed), `command_timeout` (proposed), `output_too_large` (proposed) |
 | Background | `session_id` + poll + stdin-write + kill (Codex/OpenClaw/CC); foreground timeout auto-backgrounds. |
 | Output | Inline preview capped at 16 KiB; full output spills to an artifact (§3). |
 | Gate | **Blocked**: `opensandbox.md` states a shell tool is absent/deferred, and Phase 7A agentic tasks sit behind the agentic-tasks feature flag. Do not advertise until a sandbox shell contract exists. |
