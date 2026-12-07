@@ -92,7 +92,7 @@ _ERROR_MESSAGES = {
     "aws_invalid_cursor": "The AWS continuation cursor is invalid or has expired. Start a fresh read.",
     "aws_catalog_mismatch": "The AWS read catalog changed. Start a fresh operation.",
     "invalid_response": "The search service returned an invalid response.",
-    "output_limit_exceeded": "The search response exceeded the allowed size.",
+    "output_limit_exceeded": "The tool response exceeded the allowed size.",
     "cancelled": "The search was cancelled before it completed.",
     "capacity_timeout": "Tool capacity was not available before the execution deadline.",
     "artifact_storage_unavailable": "Conversation artifact storage is unavailable.",
