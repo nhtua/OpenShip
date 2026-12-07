@@ -75,7 +75,7 @@ def test_envelope_invariant_requires_matching_observation_or_failure():
 
 
 @pytest.mark.asyncio
-async def test_html_extraction_strips_script_style_noscript_and_truncates():
+async def test_html_extraction_strips_script_style_svg_and_preserves_markdown_links():
     long_body = " ".join(f"word{i}" for i in range(2500))
     html = (
         "<html><head>"
@@ -84,7 +84,11 @@ async def test_html_extraction_strips_script_style_noscript_and_truncates():
         "<script>window.evil = 'secret_script_token';</script>"
         "</head><body>"
         "<noscript>Please enable JS noscript_token</noscript>"
-        f"<h1>Top   Deals</h1><p>{long_body}</p>"
+        "<svg><text>svg_token</text></svg>"
+        "<template><p>template_token</p></template>"
+        "<h1>Top   Deals</h1>"
+        '<p>See <a href="/item/x1">X1</a> and <a href="https://other.example.com/y2">Y2</a>.</p>'
+        f"<p>{long_body}</p>"
         "</body></html>"
     ).encode()
 
@@ -109,9 +113,42 @@ async def test_html_extraction_strips_script_style_noscript_and_truncates():
     assert "secret_script_token" not in result.observation.text_snippet
     assert "display: none" not in result.observation.text_snippet
     assert "noscript_token" not in result.observation.text_snippet
-    assert result.observation.text_snippet.startswith("Top Deals word0 word1")
+    assert "svg_token" not in result.observation.text_snippet
+    assert "template_token" not in result.observation.text_snippet
+    assert result.observation.text_snippet.startswith("# Top Deals\n\n")
+    assert "[X1](https://example.com/item/x1)" in result.observation.text_snippet
+    assert "[Y2](https://other.example.com/y2)" in result.observation.text_snippet
     assert len(result.observation.text_snippet) == 8192
     assert result.observation.truncated is True
+
+
+@pytest.mark.asyncio
+async def test_allows_modern_page_over_512kb_up_to_15mb():
+    assert MAX_RESPONSE_BYTES == 15 * 1024 * 1024
+    bloat_script = "var x = '" + ("a" * 700_000) + "';"
+    html = (
+        f"<html><head><title>Large Docs</title><script>{bloat_script}</script></head>"
+        '<body><h1>Weather API</h1><p><a href="/en/docs/csv">Download CSV</a></p></body></html>'
+    ).encode()
+    assert len(html) > 512 * 1024
+
+    result = await web_fetch(
+        WebFetchArguments(url="https://example.com/en/docs"),
+        resolver=_public_resolver,
+        transport_factory=lambda _url: httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                stream=_Stream(html),
+            )
+        ),
+    )
+
+    assert result.status == "succeeded"
+    assert result.observation is not None
+    assert result.observation.title == "Large Docs"
+    assert "[Download CSV](https://example.com/en/docs/csv)" in result.observation.text_snippet
+    assert "aaaa" not in result.observation.text_snippet
 
 
 @pytest.mark.asyncio
@@ -338,7 +375,7 @@ async def test_network_backend_pins_resolved_ip_for_ports_80_and_443():
 
 
 @pytest.mark.asyncio
-async def test_rejects_body_over_512kb_stream_and_content_length_and_gzip_bomb():
+async def test_rejects_body_over_max_bytes_stream_and_content_length_and_gzip_bomb():
     oversized = b"a" * (MAX_RESPONSE_BYTES + 1)
     stream_res = await web_fetch(
         WebFetchArguments(url="https://example.com/huge"),
