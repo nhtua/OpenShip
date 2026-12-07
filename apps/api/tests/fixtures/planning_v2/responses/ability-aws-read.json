@@ -8,7 +8,7 @@
   },
   "answer": {
    "parts": [
-    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step — The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step \u2014 The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -27,7 +27,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"List the AWS S3 buckets for this connector\", \"summary\": \"One AWS read publishes its observation; its normalized observation fields are verified.\", \"constraints\": [], \"steps\": [{\"id\": \"read\", \"title\": \"Read the AWS page\", \"capability\": \"aws_read\", \"output_aliases\": [\"aws-read-observation.json\"], \"reviewed_checks\": [{\"criterion_id\": \"aws-read-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"operation_id\", \"service\", \"operation\", \"data\", \"outcome\"], \"output_alias\": \"aws-read-observation.json\"}]}]}}"
+    "{\"plan\": {\"goal\": \"List the AWS S3 buckets for this connector\", \"summary\": \"One AWS read publishes its observation; its normalized observation fields are verified.\", \"constraints\": [], \"steps\": [{\"id\": \"read\", \"title\": \"Read the AWS page\", \"capability\": \"aws_read\", \"output_aliases\": [\"aws-read-observation.json\"], \"reviewed_checks\": [{\"criterion_id\": \"aws-read-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"operation_id\", \"service\", \"operation\", \"data\", \"outcome\"], \"output_alias\": \"aws-read-observation.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
    ],
    "finish_reason": "stop",
    "usage": [

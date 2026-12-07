@@ -8,7 +8,7 @@
     },
     "answer": {
       "parts": [
-        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step — The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+        "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step \u2014 The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
       ],
       "finish_reason": "stop",
       "usage": [
@@ -27,7 +27,7 @@
     },
     "answer": {
       "parts": [
-        "{\"plan\": {\"goal\": \"Compute the mean wage and write result.json\", \"summary\": \"One python step computes the mean wage over the uploaded wages.csv and writes result.json under the standard sandbox profile.\", \"constraints\": [], \"steps\": [{\"id\": \"compute\", \"title\": \"Compute the mean wage into result.json\", \"capability\": \"python_execute\", \"profile_id\": \"standard\", \"input_names\": [\"wages.csv\"], \"output_aliases\": [\"result.json\"], \"reviewed_checks\": [{\"criterion_id\": \"mean-wage\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"wages.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"mean\", \"json_path\": [\"mean\"], \"output_alias\": \"result.json\"}]}]}}"
+        "{\"plan\": {\"goal\": \"Compute the mean wage and write result.json\", \"summary\": \"One python step computes the mean wage over the uploaded wages.csv and writes result.json under the standard sandbox profile.\", \"constraints\": [], \"steps\": [{\"id\": \"compute\", \"title\": \"Compute the mean wage into result.json\", \"capability\": \"python_execute\", \"profile_id\": \"standard\", \"input_names\": [\"wages.csv\"], \"output_aliases\": [\"result.json\"], \"reviewed_checks\": [{\"criterion_id\": \"mean-wage\", \"kind\": \"numeric_value\", \"required\": true, \"csv_input\": \"wages.csv\", \"csv_column\": \"wage\", \"csv_operation\": \"mean\", \"json_path\": [\"mean\"], \"output_alias\": \"result.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
       ],
       "finish_reason": "stop",
       "usage": [

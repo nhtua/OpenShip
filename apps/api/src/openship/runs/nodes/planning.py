@@ -156,11 +156,11 @@ _DRAFT_ENVELOPE_LINES = (
     (
         "Its only top-level key is plan, whose value names goal (a brief restatement "
         "using the user's request terms; put step/implementation details in summary), "
-        "summary, constraints, optional milestones (rolling-horizon list of objects with "
+        "summary, constraints, milestones (required rolling-horizon list of 1..12 objects with "
         "id, title, phase in explore|inspect|act|verify|synthesize, optional status in "
         "pending|active|completed|skipped, and optional archived_step_ids) "
         "and steps. Each step names id, title, optional intent, optional milestone_id "
-        "(one declared milestone id when milestones are present), optional profile_id "
+        "(one declared milestone id), optional profile_id "
         "(an available sandbox profile when profile_required=true), capability (one of {capabilities}), "
         "input_names (when used, ONLY names of the admitted artifacts above), "
         "runtime_params (optional JSON object for query, URL, or parameter arguments), "
@@ -190,8 +190,9 @@ _DRAFT_ENVELOPE_LINES = (
         "and consumes an earlier step via input_selectors, select a producer step whose "
         "capability has produces_artifact=true. Set profile_id only when profile_required=true. "
         "Use execution_mode=for_each with a bounded for_each spec only when fanning out over "
-        "an earlier step whose exposes_iterable_path is not none, binding item_binding keys "
-        "such as $item against the capability parameters. "
+        "an earlier step whose exposes_iterable_path is not none, where item_binding is a JSON "
+        'object mapping a target capability parameter key to "$item" or "$item.<field>" '
+        '(e.g., {{"<param>": "$item"}}). '
         "When verification_mode is execution_outcome or observation_schema, leave "
         "reviewed_checks empty ([]) unless explicit output criteria are required; reserve "
         "reviewed_checks for explicit checks such as json_shape, required_keys, "
@@ -251,6 +252,143 @@ def _capability_descriptor_for_ref(ref: CapabilityRef) -> tuple[bool, Capability
     return entry.model_selectable, entry.to_descriptor()
 
 
+_SCHEMA_TYPE_NAMES = {
+    "integer": "int",
+    "string": "str",
+    "boolean": "bool",
+    "number": "number",
+    "array": "array",
+    "object": "object",
+}
+
+
+def _resolve_schema_node(node: dict, defs: dict, seen: frozenset[str] = frozenset()) -> dict:
+    ref = node.get("$ref")
+    if isinstance(ref, str):
+        for prefix in ("#/$defs/", "#/definitions/"):
+            if ref.startswith(prefix):
+                name = ref[len(prefix) :]
+                if name not in seen and isinstance(defs.get(name), dict):
+                    resolved = _resolve_schema_node(defs[name], defs, seen | {name})
+                    # Preserve local constraints (never description/usage_notes).
+                    return {**resolved, **{k: v for k, v in node.items() if k != "$ref"}}
+    return node
+
+
+def _format_range(
+    lo: float | None,
+    ex_lo: float | None,
+    hi: float | None,
+    ex_hi: float | None,
+    *,
+    prefix: str = "",
+) -> str | None:
+    if lo is not None and hi is not None:
+        return f"{prefix}{lo}..{hi}"
+    parts: list[str] = []
+    if lo is not None:
+        parts.append(f"{prefix}>={lo}")
+    elif ex_lo is not None:
+        parts.append(f"{prefix}>{ex_lo}")
+    if hi is not None:
+        parts.append(f"{prefix}<={hi}")
+    elif ex_hi is not None:
+        parts.append(f"{prefix}<{ex_hi}")
+    return ",".join(parts) if parts else None
+
+
+def _format_schema_type(node: dict, defs: dict, seen: frozenset[str] = frozenset()) -> str:
+    node = _resolve_schema_node(node, defs, seen)
+    if "const" in node:
+        return f"const={json.dumps(node['const'])}"
+
+    branches = node.get("anyOf") or node.get("oneOf")
+    if isinstance(branches, list) and branches:
+        parts: list[str] = []
+        has_null = False
+        for branch in branches:
+            if not isinstance(branch, dict):
+                continue
+            resolved = _resolve_schema_node(branch, defs, seen)
+            if resolved.get("type") == "null":
+                has_null = True
+                continue
+            rendered = _format_schema_type(resolved, defs, seen)
+            if rendered and rendered not in parts:
+                parts.append(rendered)
+        if has_null and "null" not in parts:
+            parts.append("null")
+        return "|".join(parts) or "any"
+
+    schema_type = node.get("type")
+    if isinstance(schema_type, list):
+        type_label = "|".join(_SCHEMA_TYPE_NAMES.get(str(t), str(t)) for t in schema_type)
+    elif isinstance(schema_type, str):
+        if schema_type == "array":
+            items = node.get("items")
+            item_desc = (
+                _format_schema_type(items, defs, seen) if isinstance(items, dict) else "any"
+            )
+            type_label = f"array[{item_desc}]"
+        else:
+            type_label = _SCHEMA_TYPE_NAMES.get(schema_type, schema_type)
+    else:
+        type_label = ""
+
+    details: list[str] = []
+    num_range = _format_range(
+        node.get("minimum"),
+        node.get("exclusiveMinimum"),
+        node.get("maximum"),
+        node.get("exclusiveMaximum"),
+    )
+    if num_range:
+        details.append(num_range)
+    len_range = _format_range(node.get("minLength"), None, node.get("maxLength"), None, prefix="len ")
+    if len_range:
+        details.append(len_range)
+    items_range = _format_range(node.get("minItems"), None, node.get("maxItems"), None, prefix="items ")
+    if items_range:
+        details.append(items_range)
+
+    enum_values = node.get("enum")
+    if isinstance(enum_values, list) and enum_values:
+        enum_str = "|".join(str(v) for v in enum_values)
+        if not type_label and not details:
+            return f"enum({enum_str})"
+        details.append(f"enum={enum_str}")
+
+    base = type_label or "any"
+    return f"{base}({', '.join(details)})" if details else base
+
+
+def _format_input_schema_params(input_schema: dict | None) -> str:
+    """Format compact Tier-1 parameter constraints from JSON Schema without descriptions."""
+    if not isinstance(input_schema, dict):
+        return "none"
+    props = input_schema.get("properties")
+    if not isinstance(props, dict) or not props:
+        return "none"
+    defs = input_schema.get("$defs") or input_schema.get("definitions") or {}
+    if not isinstance(defs, dict):
+        defs = {}
+    required = {
+        item for item in (input_schema.get("required") or ()) if isinstance(item, str)
+    }
+    entries: list[str] = []
+    for name, prop_schema in props.items():
+        if not isinstance(name, str):
+            continue
+        opt = "" if name in required else "?"
+        type_desc = (
+            _format_schema_type(prop_schema, defs)
+            if isinstance(prop_schema, dict)
+            else "any"
+        )
+        entries.append(f"{name}{opt}:{type_desc}")
+    return "; ".join(entries) or "none"
+
+
 def _tier1_capability_catalog(
     execution,
 ) -> tuple[str, tuple[str, ...]]:
@@ -266,6 +404,7 @@ def _tier1_capability_catalog(
             catalog_lines.append(f"- {ref.id}")
             continue
         iterable = descriptor.io_traits.exposes_iterable_path or "none"
+        params = _format_input_schema_params(descriptor.input_schema)
         catalog_lines.append(
             f"- {descriptor.id}: {descriptor.summary} "
             f"[risk_tier={descriptor.risk_tier}, "
@@ -274,7 +413,8 @@ def _tier1_capability_catalog(
             f"requires_prior_read={str(descriptor.io_traits.requires_prior_read).lower()}, "
             f"exposes_iterable_path={iterable}, "
             f"verification_mode={descriptor.verification_mode}, "
-            f"profile_required={str(descriptor.profile_requirement.required).lower()}]"
+            f"profile_required={str(descriptor.profile_requirement.required).lower()}, "
+            f"params={params}]"
         )
     header = (
         ("Admitted capability catalog (Tier-1 summaries):", *catalog_lines)
@@ -489,6 +629,7 @@ def build_nodes(
                     revision=next_revision,
                     execution=runtime.execution,
                     catalog=catalog,
+                    require_v3=True,
                 )
             except (ProviderError, EvidenceReferenceError) as refused:
                 error = (

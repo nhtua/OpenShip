@@ -111,6 +111,10 @@ _CHART_PROGRAM = (
 
 
 def _plan_entry(steps: list[dict]) -> dict:
+    v3_steps = [
+        step if "milestone_id" in step else {**step, "milestone_id": "m1"}
+        for step in steps
+    ]
     return {
         "expects": {"contains": ["Stage: draft the executable plan for the admitted turn"]},
         "answer": {
@@ -121,7 +125,10 @@ def _plan_entry(steps: list[dict]) -> dict:
                             "goal": "Publish wages.csv, averages.json and chart.png for this conversation",
                             "summary": "Read the wage table, average it, then chart the retained table.",
                             "constraints": [],
-                            "steps": steps,
+                            "milestones": [
+                                {"id": "m1", "title": "Publish deliverables", "phase": "act", "status": "active"}
+                            ],
+                            "steps": v3_steps,
                         }
                     }
                 )

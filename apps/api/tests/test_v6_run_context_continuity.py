@@ -116,6 +116,10 @@ def _interpret_entry(classification: str, explanation: str) -> dict:
 
 
 def _plan_entry(goal: str, steps: list[dict]) -> dict:
+    v3_steps = [
+        step if "milestone_id" in step else {**step, "milestone_id": "m1"}
+        for step in steps
+    ]
     return {
         "expects": {"contains": ["Stage: draft the executable plan for the admitted turn"]},
         "answer": {
@@ -126,7 +130,10 @@ def _plan_entry(goal: str, steps: list[dict]) -> dict:
                             "goal": goal,
                             "summary": goal,
                             "constraints": [],
-                            "steps": steps,
+                            "milestones": [
+                                {"id": "m1", "title": goal, "phase": "act", "status": "active"}
+                            ],
+                            "steps": v3_steps,
                         }
                     }
                 )

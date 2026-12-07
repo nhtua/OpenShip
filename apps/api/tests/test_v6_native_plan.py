@@ -50,6 +50,7 @@ from src.openship.runs.tasks.v6_contracts import (
     ExecutionConfigV6,
     TaskPlanV2,
     canonical_plan_bytes,
+    read_canonical_plan,
 )
 from src.openship.runs.tasks.v6_verification import VerificationError, verify_step_v6
 from src.openship.sandboxes.profile_schema import catalog_digest
@@ -582,7 +583,7 @@ def test_approval_digest_matches_execution(client, authorized_client, monkeypatc
             db.query(TaskPlanRecord).filter_by(task_id=task.id, revision=plan_revision).one()
         )
         executed = current_task_context(db, run_id=successor_run_id)
-    verified_plan = TaskPlanV2.model_validate_json(approved_row.plan_json)
+    verified_plan = read_canonical_plan(approved_row)
     verified_digest = hashlib.sha256(canonical_plan_bytes(verified_plan)).hexdigest()
     assert approved_row.digest == executed.plan_digest == verified_digest
     assert verified_plan.revision == plan_revision
@@ -2045,10 +2046,19 @@ def test_registered_dummy_tool_plans_and_validates_with_runtime_params_and_zero_
                                 "goal": "Find 5 cheap refurbished Dell laptops with URLs",
                                 "summary": "Look up refurbished Dell laptops via dummy_inventory_lookup.",
                                 "constraints": [],
+                                "milestones": [
+                                    {
+                                        "id": "m1",
+                                        "title": "Search listings",
+                                        "phase": "explore",
+                                        "status": "active",
+                                    }
+                                ],
                                 "steps": [
                                     {
                                         "id": "lookup",
                                         "title": "Search refurbished Dell laptops",
+                                        "milestone_id": "m1",
                                         "capability": tool_id,
                                         "input_names": [],
                                         "runtime_params": {
@@ -2145,6 +2155,7 @@ def test_registered_dummy_tool_plans_and_validates_with_runtime_params_and_zero_
             assert forbidden not in prompt
         assert tool_id in prompt
         assert "exposes_iterable_path=$.items[*].url" in prompt
+        assert "params=query:str(len 1..120); limit?:int(1..20); include_used?:bool" in prompt
         assert "Pass query and optional limit (1..20)." not in prompt  # Tier-2 stays out of Tier-1
 
         # 2) Validate negative schema & descriptor checks on runtime_params, profile, and output aliases.

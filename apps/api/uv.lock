@@ -5,7 +5,7 @@ resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
     "python_full_version >= '3.14' and sys_platform != 'emscripten'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
-    "(python_full_version < '3.14' and sys_platform != 'emscripten') or (python_full_version < '3.12' and sys_platform == 'emscripten')",
+    "python_full_version < '3.12' or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten')",
 ]
 
 [[package]]
@@ -621,6 +621,19 @@ wheels = [
 ]
 
 [[package]]
+name = "html-to-markdown"
+version = "3.24.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a2/8d/12916aeed0c0b3e7dcf17dad4fbe4150adcdff78c297d863964ab690341a/html_to_markdown-3.24.0.tar.gz", hash = "sha256:c556a64d1efb830d21707bb58907137100ee5006fa210b29dd0c8fd736b1d268", size = 6226850, upload-time = "2026-11-30T11:34:32.23Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/69/da/a5fea25dc970db29fed0dc24d080a62fd8339d814d6f357da9ab75de222b/html_to_markdown-3.24.0-cp311-abi3-macosx_15_0_arm64.whl", hash = "sha256:8ca1ff165345d137de4a472d5415b3a20102f09de7feec95c3686e7413f74002", size = 8194289, upload-time = "2026-11-30T11:34:20.876Z" },
+    { url = "https://files.pythonhosted.org/packages/72/aa/774697c612594e57b83c178f618acae4aa3296825d36c7a61d0bb0ca664e/html_to_markdown-3.24.0-cp311-abi3-macosx_15_0_x86_64.whl", hash = "sha256:fb7fd7007130efe5819a19e214ec93a5013d90ddb02cbfc32403e093a8aa8f79", size = 8671403, upload-time = "2026-11-30T11:34:22.934Z" },
+    { url = "https://files.pythonhosted.org/packages/56/dc/0bc473d4fcec68af0ad660790069f57255fd50f50c0df4cc2612a724adfe/html_to_markdown-3.24.0-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:d61f56d1104234319be0b0829b0143d853db2ff8bceaa1cad2f3889bc5442618", size = 8437302, upload-time = "2026-11-30T11:34:25.014Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/97/4df7705e32961212106cbbb040269d2252075c903e6876a51803f5f096a5/html_to_markdown-3.24.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:e18332febed7110fbec92031a14ca75d91bfd22be2214b055fb7b38392aa2faf", size = 8934868, upload-time = "2026-11-30T11:34:27.236Z" },
+    { url = "https://files.pythonhosted.org/packages/26/8e/c4d653ac0305663f6085635095238775f14d89c74e4212e04fc479eda97c/html_to_markdown-3.24.0-cp311-abi3-win_amd64.whl", hash = "sha256:6de6ce2a4198fe171b69aff46d8143702d7e8074ec13a75f5885f44e9c8dddd0", size = 8991300, upload-time = "2026-11-30T11:34:29.963Z" },
+]
+
+[[package]]
 name = "httpcore"
 version = "1.0.9"
 source = { registry = "https://pypi.org/simple" }
@@ -1219,6 +1232,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "fastapi" },
     { name = "google-genai" },
+    { name = "html-to-markdown" },
     { name = "httpcore" },
     { name = "httpx" },
     { name = "langgraph" },
@@ -1265,6 +1279,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=42.0.0" },
     { name = "fastapi", specifier = ">=0.109.0" },
     { name = "google-genai", specifier = ">=2.30.1" },
+    { name = "html-to-markdown", specifier = ">=3.24.0" },
     { name = "httpcore", specifier = ">=1.0.0,<2" },
     { name = "httpx", specifier = ">=0.26.0" },
     { name = "langgraph", specifier = ">=1.2.12" },

@@ -2208,3 +2208,199 @@ def test_task_plan_v3_replan_horizon_save_plan_archival_and_conflict_guard(
         refreshed = db.get(TaskRecord, task_id)
         assert refreshed is not None
         assert read_working_memory(refreshed) == expected_mem
+
+
+def test_validate_plan_draft_require_v3_enforces_milestones_while_preserving_v2_default(
+    monkeypatch, tmp_path
+):
+    search_ref = _cap_ref("brave_web_search")
+    lane = _lane(monkeypatch, tmp_path, with_upload=False, content="Find Dell deals")
+    execution = lane["execution"].model_copy(
+        update={"allowed_capabilities": (search_ref,)}
+    )
+    catalog = _stage_catalog({**lane, "execution": execution})
+    task_id = uuid.uuid4()
+    legacy_draft = {
+        "goal": "Find Dell deals",
+        "summary": "Legacy v2 draft without milestones.",
+        "constraints": [],
+        "steps": [
+            {
+                "id": "s1",
+                "title": "Search Dell deals",
+                "capability": "brave_web_search",
+                "runtime_params": {"query": "dell deals"},
+                "dependencies": [],
+                "output_aliases": [],
+                "reviewed_checks": [],
+            }
+        ],
+    }
+
+    v2_plan = validate_plan_draft(
+        legacy_draft,
+        task_id=task_id,
+        revision=1,
+        execution=execution,
+        catalog=catalog,
+    )
+    assert isinstance(v2_plan, TaskPlanV2)
+
+    for bad_v3 in (legacy_draft, {**legacy_draft, "milestones": []}):
+        with pytest.raises(ProviderError) as exc:
+            validate_plan_draft(
+                bad_v3,
+                task_id=task_id,
+                revision=1,
+                execution=execution,
+                catalog=catalog,
+                require_v3=True,
+            )
+        assert exc.value.code == "invalid_response"
+
+    v3_draft = {
+        **legacy_draft,
+        "milestones": [
+            {"id": "m1", "title": "Search", "phase": "explore", "status": "active"}
+        ],
+    }
+    v3_draft["steps"] = [{**legacy_draft["steps"][0], "milestone_id": "m1"}]
+    v3_plan = validate_plan_draft(
+        v3_draft,
+        task_id=task_id,
+        revision=1,
+        execution=execution,
+        catalog=catalog,
+        require_v3=True,
+    )
+    assert isinstance(v3_plan, TaskPlanV3)
+    assert len(v3_plan.milestones) == 1
+
+
+def test_draft_plan_requires_v3_and_conversation_graph_sets_three_corrections(
+    monkeypatch, tmp_path
+):
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from src.openship.runs import conversation_graph
+
+    seen_corrections: list[int] = []
+    real_build_planning = conversation_graph.build_planning_nodes
+
+    def _spy_build_planning_nodes(*, runtime_factory, corrections=1):
+        seen_corrections.append(corrections)
+        return real_build_planning(runtime_factory=runtime_factory, corrections=corrections)
+
+    monkeypatch.setattr(conversation_graph, "build_planning_nodes", _spy_build_planning_nodes)
+    conversation_graph.build_conversation_graph(
+        MemorySaver(),
+        runtime_factory=lambda: SimpleNamespace(),
+    )
+    assert seen_corrections == [3]
+
+    # Verify draft_plan enforces require_v3=True across 3 correction retries.
+    goal = "Find Dell laptops online"
+    draft_calls = 0
+
+    async def _unused_fetch(_a, _c, _ctrl):
+        raise AssertionError("fetch unused")
+
+    def _draft_plan_with_retries(_req):
+        nonlocal draft_calls
+        draft_calls += 1
+        if draft_calls <= 3:
+            # Missing milestones on initial + 2 retries -> corrected on 4th call (3rd correction).
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "plan": {
+                            "goal": goal,
+                            "summary": "Missing milestones",
+                            "constraints": [],
+                            "steps": [
+                                {
+                                    "id": "s1",
+                                    "title": "Search Dell",
+                                    "capability": "brave_web_search",
+                                    "runtime_params": {"query": "dell"},
+                                    "dependencies": [],
+                                    "output_aliases": [],
+                                    "reviewed_checks": [],
+                                }
+                            ],
+                        }
+                    }
+                )
+            )
+        return SimpleNamespace(
+            text=json.dumps(
+                {
+                    "plan": {
+                        "goal": goal,
+                        "summary": "Valid v3 plan with milestones",
+                        "constraints": [],
+                        "milestones": [
+                            {"id": "m1", "title": "Search", "phase": "explore", "status": "active"}
+                        ],
+                        "steps": [
+                            {
+                                "id": "s1",
+                                "title": "Search Dell",
+                                "milestone_id": "m1",
+                                "capability": "brave_web_search",
+                                "runtime_params": {"query": "dell"},
+                                "dependencies": [],
+                                "output_aliases": [],
+                                "reviewed_checks": [],
+                            }
+                        ],
+                    }
+                }
+            )
+        )
+
+    try:
+        ctx = _setup_dell_e2e_harness(
+            monkeypatch,
+            tmp_path,
+            goal=goal,
+            draft_responses=[],
+            search_urls=[],
+            fetch_impl=_unused_fetch,
+        )
+        runtime_factory = lambda: SessionRuntime(
+            owner=SimpleNamespace(stop=lambda: False),
+            claim=ctx["lane"]["claim"],
+            execution=ctx["execution"],
+            model_config=_model_config(),
+            session_factory=TestSessionLocal,
+            clients=SimpleNamespace(
+                interpret=lambda _r: SimpleNamespace(
+                    text=json.dumps(
+                        {
+                            "assessment": {
+                                "classification": "task",
+                                "failure": "none",
+                                "explanation": "Search web.",
+                                "evidence_refs": [],
+                                "missing_information": [],
+                            }
+                        }
+                    )
+                ),
+                draft_plan=_draft_plan_with_retries,
+            ),
+            run_id=ctx["lane"]["run_id"],
+        )
+        interp = build_interpretation_nodes(runtime_factory=runtime_factory)
+        plan_nodes = build_planning_nodes(runtime_factory=runtime_factory, corrections=3)
+        state = {"entries": ctx["entries"], "task_cursor": {}}
+        state.update(interp["interpret"](state))
+        out = plan_nodes["draft_plan"](state)
+        assert draft_calls == 4
+        assert out["cursor"]["stage"] == "publish_plan"
+        assert out["plan"]["schema_version"] == 3
+        assert len(out["plan"]["milestones"]) == 1
+    finally:
+        TOOL_HANDLER_OVERRIDES.clear()
+

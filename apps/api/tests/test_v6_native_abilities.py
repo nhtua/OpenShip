@@ -39,7 +39,7 @@ from src.openship.runs.tasks.models import (
     TaskRecord,
     TaskStepAttempt,
 )
-from src.openship.runs.tasks.v6_contracts import TaskPlanV2
+from src.openship.runs.tasks.v6_contracts import read_canonical_plan
 from tests.conftest import TestSessionLocal
 from tests.fixtures.planning_v2.native_journey import NativeJourney
 
@@ -231,7 +231,7 @@ def test_each_model_selectable_capability_is_plan_selectable(
             .filter_by(task_id=task.id, revision=task.current_revision)
             .one()
         )
-    plan = TaskPlanV2.model_validate_json(plan_row.plan_json)
+    plan = read_canonical_plan(plan_row)
     assert len(plan.steps) == 1
     step = plan.steps[0]
     assert step.capability is not None
@@ -358,7 +358,7 @@ def test_each_capability_verifies_its_declared_result_kind(
     assert verdict["status"] == "passed"
     assert json.loads(task.verified_steps_json) == [attempts[0].step_id]
 
-    plan = TaskPlanV2.model_validate_json(plan_row.plan_json)
+    plan = read_canonical_plan(plan_row)
     (criterion,) = plan.steps[0].completion_criteria
     evidence = _evidence_bytes(journey, operation, published)
     evidence_id = published.id if published is not None else operation.id
@@ -2220,10 +2220,14 @@ def test_all_v6_stages_enforce_run_budget_and_post_prompt_context_limits(
                             "goal": goal,
                             "summary": "Run python_execute to write result.json.",
                             "constraints": [],
+                            "milestones": [
+                                {"id": "m1", "title": "Execute python", "phase": "act", "status": "active"}
+                            ],
                             "steps": [
                                 {
                                     "id": "compute",
                                     "title": "Run python_execute",
+                                    "milestone_id": "m1",
                                     "capability": "python_execute",
                                     "input_names": [],
                                     "output_aliases": ["result.json"],
@@ -3132,7 +3136,7 @@ def test_python_execute_selects_admitted_v6_sandbox_profile(
             .filter_by(task_id=task.id, revision=task.current_revision)
             .one()
         )
-    plan = TaskPlanV2.model_validate_json(plan_row.plan_json)
+    plan = read_canonical_plan(plan_row)
     assert len(plan.steps) == 1
     assert plan.steps[0].profile_id == "standard", (
         "the plan step lost the profile the model selected"
@@ -3248,7 +3252,7 @@ def test_multistep_workspace_read_binds_and_feeds_python_step_with_tool_pairs(
             .order_by(SessionEntry.sequence)
             .all()
         )
-    plan = TaskPlanV2.model_validate_json(plan_row.plan_json)
+    plan = read_canonical_plan(plan_row)
     compute_step = next(step for step in plan.steps if step.id == "compute")
     assert not any(b.kind == "artifact" for b in compute_step.input_bindings), (
         "compute step must not statically bind wages.csv"

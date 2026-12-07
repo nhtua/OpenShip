@@ -1257,6 +1257,7 @@ def validate_plan_draft(
     revision: int,
     execution,
     catalog=None,
+    require_v3: bool = False,
 ) -> TaskPlanV2 | TaskPlanV3:
     """Rebuild one canonical :class:`TaskPlanV2` or :class:`TaskPlanV3` from a model draft.
 
@@ -1318,6 +1319,11 @@ def validate_plan_draft(
         )
 
     raw_milestones = draft.get("milestones")
+    if require_v3 and raw_milestones is None:
+        raise ProviderError(
+            "invalid_response",
+            safe_message="Plan milestones must be a list of 1 to 12 milestone objects.",
+        )
     milestones: tuple[MilestoneV3, ...] | None = None
     milestone_ids: set[str] = set()
     archived_ids: set[str] = set()

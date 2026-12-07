@@ -49,7 +49,7 @@ from src.openship.runs.tasks.models import (
     TaskRecord,
     TaskStepAttempt,
 )
-from src.openship.runs.tasks.v6_contracts import TaskPlanV2
+from src.openship.runs.tasks.v6_contracts import parse_canonical_plan
 from src.openship.sandboxes.source_versions import SourceVersion
 from tests.fixtures.planning_v2.native_journey import NativeJourney
 from tests.fixtures.planning_v2.pg_scope import (
@@ -337,6 +337,7 @@ def _single_python_plan_response(*, required_keys=None, output_aliases=None):
         {
             "id": "compute",
             "title": "Compute the mean wage into result.json",
+            "milestone_id": "m1",
             "capability": "python_execute",
             "profile_id": "standard",
             "input_names": ["wages.csv"],
@@ -362,6 +363,14 @@ def _single_python_plan_response(*, required_keys=None, output_aliases=None):
                             "goal": "Compute the mean wage into result.json under key mean",
                             "summary": "Read wages.csv and write result.json",
                             "constraints": [],
+                            "milestones": [
+                                {
+                                    "id": "m1",
+                                    "title": "Compute mean wage",
+                                    "phase": "act",
+                                    "status": "active",
+                                }
+                            ],
                             "steps": steps,
                         }
                     }
@@ -384,10 +393,19 @@ def _keyerror_plan_response():
                             "goal": "Compute the mean wage and draw a wage chart",
                             "summary": "Publish result.json and a chart.png",
                             "constraints": [],
+                            "milestones": [
+                                {
+                                    "id": "m1",
+                                    "title": "Compute and chart wages",
+                                    "phase": "act",
+                                    "status": "active",
+                                }
+                            ],
                             "steps": [
                                 {
                                     "id": "compute",
                                     "title": "Compute the mean wage and draw a wage chart",
+                                    "milestone_id": "m1",
                                     "capability": "python_execute",
                                     "profile_id": "standard",
                                     "input_names": ["wages.csv"],
@@ -746,10 +764,25 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
                             "goal": "Read the saved wages.csv and compute the mean wage",
                             "summary": "A workspace read discovers the wages data first",
                             "constraints": [],
+                            "milestones": [
+                                {
+                                    "id": "m1",
+                                    "title": "Read wages",
+                                    "phase": "explore",
+                                    "status": "active",
+                                },
+                                {
+                                    "id": "m2",
+                                    "title": "Compute mean wage",
+                                    "phase": "act",
+                                    "status": "pending",
+                                },
+                            ],
                             "steps": [
                                 {
                                     "id": "read",
                                     "title": "Read the saved wages.csv",
+                                    "milestone_id": "m1",
                                     "intent": "discover the wages data in the workspace",
                                     "capability": "workspace_read_file",
                                     "input_names": ["wages.csv"],
@@ -772,6 +805,7 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
                                 {
                                     "id": "compute",
                                     "title": "Compute the mean wage into result.json",
+                                    "milestone_id": "m2",
                                     "capability": "python_execute",
                                     "profile_id": "standard",
                                     "output_aliases": ["result.json"],
@@ -807,10 +841,25 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
                             "goal": "Read the saved wages.csv and compute the mean wage",
                             "summary": "A workspace read discovers the wages data first",
                             "constraints": [],
+                            "milestones": [
+                                {
+                                    "id": "m1",
+                                    "title": "Read wages",
+                                    "phase": "explore",
+                                    "status": "active",
+                                },
+                                {
+                                    "id": "m2",
+                                    "title": "Compute mean wage",
+                                    "phase": "act",
+                                    "status": "pending",
+                                },
+                            ],
                             "steps": [
                                 {
                                     "id": "read",
                                     "title": "Read the saved wages.csv",
+                                    "milestone_id": "m1",
                                     "intent": "discover the wages data in the workspace",
                                     "capability": "workspace_read_file",
                                     "input_names": ["wages.csv"],
@@ -833,6 +882,7 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
                                 {
                                     "id": "compute",
                                     "title": "Compute the mean wage into result.json",
+                                    "milestone_id": "m2",
                                     "capability": "python_execute",
                                     "profile_id": "standard",
                                     "output_aliases": ["result.json"],
@@ -917,7 +967,8 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
     assert task.current_revision == 2
     assert [row.revision for row in rows["plan_rows"]] == [1, 2]
     for row in rows["plan_rows"]:
-        plan = TaskPlanV2.model_validate_json(row.plan_json)
+        plan = parse_canonical_plan(row.plan_json)
+        assert plan.schema_version == 3
         assert plan.revision == row.revision
         assert [step.id for step in plan.steps] == ["read", "compute"]
     assert (

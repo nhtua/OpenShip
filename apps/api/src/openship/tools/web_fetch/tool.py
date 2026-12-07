@@ -16,6 +16,8 @@ from urllib.parse import urljoin, urlsplit
 
 import httpcore
 import httpx
+from html_to_markdown import ConversionError, ConversionOptions
+from html_to_markdown import convert as html_to_markdown
 
 from src.openship.capabilities.contracts import ToolFailure
 from src.openship.execution.network import (
@@ -32,52 +34,16 @@ from src.openship.tools.web_fetch.contracts import (
     WebFetchObservation,
 )
 
-MAX_RESPONSE_BYTES = 512 * 1024
+MAX_RESPONSE_BYTES = 15 * 1024 * 1024
 MAX_REDIRECT_HOPS = 3
 MAX_TEXT_CHARS = 8192
 _CHUNK_BYTES = 64 * 1024
 _ALLOWED_PORTS = (80, 443)
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_IGNORED_HTML_TAGS = frozenset({"script", "style", "noscript"})
+_IGNORED_HTML_TAGS = ("script", "style", "noscript", "svg", "template")
+_IGNORED_HTML_TAG_SET = frozenset(_IGNORED_HTML_TAGS)
 _PLAIN_MEDIA_TYPES = frozenset(
     {"text/plain", "text/markdown", "text/csv", "application/json"}
-)
-_BLOCK_HTML_TAGS = frozenset(
-    {
-        "address",
-        "article",
-        "aside",
-        "blockquote",
-        "br",
-        "dd",
-        "div",
-        "dl",
-        "dt",
-        "figcaption",
-        "figure",
-        "footer",
-        "form",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "header",
-        "hr",
-        "li",
-        "main",
-        "nav",
-        "ol",
-        "p",
-        "pre",
-        "section",
-        "table",
-        "td",
-        "th",
-        "tr",
-        "ul",
-    }
 )
 
 
@@ -325,55 +291,41 @@ class _WebFetchTransport(httpx.AsyncBaseTransport):
         await self.pool.aclose()
 
 
-class _WebFetchHTMLParser(HTMLParser):
+class _WebFetchTitleParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._ignored_stack: list[str] = []
         self._in_title = False
         self._title_parts: list[str] = []
-        self._body_parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         normalized = tag.lower()
-        if normalized in _IGNORED_HTML_TAGS:
+        if normalized in _IGNORED_HTML_TAG_SET:
             self._ignored_stack.append(normalized)
             return
-        if self._ignored_stack:
-            return
-        if normalized == "title":
+        if not self._ignored_stack and normalized == "title":
             self._in_title = True
-        elif normalized in _BLOCK_HTML_TAGS:
-            self._body_parts.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
         normalized = tag.lower()
-        if normalized in _IGNORED_HTML_TAGS:
+        if normalized in _IGNORED_HTML_TAG_SET:
             if normalized in self._ignored_stack:
                 while self._ignored_stack:
                     if self._ignored_stack.pop() == normalized:
                         break
             return
-        if self._ignored_stack:
-            return
-        if normalized == "title":
+        if not self._ignored_stack and normalized == "title":
             self._in_title = False
-        elif normalized in _BLOCK_HTML_TAGS:
-            self._body_parts.append(" ")
 
     def handle_data(self, data: str) -> None:
-        if self._ignored_stack:
-            return
-        if self._in_title:
+        if self._in_title and not self._ignored_stack:
             self._title_parts.append(data)
-        else:
-            self._body_parts.append(data)
 
-    def extracted(self) -> tuple[str, str]:
+    def extracted_title(self) -> str:
         title = " ".join("".join(self._title_parts).split())
         if len(title) > 512:
             title = title[:512].rstrip()
-        text = " ".join("".join(self._body_parts).split())
-        return title, text
+        return title
 
 
 def _charset_from_content_type(content_type: str) -> str:
@@ -391,7 +343,11 @@ def _charset_from_content_type(content_type: str) -> str:
 
 
 def _extract_text(
-    raw_bytes: bytes, content_type: str, max_chars: int
+    raw_bytes: bytes,
+    content_type: str,
+    max_chars: int,
+    *,
+    base_url: str | None = None,
 ) -> tuple[str, str, bool]:
     encoding = _charset_from_content_type(content_type)
     decoded = raw_bytes.decode(encoding, errors="replace")
@@ -400,10 +356,26 @@ def _extract_text(
         title = ""
         text = " ".join(decoded.split())
     else:
-        parser = _WebFetchHTMLParser()
-        parser.feed(decoded)
-        parser.close()
-        title, text = parser.extracted()
+        title_parser = _WebFetchTitleParser()
+        title_parser.feed(decoded)
+        title_parser.close()
+        title = title_parser.extracted_title()
+        try:
+            converted = html_to_markdown(
+                decoded,
+                options=ConversionOptions(
+                    extract_metadata=False,
+                    skip_images=True,
+                    capture_svg=False,
+                    base_url=base_url,
+                    exclude_selectors=list(_IGNORED_HTML_TAGS),
+                ),
+            )
+        except ConversionError as exc:
+            raise _WebFetchRejectedError(
+                "invalid_response", "The remote HTML response could not be parsed."
+            ) from exc
+        text = (converted.content or "").strip()
     limit = min(max_chars, MAX_TEXT_CHARS)
     truncated = len(text) > limit
     return title, text[:limit], truncated
@@ -588,6 +560,7 @@ async def web_fetch(
                         raw_body,
                         response.headers.get("content-type", ""),
                         arguments.max_chars,
+                        base_url=str(current),
                     )
                     return WebFetchEnvelope(
                         status="succeeded",

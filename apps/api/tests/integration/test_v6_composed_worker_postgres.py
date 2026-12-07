@@ -36,7 +36,7 @@ from src.openship.runs.tasks.models import (
     TaskRecord,
     TaskStepAttempt,
 )
-from src.openship.runs.tasks.v6_contracts import TaskPlanV2
+from src.openship.runs.tasks.v6_contracts import parse_canonical_plan
 from tests.conftest import configure_profiles, profile_spec
 from tests.fixtures.planning_v2.native_journey import NativeJourney
 from tests.fixtures.planning_v2.pg_scope import (
@@ -208,8 +208,8 @@ def test_v6_inbox_admission_pins_worker_execution(
     # historical ``plan_invalid`` refusal (a stored row that is not a valid
     # v6 plan) cannot answer this revision, and the row's digest is the
     # stored bytes' own.
-    plan = TaskPlanV2.model_validate_json(row.plan_json)
-    assert plan.schema_version == 2
+    plan = parse_canonical_plan(row.plan_json)
+    assert plan.schema_version == 3
     assert plan.revision == row.revision == task.current_revision
     assert row.digest == hashlib.sha256(row.plan_json.encode("utf-8")).hexdigest()
     assert [step.id for step in plan.steps] == ["compute"]

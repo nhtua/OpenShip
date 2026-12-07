@@ -307,3 +307,103 @@ def test_envelope_documents_for_each_and_milestones_and_replan_prompt() -> None:
     assert "Prior frontier steps: s1" in prompt
     assert '<untrusted_data source="https://deals.example/dell">' in prompt
     assert "Dell Latitude $349" in prompt
+
+
+def test_envelope_requires_milestones_and_clarifies_for_each_item_binding() -> None:
+    text = _envelope_text()
+    filled = text.format(capabilities="brave_web_search, web_fetch")
+    assert "optional milestones" not in filled
+    assert "milestones (required rolling-horizon list of 1..12 objects" in filled
+    assert "item_binding keys such as $item" not in filled
+    assert 'item_binding is a JSON object mapping a target capability parameter key to "$item" or "$item.<field>"' in filled
+    assert '{"<param>": "$item"}' in filled
+
+
+def test_tier1_catalog_renders_compact_input_schema_params_without_descriptions() -> None:
+    from src.openship.runs.nodes.planning import _format_input_schema_params
+
+    schema = {
+        "type": "object",
+        "required": ["url", "mode"],
+        "description": "SHOULD_NOT_APPEAR",
+        "usage_notes": "TIER2_LEAK_GUARD",
+        "properties": {
+            "url": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048,
+                "description": "Secret property description",
+            },
+            "max_chars": {
+                "type": "integer",
+                "minimum": 256,
+                "maximum": 8192,
+                "usage_notes": "Secret property usage_notes",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["fast", "full"],
+            },
+            "tag": {
+                "anyOf": [{"type": "string", "maxLength": 16}, {"type": "null"}],
+            },
+            "items": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": 5,
+            },
+            "kind": {"const": "v1"},
+        },
+    }
+    rendered = _format_input_schema_params(schema)
+    assert "url:str(len 1..2048)" in rendered
+    assert "max_chars?:int(256..8192)" in rendered
+    assert "mode:str(enum=fast|full)" in rendered
+    assert "tag?:str(len <=16)|null" in rendered
+    assert "items?:array[str](items 1..5)" in rendered
+    assert 'kind?:const="v1"' in rendered
+    for forbidden in ("SHOULD_NOT_APPEAR", "TIER2_LEAK_GUARD", "Secret property"):
+        assert forbidden not in rendered
+
+    reset_runtime_catalog()
+    fetch_manifest = next(
+        item for item in list_capability_manifests() if item.id == "web_fetch"
+    )
+    ref = CapabilityRef(
+        id=fetch_manifest.id,
+        version=fetch_manifest.version,
+        manifest_digest=fetch_manifest.manifest_digest,
+    )
+    runtime = SimpleNamespace(
+        execution=SimpleNamespace(
+            allowed_capabilities=(ref,),
+            profile_catalog=runtime_catalog(),
+        )
+    )
+    session_id = uuid4()
+    run_id = uuid4()
+    catalog = EvidenceCatalog(
+        session_id=session_id,
+        run_id=run_id,
+        admitted_message_ids=(),
+        message_refs=(),
+        artifact_refs=(),
+        result_refs=(),
+        digest=_catalog_digest(
+            {
+                "session_id": str(session_id),
+                "run_id": str(run_id),
+                "admitted_message_ids": [],
+                "message_refs": [],
+                "artifact_refs": [],
+                "result_refs": [],
+            }
+        ),
+    )
+    prompt = _draft_prompt(runtime, catalog)
+    assert "web_fetch:" in prompt
+    assert "params=" in prompt
+    assert "url:str" in prompt
+    assert "max_chars?:int(256..8192)" in prompt
+

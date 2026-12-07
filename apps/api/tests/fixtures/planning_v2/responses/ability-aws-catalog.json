@@ -8,7 +8,7 @@
   },
   "answer": {
    "parts": [
-    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step — The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
+    "{\"assessment\": {\"classification\": \"task\", \"explanation\": \"reasoning: multi-step \u2014 The turn asks for work over the supplied observations.\", \"evidence_refs\": [], \"missing_information\": [], \"failure\": \"none\", \"step_id\": null, \"unknowns\": [], \"risks\": [], \"recommended_recovery_action\": null}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -27,7 +27,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"List the AWS read operations available for this connector\", \"summary\": \"One AWS catalog discovery step over the connector double.\", \"constraints\": [], \"steps\": [{\"id\": \"catalog\", \"title\": \"List the AWS read operations\", \"capability\": \"aws_read_catalog\", \"output_aliases\": [\"aws-catalog.json\"], \"reviewed_checks\": [{\"criterion_id\": \"aws-catalog-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"catalog_digest\", \"sdk_version\", \"operations\"], \"output_alias\": \"aws-catalog.json\"}]}]}}"
+    "{\"plan\": {\"goal\": \"List the AWS read operations available for this connector\", \"summary\": \"One AWS catalog discovery step over the connector double.\", \"constraints\": [], \"steps\": [{\"id\": \"catalog\", \"title\": \"List the AWS read operations\", \"capability\": \"aws_read_catalog\", \"output_aliases\": [\"aws-catalog.json\"], \"reviewed_checks\": [{\"criterion_id\": \"aws-catalog-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"catalog_digest\", \"sdk_version\", \"operations\"], \"output_alias\": \"aws-catalog.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
    ],
    "finish_reason": "stop",
    "usage": [
