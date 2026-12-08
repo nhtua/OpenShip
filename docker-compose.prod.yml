@@ -135,7 +135,7 @@ services:
           create_host_path: false
       - ./.openship/messaging/prod/api.json:/run/nats-auth/api.json:ro
       - ./.openship/messaging/prod/ca.crt:/run/nats-tls/ca.crt:ro
-      - "${OPENSHIP_WORKSPACE_HOST_ROOT:-./.openship/workspaces}:/var/lib/openship/workspaces:ro"
+      - "${WORKSPACE_HOST_ROOT:-./.openship/workspaces}:/var/lib/openship/workspaces:ro"
     depends_on:
       postgres:
         condition: service_healthy
@@ -182,7 +182,7 @@ services:
           create_host_path: false
       - ./.openship/messaging/prod/worker.json:/run/nats-auth/worker.json:ro
       - ./.openship/messaging/prod/ca.crt:/run/nats-tls/ca.crt:ro
-      - "${OPENSHIP_WORKSPACE_HOST_ROOT:-./.openship/workspaces}:/var/lib/openship/workspaces:rw"
+      - "${WORKSPACE_HOST_ROOT:-./.openship/workspaces}:/var/lib/openship/workspaces:rw"
     depends_on:
       postgres:
         condition: service_healthy

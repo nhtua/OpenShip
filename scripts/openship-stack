@@ -388,13 +388,13 @@ resolve_workspace_host_root() {
   local value=""
   if [[ -n "$explicit" ]]; then
     value="$explicit"
-  elif [[ -n "${OPENSHIP_WORKSPACE_HOST_ROOT:-}" ]]; then
-    value="$OPENSHIP_WORKSPACE_HOST_ROOT"
+  elif [[ -n "${WORKSPACE_HOST_ROOT:-}" ]]; then
+    value="$WORKSPACE_HOST_ROOT"
   else
-    value="$(read_dotenv_var OPENSHIP_WORKSPACE_HOST_ROOT)"
+    value="$(read_dotenv_var WORKSPACE_HOST_ROOT)"
   fi
   if [[ -z "$value" ]]; then
-    echo "missing OPENSHIP_WORKSPACE_HOST_ROOT; pass --workspace-host-root PATH or set it in .env" >&2
+    echo "missing WORKSPACE_HOST_ROOT; pass --workspace-host-root PATH or set it in .env" >&2
     return 2
   fi
   canonicalize_host_path "$value"
@@ -406,13 +406,6 @@ resolve_compose_workspace_host_root() {
     value="$WORKSPACE_HOST_ROOT"
   else
     value="$(read_dotenv_var WORKSPACE_HOST_ROOT)"
-  fi
-  if [[ -z "$value" ]]; then
-    if [[ -n "${OPENSHIP_WORKSPACE_HOST_ROOT:-}" ]]; then
-      value="$OPENSHIP_WORKSPACE_HOST_ROOT"
-    else
-      value="$(read_dotenv_var OPENSHIP_WORKSPACE_HOST_ROOT)"
-    fi
   fi
   if [[ -z "$value" ]]; then
     value="./.openship/workspaces"

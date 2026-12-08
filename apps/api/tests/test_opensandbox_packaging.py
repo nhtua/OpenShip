@@ -142,9 +142,7 @@ def test_sandbox_preflight_rejects_empty_allowed_host_paths_and_exports_workspac
     stack.write_text((ROOT / "scripts/openship-stack").read_text())
     stack.chmod(0o755)
     shutil.copy(ROOT / "scripts/init_sandbox.py", scripts / "init_sandbox.py")
-    (tmp_path / ".env").write_text(
-        "OPENSHIP_WORKSPACE_HOST_ROOT=./.openship/workspaces\nWORKSPACE_HOST_ROOT=\n"
-    )
+    (tmp_path / ".env").write_text("WORKSPACE_HOST_ROOT=\n")
     prepare_profile_source(tmp_path)
     prepare_sandbox_files(tmp_path)
     docker = tmp_path / "docker"
