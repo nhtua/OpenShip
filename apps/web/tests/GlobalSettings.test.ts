@@ -206,4 +206,82 @@ describe('GlobalSettings tool availability', () => {
     expect(policyRequests.get).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
+
+  it('groups workspace read and write tools into read-only and write policy toggles', async () => {
+    const readIds = ['workspace_list_dir', 'workspace_read_file', 'workspace_glob', 'workspace_grep']
+    const writeIds = ['workspace_mkdir', 'workspace_write_file', 'workspace_edit_file', 'workspace_delete', 'workspace_move']
+    const makeTools = (enabledReads: boolean, enabledWrites: boolean) => [
+      ...response().tools,
+      ...readIds.map((id) => ({
+        id,
+        description: `Read tool ${id}`,
+        enabled: enabledReads,
+        permitted: true,
+        deployment_restricted: false,
+        unavailable_reason: enabledReads ? null : 'disabled_by_operator',
+      })),
+      ...writeIds.map((id) => ({
+        id,
+        description: `Write tool ${id}`,
+        enabled: enabledWrites,
+        permitted: true,
+        deployment_restricted: false,
+        unavailable_reason: enabledWrites ? null : 'disabled_by_operator',
+      })),
+    ]
+
+    policyRequests.get.mockResolvedValue({
+      data: response(20, {
+        tools: makeTools(true, false),
+        effective_ids: ['brave_web_search', ...readIds],
+        deployment_ceiling_active: true,
+        deployment_ceiling_ids: ['brave_web_search', ...readIds],
+      }),
+    } as never)
+
+    let rev = 20
+    let readEnabled = true
+    let writeEnabled = false
+    policyRequests.set.mockImplementation(async (id, payload) => {
+      rev += 1
+      if (readIds.includes(id)) readEnabled = payload.enabled
+      if (writeIds.includes(id)) writeEnabled = payload.enabled
+      return { data: response(rev, { tools: makeTools(readEnabled, writeEnabled) }) } as never
+    })
+
+    const { wrapper } = await mountSettings()
+    expect(wrapper.findAll('[data-testid="workspace-read-policy-group"]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-testid="workspace-write-policy-group"]')).toHaveLength(1)
+    for (const id of [...readIds, ...writeIds]) {
+      expect(wrapper.find(`[data-testid="tool-policy-toggle-${id}"]`).exists()).toBe(false)
+    }
+
+    const readToggle = wrapper.get('[data-testid="tool-policy-toggle-workspace_read"]')
+    const writeToggle = wrapper.get('[data-testid="tool-policy-toggle-workspace_write"]')
+    expect((readToggle.element as HTMLInputElement).checked).toBe(true)
+    expect((writeToggle.element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.text()).toContain('List workspace directory')
+    expect(wrapper.text()).toContain('Search workspace contents')
+
+    await writeToggle.setValue(true)
+    await flushPromises()
+    expect(policyRequests.set).toHaveBeenCalledTimes(writeIds.length)
+    writeIds.forEach((id, idx) => {
+      expect(policyRequests.set).toHaveBeenNthCalledWith(idx + 1, id, {
+        enabled: true,
+        expected_revision: 20 + idx,
+      })
+    })
+
+    policyRequests.set.mockClear()
+    await readToggle.setValue(false)
+    await flushPromises()
+    expect(policyRequests.set).toHaveBeenCalledTimes(readIds.length)
+    readIds.forEach((id, idx) => {
+      expect(policyRequests.set).toHaveBeenNthCalledWith(idx + 1, id, {
+        enabled: false,
+        expected_revision: 25 + idx,
+      })
+    })
+  })
 })

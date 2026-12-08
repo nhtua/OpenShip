@@ -614,6 +614,13 @@ async def python_execute(
             ) from None
     else:
         requirements = sandbox_tool.runtime_requirements()
+    workspace_conversation_id = sandbox_tool.workspace_conversation_id_for_invocation(
+        invocation
+    )
+    if workspace_conversation_id is not None:
+        requirements = requirements.model_copy(
+            update={"workspace_conversation_id": workspace_conversation_id}
+        )
     lineage: SourceVersionRef | None = None
     if arguments.source is not None:
         source_bytes = arguments.source.encode("utf-8")
@@ -663,6 +670,7 @@ async def python_execute(
             claim=claim,
             root_run_id=claim.run_id,
             requirements=request.requirements,
+            workspace_store=getattr(invocation, "workspace_store", None),
         )
         mark_command_uncertain(
             invocation.session_factory,

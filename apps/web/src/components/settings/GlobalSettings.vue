@@ -10,10 +10,61 @@ const connectors = useConnectorsStore()
 const projects = useProjectsStore()
 const toolPolicy = useToolPolicyStore()
 const awsReadIds = new Set(['aws_read_catalog', 'aws_read'])
-const awsReadTools = computed(() => toolPolicy.tools.filter((tool) => awsReadIds.has(tool.id)))
-const visibleTools = computed(() => toolPolicy.tools.filter((tool) => !awsReadIds.has(tool.id)))
-const awsReadEnabled = computed(() => awsReadTools.value.length > 0 && awsReadTools.value.every((tool) => tool.enabled))
-const awsReadDeploymentRestricted = computed(() => awsReadTools.value.some((tool) => tool.deployment_restricted))
+const workspaceReadIds = new Set([
+  'workspace_list_dir',
+  'workspace_read_file',
+  'workspace_glob',
+  'workspace_grep',
+])
+const workspaceWriteIds = new Set([
+  'workspace_mkdir',
+  'workspace_write_file',
+  'workspace_edit_file',
+  'workspace_delete',
+  'workspace_move',
+])
+const groupedIds = new Set([...awsReadIds, ...workspaceReadIds, ...workspaceWriteIds])
+
+const groupDefinitions = [
+  {
+    key: 'aws_read',
+    ids: awsReadIds,
+    groupTestId: 'aws-read-policy-group',
+    toggleTestId: 'tool-policy-toggle-aws_read',
+    label: 'AWS read-only access',
+    description: 'Discover AWS resources and run supported read operations using the project’s configured basic role.',
+    restrictedMessage: 'Some AWS reads are blocked by TOOL_ENABLED_IDS. Enabling this setting cannot bypass that deployment ceiling.',
+  },
+  {
+    key: 'workspace_read',
+    ids: workspaceReadIds,
+    groupTestId: 'workspace-read-policy-group',
+    toggleTestId: 'tool-policy-toggle-workspace_read',
+    label: 'Workspace read-only access',
+    description: 'List directories, read files, and search patterns or contents inside the conversation workspace.',
+    restrictedMessage: 'Some workspace read tools are blocked by TOOL_ENABLED_IDS. Enabling this setting cannot bypass that deployment ceiling.',
+  },
+  {
+    key: 'workspace_write',
+    ids: workspaceWriteIds,
+    groupTestId: 'workspace-write-policy-group',
+    toggleTestId: 'tool-policy-toggle-workspace_write',
+    label: 'Workspace write access',
+    description: 'Create directories and write, edit, move, or delete files inside the conversation workspace.',
+    restrictedMessage: 'Some workspace write tools are blocked by TOOL_ENABLED_IDS. Enabling this setting cannot bypass that deployment ceiling.',
+  },
+] as const
+
+const policyGroups = computed(() => groupDefinitions.map((group) => {
+  const tools = toolPolicy.tools.filter((tool) => group.ids.has(tool.id))
+  return {
+    ...group,
+    tools,
+    enabled: tools.length > 0 && tools.every((tool) => tool.enabled),
+    deploymentRestricted: tools.some((tool) => tool.deployment_restricted),
+  }
+}).filter((group) => group.tools.length > 0))
+const visibleTools = computed(() => toolPolicy.tools.filter((tool) => !groupedIds.has(tool.id)))
 
 const toolLabels: Record<string, string> = {
   brave_web_search: 'Brave Search',
@@ -23,9 +74,15 @@ const toolLabels: Record<string, string> = {
   aws_read_catalog: 'AWS read-only access',
   aws_s3_bucket_storage: 'S3 bucket storage',
   aws_s3_bucket_metadata: 'S3 bucket metadata',
-  workspace_list_files: 'List workspace files',
+  workspace_list_dir: 'List workspace directory',
   workspace_read_file: 'Read workspace file',
-  workspace_search_files: 'Search workspace files',
+  workspace_glob: 'Find workspace files',
+  workspace_grep: 'Search workspace contents',
+  workspace_mkdir: 'Create workspace directory',
+  workspace_write_file: 'Write workspace file',
+  workspace_edit_file: 'Edit workspace file',
+  workspace_delete: 'Delete workspace file',
+  workspace_move: 'Move workspace file',
 }
 
 function toolLabel(id: string): string {
@@ -58,9 +115,9 @@ async function toggleTool(tool: ToolPolicyEntry, event: Event): Promise<void> {
   if (saved) await connectors.loadProjectContext(projects.currentProjectId)
 }
 
-async function toggleAwsRead(event: Event): Promise<void> {
+async function toggleToolGroup(tools: ToolPolicyEntry[], event: Event): Promise<void> {
   const enabled = (event.target as HTMLInputElement).checked
-  for (const tool of awsReadTools.value) {
+  for (const tool of tools) {
     if (tool.enabled === enabled) continue
     if (!(await toolPolicy.setEnabled(tool.id, enabled))) return
   }
@@ -134,26 +191,27 @@ const unavailableMessage = () => {
       <template v-else-if="toolPolicy.snapshot">
         <ul class="grid gap-3" aria-label="Installed built-in tools">
           <li
-            v-if="awsReadTools.length"
+            v-for="group in policyGroups"
+            :key="group.key"
             class="grid gap-3 rounded-lg border border-border p-3 sm:grid-cols-[1fr_auto] sm:items-center"
-            data-testid="aws-read-policy-group"
+            :data-testid="group.groupTestId"
           >
             <div class="grid gap-1">
-              <span class="font-medium">AWS read-only access</span>
+              <span class="font-medium">{{ group.label }}</span>
               <span class="text-sm text-muted-foreground">
-                Discover AWS resources and run supported read operations using the project’s configured basic role.
+                {{ group.description }}
               </span>
-              <span v-if="awsReadDeploymentRestricted" class="text-sm text-amber-600">
-                Some AWS reads are blocked by TOOL_ENABLED_IDS. Enabling this setting cannot bypass that deployment ceiling.
+              <span v-if="group.deploymentRestricted" class="text-sm text-amber-600">
+                {{ group.restrictedMessage }}
               </span>
             </div>
             <label class="flex items-center gap-2 text-sm">
               <input
-                data-testid="tool-policy-toggle-aws_read"
+                :data-testid="group.toggleTestId"
                 type="checkbox"
-                :checked="awsReadEnabled"
+                :checked="group.enabled"
                 :disabled="toolPolicy.saving"
-                @change="toggleAwsRead"
+                @change="toggleToolGroup(group.tools, $event)"
               >
               Enabled
             </label>

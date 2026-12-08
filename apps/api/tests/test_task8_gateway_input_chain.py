@@ -35,7 +35,7 @@ from src.openship.runs.models import Run, RunJob
 from src.openship.runs.queue import Claim
 from src.openship.runs.sessions.admission import acquire_session_owner
 from src.openship.runs.sessions.models import ConversationSession
-from src.openship.runs.tasks.inputs import bind_workspace_reads_for_step
+from src.openship.runs.tasks.inputs import bind_task_inputs_for_step
 from src.openship.runs.tasks.models import (
     TaskInputBinding,
     TaskPlanRecord,
@@ -121,8 +121,8 @@ def test_gateway_interruption_preserves_task_input_refusal_code(code):
         "revoke",
         "plan-change",
         "epoch-change",
-        "step-missing-attempt",
-        "step-ambiguous-origin",
+        "step-unapproved",
+        "step-scope-mismatch",
         "step-changed-after-selection",
         pytest.param("pg-success", marks=pytest.mark.postgres),
         pytest.param("pg-plan-change", marks=pytest.mark.postgres),
@@ -228,6 +228,23 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
     )
 
     try:
+        from src.openship.workspace.store import ConversationWorkspaceStore
+
+        workspace_root = tmp_path / "workspaces"
+        workspace_root.mkdir()
+        monkeypatch.setattr(settings, "workspace_root", workspace_root)
+        workspace_store = ConversationWorkspaceStore(workspace_root)
+        workspace_store.write_file(
+            lane.conversation.id,
+            "source.txt",
+            "committed source bytes, exactly as staged\n",
+        )
+        workspace_store.write_file(
+            lane.conversation.id,
+            "unbound.txt",
+            "producer-published but not bound",
+        )
+
         consumer_task = _v6_task(lane, monkeypatch)
         read_ref = _ref("workspace_read_file")
         python_ref = _ref("python_execute")
@@ -249,6 +266,7 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
         producer_claim = lane.claim
         producer_context = lane.context()
         producer_context.execution = producer_execution
+        producer_context.workspace_store = workspace_store
 
         payload = b"committed source bytes, exactly as staged\n"
         source = lane.store_artifact(payload)
@@ -261,8 +279,9 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
             logical_call_id="producer:workspace-read",
             ref=read_ref,
             arguments={
-                "artifact_id": str(source.id),
-                "offset": 0,
+                "path": "source.txt",
+                "start_line": 1,
+                "max_lines": 50,
                 "max_bytes": 4096,
             },
             control=InvocationControl(),
@@ -275,52 +294,26 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
             logical_call_id="producer:unbound-workspace-read",
             ref=read_ref,
             arguments={
-                "artifact_id": str(unbound_source.id),
-                "offset": 0,
+                "path": "unbound.txt",
+                "start_line": 1,
+                "max_lines": 50,
                 "max_bytes": 4096,
             },
             control=InvocationControl(),
         )
         assert unbound_publication.status == "succeeded", unbound_publication.error
-        if scenario != "step-missing-attempt":
-            lane.db.add(
-                TaskStepAttempt(
-                    task_id=consumer_task.id,
-                    run_id=producer_run.id,
-                    plan_revision=1,
-                    step_id="read",
-                    ordinal=1,
-                    graph_version=6,
-                    status="succeeded",
-                    operation_id=published.operation_id,
-                )
+        lane.db.add(
+            TaskStepAttempt(
+                task_id=consumer_task.id,
+                run_id=producer_run.id,
+                plan_revision=1,
+                step_id="read",
+                ordinal=1,
+                graph_version=6,
+                status="succeeded",
+                operation_id=published.operation_id,
             )
-        if scenario == "step-ambiguous-origin":
-            duplicate = await gateway.execute_tool(
-                claim=producer_claim,
-                context=producer_context,
-                logical_call_id="producer:duplicate-workspace-read",
-                ref=read_ref,
-                arguments={
-                    "artifact_id": str(source.id),
-                    "offset": 0,
-                    "max_bytes": 4096,
-                },
-                control=InvocationControl(),
-            )
-            assert duplicate.status == "succeeded", duplicate.error
-            lane.db.add(
-                TaskStepAttempt(
-                    task_id=consumer_task.id,
-                    run_id=producer_run.id,
-                    plan_revision=1,
-                    step_id="read-again",
-                    ordinal=2,
-                    graph_version=6,
-                    status="succeeded",
-                    operation_id=duplicate.operation_id,
-                )
-            )
+        )
         lane.db.commit()
 
         if scenario.startswith("step-"):
@@ -329,26 +322,26 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
             from src.openship.runs.tasks import inputs as task_inputs
 
             if scenario == "step-changed-after-selection":
-                original_bind = task_inputs._bind_workspace_read_input
+                original_bind = task_inputs._bind_task_input
 
-                def observe_bind_after_mutating_committed_result(
-                    db, *, operation_id, **kwargs
+                def observe_bind_after_mutating_committed_artifact(
+                    db, *, artifact, prepare_only=False, **kwargs
                 ):
-                    if operation_id == published.operation_id:
+                    if not prepare_only and artifact.id == source.id:
                         with lane.session_factory.begin() as mutation:
-                            operation = mutation.get(ToolOperation, operation_id)
-                            result = json.loads(operation.result_json)
-                            result["sha256"] = "f" * 64
-                            operation.result_json = json.dumps(result)
-                            operation.result_digest = hashlib.sha256(
-                                operation.result_json.encode()
-                            ).hexdigest()
-                    return original_bind(db, operation_id=operation_id, **kwargs)
+                            row = mutation.get(Artifact, artifact.id)
+                            row.sha256 = "f" * 64
+                    return original_bind(
+                        db,
+                        artifact=artifact,
+                        prepare_only=prepare_only,
+                        **kwargs,
+                    )
 
                 monkeypatch.setattr(
                     task_inputs,
-                    "_bind_workspace_read_input",
-                    observe_bind_after_mutating_committed_result,
+                    "_bind_task_input",
+                    observe_bind_after_mutating_committed_artifact,
                 )
 
             invocation = SimpleNamespace(
@@ -356,22 +349,25 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
                 session_factory=lane.session_factory,
             )
             expected_refusal = {
-                "step-missing-attempt": "task_input_workspace_read_required",
-                "step-ambiguous-origin": "task_input_workspace_read_ambiguous",
-                "step-changed-after-selection": "task_input_workspace_read_changed",
+                "step-unapproved": "task_input_step_unapproved",
+                "step-scope-mismatch": "task_input_scope_mismatch",
+                "step-changed-after-selection": "task_input_changed",
             }[scenario]
             with lane.session_factory() as before:
                 before_operations = before.query(ToolOperation).count()
                 before_attempts = before.query(TaskStepAttempt).count()
                 before_bindings = before.query(TaskInputBinding).count()
             with pytest.raises(ProviderError) as caught:
-                task_graph._bind_workspace_inputs_for_step(
+                task_graph._bind_step_task_inputs(
                     invocation,
                     SimpleNamespace(task_id=consumer_task.id),
                     plan_revision=1,
-                    step_id="analyze",
-                    capability_id="python_execute",
-                    selected_artifact_ids=(source.id,),
+                    step_id="unapproved" if scenario == "step-unapproved" else "analyze",
+                    selected_artifact_ids=(
+                        (uuid.uuid4(),)
+                        if scenario == "step-scope-mismatch"
+                        else (source.id,)
+                    ),
                 )
             assert caught.value.code == expected_refusal
             assert caught.value.safe_message == SAFE_MESSAGES[expected_refusal]
@@ -388,7 +384,7 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
                 )
             return
 
-        bindings = bind_workspace_reads_for_step(
+        bindings = bind_task_inputs_for_step(
             lane.db,
             claim=producer_claim,
             task_id=consumer_task.id,
@@ -632,8 +628,9 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
                 logical_call_id="consumer:producer-only-capability",
                 ref=read_ref,
                 arguments={
-                    "artifact_id": str(source.id),
-                    "offset": 0,
+                    "path": "source.txt",
+                    "start_line": 1,
+                    "max_lines": 50,
                     "max_bytes": 4096,
                 },
                 control=InvocationControl(),

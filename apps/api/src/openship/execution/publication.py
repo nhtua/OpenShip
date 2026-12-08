@@ -39,8 +39,6 @@ from src.openship.tools.search.contracts import (
     SearchToolResult,
 )
 from src.openship.tools.search.naming import search_artifact_filename
-from src.openship.workspace.models import ConversationWorkspace
-from src.openship.workspace.schemas import WorkspaceListResult, WorkspaceReadResult
 
 from .admission import release_execution_slot, require_live_claim
 from .models import ExecutionSlot, ToolAttempt, ToolOperation
@@ -100,6 +98,27 @@ _ERROR_MESSAGES = {
     "artifact_quota_exceeded": "Conversation artifact storage quota is full.",
     "invalid_tool_output": "The maintained tool returned an invalid result.",
     "workspace_unavailable": "The conversation workspace is unavailable.",
+    "invalid_conversation_id": "The conversation workspace identifier is invalid.",
+    "invalid_path": "The requested workspace path is invalid.",
+    "symlink_not_allowed": "Symbolic links are not allowed in the conversation workspace.",
+    "not_regular_file": "The requested workspace path is not a regular file.",
+    "path_not_found": "The requested workspace path was not found.",
+    "already_exists": "The target workspace path already exists.",
+    "not_a_directory": "The requested workspace path is not a directory.",
+    "is_a_directory": "The requested workspace path is a directory.",
+    "directory_not_empty": "The target workspace directory is not empty.",
+    "binary_file": "The requested workspace file is binary and cannot be read as text.",
+    "quota_exceeded": "The conversation workspace quota has been exceeded.",
+    "file_too_large": "The workspace file exceeds the allowed size limit.",
+    "edit_conflict": "The workspace file changed since it was last read.",
+    "edit_not_found": "The target text to edit was not found in the workspace file.",
+    "edit_ambiguous": "The target text to edit matched multiple locations in the workspace file.",
+    "invalid_pattern": "The requested search pattern is invalid.",
+    "search_timeout": "The workspace search exceeded its time limit.",
+    "workspace_io_error": "The conversation workspace encountered an I/O error.",
+    "project_archived": "Restore this project before modifying its workspace.",
+    "conversation_archived": "Restore this conversation before modifying its workspace.",
+    "invalid_arguments": "The workspace tool arguments are invalid.",
     "artifact_not_found": "The requested file is not available in this conversation.",
     "invalid_cursor": "The workspace file cursor is invalid.",
     "invalid_offset": "The requested byte offset is invalid.",
@@ -1261,71 +1280,47 @@ def publish_local_tool_result(
     )
 
 
+_WORKSPACE_TOOL_IDS = frozenset(
+    {
+        "workspace_list_dir",
+        "workspace_read_file",
+        "workspace_glob",
+        "workspace_grep",
+        "workspace_mkdir",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_delete",
+        "workspace_move",
+    }
+)
+
+
 def validate_workspace_result(db: Session, operation: ToolOperation, result):
-    """Check workspace results still point to artifacts in the active conversation."""
+    """Validate workspace tool output schema, size limit, and active conversation."""
+    if operation.capability_id not in _WORKSPACE_TOOL_IDS:
+        raise ToolPublicationError("invalid_tool_output")
     try:
-        if operation.capability_id == "workspace_list_files":
-            normalized = WorkspaceListResult.model_validate(result)
-            expected_workspace = (
-                db.query(ConversationWorkspace)
-                .filter(
-                    ConversationWorkspace.conversation_id == operation.conversation_id
-                )
-                .first()
-            )
-            if (
-                expected_workspace is None
-                or normalized.workspace_id != expected_workspace.id
-                or any(
-                    db.query(Artifact.id)
-                    .filter(
-                        Artifact.id == item.id,
-                        Artifact.conversation_id == operation.conversation_id,
-                        Artifact.project_id == operation.project_id,
-                        Artifact.status == "ready",
-                        Artifact.sha256 == item.sha256,
-                        Artifact.size_bytes == item.size_bytes,
-                    )
-                    .first()
-                    is None
-                    for item in normalized.items
-                )
-            ):
-                raise ValueError("workspace list result changed its pinned scope")
-            return normalized
-        if operation.capability_id == "workspace_read_file":
-            normalized = WorkspaceReadResult.model_validate(result)
-            expected_workspace = (
-                db.query(ConversationWorkspace)
-                .filter(
-                    ConversationWorkspace.conversation_id == operation.conversation_id
-                )
-                .first()
-            )
-            artifact = (
-                db.query(Artifact)
-                .filter(
-                    Artifact.id == normalized.artifact_id,
-                    Artifact.conversation_id == operation.conversation_id,
-                    Artifact.project_id == operation.project_id,
-                    Artifact.status == "ready",
-                )
-                .first()
-            )
-            if (
-                expected_workspace is None
-                or normalized.workspace_id != expected_workspace.id
-                or normalized.version_id != normalized.artifact_id
-                or artifact is None
-                or normalized.sha256 != artifact.sha256
-                or normalized.size_bytes != artifact.size_bytes
-                or len(normalized.content.encode("utf-8")) > 16 * 1024
-            ):
-                raise ValueError("workspace read result changed its pinned scope")
-            return normalized
-        raise ValueError("workspace publication hook received an unrelated operation")
-    except (ValidationError, TypeError, ValueError) as exc:
+        payload = (
+            result.model_dump(mode="json") if hasattr(result, "model_dump") else result
+        )
+        data = get_tool_definition_by_id(
+            operation.capability_id
+        ).validate_public_result(payload)
+    except (LookupError, ValidationError, TypeError, ValueError) as exc:
         raise ToolPublicationError("invalid_tool_output") from exc
+    if len(canonical_json(data)) > 16 * 1024:
+        raise ToolPublicationError("output_limit_exceeded")
+    conversation = (
+        db.query(Conversation.id)
+        .filter(
+            Conversation.id == operation.conversation_id,
+            Conversation.project_id == operation.project_id,
+        )
+        .first()
+    )
+    if conversation is None:
+        raise ToolPublicationError("invalid_tool_output")
+    return data
 
 
 def _slot_id_for_operation(

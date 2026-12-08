@@ -61,16 +61,10 @@ from .providers.conftest import (
 @pytest.mark.parametrize(
     "code",
     [
-        "task_input_workspace_read_required",
-        "task_input_workspace_read_ambiguous",
-        "task_input_workspace_read_changed",
-        "task_input_workspace_read_incomplete",
         "task_input_authority_changed",
         "task_input_session_changed",
         "tool_input_unavailable",
         "task_input_committed_read_unavailable",
-        "task_input_workspace_read_invalid",
-        "task_input_workspace_read_not_found",
         "task_input_authority_unavailable",
         "task_input_scope_mismatch",
         "task_input_plan_changed",

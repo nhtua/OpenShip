@@ -571,3 +571,199 @@ def test_classify_revision_v2_gates_on_capability_scope_risk_tier_and_mutating_t
         )
     finally:
         unregister_tool_definition(mut_id)
+
+
+def test_classify_revision_v3_auto_allows_mutating_local_while_mutating_external_gates():
+    from src.openship.capabilities.catalog import list_capability_manifests
+    from src.openship.capabilities.contracts import CapabilityRef
+    from src.openship.capabilities.definitions import unregister_tool_definition
+    from src.openship.runs.tasks.routing import classify_revision
+    from src.openship.runs.tasks.v6_contracts import (
+        ForEachSpec,
+        MilestoneV3,
+        TaskPlanV3,
+        TaskStepV2,
+    )
+
+    manifests = {item.id: item for item in list_capability_manifests()}
+    py_m = manifests["python_execute"]
+    py_ref = CapabilityRef(id=py_m.id, version=py_m.version, manifest_digest=py_m.manifest_digest)
+    local_id = "dummy_mutating_local_routing"
+    ext_id = "dummy_mutating_external_routing"
+    local_ref = _register_mutating_dummy(local_id, risk_tier="mutating_local")
+    ext_ref = _register_mutating_dummy(ext_id, risk_tier="mutating_external")
+
+    try:
+        m1 = MilestoneV3(id="m1", title="Run", phase="act", status="active")
+        py_step = TaskStepV2(id="s1", title="Analyze", milestone_id="m1", capability=py_ref)
+        local_step = TaskStepV2(
+            id="s2",
+            title="Write local",
+            milestone_id="m1",
+            dependencies=("s1",),
+            capability=local_ref,
+            runtime_params={"target": "staging"},
+            output_aliases=("out.json",),
+        )
+        base_auto = TaskPlanV3(
+            revision=1,
+            goal="Local mutation",
+            summary="Local mutation",
+            approved_capabilities=("python_execute", local_id),
+            max_risk_tier="mutating_local",
+            milestones=(m1,),
+            steps=(py_step,),
+        )
+
+        # Auto mode: adding a mutating_local step (single or for_each) is material, not expanded_scope.
+        assert (
+            classify_revision(
+                base_auto,
+                base_auto.model_copy(update={"revision": 2, "steps": (py_step, local_step)}),
+                mode="auto",
+            )
+            == "material"
+        )
+        for_each_local = local_step.model_copy(
+            update={
+                "execution_mode": "for_each",
+                "for_each": ForEachSpec(
+                    source_step_id="s1",
+                    items_path="$.items[*]",
+                    item_binding={"target": "$item"},
+                    max_items=5,
+                    on_item_error="fail",
+                ),
+            }
+        )
+        assert (
+            classify_revision(
+                base_auto,
+                base_auto.model_copy(update={"revision": 2, "steps": (py_step, for_each_local)}),
+                mode="auto",
+            )
+            == "material"
+        )
+
+        # Auto mode: updating runtime_params on mutating_local is repair; updating aliases or removing is material.
+        local_plan = base_auto.model_copy(update={"steps": (py_step, local_step)})
+        assert (
+            classify_revision(
+                local_plan,
+                local_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (
+                            py_step,
+                            local_step.model_copy(update={"runtime_params": {"target": "prod"}}),
+                        ),
+                    }
+                ),
+                mode="auto",
+            )
+            == "repair"
+        )
+        assert (
+            classify_revision(
+                local_plan,
+                local_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (
+                            py_step,
+                            local_step.model_copy(
+                                update={"output_aliases": ("out.json", "audit.json")}
+                            ),
+                        ),
+                    }
+                ),
+                mode="auto",
+            )
+            == "material"
+        )
+        assert (
+            classify_revision(
+                local_plan,
+                local_plan.model_copy(update={"revision": 2, "steps": (py_step,)}),
+                mode="auto",
+            )
+            == "material"
+        )
+
+        # Copilot mode: mutating_local additions, for_each, and param edits still expand scope.
+        assert (
+            classify_revision(
+                base_auto,
+                base_auto.model_copy(update={"revision": 2, "steps": (py_step, local_step)}),
+                mode="copilot",
+            )
+            == "expanded_scope"
+        )
+        assert (
+            classify_revision(
+                local_plan,
+                local_plan.model_copy(update={"revision": 2, "steps": (py_step, for_each_local)}),
+                mode="copilot",
+            )
+            == "expanded_scope"
+        )
+        assert (
+            classify_revision(
+                local_plan,
+                local_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (
+                            py_step,
+                            local_step.model_copy(update={"runtime_params": {"target": "prod"}}),
+                        ),
+                    }
+                ),
+                mode="copilot",
+            )
+            == "expanded_scope"
+        )
+
+        # Auto mode: mutating_external still triggers expanded_scope on add, for_each, and param edits.
+        ext_step = TaskStepV2(
+            id="e1",
+            title="External mutate",
+            milestone_id="m1",
+            dependencies=("s1",),
+            capability=ext_ref,
+            runtime_params={"target": "staging"},
+        )
+        assert (
+            classify_revision(
+                base_auto,
+                base_auto.model_copy(update={"revision": 2, "steps": (py_step, ext_step)}),
+                mode="auto",
+            )
+            == "expanded_scope"
+        )
+        ext_plan = base_auto.model_copy(
+            update={
+                "approved_capabilities": ("python_execute", local_id, ext_id),
+                "max_risk_tier": "mutating_external",
+                "steps": (py_step, ext_step),
+            }
+        )
+        assert (
+            classify_revision(
+                ext_plan,
+                ext_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (
+                            py_step,
+                            ext_step.model_copy(update={"runtime_params": {"target": "prod"}}),
+                        ),
+                    }
+                ),
+                mode="auto",
+            )
+            == "expanded_scope"
+        )
+    finally:
+        unregister_tool_definition(local_id)
+        unregister_tool_definition(ext_id)

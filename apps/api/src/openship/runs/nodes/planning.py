@@ -51,7 +51,7 @@ from ..tasks.inference import (
 )
 from ..tasks.memory import read_working_memory, render_working_memory_prompt
 from ..tasks.models import TaskPlanRecord
-from ..tasks.routing import _is_mutating_tier, _step_risk_tier, classify_revision
+from ..tasks.routing import _requires_mutating_gate, _step_risk_tier, classify_revision
 from ..tasks.state import save_plan
 from ..tasks.task_context import TaskExecutionContext
 from ..tasks.v6_contracts import (
@@ -813,24 +813,23 @@ def build_nodes(
                 new_turn_plan=new_turn_plan,
             )
             db.commit()
+        mode = runtime.execution.task_context.mode
         revision_class = (
             None
             if new_turn_plan
             else (
-                classify_revision(previous_plan, plan)
+                classify_revision(previous_plan, plan, mode=mode)
                 if previous_plan is not None
                 else None
             )
         )
-        has_mutating_for_each = any(
-            step.execution_mode == "for_each"
-            and _is_mutating_tier(_step_risk_tier(step))
+        has_mutating_gate = any(
+            _requires_mutating_gate(_step_risk_tier(step), mode=mode)
             for step in plan.steps
         )
-        mode = runtime.execution.task_context.mode
         requires_gate = (
             revision_class == "expanded_scope"
-            or has_mutating_for_each
+            or has_mutating_gate
             or (revision_class == "material" and mode == "copilot")
             or (revision_class is None and mode == "copilot")
         )

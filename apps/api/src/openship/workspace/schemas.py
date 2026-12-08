@@ -6,7 +6,14 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    model_validator,
+)
 
 
 class WorkspaceContract(BaseModel):
@@ -34,53 +41,155 @@ class WorkspaceSummary(WorkspaceContract):
     quota: WorkspaceQuotaSummary
 
 
-class WorkspaceListArguments(WorkspaceContract):
-    limit: StrictInt = Field(default=20, ge=1, le=50)
-    cursor: str | None = Field(default=None, max_length=256)
+class WorkspaceListDirArguments(WorkspaceContract):
+    path: str = Field(default=".", min_length=1, max_length=1024)
+    depth: StrictInt = Field(default=1, ge=1, le=20)
+    limit: StrictInt = Field(default=100, ge=1, le=500)
+    cursor: str | None = Field(default=None, max_length=1024)
 
 
-class WorkspaceReadArguments(WorkspaceContract):
-    artifact_id: UUID
-    offset: StrictInt = Field(default=0, ge=0)
-    max_bytes: StrictInt = Field(default=8 * 1024, ge=4, le=16 * 1024)
-
-    @field_validator("artifact_id", mode="before")
-    @classmethod
-    def _parse_artifact_id(cls, value):
-        if isinstance(value, str):
-            try:
-                return UUID(value)
-            except ValueError as exc:
-                raise ValueError("artifact_id must be a UUID") from exc
-        return value
+class WorkspaceDirEntry(WorkspaceContract):
+    path: str
+    name: str
+    type: Literal["file", "dir"]
+    size: int = Field(ge=0)
 
 
-class WorkspaceFileSummary(WorkspaceContract):
-    id: UUID
-    version_id: UUID
-    name: str = Field(min_length=1, max_length=255)
-    media_type: str = Field(min_length=1, max_length=127)
-    size_bytes: int = Field(ge=0)
-    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    source: str = Field(min_length=1, max_length=32)
-    created_at: datetime | None = None
-    originating_run_id: UUID | None = None
-    originating_operation_id: UUID | None = None
-
-
-class WorkspaceListResult(WorkspaceContract):
-    workspace_id: UUID
-    items: tuple[WorkspaceFileSummary, ...]
+class WorkspaceListDirResult(WorkspaceContract):
+    path: str
+    entries: tuple[WorkspaceDirEntry, ...]
+    truncated: bool
     next_cursor: str | None = None
 
 
-class WorkspaceReadResult(WorkspaceContract):
-    workspace_id: UUID
-    artifact_id: UUID
-    version_id: UUID
+class WorkspaceReadFileArguments(WorkspaceContract):
+    path: str = Field(min_length=1, max_length=1024)
+    start_line: StrictInt = Field(default=1, ge=1)
+    max_lines: StrictInt = Field(default=200, ge=1, le=2000)
+    max_bytes: StrictInt = Field(default=12288, ge=1, le=16 * 1024)
+
+
+class WorkspaceReadFileResult(WorkspaceContract):
+    path: str
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=0)
+    total_lines: int = Field(ge=0)
+    truncated: bool
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    media_type: str = Field(min_length=1, max_length=127)
-    size_bytes: int = Field(ge=0)
-    offset: int = Field(ge=0)
     content: str
-    next_offset: int | None = Field(default=None, ge=0)
+
+
+class WorkspaceGlobArguments(WorkspaceContract):
+    pattern: str = Field(min_length=1, max_length=512)
+    base_path: str = Field(default=".", min_length=1, max_length=1024)
+    max_results: StrictInt = Field(default=200, ge=1, le=500)
+
+
+class WorkspaceGlobResult(WorkspaceContract):
+    base_path: str
+    pattern: str
+    matches: tuple[str, ...]
+    truncated: bool
+
+
+class WorkspaceGrepArguments(WorkspaceContract):
+    pattern: str = Field(min_length=1, max_length=512)
+    base_path: str = Field(default=".", min_length=1, max_length=1024)
+    file_glob: str | None = Field(default=None, min_length=1, max_length=512)
+    fixed_string: StrictBool = True
+    case_sensitive: StrictBool = True
+    context_lines: StrictInt = Field(default=0, ge=0, le=5)
+    max_matches: StrictInt = Field(default=50, ge=1, le=200)
+
+
+class WorkspaceGrepMatch(WorkspaceContract):
+    path: str
+    line: int = Field(ge=1)
+    text: str
+    before: tuple[str, ...] | None = None
+    after: tuple[str, ...] | None = None
+
+
+class WorkspaceGrepResult(WorkspaceContract):
+    base_path: str
+    pattern: str
+    matches: tuple[WorkspaceGrepMatch, ...]
+    files_scanned: int = Field(ge=0)
+    bytes_scanned: int = Field(ge=0)
+    truncated: bool
+
+
+class WorkspaceMkdirArguments(WorkspaceContract):
+    path: str = Field(min_length=1, max_length=1024)
+    parents: StrictBool = True
+
+
+class WorkspaceMkdirResult(WorkspaceContract):
+    path: str
+    created: bool
+
+
+class WorkspaceWriteFileArguments(WorkspaceContract):
+    path: str = Field(min_length=1, max_length=1024)
+    content: str
+    create_parents: StrictBool = True
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class WorkspaceWriteFileResult(WorkspaceContract):
+    path: str
+    bytes_written: int = Field(ge=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    created: bool
+
+
+class WorkspaceEditFileArguments(WorkspaceContract):
+    path: str = Field(min_length=1, max_length=1024)
+    old_text: str | None = None
+    new_text: str | None = None
+    start_line: StrictInt | None = Field(default=None, ge=1)
+    end_line: StrictInt | None = Field(default=None, ge=1)
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _validate_edit_mode(self) -> WorkspaceEditFileArguments:
+        if self.new_text is None:
+            raise ValueError("new_text must be provided")
+        if self.old_text is not None and (
+            self.start_line is not None or self.end_line is not None
+        ):
+            raise ValueError("cannot specify both old_text and start_line/end_line")
+        if self.old_text is None and self.start_line is None:
+            raise ValueError("must specify either old_text or start_line")
+        return self
+
+
+class WorkspaceEditFileResult(WorkspaceContract):
+    path: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    previous_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    diff: str
+    diff_truncated: bool
+    bytes_written: int = Field(ge=0)
+
+
+class WorkspaceDeleteArguments(WorkspaceContract):
+    path: str = Field(min_length=1, max_length=1024)
+    recursive: StrictBool = False
+
+
+class WorkspaceDeleteResult(WorkspaceContract):
+    path: str
+    deleted: bool
+
+
+class WorkspaceMoveArguments(WorkspaceContract):
+    src_path: str = Field(min_length=1, max_length=1024)
+    dst_path: str = Field(min_length=1, max_length=1024)
+    overwrite: StrictBool = False
+
+
+class WorkspaceMoveResult(WorkspaceContract):
+    src_path: str
+    dst_path: str
+    moved: bool

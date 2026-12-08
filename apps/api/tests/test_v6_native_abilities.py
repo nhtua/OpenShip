@@ -46,7 +46,7 @@ from tests.fixtures.planning_v2.native_journey import NativeJourney
 MODEL_SELECTABLE = (
     "brave_web_search",
     "tavily_web_search",
-    "workspace_list_files",
+    "workspace_list_dir",
     "workspace_read_file",
     "download_file",
     "python_execute",
@@ -67,7 +67,7 @@ WAGES_CSV = "city,wage\nAlder,10\nBirch,20\nCedar,30\nDogwood,40\nElm,50\nFir,60
 _SCENARIO = {
     "brave_web_search": "ability-brave",
     "tavily_web_search": "ability-tavily",
-    "workspace_list_files": "ability-workspace-list",
+    "workspace_list_dir": "ability-workspace-list",
     "workspace_read_file": "ability-workspace-read",
     "download_file": "ability-download",
     "python_execute": "native-wages",
@@ -78,7 +78,7 @@ _SCENARIO = {
 _REQUEST = {
     "brave_web_search": "Search the web for wages survey",
     "tavily_web_search": "Search the web for wages survey",
-    "workspace_list_files": "List the saved files in this conversation",
+    "workspace_list_dir": "List the saved files in this conversation",
     "workspace_read_file": "Read the saved wages.csv file",
     "download_file": "Download the answer JSON file",
     "python_execute": "Compute the mean wage and write result.json under key mean",
@@ -95,12 +95,18 @@ _CSV_CRITERION = {
 _UPLOADS = {
     "brave_web_search": (),
     "tavily_web_search": (),
-    "workspace_list_files": (("wages.csv", WAGES_CSV),),
-    "workspace_read_file": (("wages.csv", WAGES_CSV),),
+    "workspace_list_dir": (),
+    "workspace_read_file": (),
     "download_file": (),
     "python_execute": (("wages.csv", WAGES_CSV),),
     "aws_read_catalog": (),
     "aws_read": (),
+}
+
+#: Workspace files seeded into the conversation workspace per leg.
+_WORKSPACE_FILES = {
+    "workspace_list_dir": (("wages.csv", WAGES_CSV),),
+    "workspace_read_file": (("wages.csv", WAGES_CSV),),
 }
 
 #: The artifact each publishing capability names its result in (the search
@@ -118,7 +124,7 @@ _PUBLISHED_NAME = {
 _OUTPUT_ALIAS = {
     "brave_web_search": "wages_survey.json",
     "tavily_web_search": "wages_survey.json",
-    "workspace_list_files": "workspace-list.json",
+    "workspace_list_dir": "workspace-list.json",
     "workspace_read_file": "workspace-read.json",
     "download_file": "answer.json",
     "python_execute": "result.json",
@@ -154,7 +160,7 @@ def _enable_for(journey, capability_id):
             }
         )
         journey.enable_search(kind, payload=payload)
-    elif capability_id in {"workspace_list_files", "workspace_read_file"}:
+    elif capability_id in {"workspace_list_dir", "workspace_read_file"}:
         journey.enable_workspace()
     elif capability_id == "download_file":
         journey.enable_download_http(content=json.dumps({"mean": 35.0}).encode())
@@ -182,6 +188,8 @@ def _matrix_lane(monkeypatch, client, authorized_client, tmp_path, capability_id
         _enable_for(journey, capability_id)
     for name, data in _UPLOADS[capability_id]:
         journey.upload_csv(name, data)
+    for name, data in _WORKSPACE_FILES.get(capability_id, ()):
+        journey.seed_workspace_file(name, data)
     journey.set_agent_mode("auto")
     assert journey.submit(_REQUEST[capability_id])["status_code"] == 202
     assert journey.drain() == [True]
@@ -424,15 +432,24 @@ def test_each_capability_verifies_its_declared_result_kind(
         assert criterion.kind == "json_shape"
         assert payload["query"] == "wages survey"
         assert payload["returned_count"] == len(payload["items"]) == 3
-    elif capability_id == "workspace_list_files":
+    elif capability_id == "workspace_list_dir":
         assert published is None
         assert criterion.kind == "json_shape"
-        assert any(item["name"] == "wages.csv" for item in payload["items"])
+        assert payload["path"] == "."
+        assert any(
+            item["name"] == "wages.csv" and item["type"] == "file"
+            for item in payload["entries"]
+        )
     elif capability_id == "workspace_read_file":
         assert published is None
         assert criterion.kind == "required_keys"
-        assert payload["size_bytes"] == len(WAGES_CSV)
-        assert payload["content"] == WAGES_CSV
+        expected_lines = "\n".join(
+            f"{idx}: {line}"
+            for idx, line in enumerate(WAGES_CSV.splitlines(), start=1)
+        )
+        assert payload["path"] == "wages.csv"
+        assert payload["sha256"] == hashlib.sha256(WAGES_CSV.encode("utf-8")).hexdigest()
+        assert payload["content"] == expected_lines
     elif capability_id == "aws_read_catalog":
         assert published is None
         assert criterion.kind == "json_shape"
@@ -863,7 +880,7 @@ def test_manual_outcome_joins_native_history_once_under_session_owner(
 ):
     """Production worker imports manual outcomes (single, multi-op, failed) into StageContext once.
 
-    The lane lands real manual runs (a ``workspace_list_files`` run, a multi-op
+    The lane lands real manual runs (a ``workspace_list_dir`` run, a multi-op
     ``sandbox_analysis`` run, and a failed manual tool run with committed
     ``result_json``) plus a foreign manual run in another conversation, then
     submits a native chat turn with NO manual ``import_manual_outcome`` pre-call.
@@ -890,14 +907,15 @@ def test_manual_outcome_joins_native_history_once_under_session_owner(
     journey.enable_workspace()
     journey.enable_sandbox()
     journey.enable_capabilities("sandbox_analysis")
+    journey.seed_workspace_file("wages.csv", WAGES_CSV)
     artifact_id = journey.upload_csv("wages.csv", WAGES_CSV)
     journey.set_agent_mode("auto")
     journey.close_transport_gates()
 
-    # 1. Single-op manual workspace_list_files run.
+    # 1. Single-op manual workspace_list_dir run.
     try:
         landed = journey.manual_tool_command(
-            _manual_command("workspace_list_files", {"limit": 20})
+            _manual_command("workspace_list_dir", {"path": ".", "limit": 20})
         )
     finally:
         journey.open_transport_gates()
@@ -1004,7 +1022,7 @@ def test_manual_outcome_joins_native_history_once_under_session_owner(
     # 4. Foreign manual outcome in another conversation must stay excluded.
     journey.create_conversation(title="Foreign outcome")
     foreign_landed = journey.manual_tool_command(
-        _manual_command("workspace_list_files", {"limit": 20})
+        _manual_command("workspace_list_dir", {"path": ".", "limit": 20})
     )
     assert foreign_landed["status_code"] == 202
     assert journey.drain_tool_runs() == [True]
@@ -1167,7 +1185,8 @@ def test_tool_disabled_chat_and_manual_import_cannot_race_native_writer(
     )
     conversation_id = journey.create_conversation(title="No race")
     journey.enable_workspace()
-    for name, data in _UPLOADS["workspace_list_files"]:
+    journey.seed_workspace_file("wages.csv", WAGES_CSV)
+    for name, data in _UPLOADS["workspace_list_dir"]:
         journey.upload_csv(name, data)
     journey.set_agent_mode("auto")
 
@@ -1175,7 +1194,7 @@ def test_tool_disabled_chat_and_manual_import_cannot_race_native_writer(
     # the real worker, the committed succeeded operation.
     journey.close_transport_gates()
     landed = journey.manual_tool_command(
-        _manual_command("workspace_list_files", {"limit": 20})
+        _manual_command("workspace_list_dir", {"path": ".", "limit": 20})
     )
     journey.open_transport_gates()
     assert landed["status_code"] == 202, "the manual API door refused its own command"
@@ -1189,7 +1208,7 @@ def test_tool_disabled_chat_and_manual_import_cannot_race_native_writer(
             "the manual door's committed outcome is not a succeeded operation"
         )
 
-    assert journey.submit(_REQUEST["workspace_list_files"])["status_code"] == 202
+    assert journey.submit(_REQUEST["workspace_list_dir"])["status_code"] == 202
     with TestSessionLocal() as db:
         queued = (
             db.query(Run)
@@ -1226,7 +1245,7 @@ def test_tool_disabled_chat_and_manual_import_cannot_race_native_writer(
     # are live; the session door decides.
     journey.create_conversation(title="Contender")
     foreign_landed = journey.manual_tool_command(
-        _manual_command("workspace_list_files", {"limit": 20})
+        _manual_command("workspace_list_dir", {"path": ".", "limit": 20})
     )
     assert foreign_landed["status_code"] == 202, "the foreign manual door refused"
     foreign_run_id = foreign_landed["body"]["id"]
@@ -1319,6 +1338,40 @@ def test_observation_only_capability_cannot_fabricate_verified_deliverables(
     records no verdict event, no verified step, and no verified output: an
     unjudged observation never invents deliverables or passing verdicts.
     """
+    from tests.fixtures.planning_v2.model_transport import (
+        load_script as _real_load_script,
+    )
+
+    def _aligned_abstain_script(name: str):
+        entries = _real_load_script(name)
+        if name != "ability-observation-abstains":
+            return entries
+        updated = []
+        for entry in entries:
+            item = json.loads(json.dumps(entry))
+            expects = item.get("expects") or {}
+            if "tools_include" in expects:
+                expects["tools_include"] = [
+                    "workspace_list_dir" if tool == "workspace_list_files" else tool
+                    for tool in expects["tools_include"]
+                ]
+            answer = item.get("answer") or {}
+            if "parts" in answer:
+                answer["parts"] = [
+                    part.replace("workspace_list_files", "workspace_list_dir")
+                    for part in answer["parts"]
+                ]
+            call = answer.get("tool_call")
+            if isinstance(call, dict) and call.get("name") == "workspace_list_files":
+                call["name"] = "workspace_list_dir"
+                call["arguments"] = {"path": ".", "limit": 20}
+            updated.append(item)
+        return tuple(updated)
+
+    monkeypatch.setattr(
+        "tests.fixtures.planning_v2.native_journey.load_script",
+        _aligned_abstain_script,
+    )
     journey = _lane(
         monkeypatch,
         client,
@@ -1328,9 +1381,9 @@ def test_observation_only_capability_cannot_fabricate_verified_deliverables(
     )
     conversation_id = journey.create_conversation(title="Observation abstains")
     journey.enable_workspace()
-    journey.upload_csv("wages.csv", WAGES_CSV)
+    journey.seed_workspace_file("wages.csv", WAGES_CSV)
     journey.set_agent_mode("auto")
-    assert journey.submit(_REQUEST["workspace_list_files"])["status_code"] == 202
+    assert journey.submit(_REQUEST["workspace_list_dir"])["status_code"] == 202
     assert journey.drain() == [True]
     task, operations, _attempts = _conversation_rows(conversation_id)
     assert len(operations) == 1
@@ -1424,7 +1477,7 @@ def test_draft_plan_supports_all_seven_criterion_families_and_abstains_unsupport
         manifest_digest=python_manifest.manifest_digest,
     )
     ws_manifest = next(
-        item for item in list_capability_manifests() if item.id == "workspace_list_files"
+        item for item in list_capability_manifests() if item.id == "workspace_list_dir"
     )
     ws_ref = CapabilityRef(
         id=ws_manifest.id,
@@ -1713,7 +1766,7 @@ def test_draft_plan_supports_all_seven_criterion_families_and_abstains_unsupport
                     "id": "produce-b",
                     "title": "List workspace files",
                     "intent": "Observe committed workspace files",
-                    "capability": "workspace_list_files",
+                    "capability": "workspace_list_dir",
                     "input_names": ["wages.csv"],
                     "output_aliases": ["workspace-list.json"],
                     "reviewed_checks": [
@@ -1877,7 +1930,7 @@ def test_draft_plan_supports_all_seven_criterion_families_and_abstains_unsupport
             )
         )
 
-        obs_bytes = b'{"workspace_id": "ws-1", "items": []}'
+        obs_bytes = b'{"path": ".", "entries": [], "truncated": false, "next_cursor": null}'
         obs_sha = hashlib.sha256(obs_bytes).hexdigest()
         op_b = ToolOperation(
             id=uuid.uuid4(),
@@ -1886,7 +1939,7 @@ def test_draft_plan_supports_all_seven_criterion_families_and_abstains_unsupport
             run_id=run.id,
             principal_id=user.id,
             logical_call_id="d7:call:b",
-            capability_id="workspace_list_files",
+            capability_id="workspace_list_dir",
             capability_version=ws_ref.version,
             manifest_digest=ws_ref.manifest_digest,
             arguments_json="{}",
@@ -2608,12 +2661,12 @@ def test_evidence_catalog_retains_prior_ops_reports_and_missing_without_16_cap(
     spec = profile_spec("primary-fixture")
     spec["capabilities"].update({"tool_calls": True, "parallel_tool_calls": False})
     configure_profiles(monkeypatch, [spec], "primary-fixture")
-    monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute,workspace_list_files")
+    monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute,workspace_list_dir")
     store = LocalArtifactStore(root, storage_id)
     store.initialize()
 
     ws_manifest = next(
-        item for item in list_capability_manifests() if item.id == "workspace_list_files"
+        item for item in list_capability_manifests() if item.id == "workspace_list_dir"
     )
     py_manifest = next(
         item for item in list_capability_manifests() if item.id == "python_execute"
@@ -2712,7 +2765,7 @@ def test_evidence_catalog_retains_prior_ops_reports_and_missing_without_16_cap(
         db.add(prior_run)
         db.flush()
 
-        obs_bytes = b'{"workspace_id":"ws-d8","items":[{"name":"file-00.txt"}]}'
+        obs_bytes = b'{"path":".","entries":[{"path":"file-00.txt","name":"file-00.txt","type":"file","size":7}],"truncated":false,"next_cursor":null}'
         obs_sha = hashlib.sha256(obs_bytes).hexdigest()
         obs_op = ToolOperation(
             id=uuid.uuid4(),
@@ -2721,7 +2774,7 @@ def test_evidence_catalog_retains_prior_ops_reports_and_missing_without_16_cap(
             run_id=prior_run.id,
             principal_id=user.id,
             logical_call_id="model:2:call:0",
-            capability_id="workspace_list_files",
+            capability_id="workspace_list_dir",
             capability_version=ws_manifest.version,
             manifest_digest=ws_manifest.manifest_digest,
             arguments_json="{}",
@@ -3029,8 +3082,8 @@ def test_task_step_wrong_tool_refuses_before_committing_stage_record(
         tool_calls=(
             ToolCall(
                 provider_call_id="call_wrong",
-                name="workspace_list_files",
-                arguments={},
+                name="workspace_list_dir",
+                arguments={"path": "."},
             ),
         ),
         selected_profile_id="primary-fixture",
@@ -3202,7 +3255,8 @@ def test_multistep_workspace_read_binds_and_feeds_python_step_with_tool_pairs(
     conversation_id = journey.create_conversation(title="Read then python")
     journey.enable_workspace()
     journey.enable_sandbox()
-    journey.upload_csv("wages.csv", WAGES_CSV)
+    journey.seed_workspace_file("wages.csv", WAGES_CSV)
+    wages_id = journey.upload_csv("wages.csv", WAGES_CSV)
     journey.set_agent_mode("auto")
     assert journey.submit(
         "Read the saved wages file then compute the mean wage into result.json under key mean"
@@ -3219,10 +3273,11 @@ def test_multistep_workspace_read_binds_and_feeds_python_step_with_tool_pairs(
     assert python_op.status == "succeeded", (
         f"the python step settled as {python_op.status} code={python_op.error_code}"
     )
-    published = [json.loads(read_op.result_json)["artifact_id"]]
-    assert published, "the read step committed no artifact to bind"
-    assert all(artifact_id in python_op.input_artifact_refs for artifact_id in published), (
-        "the python step ran without the read step's artifact bound in"
+    read_payload = json.loads(read_op.result_json)
+    assert read_payload["path"] == "wages.csv"
+    assert read_payload["sha256"] == hashlib.sha256(WAGES_CSV.encode("utf-8")).hexdigest()
+    assert wages_id in python_op.input_artifact_refs, (
+        "the python step ran without the wages.csv artifact bound in"
     )
     assert any(
         item.get("pin", {}).get("step_id") == "compute"
@@ -3257,8 +3312,8 @@ def test_multistep_workspace_read_binds_and_feeds_python_step_with_tool_pairs(
     assert not any(b.kind == "artifact" for b in compute_step.input_bindings), (
         "compute step must not statically bind wages.csv"
     )
-    assert any(str(b.artifact_id) == published[0] for b in compute_bindings), (
-        "wages.csv was not bound via _bind_workspace_inputs_for_step"
+    assert any(str(b.artifact_id) == wages_id for b in compute_bindings), (
+        "wages.csv was not bound via bind_task_inputs_for_step"
     )
 
     calls = [row for row in entries if row.stable_id.startswith("tool-call:")]
@@ -3533,7 +3588,7 @@ def test_manual_tool_refuses_restore_blocked_or_waiting_session(
     journey.enable_workspace()
     assert journey.submit("List the saved files in this conversation")["status_code"] == 202
     assert journey.drain() == [True], "the lane landed its turn before the manual door"
-    command = _manual_command("workspace_list_files", {"limit": 5})
+    command = _manual_command("workspace_list_dir", {"path": ".", "limit": 5})
 
     def _door():
         response = journey.client.post(

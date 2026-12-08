@@ -90,19 +90,19 @@ def test_operator_policy_is_shared_by_catalog_and_execution(tmp_path, monkeypatc
         changed = policy_module.set_tool_policy(
             db,
             actor=actor,
-            capability_id="workspace_list_files",
+            capability_id="workspace_list_dir",
             enabled=False,
             expected_revision=snapshot.revision,
         )
         assert changed.revision == snapshot.revision + 1
-        assert "workspace_list_files" not in changed.effective_ids
+        assert "workspace_list_dir" not in changed.effective_ids
         assert db.query(override_model).filter_by(
-            capability_id="workspace_list_files", enabled=False
+            capability_id="workspace_list_dir", enabled=False
         ).one()
         with pytest.raises(policy_module.ToolPolicyError, match="disabled"):
             policy_module.require_current_tool_policy(
                 db,
-                frozenset({"workspace_list_files"}),
+                frozenset({"workspace_list_dir"}),
                 pinned_revision=snapshot.revision,
             )
 
@@ -110,7 +110,7 @@ def test_operator_policy_is_shared_by_catalog_and_execution(tmp_path, monkeypatc
             policy_module.set_tool_policy(
                 db,
                 actor=actor,
-                capability_id="workspace_list_files",
+                capability_id="workspace_list_dir",
                 enabled=True,
                 expected_revision=snapshot.revision,
             )
@@ -118,7 +118,7 @@ def test_operator_policy_is_shared_by_catalog_and_execution(tmp_path, monkeypatc
         manifest = next(
             item
             for item in list_capability_manifests()
-            if item.id == "workspace_list_files"
+            if item.id == "workspace_list_dir"
         )
         ref = CapabilityRef(
             id=manifest.id,
@@ -132,7 +132,7 @@ def test_operator_policy_is_shared_by_catalog_and_execution(tmp_path, monkeypatc
             actor, db
         )
         api_workspace = next(
-            item for item in summaries if item.id == "workspace_list_files"
+            item for item in summaries if item.id == "workspace_list_dir"
         )
         assert api_workspace.enabled is False
 
@@ -141,7 +141,7 @@ def test_operator_policy_is_shared_by_catalog_and_execution(tmp_path, monkeypatc
             policy_module.set_tool_policy(
                 db,
                 actor=actor,
-                capability_id="workspace_list_files",
+                capability_id="workspace_list_dir",
                 enabled=True,
                 expected_revision=changed.revision,
             )
@@ -243,10 +243,10 @@ def test_legacy_cutover_preserves_current_effective_ids_after_ceiling_removal(
         db.add(state_model(id=1, revision=1))
         db.commit()
         monkeypatch.setattr(settings, "connector_operator_username", actor.username)
-        monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_list_files,unknown_tool")
+        monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_list_dir,unknown_tool")
 
         before = policy_module.read_effective_tool_policy(db)
-        assert before.effective_ids == frozenset({"workspace_list_files"})
+        assert before.effective_ids == frozenset({"workspace_list_dir"})
         assert before.unknown_deployment_ids == ("unknown_tool",)
         after = policy_module.cutover_legacy_tool_allowlist(
             db, actor=actor, expected_revision=before.revision

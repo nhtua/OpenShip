@@ -13,12 +13,18 @@ from src.openship.capabilities.catalog import (
     resolve_capability,
 )
 from src.openship.capabilities.contracts import (
+    AuthorizationContext,
     CapabilityManifest,
+    CapabilityManifestV2,
     CapabilityManifestV3,
     CapabilityRef,
+    CapabilitySummary,
+    ExecutionConfig,
     ExecutionConfigV3,
     ExecutionConfigV4,
     OutputPolicy,
+    ProjectCapabilitySummary,
+    ToolInvocationContext,
     canonical_digest,
     decode_capability_manifest,
     decode_execution_config,
@@ -42,8 +48,15 @@ def test_tool_ids_and_connector_kinds_are_independent():
     assert set(manifests) == {
         "brave_web_search",
         "tavily_web_search",
-        "workspace_list_files",
+        "workspace_list_dir",
         "workspace_read_file",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_mkdir",
+        "workspace_glob",
+        "workspace_grep",
+        "workspace_delete",
+        "workspace_move",
         "aws_check_connection",
         "aws_s3_bucket_storage",
         "aws_s3_bucket_metadata",
@@ -67,12 +80,29 @@ def test_tool_ids_and_connector_kinds_are_independent():
     assert manifests["brave_web_search"].id != manifests["tavily_web_search"].id
     assert "provider" not in manifests["brave_web_search"].input_schema["properties"]
     assert "provider" not in manifests["tavily_web_search"].input_schema["properties"]
-    for capability_id in ("workspace_list_files", "workspace_read_file"):
+    for capability_id in (
+        "workspace_list_dir",
+        "workspace_read_file",
+        "workspace_glob",
+        "workspace_grep",
+    ):
         manifest = manifests[capability_id]
         assert manifest.effect == "read_only_local"
         assert manifest.credential_binding_ref is None
         assert manifest.outputs == ()
-        assert "path" not in manifest.input_schema["properties"]
+        assert "conversation_id" not in manifest.input_schema["properties"]
+    for capability_id in (
+        "workspace_mkdir",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_delete",
+        "workspace_move",
+    ):
+        manifest = manifests[capability_id]
+        assert manifest.effect == "mutating_local"
+        assert manifest.credential_binding_ref is None
+        assert manifest.outputs == ()
+        assert "conversation_id" not in manifest.input_schema["properties"]
 
     assert "aws_s3_list_bound_buckets" not in manifests
 
@@ -383,3 +413,115 @@ def test_aws_read_contracts_bind_targets_to_connector_and_bound_evidence():
         region="us-east-1",
     )
     assert direct_arguments.region == "us-east-1"
+
+
+def test_mutating_local_effect_is_accepted_across_manifest_and_summary_contracts():
+    v1_unsigned = {
+        "schema_version": 1,
+        "id": "workspace_write_file",
+        "version": "1.0.0",
+        "implementation_digest": "a" * 64,
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+        "effect": "mutating_local",
+        "enablement_requirements": ("conversation_workspace",),
+        "limits": {"max_model_result_bytes": 1024},
+        "outputs": (),
+        "execution_kind": "maintained",
+        "credential_binding_ref": None,
+    }
+    v1 = CapabilityManifest(
+        **v1_unsigned, manifest_digest=canonical_digest(v1_unsigned)
+    )
+    assert v1.effect == "mutating_local"
+
+    v2_unsigned = {
+        "schema_version": 2,
+        "id": "workspace_write_file",
+        "version": "1.0.0",
+        "implementation_digest": "a" * 64,
+        "description": "Write a file in the conversation workspace.",
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+        "effect": "mutating_local",
+        "enablement_requirements": ("conversation_workspace",),
+        "limits": {"max_model_result_bytes": 1024},
+        "outputs": (),
+        "connector_kinds": (),
+        "operations": (),
+        "target_kinds": (),
+        "execution_kind": "maintained",
+    }
+    v2 = CapabilityManifestV2(
+        **v2_unsigned, manifest_digest=canonical_digest(v2_unsigned)
+    )
+    assert isinstance(
+        decode_capability_manifest(v2.model_dump(mode="json")), CapabilityManifestV2
+    )
+
+    v3_unsigned = {**v2_unsigned, "schema_version": 3, "aws_read_catalog_digest": None}
+    v3 = CapabilityManifestV3(
+        **v3_unsigned, manifest_digest=canonical_digest(v3_unsigned)
+    )
+    assert v3.effect == "mutating_local"
+
+    summary = CapabilitySummary(
+        id="workspace_write_file",
+        version="1.0.0",
+        manifest_digest=v2.manifest_digest,
+        input_schema={"type": "object"},
+        output_schema={"type": "object"},
+        effect="mutating_local",
+        enabled=True,
+        available=True,
+    )
+    project_summary = ProjectCapabilitySummary(
+        id="workspace_write_file",
+        version="1.0.0",
+        manifest_digest=v2.manifest_digest,
+        input_schema={"type": "object"},
+        output_schema={"type": "object"},
+        effect="mutating_local",
+        permitted=True,
+    )
+    assert summary.effect == "mutating_local"
+    assert project_summary.effect == "mutating_local"
+
+
+def test_tool_invocation_context_preserves_args_and_accepts_workspace_store():
+    from uuid import uuid4
+
+    auth = AuthorizationContext(
+        principal_id=uuid4(),
+        project_id=uuid4(),
+        conversation_id=uuid4(),
+        action="execute_tool",
+        target_id="run-1",
+    )
+    execution = ExecutionConfig(graph_kind="chat", graph_version=2)
+    sentinel_workspace = object()
+
+    legacy = ToolInvocationContext(auth, execution, lambda _name: None)
+    assert legacy.workspace_store is None
+
+    by_kw = ToolInvocationContext(
+        authorization=auth,
+        execution=execution,
+        credential_resolver=lambda _name: None,
+        workspace_store=sentinel_workspace,
+    )
+    assert by_kw.workspace_store is sentinel_workspace
+
+    by_pos = ToolInvocationContext(
+        auth,
+        execution,
+        lambda _name: None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        sentinel_workspace,
+    )
+    assert by_pos.workspace_store is sentinel_workspace

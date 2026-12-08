@@ -53,11 +53,21 @@ def test_catalog_auth_and_secret_redaction(monkeypatch):
     body = "".join(item.model_dump_json() for item in summary)
 
     by_id = {item.id: item for item in summary}
+    workspace_ids = {
+        "workspace_list_dir",
+        "workspace_read_file",
+        "workspace_glob",
+        "workspace_grep",
+        "workspace_mkdir",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_delete",
+        "workspace_move",
+    }
     assert set(by_id) == {
         "brave_web_search",
         "tavily_web_search",
-        "workspace_list_files",
-        "workspace_read_file",
+        *workspace_ids,
         "aws_check_connection",
         "aws_s3_bucket_storage",
         "aws_s3_bucket_metadata",
@@ -71,13 +81,13 @@ def test_catalog_auth_and_secret_redaction(monkeypatch):
     assert all(not item.available for item in summary)
     assert by_id["brave_web_search"].unavailable_reason == "runtime_unavailable"
     assert by_id["tavily_web_search"].unavailable_reason == "runtime_unavailable"
-    assert by_id["workspace_list_files"].unavailable_reason == "deployment_restricted"
-    assert by_id["workspace_read_file"].unavailable_reason == "deployment_restricted"
+    for ws_id in workspace_ids:
+        assert by_id[ws_id].unavailable_reason == "deployment_restricted"
+        assert by_id[ws_id].deployment_restricted is True
     assert by_id["aws_check_connection"].unavailable_reason == "deployment_restricted"
     assert by_id["aws_s3_bucket_storage"].unavailable_reason == "deployment_restricted"
     assert by_id["aws_s3_bucket_metadata"].unavailable_reason == "deployment_restricted"
     assert by_id["sandbox_analysis"].unavailable_reason == "deployment_restricted"
-    assert by_id["workspace_list_files"].deployment_restricted is True
     assert by_id["aws_s3_bucket_metadata"].deployment_restricted is True
     assert by_id["sandbox_analysis"].deployment_restricted is True
     assert sentinel not in body
@@ -99,8 +109,9 @@ def test_catalog_only_checks_presence_not_key_values(monkeypatch):
     assert catalog["brave_web_search"].unavailable_reason is None
     assert catalog["tavily_web_search"].available is False
     assert catalog["tavily_web_search"].unavailable_reason == "deployment_restricted"
-    assert catalog["workspace_list_files"].unavailable_reason == "deployment_restricted"
+    assert catalog["workspace_list_dir"].unavailable_reason == "deployment_restricted"
     assert catalog["workspace_read_file"].unavailable_reason == "deployment_restricted"
+    assert catalog["workspace_write_file"].unavailable_reason == "deployment_restricted"
 
 
 def test_project_catalog_reports_permission_separately_from_connector_readiness(

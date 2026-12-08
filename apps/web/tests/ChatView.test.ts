@@ -63,6 +63,9 @@ vi.mock('@/services/api', () => ({
       },
     }),
     readFile: vi.fn(),
+    getTree: vi.fn(),
+    readSlice: vi.fn(),
+    downloadPath: vi.fn(),
   },
 }))
 
@@ -159,6 +162,9 @@ describe('ChatView', () => {
       },
     } as never)
     mockWorkspaceApi.readFile.mockReset()
+    mockWorkspaceApi.getTree.mockReset()
+    mockWorkspaceApi.readSlice.mockReset()
+    mockWorkspaceApi.downloadPath.mockReset()
   })
 
   it('keeps the active decision in the timeline and the expandable run status, with one submission path', async () => {
@@ -1175,5 +1181,69 @@ describe('ChatView', () => {
     // — linkage metadata only, the audit card keeps its own run identity.
     expect(wrapper.get('[data-testid="run-lane-task"]').text()).toBe(`Task group ${taskId}`)
     expect(wrapper.get('[data-testid="task-lane-v6"]').text()).toBe(`Task ${taskId} · partial`)
+  })
+
+  it('browses workspace files, previews line slices, and downloads files from the workspace tab', async () => {
+    mockWorkspaceApi.getTree
+      .mockResolvedValueOnce({
+        data: {
+          path: '.',
+          entries: [{ path: 'src', name: 'src', type: 'dir', size: 0 }],
+          truncated: false,
+          next_cursor: null,
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          path: 'src',
+          entries: [{ path: 'src/main.py', name: 'main.py', type: 'file', size: 42 }],
+          truncated: false,
+          next_cursor: null,
+        },
+      } as never)
+    mockWorkspaceApi.readSlice.mockResolvedValueOnce({
+      data: {
+        path: 'src/main.py',
+        start_line: 1,
+        end_line: 1,
+        total_lines: 1,
+        truncated: false,
+        sha256: 'a'.repeat(64),
+        content: '1: print("ok")',
+      },
+    } as never)
+    mockWorkspaceApi.downloadPath.mockResolvedValueOnce({
+      data: new Blob(['print("ok")\n']),
+    } as never)
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock')
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    try {
+      const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+      await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+
+      const workspaceTab = document.body.querySelector<HTMLButtonElement>('[data-testid="tab-workspace-files"]')!
+      expect(workspaceTab).toBeTruthy()
+      workspaceTab.click()
+      await vi.waitFor(() => expect(mockWorkspaceApi.getTree).toHaveBeenCalledWith('c1', { path: '.', depth: 1, limit: 100, cursor: undefined }), { timeout: wait })
+
+      await vi.waitFor(() => expect(document.body.querySelector('[aria-label="Open directory src"]')).toBeTruthy(), { timeout: wait })
+      document.body.querySelector<HTMLButtonElement>('[aria-label="Open directory src"]')!.click()
+      await vi.waitFor(() => expect(mockWorkspaceApi.getTree).toHaveBeenCalledWith('c1', { path: 'src', depth: 1, limit: 100, cursor: undefined }), { timeout: wait })
+
+      await vi.waitFor(() => expect(document.body.querySelector('[aria-label="Preview main.py"]')).toBeTruthy(), { timeout: wait })
+      document.body.querySelector<HTMLButtonElement>('[aria-label="Preview main.py"]')!.click()
+      await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-file-preview"]')?.textContent).toContain('1: print("ok")'), { timeout: wait })
+
+      document.body.querySelector<HTMLButtonElement>('[aria-label="Download main.py"]')!.click()
+      await vi.waitFor(() => expect(mockWorkspaceApi.downloadPath).toHaveBeenCalledWith('c1', 'src/main.py'), { timeout: wait })
+      expect(click).toHaveBeenCalledTimes(1)
+    } finally {
+      createObjectURL.mockRestore()
+      revokeObjectURL.mockRestore()
+      click.mockRestore()
+    }
   })
 })

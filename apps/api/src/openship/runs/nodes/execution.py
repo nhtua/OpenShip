@@ -80,7 +80,7 @@ from ..tasks.allowances import (
     settle_dispatch_reservations,
 )
 from ..tasks.contracts import TaskCallBinding
-from ..tasks.inputs import bind_task_input, bind_workspace_reads_for_step
+from ..tasks.inputs import bind_task_input, bind_task_inputs_for_step
 from ..tasks.memory import (
     MemoryErrorV1,
     MemoryFindingV1,
@@ -185,6 +185,21 @@ def _policy_enabled_ids(session_factory, *, run_id, execution) -> frozenset[str]
         return policy.effective_ids - changed
 
 
+_SANDBOX_ARTIFACT_INPUT_CAPABILITIES = frozenset(
+    {"python_execute", "sandbox_analysis"}
+)
+
+
+def _should_bind_selected_task_inputs(
+    capability_id: str,
+    entry: ToolDefinitionEntry | None,
+) -> bool:
+    """Return True when the capability consumes verified artifact bytes as task inputs."""
+    if capability_id in _SANDBOX_ARTIFACT_INPUT_CAPABILITIES:
+        return True
+    return bool(getattr(entry, "requires_prior_read", False))
+
+
 def _selected_task_input_ids(
     arguments: dict,
     *,
@@ -200,33 +215,20 @@ def _selected_task_input_ids(
     return ()
 
 
-def _bind_workspace_inputs_for_step(
+def _bind_step_task_inputs(
     db,
     *,
     claim,
     task_id,
     plan_revision: int,
     step_id: str,
-    capability_id: str,
     selected_artifact_ids: tuple[UUID, ...],
-    requires_prior_read: bool | None = None,
 ):
-    """Bind committed read-origin inputs when the active capability requires prior reads."""
+    """Bind owned ready artifact inputs selected by a consuming step call."""
     if task_id is None or not selected_artifact_ids:
         return ()
-    if requires_prior_read is None:
-        try:
-            requires_prior_read = bool(
-                get_tool_definition_by_id(capability_id)
-                .to_descriptor()
-                .io_traits.requires_prior_read
-            )
-        except LookupError:
-            requires_prior_read = False
-    if not requires_prior_read:
-        return ()
     try:
-        return bind_workspace_reads_for_step(
+        return bind_task_inputs_for_step(
             db,
             claim=claim,
             task_id=task_id,
@@ -1512,28 +1514,26 @@ def build_nodes(
 
                 item_inputs = list(base_inputs)
                 already_bound = {item.id for item in item_inputs}
-                call_selected = tuple(
-                    item
-                    for item in _selected_task_input_ids(
-                        item_arguments, entry=definition
+                call_selected = (
+                    tuple(
+                        item
+                        for item in _selected_task_input_ids(
+                            item_arguments, entry=definition
+                        )
+                        if item not in already_bound
                     )
-                    if item not in already_bound
+                    if _should_bind_selected_task_inputs(capability_id, definition)
+                    else ()
                 )
                 if call_selected:
                     with session_factory() as db:
-                        for bound in _bind_workspace_inputs_for_step(
+                        for bound in _bind_step_task_inputs(
                             db,
                             claim=runtime.claim,
                             task_id=plan.task_id,
                             plan_revision=plan.revision,
                             step_id=step_id,
-                            capability_id=capability_id,
                             selected_artifact_ids=call_selected,
-                            requires_prior_read=(
-                                descriptor.io_traits.requires_prior_read
-                                if descriptor is not None
-                                else None
-                            ),
                         ):
                             if bound.artifact is not None and bound.artifact.id not in {
                                 r.id for r in item_inputs
@@ -1879,10 +1879,8 @@ def build_nodes(
             # an admitted upload would refuse the step that legitimately names it.
             try:
                 definition = get_tool_definition_by_id(capability_id)
-                descriptor = definition.to_descriptor()
             except LookupError:
                 definition = None
-                descriptor = None
             raw_arguments = json.loads(cursor.get("arguments_json") or "{}")
             if not isinstance(raw_arguments, dict):
                 raise ProviderError(
@@ -1896,24 +1894,22 @@ def build_nodes(
                 else raw_arguments
             )
             already_bound = {item.id for item in inputs}
-            call_selected = tuple(
-                item
-                for item in _selected_task_input_ids(call_arguments, entry=definition)
-                if item not in already_bound
+            call_selected = (
+                tuple(
+                    item
+                    for item in _selected_task_input_ids(call_arguments, entry=definition)
+                    if item not in already_bound
+                )
+                if _should_bind_selected_task_inputs(capability_id, definition)
+                else ()
             )
-            for bound in _bind_workspace_inputs_for_step(
+            for bound in _bind_step_task_inputs(
                 db,
                 claim=runtime.claim,
                 task_id=plan.task_id,
                 plan_revision=plan.revision,
                 step_id=step_id,
-                capability_id=capability_id,
                 selected_artifact_ids=call_selected,
-                requires_prior_read=(
-                    descriptor.io_traits.requires_prior_read
-                    if descriptor is not None
-                    else None
-                ),
             ):
                 if bound.artifact is not None and bound.artifact.id not in {
                     ref.id for ref in inputs

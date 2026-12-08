@@ -7,6 +7,8 @@ import type {
   ArtifactSummary,
   ConversationWorkspaceSummary,
   WorkspaceFileRead,
+  WorkspaceFileSlice,
+  WorkspaceTreeEntry,
 } from '@/types'
 
 export const useArtifactsStore = defineStore('artifacts', () => {
@@ -20,8 +22,29 @@ export const useArtifactsStore = defineStore('artifacts', () => {
   const readingArtifactId = ref<string | null>(null)
   const deletingArtifactId = ref<string | null>(null)
   const error = ref<string | null>(null)
+  const treePathByConversation = ref<Map<string, string>>(new Map())
+  const treeEntriesByConversation = ref<Map<string, WorkspaceTreeEntry[]>>(new Map())
+  const treeNextCursorByConversation = ref<Map<string, string | null>>(new Map())
+  const selectedTreePathByConversation = ref<Map<string, string | null>>(new Map())
+  const sliceByConversation = ref<Map<string, WorkspaceFileSlice>>(new Map())
+  const loadingTreeConversation = ref<string | null>(null)
+  const loadingMoreTreeConversation = ref<string | null>(null)
+  const readingTreePath = ref<string | null>(null)
+  const treeError = ref<string | null>(null)
   let requestGeneration = 0
   let readGeneration = 0
+  let treeRequestGeneration = 0
+  let treeReadGeneration = 0
+
+  function triggerBlobDownload(blob: Blob, filename: string): void {
+    const objectUrl = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = objectUrl
+    link.download = filename
+    link.rel = 'noopener'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 0)
+  }
 
   function requestMessage(err: unknown, fallback: string): string {
     const detail = err as {
@@ -157,13 +180,7 @@ export const useArtifactsStore = defineStore('artifacts', () => {
     try {
       const response = await artifactsApi.download(artifactId)
       if (generation !== requestGeneration) return
-      const objectUrl = URL.createObjectURL(response.data)
-      const link = document.createElement('a')
-      link.href = objectUrl
-      link.download = name
-      link.rel = 'noopener'
-      link.click()
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 0)
+      triggerBlobDownload(response.data, name)
     } catch (err) {
       if (generation === requestGeneration) {
         error.value = requestMessage(err, 'The retained artifact could not be downloaded.')
@@ -201,9 +218,155 @@ export const useArtifactsStore = defineStore('artifacts', () => {
     }
   }
 
+  async function loadTree(conversationId: string, path = '.', cursor?: string): Promise<void> {
+    const generation = ++treeRequestGeneration
+    if (!cursor) {
+      treeReadGeneration += 1
+      readingTreePath.value = null
+      if (treePathByConversation.value.get(conversationId) !== path) {
+        selectedTreePathByConversation.value.set(conversationId, null)
+        sliceByConversation.value.delete(conversationId)
+      }
+      treePathByConversation.value.set(conversationId, path)
+      loadingTreeConversation.value = conversationId
+    } else {
+      loadingMoreTreeConversation.value = conversationId
+    }
+    treeError.value = null
+    try {
+      const response = await workspaceApi.getTree(conversationId, {
+        path,
+        depth: 1,
+        limit: 100,
+        cursor,
+      })
+      if (generation !== treeRequestGeneration) return
+      const page = response.data
+      treePathByConversation.value.set(conversationId, page.path)
+      const previous = cursor ? (treeEntriesByConversation.value.get(conversationId) ?? []) : []
+      const seen = new Set(previous.map((item) => item.path))
+      treeEntriesByConversation.value.set(
+        conversationId,
+        [...previous, ...page.entries.filter((item) => !seen.has(item.path))],
+      )
+      treeNextCursorByConversation.value.set(conversationId, page.next_cursor)
+    } catch (err) {
+      if (generation !== treeRequestGeneration) return
+      treeError.value = requestMessage(err, 'Failed to load workspace files')
+    } finally {
+      if (generation === treeRequestGeneration) {
+        if (cursor) loadingMoreTreeConversation.value = null
+        else loadingTreeConversation.value = null
+      }
+    }
+  }
+
+  async function loadMoreTree(conversationId: string): Promise<void> {
+    const cursor = treeNextCursorByConversation.value.get(conversationId)
+    if (!cursor) return
+    const path = treePathByConversation.value.get(conversationId) ?? '.'
+    await loadTree(conversationId, path, cursor)
+  }
+
+  async function selectTreeFile(conversationId: string, filePath: string): Promise<void> {
+    const entry = treeEntriesByConversation.value.get(conversationId)?.find((item) => item.path === filePath)
+    if (!entry || entry.type !== 'file') return
+    if (selectedTreePathByConversation.value.get(conversationId) === filePath) {
+      selectedTreePathByConversation.value.set(conversationId, null)
+      sliceByConversation.value.delete(conversationId)
+      treeReadGeneration += 1
+      readingTreePath.value = null
+      return
+    }
+    selectedTreePathByConversation.value.set(conversationId, filePath)
+    sliceByConversation.value.delete(conversationId)
+    const generation = ++treeReadGeneration
+    const listGeneration = treeRequestGeneration
+    readingTreePath.value = filePath
+    treeError.value = null
+    try {
+      const response = await workspaceApi.readSlice(conversationId, {
+        path: filePath,
+        start_line: 1,
+        max_lines: 200,
+        max_bytes: 12 * 1024,
+      })
+      if (
+        generation !== treeReadGeneration ||
+        listGeneration !== treeRequestGeneration ||
+        selectedTreePathByConversation.value.get(conversationId) !== filePath
+      ) return
+      sliceByConversation.value.set(conversationId, response.data)
+    } catch (err) {
+      if (generation === treeReadGeneration) {
+        treeError.value = requestMessage(err, 'The selected workspace file could not be read.')
+      }
+    } finally {
+      if (generation === treeReadGeneration) readingTreePath.value = null
+    }
+  }
+
+  async function readMoreSlice(conversationId: string): Promise<void> {
+    const current = sliceByConversation.value.get(conversationId)
+    const selectedPath = selectedTreePathByConversation.value.get(conversationId)
+    if (!current || !selectedPath || !current.truncated || current.path !== selectedPath || current.end_line < 1) {
+      return
+    }
+    const generation = ++treeReadGeneration
+    const listGeneration = treeRequestGeneration
+    readingTreePath.value = selectedPath
+    treeError.value = null
+    try {
+      const response = await workspaceApi.readSlice(conversationId, {
+        path: selectedPath,
+        start_line: current.end_line + 1,
+        max_lines: 200,
+        max_bytes: 12 * 1024,
+      })
+      if (
+        generation !== treeReadGeneration ||
+        listGeneration !== treeRequestGeneration ||
+        selectedTreePathByConversation.value.get(conversationId) !== selectedPath
+      ) return
+      if (response.data.sha256 !== current.sha256) {
+        throw new Error('workspace file identity changed')
+      }
+      sliceByConversation.value.set(conversationId, {
+        ...response.data,
+        start_line: current.start_line,
+        content: current.content && response.data.content
+          ? `${current.content}\n${response.data.content}`
+          : current.content + response.data.content,
+      })
+    } catch (err) {
+      if (generation === treeReadGeneration) {
+        treeError.value = requestMessage(err, 'The selected workspace file could not be read.')
+      }
+    } finally {
+      if (generation === treeReadGeneration) readingTreePath.value = null
+    }
+  }
+
+  async function downloadTreeFile(conversationId: string, filePath: string, name?: string): Promise<void> {
+    const generation = treeRequestGeneration
+    treeError.value = null
+    try {
+      const response = await workspaceApi.downloadPath(conversationId, filePath)
+      if (generation !== treeRequestGeneration) return
+      const filename = name ?? (filePath.split('/').pop() || 'download')
+      triggerBlobDownload(response.data, filename)
+    } catch (err) {
+      if (generation === treeRequestGeneration) {
+        treeError.value = requestMessage(err, 'The workspace file could not be downloaded.')
+      }
+    }
+  }
+
   function clear(): void {
     requestGeneration += 1
     readGeneration += 1
+    treeRequestGeneration += 1
+    treeReadGeneration += 1
     byConversation.value.clear()
     workspaceByConversation.value.clear()
     nextCursor.value.clear()
@@ -214,6 +377,15 @@ export const useArtifactsStore = defineStore('artifacts', () => {
     readingArtifactId.value = null
     deletingArtifactId.value = null
     error.value = null
+    treePathByConversation.value.clear()
+    treeEntriesByConversation.value.clear()
+    treeNextCursorByConversation.value.clear()
+    selectedTreePathByConversation.value.clear()
+    sliceByConversation.value.clear()
+    loadingTreeConversation.value = null
+    loadingMoreTreeConversation.value = null
+    readingTreePath.value = null
+    treeError.value = null
   }
 
   return {
@@ -227,12 +399,26 @@ export const useArtifactsStore = defineStore('artifacts', () => {
     readingArtifactId,
     deletingArtifactId,
     error,
+    treePathByConversation,
+    treeEntriesByConversation,
+    treeNextCursorByConversation,
+    selectedTreePathByConversation,
+    sliceByConversation,
+    loadingTreeConversation,
+    loadingMoreTreeConversation,
+    readingTreePath,
+    treeError,
     loadConversation,
     loadMore,
     selectFile,
     readMore,
     download,
     deleteArtifact,
+    loadTree,
+    loadMoreTree,
+    selectTreeFile,
+    readMoreSlice,
+    downloadTreeFile,
     clear,
   }
 })

@@ -1,0 +1,1656 @@
+"""Zero-dependency POSIX conversation workspace store."""
+
+from __future__ import annotations
+
+import difflib
+import errno
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+WORKSPACE_ERROR_CODES = frozenset(
+    {
+        "workspace_unavailable",
+        "invalid_conversation_id",
+        "invalid_path",
+        "symlink_not_allowed",
+        "not_regular_file",
+        "path_not_found",
+        "already_exists",
+        "not_a_directory",
+        "is_a_directory",
+        "directory_not_empty",
+        "binary_file",
+        "quota_exceeded",
+        "file_too_large",
+        "edit_conflict",
+        "edit_not_found",
+        "edit_ambiguous",
+        "invalid_pattern",
+        "search_timeout",
+        "workspace_io_error",
+    }
+)
+
+_DIRECTORY_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+)
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_FILE_FLAGS = (
+    os.O_RDONLY
+    | _NOFOLLOW
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
+_TMP_PREFIX = ".openship-tmp-"
+_DIFF_MAX_LINES = 200
+_DIFF_MAX_BYTES = 12 * 1024
+_REGEX_BATCH_MAX_FILES = 256
+_REGEX_BATCH_MAX_BYTES = 2 * 1024 * 1024
+
+_REGEX_WORKER_SCRIPT = """
+import json
+import re
+import sys
+
+payload = json.loads(sys.stdin.read())
+compiled = re.compile(payload["pattern"], payload["flags"])
+context_lines = payload["context_lines"]
+max_matches = payload["max_matches"]
+matches = []
+truncated = False
+
+for rel_path, text in payload["files"]:
+    lines = text.splitlines()
+    for idx, line_text in enumerate(lines):
+        if compiled.search(line_text):
+            entry = {
+                "path": rel_path,
+                "line": idx + 1,
+                "text": line_text,
+            }
+            if context_lines > 0:
+                start_ctx = max(0, idx - context_lines)
+                end_ctx = min(len(lines), idx + context_lines + 1)
+                entry["before"] = lines[start_ctx:idx]
+                entry["after"] = lines[idx + 1 : end_ctx]
+            matches.append(entry)
+            if len(matches) >= max_matches:
+                truncated = True
+                break
+    if truncated:
+        break
+
+sys.stdout.write(json.dumps({"matches": matches, "truncated": truncated}))
+"""
+
+
+class WorkspaceStoreError(RuntimeError):
+    """Raised when a workspace operation fails validation or filesystem safety."""
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        if code not in WORKSPACE_ERROR_CODES:
+            raise ValueError(f"Unknown workspace error code: {code}")
+        self.code = code
+        super().__init__(message or code)
+
+
+def _validate_conversation_id(conversation_id: UUID | str) -> UUID:
+    if isinstance(conversation_id, UUID):
+        return conversation_id
+    if isinstance(conversation_id, str):
+        try:
+            return UUID(conversation_id)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise WorkspaceStoreError(
+                "invalid_conversation_id", "conversation_id must be a valid UUID"
+            ) from exc
+    raise WorkspaceStoreError(
+        "invalid_conversation_id", "conversation_id must be a valid UUID"
+    )
+
+
+def _parse_rel_path(path: str, *, allow_root: bool = False) -> tuple[str, ...]:
+    if not isinstance(path, str) or not path:
+        raise WorkspaceStoreError("invalid_path", "path must be a non-empty string")
+    if (
+        len(path.encode("utf-8", "strict")) > 1024
+        or path.startswith("/")
+        or "\\" in path
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+    ):
+        raise WorkspaceStoreError("invalid_path", "path contains invalid characters")
+    if path == ".":
+        if allow_root:
+            return ()
+        raise WorkspaceStoreError("invalid_path", "path cannot be '.'")
+    parts = tuple(path.split("/"))
+    if any(part in ("", ".", "..") for part in parts):
+        raise WorkspaceStoreError("invalid_path", "path contains invalid segments")
+    return parts
+
+
+def _compile_glob(pattern: str) -> re.Pattern[str]:
+    if (
+        not isinstance(pattern, str)
+        or not pattern
+        or len(pattern.encode("utf-8", "strict")) > 512
+        or pattern.startswith("/")
+        or "\\" in pattern
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in pattern)
+    ):
+        raise WorkspaceStoreError("invalid_pattern", "glob pattern is invalid")
+
+    segments = pattern.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise WorkspaceStoreError("invalid_pattern", "glob pattern contains invalid segments")
+
+    regex_parts: list[str] = ["^"]
+    idx = 0
+    while idx < len(segments):
+        seg = segments[idx]
+        if seg == "**":
+            if idx == len(segments) - 1:
+                regex_parts.append(".*")
+            else:
+                regex_parts.append("(?:.*/)?")
+            idx += 1
+            continue
+
+        seg_re = _glob_segment_to_regex(seg)
+        regex_parts.append(seg_re)
+        if idx < len(segments) - 1:
+            regex_parts.append("/")
+        idx += 1
+
+    regex_parts.append("$")
+    try:
+        return re.compile("".join(regex_parts))
+    except re.error as exc:
+        raise WorkspaceStoreError("invalid_pattern", f"invalid glob pattern: {exc}") from exc
+
+
+def _glob_segment_to_regex(segment: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if ch == "*":
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and segment[j] in ("!", "^"):
+                j += 1
+            if j < n and segment[j] == "]":
+                j += 1
+            while j < n and segment[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape(ch))
+                i += 1
+            else:
+                body = segment[i + 1 : j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                body = body.replace("\\", "\\\\")
+                out.append(f"[{body}]")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    return "".join(out)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise WorkspaceStoreError("workspace_io_error", "incomplete file write")
+        view = view[written:]
+
+
+def _map_open_error(exc: OSError, message: str) -> WorkspaceStoreError:
+    if exc.errno == errno.ELOOP:
+        return WorkspaceStoreError("symlink_not_allowed", message)
+    if exc.errno == errno.ENOTDIR:
+        return WorkspaceStoreError("not_a_directory", message)
+    if exc.errno == errno.EISDIR:
+        return WorkspaceStoreError("is_a_directory", message)
+    if exc.errno == errno.ENOENT:
+        return WorkspaceStoreError("path_not_found", message)
+    if exc.errno == errno.EEXIST:
+        return WorkspaceStoreError("already_exists", message)
+    if exc.errno in (errno.ENOTEMPTY,):
+        return WorkspaceStoreError("directory_not_empty", message)
+    return WorkspaceStoreError("workspace_io_error", f"{message}: {exc}")
+
+
+def _map_dir_open_error(
+    exc: OSError, name: str, parent_fd: int, message: str
+) -> WorkspaceStoreError:
+    if exc.errno == errno.ENOTDIR:
+        try:
+            st = os.lstat(name, dir_fd=parent_fd)
+            if stat.S_ISLNK(st.st_mode):
+                return WorkspaceStoreError("symlink_not_allowed", message)
+        except OSError:
+            pass
+    return _map_open_error(exc, message)
+
+
+def _decode_utf8_text(raw: bytes) -> str:
+    if b"\x00" in raw:
+        raise WorkspaceStoreError("binary_file", "binary files with NUL bytes are not supported")
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise WorkspaceStoreError("binary_file", "file is not valid UTF-8 text") from exc
+
+
+def _bound_unified_diff(diff_lines: list[str]) -> tuple[str, bool]:
+    truncated = False
+    selected: list[str] = []
+    total_bytes = 0
+    for line in diff_lines:
+        if len(selected) >= _DIFF_MAX_LINES:
+            truncated = True
+            break
+        line_bytes = len(line.encode("utf-8"))
+        if total_bytes + line_bytes > _DIFF_MAX_BYTES:
+            truncated = True
+            break
+        selected.append(line)
+        total_bytes += line_bytes
+    return "".join(selected), truncated
+
+
+class ConversationWorkspaceStore:
+    """Descriptor-relative local POSIX workspace store isolated per conversation."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        max_bytes: int = 256 * 1024 * 1024,
+        max_files: int = 10_000,
+        max_file_bytes: int = 16 * 1024 * 1024,
+        grep_max_files: int = 2_000,
+        grep_max_bytes: int = 16 * 1024 * 1024,
+        grep_timeout_seconds: float = 2.0,
+    ) -> None:
+        if max_bytes < 1 or max_files < 1 or max_file_bytes < 1:
+            raise ValueError("workspace quota limits must be >= 1")
+        if grep_max_files < 1 or grep_max_bytes < 1 or grep_timeout_seconds <= 0:
+            raise ValueError("workspace grep limits must be positive")
+        self.root = Path(root)
+        self.max_bytes = max_bytes
+        self.max_files = max_files
+        self.max_file_bytes = max_file_bytes
+        self.grep_max_files = grep_max_files
+        self.grep_max_bytes = grep_max_bytes
+        self.grep_timeout_seconds = grep_timeout_seconds
+        self._locks_guard = threading.Lock()
+        self._conv_locks: dict[UUID, threading.RLock] = {}
+
+    @contextmanager
+    def _conversation_lock(self, conv_id: UUID) -> Iterator[None]:
+        with self._locks_guard:
+            lock = self._conv_locks.get(conv_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._conv_locks[conv_id] = lock
+        with lock:
+            yield
+
+    def _open_root(self) -> int:
+        if os.name != "posix":
+            raise WorkspaceStoreError(
+                "workspace_unavailable", "workspace store requires a POSIX filesystem"
+            )
+        try:
+            before = os.lstat(self.root)
+        except OSError as exc:
+            raise WorkspaceStoreError(
+                "workspace_unavailable", "workspace root is unavailable"
+            ) from exc
+        if stat.S_ISLNK(before.st_mode):
+            raise WorkspaceStoreError(
+                "symlink_not_allowed", "workspace root must not be a symlink"
+            )
+        if not stat.S_ISDIR(before.st_mode):
+            raise WorkspaceStoreError(
+                "workspace_unavailable", "workspace root is not a directory"
+            )
+        try:
+            fd = os.open(self.root, _DIRECTORY_FLAGS | _NOFOLLOW)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise WorkspaceStoreError(
+                    "symlink_not_allowed", "workspace root must not be a symlink"
+                ) from exc
+            raise WorkspaceStoreError(
+                "workspace_unavailable", "workspace root is unavailable"
+            ) from exc
+        try:
+            after = os.fstat(fd)
+        except OSError as exc:
+            os.close(fd)
+            raise WorkspaceStoreError(
+                "workspace_unavailable", "workspace root fstat failed"
+            ) from exc
+        if not stat.S_ISDIR(after.st_mode) or (before.st_dev, before.st_ino) != (
+            after.st_dev,
+            after.st_ino,
+        ):
+            os.close(fd)
+            raise WorkspaceStoreError(
+                "workspace_unavailable", "workspace root changed during open"
+            )
+        return fd
+
+    def verify(self) -> None:
+        """Verify that the workspace root exists as a real non-symlink directory."""
+        fd = self._open_root()
+        os.close(fd)
+
+    def _open_conv_dir(
+        self, root_fd: int, conv_id: UUID, *, create: bool
+    ) -> tuple[int, bool]:
+        conv_name = str(conv_id)
+        created = False
+        if create:
+            try:
+                os.mkdir(conv_name, 0o700, dir_fd=root_fd)
+                created = True
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise _map_open_error(exc, f"failed to create conversation dir {conv_name}") from exc
+        try:
+            conv_fd = os.open(conv_name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=root_fd)
+        except OSError as exc:
+            raise _map_dir_open_error(
+                exc, conv_name, root_fd, f"failed to open conversation dir {conv_name}"
+            ) from exc
+        try:
+            st = os.fstat(conv_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise WorkspaceStoreError("not_a_directory", "conversation root is not a directory")
+            if created:
+                os.fchmod(conv_fd, 0o700)
+        except BaseException:
+            os.close(conv_fd)
+            raise
+        return conv_fd, created
+
+    def _open_dir_rel(
+        self, base_fd: int, parts: tuple[str, ...], *, create: bool = False
+    ) -> int:
+        cur_fd = os.dup(base_fd)
+        try:
+            for part in parts:
+                if create:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=cur_fd)
+                    except FileExistsError:
+                        pass
+                    except OSError as exc:
+                        raise _map_open_error(exc, f"failed to create directory {part}") from exc
+                try:
+                    next_fd = os.open(part, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise _map_dir_open_error(
+                        exc, part, cur_fd, f"failed to open directory {part}"
+                    ) from exc
+                os.close(cur_fd)
+                cur_fd = next_fd
+            return cur_fd
+        except BaseException:
+            os.close(cur_fd)
+            raise
+
+    def _open_regular_file(
+        self, parent_fd: int, leaf: str
+    ) -> tuple[int, os.stat_result]:
+        try:
+            before = os.lstat(leaf, dir_fd=parent_fd)
+        except OSError as exc:
+            raise _map_open_error(exc, f"path not found: {leaf}") from exc
+
+        if stat.S_ISLNK(before.st_mode):
+            raise WorkspaceStoreError("symlink_not_allowed", f"symlink not allowed: {leaf}")
+        if stat.S_ISDIR(before.st_mode):
+            raise WorkspaceStoreError("is_a_directory", f"path is a directory: {leaf}")
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise WorkspaceStoreError(
+                "not_regular_file", f"entry is not an unlinked regular file: {leaf}"
+            )
+
+        try:
+            fd = os.open(leaf, _FILE_FLAGS, dir_fd=parent_fd)
+        except OSError as exc:
+            raise _map_open_error(exc, f"failed to open file: {leaf}") from exc
+
+        try:
+            after = os.fstat(fd)
+            if stat.S_ISDIR(after.st_mode):
+                raise WorkspaceStoreError("is_a_directory", f"path is a directory: {leaf}")
+            if (
+                not stat.S_ISREG(after.st_mode)
+                or after.st_nlink != 1
+                or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+            ):
+                raise WorkspaceStoreError(
+                    "not_regular_file", f"file changed or is not a safe regular file: {leaf}"
+                )
+            return fd, after
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _read_fd_bounded(self, fd: int, st: os.stat_result) -> bytes:
+        if st.st_size > self.max_file_bytes:
+            raise WorkspaceStoreError(
+                "file_too_large",
+                f"file size {st.st_size} exceeds limit {self.max_file_bytes}",
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > self.max_file_bytes:
+                raise WorkspaceStoreError(
+                    "file_too_large", f"file exceeds limit {self.max_file_bytes}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _atomic_write_in_dir(self, parent_fd: int, leaf: str, data: bytes) -> None:
+        tmp_name = f"{_TMP_PREFIX}{os.getpid()}-{uuid.uuid4().hex}"
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | _NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        tmp_fd = -1
+        created = False
+        try:
+            tmp_fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+            created = True
+            _write_all(tmp_fd, data)
+            os.fsync(tmp_fd)
+            os.close(tmp_fd)
+            tmp_fd = -1
+            os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            created = False
+        except OSError as exc:
+            raise _map_open_error(exc, f"failed to write {leaf}") from exc
+        finally:
+            if tmp_fd >= 0:
+                os.close(tmp_fd)
+            if created:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+
+    def _walk_usage(self, dir_fd: int) -> tuple[int, int]:
+        total_bytes = 0
+        file_count = 0
+        stack = [os.dup(dir_fd)]
+        try:
+            while stack:
+                cur_fd = stack.pop()
+                try:
+                    with os.scandir(cur_fd) as it:
+                        for entry in it:
+                            if entry.name.startswith(_TMP_PREFIX):
+                                continue
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
+                            if stat.S_ISLNK(st.st_mode):
+                                continue
+                            if stat.S_ISDIR(st.st_mode):
+                                try:
+                                    sub_fd = os.open(
+                                        entry.name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=cur_fd
+                                    )
+                                    stack.append(sub_fd)
+                                except OSError:
+                                    continue
+                            elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                                total_bytes += st.st_size
+                                file_count += 1
+                finally:
+                    os.close(cur_fd)
+        finally:
+            for rem_fd in stack:
+                os.close(rem_fd)
+        return total_bytes, file_count
+
+    def _rmtree_fd_children(self, dir_fd: int) -> None:
+        with os.scandir(dir_fd) as it:
+            entries = list(it)
+        for entry in entries:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                os.unlink(entry.name, dir_fd=dir_fd)
+            else:
+                sub_fd = os.open(
+                    entry.name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=dir_fd
+                )
+                try:
+                    self._rmtree_fd_children(sub_fd)
+                finally:
+                    os.close(sub_fd)
+                os.rmdir(entry.name, dir_fd=dir_fd)
+
+    def ensure_conversation_dir(self, conversation_id: UUID) -> Path:
+        """Create `<root>/<conversation_id>` with mode 0o700 safely if missing."""
+        conv_id = _validate_conversation_id(conversation_id)
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=True)
+                os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+        return self.root / str(conv_id)
+
+    def conversation_usage(self, conversation_id: UUID) -> tuple[int, int]:
+        """Return `(total_bytes, file_count)` walking non-symlink entries."""
+        conv_id = _validate_conversation_id(conversation_id)
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                try:
+                    conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
+                except WorkspaceStoreError as exc:
+                    if exc.code == "path_not_found":
+                        return (0, 0)
+                    raise
+                try:
+                    return self._walk_usage(conv_fd)
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+
+    def list_dir(
+        self,
+        conversation_id: UUID,
+        path: str = ".",
+        *,
+        depth: int = 1,
+        limit: int = 100,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """List directory entries up to `depth` without following symlinks."""
+        if depth < 1:
+            raise ValueError("depth must be >= 1")
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        conv_id = _validate_conversation_id(conversation_id)
+        parts = _parse_rel_path(path, allow_root=True)
+        rel_base = "." if not parts else "/".join(parts)
+
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                try:
+                    conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
+                except WorkspaceStoreError as exc:
+                    if exc.code == "path_not_found" and not parts:
+                        return {
+                            "path": ".",
+                            "entries": [],
+                            "truncated": False,
+                            "next_cursor": None,
+                        }
+                    raise
+                try:
+                    target_fd = self._open_dir_rel(conv_fd, parts, create=False)
+                    try:
+                        collected: list[dict[str, Any]] = []
+                        self._collect_list_entries(
+                            target_fd,
+                            prefix="" if not parts else "/".join(parts),
+                            remaining_depth=depth,
+                            out=collected,
+                        )
+                    finally:
+                        os.close(target_fd)
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+
+        collected.sort(key=lambda item: item["path"])
+        if cursor is not None:
+            collected = [item for item in collected if item["path"] > cursor]
+        has_more = len(collected) > limit
+        page = collected[:limit]
+        next_cursor = page[-1]["path"] if has_more and page else None
+        return {
+            "path": rel_base,
+            "entries": page,
+            "truncated": has_more,
+            "next_cursor": next_cursor,
+        }
+
+    def _collect_list_entries(
+        self,
+        dir_fd: int,
+        *,
+        prefix: str,
+        remaining_depth: int,
+        out: list[dict[str, Any]],
+    ) -> None:
+        with os.scandir(dir_fd) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            if entry.name.startswith(_TMP_PREFIX):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            rel_path = f"{prefix}/{entry.name}" if prefix else entry.name
+            if stat.S_ISDIR(st.st_mode):
+                out.append(
+                    {"path": rel_path, "name": entry.name, "type": "dir", "size": 0}
+                )
+                if remaining_depth > 1:
+                    sub_fd = os.open(
+                        entry.name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=dir_fd
+                    )
+                    try:
+                        self._collect_list_entries(
+                            sub_fd,
+                            prefix=rel_path,
+                            remaining_depth=remaining_depth - 1,
+                            out=out,
+                        )
+                    finally:
+                        os.close(sub_fd)
+            elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                out.append(
+                    {
+                        "path": rel_path,
+                        "name": entry.name,
+                        "type": "file",
+                        "size": st.st_size,
+                    }
+                )
+
+    def read_file(
+        self,
+        conversation_id: UUID,
+        path: str,
+        *,
+        start_line: int = 1,
+        max_lines: int = 200,
+        max_bytes: int = 12 * 1024,
+    ) -> dict[str, Any]:
+        """Read bounded numbered lines from a UTF-8 text file."""
+        if start_line < 1 or max_lines < 1 or max_bytes < 1:
+            raise ValueError("start_line, max_lines, and max_bytes must be >= 1")
+        conv_id = _validate_conversation_id(conversation_id)
+        parts = _parse_rel_path(path, allow_root=False)
+
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
+                try:
+                    parent_fd = self._open_dir_rel(conv_fd, parts[:-1], create=False)
+                    try:
+                        file_fd, st = self._open_regular_file(parent_fd, parts[-1])
+                        try:
+                            raw = self._read_fd_bounded(file_fd, st)
+                        finally:
+                            os.close(file_fd)
+                    finally:
+                        os.close(parent_fd)
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+
+        text = _decode_utf8_text(raw)
+        sha256 = hashlib.sha256(raw).hexdigest()
+        lines = text.splitlines()
+        total_lines = len(lines)
+
+        if total_lines == 0 or start_line > total_lines:
+            return {
+                "path": "/".join(parts),
+                "start_line": start_line,
+                "end_line": 0,
+                "total_lines": total_lines,
+                "truncated": False,
+                "sha256": sha256,
+                "content": "",
+            }
+
+        formatted_lines: list[str] = []
+        used_bytes = 0
+        truncated = False
+        end_line = start_line - 1
+
+        for idx in range(start_line - 1, total_lines):
+            if len(formatted_lines) >= max_lines:
+                truncated = True
+                break
+            lineno = idx + 1
+            formatted = f"{lineno}: {lines[idx]}"
+            sep_bytes = 1 if formatted_lines else 0
+            encoded = formatted.encode("utf-8")
+            if used_bytes + sep_bytes + len(encoded) > max_bytes:
+                if not formatted_lines:
+                    # Include prefix of the first line while honoring max_bytes.
+                    budget = max_bytes
+                    clipped = encoded[:budget].decode("utf-8", errors="ignore")
+                    formatted_lines.append(clipped)
+                    end_line = lineno
+                truncated = True
+                break
+            formatted_lines.append(formatted)
+            used_bytes += sep_bytes + len(encoded)
+            end_line = lineno
+
+        return {
+            "path": "/".join(parts),
+            "start_line": start_line,
+            "end_line": end_line,
+            "total_lines": total_lines,
+            "truncated": truncated,
+            "sha256": sha256,
+            "content": "\n".join(formatted_lines),
+        }
+
+    def write_file(
+        self,
+        conversation_id: UUID,
+        path: str,
+        content: str,
+        *,
+        create_parents: bool = True,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically write UTF-8 text with quota enforcement and optional CAS check."""
+        if not isinstance(content, str):
+            raise TypeError("content must be a str")
+        conv_id = _validate_conversation_id(conversation_id)
+        parts = _parse_rel_path(path, allow_root=False)
+        data = content.encode("utf-8", errors="strict")
+        if len(data) > self.max_file_bytes:
+            raise WorkspaceStoreError(
+                "file_too_large",
+                f"content size {len(data)} exceeds max_file_bytes {self.max_file_bytes}",
+            )
+        new_sha256 = hashlib.sha256(data).hexdigest()
+
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=True)
+                try:
+                    parent_fd = self._open_dir_rel(
+                        conv_fd, parts[:-1], create=create_parents
+                    )
+                    try:
+                        old_size, is_new = self._prepare_existing_for_write(
+                            parent_fd, parts[-1], expected_sha256
+                        )
+                        used_bytes, used_files = self._walk_usage(conv_fd)
+                        projected_bytes = used_bytes - old_size + len(data)
+                        projected_files = used_files + (1 if is_new else 0)
+                        if (
+                            projected_bytes > self.max_bytes
+                            or projected_files > self.max_files
+                        ):
+                            raise WorkspaceStoreError(
+                                "quota_exceeded",
+                                "conversation workspace quota exceeded",
+                            )
+                        self._atomic_write_in_dir(parent_fd, parts[-1], data)
+                    finally:
+                        os.close(parent_fd)
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+
+        return {
+            "path": "/".join(parts),
+            "bytes_written": len(data),
+            "sha256": new_sha256,
+            "created": is_new,
+        }
+
+    def _prepare_existing_for_write(
+        self, parent_fd: int, leaf: str, expected_sha256: str | None
+    ) -> tuple[int, bool]:
+        try:
+            os.lstat(leaf, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if expected_sha256 is not None:
+                raise WorkspaceStoreError(
+                    "edit_conflict", f"target file does not exist for expected_sha256: {leaf}"
+                )
+            return 0, True
+
+        file_fd, st = self._open_regular_file(parent_fd, leaf)
+        try:
+            old_size = st.st_size
+            if expected_sha256 is not None:
+                raw = self._read_fd_bounded(file_fd, st)
+                actual_sha256 = hashlib.sha256(raw).hexdigest()
+                if actual_sha256 != expected_sha256:
+                    raise WorkspaceStoreError(
+                        "edit_conflict",
+                        f"sha256 mismatch for {leaf}: expected {expected_sha256}, got {actual_sha256}",
+                    )
+            return old_size, False
+        finally:
+            os.close(file_fd)
+
+    def edit_file(
+        self,
+        conversation_id: UUID,
+        path: str,
+        *,
+        old_text: str | None = None,
+        new_text: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a unique text replacement or 1-based inclusive line-range edit."""
+        if new_text is None or not isinstance(new_text, str):
+            raise ValueError("new_text must be a str")
+        if old_text is not None and (start_line is not None or end_line is not None):
+            raise ValueError("cannot specify both old_text and start_line/end_line")
+        if old_text is None and start_line is None:
+            raise ValueError("must specify either old_text or start_line")
+        if old_text is not None and old_text == "":
+            raise WorkspaceStoreError("edit_ambiguous", "old_text must not be empty")
+        if start_line is not None:
+            if end_line is None:
+                end_line = start_line
+            if start_line < 1 or end_line < start_line:
+                raise WorkspaceStoreError(
+                    "edit_not_found", "invalid 1-based inclusive line range"
+                )
+
+        conv_id = _validate_conversation_id(conversation_id)
+        parts = _parse_rel_path(path, allow_root=False)
+        rel_path = "/".join(parts)
+
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
+                try:
+                    parent_fd = self._open_dir_rel(conv_fd, parts[:-1], create=False)
+                    try:
+                        file_fd, st = self._open_regular_file(parent_fd, parts[-1])
+                        try:
+                            raw = self._read_fd_bounded(file_fd, st)
+                        finally:
+                            os.close(file_fd)
+
+                        current_sha256 = hashlib.sha256(raw).hexdigest()
+                        if (
+                            expected_sha256 is not None
+                            and current_sha256 != expected_sha256
+                        ):
+                            raise WorkspaceStoreError(
+                                "edit_conflict",
+                                f"sha256 mismatch for {rel_path}",
+                            )
+                        current_text = _decode_utf8_text(raw)
+                        updated_text = self._apply_edit(
+                            current_text,
+                            old_text=old_text,
+                            new_text=new_text,
+                            start_line=start_line,
+                            end_line=end_line,
+                        )
+                        new_data = updated_text.encode("utf-8", errors="strict")
+                        if len(new_data) > self.max_file_bytes:
+                            raise WorkspaceStoreError(
+                                "file_too_large",
+                                f"edited size {len(new_data)} exceeds max_file_bytes {self.max_file_bytes}",
+                            )
+                        used_bytes, _ = self._walk_usage(conv_fd)
+                        if used_bytes - st.st_size + len(new_data) > self.max_bytes:
+                            raise WorkspaceStoreError(
+                                "quota_exceeded",
+                                "conversation workspace byte quota exceeded",
+                            )
+                        self._atomic_write_in_dir(parent_fd, parts[-1], new_data)
+                    finally:
+                        os.close(parent_fd)
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+
+        diff_lines = list(
+            difflib.unified_diff(
+                current_text.splitlines(keepends=True),
+                updated_text.splitlines(keepends=True),
+                fromfile=f"a/{rel_path}",
+                tofile=f"b/{rel_path}",
+                n=3,
+            )
+        )
+        diff_text, diff_truncated = _bound_unified_diff(diff_lines)
+        return {
+            "path": rel_path,
+            "sha256": hashlib.sha256(new_data).hexdigest(),
+            "previous_sha256": current_sha256,
+            "diff": diff_text,
+            "diff_truncated": diff_truncated,
+            "bytes_written": len(new_data),
+        }
+
+    def _apply_edit(
+        self,
+        current_text: str,
+        *,
+        old_text: str | None,
+        new_text: str,
+        start_line: int | None,
+        end_line: int | None,
+    ) -> str:
+        if old_text is not None:
+            count = current_text.count(old_text)
+            if count == 0:
+                raise WorkspaceStoreError("edit_not_found", "old_text not found in file")
+            if count > 1:
+                raise WorkspaceStoreError(
+                    "edit_ambiguous", f"old_text matched {count} times; must be unique"
+                )
+            return current_text.replace(old_text, new_text, 1)
+
+        assert start_line is not None and end_line is not None
+        lines = current_text.splitlines(keepends=True)
+        if end_line > len(lines):
+            raise WorkspaceStoreError(
+                "edit_not_found",
+                f"line range [{start_line}, {end_line}] exceeds file length {len(lines)}",
+            )
+        replacement = new_text
+        if replacement != "" and not replacement.endswith(("\n", "\r")):
+            last_target = lines[end_line - 1]
+            if last_target.endswith("\r\n"):
+                replacement += "\r\n"
+            elif last_target.endswith("\n"):
+                replacement += "\n"
+            elif last_target.endswith("\r"):
+                replacement += "\r"
+        new_lines = lines[: start_line - 1] + ([replacement] if replacement else []) + lines[end_line:]
+        return "".join(new_lines)
+
+    def mkdir(
+        self, conversation_id: UUID, path: str, *, parents: bool = True
+    ) -> dict[str, Any]:
+        """Create a directory inside the conversation workspace."""
+        conv_id = _validate_conversation_id(conversation_id)
+        parts = _parse_rel_path(path, allow_root=False)
+
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=True)
+                try:
+                    parent_fd = self._open_dir_rel(conv_fd, parts[:-1], create=parents)
+                    try:
+                        leaf = parts[-1]
+                        created = False
+                        try:
+                            os.mkdir(leaf, 0o700, dir_fd=parent_fd)
+                            created = True
+                        except FileExistsError:
+                            if not parents:
+                                try:
+                                    st = os.lstat(leaf, dir_fd=parent_fd)
+                                except OSError as exc:
+                                    raise _map_open_error(exc, f"failed to stat {leaf}") from exc
+                                if stat.S_ISLNK(st.st_mode):
+                                    raise WorkspaceStoreError(
+                                        "symlink_not_allowed", f"symlink not allowed: {leaf}"
+                                    )
+                                raise WorkspaceStoreError(
+                                    "already_exists", f"path already exists: {'/'.join(parts)}"
+                                )
+                        except OSError as exc:
+                            raise _map_open_error(exc, f"failed to mkdir {leaf}") from exc
+
+                        leaf_fd = os.open(
+                            leaf, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=parent_fd
+                        )
+                        try:
+                            if created:
+                                os.fchmod(leaf_fd, 0o700)
+                        finally:
+                            os.close(leaf_fd)
+                    except OSError as exc:
+                        raise _map_dir_open_error(
+                            exc, parts[-1], parent_fd, f"failed to verify dir {parts[-1]}"
+                        ) from exc
+                    finally:
+                        os.close(parent_fd)
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+
+        return {"path": "/".join(parts), "created": created}
+
+    def glob(
+        self,
+        conversation_id: UUID,
+        pattern: str,
+        *,
+        base_path: str = ".",
+        max_results: int = 200,
+    ) -> dict[str, Any]:
+        """Find regular files matching a glob pattern without following symlinks."""
+        if max_results < 1:
+            raise ValueError("max_results must be >= 1")
+        conv_id = _validate_conversation_id(conversation_id)
+        base_parts = _parse_rel_path(base_path, allow_root=True)
+        compiled = _compile_glob(pattern)
+        rel_base = "." if not base_parts else "/".join(base_parts)
+
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                try:
+                    conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
+                except WorkspaceStoreError as exc:
+                    if exc.code == "path_not_found" and not base_parts:
+                        return {
+                            "base_path": ".",
+                            "pattern": pattern,
+                            "matches": [],
+                            "truncated": False,
+                        }
+                    raise
+                try:
+                    base_fd = self._open_dir_rel(conv_fd, base_parts, create=False)
+                    try:
+                        all_files = self._walk_regular_files(
+                            base_fd,
+                            base_prefix="" if not base_parts else "/".join(base_parts),
+                        )
+                    finally:
+                        os.close(base_fd)
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+
+        matched: list[str] = []
+        for conv_rel, sub_rel in sorted(all_files, key=lambda pair: pair[0]):
+            if compiled.match(sub_rel):
+                matched.append(conv_rel)
+
+        truncated = len(matched) > max_results
+        return {
+            "base_path": rel_base,
+            "pattern": pattern,
+            "matches": matched[:max_results],
+            "truncated": truncated,
+        }
+
+    def _walk_regular_files(
+        self, dir_fd: int, *, base_prefix: str
+    ) -> list[tuple[str, str]]:
+        results: list[tuple[str, str]] = []
+        stack: list[tuple[int, str, str]] = [(os.dup(dir_fd), base_prefix, "")]
+        try:
+            while stack:
+                cur_fd, conv_pref, sub_pref = stack.pop()
+                try:
+                    with os.scandir(cur_fd) as it:
+                        entries = sorted(it, key=lambda e: e.name)
+                    for entry in entries:
+                        if entry.name.startswith(_TMP_PREFIX):
+                            continue
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISLNK(st.st_mode):
+                            continue
+                        conv_rel = f"{conv_pref}/{entry.name}" if conv_pref else entry.name
+                        sub_rel = f"{sub_pref}/{entry.name}" if sub_pref else entry.name
+                        if stat.S_ISDIR(st.st_mode):
+                            try:
+                                sub_fd = os.open(
+                                    entry.name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=cur_fd
+                                )
+                                stack.append((sub_fd, conv_rel, sub_rel))
+                            except OSError:
+                                continue
+                        elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                            results.append((conv_rel, sub_rel))
+                finally:
+                    os.close(cur_fd)
+        finally:
+            for rem_fd, _, _ in stack:
+                os.close(rem_fd)
+        return results
+
+    def grep(
+        self,
+        conversation_id: UUID,
+        pattern: str,
+        *,
+        base_path: str = ".",
+        file_glob: str | None = None,
+        fixed_string: bool = True,
+        case_sensitive: bool = True,
+        context_lines: int = 0,
+        max_matches: int = 50,
+    ) -> dict[str, Any]:
+        """Search UTF-8 text files using literal or timeout-guarded regex matching."""
+        if not isinstance(pattern, str) or not pattern:
+            raise WorkspaceStoreError("invalid_pattern", "pattern must be non-empty")
+        if context_lines < 0 or max_matches < 1:
+            raise ValueError("context_lines must be >= 0 and max_matches >= 1")
+
+        conv_id = _validate_conversation_id(conversation_id)
+        base_parts = _parse_rel_path(base_path, allow_root=True)
+        rel_base = "." if not base_parts else "/".join(base_parts)
+
+        glob_re: re.Pattern[str] | None = None
+        glob_has_slash = False
+        if file_glob is not None:
+            glob_re = _compile_glob(file_glob)
+            glob_has_slash = "/" in file_glob
+
+        regex_flags = 0 if case_sensitive else re.IGNORECASE
+        if not fixed_string:
+            try:
+                re.compile(pattern, regex_flags)
+            except re.error as exc:
+                raise WorkspaceStoreError("invalid_pattern", f"invalid regex: {exc}") from exc
+
+        deadline = time.monotonic() + self.grep_timeout_seconds
+        matches: list[dict[str, Any]] = []
+        files_scanned = 0
+        bytes_scanned = 0
+        truncated = False
+        needle = pattern if case_sensitive else pattern.lower()
+
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                try:
+                    conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
+                except WorkspaceStoreError as exc:
+                    if exc.code == "path_not_found" and not base_parts:
+                        return {
+                            "base_path": ".",
+                            "pattern": pattern,
+                            "matches": [],
+                            "files_scanned": 0,
+                            "bytes_scanned": 0,
+                            "truncated": False,
+                        }
+                    raise
+                try:
+                    candidates = self._collect_grep_texts(
+                        conv_fd,
+                        base_parts=base_parts,
+                        glob_re=glob_re,
+                        glob_has_slash=glob_has_slash,
+                        deadline=deadline,
+                    )
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+
+        texts, files_scanned, bytes_scanned, cap_truncated = candidates
+        if cap_truncated:
+            truncated = True
+
+        if fixed_string:
+            for rel_path, text in texts:
+                if time.monotonic() >= deadline:
+                    raise WorkspaceStoreError("search_timeout", "grep search timed out")
+                lines = text.splitlines()
+                for idx, line_text in enumerate(lines):
+                    if idx % 512 == 0 and time.monotonic() >= deadline:
+                        raise WorkspaceStoreError("search_timeout", "grep search timed out")
+                    haystack = line_text if case_sensitive else line_text.lower()
+                    if needle in haystack:
+                        entry: dict[str, Any] = {
+                            "path": rel_path,
+                            "line": idx + 1,
+                            "text": line_text,
+                        }
+                        if context_lines > 0:
+                            start_ctx = max(0, idx - context_lines)
+                            end_ctx = min(len(lines), idx + context_lines + 1)
+                            entry["before"] = lines[start_ctx:idx]
+                            entry["after"] = lines[idx + 1 : end_ctx]
+                        matches.append(entry)
+                        if len(matches) >= max_matches:
+                            truncated = True
+                            break
+                if len(matches) >= max_matches:
+                    break
+        else:
+            matches, regex_truncated = self._run_regex_grep_batches(
+                texts,
+                pattern=pattern,
+                flags=regex_flags,
+                context_lines=context_lines,
+                max_matches=max_matches,
+                deadline=deadline,
+            )
+            if regex_truncated:
+                truncated = True
+
+        return {
+            "base_path": rel_base,
+            "pattern": pattern,
+            "matches": matches,
+            "files_scanned": files_scanned,
+            "bytes_scanned": bytes_scanned,
+            "truncated": truncated,
+        }
+
+    def _collect_grep_texts(
+        self,
+        conv_fd: int,
+        *,
+        base_parts: tuple[str, ...],
+        glob_re: re.Pattern[str] | None,
+        glob_has_slash: bool,
+        deadline: float,
+    ) -> tuple[list[tuple[str, str]], int, int, bool]:
+        if not base_parts:
+            candidates = self._walk_regular_files(conv_fd, base_prefix="")
+        else:
+            parent_fd = self._open_dir_rel(conv_fd, base_parts[:-1], create=False)
+            try:
+                leaf = base_parts[-1]
+                st = os.lstat(leaf, dir_fd=parent_fd)
+                if stat.S_ISLNK(st.st_mode):
+                    raise WorkspaceStoreError("symlink_not_allowed", f"symlink not allowed: {leaf}")
+                if stat.S_ISDIR(st.st_mode):
+                    base_fd = os.open(leaf, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=parent_fd)
+                    try:
+                        candidates = self._walk_regular_files(
+                            base_fd, base_prefix="/".join(base_parts)
+                        )
+                    finally:
+                        os.close(base_fd)
+                elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                    candidates = [("/".join(base_parts), leaf)]
+                else:
+                    raise WorkspaceStoreError("not_regular_file", f"not a regular file: {leaf}")
+            except OSError as exc:
+                raise _map_open_error(exc, f"failed to open {base_parts[-1]}") from exc
+            finally:
+                os.close(parent_fd)
+
+        candidates.sort(key=lambda pair: pair[0])
+        texts: list[tuple[str, str]] = []
+        files_scanned = 0
+        bytes_scanned = 0
+        cap_truncated = False
+
+        for conv_rel, sub_rel in candidates:
+            if time.monotonic() >= deadline:
+                raise WorkspaceStoreError("search_timeout", "grep search timed out")
+            if glob_re is not None:
+                target = sub_rel if glob_has_slash else sub_rel.rsplit("/", 1)[-1]
+                if not glob_re.match(target):
+                    continue
+            if files_scanned >= self.grep_max_files or bytes_scanned >= self.grep_max_bytes:
+                cap_truncated = True
+                break
+
+            parts = tuple(conv_rel.split("/"))
+            parent_fd = self._open_dir_rel(conv_fd, parts[:-1], create=False)
+            try:
+                try:
+                    file_fd, st = self._open_regular_file(parent_fd, parts[-1])
+                except WorkspaceStoreError:
+                    continue
+                try:
+                    if st.st_size > self.max_file_bytes:
+                        continue
+                    if bytes_scanned + st.st_size > self.grep_max_bytes and files_scanned > 0:
+                        cap_truncated = True
+                        break
+                    raw = self._read_fd_bounded(file_fd, st)
+                finally:
+                    os.close(file_fd)
+            finally:
+                os.close(parent_fd)
+
+            if b"\x00" in raw:
+                continue
+            try:
+                text = raw.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                continue
+
+            files_scanned += 1
+            bytes_scanned += len(raw)
+            texts.append((conv_rel, text))
+
+        return texts, files_scanned, bytes_scanned, cap_truncated
+
+    def _run_regex_grep_batches(
+        self,
+        texts: list[tuple[str, str]],
+        *,
+        pattern: str,
+        flags: int,
+        context_lines: int,
+        max_matches: int,
+        deadline: float,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        if not texts:
+            return [], False
+
+        all_matches: list[dict[str, Any]] = []
+        truncated = False
+        idx = 0
+        n = len(texts)
+
+        while idx < n and len(all_matches) < max_matches:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WorkspaceStoreError("search_timeout", "regex search timed out")
+
+            batch: list[tuple[str, str]] = []
+            batch_bytes = 0
+            while idx < n and len(batch) < _REGEX_BATCH_MAX_FILES:
+                item_bytes = len(texts[idx][1].encode("utf-8"))
+                if batch and batch_bytes + item_bytes > _REGEX_BATCH_MAX_BYTES:
+                    break
+                batch.append(texts[idx])
+                batch_bytes += item_bytes
+                idx += 1
+
+            payload = json.dumps(
+                {
+                    "pattern": pattern,
+                    "flags": flags,
+                    "context_lines": context_lines,
+                    "max_matches": max_matches - len(all_matches),
+                    "files": batch,
+                }
+            )
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-S", "-c", _REGEX_WORKER_SCRIPT],
+                    input=payload,
+                    text=True,
+                    capture_output=True,
+                    timeout=remaining,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise WorkspaceStoreError(
+                    "search_timeout", "regex search exceeded timeout"
+                ) from exc
+
+            if proc.returncode != 0:
+                raise WorkspaceStoreError(
+                    "workspace_io_error",
+                    f"regex worker failed: {proc.stderr.strip() or proc.returncode}",
+                )
+            result = json.loads(proc.stdout)
+            all_matches.extend(result["matches"])
+            if result.get("truncated"):
+                truncated = True
+                break
+
+        return all_matches, truncated
+
+    def delete(
+        self, conversation_id: UUID, path: str, *, recursive: bool = False
+    ) -> dict[str, Any]:
+        """Delete a file or directory (refuses deleting workspace root `.`)."""
+        conv_id = _validate_conversation_id(conversation_id)
+        parts = _parse_rel_path(path, allow_root=True)
+        if not parts:
+            raise WorkspaceStoreError("invalid_path", "refusing to delete workspace root '.'")
+
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
+                try:
+                    parent_fd = self._open_dir_rel(conv_fd, parts[:-1], create=False)
+                    try:
+                        leaf = parts[-1]
+                        try:
+                            st = os.lstat(leaf, dir_fd=parent_fd)
+                        except OSError as exc:
+                            raise _map_open_error(exc, f"path not found: {leaf}") from exc
+
+                        if stat.S_ISLNK(st.st_mode):
+                            raise WorkspaceStoreError(
+                                "symlink_not_allowed", f"symlink not allowed: {leaf}"
+                            )
+                        if stat.S_ISDIR(st.st_mode):
+                            if not recursive:
+                                try:
+                                    os.rmdir(leaf, dir_fd=parent_fd)
+                                except OSError as exc:
+                                    raise _map_open_error(
+                                        exc, f"failed to remove directory {leaf}"
+                                    ) from exc
+                            else:
+                                dir_fd = os.open(
+                                    leaf, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=parent_fd
+                                )
+                                try:
+                                    self._rmtree_fd_children(dir_fd)
+                                finally:
+                                    os.close(dir_fd)
+                                os.rmdir(leaf, dir_fd=parent_fd)
+                        elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                            os.unlink(leaf, dir_fd=parent_fd)
+                        else:
+                            raise WorkspaceStoreError(
+                                "not_regular_file", f"cannot delete non-regular entry: {leaf}"
+                            )
+                    except OSError as exc:
+                        raise _map_open_error(exc, f"failed to delete {parts[-1]}") from exc
+                    finally:
+                        os.close(parent_fd)
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+
+        return {"path": "/".join(parts), "deleted": True}
+
+    def move(
+        self,
+        conversation_id: UUID,
+        src_path: str,
+        dst_path: str,
+        *,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Move or rename a file or directory safely within the conversation workspace."""
+        conv_id = _validate_conversation_id(conversation_id)
+        src_parts = _parse_rel_path(src_path, allow_root=False)
+        dst_parts = _parse_rel_path(dst_path, allow_root=False)
+
+        if len(dst_parts) > len(src_parts) and dst_parts[: len(src_parts)] == src_parts:
+            raise WorkspaceStoreError(
+                "invalid_path", "cannot move directory into its own subdirectory"
+            )
+
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
+                try:
+                    src_parent_fd = self._open_dir_rel(conv_fd, src_parts[:-1], create=False)
+                    try:
+                        src_leaf = src_parts[-1]
+                        try:
+                            src_st = os.lstat(src_leaf, dir_fd=src_parent_fd)
+                        except OSError as exc:
+                            raise _map_open_error(exc, f"source not found: {src_leaf}") from exc
+
+                        if stat.S_ISLNK(src_st.st_mode):
+                            raise WorkspaceStoreError(
+                                "symlink_not_allowed", f"symlink not allowed: {src_leaf}"
+                            )
+                        if not stat.S_ISDIR(src_st.st_mode) and (
+                            not stat.S_ISREG(src_st.st_mode) or src_st.st_nlink != 1
+                        ):
+                            raise WorkspaceStoreError(
+                                "not_regular_file", f"unsupported entry type: {src_leaf}"
+                            )
+
+                        if src_parts == dst_parts:
+                            return {
+                                "src_path": "/".join(src_parts),
+                                "dst_path": "/".join(dst_parts),
+                                "moved": False,
+                            }
+
+                        dst_parent_fd = self._open_dir_rel(
+                            conv_fd, dst_parts[:-1], create=False
+                        )
+                        try:
+                            dst_leaf = dst_parts[-1]
+                            try:
+                                dst_st = os.lstat(dst_leaf, dir_fd=dst_parent_fd)
+                            except FileNotFoundError:
+                                dst_st = None
+                            if dst_st is not None:
+                                if stat.S_ISLNK(dst_st.st_mode):
+                                    raise WorkspaceStoreError(
+                                        "symlink_not_allowed",
+                                        f"destination is a symlink: {dst_leaf}",
+                                    )
+                                if not overwrite:
+                                    raise WorkspaceStoreError(
+                                        "already_exists",
+                                        f"destination already exists: {'/'.join(dst_parts)}",
+                                    )
+                                if stat.S_ISDIR(dst_st.st_mode) and not stat.S_ISDIR(src_st.st_mode):
+                                    raise WorkspaceStoreError(
+                                        "is_a_directory",
+                                        f"cannot overwrite directory with file: {dst_leaf}",
+                                    )
+                                if not stat.S_ISDIR(dst_st.st_mode) and stat.S_ISDIR(src_st.st_mode):
+                                    raise WorkspaceStoreError(
+                                        "not_a_directory",
+                                        f"cannot overwrite file with directory: {dst_leaf}",
+                                    )
+
+                            try:
+                                os.rename(
+                                    src_leaf,
+                                    dst_leaf,
+                                    src_dir_fd=src_parent_fd,
+                                    dst_dir_fd=dst_parent_fd,
+                                )
+                            except OSError as exc:
+                                raise _map_open_error(
+                                    exc, f"failed to move {src_path} to {dst_path}"
+                                ) from exc
+                        finally:
+                            os.close(dst_parent_fd)
+                    finally:
+                        os.close(src_parent_fd)
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+
+        return {
+            "src_path": "/".join(src_parts),
+            "dst_path": "/".join(dst_parts),
+            "moved": True,
+        }
+
+    def purge_conversation_dir(self, conversation_id: UUID) -> bool:
+        """Safely remove `<root>/<conversation_id>` via dir_fd + O_NOFOLLOW."""
+        conv_id = _validate_conversation_id(conversation_id)
+        conv_name = str(conv_id)
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                try:
+                    st = os.lstat(conv_name, dir_fd=root_fd)
+                except FileNotFoundError:
+                    return False
+                except OSError as exc:
+                    raise _map_open_error(exc, f"failed to stat {conv_name}") from exc
+
+                if stat.S_ISLNK(st.st_mode):
+                    raise WorkspaceStoreError(
+                        "symlink_not_allowed", "conversation dir must not be a symlink"
+                    )
+                if not stat.S_ISDIR(st.st_mode):
+                    raise WorkspaceStoreError(
+                        "not_a_directory", "conversation root is not a directory"
+                    )
+
+                conv_fd = os.open(
+                    conv_name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=root_fd
+                )
+                try:
+                    self._rmtree_fd_children(conv_fd)
+                finally:
+                    os.close(conv_fd)
+                os.rmdir(conv_name, dir_fd=root_fd)
+                return True
+            except OSError as exc:
+                raise _map_open_error(exc, f"failed to purge {conv_name}") from exc
+            finally:
+                os.close(root_fd)

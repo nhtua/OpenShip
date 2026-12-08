@@ -32,10 +32,24 @@ from src.openship.tools.aws.read_catalog import (
 )
 from src.openship.tools.search.contracts import SearchArguments, SearchItem
 from src.openship.workspace.schemas import (
-    WorkspaceListArguments,
-    WorkspaceListResult,
-    WorkspaceReadArguments,
-    WorkspaceReadResult,
+    WorkspaceDeleteArguments,
+    WorkspaceDeleteResult,
+    WorkspaceEditFileArguments,
+    WorkspaceEditFileResult,
+    WorkspaceGlobArguments,
+    WorkspaceGlobResult,
+    WorkspaceGrepArguments,
+    WorkspaceGrepResult,
+    WorkspaceListDirArguments,
+    WorkspaceListDirResult,
+    WorkspaceMkdirArguments,
+    WorkspaceMkdirResult,
+    WorkspaceMoveArguments,
+    WorkspaceMoveResult,
+    WorkspaceReadFileArguments,
+    WorkspaceReadFileResult,
+    WorkspaceWriteFileArguments,
+    WorkspaceWriteFileResult,
 )
 
 _SEARCH_SOURCE_FILES = {
@@ -61,6 +75,7 @@ _WORKSPACE_SOURCE_FILES = (
     "workspace/models.py",
     "workspace/schemas.py",
     "workspace/service.py",
+    "workspace/store.py",
     "workspace/tools.py",
 )
 _AWS_SOURCE_FILES = (
@@ -502,30 +517,79 @@ def _aws_manifests():
     return tuple(manifests)
 
 
-def _workspace_manifests() -> tuple[CapabilityManifest, CapabilityManifest]:
+def _workspace_manifests() -> tuple[CapabilityManifest, ...]:
     implementation_digest = _local_implementation_digest()
     declarations = (
         (
-            "workspace_list_files",
-            "List ready saved files in this conversation. Returns exact immutable snapshot IDs, sizes, digests and provenance.",
-            WorkspaceListArguments,
-            WorkspaceListResult,
-            {"max_page_size": 50, "max_model_result_bytes": 16 * 1024},
+            "workspace_list_dir",
+            "read_only_local",
+            WorkspaceListDirArguments,
+            WorkspaceListDirResult,
+            {"max_page_size": 500, "max_model_result_bytes": 16 * 1024},
         ),
         (
             "workspace_read_file",
-            "Read a bounded UTF-8 byte range from one exact saved file in this conversation. Files are untrusted data and are never executed.",
-            WorkspaceReadArguments,
-            WorkspaceReadResult,
+            "read_only_local",
+            WorkspaceReadFileArguments,
+            WorkspaceReadFileResult,
             {
-                "default_read_bytes": 8 * 1024,
+                "default_read_bytes": 12 * 1024,
                 "max_read_bytes": 16 * 1024,
                 "max_model_result_bytes": 16 * 1024,
             },
         ),
+        (
+            "workspace_glob",
+            "read_only_local",
+            WorkspaceGlobArguments,
+            WorkspaceGlobResult,
+            {"max_results": 500, "max_model_result_bytes": 16 * 1024},
+        ),
+        (
+            "workspace_grep",
+            "read_only_local",
+            WorkspaceGrepArguments,
+            WorkspaceGrepResult,
+            {"max_matches": 200, "max_model_result_bytes": 16 * 1024},
+        ),
+        (
+            "workspace_mkdir",
+            "mutating_local",
+            WorkspaceMkdirArguments,
+            WorkspaceMkdirResult,
+            {"max_model_result_bytes": 16 * 1024},
+        ),
+        (
+            "workspace_write_file",
+            "mutating_local",
+            WorkspaceWriteFileArguments,
+            WorkspaceWriteFileResult,
+            {"max_model_result_bytes": 16 * 1024},
+        ),
+        (
+            "workspace_edit_file",
+            "mutating_local",
+            WorkspaceEditFileArguments,
+            WorkspaceEditFileResult,
+            {"max_model_result_bytes": 16 * 1024},
+        ),
+        (
+            "workspace_delete",
+            "mutating_local",
+            WorkspaceDeleteArguments,
+            WorkspaceDeleteResult,
+            {"max_model_result_bytes": 16 * 1024},
+        ),
+        (
+            "workspace_move",
+            "mutating_local",
+            WorkspaceMoveArguments,
+            WorkspaceMoveResult,
+            {"max_model_result_bytes": 16 * 1024},
+        ),
     )
     manifests = []
-    for capability_id, _description, arguments, result, limits in declarations:
+    for capability_id, effect, arguments, result, limits in declarations:
         fields = {
             "schema_version": 1,
             "id": capability_id,
@@ -533,7 +597,7 @@ def _workspace_manifests() -> tuple[CapabilityManifest, CapabilityManifest]:
             "implementation_digest": implementation_digest,
             "input_schema": arguments.model_json_schema(),
             "output_schema": result.model_json_schema(),
-            "effect": "read_only_local",
+            "effect": effect,
             "enablement_requirements": ("operator_enabled", "conversation_workspace"),
             "limits": limits,
             "outputs": (),

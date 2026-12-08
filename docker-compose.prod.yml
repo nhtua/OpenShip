@@ -21,6 +21,8 @@ x-runtime-environment: &runtime-environment
   ARTIFACT_CONVERSATION_QUOTA_COUNT: ${ARTIFACT_CONVERSATION_QUOTA_COUNT:-100}
   ARTIFACT_PROJECT_QUOTA_BYTES: ${ARTIFACT_PROJECT_QUOTA_BYTES:-1073741824}
   ARTIFACT_PROJECT_QUOTA_COUNT: ${ARTIFACT_PROJECT_QUOTA_COUNT:-1000}
+  WORKSPACE_ROOT: ${WORKSPACE_ROOT:-/var/lib/openship/workspaces}
+  WORKSPACE_HOST_ROOT: ${WORKSPACE_HOST_ROOT:-}
   TOOL_ENABLED_IDS: ${TOOL_ENABLED_IDS:-}
   MODEL_PROFILES_JSON: ${MODEL_PROFILES_JSON:-}
   MODEL_DEFAULT_PROFILE_ID: ${MODEL_DEFAULT_PROFILE_ID:-}
@@ -133,6 +135,7 @@ services:
           create_host_path: false
       - ./.openship/messaging/prod/api.json:/run/nats-auth/api.json:ro
       - ./.openship/messaging/prod/ca.crt:/run/nats-tls/ca.crt:ro
+      - "${OPENSHIP_WORKSPACE_HOST_ROOT:-./.openship/workspaces}:/var/lib/openship/workspaces:ro"
     depends_on:
       postgres:
         condition: service_healthy
@@ -179,6 +182,7 @@ services:
           create_host_path: false
       - ./.openship/messaging/prod/worker.json:/run/nats-auth/worker.json:ro
       - ./.openship/messaging/prod/ca.crt:/run/nats-tls/ca.crt:ro
+      - "${OPENSHIP_WORKSPACE_HOST_ROOT:-./.openship/workspaces}:/var/lib/openship/workspaces:rw"
     depends_on:
       postgres:
         condition: service_healthy

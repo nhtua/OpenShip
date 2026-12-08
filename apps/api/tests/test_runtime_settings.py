@@ -2,6 +2,7 @@
 
 import json
 import uuid
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -234,8 +235,48 @@ async def test_large_context_reaches_provider_and_byte_guard_still_applies(monke
         {"workflow_run_timeout_seconds": 3601},
         {"model_context_tokens": 0},
         {"model_max_context_bytes": 0},
+        {"workspace_max_bytes": 0},
+        {"workspace_max_files": 0},
+        {"workspace_max_file_bytes": 0},
+        {"workspace_grep_max_files": 0},
+        {"workspace_grep_max_bytes": 0},
+        {"workspace_grep_timeout_seconds": 0.0},
+        {"workspace_grep_timeout_seconds": 30.1},
     ],
 )
 def test_invalid_installation_budgets_fail_at_startup(invalid):
     with pytest.raises(ValidationError):
         _settings(**invalid)
+
+
+def test_workspace_settings_defaults():
+    installed = Settings(_env_file=None)
+    assert installed.workspace_root == Path("var/workspaces")
+    assert installed.workspace_host_root == ""
+    assert installed.workspace_max_bytes == 256 * 1024 * 1024
+    assert installed.workspace_max_files == 10_000
+    assert installed.workspace_max_file_bytes == 16 * 1024 * 1024
+    assert installed.workspace_grep_max_files == 2_000
+    assert installed.workspace_grep_max_bytes == 16 * 1024 * 1024
+    assert installed.workspace_grep_timeout_seconds == 2.0
+
+
+def test_workspace_settings_accept_environment_overrides(monkeypatch):
+    monkeypatch.setenv("WORKSPACE_ROOT", "/var/lib/openship/workspaces")
+    monkeypatch.setenv("WORKSPACE_HOST_ROOT", "/srv/openship/workspaces")
+    monkeypatch.setenv("WORKSPACE_MAX_BYTES", "1048576")
+    monkeypatch.setenv("WORKSPACE_MAX_FILES", "250")
+    monkeypatch.setenv("WORKSPACE_MAX_FILE_BYTES", "65536")
+    monkeypatch.setenv("WORKSPACE_GREP_MAX_FILES", "100")
+    monkeypatch.setenv("WORKSPACE_GREP_MAX_BYTES", "32768")
+    monkeypatch.setenv("WORKSPACE_GREP_TIMEOUT_SECONDS", "5.5")
+
+    installed = Settings(_env_file=None)
+    assert installed.workspace_root == Path("/var/lib/openship/workspaces")
+    assert installed.workspace_host_root == "/srv/openship/workspaces"
+    assert installed.workspace_max_bytes == 1048576
+    assert installed.workspace_max_files == 250
+    assert installed.workspace_max_file_bytes == 65536
+    assert installed.workspace_grep_max_files == 100
+    assert installed.workspace_grep_max_bytes == 32768
+    assert installed.workspace_grep_timeout_seconds == 5.5

@@ -1,29 +1,46 @@
-"""Bounded, read-only tools over verified snapshots in one conversation."""
+"""Bounded filesystem tools over a conversation's POSIX workspace."""
 
 from __future__ import annotations
 
-import base64
-import uuid
-from datetime import datetime
-from typing import ClassVar
+from collections.abc import Callable
+from typing import ClassVar, TypeVar
 
-from sqlalchemy import func, or_
+from pydantic import BaseModel
 
-from src.openship.artifacts.filesystem import ArtifactStorageError
-from src.openship.artifacts.models import Artifact
-from src.openship.artifacts.service import mark_artifact_unavailable
 from src.openship.auth.models import User
 from src.openship.capabilities.contracts import canonical_json
 from src.openship.chat.models import Conversation
 
+from .lifecycle import ArchiveStateError, assert_active_conversation
+from .models import Project
 from .schemas import (
-    WorkspaceFileSummary,
-    WorkspaceListArguments,
-    WorkspaceListResult,
-    WorkspaceReadArguments,
-    WorkspaceReadResult,
+    WorkspaceDeleteArguments,
+    WorkspaceDeleteResult,
+    WorkspaceDirEntry,
+    WorkspaceEditFileArguments,
+    WorkspaceEditFileResult,
+    WorkspaceGlobArguments,
+    WorkspaceGlobResult,
+    WorkspaceGrepArguments,
+    WorkspaceGrepMatch,
+    WorkspaceGrepResult,
+    WorkspaceListDirArguments,
+    WorkspaceListDirResult,
+    WorkspaceMkdirArguments,
+    WorkspaceMkdirResult,
+    WorkspaceMoveArguments,
+    WorkspaceMoveResult,
+    WorkspaceReadFileArguments,
+    WorkspaceReadFileResult,
+    WorkspaceWriteFileArguments,
+    WorkspaceWriteFileResult,
 )
-from .service import ensure_workspace
+from .store import ConversationWorkspaceStore, WorkspaceStoreError
+
+_MAX_RESULT_BYTES = 16 * 1024
+
+_ArgsT = TypeVar("_ArgsT", bound=BaseModel)
+_ResT = TypeVar("_ResT", bound=BaseModel)
 
 
 class WorkspaceToolError(Exception):
@@ -31,12 +48,29 @@ class WorkspaceToolError(Exception):
 
     _MESSAGES: ClassVar[dict[str, str]] = {
         "workspace_unavailable": "The conversation workspace is unavailable.",
-        "artifact_not_found": "The requested file is not available in this conversation.",
-        "invalid_cursor": "The workspace file cursor is invalid.",
-        "invalid_offset": "The requested byte offset is invalid.",
-        "invalid_utf8_boundary": "The requested byte offset is not on a UTF-8 boundary.",
-        "artifact_unavailable": "The saved file could not be verified in storage.",
-        "cancelled": "The workspace read was cancelled.",
+        "invalid_conversation_id": "The conversation identifier is invalid.",
+        "invalid_path": "The requested workspace path is invalid.",
+        "symlink_not_allowed": "Symbolic links are not allowed in the workspace.",
+        "not_regular_file": "The requested path is not a regular file.",
+        "path_not_found": "The requested workspace path was not found.",
+        "already_exists": "The target workspace path already exists.",
+        "not_a_directory": "The target workspace path is not a directory.",
+        "is_a_directory": "The target workspace path is a directory.",
+        "directory_not_empty": "The directory is not empty.",
+        "binary_file": "Binary files are not supported by this text operation.",
+        "quota_exceeded": "The conversation workspace storage quota was exceeded.",
+        "file_too_large": "The file exceeds the maximum allowed workspace file size.",
+        "edit_conflict": "The file changed on disk and did not match expected_sha256.",
+        "edit_not_found": "The requested edit target was not found in the file.",
+        "edit_ambiguous": "The requested edit target matched multiple locations or was empty.",
+        "invalid_pattern": "The search or glob pattern is invalid.",
+        "search_timeout": "The workspace search timed out.",
+        "workspace_io_error": "The workspace operation failed due to an I/O error.",
+        "project_archived": "Restore this project before modifying its workspace.",
+        "conversation_archived": "Restore this conversation before modifying its workspace.",
+        "invalid_arguments": "The workspace tool arguments are invalid.",
+        "invalid_cursor": "The workspace pagination cursor is invalid.",
+        "cancelled": "The workspace operation was cancelled.",
         "execution_interrupted": "The workspace operation was interrupted.",
     }
 
@@ -48,24 +82,9 @@ class WorkspaceToolError(Exception):
         super().__init__(self.safe_message)
 
 
-def _cursor_encode(created_at: datetime, artifact_id: uuid.UUID) -> str:
-    value = f"{created_at.isoformat()}|{artifact_id}".encode()
-    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
-
-
-def _cursor_decode(value: str) -> tuple[datetime, uuid.UUID]:
-    try:
-        padded = value + "=" * (-len(value) % 4)
-        raw = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
-        timestamp, artifact_id = raw.decode("utf-8").rsplit("|", 1)
-        parsed_time = datetime.fromisoformat(timestamp)
-        parsed_id = uuid.UUID(artifact_id)
-        return parsed_time, parsed_id
-    except (ValueError, UnicodeDecodeError, base64.binascii.Error) as exc:
-        raise WorkspaceToolError("invalid_cursor") from exc
-
-
-def _runtime(db_factory, context, store):
+def _runtime(context) -> tuple[Callable, ConversationWorkspaceStore]:
+    db_factory = getattr(context, "session_factory", None)
+    store = getattr(context, "workspace_store", None)
     if (
         db_factory is None
         or store is None
@@ -75,11 +94,12 @@ def _runtime(db_factory, context, store):
     return db_factory, store
 
 
-def _authorize_conversation(db, context):
+def _authorize_conversation(db, context, *, mutating: bool) -> Conversation:
     authorization = context.authorization
-    conversation = (
-        db.query(Conversation)
+    row = (
+        db.query(Conversation, Project)
         .join(User, User.id == Conversation.user_id)
+        .join(Project, Project.id == Conversation.project_id)
         .filter(
             Conversation.id == authorization.conversation_id,
             Conversation.project_id == authorization.project_id,
@@ -87,196 +107,389 @@ def _authorize_conversation(db, context):
         )
         .first()
     )
-    if conversation is None:
+    if row is None:
         raise WorkspaceToolError("workspace_unavailable")
+    conversation, project = row
+    if mutating:
+        try:
+            assert_active_conversation(conversation, project)
+        except ArchiveStateError as exc:
+            raise WorkspaceToolError(exc.code) from exc
     return conversation
 
 
-async def list_workspace_files(
-    arguments: WorkspaceListArguments | dict,
+def _fits_limit(result: BaseModel) -> bool:
+    return len(canonical_json(result.model_dump(mode="json"))) <= _MAX_RESULT_BYTES
+
+
+def _run_workspace_op(
+    arguments: _ArgsT | dict,
+    arg_model: type[_ArgsT],
     context,
     control,
-) -> WorkspaceListResult:
-    """List ready, immutable snapshots in the caller's pinned conversation."""
+    *,
+    mutating: bool,
+    fn: Callable[[ConversationWorkspaceStore, Conversation, _ArgsT], _ResT],
+) -> _ResT:
     try:
         normalized = (
             arguments
-            if isinstance(arguments, WorkspaceListArguments)
-            else WorkspaceListArguments.model_validate(arguments)
+            if isinstance(arguments, arg_model)
+            else arg_model.model_validate(arguments)
         )
     except ValueError as exc:
-        raise WorkspaceToolError("invalid_cursor") from exc
-    db_factory, store = _runtime(context.session_factory, context, context.artifact_store)
+        raise WorkspaceToolError("invalid_arguments") from exc
+
+    db_factory, store = _runtime(context)
     control.raise_if_stopped()
     with db_factory() as db:
-        conversation = _authorize_conversation(db, context)
-        summary = ensure_workspace(
-            db,
-            context.authorization.principal_id,
-            conversation.id,
-            store,
-        )
-        db.commit()
-        if summary.status != "available":
-            raise WorkspaceToolError("workspace_unavailable")
+        conversation = _authorize_conversation(db, context, mutating=mutating)
+        try:
+            result = fn(store, conversation, normalized)
+        except WorkspaceStoreError as exc:
+            raise WorkspaceToolError(exc.code) from exc
+        except ValueError as exc:
+            raise WorkspaceToolError("invalid_arguments") from exc
+    control.raise_if_stopped()
+    return result
 
-        query = db.query(Artifact).filter(
-            Artifact.conversation_id == conversation.id,
-            Artifact.project_id == conversation.project_id,
-            Artifact.status == "ready",
-            Artifact.mutability == "immutable",
+
+async def workspace_list_dir(
+    arguments: WorkspaceListDirArguments | dict,
+    context,
+    control,
+) -> WorkspaceListDirResult:
+    """List directory entries in the conversation workspace up to a bounded depth."""
+
+    def _exec(
+        store: ConversationWorkspaceStore,
+        conversation: Conversation,
+        args: WorkspaceListDirArguments,
+    ) -> WorkspaceListDirResult:
+        raw = store.list_dir(
+            conversation.id,
+            args.path,
+            depth=args.depth,
+            limit=args.limit,
+            cursor=args.cursor,
         )
-        if normalized.cursor:
-            created_at, artifact_id = _cursor_decode(normalized.cursor)
-            if db.get_bind().dialect.name == "sqlite":
-                artifact_time = func.strftime("%Y-%m-%d %H:%M:%f", Artifact.created_at)
-                cursor_time = func.strftime("%Y-%m-%d %H:%M:%f", created_at)
-            else:
-                artifact_time = Artifact.created_at
-                cursor_time = created_at
-            query = query.filter(
-                or_(
-                    artifact_time < cursor_time,
-                    (artifact_time == cursor_time) & (Artifact.id < artifact_id),
-                )
-            )
-        rows = query.order_by(Artifact.created_at.desc(), Artifact.id.desc()).limit(
-            normalized.limit + 1
-        ).all()
-        page = rows[: normalized.limit]
-        if not page:
-            control.raise_if_stopped()
-            return WorkspaceListResult(
-                workspace_id=summary.id,
-                items=(),
-                next_cursor=None,
-            )
-        for count in range(len(page), 0, -1):
-            selected = page[:count]
-            has_more = len(rows) > count
-            items = tuple(
-                WorkspaceFileSummary(
-                    id=item.id,
-                    version_id=item.id,
-                    name=item.display_name,
-                    media_type=item.media_type,
-                    size_bytes=item.size_bytes,
-                    sha256=item.sha256,
-                    source=item.source,
-                    created_at=item.created_at,
-                    originating_run_id=item.originating_run_id,
-                    originating_operation_id=item.originating_operation_id,
-                )
-                for item in selected
-            )
-            next_cursor = (
-                _cursor_encode(selected[-1].created_at, selected[-1].id)
-                if has_more
-                else None
-            )
-            result = WorkspaceListResult(
-                workspace_id=summary.id,
-                items=items,
+        entries = tuple(WorkspaceDirEntry.model_validate(item) for item in raw["entries"])
+        truncated = bool(raw["truncated"])
+        next_cursor = raw["next_cursor"]
+        while True:
+            result = WorkspaceListDirResult(
+                path=raw["path"],
+                entries=entries,
+                truncated=truncated,
                 next_cursor=next_cursor,
             )
-            if len(canonical_json(result.model_dump(mode="json"))) <= 16 * 1024:
-                control.raise_if_stopped()
+            if _fits_limit(result):
                 return result
-        raise WorkspaceToolError("workspace_unavailable")
+            if not entries:
+                raise WorkspaceToolError("workspace_unavailable")
+            entries = entries[:-1]
+            truncated = True
+            next_cursor = entries[-1].path if entries else None
+
+    return _run_workspace_op(
+        arguments, WorkspaceListDirArguments, context, control, mutating=False, fn=_exec
+    )
 
 
-async def read_workspace_file(
-    arguments: WorkspaceReadArguments | dict,
+async def workspace_read_file(
+    arguments: WorkspaceReadFileArguments | dict,
     context,
     control,
-) -> WorkspaceReadResult:
-    """Read a small exact byte range from one verified immutable snapshot."""
-    try:
-        normalized = (
-            arguments
-            if isinstance(arguments, WorkspaceReadArguments)
-            else WorkspaceReadArguments.model_validate(arguments)
-        )
-    except ValueError as exc:
-        raise WorkspaceToolError("artifact_not_found") from exc
-    db_factory, store = _runtime(context.session_factory, context, context.artifact_store)
-    control.raise_if_stopped()
-    with db_factory() as db:
-        conversation = _authorize_conversation(db, context)
-        workspace = ensure_workspace(
-            db,
-            context.authorization.principal_id,
+) -> WorkspaceReadFileResult:
+    """Read bounded numbered UTF-8 lines from a regular file in the workspace."""
+
+    def _exec(
+        store: ConversationWorkspaceStore,
+        conversation: Conversation,
+        args: WorkspaceReadFileArguments,
+    ) -> WorkspaceReadFileResult:
+        raw = store.read_file(
             conversation.id,
-            store,
+            args.path,
+            start_line=args.start_line,
+            max_lines=args.max_lines,
+            max_bytes=args.max_bytes,
         )
-        db.commit()
-        if workspace.status != "available":
-            raise WorkspaceToolError("workspace_unavailable")
-        artifact = (
-            db.query(Artifact)
-            .filter(
-                Artifact.id == normalized.artifact_id,
-                Artifact.conversation_id == conversation.id,
-                Artifact.project_id == conversation.project_id,
-                Artifact.status == "ready",
-                Artifact.mutability == "immutable",
-            )
-            .first()
-        )
-        if artifact is None:
-            raise WorkspaceToolError("artifact_not_found")
-        if artifact.media_type not in ("text/plain", "application/json"):
-            raise WorkspaceToolError("artifact_unavailable")
-        if normalized.offset > artifact.size_bytes:
-            raise WorkspaceToolError("invalid_offset")
-
-        try:
-            control.raise_if_stopped()
-            stream = store.open_verified(artifact)
-            try:
-                stream.seek(normalized.offset)
-                current = stream.read(1)
-                if current and current[0] & 0xC0 == 0x80:
-                    raise WorkspaceToolError("invalid_utf8_boundary")
-                stream.seek(normalized.offset)
-                raw = stream.read(normalized.max_bytes + 3)
-            finally:
-                stream.close()
-            chosen = None
-            for length in range(min(normalized.max_bytes, len(raw)), -1, -1):
-                try:
-                    chosen = raw[:length].decode("utf-8", "strict")
-                    break
-                except UnicodeDecodeError:
-                    continue
-            if chosen is None:
-                raise WorkspaceToolError("artifact_unavailable")
-        except WorkspaceToolError:
-            raise
-        except ArtifactStorageError as exc:
-            try:
-                mark_artifact_unavailable(db, artifact.id)
-                db.commit()
-            except Exception:  # noqa: BLE001 - failure stays a fixed unavailable result.
-                db.rollback()
-            raise WorkspaceToolError("artifact_unavailable") from exc
-
-        control.raise_if_stopped()
+        content: str = raw["content"]
+        end_line: int = raw["end_line"]
+        truncated: bool = bool(raw["truncated"])
+        lines = content.split("\n") if content else []
         while True:
-            next_offset = normalized.offset + len(chosen.encode("utf-8"))
-            result = WorkspaceReadResult(
-                workspace_id=workspace.id,
-                artifact_id=artifact.id,
-                version_id=artifact.id,
-                sha256=artifact.sha256,
-                media_type=artifact.media_type,
-                size_bytes=artifact.size_bytes,
-                offset=normalized.offset,
-                content=chosen,
-                next_offset=next_offset if next_offset < artifact.size_bytes else None,
+            result = WorkspaceReadFileResult(
+                path=raw["path"],
+                start_line=raw["start_line"],
+                end_line=end_line,
+                total_lines=raw["total_lines"],
+                truncated=truncated,
+                sha256=raw["sha256"],
+                content=content,
             )
-            if len(canonical_json(result.model_dump(mode="json"))) <= 16 * 1024:
+            if _fits_limit(result):
                 return result
-            if not chosen:
+            truncated = True
+            if len(lines) > 1:
+                lines.pop()
+                content = "\n".join(lines)
+                end_line = raw["start_line"] + len(lines) - 1
+            elif content:
+                step = max(1, len(content) // 4)
+                content = content[:-step]
+                lines = [content] if content else []
+                if not content:
+                    end_line = 0
+            else:
                 raise WorkspaceToolError("workspace_unavailable")
-            chosen = chosen[:-1]
+
+    return _run_workspace_op(
+        arguments, WorkspaceReadFileArguments, context, control, mutating=False, fn=_exec
+    )
+
+
+async def workspace_glob(
+    arguments: WorkspaceGlobArguments | dict,
+    context,
+    control,
+) -> WorkspaceGlobResult:
+    """Find regular workspace files matching a glob pattern."""
+
+    def _exec(
+        store: ConversationWorkspaceStore,
+        conversation: Conversation,
+        args: WorkspaceGlobArguments,
+    ) -> WorkspaceGlobResult:
+        raw = store.glob(
+            conversation.id,
+            args.pattern,
+            base_path=args.base_path,
+            max_results=args.max_results,
+        )
+        matches = tuple(raw["matches"])
+        truncated = bool(raw["truncated"])
+        while True:
+            result = WorkspaceGlobResult(
+                base_path=raw["base_path"],
+                pattern=raw["pattern"],
+                matches=matches,
+                truncated=truncated,
+            )
+            if _fits_limit(result):
+                return result
+            if not matches:
+                raise WorkspaceToolError("workspace_unavailable")
+            matches = matches[:-1]
+            truncated = True
+
+    return _run_workspace_op(
+        arguments, WorkspaceGlobArguments, context, control, mutating=False, fn=_exec
+    )
+
+
+async def workspace_grep(
+    arguments: WorkspaceGrepArguments | dict,
+    context,
+    control,
+) -> WorkspaceGrepResult:
+    """Search UTF-8 text files in the conversation workspace."""
+
+    def _exec(
+        store: ConversationWorkspaceStore,
+        conversation: Conversation,
+        args: WorkspaceGrepArguments,
+    ) -> WorkspaceGrepResult:
+        raw = store.grep(
+            conversation.id,
+            args.pattern,
+            base_path=args.base_path,
+            file_glob=args.file_glob,
+            fixed_string=args.fixed_string,
+            case_sensitive=args.case_sensitive,
+            context_lines=args.context_lines,
+            max_matches=args.max_matches,
+        )
+        matches = tuple(
+            WorkspaceGrepMatch(
+                path=item["path"],
+                line=item["line"],
+                text=item["text"],
+                before=tuple(item["before"]) if "before" in item else None,
+                after=tuple(item["after"]) if "after" in item else None,
+            )
+            for item in raw["matches"]
+        )
+        truncated = bool(raw["truncated"])
+        while True:
+            result = WorkspaceGrepResult(
+                base_path=raw["base_path"],
+                pattern=raw["pattern"],
+                matches=matches,
+                files_scanned=raw["files_scanned"],
+                bytes_scanned=raw["bytes_scanned"],
+                truncated=truncated,
+            )
+            if _fits_limit(result):
+                return result
+            truncated = True
+            if len(matches) > 1:
+                matches = matches[:-1]
+            elif len(matches) == 1:
+                only = matches[0]
+                if only.before is not None or only.after is not None:
+                    matches = (
+                        WorkspaceGrepMatch(path=only.path, line=only.line, text=only.text),
+                    )
+                elif only.text:
+                    step = max(1, len(only.text) // 4)
+                    matches = (
+                        WorkspaceGrepMatch(
+                            path=only.path, line=only.line, text=only.text[:-step]
+                        ),
+                    )
+                else:
+                    matches = ()
+            else:
+                raise WorkspaceToolError("workspace_unavailable")
+
+    return _run_workspace_op(
+        arguments, WorkspaceGrepArguments, context, control, mutating=False, fn=_exec
+    )
+
+
+async def workspace_mkdir(
+    arguments: WorkspaceMkdirArguments | dict,
+    context,
+    control,
+) -> WorkspaceMkdirResult:
+    """Create a directory inside the conversation workspace."""
+
+    def _exec(
+        store: ConversationWorkspaceStore,
+        conversation: Conversation,
+        args: WorkspaceMkdirArguments,
+    ) -> WorkspaceMkdirResult:
+        raw = store.mkdir(conversation.id, args.path, parents=args.parents)
+        return WorkspaceMkdirResult.model_validate(raw)
+
+    return _run_workspace_op(
+        arguments, WorkspaceMkdirArguments, context, control, mutating=True, fn=_exec
+    )
+
+
+async def workspace_write_file(
+    arguments: WorkspaceWriteFileArguments | dict,
+    context,
+    control,
+) -> WorkspaceWriteFileResult:
+    """Atomically write a UTF-8 text file inside the conversation workspace."""
+
+    def _exec(
+        store: ConversationWorkspaceStore,
+        conversation: Conversation,
+        args: WorkspaceWriteFileArguments,
+    ) -> WorkspaceWriteFileResult:
+        raw = store.write_file(
+            conversation.id,
+            args.path,
+            args.content,
+            create_parents=args.create_parents,
+            expected_sha256=args.expected_sha256,
+        )
+        return WorkspaceWriteFileResult.model_validate(raw)
+
+    return _run_workspace_op(
+        arguments, WorkspaceWriteFileArguments, context, control, mutating=True, fn=_exec
+    )
+
+
+async def workspace_edit_file(
+    arguments: WorkspaceEditFileArguments | dict,
+    context,
+    control,
+) -> WorkspaceEditFileResult:
+    """Apply a unique string replacement or inclusive line-range edit."""
+
+    def _exec(
+        store: ConversationWorkspaceStore,
+        conversation: Conversation,
+        args: WorkspaceEditFileArguments,
+    ) -> WorkspaceEditFileResult:
+        raw = store.edit_file(
+            conversation.id,
+            args.path,
+            old_text=args.old_text,
+            new_text=args.new_text,
+            start_line=args.start_line,
+            end_line=args.end_line,
+            expected_sha256=args.expected_sha256,
+        )
+        diff: str = raw["diff"]
+        diff_truncated = bool(raw["diff_truncated"])
+        while True:
+            result = WorkspaceEditFileResult(
+                path=raw["path"],
+                sha256=raw["sha256"],
+                previous_sha256=raw["previous_sha256"],
+                diff=diff,
+                diff_truncated=diff_truncated,
+                bytes_written=raw["bytes_written"],
+            )
+            if _fits_limit(result):
+                return result
+            if not diff:
+                raise WorkspaceToolError("workspace_unavailable")
+            diff_truncated = True
+            step = max(1, len(diff) // 4)
+            diff = diff[:-step]
+
+    return _run_workspace_op(
+        arguments, WorkspaceEditFileArguments, context, control, mutating=True, fn=_exec
+    )
+
+
+async def workspace_delete(
+    arguments: WorkspaceDeleteArguments | dict,
+    context,
+    control,
+) -> WorkspaceDeleteResult:
+    """Delete a file or directory inside the conversation workspace."""
+
+    def _exec(
+        store: ConversationWorkspaceStore,
+        conversation: Conversation,
+        args: WorkspaceDeleteArguments,
+    ) -> WorkspaceDeleteResult:
+        raw = store.delete(conversation.id, args.path, recursive=args.recursive)
+        return WorkspaceDeleteResult.model_validate(raw)
+
+    return _run_workspace_op(
+        arguments, WorkspaceDeleteArguments, context, control, mutating=True, fn=_exec
+    )
+
+
+async def workspace_move(
+    arguments: WorkspaceMoveArguments | dict,
+    context,
+    control,
+) -> WorkspaceMoveResult:
+    """Move or rename a file or directory inside the conversation workspace."""
+
+    def _exec(
+        store: ConversationWorkspaceStore,
+        conversation: Conversation,
+        args: WorkspaceMoveArguments,
+    ) -> WorkspaceMoveResult:
+        raw = store.move(
+            conversation.id,
+            args.src_path,
+            args.dst_path,
+            overwrite=args.overwrite,
+        )
+        return WorkspaceMoveResult.model_validate(raw)
+
+    return _run_workspace_op(
+        arguments, WorkspaceMoveArguments, context, control, mutating=True, fn=_exec
+    )

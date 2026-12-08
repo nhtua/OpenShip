@@ -498,6 +498,26 @@ function handleDeleteFile(conversationId: string, artifactId: string) {
   void artifacts.deleteArtifact(conversationId, artifactId)
 }
 
+function handleNavigateTree(conversationId: string, path: string) {
+  void artifacts.loadTree(conversationId, path)
+}
+
+function handleLoadMoreTree(conversationId: string) {
+  void artifacts.loadMoreTree(conversationId)
+}
+
+function handleSelectTreeFile(conversationId: string, path: string) {
+  void artifacts.selectTreeFile(conversationId, path)
+}
+
+function handleReadMoreSlice(conversationId: string) {
+  void artifacts.readMoreSlice(conversationId)
+}
+
+function handleDownloadTreeFile(conversationId: string, path: string, name: string) {
+  void artifacts.downloadTreeFile(conversationId, path, name)
+}
+
 function toggleConversationFiles() {
   conversationFilesOpen.value = !conversationFilesOpen.value
 }
@@ -876,11 +896,25 @@ onBeforeUnmount(() => {
           :selected-next-offset="selectedFileRead?.next_offset ?? null"
           :reading-artifact-id="artifacts.readingArtifactId"
           :deleting-artifact-id="artifacts.deletingArtifactId"
+          :tree-path="artifacts.treePathByConversation.get(chat.currentConversation.id) ?? '.'"
+          :tree-entries="artifacts.treeEntriesByConversation.get(chat.currentConversation.id) ?? []"
+          :tree-loading="artifacts.loadingTreeConversation === chat.currentConversation.id"
+          :tree-loading-more="artifacts.loadingMoreTreeConversation === chat.currentConversation.id"
+          :tree-error="artifacts.treeError"
+          :tree-next-cursor="artifacts.treeNextCursorByConversation.get(chat.currentConversation.id) ?? null"
+          :selected-tree-path="artifacts.selectedTreePathByConversation.get(chat.currentConversation.id) ?? null"
+          :selected-slice="artifacts.sliceByConversation.get(chat.currentConversation.id) ?? null"
+          :reading-tree-path="artifacts.readingTreePath"
           @load-more="artifacts.loadMore"
           @select-file="handleSelectFile"
           @read-more="handleReadMoreFile"
           @download-file="handleDownloadArtifact"
           @delete-file="handleDeleteFile"
+          @navigate-tree="handleNavigateTree"
+          @load-more-tree="handleLoadMoreTree"
+          @select-tree-file="handleSelectTreeFile"
+          @read-more-slice="handleReadMoreSlice"
+          @download-tree-file="handleDownloadTreeFile"
         />
       </SheetContent>
     </Sheet>

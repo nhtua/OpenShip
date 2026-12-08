@@ -31,6 +31,8 @@ import type {
   ResourceObservationPage,
   ResourcePage,
   WorkspaceFileRead,
+  WorkspaceFileSlice,
+  WorkspaceTreePage,
 } from '@/types'
 
 const api = axios.create({
@@ -404,6 +406,27 @@ export const workspaceApi = {
     params: { offset?: number; max_bytes?: number } = {},
   ): Promise<{ data: WorkspaceFileRead }> =>
     api.get(`/conversations/${conversationId}/workspace/files/${artifactId}`, { params }),
+
+  getTree: (
+    conversationId: string,
+    params: { path?: string; depth?: number; limit?: number; cursor?: string } = {},
+  ): Promise<{ data: WorkspaceTreePage }> =>
+    api.get(`/conversations/${encodeURIComponent(conversationId)}/workspace/tree`, { params }),
+
+  readSlice: (
+    conversationId: string,
+    params: { path: string; start_line?: number; max_lines?: number; max_bytes?: number },
+  ): Promise<{ data: WorkspaceFileSlice }> =>
+    api.get(`/conversations/${encodeURIComponent(conversationId)}/workspace/file`, { params }),
+
+  downloadPath: (
+    conversationId: string,
+    path: string,
+  ): Promise<{ data: Blob }> =>
+    api.get(`/conversations/${encodeURIComponent(conversationId)}/workspace/download`, {
+      params: { path },
+      responseType: 'blob',
+    }),
 }
 
 export default api

@@ -173,4 +173,58 @@ describe('ConversationFiles', () => {
     expect(unavailable.text()).toContain('Workspace storage is unavailable.')
     expect(unavailable.text()).not.toContain('No saved files')
   })
+
+  it('browses workspace directories, previews bounded line slices safely, and downloads files', async () => {
+    const hostileSlice = '<img src=x onerror=alert(1)>'
+    const wrapper = mount(ConversationFiles, {
+      props: props({
+        treePath: 'src/pkg',
+        treeEntries: [
+          { path: 'src/pkg/sub', name: 'sub', type: 'dir', size: 0 },
+          { path: 'src/pkg/app.py', name: 'app.py', type: 'file', size: 320 },
+        ],
+        treeNextCursor: 'src/pkg/app.py',
+        selectedTreePath: 'src/pkg/app.py',
+        selectedSlice: {
+          path: 'src/pkg/app.py',
+          start_line: 1,
+          end_line: 2,
+          total_lines: 5,
+          truncated: true,
+          sha256: 'b'.repeat(64),
+          content: `1: print("hi")\n2: ${hostileSlice}`,
+        },
+      }),
+    })
+
+    await wrapper.get('[data-testid="tab-workspace-files"]').trigger('click')
+    expect(wrapper.emitted('navigate-tree')?.[0]).toEqual(['conversation-1', 'src/pkg'])
+
+    expect(wrapper.get('[data-testid="workspace-tree-list"]').text()).toContain('sub')
+    expect(wrapper.get('[data-testid="workspace-tree-list"]').text()).toContain('app.py')
+    expect(wrapper.find('[aria-label="Delete app.py"]').exists()).toBe(false)
+
+    await wrapper.get('[aria-label="Open directory sub"]').trigger('click')
+    expect(wrapper.emitted('navigate-tree')?.[1]).toEqual(['conversation-1', 'src/pkg/sub'])
+
+    await wrapper.get('[data-testid="workspace-root-crumb"]').trigger('click')
+    expect(wrapper.emitted('navigate-tree')?.[2]).toEqual(['conversation-1', '.'])
+
+    await wrapper.get('[aria-label="Close preview app.py"]').trigger('click')
+    expect(wrapper.emitted('select-tree-file')?.[0]).toEqual(['conversation-1', 'src/pkg/app.py'])
+
+    await wrapper.get('[aria-label="Download app.py"]').trigger('click')
+    expect(wrapper.emitted('download-tree-file')?.[0]).toEqual(['conversation-1', 'src/pkg/app.py', 'app.py'])
+
+    const preview = wrapper.get('[data-testid="workspace-file-preview"]')
+    expect(preview.text()).toContain('Lines 1–2 of 5')
+    expect(preview.find('img').exists()).toBe(false)
+    expect(preview.get('pre').text()).toContain(hostileSlice)
+
+    await wrapper.get('[data-testid="read-more-slice"]').trigger('click')
+    expect(wrapper.emitted('read-more-slice')?.[0]).toEqual(['conversation-1'])
+
+    await wrapper.get('[data-testid="load-more-tree"]').trigger('click')
+    expect(wrapper.emitted('load-more-tree')?.[0]).toEqual(['conversation-1'])
+  })
 })

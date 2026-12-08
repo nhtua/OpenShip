@@ -1,34 +1,47 @@
-"""Bounded workspace tools can read only exact current-conversation snapshots."""
+"""Tests for bounded conversation POSIX workspace tools."""
 
 from __future__ import annotations
 
-import hashlib
+import os
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from pydantic import ValidationError
 
-from src.openship.artifacts.contracts import ArtifactRef
-from src.openship.artifacts.filesystem import LocalArtifactStore
-from src.openship.artifacts.models import Artifact
 from src.openship.auth.models import User
 from src.openship.capabilities.contracts import (
     AuthorizationContext,
     ExecutionConfig,
     ToolInvocationContext,
+    canonical_json,
 )
 from src.openship.chat.models import Conversation
 from src.openship.providers.control import InvocationControl
-from src.openship.workspace.models import ConversationWorkspace, Project
-from src.openship.workspace.routes import read_conversation_workspace_file
+from src.openship.workspace.models import Project
 from src.openship.workspace.schemas import (
-    WorkspaceListArguments,
-    WorkspaceReadArguments,
+    WorkspaceDeleteArguments,
+    WorkspaceEditFileArguments,
+    WorkspaceGlobArguments,
+    WorkspaceGrepArguments,
+    WorkspaceListDirArguments,
+    WorkspaceMkdirArguments,
+    WorkspaceMoveArguments,
+    WorkspaceReadFileArguments,
+    WorkspaceWriteFileArguments,
 )
+from src.openship.workspace.store import ConversationWorkspaceStore
 from src.openship.workspace.tools import (
     WorkspaceToolError,
-    list_workspace_files,
-    read_workspace_file,
+    workspace_delete,
+    workspace_edit_file,
+    workspace_glob,
+    workspace_grep,
+    workspace_list_dir,
+    workspace_mkdir,
+    workspace_move,
+    workspace_read_file,
+    workspace_write_file,
 )
 from tests.conftest import TestSessionLocal
 
@@ -36,262 +49,343 @@ from tests.conftest import TestSessionLocal
 def _conversation(db):
     suffix = uuid.uuid4().hex
     user = User(
-        username=f"files_{suffix[:10]}",
-        email=f"files_{suffix}@example.test",
+        username=f"ws_{suffix[:10]}",
+        email=f"ws_{suffix}@example.test",
         password_hash="fixture-hash",
     )
     db.add(user)
     db.flush()
-    project = Project(owner_user_id=user.id, name="File fixture")
+    project = Project(owner_user_id=user.id, name="Workspace fixture")
     db.add(project)
     db.flush()
-    conversation = Conversation(user_id=user.id, project_id=project.id, title="File fixture")
+    conversation = Conversation(
+        user_id=user.id, project_id=project.id, title="Workspace fixture"
+    )
     db.add(conversation)
     db.flush()
     return user, project, conversation
 
 
-def _save_artifact(db, store, project, conversation, content: bytes, *, name="same.txt"):
-    artifact_id = uuid.uuid4()
-    digest = hashlib.sha256(content).hexdigest()
-    reference = ArtifactRef(
-        id=artifact_id,
-        sha256=digest,
-        size_bytes=len(content),
-        media_type="text/plain",
-    )
-    staged = store.stage(
-        artifact_id,
-        (content,),
-        reference,
-        project_id=project.id,
-        conversation_id=conversation.id,
-    )
-    storage_key = (
-        f"projects/{project.id}/conversations/{conversation.id}/"
-        f"artifacts/{artifact_id}/content"
-    )
-    store.publish_file(staged, storage_key)
-    artifact = Artifact(
-        id=artifact_id,
-        project_id=project.id,
-        conversation_id=conversation.id,
-        kind="upload",
-        media_type="text/plain",
-        display_name=name,
-        size_bytes=len(content),
-        sha256=digest,
-        relative_storage_key=storage_key,
-        status="ready",
-        mutability="immutable",
-        source="upload",
-    )
-    db.add(artifact)
-    db.flush()
-    return artifact
-
-
-def _context(user, project, conversation, store):
+def _context(user, project, conversation, store, *, action="execute_tool"):
     return ToolInvocationContext(
         authorization=AuthorizationContext(
             principal_id=user.id,
             project_id=project.id,
             conversation_id=conversation.id,
-            action="execute_tool",
+            action=action,
             target_id=str(uuid.uuid4()),
         ),
         execution=ExecutionConfig(graph_kind="chat", graph_version=2),
         credential_resolver=lambda _name: None,
-        artifact_store=store,
+        workspace_store=store,
         session_factory=TestSessionLocal,
     )
 
 
-def test_workspace_arguments_are_strict_and_bounded():
+def test_workspace_argument_schemas_are_strict_and_bounded():
     with pytest.raises(ValidationError):
-        WorkspaceListArguments(limit=True)
+        WorkspaceListDirArguments(limit=True)
     with pytest.raises(ValidationError):
-        WorkspaceListArguments(limit=51)
+        WorkspaceListDirArguments(limit=501)
     with pytest.raises(ValidationError):
-        WorkspaceReadArguments(
-            artifact_id=uuid.uuid4(), offset=0, max_bytes=16385, path="/etc/passwd"
-        )
+        WorkspaceReadFileArguments(path="a.txt", max_bytes=16385)
     with pytest.raises(ValidationError):
-        WorkspaceReadArguments(artifact_id=uuid.uuid4(), offset=-1)
+        WorkspaceReadFileArguments(path="a.txt", start_line=0, extra="bad")
+    with pytest.raises(ValidationError):
+        WorkspaceGlobArguments(pattern="*.py", max_results=501)
+    with pytest.raises(ValidationError):
+        WorkspaceGrepArguments(pattern="foo", context_lines=6)
+    with pytest.raises(ValidationError):
+        WorkspaceMkdirArguments(path="dir", parents="yes")
+    with pytest.raises(ValidationError):
+        WorkspaceWriteFileArguments(path="a.txt", content="hi", expected_sha256="bad")
+    with pytest.raises(ValidationError):
+        WorkspaceEditFileArguments(path="a.txt", new_text="x")
+    with pytest.raises(ValidationError):
+        WorkspaceEditFileArguments(path="a.txt", old_text="a", start_line=1, new_text="b")
+    with pytest.raises(ValidationError):
+        WorkspaceEditFileArguments(path="a.txt", start_line=1)
+    with pytest.raises(ValidationError):
+        WorkspaceDeleteArguments(path="a.txt", recursive=1)
+    with pytest.raises(ValidationError):
+        WorkspaceMoveArguments(src_path="a", dst_path="b", overwrite="no")
 
 
 @pytest.mark.asyncio
-async def test_workspace_list_returns_an_empty_page_for_a_new_conversation(tmp_path):
+async def test_workspace_crud_search_and_pagination(tmp_path):
+    store = ConversationWorkspaceStore(tmp_path)
     with TestSessionLocal() as db:
         user, project, conversation = _conversation(db)
-        store = LocalArtifactStore(tmp_path / "empty-artifacts", uuid.uuid4())
-        store.initialize()
         db.commit()
+        ctx = _context(user, project, conversation, store)
+        ctrl = InvocationControl()
 
-        result = await list_workspace_files(
-            WorkspaceListArguments(),
-            _context(user, project, conversation, store),
-            InvocationControl(),
+        empty = await workspace_list_dir(WorkspaceListDirArguments(), ctx, ctrl)
+        assert empty.path == "."
+        assert empty.entries == ()
+        assert empty.truncated is False
+        assert empty.next_cursor is None
+
+        mk = await workspace_mkdir(WorkspaceMkdirArguments(path="src/pkg"), ctx, ctrl)
+        assert mk.path == "src/pkg"
+        assert mk.created is True
+
+        wr = await workspace_write_file(
+            WorkspaceWriteFileArguments(
+                path="src/pkg/app.py",
+                content="alpha\nbeta\ngamma\nbeta_two\n",
+            ),
+            ctx,
+            ctrl,
         )
+        assert wr.path == "src/pkg/app.py"
+        assert wr.created is True
 
-        assert result.items == ()
-        assert result.next_cursor is None
+        wr2 = await workspace_write_file(
+            WorkspaceWriteFileArguments(path="README.md", content="hello🌙\nworld\n"),
+            ctx,
+            ctrl,
+        )
+        assert wr2.created is True
+
+        listed = await workspace_list_dir(
+            WorkspaceListDirArguments(depth=3, limit=2), ctx, ctrl
+        )
+        assert len(listed.entries) == 2
+        assert listed.truncated is True
+        assert listed.next_cursor is not None
+
+        listed_next = await workspace_list_dir(
+            WorkspaceListDirArguments(depth=3, limit=10, cursor=listed.next_cursor),
+            ctx,
+            ctrl,
+        )
+        all_paths = [e.path for e in (*listed.entries, *listed_next.entries)]
+        assert all_paths == ["README.md", "src", "src/pkg", "src/pkg/app.py"]
+
+        rd = await workspace_read_file(
+            WorkspaceReadFileArguments(path="src/pkg/app.py", start_line=2, max_lines=2),
+            ctx,
+            ctrl,
+        )
+        assert rd.start_line == 2
+        assert rd.end_line == 3
+        assert rd.total_lines == 4
+        assert rd.truncated is True
+        assert rd.sha256 == wr.sha256
+        assert rd.content == "2: beta\n3: gamma"
+
+        gl = await workspace_glob(WorkspaceGlobArguments(pattern="**/*.py"), ctx, ctrl)
+        assert gl.matches == ("src/pkg/app.py",)
+        assert gl.truncated is False
+
+        gr = await workspace_grep(
+            WorkspaceGrepArguments(
+                pattern="beta",
+                file_glob="*.py",
+                context_lines=1,
+            ),
+            ctx,
+            ctrl,
+        )
+        assert gr.files_scanned == 1
+        assert len(gr.matches) == 2
+        assert gr.matches[0].line == 2
+        assert gr.matches[0].before == ("alpha",)
+        assert gr.matches[0].after == ("gamma",)
+
+        gr_regex = await workspace_grep(
+            WorkspaceGrepArguments(
+                pattern=r"^BETA",
+                fixed_string=False,
+                case_sensitive=False,
+            ),
+            ctx,
+            ctrl,
+        )
+        assert len(gr_regex.matches) == 2
+
+        ed = await workspace_edit_file(
+            WorkspaceEditFileArguments(
+                path="src/pkg/app.py",
+                old_text="gamma",
+                new_text="GAMMA",
+                expected_sha256=wr.sha256,
+            ),
+            ctx,
+            ctrl,
+        )
+        assert ed.previous_sha256 == wr.sha256
+        assert "-gamma" in ed.diff
+        assert "+GAMMA" in ed.diff
+
+        ed_lines = await workspace_edit_file(
+            WorkspaceEditFileArguments(
+                path="src/pkg/app.py",
+                start_line=1,
+                end_line=1,
+                new_text="ALPHA",
+                expected_sha256=ed.sha256,
+            ),
+            ctx,
+            ctrl,
+        )
+        assert "-alpha" in ed_lines.diff
+        assert "+ALPHA" in ed_lines.diff
+
+        mv = await workspace_move(
+            WorkspaceMoveArguments(
+                src_path="src/pkg/app.py", dst_path="src/pkg/main.py"
+            ),
+            ctx,
+            ctrl,
+        )
+        assert mv.moved is True
+
+        dl = await workspace_delete(
+            WorkspaceDeleteArguments(path="src", recursive=True), ctx, ctrl
+        )
+        assert dl.deleted is True
+
+        after = await workspace_list_dir(WorkspaceListDirArguments(depth=3), ctx, ctrl)
+        assert [e.path for e in after.entries] == ["README.md"]
 
 
 @pytest.mark.asyncio
-async def test_workspace_tools_scope_files_and_page_utf8_without_changing_bytes(tmp_path):
+async def test_workspace_tools_enforce_authorization_isolation_and_archive_state(
+    tmp_path,
+):
+    store = ConversationWorkspaceStore(tmp_path)
     with TestSessionLocal() as db:
         user, project, conversation = _conversation(db)
-        _other_user, other_project, other_conversation = _conversation(db)
-        store = LocalArtifactStore(tmp_path / "artifacts", uuid.uuid4())
-        store.initialize()
-        artifact = _save_artifact(db, store, project, conversation, "A🌙B".encode())
-        second_artifact = _save_artifact(
-            db, store, project, conversation, b"second", name="same.txt"
-        )
-        _save_artifact(db, store, other_project, other_conversation, b"private")
+        other_user, other_project, other_conversation = _conversation(db)
         db.commit()
-        context = _context(user, project, conversation, store)
+        ctx = _context(user, project, conversation, store)
+        other_ctx = _context(other_user, other_project, other_conversation, store)
+        ctrl = InvocationControl()
 
-        page = await list_workspace_files(
-            WorkspaceListArguments(limit=1), context, InvocationControl()
+        await workspace_write_file(
+            WorkspaceWriteFileArguments(path="secret.txt", content="mine"),
+            ctx,
+            ctrl,
         )
-        assert len(page.items) == 1
-        assert page.next_cursor
-        assert page.items[0].name == "same.txt"
-        assert page.items[0].id in {artifact.id, second_artifact.id}
-        next_page = await list_workspace_files(
-            WorkspaceListArguments(limit=1, cursor=page.next_cursor),
-            context,
-            InvocationControl(),
-        )
-        assert len(next_page.items) == 1
-        assert next_page.items[0].id in {artifact.id, second_artifact.id}
-        assert next_page.items[0].id != page.items[0].id
-        assert next_page.items[0].name == page.items[0].name
+        other_list = await workspace_list_dir(WorkspaceListDirArguments(), other_ctx, ctrl)
+        assert other_list.entries == ()
 
-        first = await read_workspace_file(
-            WorkspaceReadArguments(artifact_id=artifact.id, offset=1, max_bytes=4),
-            context,
-            InvocationControl(),
-        )
-        assert first.content == "🌙"
-        assert first.offset == 1
-        assert first.next_offset == 5
-        assert first.sha256 == artifact.sha256
-        second = await read_workspace_file(
-            WorkspaceReadArguments(artifact_id=artifact.id, offset=5, max_bytes=4),
-            context,
-            InvocationControl(),
-        )
-        assert second.content == "B"
-        assert second.next_offset is None
-        with pytest.raises(WorkspaceToolError, match="UTF-8 boundary"):
-            await read_workspace_file(
-                WorkspaceReadArguments(artifact_id=artifact.id, offset=2),
-                context,
-                InvocationControl(),
+        # Cross-user mismatch -> workspace_unavailable
+        mismatched = _context(other_user, project, conversation, store)
+        with pytest.raises(WorkspaceToolError) as caught:
+            await workspace_list_dir(WorkspaceListDirArguments(), mismatched, ctrl)
+        assert caught.value.code == "workspace_unavailable"
+
+        # Missing workspace_store or wrong action -> workspace_unavailable
+        no_store_ctx = _context(user, project, conversation, None)
+        with pytest.raises(WorkspaceToolError) as caught:
+            await workspace_read_file(
+                WorkspaceReadFileArguments(path="secret.txt"), no_store_ctx, ctrl
             )
+        assert caught.value.code == "workspace_unavailable"
+
+        wrong_action_ctx = _context(user, project, conversation, store, action="other")
+        with pytest.raises(WorkspaceToolError) as caught:
+            await workspace_list_dir(WorkspaceListDirArguments(), wrong_action_ctx, ctrl)
+        assert caught.value.code == "workspace_unavailable"
+
+        # Archived conversation blocks mutations while allowing reads
+        conv_row = db.query(Conversation).filter_by(id=conversation.id).one()
+        conv_row.archived_at = datetime.now(UTC)
+        db.commit()
+
+        rd = await workspace_read_file(
+            WorkspaceReadFileArguments(path="secret.txt"), ctx, ctrl
+        )
+        assert rd.content == "1: mine"
+
+        for coro in (
+            workspace_mkdir(WorkspaceMkdirArguments(path="sub"), ctx, ctrl),
+            workspace_write_file(
+                WorkspaceWriteFileArguments(path="new.txt", content="x"), ctx, ctrl
+            ),
+            workspace_edit_file(
+                WorkspaceEditFileArguments(
+                    path="secret.txt", old_text="mine", new_text="yours"
+                ),
+                ctx,
+                ctrl,
+            ),
+            workspace_delete(WorkspaceDeleteArguments(path="secret.txt"), ctx, ctrl),
+            workspace_move(
+                WorkspaceMoveArguments(src_path="secret.txt", dst_path="moved.txt"),
+                ctx,
+                ctrl,
+            ),
+        ):
+            with pytest.raises(WorkspaceToolError) as caught:
+                await coro
+            assert caught.value.code == "conversation_archived"
 
 
 @pytest.mark.asyncio
-async def test_workspace_read_refuses_a_file_from_another_conversation(tmp_path):
+async def test_workspace_tools_map_store_errors_and_bound_result_size(tmp_path):
+    store = ConversationWorkspaceStore(tmp_path, max_bytes=200_000, max_files=50)
     with TestSessionLocal() as db:
         user, project, conversation = _conversation(db)
-        _other_user, other_project, other_conversation = _conversation(db)
-        store = LocalArtifactStore(tmp_path / "artifacts", uuid.uuid4())
-        store.initialize()
-        foreign = _save_artifact(db, store, other_project, other_conversation, b"private")
         db.commit()
+        ctx = _context(user, project, conversation, store)
+        ctrl = InvocationControl()
 
         with pytest.raises(WorkspaceToolError) as caught:
-            await read_workspace_file(
-                WorkspaceReadArguments(artifact_id=foreign.id),
-                _context(user, project, conversation, store),
-                InvocationControl(),
+            await workspace_read_file({"path": "../escape.txt"}, ctx, ctrl)
+        assert caught.value.code == "invalid_path"
+
+        with pytest.raises(WorkspaceToolError) as caught:
+            await workspace_read_file({"path": "missing.txt"}, ctx, ctrl)
+        assert caught.value.code == "path_not_found"
+
+        with pytest.raises(WorkspaceToolError) as caught:
+            await workspace_write_file({"path": "x.txt"}, ctx, ctrl)
+        assert caught.value.code == "invalid_arguments"
+
+        # Symlink refusal
+        conv_dir = store.ensure_conversation_dir(conversation.id)
+        os.symlink("/etc/passwd", conv_dir / "link.txt")
+        with pytest.raises(WorkspaceToolError) as caught:
+            await workspace_read_file(
+                WorkspaceReadFileArguments(path="link.txt"), ctx, ctrl
             )
-        assert caught.value.code == "artifact_not_found"
+        assert caught.value.code == "symlink_not_allowed"
 
-
-@pytest.mark.asyncio
-async def test_workspace_file_http_read_is_bounded_and_conversation_scoped(
-    monkeypatch, tmp_path
-):
-    from src.openship.config import settings
-
-    with TestSessionLocal() as db:
-        user, project, conversation = _conversation(db)
-        _other_user, other_project, other_conversation = _conversation(db)
-        storage_id = uuid.uuid4()
-        root = tmp_path / "workspace-http"
-        store = LocalArtifactStore(root, storage_id)
-        store.initialize()
-        artifact = _save_artifact(db, store, project, conversation, "A🌙B".encode())
-        foreign = _save_artifact(db, store, other_project, other_conversation, b"private")
-        db.commit()
-        monkeypatch.setattr(settings, "artifact_root", root)
-        monkeypatch.setattr(settings, "artifact_storage_id", storage_id)
-
-        response = await read_conversation_workspace_file(
-            str(conversation.id),
-            str(artifact.id),
-            offset=1,
-            max_bytes=4,
-            db=db,
-            user=user,
+        # CAS conflict
+        wr = await workspace_write_file(
+            WorkspaceWriteFileArguments(path="cas.txt", content="v1"), ctx, ctrl
         )
-        assert response["artifact_id"] == str(artifact.id)
-        assert response["version_id"] == str(artifact.id)
-        assert response["sha256"] == artifact.sha256
-        assert response["content"] == "🌙"
-        assert response["next_offset"] == 5
-
-        from fastapi import HTTPException
-
-        with pytest.raises(HTTPException) as caught:
-            await read_conversation_workspace_file(
-                str(conversation.id),
-                str(foreign.id),
-                offset=0,
-                max_bytes=16,
-                db=db,
-                user=user,
+        with pytest.raises(WorkspaceToolError) as caught:
+            await workspace_write_file(
+                WorkspaceWriteFileArguments(
+                    path="cas.txt", content="v2", expected_sha256="0" * 64
+                ),
+                ctx,
+                ctrl,
             )
-        assert caught.value.status_code == 404
+        assert caught.value.code == "edit_conflict"
+        assert wr.sha256
 
+        # Oversized single line in read/grep still fits <= 16 KiB canonical JSON
+        await workspace_write_file(
+            WorkspaceWriteFileArguments(
+                path="wide.txt", content='"' * 15000 + "\n"
+            ),
+            ctx,
+            ctrl,
+        )
+        wide_read = await workspace_read_file(
+            WorkspaceReadFileArguments(path="wide.txt", max_bytes=16 * 1024), ctx, ctrl
+        )
+        assert wide_read.truncated is True
+        assert len(canonical_json(wide_read.model_dump(mode="json"))) <= 16 * 1024
 
-@pytest.mark.asyncio
-async def test_workspace_file_http_read_returns_safe_unavailable_after_purge(
-    monkeypatch, tmp_path
-):
-    from fastapi import HTTPException
-
-    from src.openship.config import settings
-    from src.openship.workspace.service import ensure_workspace
-
-    with TestSessionLocal() as db:
-        user, _project, conversation = _conversation(db)
-        storage_id = uuid.uuid4()
-        root = tmp_path / "purged-workspace"
-        store = LocalArtifactStore(root, storage_id)
-        store.initialize()
-        workspace = ensure_workspace(db, user.id, conversation.id, store)
-        db.commit()
-        row = db.query(ConversationWorkspace).filter_by(id=workspace.id).one()
-        row.status = "deleted"
-        db.commit()
-        monkeypatch.setattr(settings, "artifact_root", root)
-        monkeypatch.setattr(settings, "artifact_storage_id", storage_id)
-
-        with pytest.raises(HTTPException) as caught:
-            await read_conversation_workspace_file(
-                str(conversation.id),
-                str(uuid.uuid4()),
-                offset=0,
-                max_bytes=16,
-                db=db,
-                user=user,
-            )
-
-        assert caught.value.status_code == 503
-        assert caught.value.detail["error"]["code"] == "workspace_unavailable"
+        wide_grep = await workspace_grep(
+            WorkspaceGrepArguments(pattern='""'), ctx, ctrl
+        )
+        assert wide_grep.truncated is True
+        assert len(canonical_json(wide_grep.model_dump(mode="json"))) <= 16 * 1024

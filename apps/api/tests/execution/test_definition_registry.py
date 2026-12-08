@@ -262,16 +262,37 @@ def test_builtin_descriptors_match_declarative_traits():
     assert download.risk_tier == "read_only_external"
     assert download.verification_mode == "execution_outcome"
 
-    ws_read = descriptors["workspace_read_file"]
-    assert ws_read.io_traits.produces_artifact is True
-    assert ws_read.io_traits.max_output_aliases == 1
-    assert ws_read.risk_tier == "read_only_local"
-    assert ws_read.verification_mode == "execution_outcome"
+    assert "workspace_list_files" not in descriptors
+
+    for ro_id in (
+        "workspace_list_dir",
+        "workspace_read_file",
+        "workspace_glob",
+        "workspace_grep",
+    ):
+        ws_ro = descriptors[ro_id]
+        assert ws_ro.io_traits.produces_artifact is False
+        assert ws_ro.io_traits.max_output_aliases == 0
+        assert ws_ro.risk_tier == "read_only_local"
+        assert ws_ro.verification_mode == "execution_outcome"
+
+    for rw_id in (
+        "workspace_mkdir",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_delete",
+        "workspace_move",
+    ):
+        ws_rw = descriptors[rw_id]
+        assert ws_rw.io_traits.produces_artifact is False
+        assert ws_rw.io_traits.max_output_aliases == 0
+        assert ws_rw.risk_tier == "mutating_local"
+        assert ws_rw.verification_mode == "execution_outcome"
 
     py = descriptors["python_execute"]
     assert py.io_traits.produces_artifact is True
     assert py.io_traits.max_output_aliases == 16
-    assert py.io_traits.requires_prior_read is True
+    assert py.io_traits.requires_prior_read is False
     assert py.profile_requirement == ProfileRequirement(required=True)
     assert py.risk_tier == "read_only_local"
     assert py.verification_mode == "artifact_criteria"

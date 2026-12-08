@@ -171,7 +171,7 @@ export interface ProjectCapabilitySummary {
   manifest_digest: string
   input_schema: Record<string, unknown>
   output_schema: Record<string, unknown>
-  effect: 'read_only_external' | 'read_only_local'
+  effect: 'read_only_external' | 'read_only_local' | 'mutating_local'
   permitted: boolean
   required_connector_kinds: ManagedConnectorKind[]
   connector_readiness: Partial<Record<ManagedConnectorKind, 'ready' | 'required' | 'ambiguous' | 'unavailable'>>
@@ -695,7 +695,7 @@ export interface CapabilityRef {
 export interface CapabilitySummary extends CapabilityRef {
   input_schema: Record<string, unknown>
   output_schema: Record<string, unknown>
-  effect: 'read_only_external' | 'read_only_local'
+  effect: 'read_only_external' | 'read_only_local' | 'mutating_local'
   enabled: boolean
   available: boolean
   unavailable_reason:
@@ -1016,4 +1016,28 @@ export interface WorkspaceFileRead {
   offset: number
   content: string
   next_offset: number | null
+}
+
+export interface WorkspaceTreeEntry {
+  path: string
+  name: string
+  type: 'dir' | 'file' | 'symlink'
+  size: number
+}
+
+export interface WorkspaceTreePage {
+  path: string
+  entries: WorkspaceTreeEntry[]
+  truncated: boolean
+  next_cursor: string | null
+}
+
+export interface WorkspaceFileSlice {
+  path: string
+  start_line: number
+  end_line: number
+  total_lines: number
+  truncated: boolean
+  sha256: string
+  content: string
 }

@@ -25,6 +25,7 @@ class RuntimeRequirements(Contract):
     dependency_identity: str = Field(min_length=1, max_length=128)
     cpu: str = "1"
     memory: str = "512Mi"
+    workspace_conversation_id: UUID | None = None
 
     @property
     def key(self) -> str:

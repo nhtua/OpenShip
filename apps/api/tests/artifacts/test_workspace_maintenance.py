@@ -7,12 +7,14 @@ import json
 import shutil
 import uuid
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from src.openship import config
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
 from src.openship.artifacts.maintenance import reconcile_artifacts
@@ -22,9 +24,11 @@ from src.openship.auth.models import User
 from src.openship.chat.models import Conversation
 from src.openship.database.models import Base
 from src.openship.messaging.models import MessageTransportState
-from src.openship.runs.models import Outbox, Run
+from src.openship.runs.models import ACTIVE_RUN_STATUSES, Outbox, Run
+from src.openship.sandboxes.models import WorkflowSandbox
 from src.openship.workspace.models import ConversationWorkspace, Project
 from src.openship.workspace.service import ensure_workspace
+from src.openship.workspace.store import ConversationWorkspaceStore
 
 
 @contextmanager
@@ -393,3 +397,185 @@ def test_restore_missing_root_does_not_create_or_rebind_storage(tmp_path):
         assert db.get(ConversationWorkspace, workspace.id).storage_id == storage_id
         assert db.get(ConversationWorkspace, workspace.id).status == "unavailable"
         assert db.get(Artifact, artifact.id).status == "unavailable"
+
+
+@pytest.mark.parametrize("run_status", ACTIVE_RUN_STATUSES)
+def test_purge_workspace_refuses_active_run_with_workspace_in_use(
+    tmp_path, monkeypatch, run_status
+):
+    from src.openship.workspace.maintenance import plan_workspace_purge, purge_workspace
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir()
+    monkeypatch.setattr(config.settings, "workspace_root", ws_root)
+
+    with _isolated_session() as db:
+        user, project, conversation = _conversation(db)
+        store = LocalArtifactStore(tmp_path / "active-run-store", uuid.uuid4())
+        store.initialize()
+        workspace = ensure_workspace(db, user.id, conversation.id, store)
+        artifact = _saved_artifact(db, store, project, conversation, b"active run")
+        conv_dir = ws_root / str(conversation.id)
+        conv_dir.mkdir()
+        (conv_dir / "scratch.txt").write_text("keep me", encoding="utf-8")
+        db.add(
+            Run(
+                conversation_id=conversation.id,
+                project_id=project.id,
+                status=run_status,
+            )
+        )
+        db.commit()
+
+        plan = plan_workspace_purge(db, workspace.id)
+        with pytest.raises(HTTPException) as caught:
+            purge_workspace(db, store, plan)
+
+        assert caught.value.status_code == 409
+        assert caught.value.detail["error"]["code"] == "workspace_in_use"
+        db.expire_all()
+        assert db.get(ConversationWorkspace, workspace.id).status == "available"
+        assert db.get(Artifact, artifact.id).status == "ready"
+        assert (conv_dir / "scratch.txt").read_text(encoding="utf-8") == "keep me"
+
+
+@pytest.mark.parametrize("sandbox_status", ("requested", "active"))
+def test_purge_workspace_refuses_active_sandbox_with_workspace_in_use(
+    tmp_path, monkeypatch, sandbox_status
+):
+    from src.openship.workspace.maintenance import plan_workspace_purge, purge_workspace
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir()
+    monkeypatch.setattr(config.settings, "workspace_root", ws_root)
+
+    with _isolated_session() as db:
+        user, project, conversation = _conversation(db)
+        store = LocalArtifactStore(tmp_path / "active-sandbox-store", uuid.uuid4())
+        store.initialize()
+        workspace = ensure_workspace(db, user.id, conversation.id, store)
+        conv_dir = ws_root / str(conversation.id)
+        conv_dir.mkdir()
+        (conv_dir / "note.txt").write_text("keep me", encoding="utf-8")
+        root_run = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            status="completed",
+        )
+        db.add(root_run)
+        db.flush()
+        now = datetime.now(UTC)
+        sandbox_kwargs = (
+            {"requested_at": now, "intent_id": uuid.uuid4()}
+            if sandbox_status == "requested"
+            else {
+                "sandbox_id": "sb-active-1",
+                "expires_at": now + timedelta(minutes=10),
+            }
+        )
+        db.add(
+            WorkflowSandbox(
+                root_run_id=root_run.id,
+                project_id=project.id,
+                conversation_id=conversation.id,
+                provider_id="opensandbox",
+                requirements_key="req-1",
+                status=sandbox_status,
+                fence=1,
+                **sandbox_kwargs,
+            )
+        )
+        db.commit()
+
+        plan = plan_workspace_purge(db, workspace.id)
+        with pytest.raises(HTTPException) as caught:
+            purge_workspace(db, store, plan)
+
+        assert caught.value.status_code == 409
+        assert caught.value.detail["error"]["code"] == "workspace_in_use"
+        db.expire_all()
+        assert db.get(ConversationWorkspace, workspace.id).status == "available"
+        assert (conv_dir / "note.txt").read_text(encoding="utf-8") == "keep me"
+
+
+def test_purge_workspace_deletes_conversation_workspace_dir_via_settings(
+    tmp_path, monkeypatch
+):
+    from src.openship.workspace.maintenance import plan_workspace_purge, purge_workspace
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir()
+    monkeypatch.setattr(config.settings, "workspace_root", ws_root)
+
+    with _isolated_session() as db:
+        user, project, conversation = _conversation(db)
+        other_conversation_id = uuid.uuid4()
+        store = LocalArtifactStore(tmp_path / "ws-purge-store", uuid.uuid4())
+        store.initialize()
+        workspace = ensure_workspace(db, user.id, conversation.id, store)
+        db.add(
+            Run(
+                conversation_id=conversation.id,
+                project_id=project.id,
+                status="completed",
+            )
+        )
+        db.commit()
+
+        ws_store = ConversationWorkspaceStore(ws_root)
+        ws_store.write_file(conversation.id, "nested/app.py", "print('hello')\n")
+        ws_store.write_file(other_conversation_id, "keep.txt", "untouched\n")
+        conv_dir = ws_root / str(conversation.id)
+        other_dir = ws_root / str(other_conversation_id)
+        assert conv_dir.is_dir()
+
+        plan = plan_workspace_purge(db, workspace.id)
+        dry_report = purge_workspace(db, store, plan, dry_run=True)
+        assert dry_report.dry_run is True
+        assert conv_dir.is_dir()
+        assert db.get(ConversationWorkspace, workspace.id).status == "available"
+
+        report = purge_workspace(db, store, plan)
+        db.expire_all()
+        assert report.failed == 0
+        assert db.get(ConversationWorkspace, workspace.id).status == "deleted"
+        assert not conv_dir.exists()
+        assert (other_dir / "keep.txt").read_text(encoding="utf-8") == "untouched\n"
+
+
+def test_purge_workspace_ignores_missing_workspace_root_and_accepts_explicit_store(
+    tmp_path, monkeypatch
+):
+    from src.openship.workspace.maintenance import plan_workspace_purge, purge_workspace
+
+    missing_root = tmp_path / "never-created-workspaces"
+    monkeypatch.setattr(config.settings, "workspace_root", missing_root)
+
+    with _isolated_session() as db:
+        user, _project, conversation = _conversation(db)
+        store = LocalArtifactStore(tmp_path / "missing-ws-root-store", uuid.uuid4())
+        store.initialize()
+        workspace = ensure_workspace(db, user.id, conversation.id, store)
+        db.commit()
+
+        plan = plan_workspace_purge(db, workspace.id)
+        report = purge_workspace(db, store, plan)
+        assert report.failed == 0
+        assert not missing_root.exists()
+
+    explicit_root = tmp_path / "explicit-workspaces"
+    explicit_root.mkdir()
+    explicit_store = ConversationWorkspaceStore(explicit_root)
+
+    with _isolated_session() as db:
+        user, _project, conversation = _conversation(db)
+        store = LocalArtifactStore(tmp_path / "explicit-ws-store", uuid.uuid4())
+        store.initialize()
+        workspace = ensure_workspace(db, user.id, conversation.id, store)
+        db.commit()
+
+        explicit_store.write_file(conversation.id, "data.txt", "bye\n")
+        plan = plan_workspace_purge(db, workspace.id)
+        report = purge_workspace(db, store, plan, workspace_store=explicit_store)
+        assert report.failed == 0
+        assert not (explicit_root / str(conversation.id)).exists()

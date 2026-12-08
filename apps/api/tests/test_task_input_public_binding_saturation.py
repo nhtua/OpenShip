@@ -13,7 +13,7 @@ from src.openship.config import settings
 from src.openship.execution.models import ToolOperation
 from src.openship.runs.tasks.inputs import (
     _independent_session,
-    bind_workspace_reads_for_step,
+    bind_task_inputs_for_step,
 )
 from src.openship.runs.tasks.models import (
     TaskInputBinding,
@@ -27,7 +27,7 @@ from tests.test_task_input_committed_read_pool import _persist_workspace_read
 
 @pytest.mark.parametrize(
     ("pool_size", "expected_code"),
-    [(1, None), (2, "task_input_workspace_read_required")],
+    [(1, None), (2, "task_input_step_unapproved")],
 )
 def test_public_step_binding_classifies_real_queuepool_capacity(
     tmp_path, monkeypatch, pool_size, expected_code
@@ -103,12 +103,12 @@ def test_public_step_binding_classifies_real_queuepool_capacity(
             )
 
         with pytest.raises(HTTPException) as refusal:
-            bind_workspace_reads_for_step(
+            bind_task_inputs_for_step(
                 lane.db,
                 claim=lane.claim,
                 task_id=task.id,
                 plan_revision=1,
-                step_id="analyze",
+                step_id="analyze" if pool_size == 1 else "unapproved",
                 selected_artifact_ids=(artifact_id,),
             )
         if pool_size == 1:
@@ -118,9 +118,7 @@ def test_public_step_binding_classifies_real_queuepool_capacity(
             )
         else:
             assert refusal.value.detail["error"]["code"] == expected_code
-            assert refusal.value.detail["error"]["code"].startswith(
-                "task_input_workspace_read_"
-            )
+            assert refusal.value.detail["error"]["code"].startswith("task_input_")
             assert refusal.value.detail["error"]["code"] != (
                 "task_input_committed_read_unavailable"
             )

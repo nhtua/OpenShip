@@ -3,13 +3,24 @@ import { createPinia, setActivePinia } from 'pinia'
 import { artifactsApi, conversationsApi, workspaceApi } from '@/services/api'
 import { useArtifactsStore } from '@/stores/artifacts'
 import { useChatStore } from '@/stores/chat'
-import type { ConversationWorkspacePage, WorkspaceFileRead } from '@/types'
+import type {
+  ConversationWorkspacePage,
+  WorkspaceFileRead,
+  WorkspaceFileSlice,
+  WorkspaceTreePage,
+} from '@/types'
 
 vi.mock('@/services/api', () => ({
   default: { get: vi.fn(), post: vi.fn(), delete: vi.fn() },
   artifactsApi: { list: vi.fn(), download: vi.fn(), delete: vi.fn() },
   conversationsApi: { list: vi.fn(), get: vi.fn(), archive: vi.fn(), restore: vi.fn() },
-  workspaceApi: { get: vi.fn(), readFile: vi.fn() },
+  workspaceApi: {
+    get: vi.fn(),
+    readFile: vi.fn(),
+    getTree: vi.fn(),
+    readSlice: vi.fn(),
+    downloadPath: vi.fn(),
+  },
 }))
 
 const mockWorkspace = vi.mocked(workspaceApi)
@@ -180,5 +191,113 @@ describe('conversation file store', () => {
     expect(chat.currentConversation?.archived_at).toBe(archivedConversation.archived_at)
     expect(store.error).toBe('Restore this conversation before continuing.')
     expect(store.byConversation.get('c1')?.[0].id).toBe('file-1')
+  })
+
+  it('browses workspace directories, reads line slices, ignores stale reads, and downloads files', async () => {
+    const page1: WorkspaceTreePage = {
+      path: 'src',
+      entries: [
+        { path: 'src/sub', name: 'sub', type: 'dir', size: 0 },
+        { path: 'src/a.txt', name: 'a.txt', type: 'file', size: 120 },
+      ],
+      truncated: true,
+      next_cursor: 'src/a.txt',
+    }
+    const page2: WorkspaceTreePage = {
+      path: 'src',
+      entries: [{ path: 'src/b.txt', name: 'b.txt', type: 'file', size: 80 }],
+      truncated: false,
+      next_cursor: null,
+    }
+    const slice1: WorkspaceFileSlice = {
+      path: 'src/a.txt',
+      start_line: 1,
+      end_line: 2,
+      total_lines: 4,
+      truncated: true,
+      sha256: 'a'.repeat(64),
+      content: '1: line1\n2: line2',
+    }
+    const slice2: WorkspaceFileSlice = {
+      path: 'src/a.txt',
+      start_line: 3,
+      end_line: 4,
+      total_lines: 4,
+      truncated: false,
+      sha256: 'a'.repeat(64),
+      content: '3: line3\n4: line4',
+    }
+
+    mockWorkspace.getTree
+      .mockResolvedValueOnce({ data: page1 } as never)
+      .mockResolvedValueOnce({ data: page2 } as never)
+    mockWorkspace.readSlice
+      .mockResolvedValueOnce({ data: slice1 } as never)
+      .mockResolvedValueOnce({ data: slice2 } as never)
+    mockWorkspace.downloadPath.mockResolvedValueOnce({ data: new Blob(['hello']) } as never)
+
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock')
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    try {
+      const store = useArtifactsStore()
+      await store.loadTree('c1', 'src')
+      await store.loadMoreTree('c1')
+
+      expect(mockWorkspace.getTree).toHaveBeenNthCalledWith(1, 'c1', { path: 'src', depth: 1, limit: 100, cursor: undefined })
+      expect(mockWorkspace.getTree).toHaveBeenNthCalledWith(2, 'c1', { path: 'src', depth: 1, limit: 100, cursor: 'src/a.txt' })
+      expect(store.treeEntriesByConversation.get('c1')?.map((e) => e.path)).toEqual(['src/sub', 'src/a.txt', 'src/b.txt'])
+
+      // Refuses directory selection or unknown path.
+      await store.selectTreeFile('c1', 'src/sub')
+      await store.selectTreeFile('c1', 'src/missing.txt')
+      expect(mockWorkspace.readSlice).not.toHaveBeenCalled()
+
+      await store.selectTreeFile('c1', 'src/a.txt')
+      await store.readMoreSlice('c1')
+      expect(mockWorkspace.readSlice).toHaveBeenNthCalledWith(1, 'c1', { path: 'src/a.txt', start_line: 1, max_lines: 200, max_bytes: 12 * 1024 })
+      expect(mockWorkspace.readSlice).toHaveBeenNthCalledWith(2, 'c1', { path: 'src/a.txt', start_line: 3, max_lines: 200, max_bytes: 12 * 1024 })
+      expect(store.sliceByConversation.get('c1')?.content).toBe('1: line1\n2: line2\n3: line3\n4: line4')
+      expect(store.sliceByConversation.get('c1')?.truncated).toBe(false)
+
+      await store.downloadTreeFile('c1', 'src/a.txt', 'a.txt')
+      expect(mockWorkspace.downloadPath).toHaveBeenCalledWith('c1', 'src/a.txt')
+      expect(click).toHaveBeenCalledTimes(1)
+
+      // Toggles preview off on second click.
+      await store.selectTreeFile('c1', 'src/a.txt')
+      expect(store.selectedTreePathByConversation.get('c1')).toBeNull()
+      expect(store.sliceByConversation.has('c1')).toBe(false)
+    } finally {
+      createObjectURL.mockRestore()
+      revokeObjectURL.mockRestore()
+      click.mockRestore()
+    }
+  })
+
+  it('ignores delayed workspace slice responses after switching directories', async () => {
+    const delayed = deferred<{ data: WorkspaceFileSlice }>()
+    mockWorkspace.getTree
+      .mockResolvedValueOnce({
+        data: { path: '.', entries: [{ path: 'old.txt', name: 'old.txt', type: 'file', size: 10 }], truncated: false, next_cursor: null },
+      } as never)
+      .mockResolvedValueOnce({
+        data: { path: 'sub', entries: [], truncated: false, next_cursor: null },
+      } as never)
+    mockWorkspace.readSlice.mockReturnValueOnce(delayed.promise as never)
+
+    const store = useArtifactsStore()
+    await store.loadTree('c1', '.')
+    const pending = store.selectTreeFile('c1', 'old.txt')
+    await Promise.resolve()
+    await store.loadTree('c1', 'sub')
+    delayed.resolve({
+      data: { path: 'old.txt', start_line: 1, end_line: 1, total_lines: 1, truncated: false, sha256: 'a'.repeat(64), content: '1: stale' },
+    })
+    await pending
+
+    expect(store.selectedTreePathByConversation.get('c1')).toBeNull()
+    expect(store.sliceByConversation.has('c1')).toBe(false)
   })
 })

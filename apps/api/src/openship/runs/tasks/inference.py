@@ -1716,7 +1716,7 @@ def validate_plan_draft(
                 if not defn.model_selectable:
                     continue
                 desc = defn.to_descriptor()
-                if desc.risk_tier.startswith("read_only_"):
+                if desc.risk_tier.startswith("read_only_") or desc.risk_tier == "mutating_local":
                     approved_caps_set.add(ref.id)
                     if risk_rank.get(desc.risk_tier, 0) > risk_rank[max_tier]:
                         max_tier = desc.risk_tier

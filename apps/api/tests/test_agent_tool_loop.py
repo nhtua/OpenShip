@@ -695,7 +695,7 @@ def test_chat_v2_can_choose_a_workspace_read_tool_without_search_credentials(mon
             {
                 "index": 0,
                 "id": "workspace-call-1",
-                "name": "workspace_list_files",
+                "name": "workspace_list_dir",
                 "arguments": json.dumps(arguments),
             }
         ],
@@ -706,7 +706,7 @@ def test_chat_v2_can_choose_a_workspace_read_tool_without_search_credentials(mon
         result=PublishedToolResult(
             operation_id=uuid.uuid4(),
             status="succeeded",
-            result={"workspace_id": str(uuid.uuid4()), "items": [], "next_cursor": None},
+            result={"path": ".", "entries": [], "truncated": False, "next_cursor": None},
         )
     )
     graph, state, transport, gateway, run_id = _agent_case(
@@ -716,7 +716,7 @@ def test_chat_v2_can_choose_a_workspace_read_tool_without_search_credentials(mon
             {"chunks": [sdk_chunk(content="There are no saved files yet.", finish_reason="stop")]},
         ],
         gateway=gateway,
-        enabled_tools="workspace_list_files,workspace_read_file",
+        enabled_tools="workspace_list_dir,workspace_read_file",
     )
 
     result = graph.invoke(state, config={"configurable": {"thread_id": str(run_id)}})
@@ -724,14 +724,19 @@ def test_chat_v2_can_choose_a_workspace_read_tool_without_search_credentials(mon
     assert result["assistant_response"] == "There are no saved files yet."
     assert transport.requests == 2
     assert {tool["function"]["name"] for tool in transport.seen[0]["tools"]} == {
-        "workspace_list_files",
+        "workspace_list_dir",
         "workspace_read_file",
     }
     assert len(gateway.calls) == 1
-    assert gateway.calls[0]["ref"].id == "workspace_list_files"
-    assert gateway.calls[0]["arguments"] == {"limit": 10, "cursor": None}
+    assert gateway.calls[0]["ref"].id == "workspace_list_dir"
+    assert gateway.calls[0]["arguments"] == {
+        "path": ".",
+        "depth": 1,
+        "limit": 10,
+        "cursor": None,
+    }
     assert {tool["function"]["name"] for tool in transport.seen[1]["tools"]} == {
-        "workspace_list_files",
+        "workspace_list_dir",
         "workspace_read_file",
     }
 

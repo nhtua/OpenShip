@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import os
 import uuid
 from datetime import UTC, datetime
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from src.openship.artifacts.filesystem import LocalArtifactStore
 from src.openship.artifacts.models import Artifact
 from src.openship.auth.models import User
+from src.openship.auth.routes import require_jwt
 from src.openship.chat.models import Conversation
 from src.openship.config import settings
+from src.openship.database.session import get_db
 from src.openship.workspace.models import ConversationWorkspace, Project
 from src.openship.workspace.routes import get_conversation_workspace
+from src.openship.workspace.routes import router as workspace_router
 from src.openship.workspace.service import ensure_workspace
+from src.openship.workspace.store import ConversationWorkspaceStore
 from tests.conftest import TestSessionLocal
 
 
@@ -194,3 +201,240 @@ async def test_archived_conversation_workspace_remains_readable(monkeypatch, tmp
         assert response["workspace"]["conversation_id"] == str(conversation.id)
         assert response["workspace"]["project_id"] == str(project.id)
         assert response["workspace"]["status"] == "available"
+
+
+def _make_workspace_client(db, user=None) -> TestClient:
+    app = FastAPI()
+    app.include_router(workspace_router)
+    app.dependency_overrides[get_db] = lambda: db
+    if user is not None:
+        app.dependency_overrides[require_jwt] = lambda: user
+    return TestClient(app)
+
+
+def _setup_workspace_store(monkeypatch, tmp_path) -> ConversationWorkspaceStore:
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir()
+    monkeypatch.setattr(settings, "workspace_root", ws_root)
+    return ConversationWorkspaceStore(ws_root)
+
+
+def test_workspace_tree_file_and_download_routes(monkeypatch, tmp_path):
+    with TestSessionLocal() as db:
+        user, _project, conversation = _conversation(db)
+        db.commit()
+        store = _setup_workspace_store(monkeypatch, tmp_path)
+        client = _make_workspace_client(db, user)
+
+        # Empty conversation directory lists cleanly at root.
+        empty_resp = client.get(f"/api/conversations/{conversation.id}/workspace/tree")
+        assert empty_resp.status_code == 200
+        assert empty_resp.json() == {
+            "path": ".",
+            "entries": [],
+            "truncated": False,
+            "next_cursor": None,
+        }
+
+        store.write_file(conversation.id, "README.md", "line1\nline2\nline3\nline4\nline5\n")
+        store.write_file(conversation.id, "src/app.py", "print('hello')\nprint('world')\n")
+        bin_dir = store.root / str(conversation.id) / "data"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        raw_bytes = b"\x00\x01\xffhello-binary"
+        (bin_dir / "blob.bin").write_bytes(raw_bytes)
+
+        # Tree with depth & cursor pagination.
+        page1 = client.get(
+            f"/api/conversations/{conversation.id}/workspace/tree",
+            params={"path": ".", "depth": 2, "limit": 2},
+        )
+        assert page1.status_code == 200
+        body1 = page1.json()
+        assert body1["path"] == "."
+        assert len(body1["entries"]) == 2
+        assert body1["truncated"] is True
+        assert body1["next_cursor"] is not None
+
+        page2 = client.get(
+            f"/api/conversations/{conversation.id}/workspace/tree",
+            params={"path": ".", "depth": 2, "limit": 10, "cursor": body1["next_cursor"]},
+        )
+        assert page2.status_code == 200
+        body2 = page2.json()
+        assert body2["truncated"] is False
+        assert body2["next_cursor"] is None
+        all_paths = [e["path"] for e in body1["entries"] + body2["entries"]]
+        assert all_paths == ["README.md", "data", "data/blob.bin", "src", "src/app.py"]
+
+        # File slice (line range + max_bytes + binary refusal).
+        file_resp = client.get(
+            f"/api/conversations/{conversation.id}/workspace/file",
+            params={"path": "README.md", "start_line": 2, "max_lines": 2},
+        )
+        assert file_resp.status_code == 200
+        file_body = file_resp.json()
+        assert file_body["path"] == "README.md"
+        assert file_body["start_line"] == 2
+        assert file_body["end_line"] == 3
+        assert file_body["total_lines"] == 5
+        assert file_body["truncated"] is True
+        assert file_body["content"] == "2: line2\n3: line3"
+        assert len(file_body["sha256"]) == 64
+
+        byte_limited = client.get(
+            f"/api/conversations/{conversation.id}/workspace/file",
+            params={"path": "README.md", "start_line": 1, "max_lines": 10, "max_bytes": 10},
+        )
+        assert byte_limited.status_code == 200
+        assert byte_limited.json()["truncated"] is True
+        assert byte_limited.json()["content"] == "1: line1"
+
+        binary_resp = client.get(
+            f"/api/conversations/{conversation.id}/workspace/file",
+            params={"path": "data/blob.bin"},
+        )
+        assert binary_resp.status_code == 422
+        assert binary_resp.json()["detail"]["error"]["code"] == "binary_file"
+
+        # Download streams exact regular file bytes with security headers.
+        dl_resp = client.get(
+            f"/api/conversations/{conversation.id}/workspace/download",
+            params={"path": "data/blob.bin"},
+        )
+        assert dl_resp.status_code == 200
+        assert dl_resp.content == raw_bytes
+        assert dl_resp.headers["content-disposition"].startswith('attachment; filename="blob.bin"')
+        assert dl_resp.headers["x-content-type-options"] == "nosniff"
+        assert dl_resp.headers["content-length"] == str(len(raw_bytes))
+
+
+def test_workspace_ro_routes_refuse_traversal_and_symlinks(monkeypatch, tmp_path):
+    with TestSessionLocal() as db:
+        user, _project, conversation = _conversation(db)
+        db.commit()
+        store = _setup_workspace_store(monkeypatch, tmp_path)
+        client = _make_workspace_client(db, user)
+
+        outside_file = tmp_path / "outside.txt"
+        outside_file.write_text("top-secret", encoding="utf-8")
+        store.write_file(conversation.id, "sub/inside.txt", "safe\n")
+
+        conv_dir = store.root / str(conversation.id)
+        (conv_dir / "escape-file.txt").symlink_to(outside_file)
+        (conv_dir / "escape-dir").symlink_to(tmp_path)
+        os.link(conv_dir / "sub" / "inside.txt", conv_dir / "hardlink.txt")
+
+        # Tree hides symlinks and refuses traversal / symlinked subpaths.
+        tree_ok = client.get(
+            f"/api/conversations/{conversation.id}/workspace/tree",
+            params={"depth": 2},
+        )
+        assert tree_ok.status_code == 200
+        assert [e["path"] for e in tree_ok.json()["entries"]] == ["sub"]
+
+        for bad_path in ("../outside", "/etc/passwd", "sub\\inside.txt", "sub/../sub"):
+            for endpoint in ("tree", "file", "download"):
+                resp = client.get(
+                    f"/api/conversations/{conversation.id}/workspace/{endpoint}",
+                    params={"path": bad_path},
+                )
+                assert resp.status_code == 422
+                assert resp.json()["detail"]["error"]["code"] == "invalid_path"
+
+        for endpoint in ("file", "download"):
+            dot_resp = client.get(
+                f"/api/conversations/{conversation.id}/workspace/{endpoint}",
+                params={"path": "."},
+            )
+            assert dot_resp.status_code == 422
+            assert dot_resp.json()["detail"]["error"]["code"] == "invalid_path"
+
+        # Symlink refusals across tree, file, download.
+        tree_sym = client.get(
+            f"/api/conversations/{conversation.id}/workspace/tree",
+            params={"path": "escape-dir"},
+        )
+        assert tree_sym.status_code == 422
+        assert tree_sym.json()["detail"]["error"]["code"] == "symlink_not_allowed"
+
+        for sym_path in ("escape-file.txt", "escape-dir/outside.txt"):
+            for endpoint in ("file", "download"):
+                resp = client.get(
+                    f"/api/conversations/{conversation.id}/workspace/{endpoint}",
+                    params={"path": sym_path},
+                )
+                assert resp.status_code == 422
+                assert resp.json()["detail"]["error"]["code"] == "symlink_not_allowed"
+
+        # Hardlink refusal on file and download.
+        for endpoint in ("file", "download"):
+            hl_resp = client.get(
+                f"/api/conversations/{conversation.id}/workspace/{endpoint}",
+                params={"path": "hardlink.txt"},
+            )
+            assert hl_resp.status_code == 422
+            assert hl_resp.json()["detail"]["error"]["code"] == "not_regular_file"
+
+        # Directory and missing-file refusals.
+        dir_dl = client.get(
+            f"/api/conversations/{conversation.id}/workspace/download",
+            params={"path": "sub"},
+        )
+        assert dir_dl.status_code == 422
+        assert dir_dl.json()["detail"]["error"]["code"] == "is_a_directory"
+
+        missing_dl = client.get(
+            f"/api/conversations/{conversation.id}/workspace/download",
+            params={"path": "missing.txt"},
+        )
+        assert missing_dl.status_code == 404
+        assert missing_dl.json()["detail"]["error"]["code"] == "path_not_found"
+
+
+def test_workspace_ro_routes_enforce_auth_and_cross_user_404(monkeypatch, tmp_path):
+    with TestSessionLocal() as db:
+        owner, _owner_project, conversation = _conversation(db)
+        other_user, _other_project, _other_conv = _conversation(db)
+        db.commit()
+        store = _setup_workspace_store(monkeypatch, tmp_path)
+        store.write_file(conversation.id, "notes.txt", "private owner note\n")
+
+        # Unauthenticated requests are rejected.
+        unauth_client = _make_workspace_client(db, user=None)
+        for endpoint, params in (
+            ("tree", {}),
+            ("file", {"path": "notes.txt"}),
+            ("download", {"path": "notes.txt"}),
+        ):
+            unauth_resp = unauth_client.get(
+                f"/api/conversations/{conversation.id}/workspace/{endpoint}",
+                params=params,
+            )
+            assert unauth_resp.status_code in (401, 403)
+
+        # Cross-user access returns 404 conversation_not_found.
+        other_client = _make_workspace_client(db, user=other_user)
+        for endpoint, params in (
+            ("tree", {}),
+            ("file", {"path": "notes.txt"}),
+            ("download", {"path": "notes.txt"}),
+        ):
+            cross_resp = other_client.get(
+                f"/api/conversations/{conversation.id}/workspace/{endpoint}",
+                params=params,
+            )
+            assert cross_resp.status_code == 404
+            assert cross_resp.json()["detail"]["error"]["code"] == "conversation_not_found"
+
+        # Owner succeeds; invalid UUID returns 422.
+        owner_client = _make_workspace_client(db, user=owner)
+        ok_resp = owner_client.get(
+            f"/api/conversations/{conversation.id}/workspace/file",
+            params={"path": "notes.txt"},
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["content"] == "1: private owner note"
+
+        bad_id = owner_client.get("/api/conversations/not-a-uuid/workspace/tree")
+        assert bad_id.status_code == 422
+        assert bad_id.json()["detail"]["error"]["code"] == "invalid_conversation_id"

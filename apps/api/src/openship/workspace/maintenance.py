@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import uuid
 from dataclasses import dataclass
 
@@ -10,6 +11,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from src.openship import config
 from src.openship.artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
 from src.openship.artifacts.models import Artifact
 from src.openship.artifacts.service import (
@@ -20,9 +22,12 @@ from src.openship.artifacts.service import (
 )
 from src.openship.chat.models import Conversation
 from src.openship.events.service import append_event
+from src.openship.runs.models import ACTIVE_RUN_STATUSES, Run
 from src.openship.runs.tasks.models import TaskInputBinding, TaskRecord, TaskStepAttempt
+from src.openship.sandboxes.models import WorkflowSandbox
 
 from .models import ConversationWorkspace
+from .store import ConversationWorkspaceStore
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,12 +238,64 @@ def _append_deleted_event(db: Session, artifact: Artifact) -> None:
     )
 
 
+def _ensure_workspace_not_in_use(
+    db: Session,
+    conversation_id: uuid.UUID,
+    project_id: uuid.UUID,
+) -> None:
+    """Refuse purge while an active run or active sandbox holds the conversation."""
+    active_run = (
+        db.query(Run.id)
+        .filter(
+            Run.conversation_id == conversation_id,
+            Run.project_id == project_id,
+            Run.status.in_(ACTIVE_RUN_STATUSES),
+        )
+        .first()
+    )
+    active_sandbox = (
+        db.query(WorkflowSandbox.id)
+        .filter(
+            WorkflowSandbox.conversation_id == conversation_id,
+            WorkflowSandbox.project_id == project_id,
+            WorkflowSandbox.status.in_(("requested", "active")),
+        )
+        .first()
+    )
+    if active_run is not None or active_sandbox is not None:
+        raise _purge_conflict(
+            "workspace_in_use",
+            "Workspace cannot be purged while a run or sandbox is active",
+        )
+
+
+def _configured_workspace_store(
+    workspace_store: ConversationWorkspaceStore | None,
+) -> ConversationWorkspaceStore | None:
+    """Return a workspace store if the target workspace_root exists on disk."""
+    if workspace_store is not None:
+        return workspace_store if os.path.lexists(workspace_store.root) else None
+    ws_settings = config.settings
+    if not os.path.lexists(ws_settings.workspace_root):
+        return None
+    return ConversationWorkspaceStore(
+        ws_settings.workspace_root,
+        max_bytes=ws_settings.workspace_max_bytes,
+        max_files=ws_settings.workspace_max_files,
+        max_file_bytes=ws_settings.workspace_max_file_bytes,
+        grep_max_files=ws_settings.workspace_grep_max_files,
+        grep_max_bytes=ws_settings.workspace_grep_max_bytes,
+        grep_timeout_seconds=ws_settings.workspace_grep_timeout_seconds,
+    )
+
+
 def purge_workspace(
     db: Session,
     store: LocalArtifactStore,
     plan: PurgePlan,
     *,
     dry_run: bool = False,
+    workspace_store: ConversationWorkspaceStore | None = None,
 ) -> PurgeReport:
     """Apply the reviewed plan with the artifact tombstone/unlink protocol."""
     workspace_id = uuid.UUID(plan.workspace_id)
@@ -258,6 +315,9 @@ def purge_workspace(
     ):
         raise ArtifactStorageError("purge plan does not match the bound workspace storage")
     store.verify()
+    active_workspace_store = _configured_workspace_store(workspace_store)
+    if active_workspace_store is not None:
+        active_workspace_store.verify()
 
     conversation = (
         db.query(Conversation)
@@ -270,6 +330,8 @@ def purge_workspace(
     )
     if conversation is None:
         raise _not_found()
+    conversation_id = conversation.id
+    _ensure_workspace_not_in_use(db, conversation_id, conversation.project_id)
 
     # Revalidate the entire reviewed set under the conversation lock before any
     # state changes. Mark every artifact deleting in one transaction so new run
@@ -370,6 +432,9 @@ def purge_workspace(
         except (HTTPException, ArtifactStorageError, SQLAlchemyError, ValueError):
             db.rollback()
             failed += 1
+
+    if active_workspace_store is not None:
+        active_workspace_store.purge_conversation_dir(conversation_id)
 
     return PurgeReport(
         workspace_id=plan.workspace_id,

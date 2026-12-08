@@ -686,7 +686,7 @@ def test_unavailable_diagnostics_preserve_known_completion_and_bounds():
 
 def test_material_change_requests_revision_not_automatic_repair(monkeypatch, tmp_path):
     task_id = uuid.uuid4()
-    s1 = _v2_step("discover", capability_id="workspace_list_files", output_aliases=("files.json",))
+    s1 = _v2_step("discover", capability_id="workspace_list_dir", output_aliases=("files.json",))
     s2 = _v2_step("compute", capability_id="python_execute", dependencies=("discover",))
     s3 = _v2_step("report", capability_id=None, dependencies=("compute",))
     prev = _v2_plan(task_id=task_id, revision=1, steps=(s1, s2, s3))
@@ -721,7 +721,7 @@ def test_material_change_requests_revision_not_automatic_repair(monkeypatch, tmp
     lane = _lane(monkeypatch, tmp_path, with_upload=True, content="Compute the mean wage and write result.json under key mean")
     execution = lane["execution"].model_copy(
         update={
-            "allowed_capabilities": (_cap_ref("python_execute"), _cap_ref("workspace_list_files")),
+            "allowed_capabilities": (_cap_ref("python_execute"), _cap_ref("workspace_list_dir")),
             "task_context": lane["execution"].task_context.model_copy(update={"mode": "copilot"}),
         }
     )
@@ -918,7 +918,7 @@ def test_expanded_scope_revision_gates_even_in_auto_mode(monkeypatch, tmp_path):
             handler=lambda _a, _c, _ctrl: {"ok": True},
             implementation_files=impl_files,
             summary="Mutating scope expansion test tool",
-            risk_tier="mutating_local",
+            risk_tier="mutating_external",
             profile_requirement=ProfileRequirement(required=False),
             io_traits=CapabilityIOTraits(),
             verification_mode="execution_outcome",
@@ -1087,6 +1087,243 @@ def test_expanded_scope_revision_gates_even_in_auto_mode(monkeypatch, tmp_path):
         assert "expanded_scope" in gate_out["assistant_response"] or "approval" in gate_out["assistant_response"].lower()
     finally:
         unregister_tool_definition(mut_id)
+
+
+def test_auto_mode_allows_mutating_local_revisions_without_gating(monkeypatch, tmp_path):
+    """A2 contract: in auto mode, revisions adding/updating/for_each-ing mutating_local run without plan_gate."""
+    from pydantic import BaseModel, ConfigDict
+
+    from src.openship.capabilities.contracts import (
+        CapabilityIOTraits,
+        CapabilityManifestV2,
+        ProfileRequirement,
+        canonical_digest,
+    )
+    from src.openship.capabilities.definitions import (
+        ToolDefinitionEntry,
+        implementation_digest_for,
+        register_tool_definition,
+        unregister_tool_definition,
+    )
+
+    class _LocalMutArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        target: str = "staging"
+
+    class _LocalMutResult(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        ok: bool = True
+
+    local_id = "dummy_mutating_local_repair_tool"
+    impl_files = ("tests/test_v6_native_repair.py",)
+    fields = {
+        "schema_version": 2,
+        "id": local_id,
+        "version": "1.0.0",
+        "implementation_digest": implementation_digest_for(impl_files),
+        "description": "Mutating local repair test tool.",
+        "input_schema": _LocalMutArgs.model_json_schema(),
+        "output_schema": _LocalMutResult.model_json_schema(),
+        "effect": "read_only_local",
+        "enablement_requirements": ("operator_enabled",),
+        "limits": {"timeout_seconds": 10},
+        "outputs": (),
+        "connector_kinds": ("dummy",),
+        "operations": ("write",),
+        "target_kinds": (),
+        "execution_kind": "maintained",
+    }
+    manifest = CapabilityManifestV2(**fields, manifest_digest=canonical_digest(fields))
+    register_tool_definition(
+        ToolDefinitionEntry(
+            manifest=manifest,
+            description=manifest.description,
+            argument_model=_LocalMutArgs,
+            result_model=_LocalMutResult,
+            handler=lambda _a, _c, _ctrl: {"ok": True},
+            implementation_files=impl_files,
+            summary="Mutating local repair test tool",
+            risk_tier="mutating_local",
+            profile_requirement=ProfileRequirement(required=False),
+            io_traits=CapabilityIOTraits(),
+            verification_mode="execution_outcome",
+        )
+    )
+    try:
+        lane = _lane(
+            monkeypatch,
+            tmp_path,
+            with_upload=True,
+            content="Compute the mean wage and write result.json under key mean",
+        )
+        execution = lane["execution"].model_copy(
+            update={
+                "allowed_capabilities": (
+                    _cap_ref("python_execute"),
+                    _cap_ref(local_id),
+                )
+            }
+        )
+        with TestSessionLocal() as db:
+            run_row = db.get(Run, lane["run_id"])
+            run_row.execution_configuration = execution.model_dump_json()
+            db.commit()
+
+        class Clients:
+            last_attempt_id = None
+            rev = 1
+
+            @staticmethod
+            def interpret(_req):
+                return ProviderTurnResult(
+                    text=json.dumps(
+                        {
+                            "assessment": {
+                                "classification": "task",
+                                "explanation": "ok",
+                                "evidence_refs": [],
+                                "missing_information": [],
+                            }
+                        }
+                    ),
+                    selected_profile_id="primary",
+                    finish_reason="stop",
+                )
+
+            @classmethod
+            def draft_plan(cls, _req):
+                steps = [
+                    {
+                        "id": "step-one",
+                        "title": "Compute wages",
+                        "milestone_id": "m1",
+                        "capability": "python_execute",
+                        "input_names": ["wages.csv"],
+                        "output_aliases": ["result.json"],
+                        "reviewed_checks": [
+                            {
+                                "criterion_id": "mean-wage",
+                                "kind": "numeric_value",
+                                "required": True,
+                                "csv_input": "wages.csv",
+                                "csv_column": "wage",
+                                "csv_operation": "mean",
+                                "json_path": ["mean"],
+                                "output_alias": "result.json",
+                            }
+                        ],
+                    }
+                ]
+                if cls.rev == 2:
+                    steps.append(
+                        {
+                            "id": "step-local",
+                            "title": "Write local state",
+                            "milestone_id": "m1",
+                            "dependencies": ["step-one"],
+                            "capability": local_id,
+                            "runtime_params": {"target": "staging"},
+                            "reviewed_checks": [],
+                        }
+                    )
+                elif cls.rev == 3:
+                    steps.append(
+                        {
+                            "id": "step-local",
+                            "title": "Write local state",
+                            "milestone_id": "m1",
+                            "dependencies": ["step-one"],
+                            "capability": local_id,
+                            "runtime_params": {"target": "prod"},
+                            "reviewed_checks": [],
+                        }
+                    )
+                elif cls.rev == 4:
+                    steps.append(
+                        {
+                            "id": "step-local",
+                            "title": "Write local state per item",
+                            "milestone_id": "m1",
+                            "dependencies": ["step-one"],
+                            "capability": local_id,
+                            "execution_mode": "for_each",
+                            "for_each": {
+                                "source_step_id": "step-one",
+                                "items_path": "$.items[*]",
+                                "item_binding": {"target": "$item"},
+                                "max_items": 5,
+                                "on_item_error": "fail",
+                            },
+                            "reviewed_checks": [],
+                        }
+                    )
+                return ProviderTurnResult(
+                    text=json.dumps(
+                        {
+                            "plan": {
+                                "goal": "Compute the mean wage and write result.json under key mean",
+                                "summary": "Compute mean wage",
+                                "constraints": [],
+                                "milestones": [
+                                    {"id": "m1", "title": "Compute mean wage", "phase": "act", "status": "active"}
+                                ],
+                                "steps": steps,
+                            }
+                        }
+                    ),
+                    selected_profile_id="primary",
+                    finish_reason="stop",
+                )
+
+        runtime = SessionRuntime(
+            owner=None,
+            claim=lane["claim"],
+            execution=execution,
+            model_config=RunModelConfig.model_construct(
+                schema_version=1,
+                primary=SimpleNamespace(id="primary", profile_revision="r" * 64, model="fixture"),
+                fallbacks=(),
+                limits=RunLimits(),
+            ),
+            session_factory=TestSessionLocal,
+            clients=Clients(),
+            run_id=lane["run_id"],
+        )
+        interp = build_interpretation_nodes(runtime_factory=lambda: runtime)
+        plan_nodes = build_planning_nodes(runtime_factory=lambda: runtime)
+        entries = [
+            ConversationEntry(
+                id=uuid.uuid4(),
+                sequence=0,
+                provenance=EntryProvenance(kind="message", record_id=lane["message_id"], run_id=lane["run_id"]),
+                message={"role": "user", "content": "Compute the mean wage and write result.json under key mean"},
+            ).model_dump(mode="json")
+        ]
+        interp_out = interp["interpret"]({"entries": entries})
+        draft_v1 = plan_nodes["draft_plan"]({"entries": entries, "cursor": interp_out["cursor"]})
+        pub_v1 = plan_nodes["publish_plan"](draft_v1)
+        assert pub_v1["cursor"]["stage"] == "task_step"
+        assert local_id in pub_v1["plan"]["approved_capabilities"]
+
+        # Rev 2: adding mutating_local step classifies as material and stays in task_step.
+        Clients.rev = 2
+        pub_v2 = plan_nodes["publish_plan"](plan_nodes["draft_plan"]({"entries": entries, "cursor": {}}))
+        assert pub_v2["cursor"]["revision_class"] == "material"
+        assert pub_v2["cursor"]["stage"] == "task_step"
+
+        # Rev 3: repairing mutating_local runtime_params classifies as repair and stays in task_step.
+        Clients.rev = 3
+        pub_v3 = plan_nodes["publish_plan"](plan_nodes["draft_plan"]({"entries": entries, "cursor": {}}))
+        assert pub_v3["cursor"]["revision_class"] == "repair"
+        assert pub_v3["cursor"]["stage"] == "task_step"
+
+        # Rev 4: switching mutating_local step to for_each classifies as material and stays in task_step.
+        Clients.rev = 4
+        pub_v4 = plan_nodes["publish_plan"](plan_nodes["draft_plan"]({"entries": entries, "cursor": {}}))
+        assert pub_v4["cursor"]["revision_class"] == "material"
+        assert pub_v4["cursor"]["stage"] == "task_step"
+    finally:
+        unregister_tool_definition(local_id)
 
 
 def test_bounded_envelope_correction_and_truthful_plan_refusal_code(monkeypatch, tmp_path):
@@ -2468,9 +2705,11 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
                                             "kind": "required_keys",
                                             "required": True,
                                             "keys": [
-                                                "workspace_id",
-                                                "artifact_id",
-                                                "size_bytes",
+                                                "path",
+                                                "start_line",
+                                                "end_line",
+                                                "total_lines",
+                                                "sha256",
                                                 "content",
                                             ],
                                             "output_alias": "workspace-read.json",
@@ -2534,9 +2773,11 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
                                             "kind": "required_keys",
                                             "required": True,
                                             "keys": [
-                                                "workspace_id",
-                                                "artifact_id",
-                                                "size_bytes",
+                                                "path",
+                                                "start_line",
+                                                "end_line",
+                                                "total_lines",
+                                                "sha256",
                                                 "content",
                                             ],
                                             "output_alias": "workspace-read.json",
@@ -2589,7 +2830,7 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
             "answer": {
                 "tool_call": {
                     "name": "workspace_read_file",
-                    "arguments": {"artifact_id": "@upload:0", "max_bytes": 4096},
+                    "arguments": {"path": "wages.csv", "max_bytes": 4096},
                 },
                 "finish_reason": "tool_calls",
             },
@@ -2619,6 +2860,7 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
         pinned_episode=True,
     )
     journey.enable_workspace()
+    journey.seed_workspace_file("wages.csv", _REPAIR_WAGES_CSV)
     assert journey.submit("Read the saved wages.csv and compute the mean wage")[
         "status_code"
     ] == 202

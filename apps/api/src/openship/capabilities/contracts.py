@@ -66,7 +66,7 @@ class CapabilityManifest(FrozenModel):
     manifest_digest: str = Field(pattern=SHA256_PATTERN)
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
-    effect: Literal["read_only_external", "read_only_local"]
+    effect: Literal["read_only_external", "read_only_local", "mutating_local"]
     enablement_requirements: tuple[str, ...] = ()
     limits: dict[str, int | float | str]
     outputs: tuple[OutputPolicy, ...]
@@ -94,7 +94,7 @@ class CapabilityManifestV2(FrozenModel):
     description: str = Field(min_length=1, max_length=1024)
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
-    effect: Literal["read_only_external", "read_only_local"]
+    effect: Literal["read_only_external", "read_only_local", "mutating_local"]
     enablement_requirements: tuple[str, ...] = ()
     limits: dict[str, int | float | str]
     outputs: tuple[OutputPolicy, ...]
@@ -191,7 +191,7 @@ class CapabilitySummary(FrozenModel):
     manifest_digest: str = Field(pattern=SHA256_PATTERN)
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
-    effect: Literal["read_only_external", "read_only_local"]
+    effect: Literal["read_only_external", "read_only_local", "mutating_local"]
     enabled: StrictBool
     deployment_restricted: StrictBool = False
     available: StrictBool
@@ -214,7 +214,7 @@ class ProjectCapabilitySummary(FrozenModel):
     manifest_digest: str = Field(pattern=SHA256_PATTERN)
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
-    effect: Literal["read_only_external", "read_only_local"]
+    effect: Literal["read_only_external", "read_only_local", "mutating_local"]
     permitted: StrictBool
     policy_enabled: StrictBool = True
     deployment_restricted: StrictBool = False
@@ -456,6 +456,7 @@ class ToolInvocationContext:
         "operation_id",
         "reserved_artifact_id",
         "session_factory",
+        "workspace_store",
     )
 
     def __init__(
@@ -469,6 +470,7 @@ class ToolInvocationContext:
         aws_access_factory=None,
         claim=None,
         reserved_artifact_id=None,
+        workspace_store=None,
     ):
         self.authorization = authorization
         self.execution = execution
@@ -479,6 +481,7 @@ class ToolInvocationContext:
         self.aws_access_factory = aws_access_factory
         self.claim = claim
         self.reserved_artifact_id = reserved_artifact_id
+        self.workspace_store = workspace_store
         self._aws_accesses = []
 
     async def close_runtime_accesses(self) -> None:

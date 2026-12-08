@@ -127,6 +127,16 @@ class Settings(BaseSettings):
     artifact_incomplete_uploads_per_conversation: int = Field(default=2, ge=1, le=2)
     artifact_staging_retention_seconds: int = Field(default=600, ge=60)
 
+    # Persistent per-conversation workspace root and execution bounds.
+    workspace_root: Path = Path("var/workspaces")
+    workspace_host_root: str = ""
+    workspace_max_bytes: int = Field(default=256 * 1024 * 1024, ge=1)
+    workspace_max_files: int = Field(default=10_000, ge=1)
+    workspace_max_file_bytes: int = Field(default=16 * 1024 * 1024, ge=1)
+    workspace_grep_max_files: int = Field(default=2_000, ge=1)
+    workspace_grep_max_bytes: int = Field(default=16 * 1024 * 1024, ge=1)
+    workspace_grep_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+
     # Database
     database_url: str = "postgresql+psycopg2://postgres:change_me@localhost:5432/openship"
 
