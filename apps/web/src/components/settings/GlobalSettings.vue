@@ -22,6 +22,7 @@ const workspaceWriteIds = new Set([
   'workspace_edit_file',
   'workspace_delete',
   'workspace_move',
+  'workspace_register_artifact',
 ])
 const groupedIds = new Set([...awsReadIds, ...workspaceReadIds, ...workspaceWriteIds])
 
@@ -83,6 +84,7 @@ const toolLabels: Record<string, string> = {
   workspace_edit_file: 'Edit workspace file',
   workspace_delete: 'Delete workspace file',
   workspace_move: 'Move workspace file',
+  workspace_register_artifact: 'Register workspace file as artifact',
 }
 
 function toolLabel(id: string): string {

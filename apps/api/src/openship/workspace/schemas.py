@@ -193,3 +193,28 @@ class WorkspaceMoveResult(WorkspaceContract):
     src_path: str
     dst_path: str
     moved: bool
+
+
+class WorkspaceRegisterArtifactRequest(WorkspaceContract):
+    path: str = Field(min_length=1, max_length=1024)
+    display_name: str | None = Field(default=None, min_length=1, max_length=255)
+    media_type: str | None = Field(default=None, min_length=1, max_length=127)
+    request_key: str | None = Field(default=None, min_length=1, max_length=255)
+
+
+class WorkspaceRegisterArtifactArguments(WorkspaceContract):
+    path: str = Field(min_length=1, max_length=1024)
+    display_name: str | None = Field(default=None, min_length=1, max_length=255)
+    media_type: str | None = Field(default=None, min_length=1, max_length=127)
+
+
+class WorkspaceRegisterArtifactResult(WorkspaceContract):
+    path: str
+    artifact_id: UUID
+    name: str = Field(min_length=1, max_length=255)
+    media_type: str = Field(min_length=1, max_length=127)
+    size_bytes: int = Field(ge=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    kind: Literal["search_result", "upload", "cloud_observation", "analysis_output"]
+    source: str = Field(min_length=1, max_length=32)
+    status: Literal["staging", "ready", "deleting", "deleted", "unavailable"]

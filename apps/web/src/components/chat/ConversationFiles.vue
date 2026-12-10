@@ -31,6 +31,8 @@ const props = withDefaults(defineProps<{
   selectedTreePath?: string | null
   selectedSlice?: WorkspaceFileSlice | null
   readingTreePath?: string | null
+  registeringPath?: string | null
+  syncedPaths?: string[]
 }>(), {
   readOnly: false,
   treePath: '.',
@@ -42,6 +44,8 @@ const props = withDefaults(defineProps<{
   selectedTreePath: null,
   selectedSlice: null,
   readingTreePath: null,
+  registeringPath: null,
+  syncedPaths: () => [],
 })
 
 const emit = defineEmits<{
@@ -55,19 +59,41 @@ const emit = defineEmits<{
   'select-tree-file': [conversationId: string, path: string]
   'read-more-slice': [conversationId: string]
   'download-tree-file': [conversationId: string, path: string, name: string]
+  'register-tree-file': [conversationId: string, path: string]
 }>()
 
-const activeTab = ref<'artifacts' | 'workspace'>('artifacts')
+type FilesFilterTab = 'all' | 'artifacts' | 'workspace'
+const activeTab = ref<FilesFilterTab>('artifacts')
 
 watch(() => props.conversationId, () => {
   activeTab.value = 'artifacts'
 })
 
-function switchTab(tab: 'artifacts' | 'workspace'): void {
+function switchTab(tab: FilesFilterTab): void {
   activeTab.value = tab
-  if (tab === 'workspace') {
+  if (tab === 'workspace' || tab === 'all') {
     emit('navigate-tree', props.conversationId, props.treePath || '.')
   }
+}
+
+const showArtifactsSection = computed(() => activeTab.value === 'all' || activeTab.value === 'artifacts')
+const showWorkspaceSection = computed(() => activeTab.value === 'all' || activeTab.value === 'workspace')
+
+const syncedPathSet = computed(() => new Set(props.syncedPaths))
+const readyArtifactNames = computed(() => {
+  const names = new Set<string>()
+  for (const file of props.files) {
+    if (file.status === 'ready') names.add(file.name)
+  }
+  return names
+})
+
+function isSyncedUpload(entry: WorkspaceTreeEntry): boolean {
+  return entry.type === 'file' && (entry.path.startsWith('uploads/') || syncedPathSet.value.has(entry.path))
+}
+
+function isRegisteredArtifact(entry: WorkspaceTreeEntry): boolean {
+  return entry.type === 'file' && (readyArtifactNames.value.has(entry.name) || readyArtifactNames.value.has(entry.path))
 }
 
 const treeBreadcrumbs = computed(() => {
@@ -90,6 +116,14 @@ const fileCount = computed(() => props.workspace?.quota.committed_count ?? props
 const quotaLabel = computed(() => {
   if (!props.workspace) return ''
   return `${formatBytes(props.workspace.quota.committed_bytes)} of ${formatBytes(props.workspace.quota.max_bytes)} used`
+})
+const countQuotaLabel = computed(() => {
+  if (!props.workspace) return ''
+  return `${props.workspace.quota.committed_count} / ${props.workspace.quota.max_count} artifacts`
+})
+const workingEntriesLabel = computed(() => {
+  const count = props.treeEntries.length
+  return `${count} working ${count === 1 ? 'entry' : 'entries'}`
 })
 const selectedFile = computed(() =>
   props.files.find((file) => file.id === props.selectedArtifactId) ?? null,
@@ -149,39 +183,65 @@ function isJsonFile(file: ArtifactSummary): boolean {
     class="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-4 pb-4"
     data-testid="conversation-files"
   >
-    <div
-      class="flex shrink-0 items-center gap-1 border-b border-border pt-2"
-      role="tablist"
-      aria-label="Conversation file views"
-    >
-      <button
-        type="button"
-        role="tab"
-        data-testid="tab-saved-artifacts"
-        :aria-selected="activeTab === 'artifacts'"
-        class="border-b-2 px-2.5 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        :class="activeTab === 'artifacts' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'"
-        @click="switchTab('artifacts')"
+    <div class="flex shrink-0 flex-col gap-2 border-b border-border pt-2 pb-2.5">
+      <div
+        class="inline-flex w-fit items-center gap-1 rounded-md bg-muted p-1"
+        role="tablist"
+        aria-label="Conversation file views"
       >
-        Saved artifacts
-      </button>
-      <button
-        type="button"
-        role="tab"
-        data-testid="tab-workspace-files"
-        :aria-selected="activeTab === 'workspace'"
-        class="border-b-2 px-2.5 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        :class="activeTab === 'workspace' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'"
-        @click="switchTab('workspace')"
+        <button
+          type="button"
+          role="tab"
+          data-testid="tab-all-files"
+          :aria-selected="activeTab === 'all'"
+          class="rounded px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          :class="activeTab === 'all' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+          @click="switchTab('all')"
+        >
+          All
+        </button>
+        <button
+          type="button"
+          role="tab"
+          data-testid="tab-saved-artifacts"
+          :aria-selected="activeTab === 'artifacts'"
+          class="rounded px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          :class="activeTab === 'artifacts' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+          @click="switchTab('artifacts')"
+        >
+          Artifacts
+        </button>
+        <button
+          type="button"
+          role="tab"
+          data-testid="tab-workspace-files"
+          :aria-selected="activeTab === 'workspace'"
+          class="rounded px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          :class="activeTab === 'workspace' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+          @click="switchTab('workspace')"
+        >
+          Workspace
+        </button>
+      </div>
+
+      <div
+        class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground"
+        data-testid="conversation-files-quotas"
       >
-        Workspace files
-      </button>
+        <span class="font-medium text-foreground">{{ fileCount }} {{ fileCount === 1 ? 'file' : 'files' }}</span>
+        <span v-if="countQuotaLabel">{{ countQuotaLabel }}</span>
+        <span v-if="quotaLabel" class="truncate">{{ quotaLabel }}</span>
+        <span v-if="showWorkspaceSection" class="ml-auto truncate">{{ workingEntriesLabel }}</span>
+      </div>
     </div>
 
-    <template v-if="activeTab === 'artifacts'">
-      <div class="flex shrink-0 items-center gap-2 border-b border-border pb-3 text-xs text-muted-foreground">
-        <span class="font-medium text-foreground">{{ fileCount }} {{ fileCount === 1 ? 'file' : 'files' }}</span>
-        <span v-if="quotaLabel" class="ml-auto truncate">{{ quotaLabel }}</span>
+    <div
+      v-if="showArtifactsSection"
+      class="flex min-h-0 flex-col gap-2"
+      :class="activeTab === 'all' ? 'shrink-0' : 'flex-1 overflow-hidden'"
+    >
+      <div v-if="activeTab === 'all'" class="flex shrink-0 items-center justify-between text-xs font-medium text-muted-foreground">
+        <span>Registered artifacts</span>
       </div>
       <p v-if="error" class="shrink-0 text-xs text-destructive" role="alert">{{ error }}</p>
       <p v-if="workspace?.status === 'unavailable'" class="shrink-0 text-sm text-destructive" role="status">
@@ -285,9 +345,17 @@ function isJsonFile(file: ArtifactSummary): boolean {
       >
         {{ loadingMore ? 'Loading…' : 'Load more files' }}
       </button>
-    </template>
+    </div>
 
-    <div v-else class="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden" data-testid="workspace-tree">
+    <div
+      v-if="showWorkspaceSection"
+      class="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden"
+      :class="{ 'border-t border-border pt-3': activeTab === 'all' }"
+      data-testid="workspace-tree"
+    >
+      <div v-if="activeTab === 'all'" class="flex shrink-0 items-center justify-between text-xs font-medium text-muted-foreground">
+        <span>Working files</span>
+      </div>
       <div class="flex shrink-0 items-center justify-between gap-2 border-b border-border pb-2 text-xs">
         <nav aria-label="Workspace path" class="flex min-w-0 flex-wrap items-center gap-1">
           <button
@@ -353,9 +421,41 @@ function isJsonFile(file: ArtifactSummary): boolean {
             <Icon name="chevron-right" class="text-muted-foreground" />
           </button>
           <div v-else class="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 px-2 py-2">
-            <span class="col-span-2 min-w-0 break-words text-sm" :title="entry.path">{{ entry.name }}</span>
+            <div class="col-span-2 flex min-w-0 flex-wrap items-center gap-1.5">
+              <span class="min-w-0 break-words text-sm" :title="entry.path">{{ entry.name }}</span>
+              <span
+                v-if="isSyncedUpload(entry)"
+                data-testid="workspace-entry-synced-badge"
+                class="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+              >
+                Synced upload
+              </span>
+              <span
+                v-if="isRegisteredArtifact(entry)"
+                data-testid="workspace-entry-artifact-badge"
+                class="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary"
+              >
+                Artifact
+              </span>
+            </div>
             <span class="shrink-0 text-xs text-muted-foreground">{{ formatBytes(entry.size) }}</span>
             <div class="flex shrink-0 items-center gap-1">
+              <button
+                v-if="entry.type === 'file'"
+                type="button"
+                data-testid="register-workspace-file-button"
+                class="inline-flex h-7 items-center gap-1 rounded px-2 text-xs font-medium text-primary hover:bg-muted disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                :aria-label="registeringPath === entry.path ? `Registering ${entry.name}` : `Register ${entry.name} as artifact`"
+                :title="registeringPath === entry.path ? `Registering ${entry.name}` : 'Register as Artifact'"
+                :disabled="props.readOnly || registeringPath === entry.path"
+                @click="emit('register-tree-file', conversationId, entry.path)"
+              >
+                <Icon
+                  :name="registeringPath === entry.path ? 'spinner' : 'plus'"
+                  :class="{ 'animate-spin': registeringPath === entry.path }"
+                />
+                <span>{{ registeringPath === entry.path ? 'Registering…' : 'Register as Artifact' }}</span>
+              </button>
               <button
                 v-if="entry.type === 'file'"
                 type="button"

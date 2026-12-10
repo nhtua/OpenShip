@@ -31,30 +31,46 @@ def parse_arguments() -> argparse.Namespace:
     return arguments
 
 
-def ensure_workspace_host_root(raw_path: str) -> str | None:
-    cleaned = raw_path.strip()
-    if not cleaned:
-        print("workspace host root must not be empty")
-        return None
-    normalized = cleaned.rstrip(os.sep) or os.sep
+def _ensure_real_dir(raw_path: str, label: str) -> str | None:
+    normalized = raw_path.rstrip(os.sep) or os.sep
     if os.path.islink(normalized):
-        print(f"workspace host root must not be a symlink: {raw_path}")
+        print(f"{label} must not be a symlink: {raw_path}")
         return None
     if os.path.exists(normalized):
         if not os.path.isdir(normalized):
-            print(f"workspace host root is not a directory: {raw_path}")
+            print(f"{label} is not a directory: {raw_path}")
             return None
     else:
         try:
             os.makedirs(normalized, mode=0o755, exist_ok=True)
         except OSError as exc:
-            print(f"failed to create workspace host root {raw_path}: {exc}")
+            print(f"failed to create {label} {raw_path}: {exc}")
             return None
     canonical = os.path.realpath(normalized)
     if not os.path.isdir(canonical) or os.path.islink(canonical):
-        print(f"workspace host root is not a real directory: {raw_path}")
+        print(f"{label} is not a real directory: {raw_path}")
         return None
     return canonical
+
+
+def ensure_workspace_host_root(raw_path: str) -> tuple[str, str] | None:
+    cleaned = raw_path.strip()
+    if not cleaned:
+        print("workspace host root must not be empty")
+        return None
+    canonical_root = _ensure_real_dir(cleaned, "workspace host root")
+    if canonical_root is None:
+        return None
+    canonical_workspaces = _ensure_real_dir(
+        os.path.join(canonical_root, "workspaces"), "workspace host workspaces dir"
+    )
+    if canonical_workspaces is None:
+        return None
+    if _ensure_real_dir(
+        os.path.join(canonical_root, "artifacts"), "workspace host artifacts dir"
+    ) is None:
+        return None
+    return canonical_root, canonical_workspaces
 
 
 def private_regular_file(path: str, label: str) -> bool:
@@ -77,9 +93,10 @@ def create_private_file(path: str, content: str) -> None:
 
 def main() -> int:
     arguments = parse_arguments()
-    abs_workspace_root = ensure_workspace_host_root(arguments.workspace_host_root)
-    if abs_workspace_root is None:
+    resolved = ensure_workspace_host_root(arguments.workspace_host_root)
+    if resolved is None:
         return 2
+    _, abs_workspaces_subdir = resolved
     key_path = arguments.key_file
     map_path = arguments.auth_map_file
     created: list[str] = []
@@ -123,18 +140,12 @@ def main() -> int:
             return 2
         storage = parsed.get("storage")
         allowed = storage.get("allowed_host_paths") if isinstance(storage, dict) else None
-        if (
-            not isinstance(allowed, list)
-            or not allowed
-            or not all(
-                isinstance(entry, str)
-                and entry.strip()
-                and workspace_placeholder not in entry
-                for entry in allowed
-            )
-        ):
+        # The sandbox may mount only this installation's workspaces subtree: an
+        # existing config with a broader path must fail preflight, not pass.
+        if allowed != [abs_workspaces_subdir]:
             print(
-                f"installation config is missing non-empty [storage] allowed_host_paths: {output_path}"
+                "installation config [storage] allowed_host_paths must be exactly "
+                f"{json.dumps([abs_workspaces_subdir])}: {output_path}"
             )
             return 2
     else:
@@ -151,7 +162,7 @@ def main() -> int:
             print("the config template must name the workspace host root placeholder exactly once")
             return 2
         rendered = template.replace(placeholder, images["execd_image"]).replace(
-            quoted_workspace_placeholder, json.dumps(abs_workspace_root)
+            quoted_workspace_placeholder, json.dumps(abs_workspaces_subdir)
         )
         if placeholder in rendered or workspace_placeholder in rendered:
             print("rendered config must not retain template placeholders")

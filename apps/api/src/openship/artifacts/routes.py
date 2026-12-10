@@ -59,7 +59,13 @@ def configured_store() -> LocalArtifactStore:
     storage_id = settings.artifact_storage_id
     if storage_id is None:
         raise ArtifactStorageError("artifact storage identity is not configured")
-    return LocalArtifactStore(settings.artifact_root, storage_id)
+    if settings.artifact_root is not None:
+        return LocalArtifactStore(settings.artifact_root, storage_id)
+    return LocalArtifactStore(
+        settings.workspace_root / "artifacts",
+        storage_id,
+        anchor_root=settings.workspace_root,
+    )
 
 
 def _owned_conversation(db: Session, user_id: uuid.UUID, conversation_id: str) -> Conversation:

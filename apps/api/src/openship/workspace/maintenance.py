@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 from fastapi import HTTPException
 from sqlalchemy import or_, select
@@ -25,9 +26,11 @@ from src.openship.events.service import append_event
 from src.openship.runs.models import ACTIVE_RUN_STATUSES, Run
 from src.openship.runs.tasks.models import TaskInputBinding, TaskRecord, TaskStepAttempt
 from src.openship.sandboxes.models import WorkflowSandbox
+from src.openship.sandboxes.source_versions import SourceVersion
 
 from .models import ConversationWorkspace
-from .store import ConversationWorkspaceStore
+from .posix import PosixStorageError, open_dir_rel
+from .store import ConversationWorkspaceStore, WorkspaceStoreError
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,8 +90,9 @@ def _session_lineage_artifact():
     """Predicate: the artifact is bound to live session lineage.
 
     Either it is the diagnostic snapshot of a v6 task attempt (the session's
-    task evidence) or a task input binding carries the session authority -
-    routine maintenance must never touch those bytes.
+    task evidence), a task input binding carries the session authority, or a
+    ready python source version references it (its RESTRICT foreign key
+    outlives every purge) - routine maintenance must never touch those bytes.
     """
     v6_diagnostic = (
         select(TaskStepAttempt.id)
@@ -111,7 +115,12 @@ def _session_lineage_artifact():
         )
         .exists()
     )
-    return or_(v6_diagnostic, session_authority)
+    source_snapshot = (
+        select(SourceVersion.id)
+        .where(SourceVersion.artifact_id == Artifact.id)
+        .exists()
+    )
+    return or_(v6_diagnostic, session_authority, source_snapshot)
 
 
 def _session_lineage_artifact_bound(db: Session, artifact: Artifact) -> bool:
@@ -133,7 +142,10 @@ def _session_lineage_artifact_bound(db: Session, artifact: Artifact) -> bool:
         )
         .count()
     )
-    return diagnostic_hits > 0 or binding_hits > 0
+    source_hits = (
+        db.query(SourceVersion).filter(SourceVersion.artifact_id == artifact.id).count()
+    )
+    return diagnostic_hits > 0 or binding_hits > 0 or source_hits > 0
 
 
 def _item(artifact: Artifact) -> PurgeItem:
@@ -269,17 +281,17 @@ def _ensure_workspace_not_in_use(
         )
 
 
-def _configured_workspace_store(
-    workspace_store: ConversationWorkspaceStore | None,
-) -> ConversationWorkspaceStore | None:
-    """Return a workspace store if the target workspace_root exists on disk."""
-    if workspace_store is not None:
-        return workspace_store if os.path.lexists(workspace_store.root) else None
+def _build_workspace_store(
+    root: Path,
+    *,
+    storage_id: uuid.UUID | None = None,
+    require_storage_id: bool = False,
+) -> ConversationWorkspaceStore:
     ws_settings = config.settings
-    if not os.path.lexists(ws_settings.workspace_root):
-        return None
     return ConversationWorkspaceStore(
-        ws_settings.workspace_root,
+        root,
+        storage_id=storage_id,
+        require_storage_id=require_storage_id,
         max_bytes=ws_settings.workspace_max_bytes,
         max_files=ws_settings.workspace_max_files,
         max_file_bytes=ws_settings.workspace_max_file_bytes,
@@ -287,6 +299,21 @@ def _configured_workspace_store(
         grep_max_bytes=ws_settings.workspace_grep_max_bytes,
         grep_timeout_seconds=ws_settings.workspace_grep_timeout_seconds,
     )
+
+
+def _configured_workspace_store(
+    workspace_store: ConversationWorkspaceStore | None,
+) -> ConversationWorkspaceStore | None:
+    """Return a workspace store if the workspace root or its `workspaces/` dir exists."""
+    if workspace_store is not None:
+        return workspace_store if os.path.lexists(workspace_store.root) else None
+    ws_settings = config.settings
+    workspaces_dir = ws_settings.workspace_root / "workspaces"
+    if not (
+        os.path.lexists(workspaces_dir) or os.path.lexists(ws_settings.workspace_root)
+    ):
+        return None
+    return _build_workspace_store(ws_settings.workspace_root)
 
 
 def purge_workspace(
@@ -316,6 +343,16 @@ def purge_workspace(
         raise ArtifactStorageError("purge plan does not match the bound workspace storage")
     store.verify()
     active_workspace_store = _configured_workspace_store(workspace_store)
+    if (
+        active_workspace_store is None
+        and workspace_store is None
+        and store.anchor_root != store.root
+        and (
+            os.path.lexists(store.anchor_root / "workspaces")
+            or os.path.lexists(store.anchor_root)
+        )
+    ):
+        active_workspace_store = _build_workspace_store(store.anchor_root)
     if active_workspace_store is not None:
         active_workspace_store.verify()
 
@@ -447,15 +484,85 @@ def purge_workspace(
     )
 
 
+def _verify_restored_workspace_store(
+    store: LocalArtifactStore,
+    workspace_store: ConversationWorkspaceStore | None,
+) -> tuple[ConversationWorkspaceStore | None, bool]:
+    """Verify workspace root and `workspaces/` subdir availability on restore."""
+    unified = store.anchor_root != store.root
+    if workspace_store is not None:
+        ws_store: ConversationWorkspaceStore | None = workspace_store
+        require_subdir = unified and bool(workspace_store._subdir_parts)
+    elif unified:
+        ws_store = _build_workspace_store(
+            store.anchor_root,
+            storage_id=store.storage_id,
+            require_storage_id=True,
+        )
+        require_subdir = True
+    else:
+        ws_store = _configured_workspace_store(None)
+        require_subdir = False
+
+    if ws_store is None:
+        return None, True
+
+    try:
+        ws_store.verify()
+        if require_subdir:
+            root_fd = ws_store._open_root()
+            try:
+                ws_fd = ws_store._open_workspaces_dir(root_fd, create=False)
+                os.close(ws_fd)
+            finally:
+                os.close(root_fd)
+    except WorkspaceStoreError:
+        return ws_store, False
+    return ws_store, True
+
+
+def _conversation_dir_healthy(
+    ws_store: ConversationWorkspaceStore,
+    conversation_id: uuid.UUID,
+) -> bool:
+    """True when the conversation directory is absent or a safe real directory."""
+    try:
+        root_fd = ws_store._open_root()
+    except WorkspaceStoreError:
+        return False
+    try:
+        conv_fd = open_dir_rel(
+            root_fd,
+            (*ws_store._subdir_parts, str(conversation_id)),
+            create=False,
+            missing_ok=True,
+        )
+        if conv_fd is not None:
+            os.close(conv_fd)
+        return True
+    except PosixStorageError:
+        return False
+    finally:
+        os.close(root_fd)
+
+
 def verify_restored_artifacts(
     db: Session,
     store: LocalArtifactStore,
+    *,
+    workspace_store: ConversationWorkspaceStore | None = None,
 ) -> RestoreReport:
     """Reconcile metadata against a restored volume without creating or rebinding it."""
     try:
         store.verify()
         storage_available = True
     except ArtifactStorageError:
+        storage_available = False
+
+    ws_store, workspace_root_available = _verify_restored_workspace_store(
+        store, workspace_store
+    )
+    if not workspace_root_available:
         storage_available = False
 
     workspace_rows = (
@@ -480,8 +587,14 @@ def verify_restored_artifacts(
             expected_root = (
                 f"projects/{snapshot.project_id}/conversations/{snapshot.conversation_id}"
             )
+            conv_dir_ok = (
+                True
+                if (not storage_available or ws_store is None)
+                else _conversation_dir_healthy(ws_store, snapshot.conversation_id)
+            )
             bound = (
                 storage_available
+                and conv_dir_ok
                 and snapshot.storage_id == store.storage_id
                 and snapshot.relative_root == expected_root
                 and conversation is not None

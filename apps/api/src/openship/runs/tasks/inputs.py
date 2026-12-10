@@ -20,7 +20,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool, QueuePool
 
 from ...artifacts.contracts import ArtifactRef
-from ...artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
+from ...artifacts.filesystem import ArtifactStorageError
+from ...artifacts.maintenance import configured_store
 from ...artifacts.models import Artifact
 from ...config import settings
 from ...execution.admission import require_live_claim
@@ -187,8 +188,8 @@ def _independent_session(db: Session):
 
 def _verify_artifact_bytes(row: Artifact, reference: ArtifactRef) -> None:
     """Verify stored bytes outside a database lock/transactional row lock."""
-    store = LocalArtifactStore(settings.artifact_root, settings.artifact_storage_id)
     try:
+        store = configured_store()
         with store.open_verified(row) as stream:
             digest = hashlib.sha256()
             size = 0

@@ -199,6 +199,46 @@ def test_sandbox_preflight_rejects_empty_allowed_host_paths_and_exports_workspac
         assert init_failed.returncode != 0
         assert "allowed_host_paths" in init_failed.stdout
 
+    # A pre-existing config counts as prepared only when its allowlist is exactly
+    # this install's workspaces subtree: an over-broad host path must fail preflight.
+    host_root = (tmp_path / ".openship/workspaces").resolve()
+    (host_root / "workspaces").mkdir(parents=True, exist_ok=True)
+    (host_root / "artifacts").mkdir(parents=True, exist_ok=True)
+    canonical = str(host_root / "workspaces")
+    init_args = [
+        "python3",
+        str(scripts / "init_sandbox.py"),
+        "--config-template",
+        str(ROOT / "deploy/sandbox/config.example.toml"),
+        "--config-output",
+        str(tmp_path / "deploy/sandbox/config.local.toml"),
+        "--images-json",
+        str(ROOT / "deploy/sandbox/images.json"),
+        "--key-file",
+        str(tmp_path / "secrets/openship-sandbox-key"),
+        "--auth-map-file",
+        str(tmp_path / "secrets/opensandbox-auth.map"),
+        "--workspace-host-root",
+        str(host_root),
+    ]
+    for over_broad in (
+        '[storage]\nallowed_host_paths = ["/"]\n',
+        '[storage]\nallowed_host_paths = ["/tmp/other-install/workspaces"]\n',
+        f'[storage]\nallowed_host_paths = ["{canonical}", "/tmp/other-install/workspaces"]\n',
+    ):
+        (tmp_path / "deploy/sandbox/config.local.toml").write_text(over_broad)
+        broad = subprocess.run(init_args, capture_output=True, text=True, check=False)
+        assert broad.returncode != 0, over_broad
+        assert "allowed_host_paths" in broad.stdout, over_broad
+
+    # The canonical allowlist is accepted and left untouched.
+    (tmp_path / "deploy/sandbox/config.local.toml").write_text(
+        f'[storage]\nallowed_host_paths = ["{canonical}"]\n'
+    )
+    accepted = subprocess.run(init_args, capture_output=True, text=True, check=False)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert "already prepared" in accepted.stdout
+
     prepare_sandbox_files(tmp_path)
     subprocess.run([str(stack), "-e", "dev", "--sandbox", "status"], env=env, check=True)
     expected = str((tmp_path / ".openship/workspaces").resolve())

@@ -57,6 +57,7 @@ def test_tool_ids_and_connector_kinds_are_independent():
         "workspace_grep",
         "workspace_delete",
         "workspace_move",
+        "workspace_register_artifact",
         "aws_check_connection",
         "aws_s3_bucket_storage",
         "aws_s3_bucket_metadata",
@@ -97,6 +98,7 @@ def test_tool_ids_and_connector_kinds_are_independent():
         "workspace_edit_file",
         "workspace_delete",
         "workspace_move",
+        "workspace_register_artifact",
     ):
         manifest = manifests[capability_id]
         assert manifest.effect == "mutating_local"

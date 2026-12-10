@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Literal, NoReturn
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_
 from sqlalchemy.exc import SQLAlchemyError
@@ -24,6 +24,11 @@ from ..chat.models import Conversation, Message
 from ..chat.schemas import conversation_response
 from ..config import settings
 from ..database.session import get_db
+from .registration import (
+    WorkspaceRegistrationError,
+    register_workspace_file_as_artifact,
+)
+from .schemas import WorkspaceRegisterArtifactRequest
 from .service import WorkspaceServiceError, ensure_workspace
 from .store import ConversationWorkspaceStore, WorkspaceStoreError, _parse_rel_path
 
@@ -231,6 +236,93 @@ async def get_conversation_workspace(
             ),
         },
     }
+
+
+@router.post(
+    "/conversations/{conversation_id}/workspace/files/register",
+    status_code=201,
+    response_model=ArtifactSummary,
+)
+async def register_conversation_workspace_file(
+    conversation_id: str,
+    body: WorkspaceRegisterArtifactRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_jwt),
+):
+    """Snapshot a regular workspace file into immutable conversation artifact storage."""
+    try:
+        conversation_uuid = uuid.UUID(conversation_id)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": {
+                    "code": "invalid_conversation_id",
+                    "message": "Invalid conversation ID format",
+                }
+            },
+        ) from exc
+
+    request_key = body.request_key or idempotency_key
+    try:
+        artifact = register_workspace_file_as_artifact(
+            db,
+            user_id=user.id,
+            conversation_id=conversation_uuid,
+            relative_path=body.path,
+            display_name=body.display_name,
+            media_type=body.media_type,
+            kind="analysis_output",
+            source="user",
+            request_key=request_key,
+            workspace_store=configured_workspace_store(),
+            artifact_store=configured_store(),
+        )
+        db.commit()
+        db.refresh(artifact)
+    except WorkspaceRegistrationError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error": {"code": exc.code, "message": exc.message}},
+        ) from exc
+    except ArtifactStorageError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "code": "artifact_storage_unavailable",
+                    "message": "Artifact storage is unavailable",
+                }
+            },
+        ) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "code": "artifact_storage_unavailable",
+                    "message": "Artifact registration failed",
+                }
+            },
+        ) from exc
+
+    return ArtifactSummary(
+        id=artifact.id,
+        sha256=artifact.sha256,
+        size_bytes=artifact.size_bytes,
+        media_type=artifact.media_type,
+        conversation_id=artifact.conversation_id,
+        project_id=artifact.project_id,
+        name=artifact.display_name,
+        source=artifact.source,
+        status=artifact.status,
+        created_at=artifact.created_at,
+        mutability=artifact.mutability,
+    )
 
 
 @router.get("/conversations/{conversation_id}/workspace/files/{artifact_id}")

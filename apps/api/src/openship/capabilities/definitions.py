@@ -79,6 +79,8 @@ from src.openship.workspace.schemas import (
     WorkspaceMoveResult,
     WorkspaceReadFileArguments,
     WorkspaceReadFileResult,
+    WorkspaceRegisterArtifactArguments,
+    WorkspaceRegisterArtifactResult,
     WorkspaceWriteFileArguments,
     WorkspaceWriteFileResult,
 )
@@ -92,6 +94,7 @@ from src.openship.workspace.tools import (
     workspace_mkdir,
     workspace_move,
     workspace_read_file,
+    workspace_register_artifact,
     workspace_write_file,
 )
 
@@ -353,6 +356,7 @@ _BUILTIN_IDS = frozenset(
         "workspace_edit_file",
         "workspace_delete",
         "workspace_move",
+        "workspace_register_artifact",
         "aws_check_connection",
         "aws_s3_bucket_storage",
         "aws_s3_bucket_metadata",
@@ -996,6 +1000,15 @@ _WORKSPACE_TOOL_SPECS: dict[
         "Move or rename a file or directory inside this conversation's workspace.",
         "Move or rename an entry in the conversation workspace.",
         "Pass src_path and dst_path; set overwrite=True to replace an existing destination.",
+    ),
+    "workspace_register_artifact": (
+        WorkspaceRegisterArtifactArguments,
+        WorkspaceRegisterArtifactResult,
+        workspace_register_artifact,
+        "mutating_local",
+        "Register a regular file from this conversation's workspace as an immutable conversation artifact.",
+        "Register a workspace file as an immutable artifact.",
+        "Pass relative path and optional display_name and media_type (text/plain, text/csv, application/json, image/png, image/jpeg).",
     ),
 }
 

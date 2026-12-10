@@ -111,9 +111,12 @@ class Settings(BaseSettings):
     sandbox_profile_id: str = "python311"
     sandbox_dependency_identity: str = "stdlib"
 
-    # Shared persistent local artifact storage. Initialization is an explicit
-    # operator action; API requests never create or replace an empty root.
-    artifact_root: Path = Path("var/artifacts")
+    # Shared persistent local artifact storage. Defaults to
+    # `<workspace_root>/artifacts` anchored at `<workspace_root>/.storage-id`;
+    # `artifact_root` is an optional override (for tests or isolated layouts).
+    # Initialization is an explicit operator action; API requests never create
+    # or replace an empty root.
+    artifact_root: Path | None = None
     artifact_storage_id: UUID | None = None
     artifact_conversation_quota_bytes: int = Field(default=128 * 1024 * 1024, ge=1)
     artifact_conversation_quota_count: int = Field(default=100, ge=1)

@@ -1041,3 +1041,12 @@ export interface WorkspaceFileSlice {
   sha256: string
   content: string
 }
+
+export interface WorkspaceRegisterArtifactRequest {
+  path: string
+  name?: string
+  display_name?: string
+  media_type?: string
+  idempotency_key?: string
+  request_key?: string
+}

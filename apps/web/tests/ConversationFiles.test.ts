@@ -227,4 +227,63 @@ describe('ConversationFiles', () => {
     await wrapper.get('[data-testid="load-more-tree"]').trigger('click')
     expect(wrapper.emitted('load-more-tree')?.[0]).toEqual(['conversation-1'])
   })
+
+  it('switches All, Workspace, and Artifacts filter pills and renders badges and register controls', async () => {
+    const syncedFile = { path: 'uploads/input.csv', name: 'input.csv', type: 'file' as const, size: 120 }
+    const registeredFile = { path: 'reports/summary.md', name: 'summary.md', type: 'file' as const, size: 240 }
+    const plainFile = { path: 'notes.txt', name: 'notes.txt', type: 'file' as const, size: 64 }
+
+    const wrapper = mount(ConversationFiles, {
+      props: props({
+        files: [artifact('artifact-summary', 'summary.md')],
+        treePath: '.',
+        treeEntries: [syncedFile, registeredFile, plainFile],
+        syncedPaths: ['uploads/input.csv'],
+      }),
+    })
+
+    // Defaults to Artifacts tab.
+    expect(wrapper.get('[data-testid="tab-saved-artifacts"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get('[data-testid="tab-all-files"]').attributes('aria-selected')).toBe('false')
+    expect(wrapper.get('[data-testid="tab-workspace-files"]').attributes('aria-selected')).toBe('false')
+    expect(wrapper.find('[data-testid="conversation-file-list"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="workspace-tree"]').exists()).toBe(false)
+
+    // Workspace tab shows only workspace tree and emits navigate-tree.
+    await wrapper.get('[data-testid="tab-workspace-files"]').trigger('click')
+    expect(wrapper.get('[data-testid="tab-workspace-files"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-testid="conversation-file-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="workspace-tree"]').exists()).toBe(true)
+    expect(wrapper.emitted('navigate-tree')?.[0]).toEqual(['conversation-1', '.'])
+
+    // All tab shows both registered artifacts and workspace working files.
+    await wrapper.get('[data-testid="tab-all-files"]').trigger('click')
+    expect(wrapper.get('[data-testid="tab-all-files"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-testid="conversation-file-list"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="workspace-tree"]').exists()).toBe(true)
+    expect(wrapper.emitted('navigate-tree')?.[1]).toEqual(['conversation-1', '.'])
+
+    const syncedRow = wrapper.get('[data-entry-path="uploads/input.csv"]')
+    expect(syncedRow.find('[data-testid="workspace-entry-synced-badge"]').exists()).toBe(true)
+    expect(syncedRow.find('[data-testid="workspace-entry-artifact-badge"]').exists()).toBe(false)
+
+    const registeredRow = wrapper.get('[data-entry-path="reports/summary.md"]')
+    expect(registeredRow.find('[data-testid="workspace-entry-synced-badge"]').exists()).toBe(false)
+    expect(registeredRow.find('[data-testid="workspace-entry-artifact-badge"]').exists()).toBe(true)
+
+    const plainRow = wrapper.get('[data-entry-path="notes.txt"]')
+    expect(plainRow.find('[data-testid="workspace-entry-synced-badge"]').exists()).toBe(false)
+    expect(plainRow.find('[data-testid="workspace-entry-artifact-badge"]').exists()).toBe(false)
+
+    const registerBtn = plainRow.get('[data-testid="register-workspace-file-button"]')
+    expect((registerBtn.element as HTMLButtonElement).disabled).toBe(false)
+    await registerBtn.trigger('click')
+    expect(wrapper.emitted('register-tree-file')?.[0]).toEqual(['conversation-1', 'notes.txt'])
+
+    await wrapper.setProps({ readOnly: true })
+    const disabledBtn = wrapper.get('[data-entry-path="notes.txt"] [data-testid="register-workspace-file-button"]')
+    expect((disabledBtn.element as HTMLButtonElement).disabled).toBe(true)
+    await disabledBtn.trigger('click')
+    expect(wrapper.emitted('register-tree-file')).toHaveLength(1)
+  })
 })

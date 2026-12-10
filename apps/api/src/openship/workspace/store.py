@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import difflib
-import errno
 import hashlib
 import json
 import os
@@ -17,8 +16,25 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from uuid import UUID
+
+from .posix import (
+    _DIRECTORY_FLAGS,
+    _NOFOLLOW,
+    _TMP_PREFIX,
+    PosixStorageError,
+    atomic_write_bytes,
+    map_dir_open_error,
+    map_open_error,
+    open_dir_rel,
+    open_regular_file,
+    open_root_fd,
+    publish_temp,
+    read_storage_id,
+    safe_rel_parts,
+    write_all,
+)
 
 WORKSPACE_ERROR_CODES = frozenset(
     {
@@ -44,21 +60,24 @@ WORKSPACE_ERROR_CODES = frozenset(
     }
 )
 
-_DIRECTORY_FLAGS = (
-    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-)
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_FILE_FLAGS = (
-    os.O_RDONLY
-    | _NOFOLLOW
-    | getattr(os, "O_CLOEXEC", 0)
-    | getattr(os, "O_NONBLOCK", 0)
-)
-_TMP_PREFIX = ".openship-tmp-"
 _DIFF_MAX_LINES = 200
 _DIFF_MAX_BYTES = 12 * 1024
 _REGEX_BATCH_MAX_FILES = 256
 _REGEX_BATCH_MAX_BYTES = 2 * 1024 * 1024
+
+_POSIX_ERROR_MAP = {
+    "unavailable": "workspace_unavailable",
+    "invalid_storage_id": "workspace_unavailable",
+    "invalid_path": "invalid_path",
+    "symlink_not_allowed": "symlink_not_allowed",
+    "not_regular_file": "not_regular_file",
+    "path_not_found": "path_not_found",
+    "already_exists": "already_exists",
+    "not_a_directory": "not_a_directory",
+    "is_a_directory": "is_a_directory",
+    "directory_not_empty": "directory_not_empty",
+    "io_error": "workspace_io_error",
+}
 
 _REGEX_WORKER_SCRIPT = """
 import json
@@ -122,24 +141,15 @@ def _validate_conversation_id(conversation_id: UUID | str) -> UUID:
     )
 
 
+def _to_workspace_error(exc: PosixStorageError) -> WorkspaceStoreError:
+    return WorkspaceStoreError(_POSIX_ERROR_MAP.get(exc.code, "workspace_io_error"), str(exc))
+
+
 def _parse_rel_path(path: str, *, allow_root: bool = False) -> tuple[str, ...]:
-    if not isinstance(path, str) or not path:
-        raise WorkspaceStoreError("invalid_path", "path must be a non-empty string")
-    if (
-        len(path.encode("utf-8", "strict")) > 1024
-        or path.startswith("/")
-        or "\\" in path
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
-    ):
-        raise WorkspaceStoreError("invalid_path", "path contains invalid characters")
-    if path == ".":
-        if allow_root:
-            return ()
-        raise WorkspaceStoreError("invalid_path", "path cannot be '.'")
-    parts = tuple(path.split("/"))
-    if any(part in ("", ".", "..") for part in parts):
-        raise WorkspaceStoreError("invalid_path", "path contains invalid segments")
-    return parts
+    try:
+        return safe_rel_parts(path, allow_root=allow_root)
+    except PosixStorageError as exc:
+        raise _to_workspace_error(exc) from exc
 
 
 def _compile_glob(pattern: str) -> re.Pattern[str]:
@@ -218,42 +228,14 @@ def _glob_segment_to_regex(segment: str) -> str:
     return "".join(out)
 
 
-def _write_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    while view:
-        written = os.write(fd, view)
-        if written <= 0:
-            raise WorkspaceStoreError("workspace_io_error", "incomplete file write")
-        view = view[written:]
-
-
 def _map_open_error(exc: OSError, message: str) -> WorkspaceStoreError:
-    if exc.errno == errno.ELOOP:
-        return WorkspaceStoreError("symlink_not_allowed", message)
-    if exc.errno == errno.ENOTDIR:
-        return WorkspaceStoreError("not_a_directory", message)
-    if exc.errno == errno.EISDIR:
-        return WorkspaceStoreError("is_a_directory", message)
-    if exc.errno == errno.ENOENT:
-        return WorkspaceStoreError("path_not_found", message)
-    if exc.errno == errno.EEXIST:
-        return WorkspaceStoreError("already_exists", message)
-    if exc.errno in (errno.ENOTEMPTY,):
-        return WorkspaceStoreError("directory_not_empty", message)
-    return WorkspaceStoreError("workspace_io_error", f"{message}: {exc}")
+    return _to_workspace_error(map_open_error(exc, message))
 
 
 def _map_dir_open_error(
     exc: OSError, name: str, parent_fd: int, message: str
 ) -> WorkspaceStoreError:
-    if exc.errno == errno.ENOTDIR:
-        try:
-            st = os.lstat(name, dir_fd=parent_fd)
-            if stat.S_ISLNK(st.st_mode):
-                return WorkspaceStoreError("symlink_not_allowed", message)
-        except OSError:
-            pass
-    return _map_open_error(exc, message)
+    return _to_workspace_error(map_dir_open_error(exc, name, parent_fd, message))
 
 
 def _decode_utf8_text(raw: bytes) -> str:
@@ -289,6 +271,9 @@ class ConversationWorkspaceStore:
         self,
         root: Path,
         *,
+        subdir: str = "workspaces",
+        storage_id: UUID | None = None,
+        require_storage_id: bool = False,
         max_bytes: int = 256 * 1024 * 1024,
         max_files: int = 10_000,
         max_file_bytes: int = 16 * 1024 * 1024,
@@ -301,6 +286,12 @@ class ConversationWorkspaceStore:
         if grep_max_files < 1 or grep_max_bytes < 1 or grep_timeout_seconds <= 0:
             raise ValueError("workspace grep limits must be positive")
         self.root = Path(root)
+        self.subdir = subdir
+        self._subdir_parts: tuple[str, ...] = (
+            () if subdir in ("", ".") else _parse_rel_path(subdir, allow_root=False)
+        )
+        self.storage_id = storage_id
+        self.require_storage_id = require_storage_id
         self.max_bytes = max_bytes
         self.max_files = max_files
         self.max_file_bytes = max_file_bytes
@@ -321,150 +312,112 @@ class ConversationWorkspaceStore:
             yield
 
     def _open_root(self) -> int:
-        if os.name != "posix":
-            raise WorkspaceStoreError(
-                "workspace_unavailable", "workspace store requires a POSIX filesystem"
-            )
         try:
-            before = os.lstat(self.root)
-        except OSError as exc:
-            raise WorkspaceStoreError(
-                "workspace_unavailable", "workspace root is unavailable"
-            ) from exc
-        if stat.S_ISLNK(before.st_mode):
-            raise WorkspaceStoreError(
-                "symlink_not_allowed", "workspace root must not be a symlink"
-            )
-        if not stat.S_ISDIR(before.st_mode):
-            raise WorkspaceStoreError(
-                "workspace_unavailable", "workspace root is not a directory"
-            )
+            return open_root_fd(self.root, label="workspace root")
+        except PosixStorageError as exc:
+            raise _to_workspace_error(exc) from exc
+
+    def _open_workspaces_dir(self, root_fd: int, *, create: bool) -> int:
+        if not self._subdir_parts:
+            return os.dup(root_fd)
         try:
-            fd = os.open(self.root, _DIRECTORY_FLAGS | _NOFOLLOW)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise WorkspaceStoreError(
-                    "symlink_not_allowed", "workspace root must not be a symlink"
-                ) from exc
-            raise WorkspaceStoreError(
-                "workspace_unavailable", "workspace root is unavailable"
-            ) from exc
-        try:
-            after = os.fstat(fd)
-        except OSError as exc:
-            os.close(fd)
-            raise WorkspaceStoreError(
-                "workspace_unavailable", "workspace root fstat failed"
-            ) from exc
-        if not stat.S_ISDIR(after.st_mode) or (before.st_dev, before.st_ino) != (
-            after.st_dev,
-            after.st_ino,
-        ):
-            os.close(fd)
-            raise WorkspaceStoreError(
-                "workspace_unavailable", "workspace root changed during open"
+            fd = open_dir_rel(
+                root_fd,
+                self._subdir_parts,
+                create=create,
+                mode=0o755,
+                fsync_created=create,
             )
-        return fd
+            assert fd is not None
+            return fd
+        except PosixStorageError as exc:
+            raise _to_workspace_error(exc) from exc
 
     def verify(self) -> None:
-        """Verify that the workspace root exists as a real non-symlink directory."""
+        """Verify workspace root, optional `.storage-id`, and subdir safety."""
         fd = self._open_root()
-        os.close(fd)
+        try:
+            if self.require_storage_id or self.storage_id is not None:
+                try:
+                    actual_id = read_storage_id(fd)
+                except PosixStorageError as exc:
+                    if exc.code == "symlink_not_allowed":
+                        raise WorkspaceStoreError("symlink_not_allowed", str(exc)) from exc
+                    raise WorkspaceStoreError("workspace_unavailable", str(exc)) from exc
+                if self.storage_id is not None and actual_id != self.storage_id:
+                    raise WorkspaceStoreError(
+                        "workspace_unavailable",
+                        "workspace storage identity does not match configuration",
+                    )
+            if self._subdir_parts:
+                try:
+                    sub_fd = open_dir_rel(
+                        fd, self._subdir_parts, create=False, missing_ok=True
+                    )
+                except PosixStorageError as exc:
+                    raise _to_workspace_error(exc) from exc
+                if sub_fd is not None:
+                    os.close(sub_fd)
+        finally:
+            os.close(fd)
 
     def _open_conv_dir(
         self, root_fd: int, conv_id: UUID, *, create: bool
     ) -> tuple[int, bool]:
         conv_name = str(conv_id)
         created = False
-        if create:
+        base_fd = self._open_workspaces_dir(root_fd, create=create)
+        try:
+            if create:
+                try:
+                    os.mkdir(conv_name, 0o700, dir_fd=base_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise _map_open_error(
+                        exc, f"failed to create conversation dir {conv_name}"
+                    ) from exc
             try:
-                os.mkdir(conv_name, 0o700, dir_fd=root_fd)
-                created = True
-            except FileExistsError:
-                pass
+                conv_fd = os.open(
+                    conv_name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=base_fd
+                )
             except OSError as exc:
-                raise _map_open_error(exc, f"failed to create conversation dir {conv_name}") from exc
-        try:
-            conv_fd = os.open(conv_name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=root_fd)
-        except OSError as exc:
-            raise _map_dir_open_error(
-                exc, conv_name, root_fd, f"failed to open conversation dir {conv_name}"
-            ) from exc
-        try:
-            st = os.fstat(conv_fd)
-            if not stat.S_ISDIR(st.st_mode):
-                raise WorkspaceStoreError("not_a_directory", "conversation root is not a directory")
-            if created:
-                os.fchmod(conv_fd, 0o700)
-        except BaseException:
-            os.close(conv_fd)
-            raise
-        return conv_fd, created
+                raise _map_dir_open_error(
+                    exc, conv_name, base_fd, f"failed to open conversation dir {conv_name}"
+                ) from exc
+            try:
+                st = os.fstat(conv_fd)
+                if not stat.S_ISDIR(st.st_mode):
+                    raise WorkspaceStoreError(
+                        "not_a_directory", "conversation root is not a directory"
+                    )
+                if created:
+                    os.fchmod(conv_fd, 0o700)
+            except BaseException:
+                os.close(conv_fd)
+                raise
+            return conv_fd, created
+        finally:
+            os.close(base_fd)
 
     def _open_dir_rel(
         self, base_fd: int, parts: tuple[str, ...], *, create: bool = False
     ) -> int:
-        cur_fd = os.dup(base_fd)
         try:
-            for part in parts:
-                if create:
-                    try:
-                        os.mkdir(part, 0o700, dir_fd=cur_fd)
-                    except FileExistsError:
-                        pass
-                    except OSError as exc:
-                        raise _map_open_error(exc, f"failed to create directory {part}") from exc
-                try:
-                    next_fd = os.open(part, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=cur_fd)
-                except OSError as exc:
-                    raise _map_dir_open_error(
-                        exc, part, cur_fd, f"failed to open directory {part}"
-                    ) from exc
-                os.close(cur_fd)
-                cur_fd = next_fd
-            return cur_fd
-        except BaseException:
-            os.close(cur_fd)
-            raise
+            fd = open_dir_rel(base_fd, parts, create=create, mode=0o700)
+            assert fd is not None
+            return fd
+        except PosixStorageError as exc:
+            raise _to_workspace_error(exc) from exc
 
     def _open_regular_file(
         self, parent_fd: int, leaf: str
     ) -> tuple[int, os.stat_result]:
         try:
-            before = os.lstat(leaf, dir_fd=parent_fd)
-        except OSError as exc:
-            raise _map_open_error(exc, f"path not found: {leaf}") from exc
-
-        if stat.S_ISLNK(before.st_mode):
-            raise WorkspaceStoreError("symlink_not_allowed", f"symlink not allowed: {leaf}")
-        if stat.S_ISDIR(before.st_mode):
-            raise WorkspaceStoreError("is_a_directory", f"path is a directory: {leaf}")
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-            raise WorkspaceStoreError(
-                "not_regular_file", f"entry is not an unlinked regular file: {leaf}"
-            )
-
-        try:
-            fd = os.open(leaf, _FILE_FLAGS, dir_fd=parent_fd)
-        except OSError as exc:
-            raise _map_open_error(exc, f"failed to open file: {leaf}") from exc
-
-        try:
-            after = os.fstat(fd)
-            if stat.S_ISDIR(after.st_mode):
-                raise WorkspaceStoreError("is_a_directory", f"path is a directory: {leaf}")
-            if (
-                not stat.S_ISREG(after.st_mode)
-                or after.st_nlink != 1
-                or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
-            ):
-                raise WorkspaceStoreError(
-                    "not_regular_file", f"file changed or is not a safe regular file: {leaf}"
-                )
-            return fd, after
-        except BaseException:
-            os.close(fd)
-            raise
+            return open_regular_file(parent_fd, leaf)
+        except PosixStorageError as exc:
+            raise _to_workspace_error(exc) from exc
 
     def _read_fd_bounded(self, fd: int, st: os.stat_result) -> bytes:
         if st.st_size > self.max_file_bytes:
@@ -487,35 +440,10 @@ class ConversationWorkspaceStore:
         return b"".join(chunks)
 
     def _atomic_write_in_dir(self, parent_fd: int, leaf: str, data: bytes) -> None:
-        tmp_name = f"{_TMP_PREFIX}{os.getpid()}-{uuid.uuid4().hex}"
-        flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | _NOFOLLOW
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        tmp_fd = -1
-        created = False
         try:
-            tmp_fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
-            created = True
-            _write_all(tmp_fd, data)
-            os.fsync(tmp_fd)
-            os.close(tmp_fd)
-            tmp_fd = -1
-            os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            created = False
-        except OSError as exc:
-            raise _map_open_error(exc, f"failed to write {leaf}") from exc
-        finally:
-            if tmp_fd >= 0:
-                os.close(tmp_fd)
-            if created:
-                try:
-                    os.unlink(tmp_name, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    pass
+            atomic_write_bytes(parent_fd, leaf, data, mode=0o600)
+        except PosixStorageError as exc:
+            raise _to_workspace_error(exc) from exc
 
     def _walk_usage(self, dir_fd: int) -> tuple[int, int]:
         total_bytes = 0
@@ -573,8 +501,13 @@ class ConversationWorkspaceStore:
                     os.close(sub_fd)
                 os.rmdir(entry.name, dir_fd=dir_fd)
 
+    def conversation_dir(self, conversation_id: UUID) -> Path:
+        """Return the expected conversation directory path under `<root>/<subdir>`."""
+        conv_id = _validate_conversation_id(conversation_id)
+        return self.root.joinpath(*self._subdir_parts, str(conv_id))
+
     def ensure_conversation_dir(self, conversation_id: UUID) -> Path:
-        """Create `<root>/<conversation_id>` with mode 0o700 safely if missing."""
+        """Create `<root>/<subdir>/<conversation_id>` with mode 0o700 safely if missing."""
         conv_id = _validate_conversation_id(conversation_id)
         with self._conversation_lock(conv_id):
             root_fd = self._open_root()
@@ -583,7 +516,7 @@ class ConversationWorkspaceStore:
                 os.close(conv_fd)
             finally:
                 os.close(root_fd)
-        return self.root / str(conv_id)
+        return self.root.joinpath(*self._subdir_parts, str(conv_id))
 
     def conversation_usage(self, conversation_id: UUID) -> tuple[int, int]:
         """Return `(total_bytes, file_count)` walking non-symlink entries."""
@@ -1618,15 +1551,255 @@ class ConversationWorkspaceStore:
             "moved": True,
         }
 
+    @staticmethod
+    def _hash_fd(fd: int) -> str:
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+        return digest.hexdigest()
+
+    def _stream_atomic_write_in_dir(
+        self,
+        parent_fd: int,
+        leaf: str,
+        source: BinaryIO,
+        *,
+        used_bytes: int,
+        used_files: int,
+        old_size: int,
+        is_new: bool,
+        expected_sha256: str | None,
+        overwrite: bool = True,
+    ) -> tuple[int, str]:
+        tmp_name = f"{_TMP_PREFIX}{os.getpid()}-{uuid.uuid4().hex}"
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | _NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        tmp_fd = -1
+        created = False
+        digest = hashlib.sha256()
+        size = 0
+        projected_files = used_files + (1 if is_new else 0)
+        if projected_files > self.max_files:
+            raise WorkspaceStoreError(
+                "quota_exceeded", "conversation workspace quota exceeded"
+            )
+        try:
+            tmp_fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+            created = True
+            while True:
+                chunk = source.read(65536)
+                if not chunk:
+                    break
+                if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                    raise TypeError("source stream must yield bytes")
+                data = bytes(chunk)
+                size += len(data)
+                if size > self.max_file_bytes:
+                    raise WorkspaceStoreError(
+                        "file_too_large",
+                        f"content size {size} exceeds max_file_bytes {self.max_file_bytes}",
+                    )
+                if used_bytes - old_size + size > self.max_bytes:
+                    raise WorkspaceStoreError(
+                        "quota_exceeded",
+                        "conversation workspace quota exceeded",
+                    )
+                write_all(tmp_fd, data)
+                digest.update(data)
+
+            actual_sha256 = digest.hexdigest()
+            if expected_sha256 is not None and actual_sha256 != expected_sha256:
+                raise WorkspaceStoreError(
+                    "workspace_io_error",
+                    f"source sha256 mismatch for {leaf}",
+                )
+            os.fsync(tmp_fd)
+            info = os.fstat(tmp_fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_size != size
+            ):
+                raise WorkspaceStoreError(
+                    "not_regular_file", f"temporary file is not safe: {leaf}"
+                )
+            os.close(tmp_fd)
+            tmp_fd = -1
+            publish_temp(parent_fd, tmp_name, leaf, overwrite=overwrite)
+            created = False
+            os.fsync(parent_fd)
+            return size, actual_sha256
+        except PosixStorageError as exc:
+            raise _to_workspace_error(exc) from exc
+        except OSError as exc:
+            raise _map_open_error(exc, f"failed to write {leaf}") from exc
+        finally:
+            if tmp_fd >= 0:
+                os.close(tmp_fd)
+            if created:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+
+    def copy_verified_file(
+        self,
+        conversation_id: UUID,
+        path: str,
+        source: BinaryIO | bytes | bytearray | memoryview,
+        *,
+        expected_sha256: str | None = None,
+        overwrite: bool = False,
+        create_parents: bool = True,
+    ) -> dict[str, Any]:
+        """Copy verified binary or text bytes into the workspace safely via O_NOFOLLOW + os.replace."""
+        conv_id = _validate_conversation_id(conversation_id)
+        parts = _parse_rel_path(path, allow_root=False)
+        rel_path = "/".join(parts)
+
+        with self._conversation_lock(conv_id):
+            root_fd = self._open_root()
+            try:
+                conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=True)
+                try:
+                    parent_fd = self._open_dir_rel(
+                        conv_fd, parts[:-1], create=create_parents
+                    )
+                    try:
+                        leaf = parts[-1]
+                        try:
+                            os.lstat(leaf, dir_fd=parent_fd)
+                            exists = True
+                        except FileNotFoundError:
+                            exists = False
+
+                        if exists:
+                            existing_fd, existing_st = self._open_regular_file(
+                                parent_fd, leaf
+                            )
+                            try:
+                                existing_sha256 = self._hash_fd(existing_fd)
+                            finally:
+                                os.close(existing_fd)
+                            if (
+                                expected_sha256 is not None
+                                and existing_sha256 == expected_sha256
+                            ):
+                                return {
+                                    "path": rel_path,
+                                    "bytes_written": existing_st.st_size,
+                                    "sha256": existing_sha256,
+                                    "created": False,
+                                    "unchanged": True,
+                                }
+                            if not overwrite:
+                                raise WorkspaceStoreError(
+                                    "already_exists",
+                                    f"destination already exists: {rel_path}",
+                                )
+                            old_size = existing_st.st_size
+                            is_new = False
+                        else:
+                            old_size = 0
+                            is_new = True
+
+                        used_bytes, used_files = self._walk_usage(conv_fd)
+                        if isinstance(source, (bytes, bytearray, memoryview)):
+                            raw = bytes(source)
+                            size = len(raw)
+                            if size > self.max_file_bytes:
+                                raise WorkspaceStoreError(
+                                    "file_too_large",
+                                    f"content size {size} exceeds max_file_bytes {self.max_file_bytes}",
+                                )
+                            projected_bytes = used_bytes - old_size + size
+                            projected_files = used_files + (1 if is_new else 0)
+                            if (
+                                projected_bytes > self.max_bytes
+                                or projected_files > self.max_files
+                            ):
+                                raise WorkspaceStoreError(
+                                    "quota_exceeded",
+                                    "conversation workspace quota exceeded",
+                                )
+                            actual_sha256 = hashlib.sha256(raw).hexdigest()
+                            if (
+                                expected_sha256 is not None
+                                and actual_sha256 != expected_sha256
+                            ):
+                                raise WorkspaceStoreError(
+                                    "workspace_io_error",
+                                    f"source sha256 mismatch for {rel_path}",
+                                )
+                            try:
+                                atomic_write_bytes(
+                                    parent_fd,
+                                    leaf,
+                                    raw,
+                                    mode=0o600,
+                                    fsync_parent=True,
+                                    overwrite=overwrite,
+                                )
+                            except PosixStorageError as exc:
+                                raise _to_workspace_error(exc) from exc
+                        else:
+                            size, actual_sha256 = self._stream_atomic_write_in_dir(
+                                parent_fd,
+                                leaf,
+                                source,
+                                used_bytes=used_bytes,
+                                used_files=used_files,
+                                old_size=old_size,
+                                is_new=is_new,
+                                expected_sha256=expected_sha256,
+                                overwrite=overwrite,
+                            )
+                    finally:
+                        os.close(parent_fd)
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+
+        return {
+            "path": rel_path,
+            "bytes_written": size,
+            "sha256": actual_sha256,
+            "created": is_new,
+            "unchanged": False,
+        }
+
     def purge_conversation_dir(self, conversation_id: UUID) -> bool:
-        """Safely remove `<root>/<conversation_id>` via dir_fd + O_NOFOLLOW."""
+        """Safely remove `<root>/<subdir>/<conversation_id>` via dir_fd + O_NOFOLLOW."""
         conv_id = _validate_conversation_id(conversation_id)
         conv_name = str(conv_id)
         with self._conversation_lock(conv_id):
             root_fd = self._open_root()
+            base_fd = -1
             try:
+                if self._subdir_parts:
+                    try:
+                        maybe_fd = open_dir_rel(
+                            root_fd, self._subdir_parts, create=False, missing_ok=True
+                        )
+                    except PosixStorageError as exc:
+                        raise _to_workspace_error(exc) from exc
+                    if maybe_fd is None:
+                        return False
+                    base_fd = maybe_fd
+                else:
+                    base_fd = os.dup(root_fd)
+
                 try:
-                    st = os.lstat(conv_name, dir_fd=root_fd)
+                    st = os.lstat(conv_name, dir_fd=base_fd)
                 except FileNotFoundError:
                     return False
                 except OSError as exc:
@@ -1642,15 +1815,17 @@ class ConversationWorkspaceStore:
                     )
 
                 conv_fd = os.open(
-                    conv_name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=root_fd
+                    conv_name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=base_fd
                 )
                 try:
                     self._rmtree_fd_children(conv_fd)
                 finally:
                     os.close(conv_fd)
-                os.rmdir(conv_name, dir_fd=root_fd)
+                os.rmdir(conv_name, dir_fd=base_fd)
                 return True
             except OSError as exc:
                 raise _map_open_error(exc, f"failed to purge {conv_name}") from exc
             finally:
+                if base_fd >= 0:
+                    os.close(base_fd)
                 os.close(root_fd)

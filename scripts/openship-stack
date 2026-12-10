@@ -314,6 +314,9 @@ initialize_dev_messaging_if_missing() {
 }
 
 initialize_dev_artifacts() {
+  local workspace_host_root
+  workspace_host_root="$(resolve_compose_workspace_host_root)"
+  mkdir -p "$workspace_host_root/workspaces" "$workspace_host_root/artifacts"
   compose run --build --rm --no-deps --entrypoint uv worker \
     run python -m src.openship.artifacts.maintenance init
 }

@@ -9,7 +9,7 @@ import { useTaskProgressStore } from '@/stores/taskProgress'
 import { useConnectorsStore } from '@/stores/connectors'
 import { useProjectsStore } from '@/stores/projects'
 import { runsApi } from '@/services/api'
-import type { AgentMode, ConnectorSelections } from '@/types'
+import type { AgentMode, ConnectorSelections, DurableEvent } from '@/types'
 import AppLayout from '@/layouts/AppLayout.vue'
 import ChatStream from '@/components/chat/ChatStream.vue'
 import ChatInput from '@/components/chat/ChatInput.vue'
@@ -112,10 +112,24 @@ const completedArtifactSignature = computed(() => conversationOperations.value
   .flatMap((operation) => operation.artifacts.map((artifact) => `${operation.id}:${artifact.id}`))
   .sort()
   .join('|'))
+const completedWorkspaceOpSignature = computed(() => conversationOperations.value
+  .filter((operation) => operation.status === 'succeeded' && operation.capability_id.startsWith('workspace_'))
+  .map((operation) => `${operation.id}:${operation.capability_id}`)
+  .sort()
+  .join('|'))
 
 const conversationFiles = computed(() => {
   const conversationId = chat.currentConversation?.id
   return conversationId ? artifacts.byConversation.get(conversationId) ?? [] : []
+})
+const uploadArtifactSignature = computed(() => conversationFiles.value
+  .filter((file) => file.source === 'upload' && file.status === 'ready')
+  .map((file) => file.id)
+  .sort()
+  .join('|'))
+const syncedWorkspacePaths = computed(() => {
+  const conversationId = chat.currentConversation?.id
+  return conversationId ? [...(artifacts.syncedPathsByConversation.get(conversationId) ?? [])] : []
 })
 const conversationFileCount = computed(() =>
   conversationWorkspace.value?.quota.committed_count ?? conversationFiles.value.length,
@@ -159,6 +173,107 @@ watch(
     if (signature) void artifacts.loadConversation(conversationId)
   },
 )
+
+function refreshActiveWorkspaceTree(conversationId: string): void {
+  const activePath = artifacts.treePathByConversation.get(conversationId) ?? '.'
+  void artifacts.loadTree(conversationId, activePath)
+}
+
+let workspaceOpConversationId: string | null = null
+let observedWorkspaceOpSignature = ''
+watch(
+  () => [chat.currentConversation?.id ?? null, completedWorkspaceOpSignature.value] as const,
+  ([conversationId, signature]) => {
+    if (!conversationId) {
+      workspaceOpConversationId = null
+      observedWorkspaceOpSignature = ''
+      return
+    }
+    if (conversationId !== workspaceOpConversationId) {
+      workspaceOpConversationId = conversationId
+      observedWorkspaceOpSignature = signature
+      return
+    }
+    if (signature === observedWorkspaceOpSignature) return
+    observedWorkspaceOpSignature = signature
+    if (!signature) return
+    if (artifacts.treeEntriesByConversation.has(conversationId) || conversationFilesOpen.value) {
+      refreshActiveWorkspaceTree(conversationId)
+    }
+    if (signature.includes(':workspace_register_artifact')) {
+      void artifacts.loadConversation(conversationId)
+    }
+  },
+)
+
+let uploadObservationConversationId: string | null = null
+let observedUploadSignature = ''
+watch(
+  () => [chat.currentConversation?.id ?? null, uploadArtifactSignature.value] as const,
+  ([conversationId, signature]) => {
+    if (!conversationId) {
+      uploadObservationConversationId = null
+      observedUploadSignature = ''
+      return
+    }
+    if (conversationId !== uploadObservationConversationId) {
+      uploadObservationConversationId = conversationId
+      observedUploadSignature = signature
+      return
+    }
+    if (signature === observedUploadSignature) return
+    observedUploadSignature = signature
+    if (signature && artifacts.treeEntriesByConversation.has(conversationId)) {
+      refreshActiveWorkspaceTree(conversationId)
+    }
+  },
+)
+
+let cursorObservationConversationId: string | null = null
+let observedCursor: number | null = null
+watch(
+  () => {
+    const id = chat.currentConversation?.id ?? null
+    return [id, id ? chat.cursors.get(id) ?? null : null] as const
+  },
+  ([conversationId, cursor]) => {
+    if (!conversationId) {
+      cursorObservationConversationId = null
+      observedCursor = null
+      return
+    }
+    if (conversationId !== cursorObservationConversationId) {
+      cursorObservationConversationId = conversationId
+      observedCursor = cursor
+      return
+    }
+    if (cursor === null || cursor === observedCursor) return
+    const previous = observedCursor
+    observedCursor = cursor
+    if (previous !== null && cursor > previous && (artifacts.treeEntriesByConversation.has(conversationId) || conversationFilesOpen.value)) {
+      refreshActiveWorkspaceTree(conversationId)
+    }
+  },
+)
+
+const unsubscribeChatActions = chat.$onAction(({ name, args, after }) => {
+  if (name !== 'processDurableEvent') return
+  after(() => {
+    const event = args[0] as DurableEvent | undefined
+    if (!event || event.type !== 'workspace.file_synced') return
+    const payload = event.payload as { workspace_path?: unknown } | undefined
+    const workspacePath = typeof payload?.workspace_path === 'string' ? payload.workspace_path : null
+    if (workspacePath) {
+      artifacts.recordSyncedPath(event.conversation_id, workspacePath)
+    }
+    if (
+      chat.currentConversation?.id === event.conversation_id &&
+      (artifacts.treeEntriesByConversation.has(event.conversation_id) || conversationFilesOpen.value)
+    ) {
+      refreshActiveWorkspaceTree(event.conversation_id)
+    }
+  })
+})
 
 const pendingSubmissionId = computed(() => {
   const conversationId = chat.currentConversation?.id
@@ -518,6 +633,11 @@ function handleDownloadTreeFile(conversationId: string, path: string, name: stri
   void artifacts.downloadTreeFile(conversationId, path, name)
 }
 
+function registerTreeFile(conversationId: string, path: string) {
+  if (chat.currentConversationReadOnly) return
+  void artifacts.registerWorkspaceFile(conversationId, path)
+}
+
 function toggleConversationFiles() {
   conversationFilesOpen.value = !conversationFilesOpen.value
 }
@@ -676,6 +796,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  unsubscribeChatActions()
   disposed = true
   routeReady.value = false
   routeLoadGeneration += 1
@@ -905,6 +1026,8 @@ onBeforeUnmount(() => {
           :selected-tree-path="artifacts.selectedTreePathByConversation.get(chat.currentConversation.id) ?? null"
           :selected-slice="artifacts.sliceByConversation.get(chat.currentConversation.id) ?? null"
           :reading-tree-path="artifacts.readingTreePath"
+          :registering-path="artifacts.registeringPath"
+          :synced-paths="syncedWorkspacePaths"
           @load-more="artifacts.loadMore"
           @select-file="handleSelectFile"
           @read-more="handleReadMoreFile"
@@ -915,6 +1038,7 @@ onBeforeUnmount(() => {
           @select-tree-file="handleSelectTreeFile"
           @read-more-slice="handleReadMoreSlice"
           @download-tree-file="handleDownloadTreeFile"
+          @register-tree-file="registerTreeFile"
         />
       </SheetContent>
     </Sheet>

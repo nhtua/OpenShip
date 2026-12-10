@@ -415,8 +415,9 @@ def test_purge_workspace_refuses_active_run_with_workspace_in_use(
         store.initialize()
         workspace = ensure_workspace(db, user.id, conversation.id, store)
         artifact = _saved_artifact(db, store, project, conversation, b"active run")
-        conv_dir = ws_root / str(conversation.id)
-        conv_dir.mkdir()
+        conv_dir = ConversationWorkspaceStore(ws_root).ensure_conversation_dir(
+            conversation.id
+        )
         (conv_dir / "scratch.txt").write_text("keep me", encoding="utf-8")
         db.add(
             Run(
@@ -454,8 +455,9 @@ def test_purge_workspace_refuses_active_sandbox_with_workspace_in_use(
         store = LocalArtifactStore(tmp_path / "active-sandbox-store", uuid.uuid4())
         store.initialize()
         workspace = ensure_workspace(db, user.id, conversation.id, store)
-        conv_dir = ws_root / str(conversation.id)
-        conv_dir.mkdir()
+        conv_dir = ConversationWorkspaceStore(ws_root).ensure_conversation_dir(
+            conversation.id
+        )
         (conv_dir / "note.txt").write_text("keep me", encoding="utf-8")
         root_run = Run(
             conversation_id=conversation.id,
@@ -501,6 +503,12 @@ def test_purge_workspace_refuses_active_sandbox_with_workspace_in_use(
 def test_purge_workspace_deletes_conversation_workspace_dir_via_settings(
     tmp_path, monkeypatch
 ):
+    from src.openship.runs.sessions.models import ConversationSession
+    from src.openship.runs.tasks.models import (
+        TaskInputBinding,
+        TaskPlanRecord,
+        TaskRecord,
+    )
     from src.openship.workspace.maintenance import plan_workspace_purge, purge_workspace
 
     ws_root = tmp_path / "workspaces"
@@ -513,11 +521,58 @@ def test_purge_workspace_deletes_conversation_workspace_dir_via_settings(
         store = LocalArtifactStore(tmp_path / "ws-purge-store", uuid.uuid4())
         store.initialize()
         workspace = ensure_workspace(db, user.id, conversation.id, store)
+        run = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            status="completed",
+        )
+        db.add(run)
+        db.flush()
+        # One ordinary artifact is purgeable; one bound to live session lineage
+        # must survive the same purge untouched.
+        ordinary = _saved_artifact(db, store, project, conversation, b"purge me")
+        lineage = _saved_artifact(db, store, project, conversation, b"keep lineage")
+        task = TaskRecord(
+            run_id=run.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            initiator_id=user.id,
+            graph_version=6,
+        )
+        db.add(task)
+        db.flush()
+        task_plan = TaskPlanRecord(
+            task_id=task.id,
+            run_id=run.id,
+            revision=1,
+            digest="b" * 64,
+            status="validated",
+            plan_json="{}",
+        )
+        session = ConversationSession(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            epoch=1,
+            graph_version=6,
+            state_version=1,
+            status="idle",
+            accepted_checkpoint_id="ckpt-head",
+        )
+        db.add(task_plan)
+        db.add(session)
+        db.flush()
         db.add(
-            Run(
-                conversation_id=conversation.id,
-                project_id=project.id,
-                status="completed",
+            TaskInputBinding(
+                task_id=task.id,
+                plan_revision=1,
+                plan_id=task_plan.id,
+                plan_digest=task_plan.digest,
+                session_id=session.id,
+                session_epoch=1,
+                step_id="lineage",
+                artifact_id=lineage.id,
+                purpose="source",
+                artifact_sha256=lineage.sha256,
             )
         )
         db.commit()
@@ -525,22 +580,138 @@ def test_purge_workspace_deletes_conversation_workspace_dir_via_settings(
         ws_store = ConversationWorkspaceStore(ws_root)
         ws_store.write_file(conversation.id, "nested/app.py", "print('hello')\n")
         ws_store.write_file(other_conversation_id, "keep.txt", "untouched\n")
-        conv_dir = ws_root / str(conversation.id)
-        other_dir = ws_root / str(other_conversation_id)
+        conv_dir = ws_store.conversation_dir(conversation.id)
+        other_dir = ws_store.conversation_dir(other_conversation_id)
         assert conv_dir.is_dir()
+        # Unified layout: the conversation tree sits under <root>/workspaces/.
+        assert conv_dir == ws_root / "workspaces" / str(conversation.id)
+        lineage_key = lineage.relative_storage_key
 
         plan = plan_workspace_purge(db, workspace.id)
+        # Session-lineage artifacts are excluded from the purge plan up front.
+        assert [item.artifact_id for item in plan.items] == [str(ordinary.id)]
         dry_report = purge_workspace(db, store, plan, dry_run=True)
         assert dry_report.dry_run is True
         assert conv_dir.is_dir()
+        assert (store.root / lineage_key).read_bytes() == b"keep lineage"
         assert db.get(ConversationWorkspace, workspace.id).status == "available"
 
         report = purge_workspace(db, store, plan)
         db.expire_all()
         assert report.failed == 0
+        assert report.deleted == 1
         assert db.get(ConversationWorkspace, workspace.id).status == "deleted"
         assert not conv_dir.exists()
         assert (other_dir / "keep.txt").read_text(encoding="utf-8") == "untouched\n"
+        # Session-lineage blobs under artifacts/ are preserved across the purge.
+        assert db.get(Artifact, lineage.id).status == "ready"
+        assert (store.root / lineage_key).read_bytes() == b"keep lineage"
+        # The ordinary artifact was tombstoned and its blob removed.
+        assert db.get(Artifact, ordinary.id).status == "deleted"
+        assert not (store.root / ordinary.relative_storage_key).exists()
+
+
+def test_purge_preserves_python_source_version_lineage_artifact(tmp_path, monkeypatch):
+    """A blob referenced by python_source_versions is session lineage and survives purge.
+
+    ``fk_python_source_versions_exact_artifact`` is ``ON DELETE RESTRICT``: the source
+    row outlives every purge, so its bytes must never enter the purge plan.
+    """
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.tasks.models import TaskRecord
+    from src.openship.sandboxes.source_versions import SourceSeries, SourceVersion
+    from src.openship.workspace.maintenance import plan_workspace_purge, purge_workspace
+
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir()
+    monkeypatch.setattr(config.settings, "workspace_root", ws_root)
+
+    with _isolated_session() as db:
+        user, project, conversation = _conversation(db)
+        store = LocalArtifactStore(tmp_path / "src-purge-store", uuid.uuid4())
+        store.initialize()
+        workspace = ensure_workspace(db, user.id, conversation.id, store)
+        run = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            status="completed",
+        )
+        db.add(run)
+        db.flush()
+        # Ordinary upload: purgeable. Source snapshot: referenced by a ready
+        # python_source_versions row, so it carries session lineage.
+        ordinary = _saved_artifact(db, store, project, conversation, b"purge me")
+        snapshot = _saved_artifact(
+            db, store, project, conversation, b"keep source", "analysis_v1.py"
+        )
+        task = TaskRecord(
+            run_id=run.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            initiator_id=user.id,
+            graph_version=6,
+        )
+        db.add(task)
+        db.flush()
+        operation = ToolOperation(
+            run_id=run.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            principal_id=user.id,
+            logical_call_id="model:1:call:1",
+            capability_id="python_execute",
+            capability_version="1.0.0",
+            manifest_digest="a" * 64,
+            arguments_json="{}",
+            arguments_digest="b" * 64,
+            request_digest="c" * 64,
+            configuration_revision="1",
+            execution_bundle_digest="d" * 64,
+            status="succeeded",
+        )
+        db.add(operation)
+        db.flush()
+        db.add(
+            SourceSeries(series_id=uuid.uuid4(), task_id=task.id, step_id="analysis")
+        )
+        db.flush()
+        series_id = db.query(SourceSeries).filter_by(task_id=task.id).one().series_id
+        db.add(
+            SourceVersion(
+                series_id=series_id,
+                task_id=task.id,
+                step_id="analysis",
+                version=1,
+                source_sha256=snapshot.sha256,
+                capture_state="ready",
+                artifact_id=snapshot.id,
+                artifact_sha256=snapshot.sha256,
+                artifact_size_bytes=snapshot.size_bytes,
+                artifact_media_type=snapshot.media_type,
+                originating_operation_id=operation.id,
+                reason_digest="e" * 64,
+            )
+        )
+        db.commit()
+
+        ws_store = ConversationWorkspaceStore(ws_root)
+        ws_store.write_file(conversation.id, "app.py", "print('hello')\n")
+        snapshot_key = snapshot.relative_storage_key
+
+        plan = plan_workspace_purge(db, workspace.id)
+        # The source snapshot is excluded from the plan before any deletion.
+        assert [item.artifact_id for item in plan.items] == [str(ordinary.id)]
+
+        report = purge_workspace(db, store, plan)
+        db.expire_all()
+        assert report.failed == 0
+        assert report.deleted == 1
+        # The source snapshot keeps its row and its bytes.
+        assert db.get(Artifact, snapshot.id).status == "ready"
+        assert (store.root / snapshot_key).read_bytes() == b"keep source"
+        assert db.get(Artifact, ordinary.id).status == "deleted"
+        assert not (store.root / ordinary.relative_storage_key).exists()
+        assert not ws_store.conversation_dir(conversation.id).exists()
 
 
 def test_purge_workspace_ignores_missing_workspace_root_and_accepts_explicit_store(
@@ -575,7 +746,10 @@ def test_purge_workspace_ignores_missing_workspace_root_and_accepts_explicit_sto
         db.commit()
 
         explicit_store.write_file(conversation.id, "data.txt", "bye\n")
+        conv_dir = explicit_store.conversation_dir(conversation.id)
+        assert conv_dir == explicit_root / "workspaces" / str(conversation.id)
+        assert conv_dir.is_dir()
         plan = plan_workspace_purge(db, workspace.id)
         report = purge_workspace(db, store, plan, workspace_store=explicit_store)
         assert report.failed == 0
-        assert not (explicit_root / str(conversation.id)).exists()
+        assert not conv_dir.exists()

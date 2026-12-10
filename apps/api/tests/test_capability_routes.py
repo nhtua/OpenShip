@@ -63,6 +63,7 @@ def test_catalog_auth_and_secret_redaction(monkeypatch):
         "workspace_edit_file",
         "workspace_delete",
         "workspace_move",
+        "workspace_register_artifact",
     }
     assert set(by_id) == {
         "brave_web_search",

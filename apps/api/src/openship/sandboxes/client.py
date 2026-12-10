@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import posixpath
 from datetime import datetime
 from typing import Literal
 from uuid import uuid4
@@ -118,7 +119,9 @@ class OpenSandboxClient:
             body["volumes"] = [
                 {
                     "name": "workspace",
-                    "host": {"path": host_root},
+                    "host": {
+                        "path": posixpath.join(host_root.rstrip("/") or "/", "workspaces")
+                    },
                     "subPath": str(requirements.workspace_conversation_id),
                     "mountPath": "/workspace",
                     "readOnly": False,

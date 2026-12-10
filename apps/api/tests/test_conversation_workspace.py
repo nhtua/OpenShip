@@ -238,8 +238,12 @@ def test_workspace_tree_file_and_download_routes(monkeypatch, tmp_path):
 
         store.write_file(conversation.id, "README.md", "line1\nline2\nline3\nline4\nline5\n")
         store.write_file(conversation.id, "src/app.py", "print('hello')\nprint('world')\n")
-        bin_dir = store.root / str(conversation.id) / "data"
+        # Unified layout: conversation trees live under <root>/<subdir>/<conv_id>
+        # with subdir defaulting to "workspaces", not directly under the root.
+        bin_dir = store.conversation_dir(conversation.id) / "data"
         bin_dir.mkdir(parents=True, exist_ok=True)
+        assert bin_dir.parent == store.root / "workspaces" / str(conversation.id)
+        assert not (store.root / str(conversation.id)).exists()
         raw_bytes = b"\x00\x01\xffhello-binary"
         (bin_dir / "blob.bin").write_bytes(raw_bytes)
 
@@ -310,7 +314,7 @@ def test_workspace_tree_file_and_download_routes(monkeypatch, tmp_path):
 
 def test_workspace_ro_routes_refuse_traversal_and_symlinks(monkeypatch, tmp_path):
     with TestSessionLocal() as db:
-        user, _project, conversation = _conversation(db)
+        user, project, conversation = _conversation(db)
         db.commit()
         store = _setup_workspace_store(monkeypatch, tmp_path)
         client = _make_workspace_client(db, user)
@@ -319,10 +323,16 @@ def test_workspace_ro_routes_refuse_traversal_and_symlinks(monkeypatch, tmp_path
         outside_file.write_text("top-secret", encoding="utf-8")
         store.write_file(conversation.id, "sub/inside.txt", "safe\n")
 
-        conv_dir = store.root / str(conversation.id)
+        # Plant at the REAL store path (<root>/workspaces/<conv_id>), never the
+        # legacy flat path, so the plants land and the ROUTE does the refusing.
+        conv_dir = store.ensure_conversation_dir(conversation.id)
         (conv_dir / "escape-file.txt").symlink_to(outside_file)
         (conv_dir / "escape-dir").symlink_to(tmp_path)
         os.link(conv_dir / "sub" / "inside.txt", conv_dir / "hardlink.txt")
+        # The plants must really exist, or the refusals below would be vacuous.
+        assert (conv_dir / "escape-file.txt").is_symlink()
+        assert (conv_dir / "escape-dir").is_symlink()
+        assert (conv_dir / "hardlink.txt").is_file()
 
         # Tree hides symlinks and refuses traversal / symlinked subpaths.
         tree_ok = client.get(
@@ -389,6 +399,35 @@ def test_workspace_ro_routes_refuse_traversal_and_symlinks(monkeypatch, tmp_path
         )
         assert missing_dl.status_code == 404
         assert missing_dl.json()["detail"]["error"]["code"] == "path_not_found"
+
+        # Sibling-conversation isolation: a second conversation owned by the
+        # SAME user never leaks into this conversation's routes.
+        sibling = Conversation(
+            user_id=user.id,
+            project_id=project.id,
+            title="Sibling conversation",
+        )
+        db.add(sibling)
+        db.commit()
+        store.write_file(sibling.id, "sibling-secret.txt", "not yours\n")
+
+        sibling_tree = client.get(f"/api/conversations/{sibling.id}/workspace/tree")
+        assert sibling_tree.status_code == 200
+        assert [e["path"] for e in sibling_tree.json()["entries"]] == [
+            "sibling-secret.txt"
+        ]
+        leak = client.get(
+            f"/api/conversations/{conversation.id}/workspace/download",
+            params={"path": "sibling-secret.txt"},
+        )
+        assert leak.status_code == 404
+        assert leak.json()["detail"]["error"]["code"] == "path_not_found"
+        own_tree = client.get(
+            f"/api/conversations/{conversation.id}/workspace/tree",
+            params={"depth": 2},
+        )
+        assert own_tree.status_code == 200
+        assert [e["path"] for e in own_tree.json()["entries"]] == ["sub"]
 
 
 def test_workspace_ro_routes_enforce_auth_and_cross_user_404(monkeypatch, tmp_path):

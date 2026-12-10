@@ -209,7 +209,7 @@ describe('GlobalSettings tool availability', () => {
 
   it('groups workspace read and write tools into read-only and write policy toggles', async () => {
     const readIds = ['workspace_list_dir', 'workspace_read_file', 'workspace_glob', 'workspace_grep']
-    const writeIds = ['workspace_mkdir', 'workspace_write_file', 'workspace_edit_file', 'workspace_delete', 'workspace_move']
+    const writeIds = ['workspace_mkdir', 'workspace_write_file', 'workspace_edit_file', 'workspace_delete', 'workspace_move', 'workspace_register_artifact']
     const makeTools = (enabledReads: boolean, enabledWrites: boolean) => [
       ...response().tools,
       ...readIds.map((id) => ({
@@ -280,7 +280,7 @@ describe('GlobalSettings tool availability', () => {
     readIds.forEach((id, idx) => {
       expect(policyRequests.set).toHaveBeenNthCalledWith(idx + 1, id, {
         enabled: false,
-        expected_revision: 25 + idx,
+        expected_revision: 20 + writeIds.length + idx,
       })
     })
   })

@@ -48,6 +48,8 @@ from src.openship.workspace.schemas import (
     WorkspaceMoveResult,
     WorkspaceReadFileArguments,
     WorkspaceReadFileResult,
+    WorkspaceRegisterArtifactArguments,
+    WorkspaceRegisterArtifactResult,
     WorkspaceWriteFileArguments,
     WorkspaceWriteFileResult,
 )
@@ -73,6 +75,7 @@ _SEARCH_SOURCE_FILES = {
 
 _WORKSPACE_SOURCE_FILES = (
     "workspace/models.py",
+    "workspace/registration.py",
     "workspace/schemas.py",
     "workspace/service.py",
     "workspace/store.py",
@@ -585,6 +588,13 @@ def _workspace_manifests() -> tuple[CapabilityManifest, ...]:
             "mutating_local",
             WorkspaceMoveArguments,
             WorkspaceMoveResult,
+            {"max_model_result_bytes": 16 * 1024},
+        ),
+        (
+            "workspace_register_artifact",
+            "mutating_local",
+            WorkspaceRegisterArtifactArguments,
+            WorkspaceRegisterArtifactResult,
             {"max_model_result_bytes": 16 * 1024},
         ),
     )

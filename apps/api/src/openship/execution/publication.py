@@ -96,6 +96,9 @@ _ERROR_MESSAGES = {
     "artifact_storage_unavailable": "Conversation artifact storage is unavailable.",
     "artifact_publication_failed": "The search result could not be retained safely.",
     "artifact_quota_exceeded": "Conversation artifact storage quota is full.",
+    "artifact_too_large": "The workspace file exceeds the maximum allowed artifact size.",
+    "unsupported_artifact_type": "The workspace file type or content is not supported as an artifact.",
+    "artifact_request_conflict": "The artifact registration request conflicts with an earlier request.",
     "invalid_tool_output": "The maintained tool returned an invalid result.",
     "workspace_unavailable": "The conversation workspace is unavailable.",
     "invalid_conversation_id": "The conversation workspace identifier is invalid.",
@@ -1242,13 +1245,31 @@ def publish_local_tool_result(
     except (ValidationError, TypeError, ValueError) as exc:
         raise ToolPublicationError("invalid_tool_output") from exc
 
+    artifact_ids = (
+        [str(result_data["artifact_id"])]
+        if operation.capability_id == "workspace_register_artifact"
+        else []
+    )
+    published_artifacts = (
+        (
+            ArtifactRef(
+                id=uuid.UUID(str(result_data["artifact_id"])),
+                sha256=result_data["sha256"],
+                size_bytes=result_data["size_bytes"],
+                media_type=result_data["media_type"],
+            ),
+        )
+        if artifact_ids
+        else ()
+    )
+
     slot_id = _slot_id_for_operation(db, operation.id, claim)
     now = _utc_now()
     operation.status = "succeeded"
     operation.error_code = None
     operation.result_json = result_bytes.decode("utf-8")
     operation.result_digest = hashlib.sha256(result_bytes).hexdigest()
-    operation.output_artifact_ids = "[]"
+    operation.output_artifact_ids = json.dumps(artifact_ids, separators=(",", ":"))
     operation.finished_at = now
     operation.updated_at = now
     attempt.outcome = "succeeded"
@@ -1268,7 +1289,7 @@ def publish_local_tool_result(
             "attempt_id": str(attempt.id),
             "capability_id": operation.capability_id,
             "status": "succeeded",
-            "artifact_ids": [],
+            "artifact_ids": artifact_ids,
             "result_digest": operation.result_digest,
         },
     )
@@ -1277,6 +1298,7 @@ def publish_local_tool_result(
         operation_id=operation.id,
         status="succeeded",
         result=result_data,
+        artifacts=published_artifacts,
     )
 
 
@@ -1291,6 +1313,7 @@ _WORKSPACE_TOOL_IDS = frozenset(
         "workspace_edit_file",
         "workspace_delete",
         "workspace_move",
+        "workspace_register_artifact",
     }
 )
 

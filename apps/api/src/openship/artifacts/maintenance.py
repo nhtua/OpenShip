@@ -46,7 +46,13 @@ class ArtifactMaintenanceReport:
 def configured_store() -> LocalArtifactStore:
     if settings.artifact_storage_id is None:
         raise ArtifactStorageError("artifact storage identity is not configured")
-    return LocalArtifactStore(settings.artifact_root, settings.artifact_storage_id)
+    if settings.artifact_root is not None:
+        return LocalArtifactStore(settings.artifact_root, settings.artifact_storage_id)
+    return LocalArtifactStore(
+        settings.workspace_root / "artifacts",
+        settings.artifact_storage_id,
+        anchor_root=settings.workspace_root,
+    )
 
 
 def _is_older(created_at: datetime, cutoff: datetime) -> bool:

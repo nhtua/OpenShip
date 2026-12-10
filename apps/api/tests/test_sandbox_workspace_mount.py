@@ -185,15 +185,23 @@ async def test_client_create_attaches_workspace_volume_when_configured(monkeypat
         handle = await client.create(_requirements(workspace_conversation_id=conv_id))
 
     assert handle.sandbox_id == "sbx-ws-1"
-    assert captured_bodies[0]["volumes"] == [
+    volumes = captured_bodies[0]["volumes"]
+    assert len(volumes) == 1  # exactly one workspace volume is attached
+    assert volumes == [
         {
             "name": "workspace",
-            "host": {"path": "/srv/openship/workspaces"},
+            # Unified storage root: the container WORKSPACE_ROOT is bind-mounted
+            # from <WORKSPACE_HOST_ROOT>/workspaces (the mutable working tree).
+            "host": {"path": "/srv/openship/workspaces/workspaces"},
             "subPath": str(conv_id),
             "mountPath": "/workspace",
             "readOnly": False,
         }
     ]
+    # No path may escape the configured workspace root: the host path stays
+    # under it and the subPath is a bare conversation UUID.
+    assert volumes[0]["host"]["path"].startswith("/srv/openship/workspaces")
+    assert "/" not in volumes[0]["subPath"] and ".." not in volumes[0]["subPath"]
 
 
 @pytest.mark.asyncio
@@ -219,8 +227,13 @@ async def test_client_create_omits_volumes_without_host_root_or_conversation(mon
         monkeypatch.setattr(settings, "workspace_host_root", "/srv/openship/workspaces")
         await client.create(_requirements(workspace_conversation_id=None))
 
+        # Whitespace-only counts as unset (the client strips the value).
+        monkeypatch.setattr(settings, "workspace_host_root", "   ")
+        await client.create(_requirements(workspace_conversation_id=uuid4()))
+
     assert "volumes" not in captured_bodies[0]
     assert "volumes" not in captured_bodies[1]
+    assert "volumes" not in captured_bodies[2]
 
 
 @pytest.mark.asyncio
@@ -299,7 +312,11 @@ async def test_sessions_ensures_dir_and_enforces_soft_quota_before_create(tmp_pa
     )
     assert handle.sandbox_id == "sbx-1"
     assert client.created == 1
-    assert (ws_root / str(conversation_id)).is_dir()
+    # The store nests conversation trees under <root>/<subdir>/<conv_id> with
+    # the default subdir="workspaces" (unified storage root layout), not the
+    # old flat <root>/<conv_id>.
+    assert (ws_root / "workspaces" / str(conversation_id)).is_dir()
+    assert not (ws_root / str(conversation_id)).exists()
 
     # Fill to byte quota; next create after sandbox absence must fail before create.
     store.write_file(conversation_id, "big.txt", "x" * 32)

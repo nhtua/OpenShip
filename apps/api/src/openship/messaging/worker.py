@@ -10,6 +10,7 @@ from collections.abc import Sequence
 
 from .connection import connect_nats
 from .consumer import RunConsumer
+from .workspace_sync_consumer import WorkspaceSyncConsumer
 
 logger = logging.getLogger("openship.messaging.worker")
 
@@ -20,12 +21,30 @@ async def run_worker(
     worker_id: str | None = None,
     client_factory=connect_nats,
     consumer_factory=RunConsumer,
+    sync_consumer_factory=WorkspaceSyncConsumer,
 ) -> None:
-    """Run the JetStream consumer and close its process-owned connection."""
+    """Run the JetStream consumers and close the process-owned connection."""
     client = await client_factory(name="openship-run-worker")
     try:
         consumer = consumer_factory(client, worker_id=worker_id)
-        await consumer.run(stop)
+        run_sync = sync_consumer_factory is not None and (
+            sync_consumer_factory is not WorkspaceSyncConsumer
+            or callable(getattr(client, "jetstream", None))
+        )
+        if not run_sync:
+            await consumer.run(stop)
+            return
+        sync_consumer = sync_consumer_factory(client)
+        consumer_task = asyncio.create_task(consumer.run(stop))
+        sync_task = asyncio.create_task(sync_consumer.run(stop))
+        try:
+            await asyncio.gather(consumer_task, sync_task)
+        except BaseException:
+            for task in (consumer_task, sync_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(consumer_task, sync_task, return_exceptions=True)
+            raise
     finally:
         try:
             await client.close()

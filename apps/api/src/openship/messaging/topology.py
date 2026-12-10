@@ -32,7 +32,12 @@ EXHAUSTION_ADVISORY_SUBJECT = (
     "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.OS_RUNS.run-v1"
 )
 EXHAUSTION_CONSUMER = ("OS_ADVISORIES", "exhaustion-v1")
-REQUIRED_CONSUMERS = (*EXECUTION_CONSUMERS, EXHAUSTION_CONSUMER)
+WORKSPACE_SYNC_CONSUMER = ("OS_EVENTS", "workspace-sync-v1")
+REQUIRED_CONSUMERS = (
+    *EXECUTION_CONSUMERS,
+    EXHAUSTION_CONSUMER,
+    WORKSPACE_SYNC_CONSUMER,
+)
 
 
 @dataclass(frozen=True)
@@ -154,6 +159,24 @@ def consumer_configs(
                 max_deliver=-1,
                 max_ack_pending=observer_capacity,
                 max_waiting=observer_capacity,
+                num_replicas=1,
+                mem_storage=False,
+                inactive_threshold=0.0,
+            ),
+        ),
+        (
+            WORKSPACE_SYNC_CONSUMER[0],
+            ConsumerConfig(
+                name=WORKSPACE_SYNC_CONSUMER[1],
+                durable_name=WORKSPACE_SYNC_CONSUMER[1],
+                filter_subject=f"openship.{installation_id.hex}.v1.event.>",
+                ack_policy=AckPolicy.EXPLICIT,
+                deliver_policy=DeliverPolicy.ALL,
+                replay_policy=ReplayPolicy.INSTANT,
+                ack_wait=30.0,
+                max_deliver=10,
+                max_ack_pending=settings.messaging_maintenance_max_ack_pending,
+                max_waiting=settings.messaging_maintenance_max_ack_pending,
                 num_replicas=1,
                 mem_storage=False,
                 inactive_threshold=0.0,

@@ -32,6 +32,8 @@ from .schemas import (
     WorkspaceMoveResult,
     WorkspaceReadFileArguments,
     WorkspaceReadFileResult,
+    WorkspaceRegisterArtifactArguments,
+    WorkspaceRegisterArtifactResult,
     WorkspaceWriteFileArguments,
     WorkspaceWriteFileResult,
 )
@@ -72,6 +74,11 @@ class WorkspaceToolError(Exception):
         "invalid_cursor": "The workspace pagination cursor is invalid.",
         "cancelled": "The workspace operation was cancelled.",
         "execution_interrupted": "The workspace operation was interrupted.",
+        "artifact_too_large": "The workspace file exceeds the maximum allowed artifact size.",
+        "unsupported_artifact_type": "The workspace file type or content is not supported as an artifact.",
+        "artifact_storage_unavailable": "Conversation artifact storage is unavailable.",
+        "artifact_quota_exceeded": "Conversation artifact storage quota is full.",
+        "artifact_request_conflict": "The artifact registration request conflicts with an earlier request.",
     }
 
     def __init__(self, code: str):
@@ -129,7 +136,8 @@ def _run_workspace_op(
     control,
     *,
     mutating: bool,
-    fn: Callable[[ConversationWorkspaceStore, Conversation, _ArgsT], _ResT],
+    fn: Callable[..., _ResT],
+    needs_db: bool = False,
 ) -> _ResT:
     try:
         normalized = (
@@ -145,7 +153,11 @@ def _run_workspace_op(
     with db_factory() as db:
         conversation = _authorize_conversation(db, context, mutating=mutating)
         try:
-            result = fn(store, conversation, normalized)
+            result = (
+                fn(db, store, conversation, normalized)
+                if needs_db
+                else fn(store, conversation, normalized)
+            )
         except WorkspaceStoreError as exc:
             raise WorkspaceToolError(exc.code) from exc
         except ValueError as exc:
@@ -492,4 +504,74 @@ async def workspace_move(
 
     return _run_workspace_op(
         arguments, WorkspaceMoveArguments, context, control, mutating=True, fn=_exec
+    )
+
+
+async def workspace_register_artifact(
+    arguments: WorkspaceRegisterArtifactArguments | dict,
+    context,
+    control,
+) -> WorkspaceRegisterArtifactResult:
+    """Snapshot a regular workspace file into immutable artifact storage."""
+    from .registration import (
+        WorkspaceRegistrationError,
+        register_workspace_file_as_artifact,
+    )
+
+    def _exec(
+        db,
+        store: ConversationWorkspaceStore,
+        conversation: Conversation,
+        args: WorkspaceRegisterArtifactArguments,
+    ) -> WorkspaceRegisterArtifactResult:
+        operation_id = getattr(context, "operation_id", None)
+        claim = getattr(context, "claim", None)
+        run_id = getattr(context, "run_id", None)
+        if run_id is None and claim is not None:
+            run_id = getattr(claim, "run_id", None)
+        request_key = f"{operation_id}:ws-tool" if operation_id is not None else None
+        try:
+            artifact = register_workspace_file_as_artifact(
+                db,
+                user_id=conversation.user_id,
+                conversation_id=conversation.id,
+                relative_path=args.path,
+                display_name=args.display_name,
+                media_type=args.media_type,
+                kind="analysis_output",
+                source="tool",
+                request_key=request_key,
+                originating_run_id=run_id,
+                originating_operation_id=operation_id,
+                workspace_store=store,
+                artifact_store=getattr(context, "artifact_store", None),
+            )
+            db.commit()
+        except WorkspaceRegistrationError as exc:
+            db.rollback()
+            if exc.code in WorkspaceToolError._MESSAGES:
+                raise WorkspaceToolError(exc.code) from exc
+            if exc.code in ("invalid_artifact_name", "invalid_idempotency_key"):
+                raise WorkspaceToolError("invalid_arguments") from exc
+            raise WorkspaceToolError("artifact_storage_unavailable") from exc
+        return WorkspaceRegisterArtifactResult(
+            path=args.path,
+            artifact_id=artifact.id,
+            name=artifact.display_name,
+            media_type=artifact.media_type,
+            size_bytes=artifact.size_bytes,
+            sha256=artifact.sha256,
+            kind=artifact.kind,
+            source=artifact.source,
+            status=artifact.status,
+        )
+
+    return _run_workspace_op(
+        arguments,
+        WorkspaceRegisterArtifactArguments,
+        context,
+        control,
+        mutating=True,
+        fn=_exec,
+        needs_db=True,
     )

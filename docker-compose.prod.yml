@@ -15,7 +15,6 @@ x-runtime-environment: &runtime-environment
   CONNECTOR_IDEMPOTENCY_HMAC_KEY_FILE: ${CONNECTOR_IDEMPOTENCY_HMAC_KEY_FILE:-/run/secrets/openship-connector-idempotency-hmac-keys.json}
   CONNECTOR_DISPATCH_LOCK_FILE: ${CONNECTOR_DISPATCH_LOCK_FILE:-/run/secrets/openship-managed-dispatch.lock}
   CONNECTOR_BROWSER_ORIGINS: ${CONNECTOR_BROWSER_ORIGINS:?Set the browser origins in .env.prod}
-  ARTIFACT_ROOT: /var/lib/openship/artifacts
   ARTIFACT_STORAGE_ID: ${ARTIFACT_STORAGE_ID:?Preserve the stable ARTIFACT_STORAGE_ID}
   ARTIFACT_CONVERSATION_QUOTA_BYTES: ${ARTIFACT_CONVERSATION_QUOTA_BYTES:-134217728}
   ARTIFACT_CONVERSATION_QUOTA_COUNT: ${ARTIFACT_CONVERSATION_QUOTA_COUNT:-100}
@@ -125,7 +124,6 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
     volumes:
-      - artifactdata:/var/lib/openship/artifacts
       - ./secrets:/run/secrets:ro
       - type: bind
         source: "${SANDBOX_PROFILES_FILE:?Set the sandbox profile snapshot source}"
@@ -135,7 +133,7 @@ services:
           create_host_path: false
       - ./.openship/messaging/prod/api.json:/run/nats-auth/api.json:ro
       - ./.openship/messaging/prod/ca.crt:/run/nats-tls/ca.crt:ro
-      - "${WORKSPACE_HOST_ROOT:-./.openship/workspaces}:/var/lib/openship/workspaces:ro"
+      - "${WORKSPACE_HOST_ROOT:-./.openship/workspaces}:/var/lib/openship/workspaces:rw"
     depends_on:
       postgres:
         condition: service_healthy
@@ -172,7 +170,6 @@ services:
       BRAVE_SEARCH_API_KEY: ${BRAVE_SEARCH_API_KEY:-}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
     volumes:
-      - artifactdata:/var/lib/openship/artifacts
       - ./secrets:/run/secrets:ro
       - type: bind
         source: "${SANDBOX_PROFILES_FILE:?Set the sandbox profile snapshot source}"
@@ -241,7 +238,5 @@ services:
 volumes:
   pgdata:
     name: openship_pgdata
-  artifactdata:
-    name: openship_artifactdata
   natsdata:
     name: openship_natsdata

@@ -32,6 +32,7 @@ import type {
   ResourcePage,
   WorkspaceFileRead,
   WorkspaceFileSlice,
+  WorkspaceRegisterArtifactRequest,
   WorkspaceTreePage,
 } from '@/types'
 
@@ -427,6 +428,30 @@ export const workspaceApi = {
       params: { path },
       responseType: 'blob',
     }),
+
+  registerArtifact: (
+    conversationId: string,
+    body: WorkspaceRegisterArtifactRequest,
+  ): Promise<{ data: ArtifactSummary }> => {
+    const payload: {
+      path: string
+      display_name?: string
+      media_type?: string
+      request_key?: string
+    } = {
+      path: body.path,
+    }
+    const displayName = body.display_name ?? body.name
+    if (displayName) payload.display_name = displayName
+    if (body.media_type) payload.media_type = body.media_type
+    if (body.request_key) payload.request_key = body.request_key
+    const idempotencyKey = body.idempotency_key ?? body.request_key
+    return api.post(
+      `/conversations/${encodeURIComponent(conversationId)}/workspace/files/register`,
+      payload,
+      idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined,
+    )
+  },
 }
 
 export default api

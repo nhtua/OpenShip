@@ -1,7 +1,10 @@
-"""Tests for ConversationWorkspaceStore POSIX safety, quotas, search, and purge."""
+"""Tests for ConversationWorkspaceStore POSIX safety, quotas, search, purge,
+unified-root subdir/storage-id behaviour, verified copies, and the unified
+LocalArtifactStore anchor layout."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +13,8 @@ from uuid import uuid4
 
 import pytest
 
+from src.openship.artifacts.contracts import ArtifactRef
+from src.openship.artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
 from src.openship.workspace.store import (
     WORKSPACE_ERROR_CODES,
     ConversationWorkspaceStore,
@@ -399,3 +404,351 @@ def test_concurrent_writes_per_conversation_lock(tmp_path: Path) -> None:
     assert file_count == 24
     assert total_bytes > 0
     assert len(WORKSPACE_ERROR_CODES) == 19
+
+
+def test_subdir_parameter_layout(tmp_path: Path) -> None:
+    root = tmp_path / "unified-root"
+    root.mkdir()
+    cid = uuid4()
+
+    # Default subdir is "workspaces": conversation trees live one level down.
+    default_store = ConversationWorkspaceStore(root)
+    assert default_store.subdir == "workspaces"
+    default_dir = default_store.ensure_conversation_dir(cid)
+    assert default_dir == root / "workspaces" / str(cid)
+    assert default_dir.is_dir()
+    default_store.write_file(cid, "notes/a.txt", "default\n")
+    assert (default_dir / "notes" / "a.txt").read_text(encoding="utf-8") == "default\n"
+    assert default_store.read_file(cid, "notes/a.txt")["content"] == "1: default"
+
+    # A custom subdir is honored for both writes and reads.
+    custom_store = ConversationWorkspaceStore(root, subdir="team-a")
+    custom_dir = custom_store.ensure_conversation_dir(cid)
+    assert custom_dir == root / "team-a" / str(cid)
+    custom_store.write_file(cid, "notes/a.txt", "custom\n")
+    assert custom_store.read_file(cid, "notes/a.txt")["content"] == "1: custom"
+
+    # Subdirs are isolated: a third subdir sees an empty tree for the same id.
+    empty_store = ConversationWorkspaceStore(root, subdir="team-b")
+    empty_store.ensure_conversation_dir(cid)
+    assert empty_store.list_dir(cid, ".")["entries"] == []
+
+    # subdir="" and "." both mean "conversation dirs sit directly at the root".
+    for flat in ("", "."):
+        flat_store = ConversationWorkspaceStore(root, subdir=flat)
+        flat_dir = flat_store.ensure_conversation_dir(cid)
+        assert flat_dir == root / str(cid)
+        assert flat_dir.is_dir()
+    flat_store.write_file(cid, "flat.txt", "flat\n")
+    dot_store = ConversationWorkspaceStore(root, subdir=".")
+    assert dot_store.read_file(cid, "flat.txt")["content"] == "1: flat"
+
+    # Traversal/absolute/backslash subdirs are refused at construction.
+    for bad in ("../escape", "/etc", "a\\b", ".."):
+        with pytest.raises(WorkspaceStoreError) as exc_info:
+            ConversationWorkspaceStore(root, subdir=bad)
+        assert exc_info.value.code == "invalid_path", f"subdir={bad!r}"
+
+
+def test_storage_id_anchor_enforcement(tmp_path: Path) -> None:
+    root = tmp_path / "anchor"
+    root.mkdir()
+    cid = uuid4()
+    identity = uuid4()
+
+    # Without a marker, a store that requires (or is bound to) an identity
+    # refuses to verify.
+    strict = ConversationWorkspaceStore(root, require_storage_id=True)
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        strict.verify()
+    assert exc_info.value.code == "workspace_unavailable"
+
+    bound = ConversationWorkspaceStore(root, storage_id=identity)
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        bound.verify()
+    assert exc_info.value.code == "workspace_unavailable"
+
+    # A wrong marker is rejected ...
+    (root / ".storage-id").write_text(f"{uuid4()}\n", encoding="ascii")
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        bound.verify()
+    assert exc_info.value.code == "workspace_unavailable"
+
+    # ... while the matching marker verifies and allows normal operation.
+    (root / ".storage-id").write_text(f"{identity}\n", encoding="ascii")
+    bound.verify()
+    strict.verify()  # require_storage_id only needs a *valid* marker present
+    bound.write_file(cid, "ok.txt", "fine\n")
+    assert bound.read_file(cid, "ok.txt")["content"] == "1: fine"
+
+    # A symlinked marker is never followed.
+    sym_root = tmp_path / "symlink-anchor"
+    sym_root.mkdir()
+    real_marker = tmp_path / "real-marker.txt"
+    real_marker.write_text(f"{identity}\n", encoding="ascii")
+    (sym_root / ".storage-id").symlink_to(real_marker)
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        ConversationWorkspaceStore(sym_root, storage_id=identity).verify()
+    assert exc_info.value.code == "symlink_not_allowed"
+
+    # An unbound store stays lenient: no marker required (legacy behaviour).
+    legacy_root = tmp_path / "legacy-root"
+    legacy_root.mkdir()
+    ConversationWorkspaceStore(legacy_root).verify()
+
+
+def test_unified_anchor_shares_storage_id_with_workspace_store(tmp_path: Path) -> None:
+    anchor = tmp_path / "unified-root"
+    identity = uuid4()
+    artifact_store = LocalArtifactStore(
+        anchor / "artifacts", identity, anchor_root=anchor
+    )
+    artifact_store.initialize()
+    assert (anchor / ".storage-id").read_text(encoding="ascii").strip() == str(identity)
+
+    # The workspace store bound to the same anchor verifies against its marker.
+    ConversationWorkspaceStore(anchor, storage_id=identity).verify()
+    # A different identity is refused.
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        ConversationWorkspaceStore(anchor, storage_id=uuid4()).verify()
+    assert exc_info.value.code == "workspace_unavailable"
+
+
+def test_copy_verified_file_no_clobber_survives_a_mid_copy_destination_create(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``overwrite=False`` must stay no-clobber when a leaf lands after the check.
+
+    The api and the worker share the workspace tree with process-local locks
+    only, so the absence check is a race window. Publishing must fail
+    atomically with ``already_exists`` and never replace the other writer's file.
+    """
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    conv_dir = store.ensure_conversation_dir(cid)
+    winner = b"written by the other writer\n"
+    payload = b"upload copy\n"
+    digest = hashlib.sha256(payload).hexdigest()
+    (conv_dir / "race.bin").write_bytes(winner)
+
+    # Simulate the competing writer: the leaf exists, but the store's
+    # existence check is served the pre-race answer.
+    real_lstat = os.lstat
+    hide = {"once": True}
+
+    def lstat_hiding_the_leaf(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None and path == "race.bin" and hide["once"]:
+            hide["once"] = False
+            raise FileNotFoundError
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr("src.openship.workspace.store.os.lstat", lstat_hiding_the_leaf)
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.copy_verified_file(cid, "race.bin", payload, expected_sha256=digest)
+    monkeypatch.undo()
+
+    assert exc_info.value.code == "already_exists"
+    dest = conv_dir / "race.bin"
+    assert dest.read_bytes() == winner
+    assert dest.stat().st_nlink == 1
+    # No temporary publish debris is left behind.
+    leftovers = [p.name for p in conv_dir.iterdir() if p.name != "race.bin"]
+    assert leftovers == []
+
+    # The same helper still publishes when the leaf is genuinely free,
+    # and still replaces on explicit request.
+    fresh = store.copy_verified_file(cid, "fresh.bin", payload, expected_sha256=digest)
+    assert fresh["created"] is True
+    assert (conv_dir / "fresh.bin").read_bytes() == payload
+    assert (conv_dir / "fresh.bin").stat().st_nlink == 1
+    replaced = store.copy_verified_file(
+        cid, "fresh.bin", winner, overwrite=True
+    )
+    assert replaced["created"] is False
+    assert (conv_dir / "fresh.bin").read_bytes() == winner
+
+
+def test_copy_verified_file_is_independent_and_digest_checked(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    payload = b"\x00\x01\xffbinary-payload\n"
+    digest = hashlib.sha256(payload).hexdigest()
+    conv_dir = store.ensure_conversation_dir(cid)
+
+    # Bytes source: verified copy lands as a new regular file.
+    result = store.copy_verified_file(cid, "imports/data.bin", payload, expected_sha256=digest)
+    assert result["created"] is True
+    assert result["unchanged"] is False
+    assert result["bytes_written"] == len(payload)
+    assert result["sha256"] == digest
+    dest = conv_dir / "imports" / "data.bin"
+    assert dest.read_bytes() == payload
+    # The copy is an independent regular file, never a hardlink.
+    assert dest.stat().st_nlink == 1
+
+    # Streaming from a file object is independent too: mutating the source
+    # afterwards cannot change the copy.
+    source = tmp_path / "source.bin"
+    source.write_bytes(payload)
+    with source.open("rb") as handle:
+        streamed = store.copy_verified_file(
+            cid, "imports/stream.bin", handle, expected_sha256=digest
+        )
+    assert streamed["sha256"] == digest
+    dest_stream = conv_dir / "imports" / "stream.bin"
+    assert dest_stream.read_bytes() == payload
+    assert dest_stream.stat().st_nlink == 1
+    assert dest_stream.stat().st_ino != source.stat().st_ino
+    source.write_bytes(b"tampered")
+    assert dest_stream.read_bytes() == payload
+
+    # Digest mismatch refuses (bytes and stream paths) and leaves no partial file.
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.copy_verified_file(cid, "imports/bad.bin", b"other", expected_sha256="0" * 64)
+    assert exc_info.value.code == "workspace_io_error"
+    assert not (conv_dir / "imports" / "bad.bin").exists()
+
+    bad_source = tmp_path / "bad-source.bin"
+    bad_source.write_bytes(b"other")
+    with (
+        bad_source.open("rb") as handle,
+        pytest.raises(WorkspaceStoreError) as exc_info,
+    ):
+        store.copy_verified_file(
+            cid, "imports/bad2.bin", handle, expected_sha256="0" * 64
+        )
+    assert exc_info.value.code == "workspace_io_error"
+    assert not (conv_dir / "imports" / "bad2.bin").exists()
+
+    # Overwrite rules: refused by default, explicit replacement when allowed.
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.copy_verified_file(cid, "imports/data.bin", b"replacement")
+    assert exc_info.value.code == "already_exists"
+
+    replaced = store.copy_verified_file(
+        cid, "imports/data.bin", b"replacement", overwrite=True
+    )
+    assert replaced["created"] is False
+    assert replaced["unchanged"] is False
+    assert dest.read_bytes() == b"replacement"
+
+    # Idempotent replay: a matching expected digest is a verified no-op.
+    replay = store.copy_verified_file(
+        cid,
+        "imports/data.bin",
+        b"replacement",
+        expected_sha256=hashlib.sha256(b"replacement").hexdigest(),
+    )
+    assert replay["created"] is False
+    assert replay["unchanged"] is True
+    assert dest.read_bytes() == b"replacement"
+
+    # A symlinked destination is refused and the target stays untouched.
+    sym_root = tmp_path / "sym-dest"
+    sym_root.mkdir()
+    sym_store = ConversationWorkspaceStore(sym_root)
+    sym_cid = uuid4()
+    outside = tmp_path / "outside-dest.bin"
+    outside.write_bytes(payload)
+    sym_dir = sym_store.ensure_conversation_dir(sym_cid)
+    (sym_dir / "target.bin").symlink_to(outside)
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        sym_store.copy_verified_file(sym_cid, "target.bin", payload, expected_sha256=digest)
+    assert exc_info.value.code == "symlink_not_allowed"
+    assert outside.read_bytes() == payload
+
+    # Per-file size cap applies to verified copies too.
+    capped_root = tmp_path / "capped"
+    capped_root.mkdir()
+    capped = ConversationWorkspaceStore(capped_root, max_file_bytes=4)
+    capped_cid = uuid4()
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        capped.copy_verified_file(capped_cid, "big.bin", b"12345")
+    assert exc_info.value.code == "file_too_large"
+    assert not (capped_root / "workspaces" / str(capped_cid) / "big.bin").exists()
+
+
+def test_local_artifact_store_unified_anchor_layout(tmp_path: Path) -> None:
+    anchor = tmp_path / "unified"
+    identity = uuid4()
+    store = LocalArtifactStore(anchor / "artifacts", identity, anchor_root=anchor)
+    store.initialize()
+
+    # initialize() creates the anchor marker plus both workspaces/ and artifacts/.
+    assert (anchor / ".storage-id").read_text(encoding="ascii").strip() == str(identity)
+    assert (anchor / "workspaces").is_dir()
+    assert (anchor / "artifacts").is_dir()
+    assert store.anchor_root == anchor
+    assert store.root == anchor / "artifacts"
+    # The marker lives on the anchor, not inside the artifact root.
+    assert not (store.root / ".storage-id").exists()
+
+    # Re-initializing is idempotent and keeps the same identity.
+    store.initialize()
+    assert (anchor / ".storage-id").read_text(encoding="ascii").strip() == str(identity)
+
+    # Published blobs land under artifacts/, keyed by relative_storage_key,
+    # and never under the workspaces/ sibling.
+    project_id, conversation_id, artifact_id = uuid4(), uuid4(), uuid4()
+    body = b"registered bytes"
+    ref = ArtifactRef(
+        id=artifact_id,
+        sha256=hashlib.sha256(body).hexdigest(),
+        size_bytes=len(body),
+        media_type="text/plain",
+    )
+    staged = store.stage(
+        artifact_id, [body], ref, project_id=project_id, conversation_id=conversation_id
+    )
+    key = (
+        f"projects/{project_id}/conversations/{conversation_id}/"
+        f"artifacts/{artifact_id}/content"
+    )
+    store.publish_file(staged, key)
+    assert (store.root / key).read_bytes() == body
+    assert not (anchor / "workspaces" / "projects").exists()
+
+    # A different identity on the same anchor is refused.
+    other = LocalArtifactStore(anchor / "artifacts", uuid4(), anchor_root=anchor)
+    with pytest.raises(ArtifactStorageError) as exc_info:
+        other.initialize()
+    assert "identity does not match" in str(exc_info.value)
+
+    # A non-empty anchor without its marker is refused ...
+    stray_anchor = tmp_path / "stray"
+    stray_anchor.mkdir()
+    (stray_anchor / "junk.txt").write_text("x", encoding="utf-8")
+    stray = LocalArtifactStore(
+        stray_anchor / "artifacts", uuid4(), anchor_root=stray_anchor
+    )
+    with pytest.raises(ArtifactStorageError):
+        stray.initialize()
+
+    # ... but a pre-created EMPTY workspaces/ subdir is accepted.
+    pre_anchor = tmp_path / "pre"
+    (pre_anchor / "workspaces").mkdir(parents=True)
+    pre = LocalArtifactStore(pre_anchor / "artifacts", uuid4(), anchor_root=pre_anchor)
+    pre.initialize()
+    assert (pre_anchor / ".storage-id").exists()
+    assert (pre_anchor / "artifacts").is_dir()
+
+
+def test_local_artifact_store_legacy_mode_without_anchor(tmp_path: Path) -> None:
+    legacy_root = tmp_path / "legacy-artifacts"
+    identity = uuid4()
+    store = LocalArtifactStore(legacy_root, identity)
+    assert store.anchor_root == store.root
+    store.initialize()
+
+    # Legacy layout: marker inside the root, no workspaces/ sibling created.
+    assert (legacy_root / ".storage-id").read_text(encoding="ascii").strip() == str(identity)
+    assert not (legacy_root / "workspaces").exists()
+    store.verify()
+    store.initialize()  # idempotent under the same identity
+
+    # A non-empty root without a marker is still refused.
+    dirty_root = tmp_path / "dirty-artifacts"
+    dirty_root.mkdir()
+    (dirty_root / "stray.bin").write_bytes(b"x")
+    with pytest.raises(ArtifactStorageError):
+        LocalArtifactStore(dirty_root, uuid4()).initialize()

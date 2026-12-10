@@ -132,6 +132,9 @@ _PRE_DISPATCH_MESSAGES = {
     "artifact_storage_unavailable": "Conversation artifact storage is unavailable.",
     "artifact_quota_exceeded": "Conversation artifact storage quota is full.",
     "artifact_publication_failed": "The search result could not be retained safely.",
+    "artifact_too_large": "The workspace file exceeds the maximum allowed artifact size.",
+    "unsupported_artifact_type": "The workspace file type or content is not supported as an artifact.",
+    "artifact_request_conflict": "The artifact registration request conflicts with an earlier request.",
     "invalid_tool_output": "The maintained tool returned an invalid result.",
     "workspace_unavailable": "The conversation workspace is unavailable.",
     "invalid_conversation_id": "The conversation workspace identifier is invalid.",
@@ -266,7 +269,7 @@ class ToolGateway:
                     operation_id,
                     "workspace_unavailable",
                 )
-        needs_store = bool(manifest.outputs)
+        needs_store = bool(manifest.outputs) or manifest.id == "workspace_register_artifact"
         store_error_code = "artifact_storage_unavailable"
         if needs_store and store is None:
             return self._finish_before_dispatch(

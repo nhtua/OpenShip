@@ -1,4 +1,4 @@
-"""Lazily and idempotently associate owned conversations with artifact storage."""
+"""Lazily and idempotently associate owned conversations with unified storage."""
 
 from __future__ import annotations
 
@@ -29,8 +29,9 @@ def ensure_workspace(
 ) -> WorkspaceSummary:
     """Return the stable workspace binding after ownership and storage checks.
 
-    The conversation row is the serialization point shared with run admission.
-    This operation never creates directories or changes artifact metadata.
+    Validates the configured storage store (in unified mode, `<workspace_root>/.storage-id`
+    and `<workspace_root>/artifacts/`). The conversation row is the serialization point
+    shared with run admission. This operation never creates directories or changes artifact metadata.
     """
     conversation = (
         db.query(Conversation)

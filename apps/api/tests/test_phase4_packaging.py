@@ -26,16 +26,28 @@ def _service_block(compose: str, service: str) -> str:
     return match.group(1)
 
 
-def test_artifact_volume_is_shared_and_search_keys_are_runtime_only():
+def test_workspace_root_is_shared_and_search_keys_are_runtime_only():
     compose = (REPO_ROOT / "docker-compose.yml").read_text()
     api = _service_block(compose, "api")
     worker = _service_block(compose, "worker")
 
-    assert "artifactdata:/var/lib/openship/artifacts" in api
-    assert "artifactdata:/var/lib/openship/artifacts" in worker
-    assert re.search(r"(?m)^  artifactdata:\s*$", compose)
-    assert "ARTIFACT_ROOT: /var/lib/openship/artifacts" in api
-    assert "ARTIFACT_ROOT: /var/lib/openship/artifacts" in worker
+    # Phase 2 removed the separate artifactdata volume and ARTIFACT_ROOT env:
+    # one unified WORKSPACE_HOST_ROOT bind-mount backs both the mutable
+    # workspaces/ tree and the immutable artifacts/ tree.
+    assert "artifactdata" not in compose
+    assert "ARTIFACT_ROOT:" not in compose
+    workspace_mount = (
+        "${WORKSPACE_HOST_ROOT:-./.openship/workspaces}"
+        ":/var/lib/openship/workspaces:rw"
+    )
+    assert workspace_mount in api
+    assert workspace_mount in worker
+    assert (
+        "WORKSPACE_ROOT: ${WORKSPACE_ROOT:-/var/lib/openship/workspaces}" in api
+    )
+    assert (
+        "WORKSPACE_ROOT: ${WORKSPACE_ROOT:-/var/lib/openship/workspaces}" in worker
+    )
     assert "ARTIFACT_STORAGE_ID:" in api and "ARTIFACT_STORAGE_ID:" in worker
 
     assert "BRAVE_SEARCH_API_KEY" not in api

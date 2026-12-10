@@ -42,6 +42,25 @@ def test_stack_script_initializes_private_role_credentials_without_overwrite(tmp
     worker_publish = users["openship_worker"]["permissions"]["publish"]["allow"]
     assert "$JS.API.STREAM.MSG.DELETE.OS_RUNS" in worker_publish
     assert "$JS.API.STREAM.MSG.DELETE.>" not in worker_publish
+    # The worker pulls the Phase 2 workspace-sync durable from OS_EVENTS.
+    assert (
+        "$JS.API.CONSUMER.MSG.NEXT.OS_EVENTS.workspace-sync-v1" in worker_publish
+    )
+    assert "$JS.API.CONSUMER.INFO.>" in worker_publish
+    # The relay verifies the full durable topology at leader startup, so its
+    # publish grants must cover every consumer-info subject ensure_topology
+    # queries; a missing one crash-loops the relay on every restart.
+    relay_publish = users["openship_relay"]["permissions"]["publish"]["allow"]
+    for durable in (
+        "$JS.API.CONSUMER.INFO.OS_RUNS.run-v1",
+        "$JS.API.CONSUMER.INFO.OS_MAINTENANCE.maintenance-v1",
+        "$JS.API.CONSUMER.INFO.OS_EVENTS.workspace-sync-v1",
+        "$JS.API.CONSUMER.INFO.OS_ADVISORIES.exhaustion-v1",
+    ):
+        assert durable in relay_publish
+    # Bootstrap runs as the api role and must be able to create the durable.
+    api_publish = users["openship_api"]["permissions"]["publish"]["allow"]
+    assert "$JS.API.CONSUMER.CREATE.OS_EVENTS.>" in api_publish
     for stream in (
         "OS_RUNS",
         "OS_MAINTENANCE",
@@ -201,7 +220,18 @@ def test_production_compose_is_standalone_and_excludes_development_mounts():
     assert "${NATS_SERVER_IMAGE:?" in production
     assert "./secrets:/run/secrets:ro" in production
     assert "natsdata" in production
-    assert "artifactdata" in production
+    # Phase 2 removed the separate artifactdata volume: the unified
+    # WORKSPACE_HOST_ROOT bind-mount now backs workspaces and artifacts.
+    assert "artifactdata" not in production
+    assert "ARTIFACT_ROOT:" not in production
+    assert (
+        '"${WORKSPACE_HOST_ROOT:-./.openship/workspaces}:'
+        '/var/lib/openship/workspaces:rw"'
+    ) in production
+    assert (
+        "WORKSPACE_ROOT: ${WORKSPACE_ROOT:-/var/lib/openship/workspaces}"
+        in production
+    )
     assert "pgdata" in production
     assert "4222:" not in production
     assert "./.openship/messaging/prod:/run/nats-tls" not in production

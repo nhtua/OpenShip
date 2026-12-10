@@ -66,6 +66,7 @@ vi.mock('@/services/api', () => ({
     getTree: vi.fn(),
     readSlice: vi.fn(),
     downloadPath: vi.fn(),
+    registerArtifact: vi.fn(),
   },
 }))
 
@@ -165,6 +166,7 @@ describe('ChatView', () => {
     mockWorkspaceApi.getTree.mockReset()
     mockWorkspaceApi.readSlice.mockReset()
     mockWorkspaceApi.downloadPath.mockReset()
+    mockWorkspaceApi.registerArtifact.mockReset()
   })
 
   it('keeps the active decision in the timeline and the expandable run status, with one submission path', async () => {
@@ -1245,5 +1247,90 @@ describe('ChatView', () => {
       revokeObjectURL.mockRestore()
       click.mockRestore()
     }
+  })
+
+  it('wires register-tree-file to artifacts.registerWorkspaceFile and syncs workspace.file_synced events', async () => {
+    const registeredArtifact = {
+      id: 'artifact-reg-1',
+      sha256: 'd'.repeat(64),
+      size_bytes: 42,
+      media_type: 'text/x-python',
+      conversation_id: 'c1',
+      project_id: 'project-1',
+      name: 'main.py',
+      source: 'workspace_register',
+      status: 'ready',
+      created_at: '2026-10-20T12:00:00Z',
+      mutability: 'immutable',
+    }
+    mockWorkspaceApi.getTree
+      .mockResolvedValueOnce({
+        data: {
+          path: '.',
+          entries: [{ path: 'src/main.py', name: 'main.py', type: 'file', size: 42 }],
+          truncated: false,
+          next_cursor: null,
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          path: '.',
+          entries: [
+            { path: 'src/main.py', name: 'main.py', type: 'file', size: 42 },
+            { path: 'uploads/data.csv', name: 'data.csv', type: 'file', size: 80 },
+          ],
+          truncated: false,
+          next_cursor: null,
+        },
+      } as never)
+    mockWorkspaceApi.registerArtifact.mockResolvedValueOnce({ data: registeredArtifact } as never)
+    mockWorkspaceApi.get
+      .mockResolvedValueOnce({
+        data: {
+          workspace: {
+            id: 'workspace-c1', conversation_id: 'c1', project_id: 'project-1',
+            schema_version: 1, relative_root: 'projects/p/conversations/c1',
+            storage_id: 'storage-1', status: 'available', created_at: '',
+            quota: { committed_bytes: 0, committed_count: 0, reserved_bytes: 0, reserved_count: 0, max_bytes: 1000, max_count: 10 },
+          },
+          files: { items: [], next_cursor: null },
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          workspace: {
+            id: 'workspace-c1', conversation_id: 'c1', project_id: 'project-1',
+            schema_version: 1, relative_root: 'projects/p/conversations/c1',
+            storage_id: 'storage-1', status: 'available', created_at: '',
+            quota: { committed_bytes: 42, committed_count: 1, reserved_bytes: 0, reserved_count: 0, max_bytes: 1000, max_count: 10 },
+          },
+          files: { items: [registeredArtifact], next_cursor: null },
+        },
+      } as never)
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+
+    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-workspace-files"]')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="register-workspace-file-button"]')).toBeTruthy(), { timeout: wait })
+
+    document.body.querySelector<HTMLButtonElement>('[data-testid="register-workspace-file-button"]')!.click()
+    await vi.waitFor(() => expect(mockWorkspaceApi.registerArtifact).toHaveBeenCalledWith('c1', { path: 'src/main.py' }), { timeout: wait })
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-entry-artifact-badge"]')).toBeTruthy(), { timeout: wait })
+
+    useChatStore().processDurableEvent({
+      id: 'evt-file-synced-1',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 1,
+      type: 'workspace.file_synced',
+      payload: { workspace_path: 'uploads/data.csv' },
+      created_at: '',
+    } as never)
+
+    await vi.waitFor(() => expect(mockWorkspaceApi.getTree).toHaveBeenCalledTimes(2), { timeout: wait })
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-entry-synced-badge"]')).toBeTruthy(), { timeout: wait })
+    wrapper.unmount()
   })
 })

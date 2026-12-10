@@ -20,6 +20,7 @@ vi.mock('@/services/api', () => ({
     getTree: vi.fn(),
     readSlice: vi.fn(),
     downloadPath: vi.fn(),
+    registerArtifact: vi.fn(),
   },
 }))
 
@@ -299,5 +300,72 @@ describe('conversation file store', () => {
 
     expect(store.selectedTreePathByConversation.get('c1')).toBeNull()
     expect(store.sliceByConversation.has('c1')).toBe(false)
+  })
+
+  it('registers a workspace file as an artifact and updates conversation artifacts', async () => {
+    const initial = page('c1', ['existing-1'])
+    const created = {
+      id: 'registered-1',
+      sha256: 'c'.repeat(64),
+      size_bytes: 64,
+      media_type: 'text/markdown',
+      conversation_id: 'c1',
+      project_id: 'project-1',
+      name: 'report.md',
+      source: 'workspace_register',
+      status: 'ready' as const,
+      created_at: '2026-10-20T12:05:00Z',
+      mutability: 'immutable' as const,
+    }
+    const refreshed = {
+      workspace: {
+        ...initial.workspace,
+        quota: { ...initial.workspace.quota, committed_bytes: 74, committed_count: 2 },
+      },
+      files: {
+        items: [created, ...initial.files.items],
+        next_cursor: null,
+      },
+    }
+
+    mockWorkspace.get
+      .mockResolvedValueOnce({ data: initial } as never)
+      .mockResolvedValueOnce({ data: refreshed } as never)
+    mockWorkspace.registerArtifact.mockResolvedValueOnce({ data: created } as never)
+
+    const store = useArtifactsStore()
+    await store.loadConversation('c1')
+    const result = await store.registerWorkspaceFile('c1', 'out/report.md')
+
+    expect(result).toEqual(created)
+    expect(mockWorkspace.registerArtifact).toHaveBeenCalledWith('c1', { path: 'out/report.md' })
+    expect(store.byConversation.get('c1')?.map((item) => item.id)).toEqual(['registered-1', 'existing-1'])
+    expect(store.workspaceByConversation.get('c1')?.quota.committed_count).toBe(2)
+    expect(store.registeringPath).toBeNull()
+    expect(store.treeError).toBeNull()
+  })
+
+  it('records synced workspace paths from tree loads and workspace.file_synced path updates', async () => {
+    mockWorkspace.getTree.mockResolvedValueOnce({
+      data: {
+        path: 'uploads',
+        entries: [
+          { path: 'uploads/spec.pdf', name: 'spec.pdf', type: 'file', size: 512 },
+          { path: 'notes.txt', name: 'notes.txt', type: 'file', size: 32 },
+        ],
+        truncated: false,
+        next_cursor: null,
+      },
+    } as never)
+
+    const store = useArtifactsStore()
+    await store.loadTree('c1', 'uploads')
+    store.recordSyncedPath('c1', 'custom/synced.csv')
+    store.recordSyncedPath('c1', 'uploads/spec.pdf')
+
+    expect([...(store.syncedPathsByConversation.get('c1') ?? [])]).toEqual([
+      'uploads/spec.pdf',
+      'custom/synced.csv',
+    ])
   })
 })

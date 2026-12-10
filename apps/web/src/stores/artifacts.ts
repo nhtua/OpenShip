@@ -30,6 +30,8 @@ export const useArtifactsStore = defineStore('artifacts', () => {
   const loadingTreeConversation = ref<string | null>(null)
   const loadingMoreTreeConversation = ref<string | null>(null)
   const readingTreePath = ref<string | null>(null)
+  const registeringPath = ref<string | null>(null)
+  const syncedPathsByConversation = ref<Map<string, Set<string>>>(new Map())
   const treeError = ref<string | null>(null)
   let requestGeneration = 0
   let readGeneration = 0
@@ -249,6 +251,11 @@ export const useArtifactsStore = defineStore('artifacts', () => {
         conversationId,
         [...previous, ...page.entries.filter((item) => !seen.has(item.path))],
       )
+      for (const entry of page.entries) {
+        if (entry.type === 'file' && entry.path.startsWith('uploads/')) {
+          recordSyncedPath(conversationId, entry.path)
+        }
+      }
       treeNextCursorByConversation.value.set(conversationId, page.next_cursor)
     } catch (err) {
       if (generation !== treeRequestGeneration) return
@@ -362,6 +369,76 @@ export const useArtifactsStore = defineStore('artifacts', () => {
     }
   }
 
+  function recordSyncedPath(conversationId: string, workspacePath: string): void {
+    if (!conversationId || !workspacePath) return
+    const existing = syncedPathsByConversation.value.get(conversationId)
+    if (existing?.has(workspacePath)) return
+    const next = new Set(existing ?? [])
+    next.add(workspacePath)
+    syncedPathsByConversation.value.set(conversationId, next)
+  }
+
+  async function registerWorkspaceFile(
+    conversationId: string,
+    filePath: string,
+    options: {
+      name?: string
+      display_name?: string
+      media_type?: string
+      idempotency_key?: string
+    } = {},
+  ): Promise<ArtifactSummary | null> {
+    if (!conversationId || !filePath) return null
+    const generation = requestGeneration
+    registeringPath.value = filePath
+    treeError.value = null
+    error.value = null
+    try {
+      const response = await workspaceApi.registerArtifact(conversationId, {
+        path: filePath,
+        ...options,
+      })
+      if (generation !== requestGeneration) return null
+      const created = response.data
+      const existing = byConversation.value.get(conversationId) ?? []
+      const withoutDup = existing.filter((item) => item.id !== created.id)
+      byConversation.value.set(conversationId, [created, ...withoutDup])
+
+      try {
+        const wsResponse = await workspaceApi.get(conversationId, { limit: 50 })
+        if (
+          generation === requestGeneration &&
+          wsResponse?.data?.workspace &&
+          wsResponse?.data?.files
+        ) {
+          workspaceByConversation.value.set(conversationId, wsResponse.data.workspace)
+          const seen = new Set<string>([created.id])
+          byConversation.value.set(conversationId, [
+            created,
+            ...wsResponse.data.files.items.filter((item) => !seen.has(item.id)),
+          ])
+          nextCursor.value.set(conversationId, wsResponse.data.files.next_cursor)
+        }
+      } catch {
+        // Keep the registered ArtifactSummary even if the quota refresh fails.
+      }
+      return created
+    } catch (err) {
+      if (generation === requestGeneration) {
+        treeError.value = requestMessage(
+          err,
+          'The workspace file could not be registered as an artifact.',
+        )
+        if (lifecycleConflictCode(err)) {
+          await useChatStore().refreshLifecycleAfterConflict(conversationId)
+        }
+      }
+      return null
+    } finally {
+      if (registeringPath.value === filePath) registeringPath.value = null
+    }
+  }
+
   function clear(): void {
     requestGeneration += 1
     readGeneration += 1
@@ -385,6 +462,8 @@ export const useArtifactsStore = defineStore('artifacts', () => {
     loadingTreeConversation.value = null
     loadingMoreTreeConversation.value = null
     readingTreePath.value = null
+    registeringPath.value = null
+    syncedPathsByConversation.value.clear()
     treeError.value = null
   }
 
@@ -407,6 +486,8 @@ export const useArtifactsStore = defineStore('artifacts', () => {
     loadingTreeConversation,
     loadingMoreTreeConversation,
     readingTreePath,
+    registeringPath,
+    syncedPathsByConversation,
     treeError,
     loadConversation,
     loadMore,
@@ -419,6 +500,8 @@ export const useArtifactsStore = defineStore('artifacts', () => {
     selectTreeFile,
     readMoreSlice,
     downloadTreeFile,
+    recordSyncedPath,
+    registerWorkspaceFile,
     clear,
   }
 })
