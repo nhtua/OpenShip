@@ -172,7 +172,7 @@ def test_concurrent_policy_writes_use_one_revision_precondition(
                 return (error.code, None)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(update, "workspace_list_files")
+        first = pool.submit(update, "workspace_list_dir")
         second = pool.submit(update, "workspace_read_file")
         gate.wait(timeout=10)
         outcomes = (first.result(timeout=20), second.result(timeout=20))

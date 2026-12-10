@@ -516,7 +516,8 @@ def test_pg_keyerror_repair_publishes_diagnostic_and_versions_source(
     task = rows["task"]
     assert task is not None
     assert task.status == "completed", (
-        f"blocked message: {[m.content for m in rows['messages'] if m.role == 'assistant']}"
+        f"task status {task.status}; blocked message: "
+        f"{[m.content for m in rows['messages'] if m.role == 'assistant']}"
     )
     #: A verified step means BOTH required criteria passed - the product's own
     #: verdict over the published bytes, never a test-side verifier call.
@@ -633,7 +634,8 @@ def test_pg_zero_exit_wrong_result_repairs_same_step(
     task = rows["task"]
     assert task is not None
     assert task.status == "completed", (
-        f"blocked message: {[m.content for m in rows['messages'] if m.role == 'assistant']}"
+        f"task status {task.status}; blocked message: "
+        f"{[m.content for m in rows['messages'] if m.role == 'assistant']}"
     )
     assert json.loads(task.verified_steps_json) == ["compute"]
 
@@ -767,16 +769,10 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
                             "milestones": [
                                 {
                                     "id": "m1",
-                                    "title": "Read wages",
-                                    "phase": "explore",
-                                    "status": "active",
-                                },
-                                {
-                                    "id": "m2",
-                                    "title": "Compute mean wage",
+                                    "title": "Read and compute",
                                     "phase": "act",
-                                    "status": "pending",
-                                },
+                                    "status": "active",
+                                }
                             ],
                             "steps": [
                                 {
@@ -793,9 +789,11 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
                                             "kind": "required_keys",
                                             "required": True,
                                             "keys": [
-                                                "workspace_id",
-                                                "artifact_id",
-                                                "size_bytes",
+                                                "path",
+                                                "start_line",
+                                                "end_line",
+                                                "total_lines",
+                                                "sha256",
                                                 "content",
                                             ],
                                             "output_alias": "workspace-read.json",
@@ -805,7 +803,7 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
                                 {
                                     "id": "compute",
                                     "title": "Compute the mean wage into result.json",
-                                    "milestone_id": "m2",
+                                    "milestone_id": "m1",
                                     "capability": "python_execute",
                                     "profile_id": "standard",
                                     "output_aliases": ["result.json"],
@@ -844,16 +842,10 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
                             "milestones": [
                                 {
                                     "id": "m1",
-                                    "title": "Read wages",
-                                    "phase": "explore",
-                                    "status": "active",
-                                },
-                                {
-                                    "id": "m2",
-                                    "title": "Compute mean wage",
+                                    "title": "Read and compute",
                                     "phase": "act",
-                                    "status": "pending",
-                                },
+                                    "status": "active",
+                                }
                             ],
                             "steps": [
                                 {
@@ -870,9 +862,11 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
                                             "kind": "required_keys",
                                             "required": True,
                                             "keys": [
-                                                "workspace_id",
-                                                "artifact_id",
-                                                "size_bytes",
+                                                "path",
+                                                "start_line",
+                                                "end_line",
+                                                "total_lines",
+                                                "sha256",
                                                 "content",
                                             ],
                                             "output_alias": "workspace-read.json",
@@ -882,7 +876,7 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
                                 {
                                     "id": "compute",
                                     "title": "Compute the mean wage into result.json",
-                                    "milestone_id": "m2",
+                                    "milestone_id": "m1",
                                     "capability": "python_execute",
                                     "profile_id": "standard",
                                     "output_aliases": ["result.json"],
@@ -918,7 +912,7 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
             "answer": {
                 "tool_call": {
                     "name": "workspace_read_file",
-                    "arguments": {"artifact_id": "@upload:0", "max_bytes": 4096},
+                    "arguments": {"path": "wages.csv", "max_bytes": 4096},
                 },
                 "finish_reason": "tool_calls",
             },
@@ -949,6 +943,7 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
         pinned_episode=True,
     )
     journey.enable_workspace()
+    journey.seed_workspace_file("wages.csv", _WAGES_CSV)
 
     assert journey.submit("Read the saved wages.csv and compute the mean wage")[
         "status_code"
@@ -959,7 +954,8 @@ def test_pg_discovery_revises_plan_and_synthesizes_answer(
     task = rows["task"]
     assert task is not None
     assert task.status == "completed", (
-        f"blocked message: {[m.content for m in rows['messages'] if m.role == 'assistant']}"
+        f"task status {task.status}; blocked message: "
+        f"{[m.content for m in rows['messages'] if m.role == 'assistant']}"
     )
 
     # The product re-planned: two durable plan revisions, the current one is 2,

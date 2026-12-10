@@ -432,7 +432,7 @@ def test_managed_search_reuse_isolation_rotation_revocation_and_restart_safety(
     monkeypatch.setattr(settings, "connector_encryption_key_file", encryption_path)
     monkeypatch.setattr(settings, "connector_idempotency_hmac_key_file", hmac_path)
 
-    artifact_root = tmp_path / "artifacts"
+    artifact_root = tmp_path / "unified" / "artifacts"
     call_log = tmp_path / "search-calls.jsonl"
     api_log = tmp_path / "api.log"
     worker_log = tmp_path / "worker.log"
@@ -447,7 +447,7 @@ def test_managed_search_reuse_isolation_rotation_revocation_and_restart_safety(
         "JWT_SECRET": "phase5-managed-full-stack-test-signing-key",
         "JWT_EXPIRY_HOURS": "24",
         "TOOL_ENABLED_IDS": (
-            "brave_web_search,tavily_web_search,workspace_list_files,workspace_read_file,"
+            "brave_web_search,tavily_web_search,workspace_list_dir,workspace_read_file,"
             "aws_check_connection,aws_s3_bucket_storage,aws_s3_bucket_metadata,"
             "aws_read_catalog,aws_read"
         ),
@@ -458,6 +458,7 @@ def test_managed_search_reuse_isolation_rotation_revocation_and_restart_safety(
         "CONNECTOR_BROWSER_ORIGINS": "http://127.0.0.1:4173,http://127.0.0.1:5174",
         "CONNECTOR_OPERATOR_USERNAME": "",
         "ARTIFACT_ROOT": str(artifact_root),
+        "WORKSPACE_ROOT": str(tmp_path / "unified"),
         "ARTIFACT_STORAGE_ID": artifact_storage_id,
         "SYNTHETIC_SEARCH_CALL_LOG": str(call_log),
         "SYNTHETIC_SEARCH_CREDENTIALS_JSON": expected_keys,
@@ -1089,7 +1090,7 @@ def test_managed_search_reuse_isolation_rotation_revocation_and_restart_safety(
         )
         _assert_no_sentinels_in_database(database_url, sentinel_values)
         _assert_no_sentinels_in_files(
-            (api_log, worker_log, call_log, artifact_root), sentinel_values
+            (api_log, worker_log, call_log, tmp_path / "unified"), sentinel_values
         )
         call_log_bytes = call_log.read_bytes()
         assert b"global-brave-v1" in call_log_bytes

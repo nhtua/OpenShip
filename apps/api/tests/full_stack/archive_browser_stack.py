@@ -41,7 +41,7 @@ def main() -> None:
     root = Path(temporary.name)
     workdir = root / "process"
     workdir.mkdir()
-    artifact_root = root / "artifacts"
+    artifact_root = root / "unified" / "artifacts"
     search_log = root / "synthetic-search-calls.jsonl"
     model_log = root / "synthetic-model-calls.jsonl"
     env = {
@@ -51,12 +51,13 @@ def main() -> None:
         "DATABASE_URL": database_url,
         "JWT_SECRET": "archive-browser-test-signing-key",
         "JWT_EXPIRY_HOURS": "24",
-        "TOOL_ENABLED_IDS": "brave_web_search,workspace_list_files,workspace_read_file",
+        "TOOL_ENABLED_IDS": "brave_web_search,workspace_list_dir,workspace_read_file",
         "BRAVE_SEARCH_API_KEY": "synthetic-archive-brave-key",
         "OPENAI_API_KEY": "synthetic-archive-model-key",
         "MODEL_PROFILES_JSON": _profile_configuration(),
         "MODEL_DEFAULT_PROFILE_ID": "synthetic-tool-model",
         "MODEL_MAX_TOKENS": "512",
+        "WORKSPACE_ROOT": str(root / "unified"),
         "ARTIFACT_ROOT": str(artifact_root),
         "ARTIFACT_STORAGE_ID": str(uuid.uuid4()),
         "SYNTHETIC_SEARCH_CALL_LOG": str(search_log),

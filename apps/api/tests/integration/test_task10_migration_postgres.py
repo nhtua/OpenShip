@@ -285,6 +285,24 @@ format = %(message)s
                 text("DELETE FROM python_source_versions WHERE id=:id"),
                 {"id": parent_id},
             )
+        # Legacy binding pins are filled here at 041, where the app may still
+        # backfill them: migration 045 freezes authority pins afterwards, so a
+        # post-head UPDATE is refused by design.
+        with engine.begin() as connection:
+            assert connection.execute(
+                text(
+                    "SELECT artifact_size_bytes, artifact_media_type "
+                    "FROM task_input_bindings WHERE task_id=:task"
+                ),
+                {"task": task_id},
+            ).one() == (None, None)
+            connection.execute(
+                text(
+                    "UPDATE task_input_bindings SET artifact_size_bytes=8, "
+                    "artifact_media_type='text/plain' WHERE task_id=:task"
+                ),
+                {"task": task_id},
+            )
         # Keep one valid 041-era source row so the production capture below
         # consumes the mapping actually backfilled by migration 042.
         import hashlib
@@ -426,6 +444,11 @@ format = %(message)s
             )
         upgraded = alembic("upgrade", "head")
         assert upgraded.returncode == 0, upgraded.stderr
+        # Migration 048 leaves existing conversations unmarked; production
+        # admission admits only server-marked generation conversations, so
+        # mark the migrated rows as the cutover would before capture evidence.
+        with engine.begin() as connection:
+            connection.execute(text("UPDATE conversations SET agent_runtime='v6-native-1'"))
         source_id, series_id = str(uuid.uuid4()), str(uuid.uuid4())
         attempt_id = str(uuid.uuid4())
         source_operation_id = str(uuid.uuid4())
@@ -492,20 +515,14 @@ format = %(message)s
             concurrent_results = list(pool.map(insert_reservation, competing_operations))
         assert sum(concurrent_results) == 1
         with engine.begin() as connection:
+            # Hardening and the authority migration preserve the filled pins.
             assert connection.execute(
                 text(
                     "SELECT artifact_size_bytes, artifact_media_type "
                     "FROM task_input_bindings WHERE task_id=:task"
                 ),
                 {"task": task_id},
-            ).one() == (None, None)
-            connection.execute(
-                text(
-                    "UPDATE task_input_bindings SET artifact_size_bytes=8, "
-                    "artifact_media_type='text/plain' WHERE task_id=:task"
-                ),
-                {"task": task_id},
-            )
+            ).one() == (8, "text/plain")
             connection.execute(
                 text(
                     "INSERT INTO task_step_attempts "
@@ -747,8 +764,9 @@ format = %(message)s
             with engine.begin() as connection:
                 connection.execute(
                     text(
-                        "INSERT INTO conversations (id, user_id, project_id, title) "
-                        "VALUES (:id, :user, :project, :title)"
+                        "INSERT INTO conversations (id, user_id, project_id, title, "
+                        "agent_runtime) VALUES (:id, :user, :project, :title, "
+                        "'v6-native-1')"
                     ),
                     {
                         "id": fenced_conversation,
@@ -1087,6 +1105,10 @@ format = %(message)s
         # Exercise the production capture entry point against PostgreSQL and
         # the real local artifact store. Each injected race happens at an
         # explicit transaction boundary in capture_source_version itself.
+        # Mark every conversation the cutover carries forward: admission
+        # refuses capture on unmarked (earlier-generation) conversations.
+        with engine.begin() as connection:
+            connection.execute(text("UPDATE conversations SET agent_runtime='v6-native-1'"))
         import hashlib
         import json
         from types import SimpleNamespace
@@ -1096,6 +1118,7 @@ format = %(message)s
         from src.openship.chat.models import Conversation
         from src.openship.execution.models import ToolOperation
         from src.openship.runs.models import Run, RunJob
+        from src.openship.runs.sessions.eligibility import RUNTIME_GENERATION
         from src.openship.runs.tasks.contracts import TaskPlan
         from src.openship.runs.tasks.models import TaskPlanRecord, TaskRecord
         from src.openship.sandboxes import python_tool, source_versions
@@ -1144,6 +1167,9 @@ format = %(message)s
                         user_id=uuid.UUID(user_id),
                         project_id=uuid.UUID(project_id),
                         title=f"capture-{label}",
+                        # The server assigns this generation marker when it
+                        # creates a conversation; admission requires it.
+                        agent_runtime=RUNTIME_GENERATION,
                     )
                 )
                 session.flush()
@@ -1646,10 +1672,14 @@ format = %(message)s
             ).scalar_one() == 2
             assert connection.execute(
                 text(
-                    "SELECT COUNT(*) FROM pg_trigger "
-                    "WHERE tgname IN ('enforce_python_source_series_immutable', "
+                    # `pg_trigger` is cluster-wide: scope the count to the schema
+                    # this lane migrated, so a sibling lane's schema cannot move it.
+                    "SELECT COUNT(*) FROM pg_trigger t "
+                    "JOIN pg_class c ON c.oid = t.tgrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE t.tgname IN ('enforce_python_source_series_immutable', "
                     "'enforce_python_source_lineage') "
-                    "AND NOT tgisinternal"
+                    "AND NOT t.tgisinternal AND n.nspname = current_schema()"
                 )
             ).scalar_one() == 2
     finally:

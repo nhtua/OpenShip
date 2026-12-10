@@ -46,6 +46,7 @@ from src.openship.runs.tasks.models import (
     TaskStepAttempt,
 )
 from src.openship.sandboxes.tool import prepare_execution
+from src.openship.workspace.store import ConversationWorkspaceStore
 from tests.integration.postgres import bounded_postgres_url
 from tests.sandboxes.test_tool import Lane
 from tests.test_task_input_bindings import _prior_run, _v6_task
@@ -1419,9 +1420,17 @@ def test_maintained_takeover_during_artifact_read_fences_stale_binder(
         )
         lane.run.execution_configuration = execution.model_dump_json()
         monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_read_file")
+        monkeypatch.setattr(settings, "workspace_host_root", str(tmp_path / "workspaces"))
+        workspace_root = tmp_path / "workspaces"
+        workspace_root.mkdir(parents=True, exist_ok=True)
+        workspace_store = ConversationWorkspaceStore(workspace_root)
+        workspace_store.write_file(
+            lane.conversation.id, "evidence.txt", "pre-existing committed evidence\n"
+        )
         lane.db.commit()
         context = lane.context()
         context.execution = execution
+        context.workspace_store = workspace_store
         read_result = asyncio.run(
             ToolGateway(lane.session_factory).execute_tool(
                 claim=lane.claim,
@@ -1429,8 +1438,9 @@ def test_maintained_takeover_during_artifact_read_fences_stale_binder(
                 logical_call_id=f"q3b:{uuid.uuid4()}",
                 ref=read_ref,
                 arguments={
-                    "artifact_id": str(committed_artifact.id),
-                    "offset": 0,
+                    "path": "evidence.txt",
+                    "start_line": 1,
+                    "max_lines": 8,
                     "max_bytes": 4096,
                 },
                 control=InvocationControl(),
@@ -2149,12 +2159,18 @@ def test_owned_workspace_binding_rechecks_expired_lease_before_commit(
         )
         lane.run.execution_configuration = execution.model_dump_json()
         monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_read_file")
+        monkeypatch.setattr(settings, "workspace_host_root", str(tmp_path / "workspaces"))
+        workspace_root = tmp_path / "workspaces"
+        workspace_root.mkdir(parents=True, exist_ok=True)
+        workspace_store = ConversationWorkspaceStore(workspace_root)
+        workspace_store.write_file(lane.conversation.id, "lease.txt", "owned commit lease bytes\n")
         from src.openship.runs.tasks.v6_state import bind_task_run
 
         bind_task_run(lane.db, task_id=task.id, run_id=producer.id)
         lane.db.commit()
         context = lane.context()
         context.execution = execution
+        context.workspace_store = workspace_store
         read_result = asyncio.run(
             ToolGateway(lane.session_factory).execute_tool(
                 claim=lane.claim,
@@ -2162,8 +2178,9 @@ def test_owned_workspace_binding_rechecks_expired_lease_before_commit(
                 logical_call_id=f"lease-check:{uuid.uuid4()}",
                 ref=read_ref,
                 arguments={
-                    "artifact_id": str(artifact.id),
-                    "offset": 0,
+                    "path": "lease.txt",
+                    "start_line": 1,
+                    "max_lines": 8,
                     "max_bytes": 4096,
                 },
                 control=InvocationControl(),
@@ -2192,46 +2209,40 @@ def test_owned_workspace_binding_rechecks_expired_lease_before_commit(
                 {"run_id": lane.claim.run_id},
             )
 
-        original_bind = inputs_module._bind_workspace_read_input
+        original_bind = inputs_module._bind_task_input
 
-        def insert_then_wait(db, **_kwargs):
-            binding = inputs_module._bind_task_input(
-                db,
-                claim=lane.claim,
-                task_id=task.id,
-                plan_revision=1,
-                step_id="analyze",
-                artifact=ref,
-                purpose="data",
-                bytes_verified=False,
-            )
+        def insert_then_wait(db, **kwargs):
+            # Real bind first, then let the shortened lease expire before the
+            # owned transaction's database-clock recheck.
+            binding = original_bind(db, **kwargs)
             time.sleep(1.2)
             return binding
 
-        monkeypatch.setattr(
-            inputs_module, "_bind_workspace_read_input", insert_then_wait
-        )
-        with pytest.raises(HTTPException) as refused:
-            inputs_module.bind_workspace_read_input(
-                lane.db,
-                claim=lane.claim,
-                task_id=task.id,
-                plan_revision=1,
-                step_id="analyze",
-                operation_id=read_result.operation_id,
-            )
-        assert refused.value.detail["error"]["code"] == "lease_lost"
-        with factory() as verify:
-            assert (
-                verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
-            )
-        monkeypatch.setattr(inputs_module, "_bind_workspace_read_input", original_bind)
+        monkeypatch.setattr(inputs_module, "_bind_task_input", insert_then_wait)
+        try:
+            with pytest.raises(HTTPException) as refused:
+                inputs_module.bind_task_input(
+                    lane.db,
+                    claim=lane.claim,
+                    task_id=task.id,
+                    plan_revision=1,
+                    step_id="analyze",
+                    artifact=ref,
+                    purpose="data",
+                )
+            assert refused.value.detail["error"]["code"] == "lease_lost"
+            with factory() as verify:
+                assert (
+                    verify.query(TaskInputBinding).filter_by(task_id=task.id).count() == 0
+                )
+        finally:
+            monkeypatch.setattr(inputs_module, "_bind_task_input", original_bind)
     finally:
         lane.db.close()
 
 
 @pytest.mark.postgres
-def test_absent_workspace_operation_refuses_before_binding(
+def test_absent_step_artifact_refuses_before_binding(
     authority_pg, tmp_path, monkeypatch
 ):
     from src.openship.runs.tasks import inputs as inputs_module
@@ -2242,7 +2253,7 @@ def test_absent_workspace_operation_refuses_before_binding(
     lane = Lane(tmp_path, session_factory=factory)
     try:
         task = _v6_task(lane, monkeypatch)
-        operation_id = uuid.uuid4()
+        missing_artifact_id = uuid.uuid4()
         with factory() as before:
             bindings_before = (
                 before.query(TaskInputBinding).filter_by(task_id=task.id).count()
@@ -2252,24 +2263,24 @@ def test_absent_workspace_operation_refuses_before_binding(
             )
 
         binder_calls = []
-        original_bind = inputs_module._bind_workspace_read_input
+        original_bind = inputs_module._bind_task_input
 
         def record_bind(*args, **kwargs):
-            binder_calls.append(kwargs.get("operation_id"))
+            binder_calls.append(kwargs.get("artifact"))
             return original_bind(*args, **kwargs)
 
-        monkeypatch.setattr(inputs_module, "_bind_workspace_read_input", record_bind)
+        monkeypatch.setattr(inputs_module, "_bind_task_input", record_bind)
         with pytest.raises(HTTPException) as refused:
-            inputs_module.bind_workspace_read_input(
+            inputs_module.bind_task_inputs_for_step(
                 lane.db,
                 claim=lane.claim,
                 task_id=task.id,
                 plan_revision=1,
                 step_id="analyze",
-                operation_id=operation_id,
+                selected_artifact_ids=(missing_artifact_id,),
             )
         assert refused.value.detail["error"]["code"] == (
-            "task_input_workspace_read_required"
+            "task_input_scope_mismatch"
         )
         assert binder_calls == []
         with factory() as verify:

@@ -122,7 +122,7 @@ def test_automatic_chat_tool_is_persisted_once_across_service_restart(tmp_path):
         "DATABASE_URL": database_url,
         "JWT_SECRET": "phase4-chat-test-signing-key",
         "JWT_EXPIRY_HOURS": "24",
-        "TOOL_ENABLED_IDS": "brave_web_search,tavily_web_search,workspace_list_files,workspace_read_file",
+        "TOOL_ENABLED_IDS": "brave_web_search,tavily_web_search,workspace_list_dir,workspace_read_file",
         "BRAVE_SEARCH_API_KEY": "synthetic-brave-test-key",
         "TAVILY_API_KEY": "synthetic-tavily-test-key",
         "OPENAI_API_KEY": "synthetic-model-test-key",
@@ -272,31 +272,22 @@ def test_automatic_chat_tool_is_persisted_once_across_service_restart(tmp_path):
                 sort_keys=True,
             )
             local_operations = continuation["operations"]
+            # Phase 2 reads workspace files by path, and an upload is not a
+            # workspace file: the maintained list door finds no file to read, so
+            # the chat says so instead of staging an artifact read.
             assert [item["capability_id"] for item in local_operations] == [
-                "workspace_list_files",
-                "workspace_read_file",
+                "workspace_list_dir",
             ]
-            assert all(item["status"] == "succeeded" and item["artifacts"] == [] for item in local_operations)
-            read_operation = local_operations[1]
-            assert read_operation["result"]["artifact_id"] == artifact_id
-
-            operation_engine = create_engine(database_url)
-            try:
-                with operation_engine.connect() as connection:
-                    read_inputs_json = connection.execute(
-                        text("SELECT input_artifact_refs FROM tool_operations WHERE id=:id"),
-                        {"id": read_operation["id"]},
-                    ).scalar_one()
-            finally:
-                operation_engine.dispose()
-            read_inputs = json.loads(read_inputs_json)
-            assert read_inputs[0]["id"] == artifact_id
-            assert read_inputs[0]["sha256"] == artifact["sha256"]
+            assert all(
+                item["status"] == "succeeded" and item["artifacts"] == []
+                for item in local_operations
+            )
+            assert local_operations[0]["result"]["entries"] == []
 
             messages = restarted.get(f"/api/conversations/{conversation_id}/messages")
             assert messages.status_code == 200
+            assert "There are no saved files in this conversation." in messages.text
             assert artifact_id in messages.text
-            assert artifact["sha256"] in messages.text
 
             other_conversation = restarted.post(
                 "/api/conversations", json={"title": "No ambient files"}
@@ -356,20 +347,19 @@ def test_automatic_chat_tool_is_persisted_once_across_service_restart(tmp_path):
                 sort_keys=True,
             )
             assert [item["capability_id"] for item in isolated_run["operations"]] == [
-                "workspace_list_files"
+                "workspace_list_dir"
             ]
-            assert isolated_run["operations"][0]["result"]["items"] == []
+            assert isolated_run["operations"][0]["result"]["entries"] == []
             assert len(_read_calls(search_log)) == 1
         assert len(_read_calls(search_log)) == 1
         model_calls = _read_model_calls(model_log)
-        assert len(model_calls) == 7
+        assert len(model_calls) == 6
         assert [call["selected_tool"] for call in model_calls] == [
             "brave_web_search",
             None,
-            "workspace_list_files",
-            "workspace_read_file",
+            "workspace_list_dir",
             None,
-            "workspace_list_files",
+            "workspace_list_dir",
             None,
         ]
     finally:
