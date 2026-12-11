@@ -203,7 +203,15 @@ def workspace_conversation_id_for_invocation(invocation) -> UUID | None:
 
 
 def sandbox_client_factory() -> OpenSandboxClient:
-    """Build one client from the opt-in profile; refuse an empty key."""
+    """Build one client from the opt-in profile; refuse an empty key.
+
+    A mounted sandbox is a product guarantee, not an optimization: a degraded
+    mount silently changes what ``python_execute`` can do, so the deployment
+    must fail loudly here when no workspace host root is configured — before
+    any credential is read.
+    """
+    if not settings.workspace_host_root.strip():
+        raise SandboxUnavailable("sandbox workspace host root is not configured")
     if not settings.sandbox_enabled or not settings.sandbox_endpoint:
         raise SandboxUnavailable("sandbox profile is not configured")
     key_file = settings.sandbox_key_file

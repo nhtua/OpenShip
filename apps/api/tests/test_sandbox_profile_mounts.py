@@ -176,6 +176,25 @@ def test_default_and_custom_sources_share_fixed_readonly_target(tmp_path):
     assert load_runtime_catalog(default_source) == load_runtime_catalog(custom_source)
 
 
+def test_workspace_host_root_env_default_and_bind_share_one_expression():
+    # Review E8: the env default used to be empty while the binds defaulted
+    # to ./.openship/workspaces, so the provider mounted a tree the API
+    # could not name. One expression now feeds both, in both stacks.
+    expression = "${WORKSPACE_HOST_ROOT:-/var/lib/openship/workspaces}"
+    for compose_name in ("docker-compose.yml", "docker-compose.prod.yml"):
+        compose = _load(ROOT / compose_name)
+        for service in ("api", "worker"):
+            environment = compose["services"][service]["environment"]
+            assert environment["WORKSPACE_HOST_ROOT"] == expression
+        binds = [
+            volume
+            for service in ("api", "worker")
+            for volume in compose["services"][service].get("volumes", [])
+            if isinstance(volume, str) and volume.startswith("${WORKSPACE_HOST_ROOT")
+        ]
+        assert binds == [f"{expression}:/var/lib/openship/workspaces:rw"] * 2
+
+
 def test_disabled_missing_default_uses_example_without_writing(tmp_path):
     root = _repo(tmp_path)
     generated = root / "deploy/sandbox/sandbox-profiles.yaml"

@@ -225,7 +225,7 @@ def test_production_compose_is_standalone_and_excludes_development_mounts():
     assert "artifactdata" not in production
     assert "ARTIFACT_ROOT:" not in production
     assert (
-        '"${WORKSPACE_HOST_ROOT:-./.openship/workspaces}:'
+        '"${WORKSPACE_HOST_ROOT:-/var/lib/openship/workspaces}:'
         '/var/lib/openship/workspaces:rw"'
     ) in production
     assert (

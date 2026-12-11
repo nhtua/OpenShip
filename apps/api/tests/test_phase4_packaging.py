@@ -37,7 +37,7 @@ def test_workspace_root_is_shared_and_search_keys_are_runtime_only():
     assert "artifactdata" not in compose
     assert "ARTIFACT_ROOT:" not in compose
     workspace_mount = (
-        "${WORKSPACE_HOST_ROOT:-./.openship/workspaces}"
+        "${WORKSPACE_HOST_ROOT:-/var/lib/openship/workspaces}"
         ":/var/lib/openship/workspaces:rw"
     )
     assert workspace_mount in api

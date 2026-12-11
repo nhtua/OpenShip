@@ -31,7 +31,7 @@ from src.openship.runs.queue import Claim
 from src.openship.sandboxes import models as sandbox_models
 from src.openship.sandboxes import python_tool, sessions
 from src.openship.sandboxes import tool as sandbox_tool
-from src.openship.sandboxes.client import OpenSandboxClient
+from src.openship.sandboxes.client import OpenSandboxClient, SandboxUnavailable
 from src.openship.sandboxes.contracts import (
     ExecutionRequest,
     PreparedFiles,
@@ -39,7 +39,11 @@ from src.openship.sandboxes.contracts import (
     SandboxHandle,
 )
 from src.openship.sandboxes.python_tool import PythonArguments
-from src.openship.sandboxes.tool import AnalysisArguments
+from src.openship.sandboxes.tool import (
+    AnalysisArguments,
+    sandbox_client_factory,
+    workspace_conversation_id_for_invocation,
+)
 from src.openship.workspace.models import Project
 from src.openship.workspace.store import ConversationWorkspaceStore, WorkspaceStoreError
 
@@ -635,3 +639,28 @@ async def test_analysis_execute_passes_workspace_conversation_id_when_configured
     assert recorded["requirements"].workspace_conversation_id == expected_conv
     assert recorded["request"].requirements.workspace_conversation_id == expected_conv
     assert recorded["workspace_store"] is ws_store
+
+
+def test_sandbox_client_factory_refuses_an_empty_host_root(monkeypatch):
+    monkeypatch.setattr(settings, "sandbox_enabled", True)
+    monkeypatch.setattr(settings, "sandbox_endpoint", "http://127.0.0.1:8080")
+    monkeypatch.setattr(settings, "workspace_host_root", "")
+    with pytest.raises(SandboxUnavailable, match="host root"):
+        sandbox_client_factory()
+
+
+def test_a_workspace_bound_invocation_requires_the_host_root(monkeypatch, tmp_path):
+    # empty root -> workspace_conversation_id_for_invocation returns None and
+    # the create path raises SandboxUnavailable rather than creating unmounted
+    key_file = tmp_path / "sandbox.key"
+    key_file.write_text("test-key\n", encoding="utf-8")
+    monkeypatch.setattr(settings, "sandbox_enabled", True)
+    monkeypatch.setattr(settings, "sandbox_endpoint", "http://127.0.0.1:8080")
+    monkeypatch.setattr(settings, "sandbox_key_file", key_file)
+    monkeypatch.setattr(settings, "workspace_host_root", "")
+    invocation = SimpleNamespace(authorization=SimpleNamespace(conversation_id=uuid4()))
+    assert workspace_conversation_id_for_invocation(invocation) is None
+    # A valid credential must not matter: the host-root gate is the factory's
+    # first check, before the credential file is read.
+    with pytest.raises(SandboxUnavailable, match="host root"):
+        sandbox_client_factory()
