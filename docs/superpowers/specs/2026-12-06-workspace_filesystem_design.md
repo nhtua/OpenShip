@@ -88,3 +88,28 @@
 - **A3 — Clean Replacement, No Backward Compatibility (Approved):** Replace legacy `workspace_list_files` and `workspace_read_file` with the new path-based `workspace_*` filesystem tools (`workspace_list_dir`, `workspace_read_file`, `workspace_write_file`, `workspace_edit_file`, `workspace_mkdir`, `workspace_glob`, `workspace_grep`, `workspace_delete`, `workspace_move`). Legacy artifact-UUID read bindings (`bind_workspace_reads_for_step`, `validate_workspace_result` artifact coupling, and `ConversationWorkspace` storage_id coupling) are cleanly decoupled/removed; incompatible old workspace data may be dropped. Immutable `artifacts` (`ARTIFACT_ROOT`) remain for attachments, charts, `python_source_versions`, and `TaskStepAttempt` diagnostics.
 - **A4 — API Read-Only Explorer in Phase 1 (Approved):** Mount `WORKSPACE_ROOT` `:ro` in `api` (browse/preview/download workspace files in UI; all mutations go through agent tools/worker).
 - **Baseline Confirmed:** Pure-Python stdlib grep (`fixed_string=True` default + ReDoS-safe regex + scan caps, zero new dependencies) and soft disk quotas + pre-sandbox disk checks.
+
+---
+
+## Concurrency and writer authority
+
+Answer to the review's Q1–Q2 (`docs/reviews/2026-12-11-workspace_filesystem_architecture_review.md` §4), recorded 2026-12-11:
+
+1. **Authoritative writer:** the durable worker's `ConversationWorkspaceStore` is the authoritative writer of workspace bytes and the only writer that takes the per-conversation flock.
+2. **Cooperating second writer:** a mounted Python sandbox does not take the lock — it is a cooperating second writer, one sandbox per conversation (`uq_workflow_sandboxes_scope`, `sandboxes/models.py:62`) with a provider TTL, and the store's byte-level checks are what catch its writes.
+3. **No API writer:** the API explorer stays read-only per A4 and never writes workspace bytes.
+4. **Concurrency model:** the expected process count is N API processes, 1 durable worker, and 1 sync consumer, so cross-process locking is required and DB row locks are not the mechanism for filesystem races.
+
+**Evidence rule (Q4):** a plan deliverable is durable only when it is an artifact — `workspace_register_artifact` is the only producer of durable bytes from workspace work, a plan step's output alias must equal the `display_name` registered for the file, and workspace-only completion is not accepted.
+
+---
+
+## Open questions answered 2026-12-11
+
+The review's five open questions (`docs/reviews/2026-12-11-workspace_filesystem_architecture_review.md` §4), answered:
+
+- **Q1 — Who is the authority for workspace mutation?** The durable worker's store: the authoritative writer and the only flock-taking writer — see "Concurrency and writer authority".
+- **Q2 — What is the concurrency model?** N API processes, 1 durable worker, 1 sync consumer; cross-process locking is required and DB row locks are not the mechanism for FS races — see "Concurrency and writer authority".
+- **Q3 — Is a workspace optional per conversation?** No: every conversation has exactly one `ConversationWorkspace` row, created with the conversation.
+- **Q4 — What counts as FS deliverable evidence?** A registered artifact only: `workspace_register_artifact` is the only producer of durable bytes from workspace work, a plan step's output alias must equal the file's registered `display_name`, and workspace-only completion is not accepted.
+- **Q5 — Who owns filesystem garbage collection?** No sweeper process is added: `WorkflowSandbox` rows are swept by the purge gate reading `expires_at`, and stale `.openship-tmp-*` entries are pruned by workspace maintenance rather than left to accumulate.
