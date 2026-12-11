@@ -285,6 +285,7 @@ def _ensure_workspace_not_in_use(
         )
 
 
+# Uncached by design: the restore and verify paths build stores against an explicit root, so the factory's per-configuration cache cannot serve them.
 def _build_workspace_store(
     root: Path,
     *,

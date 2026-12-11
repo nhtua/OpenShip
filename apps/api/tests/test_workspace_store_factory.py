@@ -19,6 +19,7 @@ from src.openship.artifacts.filesystem import LocalArtifactStore
 from src.openship.config import settings
 from src.openship.messaging.workspace_sync_consumer import default_workspace_store
 from src.openship.workspace import registration
+from src.openship.workspace.factory import build_workspace_store
 from src.openship.workspace.routes import configured_workspace_store
 from src.openship.workspace.store import WorkspaceStoreError
 
@@ -82,3 +83,15 @@ def test_artifact_root_override_leaves_the_workspace_tree_unbound(tmp_path, monk
 
     assert store.storage_id is None
     store.verify()
+
+
+def test_build_workspace_store_is_shared_within_the_process(tmp_path, monkeypatch):
+    _unified_root(tmp_path, monkeypatch)
+    assert build_workspace_store() is build_workspace_store()
+
+
+def test_build_workspace_store_rebuilds_when_the_configuration_changes(tmp_path, monkeypatch):
+    _unified_root(tmp_path, monkeypatch)
+    first = build_workspace_store()
+    monkeypatch.setattr(settings, "workspace_max_bytes", settings.workspace_max_bytes + 1)
+    assert build_workspace_store() is not first
