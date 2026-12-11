@@ -36,7 +36,7 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | 6 | C6 move CAS, Q5 temp sweep | todo |
 | 7 | C5 deliverable declaration | todo |
 | 8 | C4 tier | todo |
-| 9 | C7 host root, E8 | todo |
+| 9 | C7 host root, E8 | done — `f8cf9235`; 23 passed target run, 30 passed step-5 run, 16 passed packaging repin, full affected lane 3013 passed at commit hook |
 | 10 | C4 quota visibility | todo |
 | 11 | C8 blocking read | todo |
 | 12 | S2 trim loops | todo |
@@ -446,7 +446,7 @@ def test_an_unplanned_python_step_gates_in_auto_mode():
 - Produces: `sandbox_client_factory() -> OpenSandboxClient` raises `SandboxUnavailable("sandbox workspace host root is not configured")` as its **first** check, before the credential file is read. Rationale to keep in the docstring: a mounted sandbox is a product guarantee, not an optimization — a degraded mount silently changes what `python_execute` can do, so the deployment must fail loudly.
 - `workspace_conversation_id_for_invocation` keeps returning `None` when the root is empty; the gate makes that state unreachable through the factory.
 
-- [ ] **Step 1: Write the failing tests** in `tests/test_sandbox_workspace_mount.py`.
+- [x] **Step 1: Write the failing tests** in `tests/test_sandbox_workspace_mount.py`.
 
 ```python
 def test_sandbox_client_factory_refuses_an_empty_host_root(monkeypatch):
@@ -461,11 +461,11 @@ def test_a_workspace_bound_invocation_requires_the_host_root(monkeypatch):
     # the create path raises SandboxUnavailable rather than creating unmounted
 ```
 
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_sandbox_workspace_mount.py tests/test_sandbox_profile_mounts.py` → FAIL.
-- [ ] **Step 3: Implement the factory gate** in `tool.py:205` as the first check, before the credential file is read.
-- [ ] **Step 4: Make the host path one expression** — `WORKSPACE_HOST_ROOT: ${WORKSPACE_HOST_ROOT:-/var/lib/openship/workspaces}` at `docker-compose.prod.yml:24` and the same expression as the bind source at `:136` and `:182`; the same pair in `docker-compose.yml:132`/`:165` and `:221`/`:258`. Today the env defaults to empty while the binds default to `./.openship/workspaces`: the provider mounts a tree the API cannot name, which is finding E8.
-- [ ] **Step 5: Re-check the deployment preflights stay as they are**: `scripts/openship-stack:389-404` (dev refuses an empty root) and `scripts/init_sandbox.py:130-169` (host path pinned by `realpath`, must equal `WORKSPACE_ROOT/workspaces`, parent = bind source). Run `uv run python scripts/run_selected_tests.py tests/test_sandbox_image_stack.py tests/test_sandbox_profile_mounts.py` → PASS.
-- [ ] **Step 6: Commit** — `git commit -m "fix(sandbox): refuse sandbox use when the workspace host root is unset"`
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_sandbox_workspace_mount.py tests/test_sandbox_profile_mounts.py` → FAIL (3 new tests red).
+- [x] **Step 3: Implement the factory gate** in `tool.py:205` as the first check, before the credential file is read.
+- [x] **Step 4: Make the host path one expression** — `WORKSPACE_HOST_ROOT: ${WORKSPACE_HOST_ROOT:-/var/lib/openship/workspaces}` at `docker-compose.prod.yml:24` and the same expression as the bind source at `:136` and `:182`; the same pair in `docker-compose.yml:132`/`:165` and `:221`/`:258`. Today the env defaults to empty while the binds default to `./.openship/workspaces`: the provider mounts a tree the API cannot name, which is finding E8.
+- [x] **Step 5: Re-check the deployment preflights stay as they are**: `scripts/openship-stack:389-404` (dev refuses an empty root) and `scripts/init_sandbox.py:130-169` (host path pinned by `realpath`, must equal `WORKSPACE_ROOT/workspaces`, parent = bind source). Run `uv run python scripts/run_selected_tests.py tests/test_sandbox_image_stack.py tests/test_sandbox_profile_mounts.py` → PASS.
+- [x] **Step 6: Commit** — `git commit -m "fix(sandbox): refuse sandbox use when the workspace host root is unset"` (landed as `f8cf9235`; scope extended in-commit to repin `test_phase4_packaging.py` and `test_messaging_packaging.py`, which the plan's file list omitted)
 
 ---
 
