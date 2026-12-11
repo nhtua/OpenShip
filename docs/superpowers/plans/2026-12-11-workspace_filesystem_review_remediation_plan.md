@@ -24,11 +24,11 @@
 
 ## Status
 
-Plan written 2026-12-11 against the review at HEAD of this worktree. No task has been implemented; the worktree is unmodified by the review. Update the `Status` cell with the commit and the test command output when a task lands, per `AGENTS.md` ("update active plans with evidence and status; check off verified items only").
+Plan written 2026-12-11 against the review at HEAD of this worktree, executed by the `workspace-fs-remediation` swarm on branch `task/workspace-filesystem-storage`. Update the `Status` cell with the commit and the test command output when a task lands, per `AGENTS.md` ("update active plans with evidence and status; check off verified items only"). The Postgres env (`OPENSHIP_TEST_PLANNING_V2_POSTGRES`, `TEST_POSTGRES_URL`) is unset in this environment, so `--pg-lane` gates are recorded as blocked when a task needs them.
 
 | Task | Finding | Status |
 | --- | --- | --- |
-| 1 | Q1–Q5 → spec | todo |
+| 1 | Q1–Q5 → spec | done — `ee9027c2` docs(spec), docs-only, no test step |
 | 2 | C1 store per call | todo |
 | 3 | C1 lock, C6 accounting, S6 | todo |
 | 4 | C3 tombstone | todo |
@@ -73,10 +73,10 @@ Docs only. Do it first: Tasks 3, 8 and 10 implement these answers.
 **Interfaces:**
 - Produces: a `## Concurrency and writer authority` section and a `## Open questions answered 2026-12-11` section in the spec. No code reads the spec, so nothing else consumes these names.
 
-- [ ] **Step 1: Write the writer-authority answer (Q1, Q2).** State, in this order: (1) the durable worker's store is the authoritative writer of workspace bytes and is the only writer that takes the flock; (2) a mounted Python sandbox is a **cooperating second writer** — one sandbox per conversation (`uq_workflow_sandboxes_scope`, `sandboxes/models.py:62`) with a provider TTL, it does not take the lock, and the store's byte-level checks are what catch its writes; (3) the API explorer stays read-only per A4 and never writes; (4) expected process count: N API processes, 1 durable worker, 1 sync consumer, so cross-process locking is required and DB row locks are not the mechanism for FS races.
-- [ ] **Step 2: Write the evidence answer (Q4).** State that a plan deliverable is durable only when it is an artifact: `workspace_register_artifact` is the only producer of durable bytes from workspace work, a plan step's output alias must equal the `display_name` registered for the file, and workspace-only completion is not accepted.
-- [ ] **Step 3: Write the lifecycle answers (Q3, Q5).** State that every conversation has exactly one `ConversationWorkspace` row created with the conversation; that `WorkflowSandbox` rows are swept by the purge gate reading `expires_at` (no sweeper process is added); that stale `.openship-tmp-*` entries are pruned by workspace maintenance, not left to accumulate.
-- [ ] **Step 4: Commit** — `git add docs/superpowers/specs/2026-12-06-workspace_filesystem_design.md && git commit -m "docs(spec): answer the workspace review's open questions"`
+- [x] **Step 1: Write the writer-authority answer (Q1, Q2).** State, in this order: (1) the durable worker's store is the authoritative writer of workspace bytes and is the only writer that takes the flock; (2) a mounted Python sandbox is a **cooperating second writer** — one sandbox per conversation (`uq_workflow_sandboxes_scope`, `sandboxes/models.py:62`) with a provider TTL, it does not take the lock, and the store's byte-level checks are what catch its writes; (3) the API explorer stays read-only per A4 and never writes; (4) expected process count: N API processes, 1 durable worker, 1 sync consumer, so cross-process locking is required and DB row locks are not the mechanism for FS races.
+- [x] **Step 2: Write the evidence answer (Q4).** State that a plan deliverable is durable only when it is an artifact: `workspace_register_artifact` is the only producer of durable bytes from workspace work, a plan step's output alias must equal the `display_name` registered for the file, and workspace-only completion is not accepted.
+- [x] **Step 3: Write the lifecycle answers (Q3, Q5).** State that every conversation has exactly one `ConversationWorkspace` row created with the conversation; that `WorkflowSandbox` rows are swept by the purge gate reading `expires_at` (no sweeper process is added); that stale `.openship-tmp-*` entries are pruned by workspace maintenance, not left to accumulate.
+- [x] **Step 4: Commit** — `git add docs/superpowers/specs/2026-12-06-workspace_filesystem_design.md && git commit -m "docs(spec): answer the workspace review's open questions"` (landed as `ee9027c2`)
 
 ---
 
