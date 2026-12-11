@@ -121,7 +121,10 @@ async function toggleToolGroup(tools: ToolPolicyEntry[], event: Event): Promise<
   const enabled = (event.target as HTMLInputElement).checked
   for (const tool of tools) {
     if (tool.enabled === enabled) continue
-    if (!(await toolPolicy.setEnabled(tool.id, enabled))) return
+    // Keep going after a failure: stopping at the first one leaves the group
+    // half-written, with the checkbox disagreeing with the stored policy. The
+    // store records the failure and the panel's alert shows it.
+    await toolPolicy.setEnabled(tool.id, enabled)
   }
   await connectors.loadProjectContext(projects.currentProjectId)
 }

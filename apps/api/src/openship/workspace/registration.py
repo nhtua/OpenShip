@@ -25,6 +25,7 @@ from ..artifacts.service import (
 from ..chat.lifecycle import ConversationLifecycleError, get_owned_conversation_scope
 from ..config import settings
 from ..events.service import append_event
+from .factory import build_workspace_store
 from .lifecycle import ArchiveStateError, assert_active_conversation
 from .store import ConversationWorkspaceStore, WorkspaceStoreError, _parse_rel_path
 
@@ -81,15 +82,7 @@ def _http_exc_to_registration_error(exc: HTTPException) -> WorkspaceRegistration
 
 
 def _default_workspace_store() -> ConversationWorkspaceStore:
-    return ConversationWorkspaceStore(
-        settings.workspace_root,
-        max_bytes=settings.workspace_max_bytes,
-        max_files=settings.workspace_max_files,
-        max_file_bytes=settings.workspace_max_file_bytes,
-        grep_max_files=settings.workspace_grep_max_files,
-        grep_max_bytes=settings.workspace_grep_max_bytes,
-        grep_timeout_seconds=settings.workspace_grep_timeout_seconds,
-    )
+    return build_workspace_store()
 
 
 def _resolve_media_type(

@@ -47,7 +47,8 @@ from ..providers.runner import authorize_current_profile
 from ..runs.schemas import _model_projection
 from ..runs.service import bind_run_model_config
 from ..sandboxes.profiles import startup_catalog
-from ..workspace.store import ConversationWorkspaceStore, WorkspaceStoreError
+from ..workspace.factory import build_workspace_store
+from ..workspace.store import WorkspaceStoreError
 from .dispatch import UnsupportedGraphVersion, resolve_graph
 from .graph import ModelResult
 from .models import ACTIVE_RUN_STATUSES, ProviderAttempt, Run, RunJob
@@ -1039,15 +1040,7 @@ class Worker:
             logger.warning("Conversation artifact storage is unavailable: %s", exc)
             store = None
         try:
-            workspace_store = ConversationWorkspaceStore(
-                settings.workspace_root,
-                max_bytes=settings.workspace_max_bytes,
-                max_files=settings.workspace_max_files,
-                max_file_bytes=settings.workspace_max_file_bytes,
-                grep_max_files=settings.workspace_grep_max_files,
-                grep_max_bytes=settings.workspace_grep_max_bytes,
-                grep_timeout_seconds=settings.workspace_grep_timeout_seconds,
-            )
+            workspace_store = build_workspace_store()
             workspace_store.verify()
         except WorkspaceStoreError as exc:
             logger.warning("Conversation workspace storage is unavailable: %s", exc)

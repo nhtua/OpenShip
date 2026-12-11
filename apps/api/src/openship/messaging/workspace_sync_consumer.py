@@ -18,10 +18,10 @@ from ..artifacts.filesystem import ArtifactStorageError
 from ..artifacts.maintenance import configured_store
 from ..artifacts.models import Artifact
 from ..chat.models import Conversation
-from ..config import settings
 from ..database.session import SessionLocal
 from ..events.service import append_event
 from ..runs.models import Event
+from ..workspace.factory import build_workspace_store
 from ..workspace.models import Project
 from ..workspace.posix import _TMP_PREFIX
 from ..workspace.store import ConversationWorkspaceStore, WorkspaceStoreError
@@ -37,7 +37,14 @@ logger = logging.getLogger(__name__)
 
 # An immutable upload can never fit these caps, so redelivery cannot help:
 # settling them with ack stops the durable burning its max_deliver budget.
-_PERMANENT_WORKSPACE_CODES = frozenset({"quota_exceeded", "file_too_large", "invalid_path"})
+# `already_exists` joins them for the same reason: it means the leaf is held by
+# foreign bytes and the collision fallback hit the same state, which the sync
+# consumer can no more resolve by retrying than it can shrink the caps. The
+# upload stays visible in the file list; a later change to the workspace is
+# picked up by the next `artifact.created` delivery.
+_PERMANENT_WORKSPACE_CODES = frozenset(
+    {"quota_exceeded", "file_too_large", "invalid_path", "already_exists"}
+)
 
 
 class _SlotResource:
@@ -49,15 +56,7 @@ class _SlotResource:
 
 def default_workspace_store() -> ConversationWorkspaceStore:
     """Build the configured per-conversation POSIX workspace store."""
-    return ConversationWorkspaceStore(
-        settings.workspace_root,
-        max_bytes=settings.workspace_max_bytes,
-        max_files=settings.workspace_max_files,
-        max_file_bytes=settings.workspace_max_file_bytes,
-        grep_max_files=settings.workspace_grep_max_files,
-        grep_max_bytes=settings.workspace_grep_max_bytes,
-        grep_timeout_seconds=settings.workspace_grep_timeout_seconds,
-    )
+    return build_workspace_store()
 
 
 def _read_gate(_resource, session_factory):
@@ -101,6 +100,9 @@ def _sync_event_exists(db, artifact: Artifact) -> bool:
         .filter(
             Event.conversation_id == artifact.conversation_id,
             Event.type == "workspace.file_synced",
+            # Narrow in SQL first: a redelivered message must not parse this
+            # conversation's whole event history to answer one idempotency check.
+            Event.payload.like(f'%{artifact.id}%'),
         )
         .all()
     )

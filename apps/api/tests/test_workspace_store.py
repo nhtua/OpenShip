@@ -497,6 +497,32 @@ def test_storage_id_anchor_enforcement(tmp_path: Path) -> None:
     ConversationWorkspaceStore(legacy_root).verify()
 
 
+def test_purge_conversation_dir_refuses_a_root_with_the_wrong_identity(tmp_path: Path) -> None:
+    """The dir wipe is gated on the identity the store is bound to.
+
+    A `WORKSPACE_ROOT` repointed at another installation's tree clears every
+    database-side check a purge makes, so the destructive path has to refuse on
+    the anchor itself: bound store, foreign marker, no wipe.
+    """
+    root = tmp_path / "foreign-install"
+    root.mkdir()
+    marker = uuid4()
+    (root / ".storage-id").write_text(f"{marker}\n", encoding="ascii")
+    cid = uuid4()
+    store = ConversationWorkspaceStore(root, storage_id=uuid4())
+    store.write_file(cid, "notes.txt", "keep me\n")
+
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.purge_conversation_dir(cid)
+    assert exc_info.value.code == "workspace_unavailable"
+    notes = root / "workspaces" / str(cid) / "notes.txt"
+    assert notes.read_text(encoding="ascii") == "keep me\n"
+
+    # The matching marker lets the same purge through.
+    ConversationWorkspaceStore(root, storage_id=marker).purge_conversation_dir(cid)
+    assert not notes.exists()
+
+
 def test_unified_anchor_shares_storage_id_with_workspace_store(tmp_path: Path) -> None:
     anchor = tmp_path / "unified-root"
     identity = uuid4()

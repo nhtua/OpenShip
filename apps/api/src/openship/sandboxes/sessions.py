@@ -6,9 +6,9 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy.orm import Session
 
 from ..chat.models import Conversation
-from ..config import settings
 from ..runs.models import Run, RunJob
 from ..runs.queue import Claim
+from ..workspace.factory import build_workspace_store
 from ..workspace.store import ConversationWorkspaceStore, WorkspaceStoreError
 from .contracts import RuntimeRequirements, SandboxHandle
 from .models import WorkflowSandbox
@@ -122,15 +122,7 @@ def _prepare_workspace_for_create(
     workspace_store: ConversationWorkspaceStore | None,
 ) -> None:
     """Ensure the conversation directory exists and is under soft quota."""
-    store = workspace_store or ConversationWorkspaceStore(
-        settings.workspace_root,
-        max_bytes=settings.workspace_max_bytes,
-        max_files=settings.workspace_max_files,
-        max_file_bytes=settings.workspace_max_file_bytes,
-        grep_max_files=settings.workspace_grep_max_files,
-        grep_max_bytes=settings.workspace_grep_max_bytes,
-        grep_timeout_seconds=settings.workspace_grep_timeout_seconds,
-    )
+    store = workspace_store or build_workspace_store()
     store.ensure_conversation_dir(conversation_id)
     used_bytes, used_files = store.conversation_usage(conversation_id)
     if used_bytes >= store.max_bytes or used_files >= store.max_files:

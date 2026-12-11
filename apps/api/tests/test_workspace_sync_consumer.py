@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import os
+import posixpath
 import stat
 import uuid
 from datetime import UTC, datetime
@@ -37,6 +38,7 @@ from src.openship.messaging.workspace_sync_consumer import (
     WorkspaceSyncConsumer,
     _process_message,
     _sanitize_upload_filename,
+    _sync_event_exists,
 )
 from src.openship.runs.models import Event
 from src.openship.workspace.models import Project
@@ -445,6 +447,101 @@ def test_workspace_cap_rejections_settle_with_ack_not_endless_redelivery(tmp_pat
 
     uploads = _uploads_dir(root, conversation_id)
     assert not uploads.exists() or not any(uploads.iterdir())
+
+
+def test_permanent_collision_at_both_upload_leaves_settles_with_ack(tmp_path):
+    """A leaf collision the workspace cannot resolve is permanent: ack it, do not burn max_deliver.
+
+    Workspace write tools accept any relative path, ``uploads/`` included, so both
+    the primary leaf and the id-suffixed fallback can already hold foreign bytes.
+    Redelivery cannot change that, so the message must settle now (the fallback
+    copy raising ``already_exists`` is as permanent as a cap rejection).
+    """
+    _root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"uploaded report\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.txt")
+        event = _artifact_created_event(db, conversation, artifact.id)
+        event_id, conversation_id = event.id, conversation.id
+        artifact_id, artifact_hex8 = artifact.id, artifact.id.hex[:8]
+
+    safe = _sanitize_upload_filename("report.txt", artifact_id)
+    stem, ext = posixpath.splitext(safe)
+    primary = f"uploads/{safe}"
+    fallback = f"uploads/{stem}-{artifact_hex8}{ext}"
+    workspace_store.write_file(conversation_id, primary, "occupied by the model\n")
+    workspace_store.write_file(conversation_id, fallback, "occupied as well\n")
+
+    assert _process(artifact_store, workspace_store, _envelope(event_id)) == (
+        "ack",
+        "sync_rejected",
+    )
+
+    # The occupied leaves are untouched, and no phantom sync event was appended.
+    assert workspace_store.read_file(conversation_id, primary, max_bytes=4096)["content"].endswith(
+        "occupied by the model"
+    )
+    assert workspace_store.read_file(conversation_id, fallback, max_bytes=4096)["content"].endswith(
+        "occupied as well"
+    )
+    with TestSessionLocal() as db:
+        assert (
+            db.query(Event)
+            .filter(
+                Event.conversation_id == conversation_id,
+                Event.type == "workspace.file_synced",
+            )
+            .count()
+        ) == 0
+
+
+def test_sync_event_lookup_stays_exact_over_a_long_event_history(tmp_path):
+    """One idempotency check answers on this artifact's id, not the whole history.
+
+    Redeliveries are answered by narrowing in SQL, so a conversation with a long
+    `workspace.file_synced` history answers in the matching rows only.
+    """
+    _root, _artifact_store, _workspace_store = _unified_storage(tmp_path)
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact_id = uuid.uuid4()
+        for index in range(30):
+            sync_module.append_event(
+                db=db,
+                conversation_id=conversation.id,
+                run_id=None,
+                event_type="workspace.file_synced",
+                payload={
+                    "schema_version": 1,
+                    "artifact_id": str(uuid.uuid4()),
+                    "workspace_path": f"uploads/f{index}.txt",
+                    "sha256": "0" * 64,
+                },
+            )
+        sync_module.append_event(
+            db=db,
+            conversation_id=conversation.id,
+            run_id=None,
+            event_type="workspace.file_synced",
+            payload={
+                "schema_version": 1,
+                "artifact_id": str(artifact_id),
+                "workspace_path": "uploads/needle.txt",
+                "sha256": "1" * 64,
+            },
+        )
+        db.commit()
+
+        mine = SimpleNamespace(id=artifact_id, conversation_id=conversation.id)
+        assert _sync_event_exists(db, mine) is True
+        absent = SimpleNamespace(id=uuid.uuid4(), conversation_id=conversation.id)
+        assert _sync_event_exists(db, absent) is False
+        # The same artifact id in another conversation is not this one's event.
+        elsewhere = SimpleNamespace(id=artifact_id, conversation_id=uuid.uuid4())
+        assert _sync_event_exists(db, elsewhere) is False
 
 
 # --- A1: filename collision handling ---

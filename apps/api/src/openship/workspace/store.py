@@ -1782,6 +1782,12 @@ class ConversationWorkspaceStore:
         conv_id = _validate_conversation_id(conversation_id)
         conv_name = str(conv_id)
         with self._conversation_lock(conv_id):
+            # The widest destructive operation the workspace has. A bound store
+            # first proves this root carries the identity it is configured for:
+            # a `WORKSPACE_ROOT` repointed at another installation passes every
+            # database-side purge check, so the anchor is the last line.
+            if self.storage_id is not None or self.require_storage_id:
+                self.verify()
             root_fd = self._open_root()
             base_fd = -1
             try:

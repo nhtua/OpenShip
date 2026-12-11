@@ -284,4 +284,48 @@ describe('GlobalSettings tool availability', () => {
       })
     })
   })
+
+  it('applies every tool in a group when one write fails', async () => {
+    const writeIds = [
+      'workspace_mkdir',
+      'workspace_write_file',
+      'workspace_edit_file',
+      'workspace_delete',
+      'workspace_move',
+      'workspace_register_artifact',
+    ]
+    const writeTools = writeIds.map((id) => ({
+      id,
+      description: `Write tool ${id}`,
+      enabled: true,
+      permitted: true,
+      deployment_restricted: false,
+      unavailable_reason: null,
+    }))
+    policyRequests.get.mockResolvedValue({
+      data: response(30, { tools: [...response().tools, ...writeTools] }) as never,
+    } as never)
+    let revision = 30
+    policyRequests.set.mockImplementation(async (id: string) => {
+      if (id === 'workspace_write_file') return Promise.reject({ response: { status: 503 } })
+      revision += 1
+      return { data: response(revision) } as never
+    })
+
+    const { wrapper } = await mountSettings()
+    await wrapper.get('[data-testid="tool-policy-toggle-workspace_write"]').setValue(false)
+    await flushPromises()
+
+    // The failed write must not cut the group short: every tool gets its request,
+    // and the context reload still runs so the panel reflects what the API stored.
+    expect(policyRequests.set).toHaveBeenCalledTimes(writeIds.length)
+    const expectedRevisions = [30, 31, 31, 32, 33, 34]
+    writeIds.forEach((id, idx) => {
+      expect(policyRequests.set).toHaveBeenNthCalledWith(idx + 1, id, {
+        enabled: false,
+        expected_revision: expectedRevisions[idx],
+      })
+    })
+    expect(connectorRequests.getProjectCapabilities).toHaveBeenCalledWith('project-a')
+  })
 })

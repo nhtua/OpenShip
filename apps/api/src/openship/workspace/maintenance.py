@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 from dataclasses import dataclass
@@ -28,9 +29,12 @@ from src.openship.runs.tasks.models import TaskInputBinding, TaskRecord, TaskSte
 from src.openship.sandboxes.models import WorkflowSandbox
 from src.openship.sandboxes.source_versions import SourceVersion
 
+from .factory import configured_workspace_identity
 from .models import ConversationWorkspace
 from .posix import PosixStorageError, open_dir_rel
 from .store import ConversationWorkspaceStore, WorkspaceStoreError
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,7 +317,10 @@ def _configured_workspace_store(
         os.path.lexists(workspaces_dir) or os.path.lexists(ws_settings.workspace_root)
     ):
         return None
-    return _build_workspace_store(ws_settings.workspace_root)
+    return _build_workspace_store(
+        ws_settings.workspace_root,
+        storage_id=configured_workspace_identity(),
+    )
 
 
 def purge_workspace(
@@ -352,7 +359,11 @@ def purge_workspace(
             or os.path.lexists(store.anchor_root)
         )
     ):
-        active_workspace_store = _build_workspace_store(store.anchor_root)
+        active_workspace_store = _build_workspace_store(
+            store.anchor_root,
+            storage_id=store.storage_id,
+            require_storage_id=True,
+        )
     if active_workspace_store is not None:
         active_workspace_store.verify()
 
@@ -471,7 +482,15 @@ def purge_workspace(
             failed += 1
 
     if active_workspace_store is not None:
-        active_workspace_store.purge_conversation_dir(conversation_id)
+        # The artifact tombstones are already committed at this point, so a
+        # workspace-dir refusal is reported as a failed unit: the operator gets
+        # the purge report instead of a traceback over a half-applied plan, and
+        # re-running the plan resumes from the same rows.
+        try:
+            active_workspace_store.purge_conversation_dir(conversation_id)
+        except WorkspaceStoreError as exc:
+            logger.warning("workspace_purge_dir_failed code=%s", exc.code)
+            failed += 1
 
     return PurgeReport(
         workspace_id=plan.workspace_id,

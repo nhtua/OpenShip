@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import time
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -17,8 +20,12 @@ from src.openship.auth.routes import require_jwt
 from src.openship.chat.models import Conversation
 from src.openship.config import settings
 from src.openship.database.session import get_db
+from src.openship.workspace import routes
 from src.openship.workspace.models import ConversationWorkspace, Project
-from src.openship.workspace.routes import get_conversation_workspace
+from src.openship.workspace.routes import (
+    get_conversation_workspace,
+    list_conversation_workspace_tree,
+)
 from src.openship.workspace.routes import router as workspace_router
 from src.openship.workspace.service import ensure_workspace
 from src.openship.workspace.store import ConversationWorkspaceStore
@@ -477,3 +484,48 @@ def test_workspace_ro_routes_enforce_auth_and_cross_user_404(monkeypatch, tmp_pa
         bad_id = owner_client.get("/api/conversations/not-a-uuid/workspace/tree")
         assert bad_id.status_code == 422
         assert bad_id.json()["detail"]["error"]["code"] == "invalid_conversation_id"
+
+
+@pytest.mark.asyncio
+async def test_workspace_tree_route_runs_the_walk_off_the_event_loop(monkeypatch):
+    """The tree route answers the browser on every workspace event, so its walk runs in a thread.
+
+    `list_dir` collects the whole tree before applying `limit`; on the event loop
+    that walk stalls every other request in the process for its duration.
+    """
+
+    def owned(_db, _user_id, conversation_id):
+        return SimpleNamespace(id=uuid.UUID(conversation_id))
+
+    class SlowStore:
+        def list_dir(self, *_args, **_kwargs):
+            time.sleep(0.3)
+            return {"path": ".", "entries": [], "truncated": False, "next_cursor": None}
+
+    monkeypatch.setattr(routes, "_require_owned_conversation", owned)
+    monkeypatch.setattr(routes, "configured_workspace_store", lambda: SlowStore())
+
+    ticks = 0
+    stop = asyncio.Event()
+
+    async def ticker():
+        nonlocal ticks
+        while not stop.is_set():
+            await asyncio.sleep(0.02)
+            ticks += 1
+
+    task = asyncio.create_task(ticker())
+    result = await list_conversation_workspace_tree(
+        str(uuid.uuid4()),
+        path=".",
+        depth=5,
+        limit=500,
+        cursor=None,
+        db=None,
+        user=SimpleNamespace(id=uuid.uuid4()),
+    )
+    stop.set()
+    await task
+
+    assert result["entries"] == []
+    assert ticks >= 5, "the tree walk blocked the event loop"

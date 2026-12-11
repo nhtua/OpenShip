@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import os
@@ -22,8 +23,8 @@ from ..auth.routes import require_jwt
 from ..chat.lifecycle import list_owned_conversations
 from ..chat.models import Conversation, Message
 from ..chat.schemas import conversation_response
-from ..config import settings
 from ..database.session import get_db
+from .factory import build_workspace_store
 from .registration import (
     WorkspaceRegistrationError,
     register_workspace_file_as_artifact,
@@ -45,15 +46,7 @@ _WORKSPACE_STORE_HTTP_STATUS = {
 
 def configured_workspace_store() -> ConversationWorkspaceStore:
     """Build the configured per-conversation POSIX workspace store."""
-    return ConversationWorkspaceStore(
-        settings.workspace_root,
-        max_bytes=settings.workspace_max_bytes,
-        max_files=settings.workspace_max_files,
-        max_file_bytes=settings.workspace_max_file_bytes,
-        grep_max_files=settings.workspace_grep_max_files,
-        grep_max_bytes=settings.workspace_grep_max_bytes,
-        grep_timeout_seconds=settings.workspace_grep_timeout_seconds,
-    )
+    return build_workspace_store()
 
 
 def _require_owned_conversation(
@@ -496,7 +489,10 @@ async def list_conversation_workspace_tree(
     conversation = _require_owned_conversation(db, user.id, conversation_id)
     store = configured_workspace_store()
     try:
-        return store.list_dir(
+        # The whole tree is walked and stat'ed before `limit` applies, so the walk
+        # runs in a thread: the event loop keeps serving every other request.
+        return await asyncio.to_thread(
+            store.list_dir,
             conversation.id,
             path,
             depth=depth,

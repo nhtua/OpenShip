@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import time
 import uuid
 from datetime import UTC, datetime
 
@@ -389,3 +391,41 @@ async def test_workspace_tools_map_store_errors_and_bound_result_size(tmp_path):
         )
         assert wide_grep.truncated is True
         assert len(canonical_json(wide_grep.model_dump(mode="json"))) <= 16 * 1024
+
+
+@pytest.mark.asyncio
+async def test_workspace_list_dir_runs_the_posix_walk_off_the_event_loop():
+    """A deep tree walk must not stall the event loop that drives every other run.
+
+    `list_dir` walks and stats the whole tree before applying `limit`, so the tool
+    hands it a thread: the loop keeps ticking while the walk runs.
+    """
+
+    class SlowStore:
+        def list_dir(self, *_args, **_kwargs):
+            time.sleep(0.3)
+            return {"path": ".", "entries": [], "truncated": False, "next_cursor": None}
+
+    with TestSessionLocal() as db:
+        user, project, conversation = _conversation(db)
+        db.commit()
+        ctx = _context(user, project, conversation, SlowStore())
+
+    ticks = 0
+    stop = asyncio.Event()
+
+    async def ticker():
+        nonlocal ticks
+        while not stop.is_set():
+            await asyncio.sleep(0.02)
+            ticks += 1
+
+    task = asyncio.create_task(ticker())
+    result = await workspace_list_dir(
+        WorkspaceListDirArguments(depth=20, limit=500), ctx, InvocationControl()
+    )
+    stop.set()
+    await task
+
+    assert result.entries == ()
+    assert ticks >= 5, "the store walk blocked the event loop"

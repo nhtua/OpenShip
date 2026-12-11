@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import ClassVar, TypeVar
 
@@ -129,7 +130,7 @@ def _fits_limit(result: BaseModel) -> bool:
     return len(canonical_json(result.model_dump(mode="json"))) <= _MAX_RESULT_BYTES
 
 
-def _run_workspace_op(
+async def _run_workspace_op(
     arguments: _ArgsT | dict,
     arg_model: type[_ArgsT],
     context,
@@ -149,21 +150,28 @@ def _run_workspace_op(
         raise WorkspaceToolError("invalid_arguments") from exc
 
     db_factory, store = _runtime(context)
-    control.raise_if_stopped()
-    with db_factory() as db:
-        conversation = _authorize_conversation(db, context, mutating=mutating)
-        try:
-            result = (
-                fn(db, store, conversation, normalized)
-                if needs_db
-                else fn(store, conversation, normalized)
-            )
-        except WorkspaceStoreError as exc:
-            raise WorkspaceToolError(exc.code) from exc
-        except ValueError as exc:
-            raise WorkspaceToolError("invalid_arguments") from exc
-    control.raise_if_stopped()
-    return result
+
+    def _execute() -> _ResT:
+        control.raise_if_stopped()
+        with db_factory() as db:
+            conversation = _authorize_conversation(db, context, mutating=mutating)
+            try:
+                result = (
+                    fn(db, store, conversation, normalized)
+                    if needs_db
+                    else fn(store, conversation, normalized)
+                )
+            except WorkspaceStoreError as exc:
+                raise WorkspaceToolError(exc.code) from exc
+            except ValueError as exc:
+                raise WorkspaceToolError("invalid_arguments") from exc
+        control.raise_if_stopped()
+        return result
+
+    # The POSIX doors walk and stat whole trees (list/glob/grep read every entry
+    # before a limit applies) and copy file bytes, so they run in a thread: the
+    # worker's event loop keeps driving every other run while they work.
+    return await asyncio.to_thread(_execute)
 
 
 async def workspace_list_dir(
@@ -203,7 +211,7 @@ async def workspace_list_dir(
             truncated = True
             next_cursor = entries[-1].path if entries else None
 
-    return _run_workspace_op(
+    return await _run_workspace_op(
         arguments, WorkspaceListDirArguments, context, control, mutating=False, fn=_exec
     )
 
@@ -257,7 +265,7 @@ async def workspace_read_file(
             else:
                 raise WorkspaceToolError("workspace_unavailable")
 
-    return _run_workspace_op(
+    return await _run_workspace_op(
         arguments, WorkspaceReadFileArguments, context, control, mutating=False, fn=_exec
     )
 
@@ -296,7 +304,7 @@ async def workspace_glob(
             matches = matches[:-1]
             truncated = True
 
-    return _run_workspace_op(
+    return await _run_workspace_op(
         arguments, WorkspaceGlobArguments, context, control, mutating=False, fn=_exec
     )
 
@@ -366,7 +374,7 @@ async def workspace_grep(
             else:
                 raise WorkspaceToolError("workspace_unavailable")
 
-    return _run_workspace_op(
+    return await _run_workspace_op(
         arguments, WorkspaceGrepArguments, context, control, mutating=False, fn=_exec
     )
 
@@ -386,7 +394,7 @@ async def workspace_mkdir(
         raw = store.mkdir(conversation.id, args.path, parents=args.parents)
         return WorkspaceMkdirResult.model_validate(raw)
 
-    return _run_workspace_op(
+    return await _run_workspace_op(
         arguments, WorkspaceMkdirArguments, context, control, mutating=True, fn=_exec
     )
 
@@ -412,7 +420,7 @@ async def workspace_write_file(
         )
         return WorkspaceWriteFileResult.model_validate(raw)
 
-    return _run_workspace_op(
+    return await _run_workspace_op(
         arguments, WorkspaceWriteFileArguments, context, control, mutating=True, fn=_exec
     )
 
@@ -457,7 +465,7 @@ async def workspace_edit_file(
             step = max(1, len(diff) // 4)
             diff = diff[:-step]
 
-    return _run_workspace_op(
+    return await _run_workspace_op(
         arguments, WorkspaceEditFileArguments, context, control, mutating=True, fn=_exec
     )
 
@@ -477,7 +485,7 @@ async def workspace_delete(
         raw = store.delete(conversation.id, args.path, recursive=args.recursive)
         return WorkspaceDeleteResult.model_validate(raw)
 
-    return _run_workspace_op(
+    return await _run_workspace_op(
         arguments, WorkspaceDeleteArguments, context, control, mutating=True, fn=_exec
     )
 
@@ -502,7 +510,7 @@ async def workspace_move(
         )
         return WorkspaceMoveResult.model_validate(raw)
 
-    return _run_workspace_op(
+    return await _run_workspace_op(
         arguments, WorkspaceMoveArguments, context, control, mutating=True, fn=_exec
     )
 
@@ -566,7 +574,7 @@ async def workspace_register_artifact(
             status=artifact.status,
         )
 
-    return _run_workspace_op(
+    return await _run_workspace_op(
         arguments,
         WorkspaceRegisterArtifactArguments,
         context,
