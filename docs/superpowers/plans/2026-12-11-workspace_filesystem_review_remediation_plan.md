@@ -1,0 +1,851 @@
+# Workspace Filesystem Review Remediation Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Make the conversation workspace safe under concurrent writers, make workspace work verifiable as a plan deliverable, and remove the hot-path and lifecycle defects the review lists.
+
+**Architecture:** One workspace store per process; a real cross-process lock per conversation; the workspace tombstone enforced on every door that touches bytes; expiry-aware sandbox gating; `workspace_register_artifact` declared as an artifact-producing capability so plan verification can demand durable bytes. No new services, no new tables, no new dependencies.
+
+**Tech Stack:** Python 3.12, FastAPI, SQLAlchemy, pytest via `uv`, POSIX `openat`/`flock` from the standard library, Vue 3 + vitest for the web surface.
+
+**Review:** `docs/reviews/2026-12-11-workspace_filesystem_architecture_review.md` (findings C1–C8, S1–S6, E1–E8, open questions Q1–Q5).
+**Spec:** `docs/superpowers/specs/2026-12-06-workspace_filesystem_design.md` (decisions A1–A4).
+
+## Global Constraints
+
+- Test policy (from `AGENTS.md`): stage changes first, then from `apps/api/` run `uv run python scripts/run_selected_tests.py <targets>`. `--full-lane` is reserved for the pre-push gate. The Postgres gate is `--pg-lane` and needs `OPENSHIP_TEST_PLANNING_V2_POSTGRES=1` plus `TEST_POSTGRES_URL` in the environment.
+- Zero new Python or binary dependencies: `apps/api/pyproject.toml` and `apps/api/Dockerfile` stay unchanged.
+- No new tables and no new row-status values. `ck_workflow_sandbox_status` (`apps/api/src/openship/sandboxes/models.py:64`) and `ck_workflow_sandbox_state` (`:66-75`) are committed contracts; C2 is fixed by gating on `expires_at`, never by adding a status such as `expired`.
+- Keep the existing POSIX door rules: `O_NOFOLLOW` directory fds, `st_nlink == 1` plus `S_ISREG` checks, `expected_sha256` compare-and-set, atomic temp-file plus `os.replace`, per-conversation id prefix in artifact ids.
+- Keep spec decisions A1–A4: worker stdlib tools plus sandbox `/workspace`, auto mode gates `mutating_external`, clean replacement of the legacy artifact-UUID tools, API explorer read-only.
+- Manifest digests are canonical hashes of the manifest fields (`apps/api/src/openship/capabilities/catalog.py`, and `CapabilityDefinitionV2.manifest_digest` at `capabilities/definitions.py:1027`): any change to `effect`, `outputs`, `limits`, `operations` changes the digest, so every task that touches a manifest also updates the tests and fixtures that assert it.
+- Ship in the review's fix order. One commit per task.
+- Never remove a boundary validation, a quota check, a symlink guard, or an existing assertion to make a test pass.
+
+## Status
+
+Plan written 2026-12-11 against the review at HEAD of this worktree. No task has been implemented; the worktree is unmodified by the review. Update the `Status` cell with the commit and the test command output when a task lands, per `AGENTS.md` ("update active plans with evidence and status; check off verified items only").
+
+| Task | Finding | Status |
+| --- | --- | --- |
+| 1 | Q1–Q5 → spec | todo |
+| 2 | C1 store per call | todo |
+| 3 | C1 lock, C6 accounting, S6 | todo |
+| 4 | C3 tombstone | todo |
+| 5 | C2 purge gate | todo |
+| 6 | C6 move CAS, Q5 temp sweep | todo |
+| 7 | C5 deliverable declaration | todo |
+| 8 | C4 tier | todo |
+| 9 | C7 host root, E8 | todo |
+| 10 | C4 quota visibility | todo |
+| 11 | C8 blocking read | todo |
+| 12 | S2 trim loops | todo |
+| 13 | S3 grep | todo |
+| 14 | S4 quota walk | todo |
+| 15 | S5 sync idempotency | todo |
+| 16 | E4, E5 | todo |
+| 17 | E2, E6, E7 | todo |
+| 18 | S1 capability merge | todo |
+| 19 | E1 schema debt | todo |
+| 20 | E3 lifecycle | todo |
+
+## Review Focus
+
+Behaviors no single happy-path test covers. Each line names the task that pins it.
+
+1. Two processes write one conversation (durable worker, API request, sync consumer) — expected: no lost update, no quota drift. → Task 2, Task 3.
+2. The sandbox writes `/workspace` while the API writes the same tree — expected: the store never clobbers bytes it never observed, and the invariant is written down. → Task 1 step 1, Task 3 step 3, Task 10.
+3. Purge races a live write — expected: after the tombstone no tool writes, and no bytes outlive a completed purge. → Task 4, Task 5.
+4. A 16 MB file read from the UI while runs are streaming — expected: other requests keep being served, and a bounded read allocates bounded memory. → Task 11.
+5. A plan step whose only product is a workspace file — expected: the step does not complete without a durable artifact. → Task 7.
+6. Sandbox tier and gating — expected: the deployment ceiling (`TOOL_ENABLED_IDS`) and the auto/copilot gate behavior stay exactly as spec A2 states. → Task 8, Task 9.
+7. `WORKSPACE_HOST_ROOT` unset — expected: a workspace-bound sandbox create fails loudly, it does not silently run unmounted. → Task 9.
+
+---
+
+### Task 1: Record the review's open-question answers in the spec (Q1–Q5)
+
+Docs only. Do it first: Tasks 3, 8 and 10 implement these answers.
+
+**Files:**
+- Modify: `docs/superpowers/specs/2026-12-06-workspace_filesystem_design.md`
+
+**Interfaces:**
+- Produces: a `## Concurrency and writer authority` section and a `## Open questions answered 2026-12-11` section in the spec. No code reads the spec, so nothing else consumes these names.
+
+- [ ] **Step 1: Write the writer-authority answer (Q1, Q2).** State, in this order: (1) the durable worker's store is the authoritative writer of workspace bytes and is the only writer that takes the flock; (2) a mounted Python sandbox is a **cooperating second writer** — one sandbox per conversation (`uq_workflow_sandboxes_scope`, `sandboxes/models.py:62`) with a provider TTL, it does not take the lock, and the store's byte-level checks are what catch its writes; (3) the API explorer stays read-only per A4 and never writes; (4) expected process count: N API processes, 1 durable worker, 1 sync consumer, so cross-process locking is required and DB row locks are not the mechanism for FS races.
+- [ ] **Step 2: Write the evidence answer (Q4).** State that a plan deliverable is durable only when it is an artifact: `workspace_register_artifact` is the only producer of durable bytes from workspace work, a plan step's output alias must equal the `display_name` registered for the file, and workspace-only completion is not accepted.
+- [ ] **Step 3: Write the lifecycle answers (Q3, Q5).** State that every conversation has exactly one `ConversationWorkspace` row created with the conversation; that `WorkflowSandbox` rows are swept by the purge gate reading `expires_at` (no sweeper process is added); that stale `.openship-tmp-*` entries are pruned by workspace maintenance, not left to accumulate.
+- [ ] **Step 4: Commit** — `git add docs/superpowers/specs/2026-12-06-workspace_filesystem_design.md && git commit -m "docs(spec): answer the workspace review's open questions"`
+
+---
+
+### Task 2: One workspace store per process (review C1)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/factory.py:29-40`
+- Test: `apps/api/tests/test_workspace_store_factory.py`
+
+**Interfaces:**
+- Consumes: `configured_workspace_identity() -> uuid.UUID | None` (unchanged).
+- Produces: `build_workspace_store() -> ConversationWorkspaceStore` (same signature, now cached) and `_store_key() -> tuple` used only by the cache. Call sites stay unchanged: `runs/worker.py:1043`, `workspace/routes.py:49`, `messaging/workspace_sync_consumer.py:59`, `workspace/registration.py:85`, `sandboxes/sessions.py:125`.
+- Out of the cache: `workspace/maintenance.py:288` (`_build_workspace_store`) builds stores against an **explicit root** for the restore and verify paths, so it cannot use the configured root. Leave it as it is and add a one-line comment saying why.
+- Semantics: one store instance per process **per configuration**; changing a setting that appears in `_store_key()` builds a new store. That keeps every existing test that monkeypatches `settings` working.
+
+- [ ] **Step 1: Write the failing tests** in `apps/api/tests/test_workspace_store_factory.py`, reusing that file's `_unified_root(...)` helper.
+
+```python
+def test_build_workspace_store_is_shared_within_the_process(tmp_path, monkeypatch):
+    _unified_root(tmp_path, monkeypatch)
+    assert build_workspace_store() is build_workspace_store()
+
+
+def test_build_workspace_store_rebuilds_when_the_configuration_changes(tmp_path, monkeypatch):
+    _unified_root(tmp_path, monkeypatch)
+    first = build_workspace_store()
+    monkeypatch.setattr(settings, "workspace_max_bytes", settings.workspace_max_bytes + 1)
+    assert build_workspace_store() is not first
+```
+
+- [ ] **Step 2: Run them to confirm they fail** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store_factory.py` → the first test fails on identity.
+- [ ] **Step 3: Implement the cache** in `factory.py`:
+
+```python
+from functools import lru_cache
+
+_STORE_LIMITS = (
+    "workspace_max_bytes", "workspace_max_files", "workspace_max_file_bytes",
+    "workspace_grep_max_files", "workspace_grep_max_bytes", "workspace_grep_timeout_seconds",
+)
+
+
+def _store_key() -> tuple:
+    """Every setting the store reads. A changed setting is a different store."""
+    return (
+        settings.workspace_root,
+        configured_workspace_identity(),
+        tuple(getattr(settings, name) for name in _STORE_LIMITS),
+    )
+
+
+@lru_cache(maxsize=8)
+def _cached_store(key: tuple) -> ConversationWorkspaceStore:
+    del key  # the cached value is fully determined by the key
+    return ConversationWorkspaceStore(
+        settings.workspace_root,
+        storage_id=configured_workspace_identity(),
+        max_bytes=settings.workspace_max_bytes,
+        max_files=settings.workspace_max_files,
+        max_file_bytes=settings.workspace_max_file_bytes,
+        grep_max_files=settings.workspace_grep_max_files,
+        grep_max_bytes=settings.workspace_grep_max_bytes,
+        grep_timeout_seconds=settings.workspace_grep_timeout_seconds,
+    )
+
+
+def build_workspace_store() -> ConversationWorkspaceStore:
+    """One store per process per configuration.
+
+    The per-conversation lock in `store.py` is the serialization point, and a
+    store built per call keeps that lock to itself.
+    """
+    return _cached_store(_store_key())
+
+```
+
+The constructor is `ConversationWorkspaceStore(root, *, subdir, storage_id, require_storage_id,
+max_bytes, max_files, max_file_bytes, grep_max_files, grep_max_bytes,
+grep_timeout_seconds)` (`store.py:270-283`): pass the settings through by name and
+do not widen the constructor.
+
+- [ ] **Step 4: Run the tests** — same command → PASS, including every pre-existing test in the module (the identity tests rely on `monkeypatch` moving the key).
+- [ ] **Step 5: Commit** — `git add -A && git commit -m "fix(workspace): build one workspace store per process"`
+
+---
+
+### Task 3: A real cross-process conversation lock (review C1, C6 accounting, S6)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/posix.py` (add `_LOCK_NAME` and a shared reserved-name predicate next to `_TMP_PREFIX:22`)
+- Modify: `apps/api/src/openship/workspace/store.py` — `_conversation_lock:305-312`, `_conv_locks:302`, the reserved-name filters at `:458` (quota walk), `:613` (list), `:1086` (glob), and the temp-name use at `:1577`
+- Modify: `apps/api/src/openship/messaging/workspace_sync_consumer.py:82` (same reserved-name predicate)
+- Test: `apps/api/tests/test_workspace_store.py`, `apps/api/tests/test_workspace_tools.py`
+
+**Interfaces:**
+- Produces in `workspace/posix.py`: `_LOCK_NAME = ".workspace-lock"` and `def is_reserved_name(name: str) -> bool` (true for `_TMP_PREFIX` prefix and `_LOCK_NAME`). Replace every `_TMP_PREFIX`-only check with it. The review names the file `.lock`; this plan gives it a project-prefixed name and one constant, so the reserved-name filter has a single source of truth.
+- Produces in `ConversationWorkspaceStore`:
+  - `_conversation_read_lock(self, conv_id: UUID) -> ContextManager[None]` — the in-process `RLock` only (unchanged behavior for readers).
+  - `_conversation_write_lock(self, conv_id: UUID) -> ContextManager[None]` — in-process `RLock` **and** `fcntl.flock(fd, LOCK_EX)` on `<workspaces>/<cid>/.workspace-lock`, opened with `O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW`, mode `0o600`, relative to the conversation dir fd.
+- Every writer switches to `_conversation_write_lock`: `ensure_conversation_dir:509`, `write_file:735`, `edit_file:822`, `mkdir:961`, `delete:1388`, `move:1448`, `copy_verified_file:1653`, `purge_conversation_dir:1780`.
+- Readers keep the in-process lock: `list_dir:540`, `read_file:649`, `glob:1017`, `grep:1113`, `conversation_usage:521`, and the registration snapshot at `workspace/registration.py:216`, which only opens the file to hash it.
+- `_conv_locks` becomes a `weakref.WeakValueDictionary[UUID, RLock]` (S6).
+
+- [ ] **Step 1: Write the failing cross-process test** in `apps/api/tests/test_workspace_store.py`.
+
+```python
+def test_concurrent_processes_writing_one_conversation_do_not_drift(tmp_path):
+    store = _make_store(tmp_path, max_files=100, max_bytes=1_000_000)
+    cid = uuid4()
+
+    def worker(index):
+        child = ConversationWorkspaceStore(store.root)
+        child.write_file(cid, f"notes/{index}.md", "x" * 4096)
+
+    with ProcessPoolExecutor(max_workers=8) as pool:
+        list(pool.map(worker, range(8)))
+
+    files, used = store.conversation_usage(cid)
+    assert files == 8
+    assert used == 8 * 4096
+    assert not [e for e in (store.root / str(cid)).rglob("*") if e.name.startswith(_TMP_PREFIX)]
+```
+
+- [ ] **Step 2: Run it to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → FAIL (the in-process `RLock` is the only serialization today).
+- [ ] **Step 3: Implement the locks.** Keep the `RLock` for in-process re-entrancy, and add the flock inside it: acquire the `RLock`, open the conversation dir fd with `create=True`, `os.open(_LOCK_NAME, ..., dir_fd=conv_fd)`, `flock(LOCK_EX)`, yield, then `flock(LOCK_UN)` and `os.close(fd)` in `finally`. Document on `_conversation_write_lock`: "the worker store and the sandbox bind mount are the two writers; the store serializes its own, the sandbox cooperates by contract (Task 1 step 1), the API explorer never writes (A4)."
+- [ ] **Step 4: Exclude the lock file from accounting and listings.** Add `_LOCK_NAME` to the reserved-name filters at `store.py:458`, `:613`, `:1086`; reject it as a writable path wherever `is_reserved_name` gates a target name; update `workspace_sync_consumer.py:82` to the shared predicate. Note in the store docstring that the lock file costs one filesystem block per conversation and is excluded from quota totals on purpose.
+- [ ] **Step 5: Write and run the accounting tests** in `tests/test_workspace_store.py`:
+
+```python
+def test_quota_walk_and_listings_ignore_the_lock_file(store, tmp_path): ...   # write 1 file → conversation_usage files == 1
+def test_the_lock_name_is_not_a_writable_path(store): ...                     # write_file(cid, ".workspace-lock") → code "invalid_arguments"
+def test_grep_and_glob_skip_the_lock_file(store): ...
+```
+
+and in `tests/test_workspace_tools.py`:
+
+```python
+def test_conversation_lock_entries_are_evicted(store):
+    ...  # after 50 conversations are written, len(store._conv_locks) stays bounded
+```
+
+- [ ] **Step 6: Run everything workspace-side** — `uv run python scripts/run_selected_tests.py tests/test_workspace_store.py tests/test_workspace_tools.py tests/test_workspace.py tests/test_conversation_workspace.py tests/test_workspace_sync_consumer.py` → PASS.
+- [ ] **Step 7: Commit** — `git commit -m "fix(workspace): serialize conversation writes across processes"`
+
+---
+
+### Task 4: Enforce the workspace tombstone on every tool door (review C3)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/tools.py:105-126` (`_authorize_conversation`), and the `mutating` flag at each call site
+- Test: `apps/api/tests/test_workspace_tools.py`
+
+**Interfaces:**
+- Consumes: `ConversationWorkspace` (`workspace/models.py:39`, `status` at `:58`), `Conversation` (`chat/models.py:21`). The tool gate already takes `mutating=` per handler (`workspace/tools.py:157` is the single `_authorize_conversation` call; the flags are set at `:215-582`).
+- Produces: `_authorize_conversation(db: Session, context: ToolInvocationContext, *, mutating: bool) -> Conversation` — unchanged name, now also refuses a tombstoned workspace for **both** reads and writes with `WorkspaceToolError("workspace_unavailable")`. `mutating=True` additionally takes `SELECT … FOR UPDATE` on the conversation row, the serialization point `workspace/service.py:33-34` already documents.
+- An absent `ConversationWorkspace` row is allowed here; Task 15 creates rows eagerly.
+
+- [ ] **Step 1: Write the failing tests** in `apps/api/tests/test_workspace_tools.py`, following that file's existing pattern of building a `Conversation`, `Project` and `ToolInvocationContext`.
+
+```python
+def test_mutating_tool_refuses_a_deleted_workspace(...):
+    # ConversationWorkspace.status = "deleted" → workspace_write_file raises
+    # WorkspaceToolError with code "workspace_unavailable"
+
+
+def test_read_tool_refuses_a_deleted_workspace(...):
+    # same row status → workspace_list_dir raises the same code
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_tools.py` → FAIL (only `service.py:69` checks today, and `ensure_workspace` recreates the directory).
+- [ ] **Step 3: Implement the gate** — in `_authorize_conversation`, load the workspace row with the conversation in one query (`select(Conversation, ConversationWorkspace).where(...)`, outer join so an absent row stays allowed); when `mutating`, add `.with_for_update()` on `Conversation.id`; raise when the row exists and `ConversationWorkspace.status == "deleted"`.
+- [ ] **Step 4: Confirm the purge order stays safe** — `workspace/maintenance.py:450-460` already calls `purge_conversation_dir` (which takes the write lock from Task 3) **before** `shutil.rmtree` of the artifact subdir. Do not reorder it; add a one-line comment above the `rmtree` naming the invariant: "bytes are deleted under the conversation lock, then the artifact subdir follows."
+- [ ] **Step 5: Run the tools + maintenance modules** — `uv run python scripts/run_selected_tests.py tests/test_workspace_tools.py tests/artifacts/test_workspace_maintenance.py` → PASS.
+- [ ] **Step 6: Commit** — `git commit -m "fix(workspace): refuse workspace tools after the purge tombstone"`
+
+---
+
+### Task 5: Expiry-aware purge guard (review C2)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/maintenance.py:257-285` (`_ensure_workspace_not_in_use`; the `WorkflowSandbox.status.in_(("requested", "active"))` filter is at `:277`)
+- Test: `apps/api/tests/artifacts/test_workspace_maintenance.py`, `apps/api/tests/integration/test_workspace_retention_postgres.py`
+
+**Interfaces:**
+- Consumes: `WorkflowSandbox.status`, `.expires_at`, `.requested_at` (`sandboxes/models.py:50-55`), `_REQUEST_LIFETIME = timedelta(seconds=1800)` (`sandboxes/sessions.py:29`, the documented lifetime of a create intent).
+- Produces: unchanged signature `_ensure_workspace_not_in_use(db: Session, conversation_id: UUID, project_id: UUID) -> None`, new semantics: a sandbox pointer blocks the purge only while it is **live**:
+
+```python
+now = datetime.now(UTC)
+live = or_(
+    and_(
+        WorkflowSandbox.status == "active",
+        WorkflowSandbox.expires_at > now,
+    ),
+    and_(
+        WorkflowSandbox.status == "requested",
+        WorkflowSandbox.requested_at > now - _REQUEST_LIFETIME,
+    ),
+)
+```
+
+`requested` keeps blocking (a create is in flight, and `ck_workflow_sandbox_state` forces `expires_at IS NULL` for it, `sandboxes/models.py:67-69`), bounded by `_REQUEST_LIFETIME` so a never-resolved create intent cannot fence the purge forever.
+
+- [ ] **Step 1: Write the failing tests** in `tests/artifacts/test_workspace_maintenance.py`.
+
+```python
+def test_purge_allows_a_conversation_whose_sandbox_expired(db, workspace):
+    # WorkflowSandbox(status="active", expires_at=now - 1h, requested_at=None)
+    # → plan_workspace_purge + purge_workspace succeed
+
+def test_purge_blocks_a_live_sandbox_pointer(db, workspace):
+    # status="active", expires_at=now + 10m → WorkspaceMaintenanceError code "workspace_in_use"
+
+def test_purge_blocks_a_fresh_create_intent(db, workspace):
+    # status="requested", requested_at=now, expires_at=None → code "workspace_in_use"
+
+def test_purge_allows_a_stale_create_intent(db, workspace):
+    # status="requested", requested_at=now - 2h (older than _REQUEST_LIFETIME) → purge proceeds
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/artifacts/test_workspace_maintenance.py` → FAIL on the first and fourth tests.
+- [ ] **Step 3: Implement the predicate** above. Keep the `Run` check (`status IN ("running","paused")`) exactly as it is. Do not touch `sandboxes/models.py` and do not add a status value.
+- [ ] **Step 4: Run the Postgres door for the same area** — `uv run python scripts/run_selected_tests.py --pg-lane tests/integration/test_workspace_retention_postgres.py tests/integration/test_workflow_sandbox_postgres.py` → PASS. If the Postgres env is not available, record `blocked: postgres gate not run` in this plan and report it.
+- [ ] **Step 5: Commit** — `git commit -m "fix(workspace): purge blocks only live sandbox pointers"`
+
+---
+
+### Task 6: Guard move clobbering, and prune stale temp files (review C6 part 1, Q5)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/store.py:1448-1600` (`move`)
+- Modify: `apps/api/src/openship/workspace/schemas.py` (`WorkspaceMoveArguments`)
+- Modify: `apps/api/src/openship/workspace/tools.py:493-515` (`workspace_move`)
+- Modify: `apps/api/src/openship/workspace/maintenance.py` (add `prune_stale_tmp`)
+- Test: `apps/api/tests/test_workspace_store.py`, `apps/api/tests/test_workspace_tools.py`, `apps/api/tests/artifacts/test_workspace_maintenance.py`
+
+**Interfaces:**
+- Produces: `ConversationWorkspaceStore.move(self, conversation_id: UUID, src_path: str, dst_path: str, *, overwrite: bool = False, expected_sha256: str | None = None) -> dict[str, Any]` (the current signature is `move(conversation_id, src_path, dst_path, *, overwrite=False)`, `store.py:1448-1454`). `expected_sha256` is the digest of the **destination** file being clobbered: `overwrite=True` on an existing destination without it raises `WorkspaceStoreError("invalid_arguments", …)`, with a non-matching value raises `WorkspaceStoreError("edit_conflict", …)` and leaves the destination bytes untouched.
+- Produces: `WorkspaceMoveArguments.expected_sha256: str | None = None` alongside the existing `src_path`, `dst_path`, `overwrite` (`schemas.py:186-189`), passed straight through by `tools.workspace_move`.
+- Produces: `prune_stale_tmp(store: ConversationWorkspaceStore, *, max_age_seconds: int) -> int` in `workspace/maintenance.py` — deletes `.openship-tmp-*` entries under each conversation dir whose `mtime` is older than `max_age_seconds`, under the conversation write lock; returns the count.
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_workspace_store.py`.
+
+```python
+def test_move_overwrite_requires_the_destination_digest(store, tmp_path):
+    # dst exists → move(cid, src_path, dst_path, overwrite=True) raises code "invalid_arguments"
+    # move(cid, src_path, dst_path, overwrite=True, expected_sha256="0" * 64) raises "edit_conflict"
+    # and the dst bytes are unchanged
+
+def test_move_overwrite_with_the_matching_digest_replaces_the_target(store, tmp_path):
+    # expected_sha256 == sha256(dst bytes) → moved is True, src is gone, dst holds src's bytes
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → FAIL.
+- [ ] **Step 3: Implement the CAS check** inside the conversation write lock, before `os.rename`: reuse the existing open-and-hash path (`_open_regular_file` plus the incremental sha256 the quota walk uses) and the existing `edit_conflict` code. Do not add a new error code to `WORKSPACE_ERROR_CODES`.
+- [ ] **Step 4: Write and run the prune test** in `tests/artifacts/test_workspace_maintenance.py`:
+
+```python
+def test_prune_stale_tmp_removes_only_stale_entries(store, tmp_path):
+    # one fresh `.openship-tmp-…` file, one with mtime 2 h old, one real file
+    # prune_stale_tmp(store, max_age_seconds=3600) == 1
+    # the fresh temp file and the real file survive
+```
+
+- [ ] **Step 5: Implement `prune_stale_tmp`** and call it from the existing workspace maintenance entry that `plan_workspace_purge` sits beside, with `max_age_seconds=settings.artifact_staging_retention_seconds` (`config.py:131`, 600 s by default — the same lifetime the artifact store gives unfinished bytes).
+- [ ] **Step 6: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace_store.py tests/test_workspace_tools.py tests/artifacts/test_workspace_maintenance.py` → PASS.
+- [ ] **Step 7: Commit** — `git commit -m "fix(workspace): require the destination digest to clobber on move, prune stale temp entries"`
+
+---
+
+### Task 7: Let a plan step declare the registered file as its deliverable (review C5)
+
+Verified state to start from, so the task is not built on the review's wording: the publication path **already** records the artifact on the operation — `publication.py:1249-1269` sets `operation.output_artifact_ids` from `result_data["artifact_id"]` when `capability_id == "workspace_register_artifact"`. The hole is the declaration layer: every workspace capability is built with `io_traits=CapabilityIOTraits()` (`capabilities/definitions.py:1053-1081`, the `_WORKSPACE_TOOL_SPECS` branch at `:1053`, traits at `:1076`), i.e. `produces_artifact=False`, `max_output_aliases=0`, and the plan prompt renders `produces_artifact=false` (`runs/nodes/planning.py:411`). A plan step whose product is a workspace file therefore declares no `expected_outputs`, and a step with no `expected_outputs` is `is_result_only` (`runs/tasks/contracts.py:137-147`), which verification accepts on the committed operation result alone (`runs/tasks/verification.py:423-431`). That is how workspace work passes with no durable bytes.
+
+**Files:**
+- Modify: `apps/api/src/openship/capabilities/catalog.py:593-600` (the `workspace_register_artifact` manifest: add `outputs`)
+- Modify: `apps/api/src/openship/capabilities/definitions.py:916-1010` (`_WORKSPACE_TOOL_SPECS["workspace_register_artifact"]` description and prompt hints), `:1053-1081` (per-id `io_traits` instead of the shared `CapabilityIOTraits()`)
+- Modify: `apps/api/src/openship/workspace/tools.py:517-560` (`request_key`)
+- Test: `apps/api/tests/test_workspace_register_artifact.py`, `apps/api/tests/test_workspace_task_input_flow.py`, `apps/api/tests/execution/test_definition_registry.py:275-288`
+
+**Interfaces:**
+- Consumes: `OutputPolicy` (`capabilities/contracts.py:56-92`), `CapabilityIOTraits` (`capabilities/contracts.py:512-520`), the analysis-key alias scope `f"{operation_id}:{alias}"` that `reserve_artifact` already validates for `kind="analysis_output"` (`artifacts/service.py:186-201`, stored at `:273`), and the task-wide coverage rule that matches a step's `expected_outputs` against artifact **display names** (`runs/tasks/verification.py:420-447`).
+- Produces for `workspace_register_artifact` only:
+  - manifest `outputs=(OutputPolicy(name="workspace-file", mutability="immutable"),)` — the pattern `catalog.py:648-652` already uses for sandbox output;
+  - `io_traits=CapabilityIOTraits(produces_artifact=True, max_output_aliases=1, media_types=("text/plain", "application/json", "text/csv", "image/png", "image/jpeg"))`;
+  - the tool's idempotency key becomes `f"{operation_id}:{display_name}"` in place of the fixed `f"{operation_id}:ws-tool"` sentinel (`workspace/tools.py:540`), which is the alias scope the artifact service already accepts (alias part trimmed, no `:`, ≤128 chars — `validate_artifact_name` keeps `display_name` inside that);
+  - a description and prompt hint the planner reads: "Declare one output alias naming the file you register, and pass `display_name` equal to that alias. A plan step is verified by the registered artifact, never by the write itself."
+- Every other workspace capability keeps `outputs=()` and `CapabilityIOTraits()`, so `workspace_write_file` alone still cannot declare a deliverable and stays `is_result_only`.
+- The publication hook is not touched: `publication.py:1249-1269` is the existing behavior the new test pins.
+
+- [ ] **Step 1: Write the failing tests.**
+
+```python
+# tests/execution/test_definition_registry.py
+def test_only_register_declares_an_output_alias():
+    assert register.io_traits.produces_artifact and register.io_traits.max_output_aliases == 1
+    assert register.manifest.outputs[0].name == "workspace-file"
+    assert read.io_traits.max_output_aliases == 0 and read.manifest.outputs == ()
+    assert write.io_traits.max_output_aliases == 0
+
+# tests/test_workspace_register_artifact.py
+def test_register_keys_the_artifact_by_the_declared_alias(...):
+    # after the tool run: artifact.request_key == f"{operation_id}:{display_name}"
+    # and json.loads(operation.output_artifact_ids) == [str(artifact_id)]
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_register_artifact.py tests/execution/test_definition_registry.py` → FAIL.
+- [ ] **Step 3: Implement the declaration change** (catalog manifest, per-id `io_traits` in the `_WORKSPACE_TOOL_SPECS` branch, description and prompt hint). `manifest_digest` is derived from the manifest fields, so run the registry tests and update any literal digest assertion in the same commit.
+- [ ] **Step 4: Implement the `request_key` change** at `workspace/tools.py:540`, keeping the `operation_id is None` fallback (`registration.py:358` accepts `None` and generates a uuid4 key).
+- [ ] **Step 5: Write and run the deliverable test** in `tests/test_workspace_task_input_flow.py`.
+
+```python
+def test_a_workspace_step_is_verified_only_by_the_registered_artifact(...):
+    # step A: expected_outputs=("report.csv",), completion_checks=[...]
+    #   register_artifact(path="out/report.csv", display_name="report.csv")
+    #   → verify_task(...).passed is True and every evidence ref is an artifact or operation digest
+    # step B (control): same write, register omitted, expected_outputs=("report.csv",)
+    #   → verify_task(...).passed is False and "report.csv" in result.missing
+```
+
+- [ ] **Step 6: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace_register_artifact.py tests/test_workspace_task_input_flow.py tests/execution/` → PASS. If a recorded planning fixture replays a plan naming the register capability, regenerate it in the same commit and say so in the commit body.
+- [ ] **Step 7: Commit** — `git commit -m "feat(workspace): let a plan step declare the registered file as its deliverable"`
+
+---
+
+### Task 8: Tier mounted Python as a local mutation (review C4)
+
+**Files:**
+- Modify: `apps/api/src/openship/capabilities/catalog.py:703` (`python_execute` `effect`)
+- Modify: `apps/api/src/openship/capabilities/definitions.py:1245` (`risk_tier`) and `:1226-1244` (the description the planner reads)
+- Test: `apps/api/tests/test_task_routing.py`, `apps/api/tests/execution/test_definition_registry.py`, `apps/api/tests/test_sandbox_workspace_mount.py`
+
+**Interfaces:**
+- Consumes: `_RISK_TIER_RANK` and `_requires_mutating_gate` (`runs/tasks/routing.py:16-21`, `:104-108`); the RW bind mount is built in `sandboxes/client.py:117-129` from `RuntimeRequirements.workspace_conversation_id` (`sandboxes/contracts.py:28`).
+- Produces: `python_execute` with manifest `effect="mutating_local"` (`contracts.py:97` has no `mutating_external` effect value) and definition `risk_tier="mutating_local"`. Consequence to state in the commit body: in auto mode the step needs the approved plan (spec A2), in copilot mode it needs the human mutation gate — arbitrary code execution inside the conversation's RW mount is never an ad-hoc read-only call.
+- The description gains: "Declared outputs go to `OPENSHIP_OUTPUT_DIR` and become artifacts. `/workspace` is the conversation's mutable tree; writing it is a local mutation, not an output channel."
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_task_routing.py` and `tests/execution/test_definition_registry.py`.
+
+```python
+def test_python_execute_is_tiered_as_a_local_mutation():
+    assert definition.risk_tier == "mutating_local"
+    assert manifest.effect == "mutating_local"
+
+def test_an_unplanned_python_step_gates_in_auto_mode():
+    # mode="auto", plan_approved=False → route_after_task_progress gates the call
+    # mode="auto", plan_approved=True  → the planned step proceeds
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_task_routing.py tests/execution/test_definition_registry.py` → FAIL.
+- [ ] **Step 3: Implement the tier and description change**; update the manifest digest assertions and any prompt-golden assertion that quotes the description.
+- [ ] **Step 4: Run the sandbox + routing set** — `uv run python scripts/run_selected_tests.py tests/test_task_routing.py tests/test_sandbox_workspace_mount.py tests/test_sandbox_profile_mounts.py tests/execution/test_definition_registry.py` → PASS.
+- [ ] **Step 5: Commit** — `git commit -m "fix(sandbox): tier workspace-bound python as a local mutation"`
+
+---
+
+### Task 9: Fail closed when the workspace host root is unset (review C7)
+
+**Files:**
+- Modify: `apps/api/src/openship/sandboxes/tool.py:197-221` (`workspace_conversation_id_for_invocation`, `sandbox_client_factory`)
+- Modify: `docker-compose.prod.yml:24` (env default) with the bind sources at `:136` and `:182`
+- Modify: `docker-compose.yml:132` and `:221` (env defaults) with the bind sources at `:165` and `:258`
+- Test: `apps/api/tests/test_sandbox_workspace_mount.py`, `apps/api/tests/test_sandbox_profile_mounts.py`
+
+**Interfaces:**
+- Consumes: `settings.workspace_host_root` (`config.py:135`, default `""`), `SandboxUnavailable` (`sandboxes/client.py`), and the host paths the deployment already declares: `docker-compose.prod.yml:23-24` sets the env defaults while the binds at `:136`/`:182` fall back to `./.openship/workspaces`; the dev stack resolves one host path in `scripts/openship-stack:241`; `docs/operations/artifact-storage.md:118-123` documents the host directory.
+- Produces: `sandbox_client_factory() -> OpenSandboxClient` raises `SandboxUnavailable("sandbox workspace host root is not configured")` as its **first** check, before the credential file is read. Rationale to keep in the docstring: a mounted sandbox is a product guarantee, not an optimization — a degraded mount silently changes what `python_execute` can do, so the deployment must fail loudly.
+- `workspace_conversation_id_for_invocation` keeps returning `None` when the root is empty; the gate makes that state unreachable through the factory.
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_sandbox_workspace_mount.py`.
+
+```python
+def test_sandbox_client_factory_refuses_an_empty_host_root(monkeypatch):
+    monkeypatch.setattr(settings, "sandbox_enabled", True)
+    monkeypatch.setattr(settings, "sandbox_endpoint", "http://127.0.0.1:8080")
+    monkeypatch.setattr(settings, "workspace_host_root", "")
+    with pytest.raises(SandboxUnavailable, match="host root"):
+        sandbox_client_factory()
+
+def test_a_workspace_bound_invocation_requires_the_host_root(monkeypatch):
+    # empty root → workspace_conversation_id_for_invocation returns None and
+    # the create path raises SandboxUnavailable rather than creating unmounted
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_sandbox_workspace_mount.py tests/test_sandbox_profile_mounts.py` → FAIL.
+- [ ] **Step 3: Implement the factory gate** in `tool.py:205` as the first check, before the credential file is read.
+- [ ] **Step 4: Make the host path one expression** — `WORKSPACE_HOST_ROOT: ${WORKSPACE_HOST_ROOT:-/var/lib/openship/workspaces}` at `docker-compose.prod.yml:24` and the same expression as the bind source at `:136` and `:182`; the same pair in `docker-compose.yml:132`/`:165` and `:221`/`:258`. Today the env defaults to empty while the binds default to `./.openship/workspaces`: the provider mounts a tree the API cannot name, which is finding E8.
+- [ ] **Step 5: Re-check the deployment preflights stay as they are**: `scripts/openship-stack:389-404` (dev refuses an empty root) and `scripts/init_sandbox.py:130-169` (host path pinned by `realpath`, must equal `WORKSPACE_ROOT/workspaces`, parent = bind source). Run `uv run python scripts/run_selected_tests.py tests/test_sandbox_image_stack.py tests/test_sandbox_profile_mounts.py` → PASS.
+- [ ] **Step 6: Commit** — `git commit -m "fix(sandbox): refuse sandbox use when the workspace host root is unset"`
+
+---
+
+### Task 10: Make sandbox writes visible against quota (review C4 part 2)
+
+**Files:**
+- Modify: `apps/api/src/openship/execution/publication.py:1321-1346` (`validate_workspace_result`, the publication hook every workspace capability runs)
+- Test: `apps/api/tests/test_workspace_task_input_flow.py` (the module that already drives a workspace tool through publication)
+
+**Interfaces:**
+- Consumes: `ConversationWorkspaceStore.conversation_usage(conversation_id) -> tuple[int, int]` (`store.py:521`), `settings.workspace_max_bytes`, `settings.workspace_max_files`.
+- Produces: at the end of `validate_workspace_result`, for every workspace capability, measure `conversation_usage` on the shared store from Task 2 (`workspace.factory.build_workspace_store()`, skipping the measurement when the store fails `verify()` — a missing root is not a quota problem) and log one warning when it exceeds the conversation quota: `workspace quota exceeded after tool <capability_id>: conversation <id> used <bytes>B/<files> of <max_bytes>B/<max_files>`. Enforcement stays where it is (the next worker write raises `quota_exceeded`); this task closes the visibility gap, not the enforcement gap. No new table, no new result field, no new error code.
+
+- [ ] **Step 1: Write the failing test** using `caplog`.
+
+```python
+def test_over_quota_workspace_write_after_a_tool_is_logged(..., caplog):
+    # write past settings.workspace_max_bytes inside the tool run
+    # → one WARNING containing "workspace quota exceeded" naming the conversation
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/execution/ tests/test_workspace_task_input_flow.py` → FAIL (no such log exists).
+- [ ] **Step 3: Implement the measurement** at the end of `validate_workspace_result` using the cached factory store. The hook's signature and return value stay exactly as they are; a failed measurement never changes the published result.
+- [ ] **Step 4: Run** the same command → PASS.
+- [ ] **Step 5: Commit** — `git commit -m "feat(workspace): log quota overruns caused by sandbox writes"`
+
+---
+
+### Task 11: Offload and stream the file routes (review C8)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/routes.py:511-531` (the slice route — the workspace read that runs on the event loop), `:545-556` (the download route's verified open), `apps/api/src/openship/workspace/store.py:649-733` (`read_file`)
+- Test: `apps/api/tests/test_workspace.py`, `apps/api/tests/test_workspace_store.py`
+
+**Interfaces:**
+- Produces: no signature changes. Today `read_file` calls `_read_fd_bounded` (`store.py:422-440`), which buffers the whole file up to `max_file_bytes` (16 MiB default) before a 12 KiB window is sliced out. Make it streaming: feed the sha256 from 64 KiB reads, keep only the lines the requested window needs, cap the buffer at `max_bytes`, and keep `truncated`'s current meaning. Leave `_read_fd_bounded` in place for the paths that need whole-file bytes (the download's verify and `copy_verified_file`).
+- Produces: `store.read_file` runs under `await asyncio.to_thread(...)` in the slice route, and `_open_verified_download` runs off the loop in the download route. The tree route already does this (`routes.py:494`, with the comment explaining the walk) — copy that pattern. `_iter_chunks` in the download response is a sync generator FastAPI drives in its threadpool: leave it alone.
+
+- [ ] **Step 1: Write the failing tests.**
+
+```python
+# tests/test_workspace.py
+def test_slice_route_runs_the_read_off_the_event_loop(client, monkeypatch, headers):
+    seen = []
+    real = ConversationWorkspaceStore.read_file
+
+    def spy(self, *args, **kwargs):
+        seen.append(threading.current_thread().name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(ConversationWorkspaceStore, "read_file", spy)
+    response = client.get(
+        f"/api/conversations/{conversation_id}/workspace/file",
+        params={"path": "notes/a.md"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    # asyncio.to_thread runs on its own executor, named "AsyncioToThread".
+    assert seen and all("AsyncioToThread" in name for name in seen)
+
+# tests/test_workspace_store.py
+def test_read_file_buffers_only_the_requested_window(tmp_path):
+    store = _make_store(tmp_path, max_file_bytes=16 * 1024 * 1024)
+    # write a 12 MB file, read with max_bytes=64 * 1024
+    # → len(result["content"].encode("utf-8")) <= 64 * 1024
+    # → result["sha256"] == hashlib.sha256(full_bytes).hexdigest()
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_workspace_store.py` → FAIL (the slice route reads on the event loop, and `_read_fd_bounded` allocates the whole file).
+- [ ] **Step 3: Implement the streaming read** — loop `os.read(fd, 65536)` feeding `hashlib.sha256`, split decoded lines, stop once the window is full; keep the existing symlink, `S_ISREG`, `st_nlink`, binary sniff and `file_too_large` checks in the same order, and keep `total_lines` exact for the window the caller asked for.
+- [ ] **Step 4: Implement the offload** — `await asyncio.to_thread(...)` for the store calls listed above. Keep the DB session use on the loop (it is synchronous and short).
+- [ ] **Step 5: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_workspace_store.py tests/test_workspace_tools.py` → PASS.
+- [ ] **Step 6: Commit** — `git commit -m "fix(workspace): stream file reads and run them off the event loop"`
+
+---
+
+### Task 12: One result-size trim helper (review S2)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/tools.py:43`, `:129-130` and the five trim loops (`:197-212`, `:240-256`, `:292-307`, `:344-358`, `:450-466`)
+- Test: `apps/api/tests/test_workspace_tools.py`
+
+**Interfaces:**
+- Consumes: `manifest.limits["max_model_result_bytes"]` (16384 today), `canonical_json`.
+- Produces: `_fit_under_limit(build: Callable[[int], BaseModel], limit: int) -> BaseModel` — calls `build(n)` with a shrinking item count, starting from the handler's own count, and returns the first result whose `canonical_json` fits `limit`; when `n` reaches 0 it raises `WorkspaceToolError("workspace_unavailable")`, the same escape the current loops use. Every handler keeps its own `truncated` / `next_cursor` semantics; the helper owns only the shrink loop.
+- Produces: the limit is read from the manifest limits, so a deployment raising `WORKSPACE_MAX_RESULT_BYTES` does not need a code change.
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_workspace_tools.py`.
+
+```python
+def test_list_dir_trim_keeps_the_cursor_and_truncated_flag():
+    # a result over the limit → returns fewer entries, truncated is True,
+    # next_cursor points at the first dropped entry
+
+def test_trim_helper_is_the_only_shrink_loop():
+    # _fit_under_limit(build, limit) returns the first fitting build(n)
+    # and raises WorkspaceToolError("workspace_unavailable") at n == 0
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_tools.py` → the helper test fails (no such function).
+- [ ] **Step 3: Implement the helper** and convert all five handlers to call it.
+- [ ] **Step 4: Run** — same command → PASS, with every pre-existing size-limit test green.
+- [ ] **Step 5: Commit** — `git commit -m "refactor(workspace): one result-size trim helper for all tool handlers"`
+
+---
+
+### Task 13: Search literal patterns in-process (review S3)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/store.py:1113-1215` (`grep` and its literal path), `:1319-1386` (`_run_regex_grep_batches`, the `sys.executable -S -c _REGEX_WORKER_SCRIPT` spawn), `:65-66` (`_REGEX_BATCH_MAX_FILES`, `_REGEX_BATCH_MAX_BYTES`)
+- Test: `apps/api/tests/test_workspace_store.py`
+
+**Interfaces:**
+- Produces: unchanged `ConversationWorkspaceStore.grep(...) -> dict[str, Any]` signature, result keys, `truncated` semantics, `grep_max_files`, `grep_max_bytes` and the `grep_timeout_seconds` deadline.
+- Behavior split to implement (this is the deliberate half-measure — record it as a shortcut): `fixed_string=True` runs in-process with chunked 64 KiB line reads and `str.find`, so the common agent search costs no process spawn and no 4 MiB batch cap. Regex mode keeps the `sys.executable -S -c` subprocess, because that is the only hard cancellation Python offers against a catastrophic-backtracking pattern.
+- `shortcut: literal patterns are in-process, regex patterns keep the subprocess. Upgrade when a per-file deadline plus a compiled-pattern precheck proves safe.`
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_workspace_store.py`.
+
+```python
+def test_fixed_string_grep_runs_without_a_subprocess(tmp_path, monkeypatch):
+    monkeypatch.setattr(subprocess, "Popen", _explode)   # must not be called
+    # tree with 500 files, pattern found in 3 → same result keys, correct order
+
+def test_grep_stops_at_max_matches(tmp_path):
+    # 100 matching files, max_matches=5 → 5 matches, truncated is True
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → FAIL.
+- [ ] **Step 3: Implement the in-process literal path**, keeping the existing candidate selection, the reserved-name filter (Task 3), the binary-file skip, and the deadline check.
+- [ ] **Step 4: Run** — same command → PASS, with the regex-mode tests (fixtures at `tests/test_workspace_store.py` `test_grep_*`) unchanged and green.
+- [ ] **Step 5: Commit** — `git commit -m "perf(workspace): literal grep runs in-process"`
+
+---
+
+### Task 14: Stop the quota walk once the limit is passed (review S4)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/store.py:448-470` (`_walk_usage`, the reserved-name filter at `:458`) and its call sites: `conversation_usage:534`, `write_file:769`, `edit_file:890`, `copy_verified_file:1714`
+- Test: `apps/api/tests/test_workspace_store.py`
+
+**Interfaces:**
+- Produces: `_walk_usage(self, dir_fd: int, *, stop_after_bytes: int | None = None) -> tuple[int, int]` — stops as soon as `used_bytes > max_bytes` or `used_files > max_files`; the exact over-limit total is not needed by callers, which only branch on "over" vs "under".
+- The writer path (under the conversation write lock from Task 3) passes `stop_after_bytes=self.max_bytes` plus the incoming size. `conversation_usage` (the UI summary) keeps the full walk.
+
+- [ ] **Step 1: Write the failing test** in `tests/test_workspace_store.py`.
+
+```python
+def test_quota_check_stops_after_the_first_file_over_the_limit(tmp_path, monkeypatch):
+    store = _make_store(tmp_path, max_bytes=10_000)
+    seen = []
+    monkeypatch.setattr(os, "stat", _counting_stat(seen))   # count visited entries
+    # a tree of 3 files of 6000 B → write_file raises code "quota_exceeded"
+    # and len(seen) < 3
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → FAIL.
+- [ ] **Step 3: Implement the early exit**; keep the exact totals for the under-limit path so `quota_exceeded` messages stay as they read today.
+- [ ] **Step 4: Run** — same command → PASS.
+- [ ] **Step 5: Commit** — `git commit -m "perf(workspace): stop the quota walk once the limit is passed"`
+
+---
+
+### Task 15: Make upload sync idempotent by digest (review S5)
+
+**Files:**
+- Modify: `apps/api/src/openship/messaging/workspace_sync_consumer.py:96-116` (`_sync_event_exists`), `:176-208` (the copy, the `already_exists` fallback, and the `already_synced` ack)
+- Test: `apps/api/tests/test_workspace_sync_consumer.py`
+
+**Interfaces:**
+- Consumes: the artifact's recorded `sha256`, `ConversationWorkspaceStore.copy_verified_file`, the conversation write lock (Task 3).
+- Today: `copy_verified_file(..., overwrite=False)` raises `already_exists`, the consumer retries under a `fallback_path` with the artifact id in the name (`workspace_sync_consumer.py:178-205`), and acks `already_synced` only if `_sync_event_exists` finds a prior `workspace.file_synced` payload (`:96-116`, `:208`). A restart that loses the consumer's local state re-downloads; a repeated event duplicates the file under the fallback name.
+- Produces: `_target_already_synced(store: ConversationWorkspaceStore, conversation_id: UUID, rel_path: str, sha256: str) -> bool` — stats the target under the conversation write lock, streams its sha256 in 64 KiB chunks, compares. It replaces `_sync_event_exists` at `:208`, and the fallback path at `:193-205` is taken only when the primary target exists with **different** bytes. The `Event.payload` scan and the `Event` import go away with it.
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_workspace_sync_consumer.py`.
+
+```python
+def test_sync_skips_when_the_target_matches_the_digest(store, ...):
+    # uploads/report.csv already holds the bytes → the consumer copies nothing
+
+def test_sync_recopies_a_corrupt_or_missing_target(store, ...):
+    # target missing, or its sha256 differs → the consumer re-copies from the artifact
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_sync_consumer.py` → FAIL.
+- [ ] **Step 3: Implement the check** and delete the event scan.
+- [ ] **Step 4: Run** — same command → PASS.
+- [ ] **Step 5: Commit** — `git commit -m "fix(workspace): make upload sync idempotent by target digest"`
+
+---
+
+### Task 16: Make the workspace GET read-only and create the row with the conversation (review E4, E5)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/service.py:28-111` (split the read path from the write path; the two `with_for_update()` calls are at `:39` and `:49`)
+- Modify: `apps/api/src/openship/workspace/routes.py:153-183` (the summary GET, `ensure_workspace` at `:164`) and the file GET at `:321` (`ensure_workspace` at `:359`)
+- Modify: `apps/api/src/openship/chat/routes.py:50-100` (`create_conversation`)
+- Modify: `apps/api/src/openship/workspace/maintenance.py` (add `ensure_workspace_rows`)
+- Test: `apps/api/tests/test_workspace.py`, `apps/api/tests/test_conversation_workspace.py`, `apps/api/tests/artifacts/test_workspace_maintenance.py`
+
+**Interfaces:**
+- Produces: `read_workspace(db: Session, user_id: UUID, conversation_id: UUID, store: ConversationWorkspaceStore) -> dict[str, Any]` — plain `SELECT`, no `with_for_update`, creates nothing, raises `WorkspaceServiceError("workspace_unavailable")` when the row is absent or `status == "deleted"`.
+- Produces: `ensure_workspace(db, user_id, conversation_id, store) -> ConversationWorkspace` — unchanged signature, and now called from exactly one place: `create_conversation`'s transaction.
+- Produces: `ensure_workspace_rows(db: Session, store: ConversationWorkspaceStore) -> int` — backfills a row for every existing conversation that has none; run it as part of the existing workspace maintenance entry.
+- Both GET routes drop their `db.commit()`.
+
+- [ ] **Step 1: Write the failing tests.**
+
+```python
+# tests/test_workspace.py
+def test_get_workspace_does_not_create_a_row_or_commit(monkeypatch):
+    # no ConversationWorkspace row → HTTP 503, and ensure_workspace is never called
+
+# tests/test_conversation_workspace.py
+def test_create_conversation_creates_the_workspace_row(db):
+    # POST /conversations → the row exists before any tool call
+
+# tests/artifacts/test_workspace_maintenance.py
+def test_ensure_workspace_rows_backfills_every_conversation(db, store):
+    # 3 conversations, 0 rows → ensure_workspace_rows == 3 and a second call == 0
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_conversation_workspace.py` → FAIL.
+- [ ] **Step 3: Implement `read_workspace`** and point both GET routes at it; remove the `db.commit()` calls from them.
+- [ ] **Step 4: Implement the eager creation** in `create_conversation` (same transaction as the conversation insert) and `ensure_workspace_rows` in maintenance.
+- [ ] **Step 5: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_conversation_workspace.py tests/test_workspace_tools.py tests/artifacts/test_workspace_maintenance.py` → PASS.
+- [ ] **Step 6: Commit** — `git commit -m "fix(workspace): make the workspace GET read-only and create the row with the conversation"`
+
+---
+
+### Task 17: Surface filesystem usage, hidden entries, and a stable artifact↔file link (review E2, E6, E7)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/store.py:540` (`list_dir`) and the summary payload in `workspace/service.py`
+- Modify: `apps/api/src/openship/workspace/schemas.py` (`WorkspaceListDirResult`, the summary response)
+- Modify: `apps/web/src/components/chat/ConversationFiles.vue`, `apps/web/src/views/ChatView.vue` (the two surfaces and their refresh triggers)
+- Test: `apps/api/tests/test_workspace.py`, `apps/web/tests/ConversationFiles.test.ts`, `apps/web/tests/ConversationFilesStore.test.ts`
+
+**Interfaces:**
+- Produces: `WorkspaceListDirResult.hidden_entries: int` — the count of entries the reserved filters skipped (symlinks, `.openship-tmp-*`, `.workspace-lock`).
+- Produces: the workspace summary carries `fs_bytes: int` and `fs_files: int` from `store.conversation_usage` (`store.py:521`), next to the existing quota counters.
+- Produces: the Files panel keys rows by **artifact id** and shows the workspace path as an attribute, so a rename no longer splits one file into two rows. `ChatView` refreshes the panel when a run reaches a terminal state (the event it already subscribes to) instead of guessing a `setTimeout` window.
+
+- [ ] **Step 1: Write the failing tests.**
+
+```python
+# tests/test_workspace.py
+def test_list_dir_reports_hidden_entries(store):
+    # a symlink + a .openship-tmp-… + the lock file → hidden_entries == 3
+def test_workspace_summary_reports_fs_usage(db, store):
+    # fs_bytes/fs_files equal store.conversation_usage(cid)
+```
+
+```ts
+// apps/web/tests/ConversationFiles.test.ts
+it("keeps one row for a renamed artifact", ...)   // same artifact id, changed path
+it("shows filesystem usage from the summary", ...)
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace.py`, then `cd apps/web && npm run test -- ConversationFiles` → FAIL.
+- [ ] **Step 3: Implement the counters** in `store.list_dir` (count what the filters skip), `WorkspaceListDirResult`, the summary payload, and the panel.
+- [ ] **Step 4: Implement the id-keyed panel and the terminal-run refresh**, removing the timed heuristic; keep the manual refresh button.
+- [ ] **Step 5: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_conversation_workspace.py`; `cd apps/web && npm run test && npm run build` → PASS.
+- [ ] **Step 6: Commit** — `git commit -m "fix(workspace): surface filesystem usage and link files by artifact id"`
+
+---
+
+### Task 18: Collapse the ten workspace capabilities to five (review S1)
+
+**Files:**
+- Modify: `apps/api/src/openship/capabilities/catalog.py:520-600` (the ten workspace manifests, ids at `:527-594`), `apps/api/src/openship/capabilities/definitions.py:916-1010` (`_WORKSPACE_TOOL_SPECS`: argument and result models, handler, tier, description, hints) and `:1053-1081` (the branch that builds every workspace entry, `io_traits=CapabilityIOTraits()` at `:1076`)
+- Modify: `apps/api/src/openship/workspace/schemas.py`, `apps/api/src/openship/workspace/tools.py` (one handler per merged capability, dispatching on the operation enum)
+- Modify: `apps/web/src/views/ChatView.vue:116` and `:203` (the `workspace_` capability filters and the register signature check), the capability toggle list in the same view, `docs/capability-catalog.md`
+- Test: `apps/api/tests/execution/test_definition_registry.py`, `apps/api/tests/test_task_routing.py`, `apps/api/tests/test_workspace_tools.py`, `apps/api/tests/test_v6_native_plan_prompt.py`
+
+**Interfaces:**
+- Produces five capabilities in place of ten: `workspace_read` (operations `list_dir`, `read_file`, `glob`, `grep` — one `operation` enum field, the existing per-operation result models kept as a union), `workspace_fs` (operations `mkdir`, `move`, `delete`), plus unchanged `workspace_write_file`, `workspace_edit_file` and `workspace_register_artifact` (Task 7). Ten minus the three read operations folded into `workspace_read`, minus the two filesystem operations folded into `workspace_fs`.
+- Every merged manifest fills `operations=(...)` (the field exists at `capabilities/contracts.py:102`), keeps `limits` per operation as the union of the merged operations' limits, and keeps the risk tier of the most permissive operation it contains (`workspace_fs` becomes `mutating_local`).
+- Per spec A3 there is no compatibility shim: the ten ids are removed from `settings.tool_enabled_ids` defaults, the web toggles, the catalog doc and the plan-prompt fixtures in the same commit.
+- `workspace_read` stays `read_only_local`; `workspace_write_file`/`workspace_edit_file` keep their tier so the approval surface for writes does not move.
+
+- [ ] **Step 1: Write the failing registry tests** in `tests/execution/test_definition_registry.py`.
+
+```python
+def test_workspace_capabilities_are_five():
+    ids = {d.capability_id for d in workspace_definitions}
+    assert ids == {
+        "workspace_read", "workspace_fs",
+        "workspace_write_file", "workspace_edit_file", "workspace_register_artifact",
+    }
+
+def test_read_manifest_lists_its_operations():
+    assert set(read.manifest.operations) == {"list_dir", "read_file", "glob", "grep"}
+    assert fs.manifest.operations and fs.risk_tier == "mutating_local"
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/execution/test_definition_registry.py tests/test_task_routing.py` → FAIL.
+- [ ] **Step 3: Implement the merge** in catalog + definitions, then the handler dispatch in `workspace/tools.py` (one entry point per capability, `operation` selects the store call, existing per-operation result models stay as they are).
+- [ ] **Step 4: Migrate the callers** — web toggles, `docs/capability-catalog.md`, `settings.tool_enabled_ids` default, plan-prompt fixtures. Regenerate the digest assertions.
+- [ ] **Step 5: Run** — `uv run python scripts/run_selected_tests.py tests/execution/ tests/test_task_routing.py tests/test_workspace_tools.py tests/test_v6_native_plan_prompt.py` → PASS.
+- [ ] **Step 6: Commit** — `git commit -m "refactor(workspace): merge the read and filesystem tool families into two capabilities"`
+
+---
+
+### Task 19: Drop the dead `relative_root` layout (review E1)
+
+**Files:**
+- Modify: `apps/api/src/openship/workspace/models.py:56` (the `relative_root` column), `apps/api/src/openship/workspace/service.py:45`, `:62`, `:72`, `:99` (every read of the attribute)
+- Add: `apps/api/alembic/versions/050_drop_workspace_relative_root.py` (the chain head today is `apps/api/alembic/versions/049_single_run_per_conversation.py`; follow the naming and `revision`/`down_revision` style of `048_v6_native_runtime_generation.py`)
+- Test: `apps/api/tests/integration/test_workspace_migration_postgres.py` (it replays the chain), plus a model-level assertion in `apps/api/tests/test_workspace.py`
+
+**Interfaces:**
+- Produces: `ConversationWorkspace.relative_root` removed; the tree identity stays `(Conversation.id → <WORKSPACE_ROOT>/<conversation-id>)`, which every door already resolves through `store.conversation_dir` (`store.py:504`).
+- The branch that rebuilds a conversation whose stored root no longer matches (`service.py:72`, the `workspace.relative_root != relative_root` test) goes away with it; that is the whole reason the attribute is read.
+
+- [ ] **Step 1: Write the failing test**: in `tests/test_workspace.py` assert `"relative_root" not in ConversationWorkspace.__table__.columns`, and extend `tests/integration/test_workspace_migration_postgres.py` so the chain replay ends at the new revision with the column gone.
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace.py` → FAIL.
+- [ ] **Step 3: Write the migration** (drop the column, `down_revision` = current head, reversible `upgrade`/`downgrade`) and remove the column, the root-mismatch branch, and every read of the attribute listed above (`grep -rn relative_root apps/api/src apps/api/tests apps/web/src` and update each hit; tests asserting it are updated in the same commit).
+- [ ] **Step 4: Run the Postgres door** — `uv run python scripts/run_selected_tests.py --pg-lane tests/integration/test_workspace_migration_postgres.py tests/integration/test_workspace_retention_postgres.py` → PASS (needs the Postgres env; record the skip reason if unavailable).
+- [ ] **Step 5: Commit** — `git commit -m "refactor(workspace): drop the unused relative_root layout"`
+
+---
+
+### Task 20: Remove the synced workspace copy when its artifact is deleted (review E3)
+
+**Files:**
+- Modify: `apps/api/src/openship/artifacts/service.py` (the delete path) and `apps/api/src/openship/workspace/service.py` (add the unlink helper)
+- Test: `apps/api/tests/test_workspace_sync_consumer.py` or the artifact delete test module that covers `artifacts/service.py`
+
+**Interfaces:**
+- Produces: `remove_synced_copy(store: ConversationWorkspaceStore, artifact: Artifact) -> bool` in `workspace/service.py` — deletes `uploads/<sanitized display_name>` for the artifact's conversation **only** when the file's recorded sha256 equals the artifact's, under the conversation write lock; returns whether a file was removed.
+- The artifact delete path calls it best-effort after the row is deleted: a missing, mismatched or unreadable target leaves the file alone and never fails the delete.
+
+- [ ] **Step 1: Write the failing tests.**
+
+```python
+def test_deleting_an_artifact_removes_its_synced_copy(store, ...):
+    # uploads/report.csv with the artifact's sha256 → delete removes it
+
+def test_deleting_an_artifact_leaves_a_diverged_copy(store, ...):
+    # uploads/report.csv with different bytes → the file stays, delete succeeds
+```
+
+- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_sync_consumer.py tests/test_artifacts_service.py` → FAIL (adjust to the module that covers artifact delete).
+- [ ] **Step 3: Implement the helper and the call**, keeping the artifact delete's existing validation and event publishing untouched.
+- [ ] **Step 4: Run** — same command → PASS.
+- [ ] **Step 5: Commit** — `git commit -m "fix(artifacts): remove the synced workspace copy with its artifact"`
+
+---
+
+## Coverage Map
+
+Every finding in the review, and the task that removes it.
+
+| Finding | Task | Finding | Task |
+| --- | --- | --- | --- |
+| C1 store-per-call | 2, 3 | S1 ten capabilities → five | 18 |
+| C2 purge blocked by stale pointer | 5 | S2 five trim loops | 12 |
+| C3 tombstone not enforced | 4 | S3 grep subprocess | 13 |
+| C4 tier, quota blindness | 8, 10 | S4 full-tree quota walk | 14 |
+| C5 FS work unverified | 7 | S5 restart-fragile idempotency | 15 |
+| C6 non-atomic edit/move | 3, 6 | S6 unbounded lock map | 3 |
+| C7 mount contract | 9 | E1 `relative_root` debt | 19 |
+| C8 blocking routes | 11 | E2 dual-surface correlation | 17 |
+| E3 upload sync lifecycle | 20 | E6 stale refresh | 17 |
+| E4 side-effecting GETs | 16 | E7 hidden entries | 17 |
+| E5 lazy row | 16 | Q1–Q5 | 1 |
+
+## Acceptance gate
+
+- [ ] `cd apps/api && git add -A && uv run python scripts/run_selected_tests.py --full-lane` → PASS (pre-push).
+- [ ] `uv run python scripts/run_selected_tests.py --pg-lane` → PASS with `OPENSHIP_TEST_PLANNING_V2_POSTGRES=1` and `TEST_POSTGRES_URL` set.
+- [ ] `cd apps/web && npm run test && npm run typecheck && npm run build` → PASS (`package.json:7,9,13`).
+- [ ] Live check (the review never ran one): create a sandbox with `scripts/init_sandbox.py`, run `python_execute` writing `/workspace/probe.txt`, then read that file through the API explorer and record in this plan whether gVisor's gofer makes the write visible. If it is not visible, Task 1 step 1's "cooperating writer" claim must be corrected in the spec before release.
+- [ ] `scripts/openship-stack` preflight still refuses an empty `WORKSPACE_HOST_ROOT` (`scripts/openship-stack:389-404`).
+- [ ] Add a `resolved:` line to `docs/reviews/2026-12-11-workspace_filesystem_architecture_review.md` listing each finding with its fix commit.
+
+## Deliberately not in this plan
+
+- **No new concurrency framework.** `flock` plus the existing store locks is the whole mechanism; no Celery, no broker-based queue, no DB row locks for filesystem races.
+- **No sweeper process.** Expired `WorkflowSandbox` pointers are made inert by the purge gate (Task 5); `prune_stale_tmp` (Task 6) reuses the existing maintenance entry.
+- **No new status values, no new tables.**
+- **S3's regex path stays subprocess-backed** until a per-file deadline plus a pattern precheck is proven; see the shortcut note in Task 13.
