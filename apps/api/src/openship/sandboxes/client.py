@@ -130,7 +130,10 @@ class OpenSandboxClient:
         try:
             response = await self._http.post(
                 f"{self.base_url}/v1/sandboxes", json=body, headers=self._headers,
-                follow_redirects=False, timeout=30,
+                # A cold create (execd-cache build plus container start) measured ~37 s
+                # on the dev gateway; a 30 s window turned healthy creates into
+                # ``provider_unavailable`` and the model stopped calling the sandbox.
+                follow_redirects=False, timeout=60,
             )
             response.raise_for_status()
             data = response.json()

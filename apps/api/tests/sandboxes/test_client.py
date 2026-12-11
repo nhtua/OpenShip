@@ -95,6 +95,31 @@ async def test_create_requests_provider_owned_thirty_minute_sandbox():
 
 
 @pytest.mark.asyncio
+async def test_create_waits_sixty_seconds_for_a_cold_provider_response():
+    """A cold create (execd-cache build plus container start) measured ~37 s.
+
+    The request window must stay above that, or a healthy create is reported
+    as ``provider_unavailable`` and the model stops calling the sandbox.
+    """
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(202, json={
+            "id": "sbx-1", "status": {"state": "Running"},
+            "expiresAt": future_expiry(),
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenSandboxClient("http://sandbox.test", "test-key", http=http)
+        await client.create(requirements())
+
+    assert calls[0].extensions["timeout"] == {
+        "connect": 60, "read": 60, "write": 60, "pool": 60,
+    }
+
+
+@pytest.mark.asyncio
 async def test_create_lost_response_is_interrupted_without_retry():
     calls = []
 
