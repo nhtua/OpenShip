@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -26,6 +27,7 @@ from src.openship.chat.models import Conversation
 from src.openship.config import settings
 from src.openship.execution.gateway import ToolGateway
 from src.openship.execution.models import ToolOperation
+from src.openship.execution.publication import validate_workspace_result
 from src.openship.providers.errors import SAFE_MESSAGES, ProviderError
 from src.openship.runs.models import RunJob
 from src.openship.runs.sessions.models import ConversationSession
@@ -44,6 +46,7 @@ from src.openship.runs.tasks.models import (
     TaskRecord,
     TaskRunBinding,
 )
+from src.openship.workspace.factory import build_workspace_store
 
 
 class _PendingBase(DeclarativeBase):
@@ -903,5 +906,93 @@ def test_python_execute_admits_input_ids_directly_without_prior_workspace_read(
                 .count()
                 == 0
             )
+    finally:
+        lane.db.close()
+
+
+def _seed_workspace_bytes_outside_the_quota_door(
+    tmp_path, monkeypatch, lane, *, max_bytes, content_size
+):
+    """Put raw bytes into the conversation workspace and return their content.
+
+    The write lands on disk without passing the store's quota door, exactly
+    what a sandbox does to its bind-mounted /workspace (review C4), and the
+    only way usage can cross the quota without a worker write refusing.
+    """
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir()
+    monkeypatch.setattr(settings, "workspace_root", workspace_root)
+    # The unbound tree (the documented ARTIFACT_ROOT-override layout) keeps
+    # this test independent of any host storage identity.
+    monkeypatch.setattr(settings, "artifact_root", None)
+    monkeypatch.setattr(settings, "artifact_storage_id", None)
+    monkeypatch.setattr(settings, "workspace_max_bytes", max_bytes)
+    store = build_workspace_store()
+    conv_dir = store.ensure_conversation_dir(lane.conversation.id)
+    content = b"x" * content_size
+    (conv_dir / "sandbox-output.bin").write_bytes(content)
+    return content
+
+
+def _publish_workspace_write_result(lane, content):
+    operation = SimpleNamespace(
+        capability_id="workspace_write_file",
+        conversation_id=lane.conversation.id,
+        project_id=lane.project.id,
+    )
+    return validate_workspace_result(
+        lane.db,
+        operation,
+        {
+            "path": "sandbox-output.bin",
+            "bytes_written": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "created": True,
+        },
+    )
+
+
+def test_over_quota_workspace_write_after_a_tool_is_logged(
+    tmp_path, monkeypatch, caplog
+):
+    lane = Lane(tmp_path)
+    try:
+        content = _seed_workspace_bytes_outside_the_quota_door(
+            tmp_path, monkeypatch, lane, max_bytes=256, content_size=300
+        )
+        with caplog.at_level(logging.WARNING):
+            validated = _publish_workspace_write_result(lane, content)
+        assert validated["path"] == "sandbox-output.bin"
+        over_quota = [
+            record
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+            and "workspace quota exceeded" in record.getMessage()
+        ]
+        assert len(over_quota) == 1
+        message = over_quota[0].getMessage()
+        assert "after tool workspace_write_file" in message
+        assert f"conversation {lane.conversation.id}" in message
+        assert "used 300B/1 of 256B/" in message
+    finally:
+        lane.db.close()
+
+
+def test_workspace_write_within_quota_stays_silent_at_publication(
+    tmp_path, monkeypatch, caplog
+):
+    lane = Lane(tmp_path)
+    try:
+        content = _seed_workspace_bytes_outside_the_quota_door(
+            tmp_path, monkeypatch, lane, max_bytes=4096, content_size=100
+        )
+        with caplog.at_level(logging.WARNING):
+            validated = _publish_workspace_write_result(lane, content)
+        assert validated["path"] == "sandbox-output.bin"
+        assert not [
+            record
+            for record in caplog.records
+            if "workspace quota exceeded" in record.getMessage()
+        ]
     finally:
         lane.db.close()

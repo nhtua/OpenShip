@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from datetime import UTC, datetime
 
@@ -39,9 +40,12 @@ from src.openship.tools.search.contracts import (
     SearchToolResult,
 )
 from src.openship.tools.search.naming import search_artifact_filename
+from src.openship.workspace.factory import build_workspace_store
 
 from .admission import release_execution_slot, require_live_claim
 from .models import ExecutionSlot, ToolAttempt, ToolOperation
+
+logger = logging.getLogger(__name__)
 
 _ERROR_MESSAGES = {
     "missing_credentials": "The selected search tool is missing its operator credential.",
@@ -1318,6 +1322,38 @@ _WORKSPACE_TOOL_IDS = frozenset(
 )
 
 
+def _log_workspace_quota_overrun(operation: ToolOperation) -> None:
+    """Make workspace bytes that crossed the conversation quota visible.
+
+    Sandbox writes land on the bind-mounted conversation directory without
+    passing the store's quota door (review C4), so publication measures the
+    real usage once per workspace tool result. Enforcement stays with the
+    store: the next worker write raises ``quota_exceeded``. A failed
+    measurement never changes the published result.
+    """
+    try:
+        store = build_workspace_store()
+        store.verify()  # a missing root is not a quota problem
+        used_bytes, used_files = store.conversation_usage(operation.conversation_id)
+    except Exception:
+        logger.debug("workspace quota measurement failed", exc_info=True)
+        return
+    if (
+        used_bytes > settings.workspace_max_bytes
+        or used_files > settings.workspace_max_files
+    ):
+        logger.warning(
+            "workspace quota exceeded after tool %s: conversation %s "
+            "used %dB/%d of %dB/%d",
+            operation.capability_id,
+            operation.conversation_id,
+            used_bytes,
+            used_files,
+            settings.workspace_max_bytes,
+            settings.workspace_max_files,
+        )
+
+
 def validate_workspace_result(db: Session, operation: ToolOperation, result):
     """Validate workspace tool output schema, size limit, and active conversation."""
     if operation.capability_id not in _WORKSPACE_TOOL_IDS:
@@ -1343,6 +1379,7 @@ def validate_workspace_result(db: Session, operation: ToolOperation, result):
     )
     if conversation is None:
         raise ToolPublicationError("invalid_tool_output")
+    _log_workspace_quota_overrun(operation)
     return data
 
 
