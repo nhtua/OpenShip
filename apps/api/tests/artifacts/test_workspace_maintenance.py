@@ -902,6 +902,45 @@ def test_purge_workspace_ignores_missing_workspace_root_and_accepts_explicit_sto
         assert not conv_dir.exists()
 
 
+def test_ensure_workspace_rows_backfills_every_conversation(tmp_path):
+    """Maintenance binds the rows the read-only GET no longer creates (review E5).
+
+    Conversations created before the eager-creation door have no workspace row,
+    and only the creation door adds one, so the sweep is what makes the workspace
+    readable for them. A purge tombstone is never resurrected.
+    """
+    from src.openship.workspace.maintenance import ensure_workspace_rows
+
+    with _isolated_session() as db:
+        store = LocalArtifactStore(tmp_path / "backfill-store", uuid.uuid4())
+        store.initialize()
+        unbound = [_conversation(db) for _ in range(3)]
+        user, _project, purged = _conversation(db)
+        ensure_workspace(db, user.id, purged.id, store)
+        db.commit()
+        row = db.query(ConversationWorkspace).filter_by(conversation_id=purged.id).one()
+        row.status = "deleted"
+        db.commit()
+        assert db.query(ConversationWorkspace).count() == 1
+
+        assert ensure_workspace_rows(db, store) == 3
+        rows = db.query(ConversationWorkspace).all()
+        assert {row.conversation_id for row in rows} == {
+            conversation.id for _user, _project, conversation in unbound
+        } | {purged.id}
+        for row in rows:
+            if row.conversation_id == purged.id:
+                assert row.status == "deleted"
+            else:
+                assert row.status == "available"
+                assert row.storage_id == store.storage_id
+                assert row.relative_root == (
+                    f"projects/{row.project_id}/conversations/{row.conversation_id}"
+                )
+        assert ensure_workspace_rows(db, store) == 0
+        assert db.query(ConversationWorkspace).count() == 4
+
+
 def test_prune_stale_tmp_removes_only_stale_entries(tmp_path):
     from src.openship.workspace.maintenance import prune_stale_tmp
 

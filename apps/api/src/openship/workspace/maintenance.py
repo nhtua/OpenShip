@@ -36,6 +36,7 @@ from src.openship.sandboxes.source_versions import SourceVersion
 from .factory import configured_workspace_identity
 from .models import ConversationWorkspace
 from .posix import _TMP_PREFIX, PosixStorageError, open_dir_rel
+from .service import WorkspaceServiceError, ensure_workspace
 from .store import ConversationWorkspaceStore, WorkspaceStoreError
 
 logger = logging.getLogger(__name__)
@@ -243,6 +244,47 @@ def prune_stale_tmp(
         except WorkspaceStoreError:
             logger.warning("workspace_prune_tmp_skipped conversation=%s", name)
     return pruned
+
+
+def ensure_workspace_rows(db: Session, store: LocalArtifactStore) -> int:
+    """Backfill a workspace row for every conversation that has none.
+
+    The workspace GET used to create the missing row on the first read; it is a
+    pure read now (review E4), so conversations created before `create_conversation`
+    started binding the row (review E5) need one explicit binding. Rows are
+    committed one conversation at a time, so a broken volume or one bad
+    conversation cannot stop the sweep. A `deleted` purge tombstone already has a
+    row, so the sweep never touches it.
+    """
+    unbound = (
+        db.query(Conversation)
+        .filter(
+            ~select(ConversationWorkspace.id)
+            .where(ConversationWorkspace.conversation_id == Conversation.id)
+            .correlate(Conversation)
+            .exists()
+        )
+        .order_by(Conversation.id)
+        .all()
+    )
+    created = 0
+    for conversation in unbound:
+        try:
+            ensure_workspace(db, conversation.user_id, conversation.id, store)
+        except (
+            ArtifactStorageError,
+            SQLAlchemyError,
+            WorkspaceServiceError,
+            WorkspaceStoreError,
+        ):
+            logger.warning(
+                "workspace_backfill_skipped conversation=%s", conversation.id
+            )
+            db.rollback()
+            continue
+        db.commit()
+        created += 1
+    return created
 
 
 def plan_workspace_purge(db: Session, workspace_id: uuid.UUID | str) -> PurgePlan:
@@ -672,6 +714,12 @@ def verify_restored_artifacts(
     )
     if not workspace_root_available:
         storage_available = False
+
+    # The workspace GET is read-only, so this maintenance entry is the sweep
+    # that gives every existing conversation its workspace row. Running it
+    # before the reconciliation below means the rows it creates are reported
+    # as verified in this same pass.
+    ensure_workspace_rows(db, store)
 
     workspace_rows = (
         db.query(ConversationWorkspace)

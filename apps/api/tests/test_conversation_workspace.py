@@ -102,6 +102,47 @@ def test_workspace_is_lazy_stable_and_does_not_rewrite_existing_artifacts(tmp_pa
         assert retained.status == "ready"
 
 
+def test_create_conversation_creates_the_workspace_row(monkeypatch, tmp_path):
+    """`POST /conversations` binds the workspace row in its own transaction (review E5).
+
+    The row used to appear on the first workspace GET. The GET is read-only now,
+    so the creation door is the conversation insert itself.
+    """
+    import asyncio
+
+    from src.openship.chat.routes import ConversationCreateRequest, create_conversation
+
+    with TestSessionLocal() as db:
+        user, project, _seeded = _conversation(db)
+        db.commit()
+        storage_id = uuid.uuid4()
+        root = tmp_path / "create-conversation-store"
+        LocalArtifactStore(root, storage_id).initialize()
+        monkeypatch.setattr(settings, "artifact_root", root)
+        monkeypatch.setattr(settings, "artifact_storage_id", storage_id)
+
+        commits: list = []
+        real_commit = db.commit
+        monkeypatch.setattr(db, "commit", lambda *a, **k: (commits.append(a), real_commit()))
+
+        created = asyncio.run(
+            create_conversation(ConversationCreateRequest(title="Bound at creation"), db, user)
+        )
+
+        assert len(commits) == 1, "the conversation and its workspace commit together"
+        workspace = (
+            db.query(ConversationWorkspace)
+            .filter_by(conversation_id=uuid.UUID(created.id))
+            .one()
+        )
+        assert workspace.status == "available"
+        assert workspace.storage_id == storage_id
+        assert workspace.project_id == project.id
+        assert workspace.relative_root == (
+            f"projects/{project.id}/conversations/{created.id}"
+        )
+
+
 def test_missing_storage_is_reported_without_creating_a_replacement(tmp_path):
     with TestSessionLocal() as db:
         user, _project, conversation = _conversation(db)
@@ -164,6 +205,10 @@ async def test_conversation_workspace_route_returns_safe_association_and_file_pa
             )
         db.commit()
 
+        # The row is created by the conversation door, not by the GET.
+        ensure_workspace(db, user.id, conversation.id, LocalArtifactStore(root, storage_id))
+        db.commit()
+
         response = await get_conversation_workspace(
             str(conversation.id), limit=1, cursor=None, db=db, user=user
         )
@@ -200,6 +245,8 @@ async def test_archived_conversation_workspace_remains_readable(monkeypatch, tmp
         store_root = tmp_path / "archived-workspace"
         LocalArtifactStore(store_root, storage_id).initialize()
         monkeypatch.setattr("src.openship.workspace.routes.configured_store", lambda: LocalArtifactStore(store_root, storage_id))
+        ensure_workspace(db, user.id, conversation.id, LocalArtifactStore(store_root, storage_id))
+        db.commit()
 
         response = await get_conversation_workspace(
             str(conversation.id), limit=20, cursor=None, db=db, user=user

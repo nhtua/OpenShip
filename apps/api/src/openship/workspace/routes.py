@@ -30,7 +30,7 @@ from .registration import (
     register_workspace_file_as_artifact,
 )
 from .schemas import WorkspaceRegisterArtifactRequest
-from .service import WorkspaceServiceError, ensure_workspace
+from .service import WorkspaceServiceError, read_workspace
 from .store import ConversationWorkspaceStore, WorkspaceStoreError, _parse_rel_path
 
 router = APIRouter(prefix="/api", tags=["workspace"])
@@ -161,13 +161,12 @@ async def get_conversation_workspace(
     """Return the stable association, safe quota summary and one file page."""
     conversation = _require_owned_conversation(db, user.id, conversation_id)
     try:
-        workspace = ensure_workspace(
+        workspace = read_workspace(
             db,
             user.id,
             conversation.id,
             configured_store(),
         )
-        db.commit()
     except WorkspaceServiceError as exc:
         db.rollback()
         raise HTTPException(
@@ -204,7 +203,7 @@ async def get_conversation_workspace(
     more = len(rows) > limit
     rows = rows[:limit]
     return {
-        "workspace": workspace.model_dump(mode="json"),
+        "workspace": workspace,
         "files": {
             "items": [
                 ArtifactSummary(
@@ -357,8 +356,7 @@ async def read_conversation_workspace_file(
 
     store = configured_store()
     try:
-        workspace = ensure_workspace(db, user.id, conversation.id, store)
-        db.commit()
+        workspace = read_workspace(db, user.id, conversation.id, store)
     except WorkspaceServiceError as exc:
         db.rollback()
         status = 404 if exc.code == "conversation_not_found" else 503
@@ -378,7 +376,7 @@ async def read_conversation_workspace_file(
             detail={"error": {"code": "workspace_unavailable", "message": "Conversation workspace is unavailable"}},
         ) from None
 
-    if workspace.status != "available":
+    if workspace["status"] != "available":
         raise HTTPException(
             status_code=503,
             detail={"error": {"code": "workspace_unavailable", "message": "The conversation workspace is unavailable."}},
@@ -455,7 +453,7 @@ async def read_conversation_workspace_file(
     while True:
         next_offset = offset + len(chosen.encode("utf-8"))
         payload = {
-            "workspace_id": str(workspace.id),
+            "workspace_id": workspace["id"],
             "artifact_id": str(artifact.id),
             "version_id": str(artifact.id),
             "sha256": artifact.sha256,

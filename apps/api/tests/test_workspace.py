@@ -61,6 +61,89 @@ def test_list_conversations_via_workspace_requires_auth(client):
     assert response.status_code == 401
 
 
+def test_conversation_workspace_get_creates_no_row_and_commits_nothing(monkeypatch, tmp_path):
+    """The workspace summary GET is a pure read (review E4).
+
+    Before this door changed, a missing `ConversationWorkspace` row was created
+    by the GET, which made every browser read a write transaction that took the
+    conversation row for update. A missing row is now a 503, and the row is
+    created by `create_conversation` (plus the maintenance backfill).
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.openship.artifacts.filesystem import LocalArtifactStore
+    from src.openship.auth.models import User
+    from src.openship.auth.routes import require_jwt
+    from src.openship.chat.models import Conversation
+    from src.openship.config import settings
+    from src.openship.database.session import get_db
+    from src.openship.workspace import routes as workspace_routes
+    from src.openship.workspace.models import ConversationWorkspace, Project
+    from src.openship.workspace.routes import router as workspace_router
+    from tests.conftest import TestSessionLocal
+
+    with TestSessionLocal() as db:
+        suffix = uuid.uuid4().hex
+        user = User(
+            username=f"read_only_{suffix[:10]}",
+            email=f"read_only_{suffix}@example.test",
+            password_hash="fixture-hash",
+        )
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name="Read-only fixture")
+        db.add(project)
+        db.flush()
+        conversation = Conversation(
+            user_id=user.id, project_id=project.id, title="Read-only conversation"
+        )
+        db.add(conversation)
+        db.commit()
+
+        # A healthy, configured storage root: the only reason for the GET to
+        # refuse is the absent row, not a broken volume.
+        storage_id = uuid.uuid4()
+        artifact_root = tmp_path / "read-only-artifacts"
+        LocalArtifactStore(artifact_root, storage_id).initialize()
+        monkeypatch.setattr(settings, "artifact_root", artifact_root)
+        monkeypatch.setattr(settings, "artifact_storage_id", storage_id)
+
+        ensure_calls: list = []
+        commit_calls: list = []
+        real_ensure = getattr(workspace_routes, "ensure_workspace", None)
+
+        def ensure_spy(*args, **kwargs):
+            ensure_calls.append(args)
+            return real_ensure(*args, **kwargs)
+
+        # `raising=False`: the read-only GET has no reason to import the write
+        # door at all, so the spy stays inert once the route stops using it.
+        monkeypatch.setattr(
+            workspace_routes, "ensure_workspace", ensure_spy, raising=False
+        )
+        monkeypatch.setattr(db, "commit", lambda *args, **kwargs: commit_calls.append(args))
+
+        app = FastAPI()
+        app.include_router(workspace_router)
+        app.dependency_overrides[get_db] = lambda: db
+        app.dependency_overrides[require_jwt] = lambda: user
+        client = TestClient(app)
+
+        response = client.get(f"/api/conversations/{conversation.id}/workspace")
+
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["error"]["code"] == "workspace_unavailable"
+        assert ensure_calls == [], "the GET must not run the creating door"
+        assert commit_calls == [], "the GET must not commit"
+        assert (
+            db.query(ConversationWorkspace)
+            .filter_by(conversation_id=conversation.id)
+            .first()
+            is None
+        )
+
+
 def test_file_routes_run_the_store_calls_off_the_event_loop(monkeypatch, tmp_path):
     """The slice read and the download's verified open run in a worker thread."""
     import threading

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -21,6 +22,74 @@ class WorkspaceServiceError(Exception):
     code: str
 
 
+def _workspace_summary(db: Session, workspace: ConversationWorkspace) -> WorkspaceSummary:
+    quota = (
+        db.query(ArtifactQuota)
+        .filter(
+            ArtifactQuota.project_id == workspace.project_id,
+            ArtifactQuota.conversation_id == workspace.conversation_id,
+            ArtifactQuota.scope == "conversation",
+        )
+        .first()
+    )
+    return WorkspaceSummary(
+        id=workspace.id,
+        conversation_id=workspace.conversation_id,
+        project_id=workspace.project_id,
+        schema_version=1,
+        relative_root=workspace.relative_root,
+        storage_id=workspace.storage_id,
+        status=workspace.status,
+        created_at=workspace.created_at,
+        quota=WorkspaceQuotaSummary(
+            committed_bytes=quota.committed_bytes if quota else 0,
+            committed_count=quota.committed_count if quota else 0,
+            reserved_bytes=quota.reserved_bytes if quota else 0,
+            reserved_count=quota.reserved_count if quota else 0,
+            max_bytes=settings.artifact_conversation_quota_bytes,
+            max_count=settings.artifact_conversation_quota_count,
+        ),
+    )
+
+
+def read_workspace(
+    db: Session,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    store: LocalArtifactStore,
+) -> dict[str, Any]:
+    """Read the workspace binding as a plain SELECT. Creates and changes nothing.
+
+    This is the GET door (review E4): a missing row is `workspace_unavailable`,
+    not a repair opportunity, so a browser read is no longer a write transaction
+    that takes the conversation row for update. `store` is accepted for the same
+    signature shape as `ensure_workspace`; a read has no reason to probe storage.
+    """
+    conversation = (
+        db.query(Conversation)
+        .filter(Conversation.id == conversation_id, Conversation.user_id == user_id)
+        .first()
+    )
+    if conversation is None:
+        raise WorkspaceServiceError("conversation_not_found")
+
+    workspace = (
+        db.query(ConversationWorkspace)
+        .filter(ConversationWorkspace.conversation_id == conversation.id)
+        .first()
+    )
+    if (
+        workspace is None
+        or workspace.project_id != conversation.project_id
+        or workspace.relative_root
+        != f"projects/{conversation.project_id}/conversations/{conversation.id}"
+        or workspace.schema_version != 1
+        or workspace.status == "deleted"
+    ):
+        raise WorkspaceServiceError("workspace_unavailable")
+    return _workspace_summary(db, workspace).model_dump(mode="json")
+
+
 def ensure_workspace(
     db: Session,
     user_id: uuid.UUID,
@@ -32,6 +101,11 @@ def ensure_workspace(
     Validates the configured storage store (in unified mode, `<workspace_root>/.storage-id`
     and `<workspace_root>/artifacts/`). The conversation row is the serialization point
     shared with run admission. This operation never creates directories or changes artifact metadata.
+
+    The workspace row is created by two doors only: `create_conversation` calls
+    it inside the conversation's own transaction, and `ensure_workspace_rows`
+    backfills conversations created before that door existed. The GET routes use
+    `read_workspace` and never create anything.
     """
     conversation = (
         db.query(Conversation)
@@ -82,30 +156,4 @@ def ensure_workspace(
         workspace.status = "available" if available else "unavailable"
         db.flush()
 
-    quota = (
-        db.query(ArtifactQuota)
-        .filter(
-            ArtifactQuota.project_id == conversation.project_id,
-            ArtifactQuota.conversation_id == conversation.id,
-            ArtifactQuota.scope == "conversation",
-        )
-        .first()
-    )
-    return WorkspaceSummary(
-        id=workspace.id,
-        conversation_id=workspace.conversation_id,
-        project_id=workspace.project_id,
-        schema_version=1,
-        relative_root=workspace.relative_root,
-        storage_id=workspace.storage_id,
-        status=workspace.status,
-        created_at=workspace.created_at,
-        quota=WorkspaceQuotaSummary(
-            committed_bytes=quota.committed_bytes if quota else 0,
-            committed_count=quota.committed_count if quota else 0,
-            reserved_bytes=quota.reserved_bytes if quota else 0,
-            reserved_count=quota.reserved_count if quota else 0,
-            max_bytes=settings.artifact_conversation_quota_bytes,
-            max_count=settings.artifact_conversation_quota_count,
-        ),
-    )
+    return _workspace_summary(db, workspace)

@@ -6,6 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from ..artifacts.filesystem import ArtifactStorageError
+from ..artifacts.routes import configured_store
 from ..auth.models import User
 from ..auth.routes import require_jwt
 from ..chat.lifecycle import (
@@ -22,6 +24,7 @@ from ..database.session import get_db
 from ..runs.sessions.eligibility import RUNTIME_GENERATION
 from ..workspace.lifecycle import ArchiveStateError, archive_http_error
 from ..workspace.projects import ProjectLifecycleError, select_project_for_conversation
+from ..workspace.service import WorkspaceServiceError, ensure_workspace
 
 router = APIRouter(prefix="/api", tags=["chat"])
 logger = logging.getLogger(__name__)
@@ -88,6 +91,14 @@ async def create_conversation(
         agent_runtime=RUNTIME_GENERATION,
     )
     db.add(conv)
+    db.flush()
+    try:
+        ensure_workspace(db, user.id, conv.id, configured_store())
+    except (WorkspaceServiceError, ArtifactStorageError) as exc:
+        # The row is bound in this same transaction. A storage door that cannot
+        # be named (no configured identity) must not refuse the conversation:
+        # the workspace maintenance backfill binds the row once storage exists.
+        logger.warning("conversation_workspace_unbound error=%s", exc)
     db.commit()
     db.refresh(conv)
 
