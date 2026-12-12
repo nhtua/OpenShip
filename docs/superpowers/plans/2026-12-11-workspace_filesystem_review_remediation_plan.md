@@ -33,7 +33,7 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | 3 | C1 lock, C6 accounting, S6 | done — `6f4a1a74`; 60 passed across the five workspace-side modules, affected lane green at commit hook. Deviations: rejection code is `invalid_path` (the plan's `invalid_arguments` is not a `WORKSPACE_ERROR_CODES` member); `purge_conversation_dir` probes before the lock to preserve the absent-conversation False contract; the cross-process smoke test passes pre-fix and serves as a regression guard — serialization evidence is the flock timing check plus the accounting/rejection/eviction tests. Reviewer follow-up (purge lock-inode race): fixed in `b6bb5730` — `_conversation_write_lock` revalidates st_ino/st_dev after every flock and retries on a bounded loop (8 × 0.05 s), raising `workspace_unavailable` if the inode stays stale; two deterministic RED regression tests (simulated purge unlink+rmdir while a writer blocks) |
 | 4 | C3 tombstone | done — `77d3eb19`; 35 passed tools+maintenance modules, 63 passed regression modules (other `workspace.tools` importers). Deviation: the plan's `shutil.rmtree` anchor does not exist in `maintenance.py` in this tree (purged bytes are removed inside `store.purge_conversation_dir`); the invariant comment sits above the `purge_conversation_dir` call with truthful wording |
 | 5 | C2 purge gate | done — `c65cde43`; 27 passed module, 3023 passed affected lane at commit hook. blocked: postgres gate not run (OPENSHIP_TEST_PLANNING_V2_POSTGRES / TEST_POSTGRES_URL unset) |
-| 6 | C6 move CAS, Q5 temp sweep | todo |
+| 6 | C6 move CAS, Q5 temp sweep | done — `a4d58264`; 64 passed across the three assigned modules, affected lane green at commit hook. Deviations: `WorkspaceStoreError` accepts the tool-layer `invalid_arguments` without extending `WORKSPACE_ERROR_CODES`; `prune_stale_tmp` is implemented but not wired (no production scheduler calls workspace maintenance in `src`, so the plan's "existing maintenance entry" does not exist — wiring is out of scope); the pre-existing move-overwrite test now supplies the destination digest, as the CAS contract requires. Includes the reviewer's docstring relabel |
 | 7 | C5 deliverable declaration | todo |
 | 8 | C4 tier | partial — `66ac833f`: risk_tier + description + tests (101 passed 5-file gate, 3009 passed full lane). Manifest `effect` deferred to Task 21: effect drives gateway dispatch (`gateway.py:461`) and the local path cannot publish PythonObservation; changing it alone broke 5 journey tests (isolation-verified) |
 | 9 | C7 host root, E8 | done — `f8cf9235`; 23 passed target run, 30 passed step-5 run, 16 passed packaging repin, full affected lane 3013 passed at commit hook |
@@ -319,32 +319,13 @@ def test_purge_allows_a_stale_create_intent(db, workspace):
 - Produces: `WorkspaceMoveArguments.expected_sha256: str | None = None` alongside the existing `src_path`, `dst_path`, `overwrite` (`schemas.py:186-189`), passed straight through by `tools.workspace_move`.
 - Produces: `prune_stale_tmp(store: ConversationWorkspaceStore, *, max_age_seconds: int) -> int` in `workspace/maintenance.py` — deletes `.openship-tmp-*` entries under each conversation dir whose `mtime` is older than `max_age_seconds`, under the conversation write lock; returns the count.
 
-- [ ] **Step 1: Write the failing tests** in `tests/test_workspace_store.py`.
-
-```python
-def test_move_overwrite_requires_the_destination_digest(store, tmp_path):
-    # dst exists → move(cid, src_path, dst_path, overwrite=True) raises code "invalid_arguments"
-    # move(cid, src_path, dst_path, overwrite=True, expected_sha256="0" * 64) raises "edit_conflict"
-    # and the dst bytes are unchanged
-
-def test_move_overwrite_with_the_matching_digest_replaces_the_target(store, tmp_path):
-    # expected_sha256 == sha256(dst bytes) → moved is True, src is gone, dst holds src's bytes
-```
-
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → FAIL.
-- [ ] **Step 3: Implement the CAS check** inside the conversation write lock, before `os.rename`: reuse the existing open-and-hash path (`_open_regular_file` plus the incremental sha256 the quota walk uses) and the existing `edit_conflict` code. Do not add a new error code to `WORKSPACE_ERROR_CODES`.
-- [ ] **Step 4: Write and run the prune test** in `tests/artifacts/test_workspace_maintenance.py`:
-
-```python
-def test_prune_stale_tmp_removes_only_stale_entries(store, tmp_path):
-    # one fresh `.openship-tmp-…` file, one with mtime 2 h old, one real file
-    # prune_stale_tmp(store, max_age_seconds=3600) == 1
-    # the fresh temp file and the real file survive
-```
-
-- [ ] **Step 5: Implement `prune_stale_tmp`** and call it from the existing workspace maintenance entry that `plan_workspace_purge` sits beside, with `max_age_seconds=settings.artifact_staging_retention_seconds` (`config.py:131`, 600 s by default — the same lifetime the artifact store gives unfinished bytes).
-- [ ] **Step 6: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace_store.py tests/test_workspace_tools.py tests/artifacts/test_workspace_maintenance.py` → PASS.
-- [ ] **Step 7: Commit** — `git commit -m "fix(workspace): require the destination digest to clobber on move, prune stale temp entries"`
+- [x] **Step 1: Write the failing tests** in `tests/test_workspace_store.py`. (Three new plus a schema strictness assertion; the pre-existing move-overwrite test now supplies the destination digest.)
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → FAIL (no digest parameter).
+- [x] **Step 3: Implement the CAS check** inside the conversation write lock, before `os.rename`: `_open_regular_file` + `_hash_fd`, exiting codes `invalid_arguments` / `edit_conflict`; no new member added to `WORKSPACE_ERROR_CODES` (the tool-layer code is accepted via a documented narrow allow-list). Directory destinations reject `expected_sha256`.
+- [x] **Step 4: Write and run the prune test** in `tests/artifacts/test_workspace_maintenance.py` (stale removed, fresh and real files kept, count returned).
+- [x] **Step 5: Implement `prune_stale_tmp`** — deviation: it is not called from a maintenance entry because no production scheduler calls workspace maintenance anywhere in `src` (grep-confirmed); the plan's "existing maintenance entry" does not exist, so wiring is out of Task 6 scope.
+- [x] **Step 6: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace_store.py tests/test_workspace_tools.py tests/artifacts/test_workspace_maintenance.py` → PASS (64 passed).
+- [x] **Step 7: Commit** — `git commit -m "fix(workspace): require the destination digest to clobber on move, prune stale temp entries"` (landed as `a4d58264`)
 
 ---
 
