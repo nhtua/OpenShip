@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import fcntl
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,10 +23,12 @@ from uuid import UUID
 
 from .posix import (
     _DIRECTORY_FLAGS,
+    _LOCK_NAME,
     _NOFOLLOW,
     _TMP_PREFIX,
     PosixStorageError,
     atomic_write_bytes,
+    is_reserved_name,
     map_dir_open_error,
     map_open_error,
     open_dir_rel,
@@ -152,6 +156,15 @@ def _parse_rel_path(path: str, *, allow_root: bool = False) -> tuple[str, ...]:
         raise _to_workspace_error(exc) from exc
 
 
+def _reject_reserved_parts(parts: tuple[str, ...]) -> None:
+    """Refuse store-owned reserved names as writable path segments."""
+    for part in parts:
+        if is_reserved_name(part):
+            raise WorkspaceStoreError(
+                "invalid_path", f"reserved workspace name is not writable: {part}"
+            )
+
+
 def _compile_glob(pattern: str) -> re.Pattern[str]:
     if (
         not isinstance(pattern, str)
@@ -265,7 +278,14 @@ def _bound_unified_diff(diff_lines: list[str]) -> tuple[str, bool]:
 
 
 class ConversationWorkspaceStore:
-    """Descriptor-relative local POSIX workspace store isolated per conversation."""
+    """Descriptor-relative local POSIX workspace store isolated per conversation.
+
+    Writers take `_conversation_write_lock`, which additionally flocks a
+    `.workspace-lock` file inside the conversation dir so writers in different
+    processes serialize. The lock file costs one filesystem block per
+    conversation and is excluded from quota totals, listings, glob, and grep
+    on purpose (see `posix.is_reserved_name`).
+    """
 
     def __init__(
         self,
@@ -299,17 +319,70 @@ class ConversationWorkspaceStore:
         self.grep_max_bytes = grep_max_bytes
         self.grep_timeout_seconds = grep_timeout_seconds
         self._locks_guard = threading.Lock()
-        self._conv_locks: dict[UUID, threading.RLock] = {}
+        self._conv_locks: weakref.WeakValueDictionary[UUID, threading.RLock] = (
+            weakref.WeakValueDictionary()
+        )
 
-    @contextmanager
-    def _conversation_lock(self, conv_id: UUID) -> Iterator[None]:
+    def _conv_rlock(self, conv_id: UUID) -> threading.RLock:
         with self._locks_guard:
             lock = self._conv_locks.get(conv_id)
             if lock is None:
                 lock = threading.RLock()
                 self._conv_locks[conv_id] = lock
-        with lock:
+        return lock
+
+    @contextmanager
+    def _conversation_read_lock(self, conv_id: UUID) -> Iterator[None]:
+        """In-process serialization for readers of one conversation."""
+        with self._conv_rlock(conv_id):
             yield
+
+    @contextmanager
+    def _conversation_write_lock(self, conv_id: UUID) -> Iterator[None]:
+        """Serialize every writer of one conversation, in-process and across processes.
+
+        The durable worker's store and the sandbox bind mount are the two
+        writers: the store serializes its own writers here with the in-process
+        RLock plus an exclusive flock on `<conversation-dir>/.workspace-lock`,
+        the sandbox cooperates by contract (it does not take the lock and the
+        store's byte-level checks catch its writes), and the API explorer never
+        writes. The lock file is created inside the conversation dir, so a
+        writer may materialize an otherwise absent conversation dir.
+        """
+        with self._conv_rlock(conv_id):
+            root_fd = self._open_root()
+            conv_fd = -1
+            lock_fd = -1
+            try:
+                conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=True)
+                lock_fd = os.open(
+                    _LOCK_NAME,
+                    os.O_RDWR | os.O_CREAT | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                    dir_fd=conv_fd,
+                )
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                except OSError as exc:
+                    raise _map_open_error(
+                        exc, f"failed to lock conversation {conv_id}"
+                    ) from exc
+                yield
+            finally:
+                if lock_fd >= 0:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass  # closing the fd releases the flock regardless
+                    os.close(lock_fd)
+                if conv_fd >= 0:
+                    os.close(conv_fd)
+                os.close(root_fd)
+
+    # Readers outside this module (the registration snapshot, the verified
+    # download route) take the in-process read lock only; keep the legacy name
+    # as an alias so those callers stay read-side.
+    _conversation_lock = _conversation_read_lock
 
     def _open_root(self) -> int:
         try:
@@ -455,7 +528,7 @@ class ConversationWorkspaceStore:
                 try:
                     with os.scandir(cur_fd) as it:
                         for entry in it:
-                            if entry.name.startswith(_TMP_PREFIX):
+                            if is_reserved_name(entry.name):
                                 continue
                             try:
                                 st = entry.stat(follow_symlinks=False)
@@ -509,7 +582,7 @@ class ConversationWorkspaceStore:
     def ensure_conversation_dir(self, conversation_id: UUID) -> Path:
         """Create `<root>/<subdir>/<conversation_id>` with mode 0o700 safely if missing."""
         conv_id = _validate_conversation_id(conversation_id)
-        with self._conversation_lock(conv_id):
+        with self._conversation_write_lock(conv_id):
             root_fd = self._open_root()
             try:
                 conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=True)
@@ -521,7 +594,7 @@ class ConversationWorkspaceStore:
     def conversation_usage(self, conversation_id: UUID) -> tuple[int, int]:
         """Return `(total_bytes, file_count)` walking non-symlink entries."""
         conv_id = _validate_conversation_id(conversation_id)
-        with self._conversation_lock(conv_id):
+        with self._conversation_read_lock(conv_id):
             root_fd = self._open_root()
             try:
                 try:
@@ -555,7 +628,7 @@ class ConversationWorkspaceStore:
         parts = _parse_rel_path(path, allow_root=True)
         rel_base = "." if not parts else "/".join(parts)
 
-        with self._conversation_lock(conv_id):
+        with self._conversation_read_lock(conv_id):
             root_fd = self._open_root()
             try:
                 try:
@@ -610,7 +683,7 @@ class ConversationWorkspaceStore:
         with os.scandir(dir_fd) as it:
             entries = sorted(it, key=lambda e: e.name)
         for entry in entries:
-            if entry.name.startswith(_TMP_PREFIX):
+            if is_reserved_name(entry.name):
                 continue
             try:
                 st = entry.stat(follow_symlinks=False)
@@ -661,7 +734,7 @@ class ConversationWorkspaceStore:
         conv_id = _validate_conversation_id(conversation_id)
         parts = _parse_rel_path(path, allow_root=False)
 
-        with self._conversation_lock(conv_id):
+        with self._conversation_read_lock(conv_id):
             root_fd = self._open_root()
             try:
                 conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
@@ -746,6 +819,7 @@ class ConversationWorkspaceStore:
             raise TypeError("content must be a str")
         conv_id = _validate_conversation_id(conversation_id)
         parts = _parse_rel_path(path, allow_root=False)
+        _reject_reserved_parts(parts)
         data = content.encode("utf-8", errors="strict")
         if len(data) > self.max_file_bytes:
             raise WorkspaceStoreError(
@@ -754,7 +828,7 @@ class ConversationWorkspaceStore:
             )
         new_sha256 = hashlib.sha256(data).hexdigest()
 
-        with self._conversation_lock(conv_id):
+        with self._conversation_write_lock(conv_id):
             root_fd = self._open_root()
             try:
                 conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=True)
@@ -850,8 +924,9 @@ class ConversationWorkspaceStore:
         conv_id = _validate_conversation_id(conversation_id)
         parts = _parse_rel_path(path, allow_root=False)
         rel_path = "/".join(parts)
+        _reject_reserved_parts(parts)
 
-        with self._conversation_lock(conv_id):
+        with self._conversation_write_lock(conv_id):
             root_fd = self._open_root()
             try:
                 conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
@@ -964,8 +1039,9 @@ class ConversationWorkspaceStore:
         """Create a directory inside the conversation workspace."""
         conv_id = _validate_conversation_id(conversation_id)
         parts = _parse_rel_path(path, allow_root=False)
+        _reject_reserved_parts(parts)
 
-        with self._conversation_lock(conv_id):
+        with self._conversation_write_lock(conv_id):
             root_fd = self._open_root()
             try:
                 conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=True)
@@ -1030,7 +1106,7 @@ class ConversationWorkspaceStore:
         compiled = _compile_glob(pattern)
         rel_base = "." if not base_parts else "/".join(base_parts)
 
-        with self._conversation_lock(conv_id):
+        with self._conversation_read_lock(conv_id):
             root_fd = self._open_root()
             try:
                 try:
@@ -1083,7 +1159,7 @@ class ConversationWorkspaceStore:
                     with os.scandir(cur_fd) as it:
                         entries = sorted(it, key=lambda e: e.name)
                     for entry in entries:
-                        if entry.name.startswith(_TMP_PREFIX):
+                        if is_reserved_name(entry.name):
                             continue
                         try:
                             st = entry.stat(follow_symlinks=False)
@@ -1152,7 +1228,7 @@ class ConversationWorkspaceStore:
         truncated = False
         needle = pattern if case_sensitive else pattern.lower()
 
-        with self._conversation_lock(conv_id):
+        with self._conversation_read_lock(conv_id):
             root_fd = self._open_root()
             try:
                 try:
@@ -1393,8 +1469,9 @@ class ConversationWorkspaceStore:
         parts = _parse_rel_path(path, allow_root=True)
         if not parts:
             raise WorkspaceStoreError("invalid_path", "refusing to delete workspace root '.'")
+        _reject_reserved_parts(parts)
 
-        with self._conversation_lock(conv_id):
+        with self._conversation_write_lock(conv_id):
             root_fd = self._open_root()
             try:
                 conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
@@ -1462,8 +1539,10 @@ class ConversationWorkspaceStore:
             raise WorkspaceStoreError(
                 "invalid_path", "cannot move directory into its own subdirectory"
             )
+        _reject_reserved_parts(src_parts)
+        _reject_reserved_parts(dst_parts)
 
-        with self._conversation_lock(conv_id):
+        with self._conversation_write_lock(conv_id):
             root_fd = self._open_root()
             try:
                 conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
@@ -1664,8 +1743,9 @@ class ConversationWorkspaceStore:
         conv_id = _validate_conversation_id(conversation_id)
         parts = _parse_rel_path(path, allow_root=False)
         rel_path = "/".join(parts)
+        _reject_reserved_parts(parts)
 
-        with self._conversation_lock(conv_id):
+        with self._conversation_write_lock(conv_id):
             root_fd = self._open_root()
             try:
                 conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=True)
@@ -1781,7 +1861,22 @@ class ConversationWorkspaceStore:
         """Safely remove `<root>/<subdir>/<conversation_id>` via dir_fd + O_NOFOLLOW."""
         conv_id = _validate_conversation_id(conversation_id)
         conv_name = str(conv_id)
-        with self._conversation_lock(conv_id):
+        # The write lock hosts `.workspace-lock` inside the conversation dir
+        # and creates that dir, so probe first: an absent conversation must
+        # stay a False return, and an unavailable root must keep raising.
+        root_fd = self._open_root()
+        try:
+            try:
+                probe_fd, _ = self._open_conv_dir(root_fd, conv_id, create=False)
+            except WorkspaceStoreError as exc:
+                if exc.code == "path_not_found":
+                    return False
+                raise
+            os.close(probe_fd)
+        finally:
+            os.close(root_fd)
+
+        with self._conversation_write_lock(conv_id):
             # The widest destructive operation the workspace has. A bound store
             # first proves this root carries the identity it is configured for:
             # a `WORKSPACE_ROOT` repointed at another installation passes every

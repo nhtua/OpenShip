@@ -7,14 +7,15 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
+from src.openship.workspace.posix import _LOCK_NAME, _TMP_PREFIX
 from src.openship.workspace.store import (
     WORKSPACE_ERROR_CODES,
     ConversationWorkspaceStore,
@@ -406,6 +407,97 @@ def test_concurrent_writes_per_conversation_lock(tmp_path: Path) -> None:
     assert len(WORKSPACE_ERROR_CODES) == 19
 
 
+def _cross_process_write(root: str, cid: str, index: int) -> None:
+    """Child-process writer: builds its own store, as the API, worker, and
+    sync consumer each do per process."""
+    ConversationWorkspaceStore(Path(root)).write_file(
+        UUID(cid), f"notes/{index}.md", "x" * 4096
+    )
+
+
+def test_concurrent_processes_writing_one_conversation_do_not_drift(
+    tmp_path: Path,
+) -> None:
+    """Review C1: serialized writers are processes, not just threads."""
+    store = _make_store(tmp_path, max_files=100, max_bytes=1_000_000)
+    cid = uuid4()
+
+    with ProcessPoolExecutor(max_workers=8) as pool:
+        list(
+            pool.map(
+                _cross_process_write,
+                [str(store.root)] * 8,
+                [str(cid)] * 8,
+                list(range(8)),
+            )
+        )
+
+    used_bytes, file_count = store.conversation_usage(cid)
+    assert file_count == 8
+    assert used_bytes == 8 * 4096
+    leftovers = [
+        entry.name
+        for entry in store.conversation_dir(cid).rglob("*")
+        if entry.name.startswith(_TMP_PREFIX)
+    ]
+    assert leftovers == []
+
+
+def test_quota_walk_and_listings_ignore_the_lock_file(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    store.write_file(cid, "notes/a.txt", "hello\n")
+
+    lock_path = store.conversation_dir(cid) / _LOCK_NAME
+    assert lock_path.is_file()
+    assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+
+    used_bytes, file_count = store.conversation_usage(cid)
+    assert file_count == 1
+    assert used_bytes == len(b"hello\n")
+
+    entries = store.list_dir(cid, ".")["entries"]
+    assert [entry["name"] for entry in entries] == ["notes"]
+
+
+def test_the_lock_name_is_not_a_writable_path(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    cid = uuid4()
+
+    for path in (_LOCK_NAME, f"sub/{_LOCK_NAME}", ".openship-tmp-42-abc"):
+        with pytest.raises(WorkspaceStoreError) as exc_info:
+            store.write_file(cid, path, "x")
+        assert exc_info.value.code == "invalid_path", f"path={path!r}"
+
+    # The rejection covers every mutating door, not just write_file.
+    for fn in (
+        lambda: store.edit_file(cid, _LOCK_NAME, old_text="a", new_text="b"),
+        lambda: store.mkdir(cid, _LOCK_NAME),
+        lambda: store.delete(cid, _LOCK_NAME),
+        lambda: store.move(cid, _LOCK_NAME, "elsewhere.txt"),
+        lambda: store.move(cid, "elsewhere.txt", _LOCK_NAME),
+        lambda: store.copy_verified_file(cid, _LOCK_NAME, b"x"),
+    ):
+        with pytest.raises(WorkspaceStoreError) as exc_info:
+            fn()
+        assert exc_info.value.code == "invalid_path"
+
+
+def test_grep_and_glob_skip_the_lock_file(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    store.write_file(cid, "notes/a.txt", "needle here\n")
+
+    # The writer's lock file exists in the conversation dir ...
+    assert (store.conversation_dir(cid) / _LOCK_NAME).is_file()
+    # ... but stays invisible to glob, grep, and explicit matches.
+    assert _LOCK_NAME not in store.glob(cid, "**/*")["matches"]
+    assert store.glob(cid, _LOCK_NAME)["matches"] == []
+    scanned = store.grep(cid, "needle")
+    assert scanned["files_scanned"] == 1
+    assert [match["path"] for match in scanned["matches"]] == ["notes/a.txt"]
+
+
 def test_subdir_parameter_layout(tmp_path: Path) -> None:
     root = tmp_path / "unified-root"
     root.mkdir()
@@ -577,8 +669,11 @@ def test_copy_verified_file_no_clobber_survives_a_mid_copy_destination_create(
     dest = conv_dir / "race.bin"
     assert dest.read_bytes() == winner
     assert dest.stat().st_nlink == 1
-    # No temporary publish debris is left behind.
-    leftovers = [p.name for p in conv_dir.iterdir() if p.name != "race.bin"]
+    # No temporary publish debris is left behind; the conversation lock file
+    # is store-owned infrastructure, not debris.
+    leftovers = [
+        p.name for p in conv_dir.iterdir() if p.name not in {"race.bin", _LOCK_NAME}
+    ]
     assert leftovers == []
 
     # The same helper still publishes when the leaf is genuinely free,

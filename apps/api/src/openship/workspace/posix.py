@@ -20,7 +20,18 @@ _FILE_FLAGS = (
     | getattr(os, "O_NONBLOCK", 0)
 )
 _TMP_PREFIX = ".openship-tmp-"
+_LOCK_NAME = ".workspace-lock"
 _STORAGE_ID_FILE = ".storage-id"
+
+
+def is_reserved_name(name: str) -> bool:
+    """True for store-owned entry names: atomic-write temps and the lock file.
+
+    Reserved names are skipped by quota walks, listings, glob, and grep, and
+    are rejected as writable paths, so they never distort accounting or get
+    clobbered by a writer that cannot see them.
+    """
+    return name.startswith(_TMP_PREFIX) or name == _LOCK_NAME
 
 
 class PosixStorageError(RuntimeError):

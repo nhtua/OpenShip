@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import time
 import uuid
@@ -429,3 +430,13 @@ async def test_workspace_list_dir_runs_the_posix_walk_off_the_event_loop():
 
     assert result.entries == ()
     assert ticks >= 5, "the store walk blocked the event loop"
+
+
+def test_conversation_lock_entries_are_evicted(tmp_path):
+    """S6: per-conversation locks are evicted, not accumulated forever."""
+    store = ConversationWorkspaceStore(tmp_path)
+    for idx in range(50):
+        store.write_file(uuid.uuid4(), f"note-{idx}.txt", "x")
+
+    gc.collect()
+    assert len(store._conv_locks) <= 2

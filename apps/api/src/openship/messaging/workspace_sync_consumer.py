@@ -23,7 +23,7 @@ from ..events.service import append_event
 from ..runs.models import Event
 from ..workspace.factory import build_workspace_store
 from ..workspace.models import Project
-from ..workspace.posix import _TMP_PREFIX
+from ..workspace.posix import is_reserved_name
 from ..workspace.store import ConversationWorkspaceStore, WorkspaceStoreError
 from .executor import ExecutionPool
 from .models import MessageTransportState
@@ -79,7 +79,7 @@ def _sanitize_upload_filename(display_name: str | None, artifact_id: uuid.UUID) 
         not sanitized
         or not sanitized.strip(".")
         or sanitized in {".", ".."}
-        or sanitized.startswith(_TMP_PREFIX)
+        or is_reserved_name(sanitized)
     ):
         return f"upload-{artifact_id.hex[:8]}"
     stem, ext = posixpath.splitext(sanitized)
