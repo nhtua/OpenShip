@@ -11,8 +11,11 @@ import stat
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
+from typing import Any, Self
 from uuid import UUID, uuid4
 
 import pytest
@@ -356,6 +359,87 @@ def test_quota_enforcement(tmp_path: Path) -> None:
     with pytest.raises(WorkspaceStoreError) as exc_info:
         store.edit_file(cid, "b.txt", old_text="12345", new_text="12345678901")
     assert exc_info.value.code == "quota_exceeded"
+
+
+class _CountingScandir:
+    """Wrap an `os.scandir` iterator, recording every entry the caller visits."""
+
+    def __init__(self, inner: Any, visited: list[str]) -> None:
+        self._inner = inner
+        self._visited = visited
+
+    def __enter__(self) -> Self:
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc: object) -> Any:
+        return self._inner.__exit__(*exc)
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def __iter__(self) -> Iterator[Any]:
+        for entry in self._inner:
+            self._visited.append(entry.name)
+            yield entry
+
+
+def test_quota_check_stops_after_the_first_file_over_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The writer's quota walk stops at the entry that crosses the limit (review S4).
+
+    A conversation with thousands of files pays for every one of them on every
+    write, while the writer only needs to know "over" vs "under". The UI usage
+    summary keeps walking the whole tree, so its totals stay exact.
+    """
+    cid = uuid4()
+    # Seed the tree through a store with room to write it; both stores share the
+    # same root, which is how the API and the durable worker share a workspace.
+    seed = _make_store(tmp_path)
+    for name in ("a.txt", "b.txt", "c.txt"):
+        seed.write_file(cid, name, "x" * 6_000)  # every file is over half the limit
+    store = _make_store(tmp_path, max_bytes=10_000)
+
+    visited: list[str] = []
+    real_scandir = os.scandir
+    monkeypatch.setattr(
+        "src.openship.workspace.store.os.scandir",
+        lambda path, *args, **kwargs: _CountingScandir(
+            real_scandir(path, *args, **kwargs), visited
+        ),
+    )
+
+    # The usage summary keeps the full walk, and its figures stay exact.
+    assert store.conversation_usage(cid) == (18_000, 3)
+    full_tree = len(visited)
+    assert full_tree == 4  # 3 files plus the conversation lock file
+    visited.clear()
+
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.write_file(cid, "d.txt", "x")
+    assert exc_info.value.code == "quota_exceeded"
+    # The walk stopped: it never reached the whole tree.
+    assert len(visited) < full_tree
+
+    visited.clear()
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.edit_file(cid, "a.txt", old_text="x" * 6_000, new_text="x" * 6_001)
+    assert exc_info.value.code == "quota_exceeded"
+    assert len(visited) < full_tree
+
+    visited.clear()
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.copy_verified_file(cid, "d.bin", b"xyz")
+    assert exc_info.value.code == "quota_exceeded"
+    assert len(visited) < full_tree
+
+    # A stream is measured chunk by chunk, so it keeps the exact walk.
+    visited.clear()
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.copy_verified_file(cid, "e.bin", BytesIO(b"xyz"))
+    assert exc_info.value.code == "quota_exceeded"
+    assert len(visited) == full_tree
 
 
 def test_mkdir_list_dir_move_and_delete(tmp_path: Path) -> None:

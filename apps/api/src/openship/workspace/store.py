@@ -734,12 +734,25 @@ class ConversationWorkspaceStore:
         except PosixStorageError as exc:
             raise _to_workspace_error(exc) from exc
 
-    def _walk_usage(self, dir_fd: int) -> tuple[int, int]:
+    def _walk_usage(
+        self, dir_fd: int, *, stop_after_bytes: int | None = None
+    ) -> tuple[int, int]:
+        """Sum the conversation's bytes and file count over non-symlink entries.
+
+        `stop_after_bytes` is a writer's quota threshold: `max_bytes` plus the
+        size of the file it is replacing, minus the size it is about to write.
+        The walk returns the moment the running byte total passes it, because a
+        writer only branches on "over" vs "under" and a crossed threshold is
+        already an over. Under the threshold the walk runs to the end, so every
+        total a caller reports is exact, and `conversation_usage` keeps that
+        full walk for the UI summary.
+        """
         total_bytes = 0
         file_count = 0
         stack = [os.dup(dir_fd)]
+        stopped = False
         try:
-            while stack:
+            while stack and not stopped:
                 cur_fd = stack.pop()
                 try:
                     with os.scandir(cur_fd) as it:
@@ -763,6 +776,12 @@ class ConversationWorkspaceStore:
                             elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
                                 total_bytes += st.st_size
                                 file_count += 1
+                                if (
+                                    stop_after_bytes is not None
+                                    and total_bytes > stop_after_bytes
+                                ):
+                                    stopped = True
+                                    break
                 finally:
                     os.close(cur_fd)
         finally:
@@ -1034,7 +1053,13 @@ class ConversationWorkspaceStore:
                         old_size, is_new = self._prepare_existing_for_write(
                             parent_fd, parts[-1], expected_sha256
                         )
-                        used_bytes, used_files = self._walk_usage(conv_fd)
+                        # The threshold that makes the walk stop at the entry the
+                        # projection below first crosses, so a big tree is not paid
+                        # for on every write.
+                        used_bytes, used_files = self._walk_usage(
+                            conv_fd,
+                            stop_after_bytes=self.max_bytes + old_size - len(data),
+                        )
                         projected_bytes = used_bytes - old_size + len(data)
                         projected_files = used_files + (1 if is_new else 0)
                         if (
@@ -1156,7 +1181,10 @@ class ConversationWorkspaceStore:
                                 "file_too_large",
                                 f"edited size {len(new_data)} exceeds max_file_bytes {self.max_file_bytes}",
                             )
-                        used_bytes, _ = self._walk_usage(conv_fd)
+                        used_bytes, _ = self._walk_usage(
+                            conv_fd,
+                            stop_after_bytes=self.max_bytes + st.st_size - len(new_data),
+                        )
                         if used_bytes - st.st_size + len(new_data) > self.max_bytes:
                             raise WorkspaceStoreError(
                                 "quota_exceeded",
@@ -2221,9 +2249,25 @@ class ConversationWorkspaceStore:
                             old_size = 0
                             is_new = True
 
-                        used_bytes, used_files = self._walk_usage(conv_fd)
-                        if isinstance(source, (bytes, bytearray, memoryview)):
-                            raw = bytes(source)
+                        # The walk stops at the entry the projection below first
+                        # crosses, so a big tree is not paid for on every copy. A
+                        # stream has no incoming size to fold into that threshold,
+                        # and its quota check is incremental per chunk in
+                        # `_stream_atomic_write_in_dir`, so it keeps the exact walk.
+                        raw = (
+                            bytes(source)
+                            if isinstance(source, (bytes, bytearray, memoryview))
+                            else None
+                        )
+                        used_bytes, used_files = self._walk_usage(
+                            conv_fd,
+                            stop_after_bytes=(
+                                None
+                                if raw is None
+                                else self.max_bytes + old_size - len(raw)
+                            ),
+                        )
+                        if raw is not None:
                             size = len(raw)
                             if size > self.max_file_bytes:
                                 raise WorkspaceStoreError(
