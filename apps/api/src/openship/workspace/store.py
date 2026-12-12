@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import difflib
 import fcntl
 import hashlib
@@ -264,6 +265,169 @@ def _decode_utf8_text(raw: bytes) -> str:
         return raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         raise WorkspaceStoreError("binary_file", "file is not valid UTF-8 text") from exc
+
+
+_WINDOW_READ_CHUNK = 64 * 1024
+_LINE_BREAK_RE = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _stream_windowed_read(
+    fd: int,
+    st: os.stat_result,
+    *,
+    start_line: int,
+    max_lines: int,
+    max_bytes: int,
+    max_file_bytes: int,
+) -> tuple[list[str], int, int, bool, str]:
+    """Read a file once, hashing every byte while retaining only the window.
+
+    The digest and `total_lines` always describe the whole file; the retained
+    `content` is bounded by `max_lines` and `max_bytes`. `truncated` keeps its
+    old meaning: at least one line after the window was not included. Line
+    splitting mirrors `str.splitlines()` (including CRLF and the Unicode break
+    characters), but only the current in-window line is buffered.
+    """
+    if st.st_size > max_file_bytes:
+        raise WorkspaceStoreError(
+            "file_too_large",
+            f"file size {st.st_size} exceeds limit {max_file_bytes}",
+        )
+
+    hasher = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+
+    window: list[str] = []
+    window_bytes = 0
+    total_lines = 0
+    end_line = start_line - 1
+    truncated = False
+    window_open = True
+    limit_reached = False
+    pending_cr = False
+    pending_line = False
+    line_parts: list[str] = []
+    line_len = 0
+    line_oversized = False
+    total_read = 0
+
+    def retain_current_line() -> bool:
+        return window_open and total_lines + 1 >= start_line
+
+    def append_segment(segment: str) -> None:
+        nonlocal line_len, line_oversized
+        if not retain_current_line():
+            return
+        room = max_bytes - line_len
+        if room <= 0:
+            line_oversized = True
+            return
+        if len(segment) > room:
+            line_parts.append(segment[:room])
+            line_len = max_bytes
+            line_oversized = True
+        else:
+            line_parts.append(segment)
+            line_len += len(segment)
+
+    def complete_line() -> None:
+        nonlocal total_lines, end_line, truncated, window_open, limit_reached
+        nonlocal window_bytes, line_parts, line_len, line_oversized, pending_line
+        total_lines += 1
+        lineno = total_lines
+        if window_open and lineno >= start_line:
+            formatted = f"{lineno}: {''.join(line_parts)}"
+            separator = 1 if window else 0
+            encoded = formatted.encode("utf-8")
+            if line_oversized or window_bytes + separator + len(encoded) > max_bytes:
+                if not window:
+                    # Keep a prefix of the first line while honoring max_bytes.
+                    window.append(encoded[:max_bytes].decode("utf-8", errors="ignore"))
+                    end_line = lineno
+                truncated = True
+                window_open = False
+            else:
+                window.append(formatted)
+                window_bytes += separator + len(encoded)
+                end_line = lineno
+                if len(window) >= max_lines:
+                    window_open = False
+                    limit_reached = True
+        elif limit_reached:
+            truncated = True
+        line_parts = []
+        line_len = 0
+        line_oversized = False
+        pending_line = False
+
+    def consume(text: str, *, final: bool) -> None:
+        nonlocal pending_cr, pending_line
+        pos = 0
+        length = len(text)
+        if pending_cr:
+            pending_cr = False
+            if length and text[0] == "\n":
+                pos = 1
+        while pos < length:
+            match = _LINE_BREAK_RE.search(text, pos)
+            if match is None:
+                segment = text[pos:]
+                if segment:
+                    append_segment(segment)
+                    pending_line = True
+                return
+            break_at = match.start()
+            segment = text[pos:break_at]
+            if segment:
+                append_segment(segment)
+                pending_line = True
+            complete_line()
+            if text[break_at] == "\r":
+                if break_at + 1 >= length:
+                    if not final:
+                        pending_cr = True
+                        return
+                    pos = break_at + 1
+                elif text[break_at + 1] == "\n":
+                    pos = break_at + 2
+                else:
+                    pos = break_at + 1
+            else:
+                pos = break_at + 1
+
+    while True:
+        chunk = os.read(fd, _WINDOW_READ_CHUNK)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if total_read > max_file_bytes:
+            raise WorkspaceStoreError(
+                "file_too_large", f"file exceeds limit {max_file_bytes}"
+            )
+        if b"\x00" in chunk:
+            raise WorkspaceStoreError(
+                "binary_file", "binary files with NUL bytes are not supported"
+            )
+        hasher.update(chunk)
+        try:
+            text = decoder.decode(chunk)
+        except UnicodeDecodeError as exc:
+            raise WorkspaceStoreError(
+                "binary_file", "file is not valid UTF-8 text"
+            ) from exc
+        if text:
+            consume(text, final=False)
+
+    try:
+        tail = decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        raise WorkspaceStoreError("binary_file", "file is not valid UTF-8 text") from exc
+    if tail:
+        consume(tail, final=True)
+    if pending_line:
+        complete_line()
+
+    return window, total_lines, end_line, truncated, hasher.hexdigest()
 
 
 def _bound_unified_diff(diff_lines: list[str]) -> tuple[str, bool]:
@@ -790,7 +954,16 @@ class ConversationWorkspaceStore:
                     try:
                         file_fd, st = self._open_regular_file(parent_fd, parts[-1])
                         try:
-                            raw = self._read_fd_bounded(file_fd, st)
+                            window, total_lines, end_line, truncated, sha256 = (
+                                _stream_windowed_read(
+                                    file_fd,
+                                    st,
+                                    start_line=start_line,
+                                    max_lines=max_lines,
+                                    max_bytes=max_bytes,
+                                    max_file_bytes=self.max_file_bytes,
+                                )
+                            )
                         finally:
                             os.close(file_fd)
                     finally:
@@ -799,11 +972,6 @@ class ConversationWorkspaceStore:
                     os.close(conv_fd)
             finally:
                 os.close(root_fd)
-
-        text = _decode_utf8_text(raw)
-        sha256 = hashlib.sha256(raw).hexdigest()
-        lines = text.splitlines()
-        total_lines = len(lines)
 
         if total_lines == 0 or start_line > total_lines:
             return {
@@ -816,32 +984,6 @@ class ConversationWorkspaceStore:
                 "content": "",
             }
 
-        formatted_lines: list[str] = []
-        used_bytes = 0
-        truncated = False
-        end_line = start_line - 1
-
-        for idx in range(start_line - 1, total_lines):
-            if len(formatted_lines) >= max_lines:
-                truncated = True
-                break
-            lineno = idx + 1
-            formatted = f"{lineno}: {lines[idx]}"
-            sep_bytes = 1 if formatted_lines else 0
-            encoded = formatted.encode("utf-8")
-            if used_bytes + sep_bytes + len(encoded) > max_bytes:
-                if not formatted_lines:
-                    # Include prefix of the first line while honoring max_bytes.
-                    budget = max_bytes
-                    clipped = encoded[:budget].decode("utf-8", errors="ignore")
-                    formatted_lines.append(clipped)
-                    end_line = lineno
-                truncated = True
-                break
-            formatted_lines.append(formatted)
-            used_bytes += sep_bytes + len(encoded)
-            end_line = lineno
-
         return {
             "path": "/".join(parts),
             "start_line": start_line,
@@ -849,7 +991,7 @@ class ConversationWorkspaceStore:
             "total_lines": total_lines,
             "truncated": truncated,
             "sha256": sha256,
-            "content": "\n".join(formatted_lines),
+            "content": "\n".join(window),
         }
 
     def write_file(

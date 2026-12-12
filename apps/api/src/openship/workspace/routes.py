@@ -522,7 +522,10 @@ async def slice_conversation_workspace_file(
     conversation = _require_owned_conversation(db, user.id, conversation_id)
     store = configured_workspace_store()
     try:
-        return store.read_file(
+        # The whole file is hashed and scanned before the window returns, so the
+        # read runs in a thread: the event loop keeps serving every other request.
+        return await asyncio.to_thread(
+            store.read_file,
             conversation.id,
             path,
             start_line=start_line,
@@ -549,7 +552,11 @@ async def download_conversation_workspace_file(
     conversation = _require_owned_conversation(db, user.id, conversation_id)
     store = configured_workspace_store()
     try:
-        file_fd, st, leaf = _open_verified_download(store, conversation.id, path)
+        # Opening, locking, and verifying the file touches the filesystem, so it
+        # runs in a thread: the event loop keeps serving every other request.
+        file_fd, st, leaf = await asyncio.to_thread(
+            _open_verified_download, store, conversation.id, path
+        )
     except WorkspaceStoreError as exc:
         _raise_workspace_store_http_error(exc)
 

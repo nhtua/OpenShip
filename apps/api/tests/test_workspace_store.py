@@ -200,6 +200,100 @@ def test_write_read_cas_and_binary_refusal(tmp_path: Path) -> None:
         assert exc_info.value.code == "binary_file"
 
 
+def test_read_file_buffers_only_the_requested_window(tmp_path: Path) -> None:
+    import gc
+    import tracemalloc
+
+    store = _make_store(tmp_path, max_file_bytes=16 * 1024 * 1024)
+    cid = uuid4()
+    line_count = 200_000
+    lines = [f"{i:07d} " + "x" * 55 for i in range(1, line_count + 1)]
+    full = ("\n".join(lines) + "\n").encode("utf-8")
+    assert len(full) > 12 * 1024 * 1024
+
+    conv_dir = store.ensure_conversation_dir(cid)
+    (conv_dir / "large.txt").write_bytes(full)
+    expected_sha256 = hashlib.sha256(full).hexdigest()
+    del full, lines
+    gc.collect()
+
+    tracemalloc.start()
+    try:
+        result = store.read_file(
+            cid, "large.txt", start_line=150_001, max_lines=50, max_bytes=64 * 1024
+        )
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # The whole 12 MB file must never be buffered: only the requested window.
+    assert peak < 4 * 1024 * 1024
+    expected = "\n".join(f"{n}: {n:07d} " + "x" * 55 for n in range(150_001, 150_051))
+    assert result["content"] == expected
+    assert len(result["content"].encode("utf-8")) <= 64 * 1024
+    assert result["path"] == "large.txt"
+    assert result["start_line"] == 150_001
+    assert result["end_line"] == 150_050
+    assert result["total_lines"] == line_count
+    assert result["truncated"] is True
+    # The digest covers the whole file even though only one window was kept.
+    assert result["sha256"] == expected_sha256
+
+
+def test_read_file_stops_at_the_byte_cap_for_a_wide_window(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    body = "".join(f"{i:03d}-" + "y" * 76 + "\n" for i in range(1, 401))
+    store.write_file(cid, "wide.txt", body)
+
+    result = store.read_file(cid, "wide.txt", start_line=1, max_lines=400, max_bytes=4096)
+
+    assert len(result["content"].encode("utf-8")) <= 4096
+    assert result["truncated"] is True
+    assert result["total_lines"] == 400
+    assert result["sha256"] == hashlib.sha256(body.encode("utf-8")).hexdigest()
+    rendered = result["content"].split("\n")
+    assert rendered[0] == "1: 001-" + "y" * 76
+    for line in rendered:
+        lineno, _, content = line.partition(": ")
+        assert content == f"{int(lineno):03d}-" + "y" * 76
+
+
+def test_read_file_handles_a_crlf_split_across_read_chunks(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    # The first read chunk ends exactly on the CR of the first CRLF pair.
+    text = "a" * 65535 + "\r\n" + "second\r\nthird\n"
+    store.write_file(cid, "boundary.txt", text)
+
+    result = store.read_file(cid, "boundary.txt", start_line=2, max_lines=1)
+
+    assert result["content"] == "2: second"
+    assert result["start_line"] == 2
+    assert result["end_line"] == 2
+    assert result["total_lines"] == 3
+    assert result["truncated"] is True
+    assert result["sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_read_file_splits_lines_like_str_splitlines(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    text = "a\r\nb\rc\vd\fe\x1cf\x1dg\x1eh\x85i\u2028j\u2029k\n"
+    store.write_file(cid, "mixed.txt", text)
+    expected = text.splitlines()
+
+    result = store.read_file(
+        cid, "mixed.txt", start_line=1, max_lines=100, max_bytes=64 * 1024
+    )
+
+    assert result["total_lines"] == len(expected)
+    assert result["content"] == "\n".join(
+        f"{offset + 1}: {line}" for offset, line in enumerate(expected)
+    )
+    assert result["truncated"] is False
+
+
 def test_edit_file_unique_ambiguous_and_line_range(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
     cid = uuid4()
