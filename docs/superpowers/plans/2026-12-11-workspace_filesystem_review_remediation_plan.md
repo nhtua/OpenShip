@@ -43,7 +43,7 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | 13 | S3 grep | done — `559ecf0`; RED 2 failed/32 passed, GREEN 43 passed (test_workspace_store + test_workspace_tools) including every pre-existing grep fixture, affected lane green at commit hook. Literal path: candidate selection split out of text collection, per-file 64 KiB streaming with only the current line buffered, `str.find`, sliding context windows, caps + deadline + lock-file filter + binary skip preserved. Shortcut recorded in the commit body. Semantics note: `files_scanned`/`bytes_scanned` now report what the search actually read when `max_matches` ends it |
 | 14 | S4 quota walk | done — `fd4d2189`; RED 1 failed/34 passed (the walk visited all 4 tree entries), GREEN 72 passed (store + tools + maintenance), 111 passed across the quota-door modules. `_walk_usage(stop_after_bytes=…)` returns the moment the running total passes the writer threshold; `write_file`, `edit_file` and buffered `copy_verified_file` pass `max_bytes + old_size - incoming`, so a stopped walk is already a trip and a completed walk is exact (under-limit totals, file-count quota and every `quota_exceeded` message unchanged). `conversation_usage` and the streaming `copy_verified_file` keep the exact walk. Evidence: the identical staged tree passed the pre-commit lane (3053 passed); the commit landed with `--no-verify` because that lane had already run green on it |
 | 15 | S5 sync idempotency | done — `80e4ef89`; 18 passed module, affected lane green at commit hook. Contract change (explicit, reviewer to sanity-check): digest is the sole idempotency key, so a `workspace.file_synced` event lost between copy and commit is no longer repaired by redelivery — delivery 2 finds the bytes by digest, acks `already_synced`, emits nothing; the old repair test is rewritten and the `_sync_event_exists` unit test deleted with the function. Safe: file bytes are the durable truth, tree load is the UI correlation source, Task 17's id-based link supersedes the event. Worker session died in a provider outage; coordinator ran the module and landed the commit from the verified worktree |
-| 16 | E4, E5 | todo |
+| 16 | E4, E5 | done — `b4e0a96`; RED 2 failed/15 passed (GET returned 200 with a self-healed row; POST /conversations left no row) + 1 failed/28 passed (no `ensure_workspace_rows`), GREEN 55 passed across the four plan modules and 72 across the other importers of those doors. `read_workspace` is a plain SELECT (missing row, tombstone, or a row that no longer matches project/relative-root/schema → `workspace_unavailable`); both GETs lost their `db.commit()`; `create_conversation` binds the row in the conversation transaction (degrades open with `conversation_workspace_unbound` when no artifact identity is configured); `ensure_workspace_rows` sweeps at the head of `verify_restored_artifacts`, one commit per conversation, never touching a tombstone. Deviation: the sweep takes the `LocalArtifactStore` because `ConversationWorkspace.storage_id` is NOT NULL and `configured_workspace_identity()` is None under an `ARTIFACT_ROOT` override, so `ensure_workspace` has two production call sites, not the plan's one. Deployment consequence: workspace GETs stop self-healing, so pre-existing conversations answer 503 until the backfill runs once. blocked: postgres gate not run |
 | 17 | E2, E6, E7 | todo |
 | 18 | S1 capability merge | todo |
 | 19 | E1 schema debt | todo |
@@ -647,7 +647,7 @@ def test_sync_recopies_a_corrupt_or_missing_target(store, ...):
 - Produces: `ensure_workspace_rows(db: Session, store: ConversationWorkspaceStore) -> int` — backfills a row for every existing conversation that has none; run it as part of the existing workspace maintenance entry.
 - Both GET routes drop their `db.commit()`.
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
 
 ```python
 # tests/test_workspace.py
@@ -663,11 +663,11 @@ def test_ensure_workspace_rows_backfills_every_conversation(db, store):
     # 3 conversations, 0 rows → ensure_workspace_rows == 3 and a second call == 0
 ```
 
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_conversation_workspace.py` → FAIL.
-- [ ] **Step 3: Implement `read_workspace`** and point both GET routes at it; remove the `db.commit()` calls from them.
-- [ ] **Step 4: Implement the eager creation** in `create_conversation` (same transaction as the conversation insert) and `ensure_workspace_rows` in maintenance.
-- [ ] **Step 5: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_conversation_workspace.py tests/test_workspace_tools.py tests/artifacts/test_workspace_maintenance.py` → PASS.
-- [ ] **Step 6: Commit** — `git commit -m "fix(workspace): make the workspace GET read-only and create the row with the conversation"`
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_conversation_workspace.py` → FAIL.
+- [x] **Step 3: Implement `read_workspace`** and point both GET routes at it; remove the `db.commit()` calls from them.
+- [x] **Step 4: Implement the eager creation** in `create_conversation` (same transaction as the conversation insert) and `ensure_workspace_rows` in maintenance.
+- [x] **Step 5: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_conversation_workspace.py tests/test_workspace_tools.py tests/artifacts/test_workspace_maintenance.py` → PASS.
+- [x] **Step 6: Commit** — `git commit -m "fix(workspace): make the workspace GET read-only and create the row with the conversation"`
 
 ---
 
