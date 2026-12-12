@@ -407,6 +407,9 @@ def test_classify_revision_v2_gates_on_capability_scope_risk_tier_and_mutating_t
             summary="Analyze",
             steps=(py_step,),
         )
+        # Review C4: python_execute is a mutating_local step now, so in copilot
+        # mode an alias change on its step is a gated mutating edit and crosses
+        # the scope boundary, exactly like the dummy mutating step below.
         assert (
             classify_revision(
                 py_plan,
@@ -414,6 +417,34 @@ def test_classify_revision_v2_gates_on_capability_scope_risk_tier_and_mutating_t
                     update={
                         "revision": 2,
                         "steps": (py_step.model_copy(update={"output_aliases": ("a.json", "b.json")}),),
+                    }
+                ),
+            )
+            == "expanded_scope"
+        )
+
+        # The original case-2 intent survives on a read-only step: an alias
+        # change within an already-present capability and <= max risk tier is
+        # material, not expanded_scope.
+        ro_step = TaskStepV2(
+            id="r1",
+            title="Read",
+            capability=read_ref,
+            output_aliases=("r.json",),
+        )
+        ro_plan = TaskPlanV2(
+            revision=1,
+            goal="Read",
+            summary="Read",
+            steps=(ro_step,),
+        )
+        assert (
+            classify_revision(
+                ro_plan,
+                ro_plan.model_copy(
+                    update={
+                        "revision": 2,
+                        "steps": (ro_step.model_copy(update={"output_aliases": ("r.json", "r2.json")}),),
                     }
                 ),
             )
@@ -441,7 +472,9 @@ def test_classify_revision_v2_gates_on_capability_scope_risk_tier_and_mutating_t
             == "expanded_scope"
         )
 
-        # 4) expanded_scope (b): escalating risk_tier above previous max (read_only_local -> read_only_external).
+        # 4) expanded_scope (b): introducing a capability ID absent from the
+        # previous plan expands scope even when the previous capability already
+        # sits at the top mutating_local tier (python_execute after review C4).
         assert (
             classify_revision(
                 py_plan,
@@ -767,3 +800,63 @@ def test_classify_revision_v3_auto_allows_mutating_local_while_mutating_external
     finally:
         unregister_tool_definition(local_id)
         unregister_tool_definition(ext_id)
+
+
+def test_an_unplanned_python_step_gates_in_auto_mode():
+    """Review C4 / spec A2: python_execute is a mutating_local step.
+
+    In auto mode the plan gate fires only for mutating_external per-step, but
+    a revision that brings a python step into a plan which never approved the
+    mutating tier still crosses the scope boundary (expanded_scope), so the
+    plan gate stops it before dispatch. The same step proceeds without a gate
+    only inside a plan that names python_execute and declares the
+    mutating_local tier - the shape the auto planner produces.
+    """
+    from src.openship.capabilities.catalog import list_capability_manifests
+    from src.openship.capabilities.contracts import CapabilityRef
+    from src.openship.runs.tasks.routing import classify_revision
+    from src.openship.runs.tasks.v6_contracts import (
+        MilestoneV3,
+        TaskPlanV3,
+        TaskStepV2,
+    )
+
+    manifests = {item.id: item for item in list_capability_manifests()}
+    py_m = manifests["python_execute"]
+    py_ref = CapabilityRef(
+        id=py_m.id, version=py_m.version, manifest_digest=py_m.manifest_digest
+    )
+
+    m1 = MilestoneV3(id="m1", title="Run", phase="act", status="active")
+    read_step = TaskStepV2(id="s1", title="Inspect", milestone_id="m1")
+    py_step = TaskStepV2(id="s2", title="Analyze", milestone_id="m1", capability=py_ref)
+    with_py = (read_step, py_step)
+
+    # plan_approved=False: the plan never approved python_execute, so a
+    # revision adding the python step is expanded_scope and the plan gate
+    # stops it before dispatch.
+    unapproved = TaskPlanV3(
+        revision=1,
+        goal="Inspect then analyze",
+        summary="Inspect, then analyze",
+        approved_capabilities=(),
+        max_risk_tier="read_only_local",
+        milestones=(m1,),
+        steps=(read_step,),
+    )
+    proposed = unapproved.model_copy(update={"revision": 2, "steps": with_py})
+    assert classify_revision(unapproved, proposed, mode="auto") == "expanded_scope"
+
+    # The capability id is approved but the tier is not (the pre-C4 planner
+    # shape): the python step still escalates past the approved maximum tier,
+    # so auto mode gates it as well.
+    id_only = unapproved.model_copy(update={"approved_capabilities": ("python_execute",)})
+    proposed_id_only = id_only.model_copy(update={"revision": 2, "steps": with_py})
+    assert classify_revision(id_only, proposed_id_only, mode="auto") == "expanded_scope"
+
+    # plan_approved=True: the plan names python_execute and declares the
+    # mutating_local tier, so the same addition is material and the planned
+    # step proceeds without a gate.
+    approved = id_only.model_copy(update={"max_risk_tier": "mutating_local"})
+    proposed_approved = approved.model_copy(update={"revision": 2, "steps": with_py})
+    assert classify_revision(approved, proposed_approved, mode="auto") == "material"

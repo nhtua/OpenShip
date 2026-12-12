@@ -167,6 +167,28 @@ def test_runtime_requirements_key_changes_with_workspace_conversation_id():
     assert req_a1.key != req_b.key
 
 
+def test_the_mounted_python_capability_declares_its_workspace_contract():
+    """Review C4: the planner-facing description states the /workspace contract.
+
+    The bind mount gives the sandbox the conversation's mutable tree, so the
+    description the planner reads must say so: declared outputs go to
+    OPENSHIP_OUTPUT_DIR and become artifacts, and writing /workspace is a
+    local mutation, not an output channel.
+    """
+    from src.openship.capabilities.catalog import list_capability_manifests
+    from src.openship.capabilities.definitions import get_tool_definition
+
+    manifest = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    description = get_tool_definition(manifest).description
+
+    assert "OPENSHIP_OUTPUT_DIR" in description
+    assert "/workspace" in description
+    assert "local mutation" in description
+    assert "not an output channel" in description
+
+
 @pytest.mark.asyncio
 async def test_client_create_attaches_workspace_volume_when_configured(monkeypatch):
     conv_id = uuid4()

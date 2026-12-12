@@ -1226,7 +1226,10 @@ def _builtin_definition(manifest: CapabilityManifestLike) -> ToolDefinitionEntry
             description=("Execute Python in the configured sandbox. Supply Python source or an "
                          "authorized source artifact, selected input artifacts and declared outputs. "
                          "Read from OPENSHIP_INPUT_DIR and write to OPENSHIP_OUTPUT_DIR; "
-                         "parameters are in OPENSHIP_PARAMETERS. No network or host access."),
+                         "parameters are in OPENSHIP_PARAMETERS. No network or host access. "
+                         "Declared outputs go to OPENSHIP_OUTPUT_DIR and become artifacts. "
+                         "/workspace is the conversation's mutable tree; writing it is a local "
+                         "mutation, not an output channel."),
             argument_model=PythonArguments, result_model=PythonResult,
             handler=python_execute, handler_result_model=PythonObservation,
             output_validator=validate_python_observation,
@@ -1242,7 +1245,7 @@ def _builtin_definition(manifest: CapabilityManifestLike) -> ToolDefinitionEntry
                 "params from OPENSHIP_PARAMETERS, and write declared output_media "
                 "files to OPENSHIP_OUTPUT_DIR."
             ),
-            risk_tier="read_only_local",
+            risk_tier="mutating_local",
             profile_requirement=ProfileRequirement(required=True),
             io_traits=CapabilityIOTraits(
                 produces_artifact=True,

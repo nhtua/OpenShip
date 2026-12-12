@@ -294,8 +294,28 @@ def test_builtin_descriptors_match_declarative_traits():
     assert py.io_traits.max_output_aliases == 16
     assert py.io_traits.requires_prior_read is False
     assert py.profile_requirement == ProfileRequirement(required=True)
-    assert py.risk_tier == "read_only_local"
+    assert py.risk_tier == "mutating_local"
     assert py.verification_mode == "artifact_criteria"
+
+
+def test_python_execute_is_tiered_as_a_local_mutation():
+    """Review C4: the mounted Python capability is a conversation-local mutation.
+
+    The sandbox bind mount gives Python the conversation's read-write
+    /workspace tree, so arbitrary code inside that mount is never an ad-hoc
+    read-only call: the definition risk_tier declares ``mutating_local``.
+    """
+    manifest = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    definition = get_tool_definition(manifest)
+    descriptor = definition.to_descriptor()
+
+    # The manifest effect change is deferred to the gateway-adaptation task
+    # (plan Task 21): effect routes gateway dispatch, and the in-process local
+    # path cannot publish PythonObservation or stage python outputs yet.
+    assert descriptor.risk_tier == "mutating_local"
+    assert descriptor.io_traits.produces_artifact is True
 
 
 def test_python_execute_projects_execution_reports_and_exceptions():
