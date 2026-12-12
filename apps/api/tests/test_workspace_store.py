@@ -4,9 +4,12 @@ LocalArtifactStore anchor layout."""
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import stat
+import threading
+import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -441,6 +444,146 @@ def test_concurrent_processes_writing_one_conversation_do_not_drift(
         if entry.name.startswith(_TMP_PREFIX)
     ]
     assert leftovers == []
+
+
+def _wait_for_second_fd_on(path: Path, timeout: float = 10.0) -> None:
+    """Wait until this process holds two fds on ``path``.
+
+    The main thread's own fd plus the writer thread's: that proves the writer
+    opened the lock file and is about to block on the flock the main thread
+    holds. Polling real state (not sleeps) keeps the interleaving
+    deterministic — the writer cannot acquire while the external LOCK_EX is
+    held on that inode, so the purge race below is exercised every run.
+    """
+    target = str(path)
+    deadline = time.monotonic() + timeout
+    while True:
+        count = 0
+        try:
+            fd_entries = list(Path("/proc/self/fd").iterdir())
+        except OSError:
+            fd_entries = []
+        for fd_path in fd_entries:
+            try:
+                if os.readlink(fd_path) == target:
+                    count += 1
+            except OSError:
+                continue
+        if count >= 2:
+            return
+        if time.monotonic() > deadline:
+            pytest.fail(f"writer never opened {target}")
+        time.sleep(0.01)
+
+
+def test_write_file_succeeds_when_the_held_lock_inode_is_purged(
+    tmp_path: Path,
+) -> None:
+    """A writer blocked on the conversation flock wakes onto the purged
+    lock file's inode; the write must still land in a readable file."""
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    store.write_file(cid, "seed.txt", "seed\n")
+    conv_dir = store.conversation_dir(cid)
+    lock_path = conv_dir / _LOCK_NAME
+
+    held_fd = os.open(lock_path, os.O_RDWR)
+    fcntl.flock(held_fd, fcntl.LOCK_EX)
+    done = threading.Event()
+    errors: list[BaseException] = []
+
+    def writer() -> None:
+        try:
+            store.write_file(cid, "after.txt", "payload\n")
+        except Exception as exc:  # noqa: BLE001 - surface writer failures on the main thread.
+            errors.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        _wait_for_second_fd_on(lock_path)
+        # Simulate purge_conversation_dir: unlink the children (including the
+        # lock file the writer is blocked on), then rmdir the conversation
+        # dir, then release the external flock so the writer wakes.
+        os.unlink(lock_path)
+        for entry in os.scandir(conv_dir):
+            os.unlink(entry.path)
+        os.rmdir(conv_dir)
+        fcntl.flock(held_fd, fcntl.LOCK_UN)
+        os.close(held_fd)
+        held_fd = -1
+        assert done.wait(timeout=10), "writer never finished"
+        assert not errors, f"writer failed across the purge race: {errors}"
+        assert store.read_file(cid, "after.txt")["content"] == "1: payload"
+    finally:
+        if held_fd >= 0:
+            os.close(held_fd)
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+
+def test_write_lock_revalidates_after_the_lock_inode_is_purged(
+    tmp_path: Path,
+) -> None:
+    """Review defect: a writer blocked on flock against inode I wakes after
+    purge unlinked `.workspace-lock` and rmdirs the conversation dir. Holding
+    the dead-inode lock silently breaks serialization, so the lock must
+    revalidate the inode after acquisition and retry onto a live one."""
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    store.write_file(cid, "seed.txt", "seed\n")
+    conv_dir = store.conversation_dir(cid)
+    lock_path = conv_dir / _LOCK_NAME
+
+    held_fd = os.open(lock_path, os.O_RDWR)
+    fcntl.flock(held_fd, fcntl.LOCK_EX)
+    acquired = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+
+    def writer() -> None:
+        try:
+            with store._conversation_write_lock(cid):
+                acquired.set()
+                release.wait(timeout=10)
+        except Exception as exc:  # noqa: BLE001 - surface writer failures on the main thread.
+            errors.append(exc)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        _wait_for_second_fd_on(lock_path)
+        # The writer cannot have acquired yet: it must flock the same inode
+        # the external fd holds LOCK_EX on.
+        assert not acquired.is_set()
+        # Simulate purge_conversation_dir's unlink + rmdir, then release.
+        os.unlink(lock_path)
+        for entry in os.scandir(conv_dir):
+            os.unlink(entry.path)
+        os.rmdir(conv_dir)
+        fcntl.flock(held_fd, fcntl.LOCK_UN)
+        os.close(held_fd)
+        held_fd = -1
+        assert acquired.wait(timeout=10), "writer never re-acquired after the purge"
+        assert not errors, f"writer failed across the purge race: {errors}"
+        # The writer must now hold a LIVE inode: the lock path exists again
+        # and is exclusively locked, so a non-blocking external flock is
+        # refused. Pre-fix the writer sits on the dead inode and the purged
+        # dir is gone, so the probe raises FileNotFoundError instead.
+        probe_fd = os.open(lock_path, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe_fd)
+    finally:
+        if held_fd >= 0:
+            os.close(held_fd)
+        release.set()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
 
 
 def test_quota_walk_and_listings_ignore_the_lock_file(tmp_path: Path) -> None:

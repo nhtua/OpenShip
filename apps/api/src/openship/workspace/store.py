@@ -68,6 +68,8 @@ _DIFF_MAX_LINES = 200
 _DIFF_MAX_BYTES = 12 * 1024
 _REGEX_BATCH_MAX_FILES = 256
 _REGEX_BATCH_MAX_BYTES = 2 * 1024 * 1024
+_LOCK_MAX_ATTEMPTS = 8
+_LOCK_RETRY_DELAY_SECONDS = 0.05
 
 _POSIX_ERROR_MAP = {
     "unavailable": "workspace_unavailable",
@@ -348,25 +350,66 @@ class ConversationWorkspaceStore:
         store's byte-level checks catch its writes), and the API explorer never
         writes. The lock file is created inside the conversation dir, so a
         writer may materialize an otherwise absent conversation dir.
+
+        Revalidation invariant: purge unlinks the lock file and rmdirs the
+        conversation dir while a writer can be blocked on its flock, so a
+        writer that wakes may hold a lock on a dead inode that no future
+        writer will ever contend on. After every acquisition the lock
+        re-checks that the path still resolves to the locked inode
+        (`st_ino`/`st_dev`) and retries on a fresh open until it does, so
+        held locks stay mutually exclusive.
         """
         with self._conv_rlock(conv_id):
             root_fd = self._open_root()
             conv_fd = -1
             lock_fd = -1
             try:
-                conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=True)
-                lock_fd = os.open(
-                    _LOCK_NAME,
-                    os.O_RDWR | os.O_CREAT | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-                    0o600,
-                    dir_fd=conv_fd,
-                )
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                except OSError as exc:
-                    raise _map_open_error(
-                        exc, f"failed to lock conversation {conv_id}"
-                    ) from exc
+                for _attempt in range(_LOCK_MAX_ATTEMPTS):
+                    conv_fd, _ = self._open_conv_dir(root_fd, conv_id, create=True)
+                    lock_fd = os.open(
+                        _LOCK_NAME,
+                        os.O_RDWR | os.O_CREAT | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                        0o600,
+                        dir_fd=conv_fd,
+                    )
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    except OSError as exc:
+                        raise _map_open_error(
+                            exc, f"failed to lock conversation {conv_id}"
+                        ) from exc
+                    try:
+                        path_st = os.stat(
+                            _LOCK_NAME, dir_fd=conv_fd, follow_symlinks=False
+                        )
+                        fd_st = os.fstat(lock_fd)
+                        stale = (path_st.st_ino, path_st.st_dev) != (
+                            fd_st.st_ino,
+                            fd_st.st_dev,
+                        )
+                    except OSError:
+                        # The dir was purged away or the file unlinked/replaced:
+                        # the lock sits on a dead inode.
+                        stale = True
+                    if not stale:
+                        break
+                    # Release the dead-inode lock and retry on a fresh open;
+                    # `_open_conv_dir(create=True)` converges on a live inode.
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass  # closing the fd releases the flock regardless
+                    os.close(lock_fd)
+                    lock_fd = -1
+                    os.close(conv_fd)
+                    conv_fd = -1
+                    time.sleep(_LOCK_RETRY_DELAY_SECONDS)
+                else:
+                    raise WorkspaceStoreError(
+                        "workspace_unavailable",
+                        f"conversation lock for {conv_id} kept resolving to a "
+                        "purged inode",
+                    )
                 yield
             finally:
                 if lock_fd >= 0:
