@@ -31,7 +31,7 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | 1 | Q1–Q5 → spec | done — `ee9027c2` docs(spec), docs-only, no test step |
 | 2 | C1 store per call | done — `9d41f843`; 6 passed targeted module, full affected lane passed at commit hook |
 | 3 | C1 lock, C6 accounting, S6 | done — `6f4a1a74`; 60 passed across the five workspace-side modules, affected lane green at commit hook. Deviations: rejection code is `invalid_path` (the plan's `invalid_arguments` is not a `WORKSPACE_ERROR_CODES` member); `purge_conversation_dir` probes before the lock to preserve the absent-conversation False contract; the cross-process smoke test passes pre-fix and serves as a regression guard — serialization evidence is the flock timing check plus the accounting/rejection/eviction tests |
-| 4 | C3 tombstone | todo |
+| 4 | C3 tombstone | done — `77d3eb19`; 35 passed tools+maintenance modules, 63 passed regression modules (other `workspace.tools` importers). Deviation: the plan's `shutil.rmtree` anchor does not exist in `maintenance.py` in this tree (purged bytes are removed inside `store.purge_conversation_dir`); the invariant comment sits above the `purge_conversation_dir` call with truthful wording |
 | 5 | C2 purge gate | done — `c65cde43`; 27 passed module, 3023 passed affected lane at commit hook. blocked: postgres gate not run (OPENSHIP_TEST_PLANNING_V2_POSTGRES / TEST_POSTGRES_URL unset) |
 | 6 | C6 move CAS, Q5 temp sweep | todo |
 | 7 | C5 deliverable declaration | todo |
@@ -235,7 +235,7 @@ def test_conversation_lock_entries_are_evicted(store):
 - Produces: `_authorize_conversation(db: Session, context: ToolInvocationContext, *, mutating: bool) -> Conversation` — unchanged name, now also refuses a tombstoned workspace for **both** reads and writes with `WorkspaceToolError("workspace_unavailable")`. `mutating=True` additionally takes `SELECT … FOR UPDATE` on the conversation row, the serialization point `workspace/service.py:33-34` already documents.
 - An absent `ConversationWorkspace` row is allowed here; Task 15 creates rows eagerly.
 
-- [ ] **Step 1: Write the failing tests** in `apps/api/tests/test_workspace_tools.py`, following that file's existing pattern of building a `Conversation`, `Project` and `ToolInvocationContext`.
+- [x] **Step 1: Write the failing tests** in `apps/api/tests/test_workspace_tools.py`, following that file's existing pattern of building a `Conversation`, `Project` and `ToolInvocationContext`. (Two tests plus a `_tombstoned_workspace` helper.)
 
 ```python
 def test_mutating_tool_refuses_a_deleted_workspace(...):
@@ -247,11 +247,11 @@ def test_read_tool_refuses_a_deleted_workspace(...):
     # same row status → workspace_list_dir raises the same code
 ```
 
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_tools.py` → FAIL (only `service.py:69` checks today, and `ensure_workspace` recreates the directory).
-- [ ] **Step 3: Implement the gate** — in `_authorize_conversation`, load the workspace row with the conversation in one query (`select(Conversation, ConversationWorkspace).where(...)`, outer join so an absent row stays allowed); when `mutating`, add `.with_for_update()` on `Conversation.id`; raise when the row exists and `ConversationWorkspace.status == "deleted"`.
-- [ ] **Step 4: Confirm the purge order stays safe** — `workspace/maintenance.py:450-460` already calls `purge_conversation_dir` (which takes the write lock from Task 3) **before** `shutil.rmtree` of the artifact subdir. Do not reorder it; add a one-line comment above the `rmtree` naming the invariant: "bytes are deleted under the conversation lock, then the artifact subdir follows."
-- [ ] **Step 5: Run the tools + maintenance modules** — `uv run python scripts/run_selected_tests.py tests/test_workspace_tools.py tests/artifacts/test_workspace_maintenance.py` → PASS.
-- [ ] **Step 6: Commit** — `git commit -m "fix(workspace): refuse workspace tools after the purge tombstone"`
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_tools.py` → FAIL (2 failed with "DID NOT RAISE WorkspaceToolError", 6 passed).
+- [x] **Step 3: Implement the gate** — in `_authorize_conversation`, load the workspace row with the conversation in one query (outer join so an absent row stays allowed); when `mutating`, add `.with_for_update(of=Conversation)`; raise when the row exists and `ConversationWorkspace.status == "deleted"` (check placed before the archive check). Existing authorization joins, archive-state check, and error vocabulary untouched; no call-site changes needed.
+- [x] **Step 4: Confirm the purge order stays safe** — deviation: no `shutil.rmtree` exists in `maintenance.py` in this tree (verified by grep and git history; purged bytes are removed inside `store.purge_conversation_dir`). The one-line invariant comment sits above the `purge_conversation_dir` call instead: "bytes are deleted under the conversation lock, then the conversation subdir follows; the tombstone above shuts every tool door." Purge order untouched.
+- [x] **Step 5: Run the tools + maintenance modules** — `uv run python scripts/run_selected_tests.py tests/test_workspace_tools.py tests/artifacts/test_workspace_maintenance.py` → PASS (35 passed). Regression: `tests/test_workspace_register_artifact.py tests/execution/test_gateway.py` → 63 passed.
+- [x] **Step 6: Commit** — `git commit -m "fix(workspace): refuse workspace tools after the purge tombstone"` (landed as `77d3eb19`)
 
 ---
 
