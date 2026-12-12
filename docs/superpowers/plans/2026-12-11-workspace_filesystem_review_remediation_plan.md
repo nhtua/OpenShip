@@ -42,7 +42,7 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | 12 | S2 trim loops | todo |
 | 13 | S3 grep | todo |
 | 14 | S4 quota walk | todo |
-| 15 | S5 sync idempotency | todo |
+| 15 | S5 sync idempotency | done — `80e4ef89`; 18 passed module, affected lane green at commit hook. Contract change (explicit, reviewer to sanity-check): digest is the sole idempotency key, so a `workspace.file_synced` event lost between copy and commit is no longer repaired by redelivery — delivery 2 finds the bytes by digest, acks `already_synced`, emits nothing; the old repair test is rewritten and the `_sync_event_exists` unit test deleted with the function. Safe: file bytes are the durable truth, tree load is the UI correlation source, Task 17's id-based link supersedes the event. Worker session died in a provider outage; coordinator ran the module and landed the commit from the verified worktree |
 | 16 | E4, E5 | todo |
 | 17 | E2, E6, E7 | todo |
 | 18 | S1 capability merge | todo |
@@ -644,10 +644,10 @@ def test_sync_recopies_a_corrupt_or_missing_target(store, ...):
     # target missing, or its sha256 differs → the consumer re-copies from the artifact
 ```
 
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_sync_consumer.py` → FAIL.
-- [ ] **Step 3: Implement the check** and delete the event scan.
-- [ ] **Step 4: Run** — same command → PASS.
-- [ ] **Step 5: Commit** — `git commit -m "fix(workspace): make upload sync idempotent by target digest"`
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_sync_consumer.py` → FAIL (the digest-match test trips its forbidden artifact factory; the lost-event test still sees the old repair event). → 18 passed after implementation.
+- [x] **Step 3: Implement the check** and delete the event scan. (`_target_already_synced`: stat + 64 KiB sha256 stream under the conversation write lock, before the artifact blob is opened; `_sync_event_exists` and the `Event` import deleted; fallback leaf only for foreign bytes at the primary.)
+- [x] **Step 4: Run** — same command → PASS (18 passed).
+- [x] **Step 5: Commit** — `git commit -m "fix(messaging): make upload sync idempotent by digest"` (landed as `80e4ef89`; the commit body carries the lost-event repair contract change)
 
 ---
 
