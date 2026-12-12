@@ -6,10 +6,11 @@ import logging
 import os
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -27,6 +28,7 @@ from src.openship.events.service import append_event
 from src.openship.runs.models import ACTIVE_RUN_STATUSES, Run
 from src.openship.runs.tasks.models import TaskInputBinding, TaskRecord, TaskStepAttempt
 from src.openship.sandboxes.models import WorkflowSandbox
+from src.openship.sandboxes.sessions import _REQUEST_LIFETIME
 from src.openship.sandboxes.source_versions import SourceVersion
 
 from .factory import configured_workspace_identity
@@ -259,7 +261,7 @@ def _ensure_workspace_not_in_use(
     conversation_id: uuid.UUID,
     project_id: uuid.UUID,
 ) -> None:
-    """Refuse purge while an active run or active sandbox holds the conversation."""
+    """Refuse purge while an active run or a live sandbox pointer holds the conversation."""
     active_run = (
         db.query(Run.id)
         .filter(
@@ -269,12 +271,23 @@ def _ensure_workspace_not_in_use(
         )
         .first()
     )
+    now = datetime.now(UTC)
+    live = or_(
+        and_(
+            WorkflowSandbox.status == "active",
+            WorkflowSandbox.expires_at > now,
+        ),
+        and_(
+            WorkflowSandbox.status == "requested",
+            WorkflowSandbox.requested_at > now - _REQUEST_LIFETIME,
+        ),
+    )
     active_sandbox = (
         db.query(WorkflowSandbox.id)
         .filter(
             WorkflowSandbox.conversation_id == conversation_id,
             WorkflowSandbox.project_id == project_id,
-            WorkflowSandbox.status.in_(("requested", "active")),
+            live,
         )
         .first()
     )

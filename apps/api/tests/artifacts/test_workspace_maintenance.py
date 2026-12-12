@@ -500,6 +500,150 @@ def test_purge_workspace_refuses_active_sandbox_with_workspace_in_use(
         assert (conv_dir / "note.txt").read_text(encoding="utf-8") == "keep me"
 
 
+def _sandbox_pointer_fixture(tmp_path, monkeypatch, db, *, sandbox_kwargs):
+    """Workspace + artifact + completed root run + one sandbox pointer row."""
+    ws_root = tmp_path / "workspaces"
+    ws_root.mkdir()
+    monkeypatch.setattr(config.settings, "workspace_root", ws_root)
+    user, project, conversation = _conversation(db)
+    store = LocalArtifactStore(tmp_path / "sandbox-guard-store", uuid.uuid4())
+    store.initialize()
+    workspace = ensure_workspace(db, user.id, conversation.id, store)
+    artifact = _saved_artifact(db, store, project, conversation, b"sandbox guard")
+    conv_dir = ConversationWorkspaceStore(ws_root).ensure_conversation_dir(
+        conversation.id
+    )
+    (conv_dir / "note.txt").write_text("keep me", encoding="utf-8")
+    root_run = Run(
+        conversation_id=conversation.id,
+        project_id=project.id,
+        status="completed",
+    )
+    db.add(root_run)
+    db.flush()
+    db.add(
+        WorkflowSandbox(
+            root_run_id=root_run.id,
+            project_id=project.id,
+            conversation_id=conversation.id,
+            provider_id="opensandbox",
+            requirements_key="req-1",
+            fence=1,
+            **sandbox_kwargs,
+        )
+    )
+    db.commit()
+    return store, workspace, artifact, conv_dir
+
+
+def test_purge_allows_a_conversation_whose_sandbox_expired(tmp_path, monkeypatch):
+    from src.openship.workspace.maintenance import plan_workspace_purge, purge_workspace
+
+    now = datetime.now(UTC)
+    with _isolated_session() as db:
+        store, workspace, artifact, conv_dir = _sandbox_pointer_fixture(
+            tmp_path,
+            monkeypatch,
+            db,
+            sandbox_kwargs={
+                "status": "active",
+                "sandbox_id": "sb-expired-1",
+                "expires_at": now - timedelta(hours=1),
+            },
+        )
+
+        plan = plan_workspace_purge(db, workspace.id)
+        report = purge_workspace(db, store, plan)
+
+        db.expire_all()
+        assert report.failed == 0
+        assert report.deleted == 1
+        assert db.get(ConversationWorkspace, workspace.id).status == "deleted"
+        assert db.get(Artifact, artifact.id).status == "deleted"
+        assert not conv_dir.exists()
+
+
+def test_purge_blocks_a_live_sandbox_pointer(tmp_path, monkeypatch):
+    from src.openship.workspace.maintenance import plan_workspace_purge, purge_workspace
+
+    now = datetime.now(UTC)
+    with _isolated_session() as db:
+        store, workspace, _artifact, conv_dir = _sandbox_pointer_fixture(
+            tmp_path,
+            monkeypatch,
+            db,
+            sandbox_kwargs={
+                "status": "active",
+                "sandbox_id": "sb-live-1",
+                "expires_at": now + timedelta(minutes=10),
+            },
+        )
+
+        plan = plan_workspace_purge(db, workspace.id)
+        with pytest.raises(HTTPException) as caught:
+            purge_workspace(db, store, plan)
+
+        assert caught.value.status_code == 409
+        assert caught.value.detail["error"]["code"] == "workspace_in_use"
+        db.expire_all()
+        assert db.get(ConversationWorkspace, workspace.id).status == "available"
+        assert (conv_dir / "note.txt").read_text(encoding="utf-8") == "keep me"
+
+
+def test_purge_blocks_a_fresh_create_intent(tmp_path, monkeypatch):
+    from src.openship.workspace.maintenance import plan_workspace_purge, purge_workspace
+
+    now = datetime.now(UTC)
+    with _isolated_session() as db:
+        store, workspace, _artifact, conv_dir = _sandbox_pointer_fixture(
+            tmp_path,
+            monkeypatch,
+            db,
+            sandbox_kwargs={
+                "status": "requested",
+                "requested_at": now,
+                "intent_id": uuid.uuid4(),
+            },
+        )
+
+        plan = plan_workspace_purge(db, workspace.id)
+        with pytest.raises(HTTPException) as caught:
+            purge_workspace(db, store, plan)
+
+        assert caught.value.status_code == 409
+        assert caught.value.detail["error"]["code"] == "workspace_in_use"
+        db.expire_all()
+        assert db.get(ConversationWorkspace, workspace.id).status == "available"
+        assert (conv_dir / "note.txt").read_text(encoding="utf-8") == "keep me"
+
+
+def test_purge_allows_a_stale_create_intent(tmp_path, monkeypatch):
+    from src.openship.workspace.maintenance import plan_workspace_purge, purge_workspace
+
+    now = datetime.now(UTC)
+    with _isolated_session() as db:
+        store, workspace, artifact, conv_dir = _sandbox_pointer_fixture(
+            tmp_path,
+            monkeypatch,
+            db,
+            sandbox_kwargs={
+                "status": "requested",
+                "requested_at": now - timedelta(hours=2),
+                "intent_id": uuid.uuid4(),
+            },
+        )
+
+        plan = plan_workspace_purge(db, workspace.id)
+        report = purge_workspace(db, store, plan)
+
+        db.expire_all()
+        assert report.failed == 0
+        assert report.deleted == 1
+        assert db.get(ConversationWorkspace, workspace.id).status == "deleted"
+        assert db.get(Artifact, artifact.id).status == "deleted"
+        assert not conv_dir.exists()
+
+
 def test_purge_workspace_deletes_conversation_workspace_dir_via_settings(
     tmp_path, monkeypatch
 ):
