@@ -38,7 +38,6 @@ from src.openship.messaging.workspace_sync_consumer import (
     WorkspaceSyncConsumer,
     _process_message,
     _sanitize_upload_filename,
-    _sync_event_exists,
 )
 from src.openship.runs.models import Event
 from src.openship.workspace.models import Project
@@ -366,12 +365,128 @@ def test_redelivering_the_same_event_skips_the_copy(tmp_path):
         assert db.query(Artifact).filter_by(conversation_id=conversation_id).count() == 1
 
 
-def test_redelivery_restores_a_sync_event_lost_with_its_commit(tmp_path, monkeypatch):
-    """Copy landed, its event commit did not: redelivery must re-emit that event.
+def test_sync_skips_when_the_target_matches_the_digest(tmp_path):
+    """A redelivery whose target already holds the bytes copies nothing.
 
-    The file copy and the ``workspace.file_synced`` event are not one atomic
-    step, so the already-synced ack has to repair the missing event instead of
-    swallowing it, or the upload sits in the workspace with no badge forever.
+    The artifact's recorded sha256 is the idempotency key (review S5): the
+    consumer probes the target under the conversation write lock before it
+    even opens the artifact blob, so a matching target acks
+    ``already_synced`` without a read of the source, a rewrite, or a second
+    event — even when no sync event exists behind the copy.
+    """
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"phase-2 upload payload\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        event = _artifact_created_event(db, conversation, artifact.id)
+        event_id = event.id
+        conversation_id = conversation.id
+
+    # The target already holds the artifact's bytes with no sync event behind
+    # it (the event was lost with its commit, or the bytes predate the sync):
+    # place them directly through the store.
+    workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+
+    def forbidden_artifact_factory():
+        raise AssertionError("the artifact store must not be opened on a digest match")
+
+    assert (
+        _process_message(
+            None,
+            TestSessionLocal,
+            forbidden_artifact_factory,
+            lambda: workspace_store,
+            _envelope(event_id),
+        )
+        == ("ack", "already_synced")
+    )
+
+    uploads = _uploads_dir(root, conversation_id)
+    assert sorted(entry.name for entry in uploads.iterdir()) == ["report.csv"]
+    assert (uploads / "report.csv").read_bytes() == content
+    info = os.lstat(uploads / "report.csv")
+    assert stat.S_ISREG(info.st_mode)
+    assert info.st_nlink == 1
+    with TestSessionLocal() as db:
+        synced = (
+            db.query(Event)
+            .filter(
+                Event.conversation_id == conversation_id,
+                Event.type == "workspace.file_synced",
+            )
+            .count()
+        )
+        assert synced == 0
+        assert db.query(Artifact).filter_by(conversation_id=conversation_id).count() == 1
+
+
+def test_sync_recopies_a_corrupt_or_missing_target(tmp_path):
+    """The digest idempotency key only skips a target that HOLDS the bytes.
+
+    A missing target is (re)copied, and a target whose sha256 differs cannot
+    be trusted, so the artifact's bytes land on the id-suffixed fallback leaf
+    while the foreign primary stays untouched (review S5).
+    """
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"verified upload bytes\n"
+
+    # (1) The target is missing: the consumer copies the artifact's bytes.
+    with TestSessionLocal() as db:
+        _user, _project, conv_missing = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conv_missing, content, "report.csv")
+        event = _artifact_created_event(db, conv_missing, artifact.id)
+        event_id = event.id
+        conversation_id = conv_missing.id
+        artifact_id = artifact.id
+
+    safe = _sanitize_upload_filename("report.csv", artifact_id)
+    stem, ext = posixpath.splitext(safe)
+    fallback_name = f"{stem}-{artifact_id.hex[:8]}{ext}"
+
+    assert _process(artifact_store, workspace_store, _envelope(event_id)) == ("ack", "synced")
+    uploads = _uploads_dir(root, conversation_id)
+    assert (uploads / safe).read_bytes() == content
+    assert not (uploads / fallback_name).exists()
+
+    # (2) The target exists with different (corrupt) bytes: the foreign leaf
+    # is preserved and the artifact's bytes are recopied on the fallback.
+    with TestSessionLocal() as db:
+        _user, _project, conv_corrupt = _conversation(db)
+        db.commit()
+        artifact_b = _ready_upload_artifact(db, artifact_store, conv_corrupt, content, "report.csv")
+        event_b = _artifact_created_event(db, conv_corrupt, artifact_b.id)
+        event_b_id = event_b.id
+        conversation_b_id = conv_corrupt.id
+        artifact_b_id = artifact_b.id
+
+    safe_b = _sanitize_upload_filename("report.csv", artifact_b_id)
+    stem_b, ext_b = posixpath.splitext(safe_b)
+    fallback_b = f"{stem_b}-{artifact_b_id.hex[:8]}{ext_b}"
+    corrupted = b"corrupted by a workspace writer\n"
+    workspace_store.write_file(conversation_b_id, f"uploads/{safe_b}", corrupted.decode())
+
+    assert _process(artifact_store, workspace_store, _envelope(event_b_id)) == ("ack", "synced")
+    uploads_b = _uploads_dir(root, conversation_b_id)
+    assert (uploads_b / safe_b).read_bytes() == corrupted
+    assert (uploads_b / fallback_b).read_bytes() == content
+    for name in (safe_b, fallback_b):
+        info = os.lstat(uploads_b / name)
+        assert stat.S_ISREG(info.st_mode)
+        assert not stat.S_ISLNK(info.st_mode)
+        assert info.st_nlink == 1
+
+
+def test_redelivery_after_a_lost_sync_event_acks_already_synced(tmp_path, monkeypatch):
+    """A sync event lost between the copy and its commit is NOT repaired.
+
+    The target's digest is the idempotency key (review S5): when redelivery
+    finds the artifact's bytes already in place, it acks ``already_synced``
+    and emits nothing. The file bytes are the durable truth, the tree load is
+    the UI's correlation source, and the id-based artifact-file link (Task 17)
+    supersedes the event — so the old event-scan repair is gone by design.
     """
     root, artifact_store, workspace_store = _unified_storage(tmp_path)
     content = b"crash payload\n"
@@ -381,7 +496,6 @@ def test_redelivery_restores_a_sync_event_lost_with_its_commit(tmp_path, monkeyp
         artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "crash.txt")
         event = _artifact_created_event(db, conversation, artifact.id)
         event_id = event.id
-        artifact_id = artifact.id
         conversation_id = conversation.id
     envelope = _envelope(event_id)
     real_append = sync_module.append_event
@@ -406,9 +520,11 @@ def test_redelivery_restores_a_sync_event_lost_with_its_commit(tmp_path, monkeyp
         )
         assert lost == 0
 
-    # Delivery 2 (redelivery after the transport recovers): the event is replayed.
+    # Delivery 2 (redelivery after the transport recovers): the target already
+    # holds the artifact's bytes, so the digest idempotency key acks
+    # ``already_synced`` — no rewrite, no re-emission of the lost event.
     monkeypatch.setattr(sync_module, "append_event", real_append)
-    assert _process(artifact_store, workspace_store, envelope) == ("ack", "synced")
+    assert _process(artifact_store, workspace_store, envelope) == ("ack", "already_synced")
     with TestSessionLocal() as db:
         rows = (
             db.query(Event)
@@ -416,11 +532,11 @@ def test_redelivery_restores_a_sync_event_lost_with_its_commit(tmp_path, monkeyp
                 Event.conversation_id == conversation_id,
                 Event.type == "workspace.file_synced",
             )
-            .all()
+            .count()
         )
-        assert len(rows) == 1
-        assert json.loads(rows[0].payload)["artifact_id"] == str(artifact_id)
+        assert rows == 0
     assert sorted(p.name for p in _uploads_dir(root, conversation_id).iterdir()) == ["crash.txt"]
+    assert (_uploads_dir(root, conversation_id) / "crash.txt").read_bytes() == content
 
 
 def test_workspace_cap_rejections_settle_with_ack_not_endless_redelivery(tmp_path):
@@ -495,53 +611,6 @@ def test_permanent_collision_at_both_upload_leaves_settles_with_ack(tmp_path):
             )
             .count()
         ) == 0
-
-
-def test_sync_event_lookup_stays_exact_over_a_long_event_history(tmp_path):
-    """One idempotency check answers on this artifact's id, not the whole history.
-
-    Redeliveries are answered by narrowing in SQL, so a conversation with a long
-    `workspace.file_synced` history answers in the matching rows only.
-    """
-    _root, _artifact_store, _workspace_store = _unified_storage(tmp_path)
-    with TestSessionLocal() as db:
-        _user, _project, conversation = _conversation(db)
-        db.commit()
-        artifact_id = uuid.uuid4()
-        for index in range(30):
-            sync_module.append_event(
-                db=db,
-                conversation_id=conversation.id,
-                run_id=None,
-                event_type="workspace.file_synced",
-                payload={
-                    "schema_version": 1,
-                    "artifact_id": str(uuid.uuid4()),
-                    "workspace_path": f"uploads/f{index}.txt",
-                    "sha256": "0" * 64,
-                },
-            )
-        sync_module.append_event(
-            db=db,
-            conversation_id=conversation.id,
-            run_id=None,
-            event_type="workspace.file_synced",
-            payload={
-                "schema_version": 1,
-                "artifact_id": str(artifact_id),
-                "workspace_path": "uploads/needle.txt",
-                "sha256": "1" * 64,
-            },
-        )
-        db.commit()
-
-        mine = SimpleNamespace(id=artifact_id, conversation_id=conversation.id)
-        assert _sync_event_exists(db, mine) is True
-        absent = SimpleNamespace(id=uuid.uuid4(), conversation_id=conversation.id)
-        assert _sync_event_exists(db, absent) is False
-        # The same artifact id in another conversation is not this one's event.
-        elsewhere = SimpleNamespace(id=artifact_id, conversation_id=uuid.uuid4())
-        assert _sync_event_exists(db, elsewhere) is False
 
 
 # --- A1: filename collision handling ---

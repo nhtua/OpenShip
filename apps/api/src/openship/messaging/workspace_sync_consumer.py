@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import posixpath
 import re
 import uuid
@@ -24,7 +25,12 @@ from ..runs.models import Event
 from ..workspace.factory import build_workspace_store
 from ..workspace.models import Project
 from ..workspace.posix import is_reserved_name
-from ..workspace.store import ConversationWorkspaceStore, WorkspaceStoreError
+from ..workspace.store import (
+    ConversationWorkspaceStore,
+    WorkspaceStoreError,
+    _parse_rel_path,
+    _reject_reserved_parts,
+)
 from .executor import ExecutionPool
 from .models import MessageTransportState
 from .topology import (
@@ -93,27 +99,48 @@ def _sanitize_upload_filename(display_name: str | None, artifact_id: uuid.UUID) 
     return f"{stem}{ext}"
 
 
-def _sync_event_exists(db, artifact: Artifact) -> bool:
-    """True when this artifact's workspace.file_synced event is already durable."""
-    rows = (
-        db.query(Event)
-        .filter(
-            Event.conversation_id == artifact.conversation_id,
-            Event.type == "workspace.file_synced",
-            # Narrow in SQL first: a redelivered message must not parse this
-            # conversation's whole event history to answer one idempotency check.
-            Event.payload.like(f'%{artifact.id}%'),
-        )
-        .all()
-    )
-    for row in rows:
+def _target_already_synced(
+    store: ConversationWorkspaceStore,
+    conversation_id: uuid.UUID,
+    rel_path: str,
+    sha256: str,
+) -> bool:
+    """True when the sync target already holds exactly these bytes.
+
+    The artifact's recorded sha256 is the idempotency key (review S5): a
+    redelivered sync event whose target matches needs no rewrite, and the
+    answer comes from the filesystem instead of an events-table scan. The
+    probe stats the target under the conversation write lock, so a concurrent
+    writer or purge cannot swap the leaf mid-check, then streams the file's
+    sha256 in 64 KiB chunks. A missing target (conversation dir, parent, or
+    leaf) is simply not yet synced; hostile or unavailable state keeps
+    raising so the consumer's settlement rules still apply.
+    """
+    parts = _parse_rel_path(rel_path, allow_root=False)
+    _reject_reserved_parts(parts)
+    with store._conversation_write_lock(conversation_id):
         try:
-            payload = json.loads(row.payload) if row.payload else {}
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if isinstance(payload, dict) and payload.get("artifact_id") == str(artifact.id):
-            return True
-    return False
+            root_fd = store._open_root()
+            try:
+                conv_fd, _ = store._open_conv_dir(root_fd, conversation_id, create=False)
+                try:
+                    parent_fd = store._open_dir_rel(conv_fd, parts[:-1], create=False)
+                    try:
+                        file_fd, _st = store._open_regular_file(parent_fd, parts[-1])
+                        try:
+                            return store._hash_fd(file_fd) == sha256
+                        finally:
+                            os.close(file_fd)
+                    finally:
+                        os.close(parent_fd)
+                finally:
+                    os.close(conv_fd)
+            finally:
+                os.close(root_fd)
+        except WorkspaceStoreError as exc:
+            if exc.code == "path_not_found":
+                return False
+            raise
 
 
 def _process_message(
@@ -177,13 +204,22 @@ def _process_message(
             ):
                 return ("ack", "inactive_scope")
 
-            artifact_store = artifact_store_factory()
             workspace_store = workspace_store_factory()
             safe_name = _sanitize_upload_filename(artifact.display_name, artifact.id)
             primary_path = f"uploads/{safe_name}"
             stem, ext = posixpath.splitext(safe_name)
             fallback_path = f"uploads/{stem}-{artifact.id.hex[:8]}{ext}"
 
+            # Review S5: the artifact's recorded sha256 IS the idempotency key.
+            # A redelivery whose target already holds the bytes acks without
+            # rewriting — and without even opening the artifact blob — instead
+            # of scanning the events table for a prior sync event.
+            if _target_already_synced(
+                workspace_store, artifact.conversation_id, primary_path, artifact.sha256
+            ):
+                return ("ack", "already_synced")
+
+            artifact_store = artifact_store_factory()
             with artifact_store.open_verified(artifact) as stream:
                 try:
                     result = workspace_store.copy_verified_file(
@@ -196,6 +232,8 @@ def _process_message(
                 except WorkspaceStoreError as exc:
                     if exc.code != "already_exists":
                         raise
+                    # The primary leaf holds foreign bytes: land the artifact's
+                    # bytes on the id-suffixed fallback leaf instead.
                     stream.seek(0)
                     result = workspace_store.copy_verified_file(
                         artifact.conversation_id,
@@ -205,7 +243,11 @@ def _process_message(
                         overwrite=False,
                     )
 
-            if result.get("unchanged") and _sync_event_exists(db, artifact):
+            if result.get("unchanged"):
+                # The target already holds the artifact's bytes (e.g. a
+                # concurrent writer landed them between the probe and the
+                # copy, or the fallback leaf already carried them): the digest
+                # match is the idempotency key, so ack without emitting.
                 return ("ack", "already_synced")
 
             append_event(
