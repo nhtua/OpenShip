@@ -40,7 +40,7 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | 10 | C4 quota visibility | done — `7931e466`; 11 passed task module, 126 passed `tests/execution/`, RED→GREEN, affected lane green at commit hook (worker session was cancelled mid-hook; the coordinator landed the commit from the verified worktree). One warning per over-quota workspace result via the factory store, `verify()`-gated, measurement failures swallowed at debug; enforcement untouched |
 | 11 | C8 blocking read | done — `0a96f41`; 47 passed (test_workspace + test_workspace_store + test_workspace_tools), affected lane green at commit hook. `read_file` is a single 64 KiB streaming pass that hashes the whole file, counts `total_lines` exactly and retains only the requested window; the slice route and `_open_verified_download` run under `asyncio.to_thread`; `_read_fd_bounded` stays for whole-file consumers. Worker session was interrupted mid-hook; coordinator retried the commit from the verified worktree |
 | 12 | S2 trim loops | todo |
-| 13 | S3 grep | todo |
+| 13 | S3 grep | done — `559ecf0`; RED 2 failed/32 passed, GREEN 43 passed (test_workspace_store + test_workspace_tools) including every pre-existing grep fixture, affected lane green at commit hook. Literal path: candidate selection split out of text collection, per-file 64 KiB streaming with only the current line buffered, `str.find`, sliding context windows, caps + deadline + lock-file filter + binary skip preserved. Shortcut recorded in the commit body. Semantics note: `files_scanned`/`bytes_scanned` now report what the search actually read when `max_matches` ends it |
 | 14 | S4 quota walk | todo |
 | 15 | S5 sync idempotency | done — `80e4ef89`; 18 passed module, affected lane green at commit hook. Contract change (explicit, reviewer to sanity-check): digest is the sole idempotency key, so a `workspace.file_synced` event lost between copy and commit is no longer repaired by redelivery — delivery 2 finds the bytes by digest, acks `already_synced`, emits nothing; the old repair test is rewritten and the `_sync_event_exists` unit test deleted with the function. Safe: file bytes are the durable truth, tree load is the UI correlation source, Task 17's id-based link supersedes the event. Worker session died in a provider outage; coordinator ran the module and landed the commit from the verified worktree |
 | 16 | E4, E5 | todo |
@@ -558,7 +558,7 @@ def test_trim_helper_is_the_only_shrink_loop():
 - Behavior split to implement (this is the deliberate half-measure — record it as a shortcut): `fixed_string=True` runs in-process with chunked 64 KiB line reads and `str.find`, so the common agent search costs no process spawn and no 4 MiB batch cap. Regex mode keeps the `sys.executable -S -c` subprocess, because that is the only hard cancellation Python offers against a catastrophic-backtracking pattern.
 - `shortcut: literal patterns are in-process, regex patterns keep the subprocess. Upgrade when a per-file deadline plus a compiled-pattern precheck proves safe.`
 
-- [ ] **Step 1: Write the failing tests** in `tests/test_workspace_store.py`.
+- [x] **Step 1: Write the failing tests** in `tests/test_workspace_store.py`.
 
 ```python
 def test_fixed_string_grep_runs_without_a_subprocess(tmp_path, monkeypatch):
@@ -569,10 +569,10 @@ def test_grep_stops_at_max_matches(tmp_path):
     # 100 matching files, max_matches=5 → 5 matches, truncated is True
 ```
 
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → FAIL.
-- [ ] **Step 3: Implement the in-process literal path**, keeping the existing candidate selection, the reserved-name filter (Task 3), the binary-file skip, and the deadline check.
-- [ ] **Step 4: Run** — same command → PASS, with the regex-mode tests (fixtures at `tests/test_workspace_store.py` `test_grep_*`) unchanged and green.
-- [ ] **Step 5: Commit** — `git commit -m "perf(workspace): literal grep runs in-process"`
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → FAIL.
+- [x] **Step 3: Implement the in-process literal path**, keeping the existing candidate selection, the reserved-name filter (Task 3), the binary-file skip, and the deadline check.
+- [x] **Step 4: Run** — same command → PASS, with the regex-mode tests (fixtures at `tests/test_workspace_store.py` `test_grep_*`) unchanged and green.
+- [x] **Step 5: Commit** — `git commit -m "perf(workspace): literal grep runs in-process"`
 
 ---
 
