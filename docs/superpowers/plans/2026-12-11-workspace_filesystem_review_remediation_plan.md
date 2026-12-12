@@ -30,14 +30,14 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | --- | --- | --- |
 | 1 | Q1–Q5 → spec | done — `ee9027c2` docs(spec), docs-only, no test step |
 | 2 | C1 store per call | done — `9d41f843`; 6 passed targeted module, full affected lane passed at commit hook |
-| 3 | C1 lock, C6 accounting, S6 | done — `6f4a1a74`; 60 passed across the five workspace-side modules, affected lane green at commit hook. Deviations: rejection code is `invalid_path` (the plan's `invalid_arguments` is not a `WORKSPACE_ERROR_CODES` member); `purge_conversation_dir` probes before the lock to preserve the absent-conversation False contract; the cross-process smoke test passes pre-fix and serves as a regression guard — serialization evidence is the flock timing check plus the accounting/rejection/eviction tests |
+| 3 | C1 lock, C6 accounting, S6 | done — `6f4a1a74`; 60 passed across the five workspace-side modules, affected lane green at commit hook. Deviations: rejection code is `invalid_path` (the plan's `invalid_arguments` is not a `WORKSPACE_ERROR_CODES` member); `purge_conversation_dir` probes before the lock to preserve the absent-conversation False contract; the cross-process smoke test passes pre-fix and serves as a regression guard — serialization evidence is the flock timing check plus the accounting/rejection/eviction tests. Reviewer follow-up (purge lock-inode race): fixed in `b6bb5730` — `_conversation_write_lock` revalidates st_ino/st_dev after every flock and retries on a bounded loop (8 × 0.05 s), raising `workspace_unavailable` if the inode stays stale; two deterministic RED regression tests (simulated purge unlink+rmdir while a writer blocks) |
 | 4 | C3 tombstone | done — `77d3eb19`; 35 passed tools+maintenance modules, 63 passed regression modules (other `workspace.tools` importers). Deviation: the plan's `shutil.rmtree` anchor does not exist in `maintenance.py` in this tree (purged bytes are removed inside `store.purge_conversation_dir`); the invariant comment sits above the `purge_conversation_dir` call with truthful wording |
 | 5 | C2 purge gate | done — `c65cde43`; 27 passed module, 3023 passed affected lane at commit hook. blocked: postgres gate not run (OPENSHIP_TEST_PLANNING_V2_POSTGRES / TEST_POSTGRES_URL unset) |
 | 6 | C6 move CAS, Q5 temp sweep | todo |
 | 7 | C5 deliverable declaration | todo |
 | 8 | C4 tier | partial — `66ac833f`: risk_tier + description + tests (101 passed 5-file gate, 3009 passed full lane). Manifest `effect` deferred to Task 21: effect drives gateway dispatch (`gateway.py:461`) and the local path cannot publish PythonObservation; changing it alone broke 5 journey tests (isolation-verified) |
 | 9 | C7 host root, E8 | done — `f8cf9235`; 23 passed target run, 30 passed step-5 run, 16 passed packaging repin, full affected lane 3013 passed at commit hook |
-| 10 | C4 quota visibility | todo |
+| 10 | C4 quota visibility | done — `7931e466`; 11 passed task module, 126 passed `tests/execution/`, RED→GREEN, affected lane green at commit hook (worker session was cancelled mid-hook; the coordinator landed the commit from the verified worktree). One warning per over-quota workspace result via the factory store, `verify()`-gated, measurement failures swallowed at debug; enforcement untouched |
 | 11 | C8 blocking read | todo |
 | 12 | S2 trim loops | todo |
 | 13 | S3 grep | todo |
@@ -480,18 +480,11 @@ def test_a_workspace_bound_invocation_requires_the_host_root(monkeypatch):
 - Consumes: `ConversationWorkspaceStore.conversation_usage(conversation_id) -> tuple[int, int]` (`store.py:521`), `settings.workspace_max_bytes`, `settings.workspace_max_files`.
 - Produces: at the end of `validate_workspace_result`, for every workspace capability, measure `conversation_usage` on the shared store from Task 2 (`workspace.factory.build_workspace_store()`, skipping the measurement when the store fails `verify()` — a missing root is not a quota problem) and log one warning when it exceeds the conversation quota: `workspace quota exceeded after tool <capability_id>: conversation <id> used <bytes>B/<files> of <max_bytes>B/<max_files>`. Enforcement stays where it is (the next worker write raises `quota_exceeded`); this task closes the visibility gap, not the enforcement gap. No new table, no new result field, no new error code.
 
-- [ ] **Step 1: Write the failing test** using `caplog`.
-
-```python
-def test_over_quota_workspace_write_after_a_tool_is_logged(..., caplog):
-    # write past settings.workspace_max_bytes inside the tool run
-    # → one WARNING containing "workspace quota exceeded" naming the conversation
-```
-
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/execution/ tests/test_workspace_task_input_flow.py` → FAIL (no such log exists).
-- [ ] **Step 3: Implement the measurement** at the end of `validate_workspace_result` using the cached factory store. The hook's signature and return value stay exactly as they are; a failed measurement never changes the published result.
-- [ ] **Step 4: Run** the same command → PASS.
-- [ ] **Step 5: Commit** — `git commit -m "feat(workspace): log quota overruns caused by sandbox writes"`
+- [x] **Step 1: Write the failing test** using `caplog`. (Two tests: over-quota logs exactly one warning naming capability/conversation/figures; within-quota stays silent. The over-quota test seeds raw bytes through `store.ensure_conversation_dir` — the sandbox bind-mount path that bypasses the store quota door.)
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/execution/ tests/test_workspace_task_input_flow.py` → FAIL (`assert 0 == 1`, no such log existed).
+- [x] **Step 3: Implement the measurement** at the end of `validate_workspace_result` using the cached factory store (`_log_workspace_quota_overrun`): `verify()`-gated, any measurement failure logged at debug and swallowed, one warning in the plan's exact format. The hook's signature and return value stay exactly as they are.
+- [x] **Step 4: Run** — `tests/test_workspace_task_input_flow.py` → 11 passed / 2 deselected; `tests/execution/` → 126 passed; ruff clean.
+- [x] **Step 5: Commit** — `git commit -m "fix(execution): warn when sandbox writes cross the workspace quota"` (landed as `7931e466`; worker session was cancelled mid-hook, so the coordinator committed the verified worktree)
 
 ---
 
