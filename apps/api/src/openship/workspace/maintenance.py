@@ -500,6 +500,7 @@ def purge_workspace(
         # workspace-dir refusal is reported as a failed unit: the operator gets
         # the purge report instead of a traceback over a half-applied plan, and
         # re-running the plan resumes from the same rows.
+        # Invariant: bytes are deleted under the conversation lock, then the conversation subdir follows; the tombstone above shuts every tool door.
         try:
             active_workspace_store.purge_conversation_dir(conversation_id)
         except WorkspaceStoreError as exc:

@@ -13,7 +13,7 @@ from src.openship.capabilities.contracts import canonical_json
 from src.openship.chat.models import Conversation
 
 from .lifecycle import ArchiveStateError, assert_active_conversation
-from .models import Project
+from .models import ConversationWorkspace, Project
 from .schemas import (
     WorkspaceDeleteArguments,
     WorkspaceDeleteResult,
@@ -104,20 +104,35 @@ def _runtime(context) -> tuple[Callable, ConversationWorkspaceStore]:
 
 def _authorize_conversation(db, context, *, mutating: bool) -> Conversation:
     authorization = context.authorization
-    row = (
-        db.query(Conversation, Project)
+    query = (
+        db.query(Conversation, Project, ConversationWorkspace)
         .join(User, User.id == Conversation.user_id)
         .join(Project, Project.id == Conversation.project_id)
+        # Outer join: an absent binding row stays allowed (it is created
+        # lazily by the workspace service); only the tombstone refuses.
+        .outerjoin(
+            ConversationWorkspace,
+            ConversationWorkspace.conversation_id == Conversation.id,
+        )
         .filter(
             Conversation.id == authorization.conversation_id,
             Conversation.project_id == authorization.project_id,
             Conversation.user_id == authorization.principal_id,
         )
-        .first()
     )
+    if mutating:
+        # The conversation row is the serialization point shared with run
+        # admission (workspace/service.py) and with the workspace purge, so a
+        # mutation takes it for update instead of racing the tombstone commit.
+        query = query.with_for_update(of=Conversation)
+    row = query.first()
     if row is None:
         raise WorkspaceToolError("workspace_unavailable")
-    conversation, project = row
+    conversation, project, workspace = row
+    # Review C3: once the purge tombstone lands, every tool door refuses -
+    # reads and writes alike - so purged bytes can never be recreated here.
+    if workspace is not None and workspace.status == "deleted":
+        raise WorkspaceToolError("workspace_unavailable")
     if mutating:
         try:
             assert_active_conversation(conversation, project)

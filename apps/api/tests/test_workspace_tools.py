@@ -21,7 +21,7 @@ from src.openship.capabilities.contracts import (
 )
 from src.openship.chat.models import Conversation
 from src.openship.providers.control import InvocationControl
-from src.openship.workspace.models import Project
+from src.openship.workspace.models import ConversationWorkspace, Project
 from src.openship.workspace.schemas import (
     WorkspaceDeleteArguments,
     WorkspaceEditFileArguments,
@@ -326,6 +326,58 @@ async def test_workspace_tools_enforce_authorization_isolation_and_archive_state
             with pytest.raises(WorkspaceToolError) as caught:
                 await coro
             assert caught.value.code == "conversation_archived"
+
+
+def _tombstoned_workspace(db, project, conversation):
+    db.add(
+        ConversationWorkspace(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            schema_version=1,
+            relative_root=f"projects/{project.id}/conversations/{conversation.id}",
+            storage_id=uuid.uuid4(),
+            status="deleted",
+        )
+    )
+    db.commit()
+
+
+@pytest.mark.asyncio
+async def test_mutating_tool_refuses_a_deleted_workspace(tmp_path):
+    """Review C3: the purge tombstone shuts every tool door, writes included."""
+    store = ConversationWorkspaceStore(tmp_path)
+    with TestSessionLocal() as db:
+        user, project, conversation = _conversation(db)
+        _tombstoned_workspace(db, project, conversation)
+        ctx = _context(user, project, conversation, store)
+        ctrl = InvocationControl()
+
+        # Bytes predate the tombstone: the door must refuse, not write through.
+        store.write_file(conversation.id, "before.txt", "stale\n")
+
+        with pytest.raises(WorkspaceToolError) as caught:
+            await workspace_write_file(
+                WorkspaceWriteFileArguments(path="after.txt", content="x"), ctx, ctrl
+            )
+        assert caught.value.code == "workspace_unavailable"
+
+        raw = store.list_dir(conversation.id, ".", depth=1, limit=10, cursor=None)
+        assert [entry["path"] for entry in raw["entries"]] == ["before.txt"]
+
+
+@pytest.mark.asyncio
+async def test_read_tool_refuses_a_deleted_workspace(tmp_path):
+    """Review C3: reads are shut by the tombstone too, not just mutations."""
+    store = ConversationWorkspaceStore(tmp_path)
+    with TestSessionLocal() as db:
+        user, project, conversation = _conversation(db)
+        _tombstoned_workspace(db, project, conversation)
+        ctx = _context(user, project, conversation, store)
+        ctrl = InvocationControl()
+
+        with pytest.raises(WorkspaceToolError) as caught:
+            await workspace_list_dir(WorkspaceListDirArguments(), ctx, ctrl)
+        assert caught.value.code == "workspace_unavailable"
 
 
 @pytest.mark.asyncio
