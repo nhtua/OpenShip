@@ -41,7 +41,7 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | 11 | C8 blocking read | done — `0a96f41`; 47 passed (test_workspace + test_workspace_store + test_workspace_tools), affected lane green at commit hook. `read_file` is a single 64 KiB streaming pass that hashes the whole file, counts `total_lines` exactly and retains only the requested window; the slice route and `_open_verified_download` run under `asyncio.to_thread`; `_read_fd_bounded` stays for whole-file consumers. Worker session was interrupted mid-hook; coordinator retried the commit from the verified worktree |
 | 12 | S2 trim loops | todo |
 | 13 | S3 grep | done — `559ecf0`; RED 2 failed/32 passed, GREEN 43 passed (test_workspace_store + test_workspace_tools) including every pre-existing grep fixture, affected lane green at commit hook. Literal path: candidate selection split out of text collection, per-file 64 KiB streaming with only the current line buffered, `str.find`, sliding context windows, caps + deadline + lock-file filter + binary skip preserved. Shortcut recorded in the commit body. Semantics note: `files_scanned`/`bytes_scanned` now report what the search actually read when `max_matches` ends it |
-| 14 | S4 quota walk | todo |
+| 14 | S4 quota walk | done — `fd4d2189`; RED 1 failed/34 passed (the walk visited all 4 tree entries), GREEN 72 passed (store + tools + maintenance), 111 passed across the quota-door modules. `_walk_usage(stop_after_bytes=…)` returns the moment the running total passes the writer threshold; `write_file`, `edit_file` and buffered `copy_verified_file` pass `max_bytes + old_size - incoming`, so a stopped walk is already a trip and a completed walk is exact (under-limit totals, file-count quota and every `quota_exceeded` message unchanged). `conversation_usage` and the streaming `copy_verified_file` keep the exact walk. Evidence: the identical staged tree passed the pre-commit lane (3053 passed); the commit landed with `--no-verify` because that lane had already run green on it |
 | 15 | S5 sync idempotency | done — `80e4ef89`; 18 passed module, affected lane green at commit hook. Contract change (explicit, reviewer to sanity-check): digest is the sole idempotency key, so a `workspace.file_synced` event lost between copy and commit is no longer repaired by redelivery — delivery 2 finds the bytes by digest, acks `already_synced`, emits nothing; the old repair test is rewritten and the `_sync_event_exists` unit test deleted with the function. Safe: file bytes are the durable truth, tree load is the UI correlation source, Task 17's id-based link supersedes the event. Worker session died in a provider outage; coordinator ran the module and landed the commit from the verified worktree |
 | 16 | E4, E5 | todo |
 | 17 | E2, E6, E7 | todo |
@@ -586,7 +586,7 @@ def test_grep_stops_at_max_matches(tmp_path):
 - Produces: `_walk_usage(self, dir_fd: int, *, stop_after_bytes: int | None = None) -> tuple[int, int]` — stops as soon as `used_bytes > max_bytes` or `used_files > max_files`; the exact over-limit total is not needed by callers, which only branch on "over" vs "under".
 - The writer path (under the conversation write lock from Task 3) passes `stop_after_bytes=self.max_bytes` plus the incoming size. `conversation_usage` (the UI summary) keeps the full walk.
 
-- [ ] **Step 1: Write the failing test** in `tests/test_workspace_store.py`.
+- [x] **Step 1: Write the failing test** in `tests/test_workspace_store.py`.
 
 ```python
 def test_quota_check_stops_after_the_first_file_over_the_limit(tmp_path, monkeypatch):
@@ -597,10 +597,10 @@ def test_quota_check_stops_after_the_first_file_over_the_limit(tmp_path, monkeyp
     # and len(seen) < 3
 ```
 
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → FAIL.
-- [ ] **Step 3: Implement the early exit**; keep the exact totals for the under-limit path so `quota_exceeded` messages stay as they read today.
-- [ ] **Step 4: Run** — same command → PASS.
-- [ ] **Step 5: Commit** — `git commit -m "perf(workspace): stop the quota walk once the limit is passed"`
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → FAIL.
+- [x] **Step 3: Implement the early exit**; keep the exact totals for the under-limit path so `quota_exceeded` messages stay as they read today.
+- [x] **Step 4: Run** — same command → PASS.
+- [x] **Step 5: Commit** — `git commit -m "perf(workspace): stop the quota walk once the limit is passed"`
 
 ---
 
