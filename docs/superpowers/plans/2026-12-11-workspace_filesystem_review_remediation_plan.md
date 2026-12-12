@@ -30,9 +30,9 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | --- | --- | --- |
 | 1 | Q1–Q5 → spec | done — `ee9027c2` docs(spec), docs-only, no test step |
 | 2 | C1 store per call | done — `9d41f843`; 6 passed targeted module, full affected lane passed at commit hook |
-| 3 | C1 lock, C6 accounting, S6 | todo |
+| 3 | C1 lock, C6 accounting, S6 | done — `6f4a1a74`; 60 passed across the five workspace-side modules, affected lane green at commit hook. Deviations: rejection code is `invalid_path` (the plan's `invalid_arguments` is not a `WORKSPACE_ERROR_CODES` member); `purge_conversation_dir` probes before the lock to preserve the absent-conversation False contract; the cross-process smoke test passes pre-fix and serves as a regression guard — serialization evidence is the flock timing check plus the accounting/rejection/eviction tests |
 | 4 | C3 tombstone | todo |
-| 5 | C2 purge gate | todo |
+| 5 | C2 purge gate | done — `c65cde43`; 27 passed module, 3023 passed affected lane at commit hook. blocked: postgres gate not run (OPENSHIP_TEST_PLANNING_V2_POSTGRES / TEST_POSTGRES_URL unset) |
 | 6 | C6 move CAS, Q5 temp sweep | todo |
 | 7 | C5 deliverable declaration | todo |
 | 8 | C4 tier | partial — `66ac833f`: risk_tier + description + tests (101 passed 5-file gate, 3009 passed full lane). Manifest `effect` deferred to Task 21: effect drives gateway dispatch (`gateway.py:461`) and the local path cannot publish PythonObservation; changing it alone broke 5 journey tests (isolation-verified) |
@@ -181,7 +181,7 @@ do not widen the constructor.
 - Readers keep the in-process lock: `list_dir:540`, `read_file:649`, `glob:1017`, `grep:1113`, `conversation_usage:521`, and the registration snapshot at `workspace/registration.py:216`, which only opens the file to hash it.
 - `_conv_locks` becomes a `weakref.WeakValueDictionary[UUID, RLock]` (S6).
 
-- [ ] **Step 1: Write the failing cross-process test** in `apps/api/tests/test_workspace_store.py`.
+- [x] **Step 1: Write the failing cross-process test** in `apps/api/tests/test_workspace_store.py`.
 
 ```python
 def test_concurrent_processes_writing_one_conversation_do_not_drift(tmp_path):
@@ -201,10 +201,10 @@ def test_concurrent_processes_writing_one_conversation_do_not_drift(tmp_path):
     assert not [e for e in (store.root / str(cid)).rglob("*") if e.name.startswith(_TMP_PREFIX)]
 ```
 
-- [ ] **Step 2: Run it to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → FAIL (the in-process `RLock` is the only serialization today).
-- [ ] **Step 3: Implement the locks.** Keep the `RLock` for in-process re-entrancy, and add the flock inside it: acquire the `RLock`, open the conversation dir fd with `create=True`, `os.open(_LOCK_NAME, ..., dir_fd=conv_fd)`, `flock(LOCK_EX)`, yield, then `flock(LOCK_UN)` and `os.close(fd)` in `finally`. Document on `_conversation_write_lock`: "the worker store and the sandbox bind mount are the two writers; the store serializes its own, the sandbox cooperates by contract (Task 1 step 1), the API explorer never writes (A4)."
-- [ ] **Step 4: Exclude the lock file from accounting and listings.** Add `_LOCK_NAME` to the reserved-name filters at `store.py:458`, `:613`, `:1086`; reject it as a writable path wherever `is_reserved_name` gates a target name; update `workspace_sync_consumer.py:82` to the shared predicate. Note in the store docstring that the lock file costs one filesystem block per conversation and is excluded from quota totals on purpose.
-- [ ] **Step 5: Write and run the accounting tests** in `tests/test_workspace_store.py`:
+- [x] **Step 2: Run it to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store.py` → did NOT fail as the plan predicted: the smoke test passes pre-fix (distinct-leaf writes don't drift without flock), so it serves as a regression guard; genuine RED came from the Step-5 accounting/rejection/eviction tests, and serialization was proven by a two-process flock timing check (second writer waited 0.98 s).
+- [x] **Step 3: Implement the locks.** Keep the `RLock` for in-process re-entrancy, and add the flock inside it: acquire the `RLock`, open the conversation dir fd with `create=True`, `os.open(_LOCK_NAME, ..., dir_fd=conv_fd)`, `flock(LOCK_EX)`, yield, then `flock(LOCK_UN)` and `os.close(fd)` in `finally`. Document on `_conversation_write_lock`: "the worker store and the sandbox bind mount are the two writers; the store serializes its own, the sandbox cooperates by contract (Task 1 step 1), the API explorer never writes (A4)."
+- [x] **Step 4: Exclude the lock file from accounting and listings.** (Rejection code is `invalid_path`, not `invalid_arguments` — see the Status cell.) Add `_LOCK_NAME` to the reserved-name filters at `store.py:458`, `:613`, `:1086`; reject it as a writable path wherever `is_reserved_name` gates a target name; update `workspace_sync_consumer.py:82` to the shared predicate. Note in the store docstring that the lock file costs one filesystem block per conversation and is excluded from quota totals on purpose.
+- [x] **Step 5: Write and run the accounting tests** in `tests/test_workspace_store.py`:
 
 ```python
 def test_quota_walk_and_listings_ignore_the_lock_file(store, tmp_path): ...   # write 1 file → conversation_usage files == 1
@@ -219,8 +219,8 @@ def test_conversation_lock_entries_are_evicted(store):
     ...  # after 50 conversations are written, len(store._conv_locks) stays bounded
 ```
 
-- [ ] **Step 6: Run everything workspace-side** — `uv run python scripts/run_selected_tests.py tests/test_workspace_store.py tests/test_workspace_tools.py tests/test_workspace.py tests/test_conversation_workspace.py tests/test_workspace_sync_consumer.py` → PASS.
-- [ ] **Step 7: Commit** — `git commit -m "fix(workspace): serialize conversation writes across processes"`
+- [x] **Step 6: Run everything workspace-side** — `uv run python scripts/run_selected_tests.py tests/test_workspace_store.py tests/test_workspace_tools.py tests/test_workspace.py tests/test_conversation_workspace.py tests/test_workspace_sync_consumer.py` → PASS (60 passed).
+- [x] **Step 7: Commit** — `git commit -m "fix(workspace): serialize conversation writes across processes"` (landed as `6f4a1a74`)
 
 ---
 
@@ -281,7 +281,7 @@ live = or_(
 
 `requested` keeps blocking (a create is in flight, and `ck_workflow_sandbox_state` forces `expires_at IS NULL` for it, `sandboxes/models.py:67-69`), bounded by `_REQUEST_LIFETIME` so a never-resolved create intent cannot fence the purge forever.
 
-- [ ] **Step 1: Write the failing tests** in `tests/artifacts/test_workspace_maintenance.py`.
+- [x] **Step 1: Write the failing tests** in `tests/artifacts/test_workspace_maintenance.py`. (Four tests plus a shared sandbox-pointer fixture; rows satisfy `ck_workflow_sandbox_state`.)
 
 ```python
 def test_purge_allows_a_conversation_whose_sandbox_expired(db, workspace):
@@ -298,10 +298,10 @@ def test_purge_allows_a_stale_create_intent(db, workspace):
     # status="requested", requested_at=now - 2h (older than _REQUEST_LIFETIME) → purge proceeds
 ```
 
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/artifacts/test_workspace_maintenance.py` → FAIL on the first and fourth tests.
-- [ ] **Step 3: Implement the predicate** above. Keep the `Run` check (`status IN ("running","paused")`) exactly as it is. Do not touch `sandboxes/models.py` and do not add a status value.
-- [ ] **Step 4: Run the Postgres door for the same area** — `uv run python scripts/run_selected_tests.py --pg-lane tests/integration/test_workspace_retention_postgres.py tests/integration/test_workflow_sandbox_postgres.py` → PASS. If the Postgres env is not available, record `blocked: postgres gate not run` in this plan and report it.
-- [ ] **Step 5: Commit** — `git commit -m "fix(workspace): purge blocks only live sandbox pointers"`
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/artifacts/test_workspace_maintenance.py` → FAIL on the first and fourth tests (2 failed, 25 passed before implementation).
+- [x] **Step 3: Implement the predicate** above. Keep the `Run` check (`status IN ("running","paused")`) exactly as it is. Do not touch `sandboxes/models.py` and do not add a status value. (`_REQUEST_LIFETIME` imported from `sandboxes/sessions.py`; no import cycle.)
+- [x] **Step 4: Run the Postgres door for the same area** — `uv run python scripts/run_selected_tests.py --pg-lane tests/integration/test_workspace_retention_postgres.py tests/integration/test_workflow_sandbox_postgres.py` → blocked: postgres gate not run (OPENSHIP_TEST_PLANNING_V2_POSTGRES and TEST_POSTGRES_URL are unset in this environment; neither integration file was modified).
+- [x] **Step 5: Commit** — `git commit -m "fix(workspace): purge blocks only live sandbox pointers"` (landed as `c65cde43`)
 
 ---
 
