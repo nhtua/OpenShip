@@ -366,6 +366,36 @@ def test_move_overwrite_with_the_matching_digest_replaces_the_target(
     assert (conv_dir / "dst.txt").read_bytes() == b"new\n"
 
 
+def test_move_rejects_the_digest_for_a_non_regular_destination(
+    tmp_path: Path,
+) -> None:
+    """A digest describes only a regular file's bytes.
+
+    With a regular source and a directory destination, the type check would
+    otherwise raise is_a_directory first; the non-regular digest rejection
+    must win so the contract is the same wherever expected_sha256 is invalid.
+    """
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    store.write_file(cid, "src.txt", "new\n")
+    store.mkdir(cid, "dir")
+
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.move(
+            cid,
+            "src.txt",
+            "dir",
+            overwrite=True,
+            expected_sha256=hashlib.sha256(b"anything").hexdigest(),
+        )
+    assert exc_info.value.code == "invalid_arguments"
+
+    # Without a digest the original type-mismatch contract is unchanged.
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.move(cid, "src.txt", "dir", overwrite=True)
+    assert exc_info.value.code == "is_a_directory"
+
+
 def test_glob_and_grep_caps_and_redos_timeout(tmp_path: Path) -> None:
     store = _make_store(
         tmp_path, grep_max_files=3, grep_max_bytes=200, grep_timeout_seconds=0.2

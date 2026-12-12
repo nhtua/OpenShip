@@ -1646,6 +1646,19 @@ class ConversationWorkspaceStore:
                                         "already_exists",
                                         f"destination already exists: {'/'.join(dst_parts)}",
                                     )
+                                # The digest only describes a regular file's
+                                # bytes: reject it for any other existing
+                                # destination before the source/destination
+                                # type checks can mask it (review finding).
+                                if (
+                                    expected_sha256 is not None
+                                    and not stat.S_ISREG(dst_st.st_mode)
+                                ):
+                                    raise WorkspaceStoreError(
+                                        "invalid_arguments",
+                                        "expected_sha256 applies only to a regular "
+                                        f"destination file: {'/'.join(dst_parts)}",
+                                    )
                                 if stat.S_ISDIR(dst_st.st_mode) and not stat.S_ISDIR(src_st.st_mode):
                                     raise WorkspaceStoreError(
                                         "is_a_directory",
@@ -1679,12 +1692,6 @@ class ConversationWorkspaceStore:
                                             f"sha256 mismatch for {dst_leaf}: expected "
                                             f"{expected_sha256}, got {actual_sha256}",
                                         )
-                                elif expected_sha256 is not None:
-                                    raise WorkspaceStoreError(
-                                        "invalid_arguments",
-                                        "expected_sha256 applies only to a regular "
-                                        f"destination file: {'/'.join(dst_parts)}",
-                                    )
 
                             try:
                                 os.rename(
