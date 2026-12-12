@@ -38,7 +38,7 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | 8 | C4 tier | partial — `66ac833f`: risk_tier + description + tests (101 passed 5-file gate, 3009 passed full lane). Manifest `effect` deferred to Task 21: effect drives gateway dispatch (`gateway.py:461`) and the local path cannot publish PythonObservation; changing it alone broke 5 journey tests (isolation-verified) |
 | 9 | C7 host root, E8 | done — `f8cf9235`; 23 passed target run, 30 passed step-5 run, 16 passed packaging repin, full affected lane 3013 passed at commit hook |
 | 10 | C4 quota visibility | done — `7931e466`; 11 passed task module, 126 passed `tests/execution/`, RED→GREEN, affected lane green at commit hook (worker session was cancelled mid-hook; the coordinator landed the commit from the verified worktree). One warning per over-quota workspace result via the factory store, `verify()`-gated, measurement failures swallowed at debug; enforcement untouched |
-| 11 | C8 blocking read | todo |
+| 11 | C8 blocking read | done — `0a96f41`; 47 passed (test_workspace + test_workspace_store + test_workspace_tools), affected lane green at commit hook. `read_file` is a single 64 KiB streaming pass that hashes the whole file, counts `total_lines` exactly and retains only the requested window; the slice route and `_open_verified_download` run under `asyncio.to_thread`; `_read_fd_bounded` stays for whole-file consumers. Worker session was interrupted mid-hook; coordinator retried the commit from the verified worktree |
 | 12 | S2 trim loops | todo |
 | 13 | S3 grep | todo |
 | 14 | S4 quota walk | todo |
@@ -479,7 +479,7 @@ def test_a_workspace_bound_invocation_requires_the_host_root(monkeypatch):
 - Produces: no signature changes. Today `read_file` calls `_read_fd_bounded` (`store.py:422-440`), which buffers the whole file up to `max_file_bytes` (16 MiB default) before a 12 KiB window is sliced out. Make it streaming: feed the sha256 from 64 KiB reads, keep only the lines the requested window needs, cap the buffer at `max_bytes`, and keep `truncated`'s current meaning. Leave `_read_fd_bounded` in place for the paths that need whole-file bytes (the download's verify and `copy_verified_file`).
 - Produces: `store.read_file` runs under `await asyncio.to_thread(...)` in the slice route, and `_open_verified_download` runs off the loop in the download route. The tree route already does this (`routes.py:494`, with the comment explaining the walk) — copy that pattern. `_iter_chunks` in the download response is a sync generator FastAPI drives in its threadpool: leave it alone.
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
 
 ```python
 # tests/test_workspace.py
@@ -509,11 +509,11 @@ def test_read_file_buffers_only_the_requested_window(tmp_path):
     # → result["sha256"] == hashlib.sha256(full_bytes).hexdigest()
 ```
 
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_workspace_store.py` → FAIL (the slice route reads on the event loop, and `_read_fd_bounded` allocates the whole file).
-- [ ] **Step 3: Implement the streaming read** — loop `os.read(fd, 65536)` feeding `hashlib.sha256`, split decoded lines, stop once the window is full; keep the existing symlink, `S_ISREG`, `st_nlink`, binary sniff and `file_too_large` checks in the same order, and keep `total_lines` exact for the window the caller asked for.
-- [ ] **Step 4: Implement the offload** — `await asyncio.to_thread(...)` for the store calls listed above. Keep the DB session use on the loop (it is synchronous and short).
-- [ ] **Step 5: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_workspace_store.py tests/test_workspace_tools.py` → PASS.
-- [ ] **Step 6: Commit** — `git commit -m "fix(workspace): stream file reads and run them off the event loop"`
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_workspace_store.py` → FAIL (the slice route reads on the event loop, and `_read_fd_bounded` allocates the whole file).
+- [x] **Step 3: Implement the streaming read** — loop `os.read(fd, 65536)` feeding `hashlib.sha256`, split decoded lines, stop once the window is full; keep the existing symlink, `S_ISREG`, `st_nlink`, binary sniff and `file_too_large` checks in the same order, and keep `total_lines` exact for the window the caller asked for.
+- [x] **Step 4: Implement the offload** — `await asyncio.to_thread(...)` for the store calls listed above. Keep the DB session use on the loop (it is synchronous and short).
+- [x] **Step 5: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace.py tests/test_workspace_store.py tests/test_workspace_tools.py` → PASS (47 passed).
+- [x] **Step 6: Commit** — `git commit -m "fix(workspace): stream file reads and run them off the event loop"` (landed as `0a96f41`, subject changed to `stream windowed reads and offload the file routes`; the worker session died mid-hook and the coordinator retried the commit from the verified worktree)
 
 ---
 
