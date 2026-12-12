@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import hashlib
 import os
 import time
 import uuid
@@ -112,6 +113,10 @@ def test_workspace_argument_schemas_are_strict_and_bounded():
         WorkspaceDeleteArguments(path="a.txt", recursive=1)
     with pytest.raises(ValidationError):
         WorkspaceMoveArguments(src_path="a", dst_path="b", overwrite="no")
+    with pytest.raises(ValidationError):
+        WorkspaceMoveArguments(
+            src_path="a", dst_path="b", overwrite=True, expected_sha256="bad"
+        )
 
 
 @pytest.mark.asyncio
@@ -492,3 +497,43 @@ def test_conversation_lock_entries_are_evicted(tmp_path):
 
     gc.collect()
     assert len(store._conv_locks) <= 2
+
+
+@pytest.mark.asyncio
+async def test_workspace_move_passes_the_destination_digest_through(tmp_path):
+    store = ConversationWorkspaceStore(tmp_path)
+    with TestSessionLocal() as db:
+        user, project, conversation = _conversation(db)
+        db.commit()
+        ctx = _context(user, project, conversation, store)
+        ctrl = InvocationControl()
+        await workspace_write_file(
+            WorkspaceWriteFileArguments(path="src.txt", content="new\n"), ctx, ctrl
+        )
+        await workspace_write_file(
+            WorkspaceWriteFileArguments(path="dst.txt", content="old\n"), ctx, ctrl
+        )
+
+        with pytest.raises(WorkspaceToolError) as caught:
+            await workspace_move(
+                WorkspaceMoveArguments(
+                    src_path="src.txt", dst_path="dst.txt", overwrite=True
+                ),
+                ctx,
+                ctrl,
+            )
+        assert caught.value.code == "invalid_arguments"
+
+        digest = hashlib.sha256(b"old\n").hexdigest()
+        moved = await workspace_move(
+            WorkspaceMoveArguments(
+                src_path="src.txt",
+                dst_path="dst.txt",
+                overwrite=True,
+                expected_sha256=digest,
+            ),
+            ctx,
+            ctrl,
+        )
+        assert moved.moved is True
+        assert store.read_file(conversation.id, "dst.txt")["content"] == "1: new"

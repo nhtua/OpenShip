@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -27,6 +29,7 @@ from src.openship.messaging.models import MessageTransportState
 from src.openship.runs.models import ACTIVE_RUN_STATUSES, Outbox, Run
 from src.openship.sandboxes.models import WorkflowSandbox
 from src.openship.workspace.models import ConversationWorkspace, Project
+from src.openship.workspace.posix import _TMP_PREFIX
 from src.openship.workspace.service import ensure_workspace
 from src.openship.workspace.store import ConversationWorkspaceStore
 
@@ -897,3 +900,26 @@ def test_purge_workspace_ignores_missing_workspace_root_and_accepts_explicit_sto
         report = purge_workspace(db, store, plan, workspace_store=explicit_store)
         assert report.failed == 0
         assert not conv_dir.exists()
+
+
+def test_prune_stale_tmp_removes_only_stale_entries(tmp_path):
+    from src.openship.workspace.maintenance import prune_stale_tmp
+
+    root = tmp_path / "workspaces"
+    root.mkdir(mode=0o700)
+    store = ConversationWorkspaceStore(root)
+    conversation_id = uuid.uuid4()
+    store.write_file(conversation_id, "real.txt", "keep\n")
+    conv_dir = store.conversation_dir(conversation_id)
+    stale = conv_dir / f"{_TMP_PREFIX}{os.getpid()}-stale"
+    fresh = conv_dir / f"{_TMP_PREFIX}{os.getpid()}-fresh"
+    stale.write_bytes(b"abandoned")
+    fresh.write_bytes(b"in flight")
+    old = time.time() - 7200
+    os.utime(stale, (old, old))
+
+    assert prune_stale_tmp(store, max_age_seconds=3600) == 1
+
+    assert not stale.exists()
+    assert fresh.exists()
+    assert (conv_dir / "real.txt").read_bytes() == b"keep\n"

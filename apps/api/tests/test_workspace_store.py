@@ -298,7 +298,13 @@ def test_mkdir_list_dir_move_and_delete(tmp_path: Path) -> None:
     with pytest.raises(WorkspaceStoreError) as exc_info:
         store.move(cid, "a/b/f2.txt", "a/f1_moved.txt", overwrite=False)
     assert exc_info.value.code == "already_exists"
-    store.move(cid, "a/b/f2.txt", "a/f1_moved.txt", overwrite=True)
+    store.move(
+        cid,
+        "a/b/f2.txt",
+        "a/f1_moved.txt",
+        overwrite=True,
+        expected_sha256=hashlib.sha256(b"one").hexdigest(),
+    )
     assert store.read_file(cid, "a/f1_moved.txt")["content"] == "1: two"
 
     with pytest.raises(WorkspaceStoreError) as exc_info:
@@ -311,6 +317,53 @@ def test_mkdir_list_dir_move_and_delete(tmp_path: Path) -> None:
     assert exc_info.value.code == "directory_not_empty"
     store.delete(cid, "a", recursive=True)
     assert store.conversation_usage(cid) == (0, 0)
+
+
+def test_move_overwrite_requires_the_destination_digest(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    store.write_file(cid, "src.txt", "new\n")
+    store.write_file(cid, "dst.txt", "old\n")
+    conv_dir = store.conversation_dir(cid)
+
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.move(cid, "src.txt", "dst.txt", overwrite=True)
+    assert exc_info.value.code == "invalid_arguments"
+
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.move(
+            cid,
+            "src.txt",
+            "dst.txt",
+            overwrite=True,
+            expected_sha256="0" * 64,
+        )
+    assert exc_info.value.code == "edit_conflict"
+    assert (conv_dir / "dst.txt").read_bytes() == b"old\n"
+    assert (conv_dir / "src.txt").read_bytes() == b"new\n"
+
+
+def test_move_overwrite_with_the_matching_digest_replaces_the_target(
+    tmp_path: Path,
+) -> None:
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    store.write_file(cid, "src.txt", "new\n")
+    store.write_file(cid, "dst.txt", "old\n")
+    conv_dir = store.conversation_dir(cid)
+    digest = hashlib.sha256(b"old\n").hexdigest()
+
+    moved = store.move(
+        cid,
+        "src.txt",
+        "dst.txt",
+        overwrite=True,
+        expected_sha256=digest,
+    )
+
+    assert moved["moved"] is True
+    assert not (conv_dir / "src.txt").exists()
+    assert (conv_dir / "dst.txt").read_bytes() == b"new\n"
 
 
 def test_glob_and_grep_caps_and_redos_timeout(tmp_path: Path) -> None:
@@ -479,8 +532,9 @@ def _wait_for_second_fd_on(path: Path, timeout: float = 10.0) -> None:
 def test_write_file_succeeds_when_the_held_lock_inode_is_purged(
     tmp_path: Path,
 ) -> None:
-    """A writer blocked on the conversation flock wakes onto the purged
-    lock file's inode; the write must still land in a readable file."""
+    """Regression guard: passes pre-fix because the write recreates the
+    conversation; the RED proof of the revalidation fix is
+    test_write_lock_revalidates_after_the_lock_inode_is_purged below."""
     store = _make_store(tmp_path)
     cid = uuid4()
     store.write_file(cid, "seed.txt", "seed\n")

@@ -510,7 +510,11 @@ async def workspace_move(
     context,
     control,
 ) -> WorkspaceMoveResult:
-    """Move or rename a file or directory inside the conversation workspace."""
+    """Move or rename a file or directory inside the conversation workspace.
+
+    Overwriting an existing file requires `expected_sha256`, the digest of its
+    current bytes; a mismatch refuses the move instead of clobbering it.
+    """
 
     def _exec(
         store: ConversationWorkspaceStore,
@@ -522,6 +526,7 @@ async def workspace_move(
             args.src_path,
             args.dst_path,
             overwrite=args.overwrite,
+            expected_sha256=args.expected_sha256,
         )
         return WorkspaceMoveResult.model_validate(raw)
 

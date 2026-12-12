@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,7 +35,7 @@ from src.openship.sandboxes.source_versions import SourceVersion
 
 from .factory import configured_workspace_identity
 from .models import ConversationWorkspace
-from .posix import PosixStorageError, open_dir_rel
+from .posix import _TMP_PREFIX, PosixStorageError, open_dir_rel
 from .store import ConversationWorkspaceStore, WorkspaceStoreError
 
 logger = logging.getLogger(__name__)
@@ -169,6 +171,78 @@ def _canonical_artifact_key(project_id: uuid.UUID, conversation_id: uuid.UUID, a
         f"projects/{project_id}/conversations/{conversation_id}/"
         f"artifacts/{artifact_id}/content"
     )
+
+
+def prune_stale_tmp(
+    store: ConversationWorkspaceStore, *, max_age_seconds: int
+) -> int:
+    """Delete abandoned `.openship-tmp-*` entries under every conversation dir.
+
+    An interrupted atomic write leaves its temp file behind. Only entries older
+    than `max_age_seconds` are removed so an in-flight write is never disturbed,
+    and each conversation is pruned under its own write lock.
+    """
+    if max_age_seconds < 0:
+        raise ValueError("max_age_seconds must be >= 0")
+    cutoff = time.time() - max_age_seconds
+
+    root_fd = store._open_root()
+    try:
+        base_fd = open_dir_rel(
+            root_fd, store._subdir_parts, create=False, missing_ok=True
+        )
+        if base_fd is None:
+            return 0
+        try:
+            names = [entry.name for entry in os.scandir(base_fd)]
+        finally:
+            os.close(base_fd)
+    finally:
+        os.close(root_fd)
+
+    pruned = 0
+    for name in names:
+        try:
+            conversation_id = uuid.UUID(name)
+        except ValueError:
+            continue
+        try:
+            with store._conversation_write_lock(conversation_id):
+                root_fd = store._open_root()
+                try:
+                    try:
+                        conv_fd, _created = store._open_conv_dir(
+                            root_fd, conversation_id, create=False
+                        )
+                    except WorkspaceStoreError as exc:
+                        if exc.code == "path_not_found":
+                            continue
+                        raise
+                    try:
+                        with os.scandir(conv_fd) as entries:
+                            for entry in entries:
+                                if not entry.name.startswith(_TMP_PREFIX):
+                                    continue
+                                try:
+                                    st = entry.stat(follow_symlinks=False)
+                                except FileNotFoundError:
+                                    continue
+                                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                                    continue
+                                if st.st_mtime > cutoff:
+                                    continue
+                                try:
+                                    os.unlink(entry.name, dir_fd=conv_fd)
+                                except FileNotFoundError:
+                                    continue
+                                pruned += 1
+                    finally:
+                        os.close(conv_fd)
+                finally:
+                    os.close(root_fd)
+        except WorkspaceStoreError:
+            logger.warning("workspace_prune_tmp_skipped conversation=%s", name)
+    return pruned
 
 
 def plan_workspace_purge(db: Session, workspace_id: uuid.UUID | str) -> PurgePlan:

@@ -187,6 +187,7 @@ class WorkspaceMoveArguments(WorkspaceContract):
     src_path: str = Field(min_length=1, max_length=1024)
     dst_path: str = Field(min_length=1, max_length=1024)
     overwrite: StrictBool = False
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class WorkspaceMoveResult(WorkspaceContract):

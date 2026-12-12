@@ -125,8 +125,12 @@ sys.stdout.write(json.dumps({"matches": matches, "truncated": truncated}))
 class WorkspaceStoreError(RuntimeError):
     """Raised when a workspace operation fails validation or filesystem safety."""
 
+    # Reused from the tool layer's argument-error taxonomy. It stays out of
+    # WORKSPACE_ERROR_CODES, whose membership is a fixed filesystem contract.
+    _TOOL_ARGUMENT_CODES = frozenset({"invalid_arguments"})
+
     def __init__(self, code: str, message: str | None = None) -> None:
-        if code not in WORKSPACE_ERROR_CODES:
+        if code not in WORKSPACE_ERROR_CODES and code not in self._TOOL_ARGUMENT_CODES:
             raise ValueError(f"Unknown workspace error code: {code}")
         self.code = code
         super().__init__(message or code)
@@ -1572,8 +1576,14 @@ class ConversationWorkspaceStore:
         dst_path: str,
         *,
         overwrite: bool = False,
+        expected_sha256: str | None = None,
     ) -> dict[str, Any]:
-        """Move or rename a file or directory safely within the conversation workspace."""
+        """Move or rename a file or directory safely within the conversation workspace.
+
+        `expected_sha256` is the digest of the destination regular file being
+        clobbered: with `overwrite=True` on an existing file it is mandatory,
+        and a mismatch raises `edit_conflict` before the destination changes.
+        """
         conv_id = _validate_conversation_id(conversation_id)
         src_parts = _parse_rel_path(src_path, allow_root=False)
         dst_parts = _parse_rel_path(dst_path, allow_root=False)
@@ -1645,6 +1655,35 @@ class ConversationWorkspaceStore:
                                     raise WorkspaceStoreError(
                                         "not_a_directory",
                                         f"cannot overwrite file with directory: {dst_leaf}",
+                                    )
+                                if stat.S_ISREG(dst_st.st_mode):
+                                    # The sandbox writes through the bind mount
+                                    # without this lock, so clobbering its bytes
+                                    # needs a compare-and-set on the destination.
+                                    if expected_sha256 is None:
+                                        raise WorkspaceStoreError(
+                                            "invalid_arguments",
+                                            "expected_sha256 is required to overwrite "
+                                            f"destination file: {'/'.join(dst_parts)}",
+                                        )
+                                    dst_fd, _dst_open_st = self._open_regular_file(
+                                        dst_parent_fd, dst_leaf
+                                    )
+                                    try:
+                                        actual_sha256 = self._hash_fd(dst_fd)
+                                    finally:
+                                        os.close(dst_fd)
+                                    if actual_sha256 != expected_sha256:
+                                        raise WorkspaceStoreError(
+                                            "edit_conflict",
+                                            f"sha256 mismatch for {dst_leaf}: expected "
+                                            f"{expected_sha256}, got {actual_sha256}",
+                                        )
+                                elif expected_sha256 is not None:
+                                    raise WorkspaceStoreError(
+                                        "invalid_arguments",
+                                        "expected_sha256 applies only to a regular "
+                                        f"destination file: {'/'.join(dst_parts)}",
                                     )
 
                             try:
