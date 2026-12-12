@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -67,6 +68,8 @@ WORKSPACE_ERROR_CODES = frozenset(
 
 _DIFF_MAX_LINES = 200
 _DIFF_MAX_BYTES = 12 * 1024
+# Regex-only: the subprocess worker is the one hard cancellation Python offers
+# against a catastrophic-backtracking pattern, so it keeps its batch caps.
 _REGEX_BATCH_MAX_FILES = 256
 _REGEX_BATCH_MAX_BYTES = 2 * 1024 * 1024
 _LOCK_MAX_ATTEMPTS = 8
@@ -267,7 +270,9 @@ def _decode_utf8_text(raw: bytes) -> str:
         raise WorkspaceStoreError("binary_file", "file is not valid UTF-8 text") from exc
 
 
-_WINDOW_READ_CHUNK = 64 * 1024
+# Streaming chunk size for every file scan that must not buffer a whole file:
+# the windowed read and the literal grep scan.
+_READ_CHUNK = 64 * 1024
 _LINE_BREAK_RE = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
 
 
@@ -396,7 +401,7 @@ def _stream_windowed_read(
                 pos = break_at + 1
 
     while True:
-        chunk = os.read(fd, _WINDOW_READ_CHUNK)
+        chunk = os.read(fd, _READ_CHUNK)
         if not chunk:
             break
         total_read += len(chunk)
@@ -1411,10 +1416,6 @@ class ConversationWorkspaceStore:
                 raise WorkspaceStoreError("invalid_pattern", f"invalid regex: {exc}") from exc
 
         deadline = time.monotonic() + self.grep_timeout_seconds
-        matches: list[dict[str, Any]] = []
-        files_scanned = 0
-        bytes_scanned = 0
-        truncated = False
         needle = pattern if case_sensitive else pattern.lower()
 
         with self._conversation_read_lock(conv_id):
@@ -1434,59 +1435,46 @@ class ConversationWorkspaceStore:
                         }
                     raise
                 try:
-                    candidates = self._collect_grep_texts(
+                    candidates = self._select_grep_candidates(
                         conv_fd,
                         base_parts=base_parts,
                         glob_re=glob_re,
                         glob_has_slash=glob_has_slash,
                         deadline=deadline,
                     )
+                    if fixed_string:
+                        # Literal patterns scan in-process: 64 KiB chunked reads,
+                        # str.find, and an early exit at max_matches. No spawn.
+                        matches, files_scanned, bytes_scanned, truncated = (
+                            self._run_literal_grep(
+                                conv_fd,
+                                candidates,
+                                needle=needle,
+                                case_sensitive=case_sensitive,
+                                context_lines=context_lines,
+                                max_matches=max_matches,
+                                deadline=deadline,
+                            )
+                        )
+                    else:
+                        texts, files_scanned, bytes_scanned, cap_truncated = (
+                            self._collect_grep_texts(
+                                conv_fd, candidates, deadline=deadline
+                            )
+                        )
+                        matches, regex_truncated = self._run_regex_grep_batches(
+                            texts,
+                            pattern=pattern,
+                            flags=regex_flags,
+                            context_lines=context_lines,
+                            max_matches=max_matches,
+                            deadline=deadline,
+                        )
+                        truncated = cap_truncated or regex_truncated
                 finally:
                     os.close(conv_fd)
             finally:
                 os.close(root_fd)
-
-        texts, files_scanned, bytes_scanned, cap_truncated = candidates
-        if cap_truncated:
-            truncated = True
-
-        if fixed_string:
-            for rel_path, text in texts:
-                if time.monotonic() >= deadline:
-                    raise WorkspaceStoreError("search_timeout", "grep search timed out")
-                lines = text.splitlines()
-                for idx, line_text in enumerate(lines):
-                    if idx % 512 == 0 and time.monotonic() >= deadline:
-                        raise WorkspaceStoreError("search_timeout", "grep search timed out")
-                    haystack = line_text if case_sensitive else line_text.lower()
-                    if needle in haystack:
-                        entry: dict[str, Any] = {
-                            "path": rel_path,
-                            "line": idx + 1,
-                            "text": line_text,
-                        }
-                        if context_lines > 0:
-                            start_ctx = max(0, idx - context_lines)
-                            end_ctx = min(len(lines), idx + context_lines + 1)
-                            entry["before"] = lines[start_ctx:idx]
-                            entry["after"] = lines[idx + 1 : end_ctx]
-                        matches.append(entry)
-                        if len(matches) >= max_matches:
-                            truncated = True
-                            break
-                if len(matches) >= max_matches:
-                    break
-        else:
-            matches, regex_truncated = self._run_regex_grep_batches(
-                texts,
-                pattern=pattern,
-                flags=regex_flags,
-                context_lines=context_lines,
-                max_matches=max_matches,
-                deadline=deadline,
-            )
-            if regex_truncated:
-                truncated = True
 
         return {
             "base_path": rel_base,
@@ -1497,7 +1485,7 @@ class ConversationWorkspaceStore:
             "truncated": truncated,
         }
 
-    def _collect_grep_texts(
+    def _select_grep_candidates(
         self,
         conv_fd: int,
         *,
@@ -1505,9 +1493,10 @@ class ConversationWorkspaceStore:
         glob_re: re.Pattern[str] | None,
         glob_has_slash: bool,
         deadline: float,
-    ) -> tuple[list[tuple[str, str]], int, int, bool]:
+    ) -> list[str]:
+        """Resolve `base_path` and return the conversation-relative files grep searches."""
         if not base_parts:
-            candidates = self._walk_regular_files(conv_fd, base_prefix="")
+            walked = self._walk_regular_files(conv_fd, base_prefix="")
         else:
             parent_fd = self._open_dir_rel(conv_fd, base_parts[:-1], create=False)
             try:
@@ -1518,13 +1507,13 @@ class ConversationWorkspaceStore:
                 if stat.S_ISDIR(st.st_mode):
                     base_fd = os.open(leaf, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=parent_fd)
                     try:
-                        candidates = self._walk_regular_files(
+                        walked = self._walk_regular_files(
                             base_fd, base_prefix="/".join(base_parts)
                         )
                     finally:
                         os.close(base_fd)
                 elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
-                    candidates = [("/".join(base_parts), leaf)]
+                    walked = [("/".join(base_parts), leaf)]
                 else:
                     raise WorkspaceStoreError("not_regular_file", f"not a regular file: {leaf}")
             except OSError as exc:
@@ -1532,19 +1521,38 @@ class ConversationWorkspaceStore:
             finally:
                 os.close(parent_fd)
 
-        candidates.sort(key=lambda pair: pair[0])
-        texts: list[tuple[str, str]] = []
-        files_scanned = 0
-        bytes_scanned = 0
-        cap_truncated = False
-
-        for conv_rel, sub_rel in candidates:
+        walked.sort(key=lambda pair: pair[0])
+        selected: list[str] = []
+        for conv_rel, sub_rel in walked:
             if time.monotonic() >= deadline:
                 raise WorkspaceStoreError("search_timeout", "grep search timed out")
             if glob_re is not None:
                 target = sub_rel if glob_has_slash else sub_rel.rsplit("/", 1)[-1]
                 if not glob_re.match(target):
                     continue
+            selected.append(conv_rel)
+        return selected
+
+    def _collect_grep_texts(
+        self,
+        conv_fd: int,
+        candidates: list[str],
+        *,
+        deadline: float,
+    ) -> tuple[list[tuple[str, str]], int, int, bool]:
+        """Read whole candidate files for the regex worker, honoring the scan caps.
+
+        Regex mode needs whole-file text: `re` has no incremental match, and the
+        worker subprocess is the cancellation guard for a backtracking pattern.
+        """
+        texts: list[tuple[str, str]] = []
+        files_scanned = 0
+        bytes_scanned = 0
+        cap_truncated = False
+
+        for conv_rel in candidates:
+            if time.monotonic() >= deadline:
+                raise WorkspaceStoreError("search_timeout", "grep search timed out")
             if files_scanned >= self.grep_max_files or bytes_scanned >= self.grep_max_bytes:
                 cap_truncated = True
                 break
@@ -1580,6 +1588,197 @@ class ConversationWorkspaceStore:
             texts.append((conv_rel, text))
 
         return texts, files_scanned, bytes_scanned, cap_truncated
+
+    def _run_literal_grep(
+        self,
+        conv_fd: int,
+        candidates: list[str],
+        *,
+        needle: str,
+        case_sensitive: bool,
+        context_lines: int,
+        max_matches: int,
+        deadline: float,
+    ) -> tuple[list[dict[str, Any]], int, int, bool]:
+        """Search candidate files in-process, stopping at the first cap reached.
+
+        `files_scanned` and `bytes_scanned` count what this scan actually read,
+        so a search that stops at `max_matches` stops reading files there.
+        """
+        matches: list[dict[str, Any]] = []
+        files_scanned = 0
+        bytes_scanned = 0
+        truncated = False
+
+        for conv_rel in candidates:
+            if time.monotonic() >= deadline:
+                raise WorkspaceStoreError("search_timeout", "grep search timed out")
+            if files_scanned >= self.grep_max_files or bytes_scanned >= self.grep_max_bytes:
+                truncated = True
+                break
+
+            parts = tuple(conv_rel.split("/"))
+            parent_fd = self._open_dir_rel(conv_fd, parts[:-1], create=False)
+            try:
+                try:
+                    file_fd, st = self._open_regular_file(parent_fd, parts[-1])
+                except WorkspaceStoreError:
+                    continue
+                try:
+                    if st.st_size > self.max_file_bytes:
+                        continue
+                    if bytes_scanned + st.st_size > self.grep_max_bytes and files_scanned > 0:
+                        truncated = True
+                        break
+                    found = self._grep_literal_matches(
+                        file_fd,
+                        conv_rel,
+                        needle=needle,
+                        case_sensitive=case_sensitive,
+                        context_lines=context_lines,
+                        max_matches=max_matches - len(matches),
+                        deadline=deadline,
+                    )
+                finally:
+                    os.close(file_fd)
+            finally:
+                os.close(parent_fd)
+
+            if found is None:
+                continue
+            file_matches, file_bytes = found
+            files_scanned += 1
+            bytes_scanned += file_bytes
+            matches.extend(file_matches)
+            if len(matches) >= max_matches:
+                truncated = True
+                break
+
+        return matches, files_scanned, bytes_scanned, truncated
+
+    def _grep_literal_matches(
+        self,
+        fd: int,
+        rel_path: str,
+        *,
+        needle: str,
+        case_sensitive: bool,
+        context_lines: int,
+        max_matches: int,
+        deadline: float,
+    ) -> tuple[list[dict[str, Any]], int] | None:
+        """Stream one file in `_READ_CHUNK` bytes and find `needle` with `str.find`.
+
+        Lines are cut on the same boundaries as `str.splitlines()`; only the
+        current line is buffered, so a large file costs one chunk of memory.
+        Returns the matches and the bytes read, or None for a file the whole-file
+        reader skipped: NUL bytes, or bytes that are not UTF-8.
+        """
+        decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        bytes_read = 0
+
+        def read_piece() -> bytes:
+            nonlocal bytes_read
+            chunk = os.read(fd, _READ_CHUNK)
+            if not chunk:
+                return chunk
+            bytes_read += len(chunk)
+            if bytes_read > self.max_file_bytes:
+                raise WorkspaceStoreError(
+                    "file_too_large", f"file exceeds limit {self.max_file_bytes}"
+                )
+            if b"\x00" in chunk:
+                # Same "not text" rule as `_decode_utf8_text`: skip the file.
+                raise UnicodeDecodeError("utf-8", chunk, 0, len(chunk), "NUL byte")
+            return chunk
+
+        def lines() -> Iterator[str]:
+            parts: list[str] = []
+            pending_line = False
+            pending_cr = False
+            while True:
+                chunk = read_piece()
+                final = not chunk
+                piece = decoder.decode(chunk, final=final)
+                pos = 0
+                length = len(piece)
+                if pending_cr:
+                    pending_cr = False
+                    if length and piece[0] == "\n":
+                        pos = 1
+                while pos < length:
+                    break_match = _LINE_BREAK_RE.search(piece, pos)
+                    if break_match is None:
+                        parts.append(piece[pos:])
+                        pending_line = True
+                        break
+                    at = break_match.start()
+                    segment = piece[pos:at]
+                    if segment:
+                        parts.append(segment)
+                        pending_line = True
+                    if piece[at] == "\r":
+                        if at + 1 >= length and not final:
+                            # A trailing "\r" is undecided until the next chunk.
+                            pending_cr = True
+                        pos = at + 2 if at + 1 < length and piece[at + 1] == "\n" else at + 1
+                    else:
+                        pos = at + 1
+                    yield "".join(parts)
+                    parts = []
+                    pending_line = False
+                if final:
+                    break
+            if pending_line:
+                yield "".join(parts)
+
+        matches: list[dict[str, Any]] = []
+        before: deque[str] = deque(maxlen=context_lines)
+        # Matches whose "after" context is still arriving: (entry, lines needed).
+        after_open: list[tuple[dict[str, Any], int]] = []
+        line_index = 0
+        capped = False
+
+        try:
+            for line in lines():
+                if line_index % 512 == 0 and time.monotonic() >= deadline:
+                    raise WorkspaceStoreError("search_timeout", "grep search timed out")
+                line_index += 1
+                if context_lines > 0:
+                    # This line is after-context for the matches above it.
+                    still_open: list[tuple[dict[str, Any], int]] = []
+                    for entry, needed in after_open:
+                        entry["after"].append(line)
+                        if needed > 1:
+                            still_open.append((entry, needed - 1))
+                    after_open = still_open
+                    if capped:
+                        if not after_open:
+                            # Every match has its full context window.
+                            return matches, bytes_read
+                        continue
+                haystack = line if case_sensitive else line.lower()
+                if haystack.find(needle) >= 0:
+                    entry: dict[str, Any] = {
+                        "path": rel_path,
+                        "line": line_index,
+                        "text": line,
+                    }
+                    if context_lines > 0:
+                        entry["before"] = list(before)
+                        entry["after"] = []
+                        after_open.append((entry, context_lines))
+                    matches.append(entry)
+                    if len(matches) >= max_matches:
+                        if context_lines == 0:
+                            return matches, bytes_read
+                        capped = True
+                if context_lines > 0:
+                    before.append(line)
+        except UnicodeDecodeError:
+            return None
+
+        return matches, bytes_read
 
     def _run_regex_grep_batches(
         self,

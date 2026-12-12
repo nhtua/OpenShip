@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import os
 import stat
+import subprocess
 import threading
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -817,6 +818,67 @@ def test_grep_and_glob_skip_the_lock_file(tmp_path: Path) -> None:
     scanned = store.grep(cid, "needle")
     assert scanned["files_scanned"] == 1
     assert [match["path"] for match in scanned["matches"]] == ["notes/a.txt"]
+
+
+def test_fixed_string_grep_runs_without_a_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _explode(*args, **kwargs) -> None:
+        raise AssertionError("literal grep must not spawn a child process")
+
+    # The literal search is the common agent search: it runs in the API process.
+    monkeypatch.setattr(subprocess, "Popen", _explode)
+
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    hits = {"f007.txt", "f200.txt", "f499.txt"}
+    body = "header {idx}\nneedle {idx}\nfooter\n"
+    for idx in range(500):
+        name = f"f{idx:03d}.txt"
+        text = body.format(idx=idx)
+        if name not in hits:
+            text = text.replace("needle", "n33dle")
+        store.write_file(cid, f"tree/{name}", text)
+
+    result = store.grep(cid, "needle")
+
+    assert set(result) == {
+        "base_path",
+        "pattern",
+        "matches",
+        "files_scanned",
+        "bytes_scanned",
+        "truncated",
+    }
+    assert [match["path"] for match in result["matches"]] == [
+        f"tree/{name}" for name in sorted(hits)
+    ]
+    assert [match["line"] for match in result["matches"]] == [2, 2, 2]
+    assert result["matches"][0]["text"] == "needle 7"
+    assert result["files_scanned"] == 500
+    assert result["bytes_scanned"] == sum(
+        len(body.format(idx=idx)) for idx in range(500)
+    )
+    assert result["truncated"] is False
+
+
+def test_grep_stops_at_max_matches(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    bodies = [f"match line {idx}\n" for idx in range(100)]
+    for idx, body in enumerate(bodies):
+        store.write_file(cid, f"hits/f{idx:03d}.txt", body)
+
+    result = store.grep(cid, "match line", max_matches=5)
+
+    assert [match["path"] for match in result["matches"]] == [
+        f"hits/f{idx:03d}.txt" for idx in range(5)
+    ]
+    assert result["truncated"] is True
+    # The cap is the end of the search: the 95 files after the fifth match
+    # are never opened, so the scan counters report what the search really did.
+    assert result["files_scanned"] == 5
+    assert result["bytes_scanned"] == sum(len(text) for text in bodies[:5])
 
 
 def test_subdir_parameter_layout(tmp_path: Path) -> None:
