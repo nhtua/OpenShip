@@ -251,7 +251,6 @@ export async function mockApi(
         conversation_id: conversationId,
         project_id: 'project-e2e',
         schema_version: 1,
-        relative_root: `projects/project-e2e/conversations/${conversationId}`,
         storage_id: 'storage-e2e',
         status: 'available',
         created_at: '2026-01-01T00:00:00Z',

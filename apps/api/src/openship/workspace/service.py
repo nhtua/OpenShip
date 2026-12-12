@@ -37,7 +37,6 @@ def _workspace_summary(db: Session, workspace: ConversationWorkspace) -> Workspa
         conversation_id=workspace.conversation_id,
         project_id=workspace.project_id,
         schema_version=1,
-        relative_root=workspace.relative_root,
         storage_id=workspace.storage_id,
         status=workspace.status,
         created_at=workspace.created_at,
@@ -81,8 +80,6 @@ def read_workspace(
     if (
         workspace is None
         or workspace.project_id != conversation.project_id
-        or workspace.relative_root
-        != f"projects/{conversation.project_id}/conversations/{conversation.id}"
         or workspace.schema_version != 1
         or workspace.status == "deleted"
     ):
@@ -116,7 +113,6 @@ def ensure_workspace(
     if conversation is None:
         raise WorkspaceServiceError("conversation_not_found")
 
-    relative_root = f"projects/{conversation.project_id}/conversations/{conversation.id}"
     workspace = (
         db.query(ConversationWorkspace)
         .filter(ConversationWorkspace.conversation_id == conversation.id)
@@ -133,7 +129,6 @@ def ensure_workspace(
             conversation_id=conversation.id,
             project_id=conversation.project_id,
             schema_version=1,
-            relative_root=relative_root,
             storage_id=store.storage_id,
             status=status,
         )
@@ -143,7 +138,6 @@ def ensure_workspace(
     else:
         if (
             workspace.project_id != conversation.project_id
-            or workspace.relative_root != relative_root
             or workspace.schema_version != 1
             or workspace.status == "deleted"
         ):

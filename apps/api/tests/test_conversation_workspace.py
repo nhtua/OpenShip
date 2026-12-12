@@ -94,8 +94,12 @@ def test_workspace_is_lazy_stable_and_does_not_rewrite_existing_artifacts(tmp_pa
         assert second.status == "available"
         assert second.created_at is not None
         assert second.storage_id == store.storage_id
-        assert second.relative_root == f"projects/{project.id}/conversations/{conversation.id}"
-        assert not (store.root / second.relative_root).exists()
+        assert second.conversation_id == conversation.id
+        # The row stores no tree path, and ensure_workspace creates no directories:
+        # the legacy layout directory stays absent under the artifact root.
+        assert not (
+            store.root / f"projects/{project.id}/conversations/{conversation.id}"
+        ).exists()
         retained = db.query(Artifact).filter_by(id=artifact_id).one()
         assert retained.relative_storage_key == storage_key
         assert retained.sha256 == "a" * 64
@@ -138,9 +142,6 @@ def test_create_conversation_creates_the_workspace_row(monkeypatch, tmp_path):
         assert workspace.status == "available"
         assert workspace.storage_id == storage_id
         assert workspace.project_id == project.id
-        assert workspace.relative_root == (
-            f"projects/{project.id}/conversations/{created.id}"
-        )
 
 
 def test_missing_storage_is_reported_without_creating_a_replacement(tmp_path):
@@ -223,9 +224,6 @@ async def test_conversation_workspace_route_returns_safe_association_and_file_pa
         assert response["workspace"]["conversation_id"] == str(conversation.id)
         assert response["workspace"]["project_id"] == str(project.id)
         assert response["workspace"]["status"] == "available"
-        assert response["workspace"]["relative_root"] == (
-            f"projects/{project.id}/conversations/{conversation.id}"
-        )
         assert str(root) not in str(response)
         assert len(response["files"]["items"]) == 1
         assert response["files"]["next_cursor"]

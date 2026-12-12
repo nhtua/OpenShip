@@ -934,9 +934,6 @@ def test_ensure_workspace_rows_backfills_every_conversation(tmp_path):
             else:
                 assert row.status == "available"
                 assert row.storage_id == store.storage_id
-                assert row.relative_root == (
-                    f"projects/{row.project_id}/conversations/{row.conversation_id}"
-                )
         assert ensure_workspace_rows(db, store) == 0
         assert db.query(ConversationWorkspace).count() == 4
 

@@ -55,7 +55,7 @@ vi.mock('@/services/api', () => ({
       data: {
         workspace: {
           id: 'workspace-c1', conversation_id: 'c1', project_id: 'project-1',
-          schema_version: 1, relative_root: 'projects/p/conversations/c1',
+          schema_version: 1,
           storage_id: 'storage-1', status: 'available', created_at: '',
           quota: { committed_bytes: 0, committed_count: 0, reserved_bytes: 0, reserved_count: 0, max_bytes: 1000, max_count: 10 },
         },
@@ -155,7 +155,7 @@ describe('ChatView', () => {
       data: {
         workspace: {
           id: 'workspace-c1', conversation_id: 'c1', project_id: 'project-1',
-          schema_version: 1, relative_root: 'projects/p/conversations/c1',
+          schema_version: 1,
           storage_id: 'storage-1', status: 'available', created_at: '',
           quota: { committed_bytes: 0, committed_count: 0, reserved_bytes: 0, reserved_count: 0, max_bytes: 1000, max_count: 10 },
         },
@@ -651,7 +651,7 @@ describe('ChatView', () => {
       data: {
         workspace: {
           id: 'workspace-c1', conversation_id: 'c1', project_id: 'project-1',
-          schema_version: 1, relative_root: 'projects/p/conversations/c1',
+          schema_version: 1,
           storage_id: 'storage-1', status: 'available', created_at: '',
           quota: { committed_bytes: 18, committed_count: 1, reserved_bytes: 0, reserved_count: 0, max_bytes: 1000, max_count: 10 },
         },
@@ -705,7 +705,7 @@ describe('ChatView', () => {
       data: {
         workspace: {
           id: 'workspace-c1', conversation_id: 'c1', project_id: 'project-1',
-          schema_version: 1, relative_root: 'projects/p/conversations/c1',
+          schema_version: 1,
           storage_id: 'storage-1', status: 'available', created_at: '',
           quota: { committed_bytes: 128, committed_count: 1, reserved_bytes: 0, reserved_count: 0, max_bytes: 1000, max_count: 10 },
         },
@@ -1289,7 +1289,7 @@ describe('ChatView', () => {
         data: {
           workspace: {
             id: 'workspace-c1', conversation_id: 'c1', project_id: 'project-1',
-            schema_version: 1, relative_root: 'projects/p/conversations/c1',
+            schema_version: 1,
             storage_id: 'storage-1', status: 'available', created_at: '',
             quota: { committed_bytes: 0, committed_count: 0, reserved_bytes: 0, reserved_count: 0, max_bytes: 1000, max_count: 10 },
           },
@@ -1300,7 +1300,7 @@ describe('ChatView', () => {
         data: {
           workspace: {
             id: 'workspace-c1', conversation_id: 'c1', project_id: 'project-1',
-            schema_version: 1, relative_root: 'projects/p/conversations/c1',
+            schema_version: 1,
             storage_id: 'storage-1', status: 'available', created_at: '',
             quota: { committed_bytes: 42, committed_count: 1, reserved_bytes: 0, reserved_count: 0, max_bytes: 1000, max_count: 10 },
           },

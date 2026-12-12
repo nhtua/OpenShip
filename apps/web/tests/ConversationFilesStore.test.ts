@@ -35,7 +35,6 @@ function page(conversationId: string, ids: string[], nextCursor: string | null =
       conversation_id: conversationId,
       project_id: 'project-1',
       schema_version: 1,
-      relative_root: 'relative-only',
       storage_id: 'storage-1',
       status: 'available',
       created_at: '2026-10-20T12:00:00Z',

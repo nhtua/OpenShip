@@ -238,3 +238,19 @@ def test_file_routes_run_the_store_calls_off_the_event_loop(monkeypatch, tmp_pat
         assert read_threads and set(read_threads).isdisjoint(route_threads)
         assert open_threads and set(open_threads).isdisjoint(route_threads)
         assert all("asyncio" in name for name in read_threads + open_threads)
+
+
+def test_workspace_has_no_relative_root_layout():
+    """The stored `relative_root` layout is dead (review E1).
+
+    One conversation has one tree, `<workspace_root>/<conversation-id>`, and every
+    door resolves it through `store.conversation_dir`. The stored path string was a
+    second identity for the same tree, and the only code that read it was the branch
+    that rebuilt a conversation whose stored root no longer matched — a rebuild the
+    tree layout can no longer express. Alembic `planning050` drops the column.
+    """
+    from src.openship.workspace.models import ConversationWorkspace
+    from src.openship.workspace.schemas import WorkspaceSummary
+
+    assert "relative_root" not in ConversationWorkspace.__table__.columns
+    assert "relative_root" not in WorkspaceSummary.model_fields

@@ -339,7 +339,6 @@ def _tombstoned_workspace(db, project, conversation):
             conversation_id=conversation.id,
             project_id=project.id,
             schema_version=1,
-            relative_root=f"projects/{project.id}/conversations/{conversation.id}",
             storage_id=uuid.uuid4(),
             status="deleted",
         )

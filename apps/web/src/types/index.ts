@@ -987,7 +987,6 @@ export interface ConversationWorkspaceSummary {
   conversation_id: string
   project_id: string
   schema_version: 1
-  relative_root: string
   storage_id: string
   status: 'available' | 'unavailable' | 'deleted'
   created_at: string

@@ -8,7 +8,6 @@ const workspace: ConversationWorkspaceSummary = {
   conversation_id: 'conversation-1',
   project_id: 'project-1',
   schema_version: 1,
-  relative_root: 'projects/p/conversations/c',
   storage_id: 'storage-1',
   status: 'available',
   created_at: '2026-10-20T12:00:00Z',

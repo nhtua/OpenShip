@@ -91,7 +91,7 @@ from tests.fixtures.planning_v2.pg_scope import (
 )
 
 pytestmark = pytest.mark.postgres
-HEAD_REVISION = "planning049"
+HEAD_REVISION = "planning050"
 CHECKPOINT_TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
 LEASE_LIVE = timedelta(minutes=5)
 BASE = datetime(2026, 10, 1, tzinfo=UTC)

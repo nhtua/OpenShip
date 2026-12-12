@@ -740,9 +740,6 @@ def verify_restored_artifacts(
             conversation = db.query(Conversation).filter(
                 Conversation.id == snapshot.conversation_id
             ).first()
-            expected_root = (
-                f"projects/{snapshot.project_id}/conversations/{snapshot.conversation_id}"
-            )
             conv_dir_ok = (
                 True
                 if (not storage_available or ws_store is None)
@@ -752,7 +749,6 @@ def verify_restored_artifacts(
                 storage_available
                 and conv_dir_ok
                 and snapshot.storage_id == store.storage_id
-                and snapshot.relative_root == expected_root
                 and conversation is not None
                 and conversation.project_id == snapshot.project_id
             )

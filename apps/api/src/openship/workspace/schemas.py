@@ -34,7 +34,6 @@ class WorkspaceSummary(WorkspaceContract):
     conversation_id: UUID
     project_id: UUID
     schema_version: Literal[1] = 1
-    relative_root: str = Field(min_length=1, max_length=255)
     storage_id: UUID
     status: Literal["available", "unavailable", "deleted"]
     created_at: datetime

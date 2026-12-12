@@ -24,6 +24,11 @@ from tests.integration.postgres import bounded_postgres_url
 
 pytestmark = [pytest.mark.postgres]
 
+#: The head the replayed chain stamps: ``planning050`` drops the dead
+#: ``conversation_workspaces.relative_root`` layout, so a chain that reaches
+#: ``head`` ends there with the column gone.
+CHAIN_HEAD_REVISION = "planning050"
+
 
 def _alembic_ini(api_root: Path, path: Path, url: str) -> Path:
     path.write_text(
@@ -105,6 +110,11 @@ def test_upgrade_is_additive_lazy_and_downgrade_protects_workspace_bindings(tmp_
     assert upgraded.returncode == 0, upgraded.stderr
     assert "conversation_workspaces" in inspect(engine).get_table_names()
     with engine.connect() as connection:
+        # The replay lands on the head that dropped the relative_root layout.
+        assert (
+            connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            == CHAIN_HEAD_REVISION
+        )
         assert connection.execute(
             text("SELECT COUNT(*) FROM conversations WHERE id=:id"),
             {"id": conversation_id},
@@ -112,19 +122,21 @@ def test_upgrade_is_additive_lazy_and_downgrade_protects_workspace_bindings(tmp_
         assert connection.execute(
             text("SELECT COUNT(*) FROM conversation_workspaces")
         ).scalar_one() == 0
+    assert "relative_root" not in {
+        column["name"] for column in inspect(engine).get_columns("conversation_workspaces")
+    }, "planning050 dropped the dead relative_root layout"
     assert not artifact_root.exists()
 
     with engine.begin() as connection:
         connection.execute(
             text(
                 "INSERT INTO conversation_workspaces "
-                "(id, conversation_id, project_id, schema_version, relative_root, storage_id, status) "
-                "VALUES ('50000000-0000-0000-0000-000000000001', :conversation, :project, 1, :root, :storage, 'available')"
+                "(id, conversation_id, project_id, schema_version, storage_id, status) "
+                "VALUES ('50000000-0000-0000-0000-000000000001', :conversation, :project, 1, :storage, 'available')"
             ),
             {
                 "conversation": conversation_id,
                 "project": project_id,
-                "root": f"projects/{project_id}/conversations/{conversation_id}",
                 "storage": "40000000-0000-0000-0000-000000000001",
             },
         )
@@ -209,14 +221,18 @@ def test_concurrent_ensure_returns_one_stable_association(pg_session_factory, tm
         with pg_session_factory() as db:
             summary = ensure_workspace(db, user_id, conversation_id, store)
             db.commit()
-            return summary.id, summary.relative_root, summary.storage_id
+            return summary.id, summary.conversation_id, summary.storage_id
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = tuple(executor.map(lambda _index: ensure(), range(2)))
 
     assert results[0] == results[1]
-    assert results[0][1] == f"projects/{project_id}/conversations/{conversation_id}"
+    assert results[0][1] == conversation_id
     assert results[0][2] == storage_id
     with pg_session_factory() as db:
-        assert db.query(ConversationWorkspace).filter_by(conversation_id=conversation_id).count() == 1
-    assert not (store.root / results[0][1]).exists()
+        workspace = db.query(ConversationWorkspace).filter_by(conversation_id=conversation_id).one()
+        # The tree identity is the conversation id; the row stores no path for it.
+        assert not hasattr(workspace, "relative_root")
+    # `ensure_workspace` never creates directories, so the tree layout path
+    # under the artifact root stays absent.
+    assert not (store.root / f"projects/{project_id}/conversations/{conversation_id}").exists()

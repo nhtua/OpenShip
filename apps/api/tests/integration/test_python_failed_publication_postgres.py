@@ -109,7 +109,7 @@ def failed_python_pg(tmp_path_factory):
             # stays where it is and the fresh lane reaches the same head.
             assert connection.execute(
                 text("SELECT version_num FROM public.alembic_version")
-            ).scalar_one() == "planning049"
+            ).scalar_one() == "planning050"
             assert connection.execute(
                 text("SELECT to_regclass(:qualified)::oid"),
                 {"qualified": f"{schema}.task_input_bindings"},
