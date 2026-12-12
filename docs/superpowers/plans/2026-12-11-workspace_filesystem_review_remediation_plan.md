@@ -29,13 +29,13 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | Task | Finding | Status |
 | --- | --- | --- |
 | 1 | Q1–Q5 → spec | done — `ee9027c2` docs(spec), docs-only, no test step |
-| 2 | C1 store per call | todo |
+| 2 | C1 store per call | done — `9d41f843`; 6 passed targeted module, full affected lane passed at commit hook |
 | 3 | C1 lock, C6 accounting, S6 | todo |
 | 4 | C3 tombstone | todo |
 | 5 | C2 purge gate | todo |
 | 6 | C6 move CAS, Q5 temp sweep | todo |
 | 7 | C5 deliverable declaration | todo |
-| 8 | C4 tier | todo |
+| 8 | C4 tier | partial — `66ac833f`: risk_tier + description + tests (101 passed 5-file gate, 3009 passed full lane). Manifest `effect` deferred to Task 21: effect drives gateway dispatch (`gateway.py:461`) and the local path cannot publish PythonObservation; changing it alone broke 5 journey tests (isolation-verified) |
 | 9 | C7 host root, E8 | done — `f8cf9235`; 23 passed target run, 30 passed step-5 run, 16 passed packaging repin, full affected lane 3013 passed at commit hook |
 | 10 | C4 quota visibility | todo |
 | 11 | C8 blocking read | todo |
@@ -48,6 +48,7 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | 18 | S1 capability merge | todo |
 | 19 | E1 schema debt | todo |
 | 20 | E3 lifecycle | todo |
+| 21 | C4 manifest effect (deferred from Task 8) | deferred — gateway adaptation required: design the local-vs-external dispatch discriminator so `python_execute` can declare `effect="mutating_local"` without the in-process local path serving it; interacts with Task 7's register outputs |
 
 ## Review Focus
 
@@ -92,7 +93,7 @@ Docs only. Do it first: Tasks 3, 8 and 10 implement these answers.
 - Out of the cache: `workspace/maintenance.py:288` (`_build_workspace_store`) builds stores against an **explicit root** for the restore and verify paths, so it cannot use the configured root. Leave it as it is and add a one-line comment saying why.
 - Semantics: one store instance per process **per configuration**; changing a setting that appears in `_store_key()` builds a new store. That keeps every existing test that monkeypatches `settings` working.
 
-- [ ] **Step 1: Write the failing tests** in `apps/api/tests/test_workspace_store_factory.py`, reusing that file's `_unified_root(...)` helper.
+- [x] **Step 1: Write the failing tests** in `apps/api/tests/test_workspace_store_factory.py`, reusing that file's `_unified_root(...)` helper.
 
 ```python
 def test_build_workspace_store_is_shared_within_the_process(tmp_path, monkeypatch):
@@ -107,8 +108,8 @@ def test_build_workspace_store_rebuilds_when_the_configuration_changes(tmp_path,
     assert build_workspace_store() is not first
 ```
 
-- [ ] **Step 2: Run them to confirm they fail** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store_factory.py` → the first test fails on identity.
-- [ ] **Step 3: Implement the cache** in `factory.py`:
+- [x] **Step 2: Run them to confirm they fail** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_store_factory.py` → the first test fails on identity (1 failed / 5 passed).
+- [x] **Step 3: Implement the cache** in `factory.py`:
 
 ```python
 from functools import lru_cache
@@ -158,8 +159,8 @@ max_bytes, max_files, max_file_bytes, grep_max_files, grep_max_bytes,
 grep_timeout_seconds)` (`store.py:270-283`): pass the settings through by name and
 do not widen the constructor.
 
-- [ ] **Step 4: Run the tests** — same command → PASS, including every pre-existing test in the module (the identity tests rely on `monkeypatch` moving the key).
-- [ ] **Step 5: Commit** — `git add -A && git commit -m "fix(workspace): build one workspace store per process"`
+- [x] **Step 4: Run the tests** — same command → PASS (6 passed), including every pre-existing test in the module (the identity tests rely on `monkeypatch` moving the key).
+- [x] **Step 5: Commit** — `git add -A && git commit -m "fix(workspace): build one workspace store per process"` (landed as `9d41f843`)
 
 ---
 
@@ -414,7 +415,7 @@ def test_a_workspace_step_is_verified_only_by_the_registered_artifact(...):
 - Produces: `python_execute` with manifest `effect="mutating_local"` (`contracts.py:97` has no `mutating_external` effect value) and definition `risk_tier="mutating_local"`. Consequence to state in the commit body: in auto mode the step needs the approved plan (spec A2), in copilot mode it needs the human mutation gate — arbitrary code execution inside the conversation's RW mount is never an ad-hoc read-only call.
 - The description gains: "Declared outputs go to `OPENSHIP_OUTPUT_DIR` and become artifacts. `/workspace` is the conversation's mutable tree; writing it is a local mutation, not an output channel."
 
-- [ ] **Step 1: Write the failing tests** in `tests/test_task_routing.py` and `tests/execution/test_definition_registry.py`.
+- [x] **Step 1: Write the failing tests** in `tests/test_task_routing.py` and `tests/execution/test_definition_registry.py`. (The `manifest.effect` assertion is deferred to Task 21.)
 
 ```python
 def test_python_execute_is_tiered_as_a_local_mutation():
@@ -426,10 +427,10 @@ def test_an_unplanned_python_step_gates_in_auto_mode():
     # mode="auto", plan_approved=True  → the planned step proceeds
 ```
 
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_task_routing.py tests/execution/test_definition_registry.py` → FAIL.
-- [ ] **Step 3: Implement the tier and description change**; update the manifest digest assertions and any prompt-golden assertion that quotes the description.
-- [ ] **Step 4: Run the sandbox + routing set** — `uv run python scripts/run_selected_tests.py tests/test_task_routing.py tests/test_sandbox_workspace_mount.py tests/test_sandbox_profile_mounts.py tests/execution/test_definition_registry.py` → PASS.
-- [ ] **Step 5: Commit** — `git commit -m "fix(sandbox): tier workspace-bound python as a local mutation"`
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_task_routing.py tests/execution/test_definition_registry.py` → FAIL (4 red as predicted).
+- [x] **Step 3: Implement the tier and description change**; update the manifest digest assertions and any prompt-golden assertion that quotes the description. (risk_tier + description landed; no literal digest or prompt-golden assertions existed for this manifest; the manifest `effect` change is deferred to Task 21 — see the deviation note in commit `66ac833f`.)
+- [x] **Step 4: Run the sandbox + routing set** — `uv run python scripts/run_selected_tests.py tests/test_task_routing.py tests/test_sandbox_workspace_mount.py tests/test_sandbox_profile_mounts.py tests/execution/test_definition_registry.py` → PASS (101 passed including `tests/test_v6_native_abilities.py`, which proves the dispatch deferral restores the journey path).
+- [x] **Step 5: Commit** — `git commit -m "fix(sandbox): tier workspace-bound python as a local mutation"` (landed as `66ac833f`; commit body documents the effect deferral)
 
 ---
 
