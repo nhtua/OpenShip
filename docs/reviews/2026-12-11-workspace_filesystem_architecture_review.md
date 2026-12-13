@@ -141,3 +141,68 @@ list/glob/quota skip symlinks; `.openship-tmp-*` (`workspace/posix.py:_TMP_PREFI
 ## 7. Not verified
 
 Review-only: no test lane (`scripts/run_selected_tests.py`), no Postgres gate, no live OpenSandbox create/mount smoke test, no gVisor bind-mount caching behavior check. `gVisor` is configured at `deploy/sandbox/config.example.toml:16-19`; cross-container write visibility/caching through the runsc gofer was not exercised.
+
+---
+
+## 8. Resolution
+
+One line per finding: the fix commit on `task/workspace-filesystem-storage`. Plan rows carry the test
+evidence; the plan is
+`docs/superpowers/plans/2026-12-11-workspace_filesystem_review_remediation_plan.md`.
+
+- resolved: C1 — `9d41f843` (one store per process) + `6f4a1a74` (cross-process conversation flock on the reserved `.workspace-lock`, bounded lock map)
+- resolved: C2 — `c65cde43` (expiry-aware purge gate, `expired` status on the absence path)
+- resolved: C3 — `77d3eb19` (workspace tombstone enforced on every workspace tool door)
+- resolved: C4 — `66ac833f` (python_execute tier `mutating_local`) + `7931e466` (quota-overrun visibility in `validate_workspace_result`). The manifest `effect="mutating_local"` half is NOT resolved: deferred as plan Task 21 (the local dispatch path cannot serve that effect; the gateway discriminator is undecided)
+- resolved: C5 — `0aa45a9c` (`workspace_register_artifact` declares the output alias / deliverable)
+- resolved: C6 — `a4d58264` (move CAS destination digest + stale-tmp sweep) + `60069a2f` + `9ce5eeb2` + `63775d48` (synced-copy release: hash -> atomic rename to a reserved staging name -> verify `(st_dev, st_ino)` + digest on the staged fd -> unlink the staged inode; no-clobber `os.link` undo; nested age-bounded sweep)
+- resolved: C7 — `f8cf9235` (fail-closed when `WORKSPACE_HOST_ROOT` is unset)
+- resolved: C8 — `0a96f41b` (workspace reads streamed off the event loop)
+- resolved: S1 — `1c60f673` (ten capabilities -> five, no compatibility shim)
+- resolved: S2 — `164d9eb8` (one `_fit_under_limit` helper, limit read from the capability manifest)
+- resolved: S3 — `559ecf00` + `2368084f` (in-process literal grep, whole-file classification before reporting, deadline enforced per read chunk)
+- resolved: S4 — `fd4d2189` (quota walk stops once the running total passes the limit)
+- resolved: S5 — `80e4ef89` (sync idempotency keyed on the target digest, no `LIKE '%uuid%'` scan)
+- resolved: S6 — `6f4a1a74` (lock map is a `WeakValueDictionary`)
+- resolved: E1 — `8a52f14f` (alembic `planning050` drops the dead `relative_root` column)
+- resolved: E2 — `50e9f77f` + `4e7b1488` + `8cd7867d` + `88edea85` + `ce55ace6` (surfaces correlate by artifact id on exact paths, never by basename)
+- resolved: E3 — `60069a2f` + `9ce5eeb2` + `63775d48` (the synced workspace copy is removed when its artifact is deleted, both candidate leaves)
+- resolved: E4 — `b4e0a960` (GET routes no longer mutate)
+- resolved: E5 — `b4e0a960` (row created with the conversation + `ensure_workspace_rows` backfill)
+- resolved: E6 — `50e9f77f` (one path vocabulary on the tool surface)
+- resolved: E7 — `50e9f77f` + `164d9eb8` (hidden entries counted and passed through to the model's own accounting)
+- resolved: E8 — `f8cf9235` (deploy defaults match the runtime defaults)
+- resolved: Q1-Q5 — `ee9027c2` (answers recorded in the spec)
+
+### Accepted limits (resolved code, stated boundaries)
+
+- `remove_synced_copy` serializes store/API writers with the conversation flock; the sandbox's bind-mount
+  writer never takes it, which is why the door is a move-verify-unlink and its undo is a no-clobber link.
+  If the undo's link succeeds and its staged-name unlink fails, the staged name stays at `nlink = 2` and the
+  sweep's `st_nlink == 1` guard skips it: a hidden duplicate (quota + hidden-entry cost) reclaimed only by
+  the whole-conversation purge.
+- `prune_stale_tmp` walks to `_PRUNE_MAX_DEPTH = 4`. Staged names deeper than the cap fall to the
+  whole-conversation purge, which is an implied maintenance path, not a guaranteed sweep step.
+- The sweep has no open-FD liveness test, so a direct sandbox writer holding a single-link
+  `.openship-tmp-*` entry open past the age bound would have it unlinked — a reserved-namespace property of
+  a manual sweep that is not wired to a scheduler today.
+- The Files panel's artifact badge is provenance, not liveness: an out-of-band sandbox removal (no
+  operation record) leaves the artifact row's `workspace_path` pointing at a path with no file. The
+  reviewer's upgrade path is a liveness check against the tree/list-dir read, not a new persisted field.
+- Merged capability arguments accept fields belonging to sibling operations of the same capability and
+  ignore them (inert permissiveness, no widened scope); a field from the other capability is rejected.
+- The web artifact-file map replays operations scoped to each mapping's own baseline, so a pre-registration
+  delete/move cannot erase a newer registration. Timestamps compare as `(epoch seconds, microsecond
+  fraction)`; an unparseable timestamp means "no cutoff", the pre-fix behavior.
+
+## 9. Verification (added at remediation; section 7 was accurate when written)
+
+- Credential-free full lane on the branch tip: 3555 passed, 29 skipped, 8 shards, every shard exit 0.
+- Postgres lane: see the plan's Task rows and the tip's acceptance record (chain head `planning051`).
+- Web: 546 tests across 46 files, `vue-tsc` clean, `vite build` ok.
+- Preflight: `scripts/openship-stack -e dev bootstrap --check` reports every stream and consumer ready
+  (including `workspace-sync-v1`); an empty `WORKSPACE_HOST_ROOT` is refused by `scripts/openship-stack`
+  and by `scripts/init_sandbox.py`.
+- Not yet run: the live gVisor gofer write-visibility check (plan acceptance item, section 7's last
+  sentence). Until it runs, the spec's "cooperating writer" claim for the bind-mount writer is unverified
+  behavior, not measured fact.
