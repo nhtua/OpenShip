@@ -155,7 +155,8 @@ function recordRegisteredPath(conversationId: string, artifactId: string, worksp
 
 // The panel's artifact id -> path map, rebuilt on every read from durable state:
 // the operation records the API persists (a register's result names its artifact
-// and its path; a move names both endpoints) and the artifacts list. A derived
+// and its path; a move names both endpoints; a delete names the path it removed)
+// and the artifacts list. A derived
 // map cannot go stale — the terminal run event, the manual refresh, and a move
 // all reload that state, and the map follows it.
 const conversationArtifactPaths = computed(() => {
@@ -166,14 +167,13 @@ const conversationArtifactPaths = computed(() => {
     .filter((operation) => operation.status === 'succeeded' && operation.capability_id.startsWith('workspace_'))
     .sort((left, right) => {
       // The map replays operations in the order they ran: a register's path is
-      // what the later moves of the same run leave behind.
-      const leftTime = Number.isFinite(Date.parse(left.created_at ?? ''))
-        ? Date.parse(left.created_at ?? '')
-        : 0
-      const rightTime = Number.isFinite(Date.parse(right.created_at ?? ''))
-        ? Date.parse(right.created_at ?? '')
-        : 0
-      if (leftTime !== rightTime) return leftTime - rightTime
+      // what the later moves and deletes of the same run leave behind. Compare
+      // the FULL timestamp string — Date.parse collapses sub-millisecond
+      // differences into one millisecond and would re-order by id, unlike the
+      // API read, which orders by the exact (created_at, id).
+      const leftTime = left.created_at ?? ''
+      const rightTime = right.created_at ?? ''
+      if (leftTime !== rightTime) return leftTime < rightTime ? -1 : 1
       return left.id < right.id ? -1 : 1
     })
   for (const operation of ordered) {
@@ -184,8 +184,25 @@ const conversationArtifactPaths = computed(() => {
         paths[result.artifact_id] = result.path
       }
     } else if (operation.capability_id === 'workspace_move') {
-      if (typeof result.src_path === 'string' && typeof result.dst_path === 'string') {
+      if (typeof result.src_path === 'string' && typeof result.dst_path === 'string' && result.moved !== false) {
+        // An overwrite move replaces the bytes at the destination: any OTHER
+        // artifact mapped there no longer holds them, so its mapping leaves
+        // before the moving artifact takes the path. WorkspaceMoveResult
+        // carries only the endpoints — the collision is read off the map.
+        for (const artifactId of Object.keys(paths)) {
+          if (paths[artifactId] === result.dst_path) delete paths[artifactId]
+        }
         applyWorkspaceMove(paths, result.src_path, result.dst_path)
+      }
+    } else if (operation.capability_id === 'workspace_delete') {
+      // A succeeded delete names the path it removed: the mapping leaves the
+      // map, and so does every mapping under it when a directory was deleted.
+      // The artifact ROW stays — the artifact outlives the file.
+      if (result.deleted === true && typeof result.path === 'string') {
+        for (const artifactId of Object.keys(paths)) {
+          const known = paths[artifactId]
+          if (known === result.path || known.startsWith(`${result.path}/`)) delete paths[artifactId]
+        }
       }
     }
   }

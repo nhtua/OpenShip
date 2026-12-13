@@ -947,9 +947,14 @@ export interface ToolOperationSummary {
     path?: string
     artifact_id?: string
     // The endpoints of a workspace move (WorkspaceMoveResult): the path an
-    // artifact row carries follows them.
+    // artifact row carries follows them. `moved` is false only when src and
+    // dst are the same path — a no-op that changes nothing.
     src_path?: string
     dst_path?: string
+    moved?: boolean
+    // The path a workspace delete removed (WorkspaceDeleteResult): every
+    // mapping at that path, and under it when a directory, leaves the map.
+    deleted?: boolean
     // Added with the general Python execution result; absent elsewhere.
     source?: { id: string; sha256: string; size_bytes: number; media_type: string }
     outputs?: Record<string, { id: string; sha256: string; size_bytes: number; media_type: string }>

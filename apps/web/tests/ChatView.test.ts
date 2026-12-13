@@ -7,7 +7,7 @@ import { useChatStore } from '@/stores/chat'
 import { useTaskProgressStore } from '@/stores/taskProgress'
 import { useConnectorsStore } from '@/stores/connectors'
 import api, { connectorsApi, conversationsApi, projectsApi, runsApi, taskDecisionApi, workspaceApi } from '@/services/api'
-import type { Conversation, RunCard as RunCardType, ToolOperationSummary } from '@/types'
+import type { ArtifactSummary, Conversation, RunCard as RunCardType, ToolOperationSummary } from '@/types'
 import { useProjectsStore } from '@/stores/projects'
 import {
   apiError,
@@ -110,6 +110,7 @@ function registerOperation(
   createdAt: string,
   path: string,
   artifactId: string,
+  artifacts: ToolOperationSummary['artifacts'] = [panelArtifactSummary],
 ): ToolOperationSummary {
   return {
     id,
@@ -133,7 +134,7 @@ function registerOperation(
       source: 'workspace_register',
       status: 'ready',
     },
-    artifacts: [panelArtifactSummary],
+    artifacts,
     attempts: [],
     created_at: createdAt,
     updated_at: createdAt,
@@ -160,6 +161,56 @@ function moveOperation(
     error_code: null,
     error: null,
     result: { src_path: srcPath, dst_path: dstPath, moved: true },
+    artifacts: [],
+    attempts: [],
+    created_at: createdAt,
+    updated_at: createdAt,
+    finished_at: createdAt,
+  }
+}
+
+function artifactSummary(
+  id: string,
+  name: string,
+  createdAt: string,
+): ArtifactSummary {
+  return {
+    id,
+    sha256: 'e'.repeat(64),
+    size_bytes: 64,
+    media_type: 'text/markdown',
+    conversation_id: 'c1',
+    project_id: 'project-1',
+    name,
+    source: 'workspace_register',
+    status: 'ready',
+    created_at: createdAt,
+    mutability: 'immutable',
+  }
+}
+
+// The delete record is the durable source for the unlink effect: the API
+// persists `WorkspaceDeleteResult` ({ path, deleted }), and a succeeded delete
+// names the path — and everything under a deleted directory — whose mappings
+// must leave the panel's artifact id -> path map.
+function deleteOperation(
+  id: string,
+  runId: string,
+  createdAt: string,
+  path: string,
+): ToolOperationSummary {
+  return {
+    id,
+    run_id: runId,
+    conversation_id: 'c1',
+    logical_call_id: id,
+    capability_id: 'workspace_delete',
+    capability_version: '1.0.0',
+    manifest_digest: 'a'.repeat(64),
+    status: 'succeeded',
+    error_code: null,
+    error: null,
+    result: { path, deleted: true },
     artifacts: [],
     attempts: [],
     created_at: createdAt,
@@ -1651,5 +1702,352 @@ describe('ChatView', () => {
     ).toBe('ship/report.md'), { timeout: wait })
     expect(document.body.querySelector('[data-entry-path="ship/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
     wrapper.unmount()
+  })
+
+  it('drops an artifact path mapping when the run deletes the registered file', async () => {
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([panelArtifactSummary]) as never)
+    // The tree keeps listing the path (a stale read): the badge must disappear
+    // because the MAPPING disappeared, not because the entry disappeared.
+    mockWorkspaceApi.getTree.mockResolvedValue({
+      data: {
+        path: '.',
+        entries: [{ path: 'out/report.md', name: 'report.md', type: 'file', size: 64 }],
+        truncated: false,
+        next_cursor: null,
+        hidden_entries: 0,
+      },
+    } as never)
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+
+    const register = registerOperation('op-register-w12a', 'run-1', '2026-10-20T12:00:00Z', 'out/report.md', 'artifact-run-1')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[register.id, register]]))
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w12a',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 1,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('out/report.md'), { timeout: wait })
+    expect(document.body.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+
+    // The run deletes the file and reaches its terminal event: the row stays
+    // (the artifact survives the unlink), but the mapping to the gone path
+    // leaves the map — the replay runs the delete like the register and move.
+    const del = deleteOperation('op-delete-w12a', 'run-1', '2026-10-20T12:00:05Z', 'out/report.md')
+    useChatStore().toolOperationsByConversation.set(
+      'c1',
+      new Map([[register.id, register], [del.id, del]]),
+    )
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w12b',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 2,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]'),
+    ).toBeNull(), { timeout: wait })
+    expect(document.body.querySelector('[data-artifact-id="artifact-run-1"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('drops the mappings of files under a deleted directory and keeps siblings mapped', async () => {
+    const report = artifactSummary('artifact-run-1', 'report.md', '2026-10-20T12:00:00Z')
+    const notes = artifactSummary('artifact-run-2', 'notes.md', '2026-10-20T12:00:01Z')
+    const other = artifactSummary('artifact-run-3', 'other.md', '2026-10-20T12:00:02Z')
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([report, notes, other]) as never)
+    // A stale tree read keeps every entry listed: each badge assertion below
+    // tests the mapping, not the tree.
+    mockWorkspaceApi.getTree.mockResolvedValue({
+      data: {
+        path: '.',
+        entries: [
+          { path: 'out/report.md', name: 'report.md', type: 'file', size: 64 },
+          { path: 'out/notes.md', name: 'notes.md', type: 'file', size: 32 },
+          { path: 'keep/other.md', name: 'other.md', type: 'file', size: 16 },
+        ],
+        truncated: false,
+        next_cursor: null,
+        hidden_entries: 0,
+      },
+    } as never)
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+
+    const registerReport = registerOperation('op-register-w12b1', 'run-1', '2026-10-20T12:00:00Z', 'out/report.md', 'artifact-run-1', [report])
+    const registerNotes = registerOperation('op-register-w12b2', 'run-1', '2026-10-20T12:00:01Z', 'out/notes.md', 'artifact-run-2', [notes])
+    const registerOther = registerOperation('op-register-w12b3', 'run-1', '2026-10-20T12:00:02Z', 'keep/other.md', 'artifact-run-3', [other])
+    useChatStore().toolOperationsByConversation.set('c1', new Map([
+      [registerReport.id, registerReport],
+      [registerNotes.id, registerNotes],
+      [registerOther.id, registerOther],
+    ]))
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w12c',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 1,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('out/report.md'), { timeout: wait })
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('out/notes.md'), { timeout: wait })
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-3"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('keep/other.md'), { timeout: wait })
+
+    // The run deletes the directory and reaches its terminal event: every
+    // mapping AT or UNDER the deleted path leaves the map; the sibling outside
+    // it keeps its link. All three rows stay — the artifacts outlive the files.
+    const del = deleteOperation('op-delete-w12b', 'run-1', '2026-10-20T12:00:05Z', 'out')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([
+      [registerReport.id, registerReport],
+      [registerNotes.id, registerNotes],
+      [registerOther.id, registerOther],
+      [del.id, del],
+    ]))
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w12d',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 2,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]'),
+    ).toBeNull(), { timeout: wait })
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]'),
+    ).toBeNull(), { timeout: wait })
+    expect(document.body.querySelector('[data-artifact-id="artifact-run-1"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-artifact-id="artifact-run-2"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-artifact-id="artifact-run-3"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-artifact-id="artifact-run-3"] [data-testid="conversation-file-path"]')?.textContent).toBe('keep/other.md')
+    expect(document.body.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    expect(document.body.querySelector('[data-entry-path="out/notes.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    expect(document.body.querySelector('[data-entry-path="keep/other.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('clears the overwritten artifact mapping when a move lands on another artifact path', async () => {
+    const report = artifactSummary('artifact-run-1', 'report.md', '2026-10-20T12:00:00Z')
+    const draft = artifactSummary('artifact-run-2', 'draft.md', '2026-10-20T12:00:01Z')
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([report, draft]) as never)
+    mockWorkspaceApi.getTree.mockResolvedValue({
+      data: {
+        path: '.',
+        entries: [
+          { path: 'out/report.md', name: 'report.md', type: 'file', size: 64 },
+          { path: 'draft/report.md', name: 'report.md', type: 'file', size: 12 },
+        ],
+        truncated: false,
+        next_cursor: null,
+        hidden_entries: 0,
+      },
+    } as never)
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+
+    const registerReport = registerOperation('op-register-w12c1', 'run-1', '2026-10-20T12:00:00Z', 'out/report.md', 'artifact-run-1', [report])
+    const registerDraft = registerOperation('op-register-w12c2', 'run-1', '2026-10-20T12:00:01Z', 'draft/report.md', 'artifact-run-2', [draft])
+    useChatStore().toolOperationsByConversation.set('c1', new Map([
+      [registerReport.id, registerReport],
+      [registerDraft.id, registerDraft],
+    ]))
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w12e',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 1,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('out/report.md'), { timeout: wait })
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('draft/report.md'), { timeout: wait })
+
+    // An overwrite move replaces the bytes at dst_path. The moving artifact
+    // (the one mapped at src_path) takes the dst path; the OTHER artifact that
+    // was mapped at dst_path no longer holds its bytes there, so its mapping
+    // leaves the map even though its row stays. WorkspaceMoveResult carries
+    // only src_path/dst_path/moved — the collision is detected from the map.
+    const move = moveOperation('op-move-w12c', 'run-1', '2026-10-20T12:00:05Z', 'draft/report.md', 'out/report.md')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([
+      [registerReport.id, registerReport],
+      [registerDraft.id, registerDraft],
+      [move.id, move],
+    ]))
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w12f',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 2,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('out/report.md'), { timeout: wait })
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]'),
+    ).toBeNull(), { timeout: wait })
+    expect(document.body.querySelector('[data-artifact-id="artifact-run-1"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-entry-path="draft/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('orders the replay by the full timestamp precision, not the parsed millisecond', async () => {
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([panelArtifactSummary]) as never)
+    mockWorkspaceApi.getTree.mockResolvedValue({
+      data: {
+        path: '.',
+        entries: [{ path: 'ship/report.md', name: 'report.md', type: 'file', size: 64 }],
+        truncated: false,
+        next_cursor: null,
+        hidden_entries: 0,
+      },
+    } as never)
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+
+    // Two operations 0.4 ms apart: both truncate to the SAME millisecond under
+    // Date.parse (.100000 and .100500 seconds -> 100 ms), and the API orders
+    // the read by the exact (created_at, id). A millisecond-parsed replay
+    // breaks the tie by id and runs the move ('op-a-...') BEFORE the register
+    // ('op-z-...') it relocates, leaving the pre-move path. The map must
+    // compare the full timestamp string and fall back to id only on equality.
+    const register = registerOperation('op-z-register-w12d', 'run-1', '2026-12-12T10:00:00.100000+00:00', 'out/report.md', 'artifact-run-1')
+    const move = moveOperation('op-a-move-w12d', 'run-1', '2026-12-12T10:00:00.100500+00:00', 'out', 'ship')
+    // The move arrives in the store first while it happened second.
+    useChatStore().toolOperationsByConversation.set(
+      'c1',
+      new Map([[move.id, move], [register.id, register]]),
+    )
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w12g',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 1,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('ship/report.md'), { timeout: wait })
+    expect(document.body.querySelector('[data-entry-path="ship/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('keeps an explorer-registered link across a panel refresh but not a page reload, because nothing durable carries the path', async () => {
+    const registeredArtifact = {
+      id: 'artifact-reg-w12',
+      sha256: 'd'.repeat(64),
+      size_bytes: 42,
+      media_type: 'text/x-python',
+      conversation_id: 'c1',
+      project_id: 'project-1',
+      name: 'main.py',
+      source: 'workspace_register',
+      status: 'ready',
+      created_at: '2026-10-20T12:00:00Z',
+      mutability: 'immutable',
+    }
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([registeredArtifact]) as never)
+    mockWorkspaceApi.getTree.mockResolvedValue({
+      data: {
+        path: '.',
+        entries: [{ path: 'src/main.py', name: 'main.py', type: 'file', size: 42 }],
+        truncated: false,
+        next_cursor: null,
+        hidden_entries: 0,
+      },
+    } as never)
+    mockWorkspaceApi.registerArtifact.mockResolvedValue({ data: registeredArtifact } as never)
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="register-workspace-file-button"]')).toBeTruthy(), { timeout: wait })
+
+    document.body.querySelector<HTMLButtonElement>('[data-testid="register-workspace-file-button"]')!.click()
+    await vi.waitFor(() => expect(mockWorkspaceApi.registerArtifact).toHaveBeenCalledWith('c1', { path: 'src/main.py' }), { timeout: wait })
+    await vi.waitFor(() => expect(document.body.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy(), { timeout: wait })
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-reg-w12"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('src/main.py'), { timeout: wait })
+
+    // A panel refresh (close and reopen): the view stays mounted, so the
+    // pairing made from the register RESPONSE survives.
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="tab-all-files"]')).toBeTruthy(), { timeout: wait })
+    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+    expect(document.body.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-artifact-id="artifact-reg-w12"] [data-testid="conversation-file-path"]')?.textContent).toBe('src/main.py')
+
+    wrapper.unmount()
+
+    // A page reload: the stores rehydrate from the durable reads only. The
+    // artifact ROW is durable (the files list carries it), but an explorer
+    // register creates no operation record and the API persists no workspace
+    // path on the artifact — so the map rebuilds WITHOUT the link. This test
+    // documents the accepted limit; the durable fix is an API field (a
+    // workspace_path on the artifact row/summary, or a persisted register
+    // operation for explorer registrations), not a client-side cache.
+    const reload = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(reload.wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+    await reload.wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+    await vi.waitFor(() => expect(document.body.querySelector('[data-artifact-id="artifact-reg-w12"]')).toBeTruthy(), { timeout: wait })
+    expect(document.body.querySelector('[data-artifact-id="artifact-reg-w12"] [data-testid="conversation-file-path"]')).toBeNull()
+    expect(document.body.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    reload.wrapper.unmount()
   })
 })
