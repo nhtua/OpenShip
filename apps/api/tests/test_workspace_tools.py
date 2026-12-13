@@ -857,3 +857,122 @@ async def test_workspace_fs_dispatcher_routes_every_operation(tmp_path):
         )
         assert isinstance(dl.root, WorkspaceDeleteResult)
         assert (dl.root.path, dl.root.deleted) == ("lib", True)
+
+
+def test_merged_argument_doors_document_the_inert_cross_operation_contract():
+    """The merged-argument contract is written where callers read it (review S1).
+
+    Both merged doors must state, in their own docstrings - and both
+    dispatchers must repeat it: which fields the selected operation
+    requires, that the other operations' fields are accepted and IGNORED
+    (permissive inertness, not a widened capability), and why the door
+    cannot reject cross-operation fields: the provider normalizer restores
+    every optional field before validation, so `model_fields_set` is always
+    full and cannot tell a model-sent field from a restored default.
+    """
+    from src.openship.workspace.tools import workspace_fs, workspace_read
+
+    for target in (
+        WorkspaceReadArguments,
+        WorkspaceFsArguments,
+        workspace_read,
+        workspace_fs,
+    ):
+        doc = target.__doc__ or ""
+        assert "ignored" in doc.lower(), f"{target.__name__} must say the foreign fields are ignored"
+        assert "model_fields_set" in doc, f"{target.__name__} must explain why rejection is not model-expressible"
+        assert "normalizer" in doc, f"{target.__name__} must name the provider normalizer as the reason"
+
+
+@pytest.mark.asyncio
+async def test_cross_operation_fields_are_accepted_and_inert(tmp_path):
+    """Pins the documented contract: a foreign operation's fields change nothing.
+
+    The merged doors accept every declared field and each dispatcher re-reads
+    only the selected operation's fields, so stray fields are inert: they
+    neither widen the operation nor fail the call. This is permissive
+    inertness - the door stays exactly as capable as the operation it runs -
+    not a widened capability, and the model cannot express stricter because
+    the provider normalizer fills every optional field before validation.
+    """
+    from src.openship.workspace.schemas import (
+        WorkspaceMkdirResult,
+        WorkspaceReadFileResult,
+    )
+
+    store = ConversationWorkspaceStore(tmp_path)
+    with TestSessionLocal() as db:
+        user, project, conversation = _conversation(db)
+        db.commit()
+        ctx = _context(user, project, conversation, store)
+        ctrl = InvocationControl()
+
+        await workspace_write_file(
+            WorkspaceWriteFileArguments(path="notes.txt", content="alpha\n"), ctx, ctrl
+        )
+
+        # mkdir carrying move-only and delete-only fields: the directory is
+        # created, and the stray fields are ignored - notes.txt stays put and
+        # the move destination is never created.
+        made = await workspace_fs(
+            {
+                "operation": "mkdir",
+                "path": "inbox",
+                "src_path": "notes.txt",
+                "dst_path": "archive",
+                "overwrite": True,
+                "recursive": True,
+            },
+            ctx,
+            ctrl,
+        )
+        assert isinstance(made.root, WorkspaceMkdirResult)
+        assert made.root.path == "inbox"
+        # Numbered-line format: the file was neither moved nor rewritten.
+        assert store.read_file(conversation.id, "notes.txt")["content"] == "1: alpha"
+
+        listed = await workspace_list_dir(
+            WorkspaceListDirArguments(depth=1, limit=100), ctx, ctrl
+        )
+        assert [entry.path for entry in listed.entries] == ["inbox", "notes.txt"]
+
+        # read_file carrying glob/grep/list_dir-only fields: the file is read,
+        # and the stray fields are ignored - no pattern filtering, no paging.
+        read = await workspace_read(
+            {
+                "operation": "read_file",
+                "path": "notes.txt",
+                "pattern": "*.txt",
+                "max_matches": 200,
+                "context_lines": 5,
+                "depth": 20,
+                "limit": 500,
+            },
+            ctx,
+            ctrl,
+        )
+        assert isinstance(read.root, WorkspaceReadFileResult)
+        assert read.root.path == "notes.txt"
+        assert read.root.content == "1: alpha"
+
+
+def test_shared_result_limit_resolver_falls_back_to_the_caller_default():
+    """One resolver answers the manifest limit for every enforcement site.
+
+    The workspace handlers keep the fail-closed escape - an unknown capability
+    id with no default is `workspace_unavailable`. The gateway and publication
+    sites, which already hold their own fallback for a capability the catalog
+    does not know, pass it and get the fallback instead of an exception, so no
+    rejection is loosened and none is invented: the manifest-declared value
+    wins whenever the catalog knows the capability.
+    """
+    from src.openship.workspace.tools import _manifest_result_limit
+
+    _manifest_result_limit.cache_clear()
+    try:
+        assert _manifest_result_limit("no_such_capability", 4096) == 4096
+        with pytest.raises(WorkspaceToolError) as refused:
+            _manifest_result_limit("no_such_capability")
+        assert refused.value.code == "workspace_unavailable"
+    finally:
+        _manifest_result_limit.cache_clear()

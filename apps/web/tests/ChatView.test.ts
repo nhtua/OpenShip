@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { mountWithRouter } from './helpers/mountWithRouter'
@@ -212,6 +216,36 @@ function deleteOperation(
     error_code: null,
     error: null,
     result: { path, deleted: true },
+    artifacts: [],
+    attempts: [],
+    created_at: createdAt,
+    updated_at: createdAt,
+    finished_at: createdAt,
+  }
+}
+
+// The mkdir record pins the third arm of the merged workspace_fs result union
+// ({ path, created}). The replay never reads it — no panel effect hangs off a
+// created directory — so it lives here as the durable wire shape that proves
+// the shape disjointness the shape-reading branches depend on.
+function mkdirOperation(
+  id: string,
+  runId: string,
+  createdAt: string,
+  path: string,
+): ToolOperationSummary {
+  return {
+    id,
+    run_id: runId,
+    conversation_id: 'c1',
+    logical_call_id: id,
+    capability_id: 'workspace_fs',
+    capability_version: '1.0.0',
+    manifest_digest: 'a'.repeat(64),
+    status: 'succeeded',
+    error_code: null,
+    error: null,
+    result: { path, created: true },
     artifacts: [],
     attempts: [],
     created_at: createdAt,
@@ -1921,6 +1955,70 @@ describe('ChatView', () => {
     expect(document.body.querySelector('[data-entry-path="out/notes.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
     expect(document.body.querySelector('[data-entry-path="keep/other.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
     wrapper.unmount()
+  })
+
+  it('pins the workspace_fs result-shape disjointness the shape-reading replay depends on', () => {
+    // The merged workspace_fs result union carries no operation field, so the
+    // replay branches on the RESULT'S SHAPE. That is only safe while no two
+    // operations share a field the other branch reads. The fixtures are the
+    // exact wire shapes the API persists (WorkspaceMkdirResult,
+    // WorkspaceMoveResult, WorkspaceDeleteResult in workspace/schemas.py).
+    const mkdir = mkdirOperation('op-mkdir-pin', 'run-1', '2026-10-20T12:00:05Z', 'inbox')
+    const move = moveOperation('op-move-pin', 'run-1', '2026-10-20T12:00:06Z', 'a', 'b')
+    const del = deleteOperation('op-delete-pin', 'run-1', '2026-10-20T12:00:07Z', 'a')
+    expect(mkdir.result).toEqual({ path: 'inbox', created: true })
+    expect(move.result).toEqual({ src_path: 'a', dst_path: 'b', moved: true })
+    expect(del.result).toEqual({ path: 'a', deleted: true })
+
+    const keys = (operation: ToolOperationSummary) =>
+      new Set(Object.keys(operation.result ?? {}))
+    const mkdirKeys = keys(mkdir)
+    const moveKeys = keys(move)
+    const deleteKeys = keys(del)
+
+    // The move branch's discriminators (src_path, dst_path) appear in no other
+    // operation's result, and the delete branch's discriminator (deleted)
+    // appears in no other operation's result either.
+    for (const key of moveKeys) {
+      expect(mkdirKeys.has(key)).toBe(false)
+      expect(deleteKeys.has(key)).toBe(false)
+    }
+    expect(mkdirKeys.has('deleted')).toBe(false)
+    expect(moveKeys.has('deleted')).toBe(false)
+    // The one shared field is mkdir's `path`, which the delete branch reads
+    // only behind `deleted === true` - a mkdir result can never trip it.
+    expect([...mkdirKeys].filter((key) => deleteKeys.has(key))).toEqual(['path'])
+    // The markers themselves are pairwise disjoint.
+    const markers = [mkdirKeys, moveKeys, deleteKeys].map(
+      (fields) => new Set([...fields].filter((key) => ['created', 'moved', 'deleted'].includes(key))),
+    )
+    expect(markers[0]!.has('created')).toBe(true)
+    expect(markers[1]!.has('moved')).toBe(true)
+    expect(markers[2]!.has('deleted')).toBe(true)
+    for (const [index, marker] of markers.entries()) {
+      for (const other of markers.filter((_, otherIndex) => otherIndex !== index)) {
+        for (const key of marker) expect(other.has(key)).toBe(false)
+      }
+    }
+
+    // A mkdir result trips neither replay branch: these are the view's own
+    // conditions, verbatim (ChatView.vue conversationArtifactPaths).
+    const result = mkdir.result!
+    const looksLikeMove =
+      typeof (result as { src_path?: unknown }).src_path === 'string' &&
+      typeof (result as { dst_path?: unknown }).dst_path === 'string' &&
+      (result as { moved?: unknown }).moved !== false
+    const looksLikeDelete =
+      (result as { deleted?: unknown }).deleted === true && typeof result.path === 'string'
+    expect(looksLikeMove).toBe(false)
+    expect(looksLikeDelete).toBe(false)
+
+    // The dispatch site must carry the guard in writing: any future result
+    // field that collides across operations requires an `operation`
+    // discriminator on WorkspaceFsResult before the replay reads shapes again.
+    const here = path.dirname(fileURLToPath(import.meta.url))
+    const view = readFileSync(path.resolve(here, '../src/views/ChatView.vue'), 'utf-8')
+    expect(view).toContain('disjointness invariant')
   })
 
   it('clears the overwritten artifact mapping when a move lands on another artifact path', async () => {

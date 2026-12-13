@@ -484,6 +484,104 @@ def test_validate_workspace_result_checks_ids_size_and_conversation(
         db.close()
 
 
+def test_validate_workspace_result_enforces_the_manifest_declared_limit(monkeypatch):
+    """The publication size gate follows the manifest, not a second constant.
+
+    Review S2: `validate_workspace_result` re-hardcoded 16 KiB while every
+    other enforcement site reads the manifest's `max_model_result_bytes`.
+    Moving the declared limit in the catalog must move this gate with it -
+    the shared resolver in `workspace.tools` is the single source, and this
+    test changes the limit and proves the enforcement follows in BOTH
+    directions (a lowered limit rejects a result the old gate accepted; a
+    raised limit accepts one the old gate rejected).
+    """
+    from src.openship.capabilities import catalog as catalog_module
+    from src.openship.workspace.tools import _manifest_result_limit
+
+    real = catalog_module.list_capability_manifests()
+
+    def with_workspace_read_limit(limit: int):
+        return tuple(
+            manifest.model_copy(
+                update={"limits": {**manifest.limits, "max_model_result_bytes": limit}}
+            )
+            if manifest.id == "workspace_read"
+            else manifest
+            for manifest in real
+        )
+
+    assert any(manifest.id == "workspace_read" for manifest in real)
+
+    class _FakeDefinition:
+        def validate_public_result(self, value):
+            return RegistryPublicResult.model_validate_json(
+                json.dumps(value)
+            ).model_dump(mode="json")
+
+    db = SessionLocal()
+    try:
+        user = User(
+            username=f"ws_limit_{uuid.uuid4().hex[:12]}",
+            email=f"ws_limit_{uuid.uuid4().hex}@example.test",
+            password_hash="test-hash",
+        )
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name="Workspace limit test")
+        db.add(project)
+        db.flush()
+        conversation = Conversation(
+            user_id=user.id, project_id=project.id, title="Workspace limit test"
+        )
+        db.add(conversation)
+        db.commit()
+
+        op = SimpleNamespace(
+            capability_id="workspace_read",
+            conversation_id=conversation.id,
+            project_id=project.id,
+        )
+        monkeypatch.setattr(
+            "src.openship.execution.publication.get_tool_definition_by_id",
+            lambda _cap_id: _FakeDefinition(),
+        )
+
+        # Lowered to 512 bytes: a ~1 KiB result - far under the hardcoded
+        # 16 KiB - must now be rejected because the manifest says so.
+        monkeypatch.setattr(
+            catalog_module, "list_capability_manifests", lambda: with_workspace_read_limit(512)
+        )
+        _manifest_result_limit.cache_clear()
+        try:
+            with pytest.raises(ToolPublicationError) as oversized:
+                validate_workspace_result(
+                    db,
+                    op,
+                    {"label": "x" * 1024, "result_id": str(uuid.uuid4())},
+                )
+            assert oversized.value.code == "output_limit_exceeded"
+        finally:
+            _manifest_result_limit.cache_clear()
+
+        # Raised to 64 KiB: a 32 KiB result - over the hardcoded 16 KiB -
+        # must now validate because the manifest says so.
+        monkeypatch.setattr(
+            catalog_module,
+            "list_capability_manifests",
+            lambda: with_workspace_read_limit(64 * 1024),
+        )
+        _manifest_result_limit.cache_clear()
+        try:
+            validated = validate_workspace_result(
+                db, op, {"label": "y" * (32 * 1024), "result_id": str(uuid.uuid4())}
+            )
+            assert len(validated["label"]) == 32 * 1024
+        finally:
+            _manifest_result_limit.cache_clear()
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize(
     ("query", "expected_filename"),
     [

@@ -271,8 +271,15 @@ const conversationArtifactPaths = computed(() => {
     } else if (operation.capability_id === 'workspace_fs') {
       // The merged workspace_fs capability carries mkdir, move, and delete,
       // and its result union has no operation field — so the replay reads the
-      // RESULT'S SHAPE instead. Move results carry src_path/dst_path; delete
-      // results carry deleted/path. The two field sets never overlap.
+      // RESULT'S SHAPE instead. That is only safe under the shape disjointness
+      // invariant: mkdir { path, created }, move { src_path, dst_path, moved },
+      // and delete { path, deleted } never share a field one branch reads in
+      // another's result (the single overlap, `path`, is read by the delete
+      // branch only behind `deleted === true`, which mkdir never carries).
+      // The disjointness invariant has teeth: ANY future result field that
+      // collides across operations requires an `operation` discriminator on
+      // WorkspaceFsResult before this replay may read shapes again.
+      // tests/ChatView.test.ts pins it against the wire fixtures.
       if (typeof result.src_path === 'string' && typeof result.dst_path === 'string' && result.moved !== false) {
         // An overwrite move replaces the bytes at the destination: any OTHER
         // artifact mapped there no longer holds them, so its mapping leaves

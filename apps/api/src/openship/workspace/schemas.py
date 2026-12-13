@@ -136,6 +136,17 @@ class WorkspaceReadArguments(WorkspaceContract):
     the provider normalizer restores defaults: ``read_file`` requires a
     non-null ``path`` and ``glob``/``grep`` require a non-null ``pattern``.
     ``list_dir`` defaults ``path`` to the workspace root in the dispatcher.
+
+    Merged-argument contract: ``operation`` selects the field set, and the
+    fields of the other operations are accepted and ignored - permissive
+    inertness, not a widened capability. A ``read_file`` call carrying
+    ``pattern`` still just reads the file; the stray field changes nothing,
+    because the dispatcher re-reads only the selected operation's fields.
+    The door cannot reject cross-operation fields model-side: the provider
+    normalizer (``providers/openai.py`` ``_normalize_arguments``) restores
+    every optional field to its default before validation, so
+    ``model_fields_set`` is always full and cannot tell a model-sent field
+    from a restored default.
     """
 
     operation: Literal["list_dir", "read_file", "glob", "grep"]
@@ -269,6 +280,17 @@ class WorkspaceFsArguments(WorkspaceContract):
     enforces each operation's required fields by value: ``mkdir`` and
     ``delete`` require a non-null ``path``, ``move`` requires non-null
     ``src_path`` and ``dst_path``.
+
+    Merged-argument contract: ``operation`` selects the field set, and the
+    fields of the other operations are accepted and ignored - permissive
+    inertness, not a widened capability. An ``mkdir`` call carrying
+    ``src_path``/``dst_path`` still just creates the directory; the stray
+    move fields change nothing, because the dispatcher re-reads only the
+    selected operation's fields. The door cannot reject cross-operation
+    fields model-side: the provider normalizer (``providers/openai.py``
+    ``_normalize_arguments``) restores every optional field to its default
+    before validation, so ``model_fields_set`` is always full and cannot
+    tell a model-sent field from a restored default.
     """
 
     operation: Literal["mkdir", "move", "delete"]

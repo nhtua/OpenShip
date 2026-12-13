@@ -145,22 +145,32 @@ def _authorize_conversation(db, context, *, mutating: bool) -> Conversation:
 
 
 @cache
-def _manifest_result_limit(capability_id: str) -> int:
-    """The manifest-declared model-result byte limit for one workspace tool.
+def _manifest_result_limit(capability_id: str, default: int | None = None) -> int:
+    """The manifest-declared model-result byte limit for one capability.
 
-    The capability catalog is the enforcement source the gateway already
-    consults, so moving `max_model_result_bytes` in a manifest moves the tool
-    trims with it and needs no code change here. The fallback mirrors the
-    gateway's shape. The catalog import stays lazy (this module's import
-    graph must not gain it) and `functools.cache` builds the manifest list
-    once per process per capability id, never per handler call.
+    This is the single source every enforcement site reads: moving
+    `max_model_result_bytes` in a manifest moves the tool trims, the
+    gateway's local-result door, and the publication size gates with it,
+    and needs no code change anywhere. The catalog import stays lazy (this
+    module's import graph must not gain it) and `functools.cache` builds
+    the manifest list once per process per capability id, never per handler
+    call - a test that changes a declared limit must call `.cache_clear()`.
+
+    The workspace handlers keep the fail-closed escape: an unknown
+    capability id with no `default` raises `workspace_unavailable`.
+    Enforcement sites that already held their own fallback for a capability
+    the catalog does not know (the gateway and the publication size gates)
+    pass it and get the fallback instead of an exception, so no rejection
+    is loosened and none is invented.
     """
     from src.openship.capabilities.catalog import list_capability_manifests
 
     for manifest in list_capability_manifests():
         if manifest.id == capability_id:
             return int(manifest.limits.get("max_model_result_bytes", 16 * 1024))
-    raise WorkspaceToolError("workspace_unavailable")
+    if default is None:
+        raise WorkspaceToolError("workspace_unavailable")
+    return default
 
 
 def _fit_under_limit(build: Callable[[int], BaseModel], limit: int) -> BaseModel:
@@ -468,6 +478,15 @@ async def workspace_read(
     The merged arguments are re-scoped to the operation's own argument
     model before delegating, so every handler keeps its own tombstone
     door, per-op limits, and trim ladder untouched.
+
+    Merged-argument contract: the fields of the operations other than the
+    selected one are accepted and ignored - permissive inertness, not a
+    widened capability. Rejection is not model-expressible: the provider
+    normalizer (``providers/openai.py`` ``_normalize_arguments``) restores
+    every optional field before validation, so ``model_fields_set`` is
+    always full and cannot distinguish a model-sent field from a restored
+    default. The re-scoping below reads only the selected operation's
+    fields, which is what keeps the ignored fields inert.
     """
     try:
         normalized = (
@@ -695,6 +714,15 @@ async def workspace_fs(
     operation's own argument model before delegating, so every handler
     keeps its own tombstone door, archive check, and quota enforcement
     untouched.
+
+    Merged-argument contract: the fields of the operations other than the
+    selected one are accepted and ignored - permissive inertness, not a
+    widened capability. Rejection is not model-expressible: the provider
+    normalizer (``providers/openai.py`` ``_normalize_arguments``) restores
+    every optional field before validation, so ``model_fields_set`` is
+    always full and cannot distinguish a model-sent field from a restored
+    default. The re-scoping below reads only the selected operation's
+    fields, which is what keeps the ignored fields inert.
     """
     try:
         normalized = (

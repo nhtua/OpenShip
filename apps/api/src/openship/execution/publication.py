@@ -41,6 +41,7 @@ from src.openship.tools.search.contracts import (
 )
 from src.openship.tools.search.naming import search_artifact_filename
 from src.openship.workspace.factory import build_workspace_store
+from src.openship.workspace.tools import _manifest_result_limit
 
 from .admission import release_execution_slot, require_live_claim
 from .models import ExecutionSlot, ToolAttempt, ToolOperation
@@ -1362,7 +1363,13 @@ def validate_workspace_result(db: Session, operation: ToolOperation, result):
         ).validate_public_result(payload)
     except (LookupError, ValidationError, TypeError, ValueError) as exc:
         raise ToolPublicationError("invalid_tool_output") from exc
-    if len(canonical_json(data)) > 16 * 1024:
+    # Review S2: the size gate reads the manifest-declared limit through the
+    # one resolver every enforcement site shares, instead of re-hardcoding
+    # 16 KiB here. The literal default only covers a workspace id the catalog
+    # does not declare - it keeps this gate exactly as strict as before.
+    if len(canonical_json(data)) > _manifest_result_limit(
+        operation.capability_id, 16 * 1024
+    ):
         raise ToolPublicationError("output_limit_exceeded")
     conversation = (
         db.query(Conversation.id)
