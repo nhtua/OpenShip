@@ -1308,15 +1308,10 @@ def publish_local_tool_result(
 
 _WORKSPACE_TOOL_IDS = frozenset(
     {
-        "workspace_list_dir",
-        "workspace_read_file",
-        "workspace_glob",
-        "workspace_grep",
-        "workspace_mkdir",
+        "workspace_read",
+        "workspace_fs",
         "workspace_write_file",
         "workspace_edit_file",
-        "workspace_delete",
-        "workspace_move",
         "workspace_register_artifact",
     }
 )

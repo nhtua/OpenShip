@@ -137,7 +137,7 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
     enable_sandbox(monkeypatch, tmp_path)
     monkeypatch.setattr(settings, "planning_v2_enabled", True)
     monkeypatch.setattr(
-        settings, "tool_enabled_ids", "workspace_read_file,python_execute"
+        settings, "tool_enabled_ids", "workspace_read,python_execute"
     )
     lane = PythonLane(tmp_path, session_factory=session_factory)
     captured_uploads = []
@@ -246,7 +246,7 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
         )
 
         consumer_task = _v6_task(lane, monkeypatch)
-        read_ref = _ref("workspace_read_file")
+        read_ref = _ref("workspace_read")
         python_ref = _ref("python_execute")
         producer_execution = ExecutionConfig(
             graph_kind="chat",
@@ -279,6 +279,7 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
             logical_call_id="producer:workspace-read",
             ref=read_ref,
             arguments={
+                "operation": "read_file",
                 "path": "source.txt",
                 "start_line": 1,
                 "max_lines": 50,
@@ -294,6 +295,7 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
             logical_call_id="producer:unbound-workspace-read",
             ref=read_ref,
             arguments={
+                "operation": "read_file",
                 "path": "unbound.txt",
                 "start_line": 1,
                 "max_lines": 50,

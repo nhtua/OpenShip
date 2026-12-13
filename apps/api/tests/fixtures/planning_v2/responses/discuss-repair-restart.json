@@ -13,13 +13,13 @@
     "expects": {
       "tool_choice": "auto",
       "tools_include": [
-        "workspace_read_file"
+        "workspace_read"
       ]
     },
     "answer": {
       "tool_call": {
         "id": "call-read-1",
-        "name": "workspace_read_file",
+        "name": "workspace_read",
         "arguments": {
           "artifact_id": "00000000-0000-0000-0000-000000000000",
           "max_bytes": 4096

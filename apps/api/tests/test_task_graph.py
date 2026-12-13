@@ -803,16 +803,16 @@ def test_follow_up_reads_prior_weather_artifact_and_answers(monkeypatch, tmp_pat
 
     _agentic_profiles(monkeypatch)
     _no_managed_search_connectors(monkeypatch)
-    monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_list_dir,workspace_read_file")
+    monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_read")
     plan = _plan_payload()
     plan["plan"]["steps"] = [{
         "id": "read", "intent": "Read the saved averages", "depends_on": [],
-        "capability": "workspace_read_file", "profile_id": None,
+        "capability": "workspace_read", "profile_id": None,
         "expected_outputs": [], "completion_checks": ["the saved averages were read"],
     }]
     transport = serve_requests(monkeypatch, [
         _answer(_assessment_payload()), _answer(plan),
-        _call("read-weather", "workspace_read_file", {"path": "averages.json", "start_line": 1, "max_lines": 200, "max_bytes": 1000}),
+        _call("read-weather", "workspace_read", {"operation": "read_file", "path": "averages.json", "start_line": 1, "max_lines": 200, "max_bytes": 1000}),
         _prose("The average temperature is 1.75."),
     ])
     with TestSessionLocal() as db:
@@ -831,7 +831,7 @@ def test_follow_up_reads_prior_weather_artifact_and_answers(monkeypatch, tmp_pat
     assert claim is not None and claim.run_id == followup_id
     Worker(worker_id="weather-followup", session_factory=TestSessionLocal, checkpointer=None).process_job(claim)
     with TestSessionLocal() as db:
-        read = db.query(ToolOperation).filter_by(run_id=followup_id, capability_id="workspace_read_file").one_or_none()
+        read = db.query(ToolOperation).filter_by(run_id=followup_id, capability_id="workspace_read").one_or_none()
         assert read is not None, (
             db.get(Run, followup_id).status,
             [(m.role, m.content) for m in db.query(Message).filter_by(run_id=followup_id).all()],

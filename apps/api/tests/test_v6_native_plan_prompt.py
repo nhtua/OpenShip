@@ -28,7 +28,7 @@ The two chart-turn drifts pinned here (same fail-closed doors, stated contract):
   missing the question and minimum dimensions the door demands.
 * The envelope states the flat check shape (kind is a bare word, its fields sit
   beside it) and the read-origin rule: a consumer selects an earlier
-  ``workspace_read_file`` step, because a download alone leaves the selected
+  ``workspace_read`` step, because a download alone leaves the selected
   input without a committed read origin.
 """
 
@@ -134,7 +134,7 @@ def test_envelope_names_every_field_each_check_kind_accepts() -> None:
 
 def test_envelope_states_descriptor_driven_rules_with_no_hardcoded_tools() -> None:
     text = _envelope_text()
-    for hardcoded in ("download_file", "workspace_read_file", "python_execute"):
+    for hardcoded in ("download_file", "workspace_read", "python_execute"):
         assert hardcoded not in text, f"envelope must not hardcode tool {hardcoded}"
     for trait in (
         "max_output_aliases",
@@ -184,7 +184,7 @@ def test_draft_prompt_renders_tier1_catalog_without_hardcoded_tools() -> None:
         ),
     )
     prompt = _draft_prompt(runtime, catalog)
-    for forbidden in ("download_file", "workspace_read_file", "python_execute"):
+    for forbidden in ("download_file", "workspace_read", "python_execute"):
         assert forbidden not in prompt
     assert "brave_web_search:" in prompt
     assert "Search the public web with Brave Search." in prompt

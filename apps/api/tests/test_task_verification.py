@@ -314,7 +314,7 @@ def _saved_read(monkeypatch, tmp_path):
     from src.openship.workspace.service import ensure_workspace
 
     store = _store(monkeypatch, tmp_path)
-    manifest = get_tool_definition_by_id("workspace_read_file").manifest
+    manifest = get_tool_definition_by_id("workspace_read").manifest
     capability = CapabilityRef(
         id=manifest.id, version=manifest.version, manifest_digest=manifest.manifest_digest,
     )

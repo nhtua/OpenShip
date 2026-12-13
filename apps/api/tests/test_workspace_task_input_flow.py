@@ -608,7 +608,7 @@ def test_python_execute_admits_input_ids_directly_without_prior_workspace_read(
         )
         current_task = SimpleNamespace(task_id=task_id)
 
-        # No prior workspace_read_file operation exists, yet python_execute binds
+        # No prior workspace_read operation exists, yet python_execute binds
         # owned ready artifacts directly via _bind_step_task_inputs.
         assert lane.db.query(ToolOperation).filter_by(run_id=lane.run.id).count() == 0
         _bind_step_task_inputs(

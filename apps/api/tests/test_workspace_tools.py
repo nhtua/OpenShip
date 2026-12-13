@@ -26,11 +26,13 @@ from src.openship.workspace.models import ConversationWorkspace, Project
 from src.openship.workspace.schemas import (
     WorkspaceDeleteArguments,
     WorkspaceEditFileArguments,
+    WorkspaceFsArguments,
     WorkspaceGlobArguments,
     WorkspaceGrepArguments,
     WorkspaceListDirArguments,
     WorkspaceMkdirArguments,
     WorkspaceMoveArguments,
+    WorkspaceReadArguments,
     WorkspaceReadFileArguments,
     WorkspaceWriteFileArguments,
 )
@@ -39,11 +41,13 @@ from src.openship.workspace.tools import (
     WorkspaceToolError,
     workspace_delete,
     workspace_edit_file,
+    workspace_fs,
     workspace_glob,
     workspace_grep,
     workspace_list_dir,
     workspace_mkdir,
     workspace_move,
+    workspace_read,
     workspace_read_file,
     workspace_write_file,
 )
@@ -669,9 +673,10 @@ def test_manifest_result_limit_matches_each_workspace_manifest():
     """The trim limit comes from the manifest, not a second constant (review S2).
 
     `_manifest_result_limit(capability_id)` must equal the catalog's
-    `max_model_result_bytes` for each of the five trimmed workspace
-    capabilities, mirroring the gateway's fallback shape, so moving a
-    manifest limit moves the tool trims with it.
+    `max_model_result_bytes` for each merged workspace capability that
+    trims - the read family now shares one manifest - mirroring the
+    gateway's fallback shape, so moving a manifest limit moves the tool
+    trims with it.
     """
     from src.openship.capabilities.catalog import list_capability_manifests
     from src.openship.workspace.tools import _manifest_result_limit
@@ -679,21 +684,176 @@ def test_manifest_result_limit_matches_each_workspace_manifest():
     manifest_limits = {
         manifest.id: int(manifest.limits["max_model_result_bytes"])
         for manifest in list_capability_manifests()
-        if manifest.id
-        in {
-            "workspace_list_dir",
-            "workspace_read_file",
-            "workspace_glob",
-            "workspace_grep",
-            "workspace_edit_file",
-        }
+        if manifest.id in {"workspace_read", "workspace_edit_file"}
     }
-    assert set(manifest_limits) == {
-        "workspace_list_dir",
-        "workspace_read_file",
-        "workspace_glob",
-        "workspace_grep",
-        "workspace_edit_file",
-    }
+    assert set(manifest_limits) == {"workspace_read", "workspace_edit_file"}
     for capability_id, expected in manifest_limits.items():
         assert _manifest_result_limit(capability_id) == expected
+
+
+def test_merged_workspace_arguments_enforce_per_operation_requirements():
+    """Review S1: the merged doors keep every per-operation requirement.
+
+    ``read_file`` still requires a path, ``glob``/``grep`` a pattern,
+    ``mkdir``/``delete`` a path, and ``move`` both endpoints - and the
+    provider normalizer's full-defaults dump (every field present) still
+    validates, so the dispatcher accepts the wire shape the gateway sends.
+    """
+    with pytest.raises(ValidationError):
+        WorkspaceReadArguments(operation="read_file")
+    with pytest.raises(ValidationError):
+        WorkspaceReadArguments(operation="glob")
+    with pytest.raises(ValidationError):
+        WorkspaceReadArguments(operation="grep", pattern=None)
+    with pytest.raises(ValidationError):
+        WorkspaceFsArguments(operation="mkdir")
+    with pytest.raises(ValidationError):
+        WorkspaceFsArguments(operation="delete", path=None)
+    with pytest.raises(ValidationError):
+        WorkspaceFsArguments(operation="move", src_path="a")
+    with pytest.raises(ValidationError):
+        WorkspaceReadArguments(operation="not_an_operation")
+
+    # The normalizer restores every declared default; the full dump must pass.
+    WorkspaceReadArguments(
+        operation="list_dir",
+        path=None,
+        depth=1,
+        limit=10,
+        cursor=None,
+        start_line=1,
+        max_lines=200,
+        max_bytes=12288,
+        pattern=None,
+        base_path=".",
+        max_results=200,
+        file_glob=None,
+        fixed_string=True,
+        case_sensitive=True,
+        context_lines=0,
+        max_matches=50,
+    )
+    WorkspaceFsArguments(
+        operation="move",
+        path=None,
+        parents=True,
+        recursive=False,
+        src_path="a",
+        dst_path="b",
+        overwrite=False,
+        expected_sha256=None,
+    )
+
+
+def test_merged_read_dispatcher_rejects_bad_operations_without_touching_runtime():
+    """Invalid merged arguments fail closed before any runtime lookup."""
+    for arguments in (
+        {"operation": "read_file"},
+        {"operation": "glob"},
+        {"operation": "mkdir"},
+        {"operation": "delete"},
+        {"operation": "move", "src_path": "a"},
+        {"operation": "nope"},
+    ):
+        with pytest.raises(WorkspaceToolError) as refused:
+            asyncio.run(
+                workspace_read(arguments, None, None)
+                if "operation" in arguments
+                and arguments["operation"] in {"read_file", "glob"}
+                else workspace_fs(arguments, None, None)
+            )
+        assert refused.value.code == "invalid_arguments"
+
+
+@pytest.mark.asyncio
+async def test_workspace_read_dispatcher_routes_every_operation(tmp_path):
+    from src.openship.workspace.schemas import (
+        WorkspaceGlobResult,
+        WorkspaceGrepResult,
+        WorkspaceListDirResult,
+        WorkspaceReadFileResult,
+    )
+
+    store = ConversationWorkspaceStore(tmp_path)
+    with TestSessionLocal() as db:
+        user, project, conversation = _conversation(db)
+        db.commit()
+        ctx = _context(user, project, conversation, store)
+        ctrl = InvocationControl()
+
+        wr = await workspace_write_file(
+            WorkspaceWriteFileArguments(
+                path="src/pkg/app.py", content="alpha\nbeta\n", create_parents=True
+            ),
+            ctx,
+            ctrl,
+        )
+
+        listed = await workspace_read({"operation": "list_dir"}, ctx, ctrl)
+        assert isinstance(listed.root, WorkspaceListDirResult)
+        assert listed.root.path == "."
+        assert [entry.path for entry in listed.root.entries] == ["src"]
+
+        rd = await workspace_read(
+            {"operation": "read_file", "path": "src/pkg/app.py", "start_line": 2},
+            ctx,
+            ctrl,
+        )
+        assert isinstance(rd.root, WorkspaceReadFileResult)
+        assert rd.root.content == "2: beta"
+        assert rd.root.sha256 == wr.sha256
+
+        gl = await workspace_read(
+            {"operation": "glob", "pattern": "**/*.py"}, ctx, ctrl
+        )
+        assert isinstance(gl.root, WorkspaceGlobResult)
+        assert gl.root.matches == ("src/pkg/app.py",)
+
+        gr = await workspace_read(
+            {"operation": "grep", "pattern": "beta", "file_glob": "*.py"}, ctx, ctrl
+        )
+        assert isinstance(gr.root, WorkspaceGrepResult)
+        assert len(gr.root.matches) == 1
+        assert gr.root.matches[0].line == 2
+
+
+@pytest.mark.asyncio
+async def test_workspace_fs_dispatcher_routes_every_operation(tmp_path):
+    from src.openship.workspace.schemas import (
+        WorkspaceDeleteResult,
+        WorkspaceMkdirResult,
+        WorkspaceMoveResult,
+    )
+
+    store = ConversationWorkspaceStore(tmp_path)
+    with TestSessionLocal() as db:
+        user, project, conversation = _conversation(db)
+        db.commit()
+        ctx = _context(user, project, conversation, store)
+        ctrl = InvocationControl()
+
+        mk = await workspace_fs({"operation": "mkdir", "path": "src/pkg"}, ctx, ctrl)
+        assert isinstance(mk.root, WorkspaceMkdirResult)
+        assert (mk.root.path, mk.root.created) == ("src/pkg", True)
+
+        await workspace_write_file(
+            WorkspaceWriteFileArguments(path="src/pkg/app.py", content="alpha\n"),
+            ctx,
+            ctrl,
+        )
+
+        mv = await workspace_fs(
+            {"operation": "move", "src_path": "src/pkg", "dst_path": "lib"}, ctx, ctrl
+        )
+        assert isinstance(mv.root, WorkspaceMoveResult)
+        assert (mv.root.src_path, mv.root.dst_path, mv.root.moved) == (
+            "src/pkg",
+            "lib",
+            True,
+        )
+
+        dl = await workspace_fs(
+            {"operation": "delete", "path": "lib", "recursive": True}, ctx, ctrl
+        )
+        assert isinstance(dl.root, WorkspaceDeleteResult)
+        assert (dl.root.path, dl.root.deleted) == ("lib", True)

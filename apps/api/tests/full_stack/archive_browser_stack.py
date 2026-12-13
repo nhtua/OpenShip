@@ -51,7 +51,7 @@ def main() -> None:
         "DATABASE_URL": database_url,
         "JWT_SECRET": "archive-browser-test-signing-key",
         "JWT_EXPIRY_HOURS": "24",
-        "TOOL_ENABLED_IDS": "brave_web_search,workspace_list_dir,workspace_read_file",
+        "TOOL_ENABLED_IDS": "brave_web_search,workspace_read",
         "BRAVE_SEARCH_API_KEY": "synthetic-archive-brave-key",
         "OPENAI_API_KEY": "synthetic-archive-model-key",
         "MODEL_PROFILES_JSON": _profile_configuration(),

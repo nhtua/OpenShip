@@ -32,22 +32,12 @@ from src.openship.tools.aws.read_catalog import (
 )
 from src.openship.tools.search.contracts import SearchArguments, SearchItem
 from src.openship.workspace.schemas import (
-    WorkspaceDeleteArguments,
-    WorkspaceDeleteResult,
     WorkspaceEditFileArguments,
     WorkspaceEditFileResult,
-    WorkspaceGlobArguments,
-    WorkspaceGlobResult,
-    WorkspaceGrepArguments,
-    WorkspaceGrepResult,
-    WorkspaceListDirArguments,
-    WorkspaceListDirResult,
-    WorkspaceMkdirArguments,
-    WorkspaceMkdirResult,
-    WorkspaceMoveArguments,
-    WorkspaceMoveResult,
-    WorkspaceReadFileArguments,
-    WorkspaceReadFileResult,
+    WorkspaceFsArguments,
+    WorkspaceFsResult,
+    WorkspaceReadArguments,
+    WorkspaceReadResult,
     WorkspaceRegisterArtifactArguments,
     WorkspaceRegisterArtifactResult,
     WorkspaceWriteFileArguments,
@@ -520,48 +510,74 @@ def _aws_manifests():
     return tuple(manifests)
 
 
-def _workspace_manifests() -> tuple[CapabilityManifest, ...]:
+def _workspace_manifests() -> tuple[CapabilityManifestLike, ...]:
     implementation_digest = _local_implementation_digest()
+    # Review S1: the ten workspace capabilities collapsed to five. The four
+    # read operations declare one manifest (``workspace_read``) and the three
+    # filesystem operations another (``workspace_fs``); both merged manifests
+    # are schema version 2 so they can fill ``operations``. Their limits are
+    # the UNION of the merged operations' limits - every named key kept at
+    # the value any merged operation declared - so no cap was loosened.
     declarations = (
         (
-            "workspace_list_dir",
+            "workspace_read",
+            "Read or search this conversation's workspace: list directories, read bounded numbered file lines, glob patterns, and grep text files.",
             "read_only_local",
-            WorkspaceListDirArguments,
-            WorkspaceListDirResult,
-            {"max_page_size": 500, "max_model_result_bytes": 16 * 1024},
-        ),
-        (
-            "workspace_read_file",
-            "read_only_local",
-            WorkspaceReadFileArguments,
-            WorkspaceReadFileResult,
+            ("list_dir", "read_file", "glob", "grep"),
+            WorkspaceReadArguments,
+            WorkspaceReadResult,
             {
+                "max_page_size": 500,
                 "default_read_bytes": 12 * 1024,
                 "max_read_bytes": 16 * 1024,
+                "max_results": 500,
+                "max_matches": 200,
                 "max_model_result_bytes": 16 * 1024,
             },
         ),
         (
-            "workspace_glob",
-            "read_only_local",
-            WorkspaceGlobArguments,
-            WorkspaceGlobResult,
-            {"max_results": 500, "max_model_result_bytes": 16 * 1024},
-        ),
-        (
-            "workspace_grep",
-            "read_only_local",
-            WorkspaceGrepArguments,
-            WorkspaceGrepResult,
-            {"max_matches": 200, "max_model_result_bytes": 16 * 1024},
-        ),
-        (
-            "workspace_mkdir",
+            "workspace_fs",
+            "Manage directories and entries in this conversation's workspace: create directories, move or rename entries, and delete files or directories.",
             "mutating_local",
-            WorkspaceMkdirArguments,
-            WorkspaceMkdirResult,
+            ("mkdir", "move", "delete"),
+            WorkspaceFsArguments,
+            WorkspaceFsResult,
             {"max_model_result_bytes": 16 * 1024},
         ),
+    )
+    manifests = []
+    for (
+        capability_id,
+        description,
+        effect,
+        operations,
+        arguments,
+        result,
+        limits,
+    ) in declarations:
+        fields = {
+            "schema_version": 2,
+            "id": capability_id,
+            "version": "1.0.0",
+            "implementation_digest": implementation_digest,
+            "description": description,
+            "input_schema": arguments.model_json_schema(),
+            "output_schema": result.model_json_schema(),
+            "effect": effect,
+            "enablement_requirements": ("operator_enabled", "conversation_workspace"),
+            "limits": limits,
+            "outputs": (),
+            "connector_kinds": (),
+            "operations": operations,
+            "target_kinds": (),
+            "execution_kind": "maintained",
+        }
+        manifests.append(
+            CapabilityManifestV2(**fields, manifest_digest=canonical_digest(fields))
+        )
+    # The three capabilities that kept their own door stay schema version 1,
+    # byte-identical to their pre-merge declarations.
+    unchanged = (
         (
             "workspace_write_file",
             "mutating_local",
@@ -577,20 +593,6 @@ def _workspace_manifests() -> tuple[CapabilityManifest, ...]:
             {"max_model_result_bytes": 16 * 1024},
         ),
         (
-            "workspace_delete",
-            "mutating_local",
-            WorkspaceDeleteArguments,
-            WorkspaceDeleteResult,
-            {"max_model_result_bytes": 16 * 1024},
-        ),
-        (
-            "workspace_move",
-            "mutating_local",
-            WorkspaceMoveArguments,
-            WorkspaceMoveResult,
-            {"max_model_result_bytes": 16 * 1024},
-        ),
-        (
             "workspace_register_artifact",
             "mutating_local",
             WorkspaceRegisterArtifactArguments,
@@ -598,8 +600,7 @@ def _workspace_manifests() -> tuple[CapabilityManifest, ...]:
             {"max_model_result_bytes": 16 * 1024},
         ),
     )
-    manifests = []
-    for capability_id, effect, arguments, result, limits in declarations:
+    for capability_id, effect, arguments, result, limits in unchanged:
         # Review C5: only the register capability declares an output alias, so
         # a plan step can name the registered file as its deliverable; every
         # other workspace capability stays output-free and cannot.

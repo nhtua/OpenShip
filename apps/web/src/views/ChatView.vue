@@ -183,22 +183,24 @@ const conversationArtifactPaths = computed(() => {
       if (typeof result.artifact_id === 'string' && typeof result.path === 'string') {
         paths[result.artifact_id] = result.path
       }
-    } else if (operation.capability_id === 'workspace_move') {
+    } else if (operation.capability_id === 'workspace_fs') {
+      // The merged workspace_fs capability carries mkdir, move, and delete,
+      // and its result union has no operation field — so the replay reads the
+      // RESULT'S SHAPE instead. Move results carry src_path/dst_path; delete
+      // results carry deleted/path. The two field sets never overlap.
       if (typeof result.src_path === 'string' && typeof result.dst_path === 'string' && result.moved !== false) {
         // An overwrite move replaces the bytes at the destination: any OTHER
         // artifact mapped there no longer holds them, so its mapping leaves
-        // before the moving artifact takes the path. WorkspaceMoveResult
-        // carries only the endpoints — the collision is read off the map.
+        // before the moving artifact takes the path. The move result carries
+        // only the endpoints — the collision is read off the map.
         for (const artifactId of Object.keys(paths)) {
           if (paths[artifactId] === result.dst_path) delete paths[artifactId]
         }
         applyWorkspaceMove(paths, result.src_path, result.dst_path)
-      }
-    } else if (operation.capability_id === 'workspace_delete') {
-      // A succeeded delete names the path it removed: the mapping leaves the
-      // map, and so does every mapping under it when a directory was deleted.
-      // The artifact ROW stays — the artifact outlives the file.
-      if (result.deleted === true && typeof result.path === 'string') {
+      } else if (result.deleted === true && typeof result.path === 'string') {
+        // A succeeded delete names the path it removed: the mapping leaves the
+        // map, and so does every mapping under it when a directory was deleted.
+        // The artifact ROW stays — the artifact outlives the file.
         for (const artifactId of Object.keys(paths)) {
           const known = paths[artifactId]
           if (known === result.path || known.startsWith(`${result.path}/`)) delete paths[artifactId]

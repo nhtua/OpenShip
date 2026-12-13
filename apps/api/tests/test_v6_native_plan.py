@@ -2151,7 +2151,7 @@ def test_registered_dummy_tool_plans_and_validates_with_runtime_params_and_zero_
 
         assert len(captured_prompts) == 1
         prompt = captured_prompts[0]
-        for forbidden in ("download_file", "workspace_read_file", "python_execute"):
+        for forbidden in ("download_file", "workspace_read", "python_execute"):
             assert forbidden not in prompt
         assert tool_id in prompt
         assert "exposes_iterable_path=$.items[*].url" in prompt

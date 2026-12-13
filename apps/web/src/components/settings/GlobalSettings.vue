@@ -10,18 +10,11 @@ const connectors = useConnectorsStore()
 const projects = useProjectsStore()
 const toolPolicy = useToolPolicyStore()
 const awsReadIds = new Set(['aws_read_catalog', 'aws_read'])
-const workspaceReadIds = new Set([
-  'workspace_list_dir',
-  'workspace_read_file',
-  'workspace_glob',
-  'workspace_grep',
-])
+const workspaceReadIds = new Set(['workspace_read'])
 const workspaceWriteIds = new Set([
-  'workspace_mkdir',
+  'workspace_fs',
   'workspace_write_file',
   'workspace_edit_file',
-  'workspace_delete',
-  'workspace_move',
   'workspace_register_artifact',
 ])
 const groupedIds = new Set([...awsReadIds, ...workspaceReadIds, ...workspaceWriteIds])
@@ -75,15 +68,10 @@ const toolLabels: Record<string, string> = {
   aws_read_catalog: 'AWS read-only access',
   aws_s3_bucket_storage: 'S3 bucket storage',
   aws_s3_bucket_metadata: 'S3 bucket metadata',
-  workspace_list_dir: 'List workspace directory',
-  workspace_read_file: 'Read workspace file',
-  workspace_glob: 'Find workspace files',
-  workspace_grep: 'Search workspace contents',
-  workspace_mkdir: 'Create workspace directory',
+  workspace_read: 'Workspace read tools',
+  workspace_fs: 'Workspace filesystem tools',
   workspace_write_file: 'Write workspace file',
   workspace_edit_file: 'Edit workspace file',
-  workspace_delete: 'Delete workspace file',
-  workspace_move: 'Move workspace file',
   workspace_register_artifact: 'Register workspace file as artifact',
 }
 

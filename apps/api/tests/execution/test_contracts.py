@@ -48,15 +48,10 @@ def test_tool_ids_and_connector_kinds_are_independent():
     assert set(manifests) == {
         "brave_web_search",
         "tavily_web_search",
-        "workspace_list_dir",
-        "workspace_read_file",
+        "workspace_read",
+        "workspace_fs",
         "workspace_write_file",
         "workspace_edit_file",
-        "workspace_mkdir",
-        "workspace_glob",
-        "workspace_grep",
-        "workspace_delete",
-        "workspace_move",
         "workspace_register_artifact",
         "aws_check_connection",
         "aws_s3_bucket_storage",
@@ -81,29 +76,26 @@ def test_tool_ids_and_connector_kinds_are_independent():
     assert manifests["brave_web_search"].id != manifests["tavily_web_search"].id
     assert "provider" not in manifests["brave_web_search"].input_schema["properties"]
     assert "provider" not in manifests["tavily_web_search"].input_schema["properties"]
+    # Review S1: the merged read capability declares its four operations and
+    # keeps every bound of the capabilities it replaced.
+    read = manifests["workspace_read"]
+    assert read.effect == "read_only_local"
+    assert set(read.operations) == {"list_dir", "read_file", "glob", "grep"}
+    assert getattr(read, "credential_binding_ref", None) is None
+    assert read.outputs == ()
+    assert "conversation_id" not in read.input_schema["properties"]
     for capability_id in (
-        "workspace_list_dir",
-        "workspace_read_file",
-        "workspace_glob",
-        "workspace_grep",
-    ):
-        manifest = manifests[capability_id]
-        assert manifest.effect == "read_only_local"
-        assert manifest.credential_binding_ref is None
-        assert manifest.outputs == ()
-        assert "conversation_id" not in manifest.input_schema["properties"]
-    for capability_id in (
-        "workspace_mkdir",
+        "workspace_fs",
         "workspace_write_file",
         "workspace_edit_file",
-        "workspace_delete",
-        "workspace_move",
     ):
         manifest = manifests[capability_id]
         assert manifest.effect == "mutating_local"
-        assert manifest.credential_binding_ref is None
+        assert getattr(manifest, "credential_binding_ref", None) is None
         assert manifest.outputs == ()
         assert "conversation_id" not in manifest.input_schema["properties"]
+    fs = manifests["workspace_fs"]
+    assert set(fs.operations) == {"mkdir", "move", "delete"}
     # Review C5: the register capability alone declares one immutable output
     # alias - the deliverable a plan step names - while every other workspace
     # capability stays output-free.

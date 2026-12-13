@@ -122,7 +122,7 @@ def test_automatic_chat_tool_is_persisted_once_across_service_restart(tmp_path):
         "DATABASE_URL": database_url,
         "JWT_SECRET": "phase4-chat-test-signing-key",
         "JWT_EXPIRY_HOURS": "24",
-        "TOOL_ENABLED_IDS": "brave_web_search,tavily_web_search,workspace_list_dir,workspace_read_file",
+        "TOOL_ENABLED_IDS": "brave_web_search,tavily_web_search,workspace_read",
         "BRAVE_SEARCH_API_KEY": "synthetic-brave-test-key",
         "TAVILY_API_KEY": "synthetic-tavily-test-key",
         "OPENAI_API_KEY": "synthetic-model-test-key",
@@ -276,7 +276,7 @@ def test_automatic_chat_tool_is_persisted_once_across_service_restart(tmp_path):
             # workspace file: the maintained list door finds no file to read, so
             # the chat says so instead of staging an artifact read.
             assert [item["capability_id"] for item in local_operations] == [
-                "workspace_list_dir",
+                "workspace_read",
             ]
             assert all(
                 item["status"] == "succeeded" and item["artifacts"] == []
@@ -347,7 +347,7 @@ def test_automatic_chat_tool_is_persisted_once_across_service_restart(tmp_path):
                 sort_keys=True,
             )
             assert [item["capability_id"] for item in isolated_run["operations"]] == [
-                "workspace_list_dir"
+                "workspace_read"
             ]
             assert isolated_run["operations"][0]["result"]["entries"] == []
             assert len(_read_calls(search_log)) == 1
@@ -357,9 +357,9 @@ def test_automatic_chat_tool_is_persisted_once_across_service_restart(tmp_path):
         assert [call["selected_tool"] for call in model_calls] == [
             "brave_web_search",
             None,
-            "workspace_list_dir",
+            "workspace_read",
             None,
-            "workspace_list_dir",
+            "workspace_read",
             None,
         ]
     finally:

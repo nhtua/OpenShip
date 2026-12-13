@@ -54,15 +54,10 @@ def test_catalog_auth_and_secret_redaction(monkeypatch):
 
     by_id = {item.id: item for item in summary}
     workspace_ids = {
-        "workspace_list_dir",
-        "workspace_read_file",
-        "workspace_glob",
-        "workspace_grep",
-        "workspace_mkdir",
+        "workspace_read",
+        "workspace_fs",
         "workspace_write_file",
         "workspace_edit_file",
-        "workspace_delete",
-        "workspace_move",
         "workspace_register_artifact",
     }
     assert set(by_id) == {
@@ -110,8 +105,8 @@ def test_catalog_only_checks_presence_not_key_values(monkeypatch):
     assert catalog["brave_web_search"].unavailable_reason is None
     assert catalog["tavily_web_search"].available is False
     assert catalog["tavily_web_search"].unavailable_reason == "deployment_restricted"
-    assert catalog["workspace_list_dir"].unavailable_reason == "deployment_restricted"
-    assert catalog["workspace_read_file"].unavailable_reason == "deployment_restricted"
+    assert catalog["workspace_read"].unavailable_reason == "deployment_restricted"
+    assert catalog["workspace_fs"].unavailable_reason == "deployment_restricted"
     assert catalog["workspace_write_file"].unavailable_reason == "deployment_restricted"
 
 

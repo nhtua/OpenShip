@@ -112,7 +112,7 @@ describe('ToolAttachmentMenu', () => {
 
   it('keeps local workspace tools automatic-only while leaving them available to chat', async () => {
     const workspaceRead: CapabilitySummary = {
-      id: 'workspace_list_dir',
+      id: 'workspace_read',
       version: '1.0.0',
       manifest_digest: 'c'.repeat(64),
       input_schema: {},
@@ -144,7 +144,7 @@ describe('ToolAttachmentMenu', () => {
     await wrapper.get('button[aria-label="Add tool"]').trigger('click')
     expect(wrapper.findAll('[data-testid="tool-choice"]')).toHaveLength(2)
     expect(wrapper.get('[data-testid="automatic-tool-mode"]').attributes('disabled')).toBeUndefined()
-    expect(wrapper.text()).not.toContain('workspace_list_dir')
+    expect(wrapper.text()).not.toContain('workspace_read')
     expect(wrapper.text()).not.toContain('workspace_write_file')
     wrapper.unmount()
   })

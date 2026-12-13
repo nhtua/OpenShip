@@ -27,7 +27,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"List the saved files in this conversation\", \"summary\": \"One workspace listing step over the real store.\", \"constraints\": [], \"steps\": [{\"id\": \"listing\", \"title\": \"List the saved files\", \"capability\": \"workspace_list_dir\", \"output_aliases\": [\"workspace-list.json\"], \"reviewed_checks\": [{\"criterion_id\": \"workspace-list-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"path\", \"entries\"], \"output_alias\": \"workspace-list.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
+    "{\"plan\": {\"goal\": \"List the saved files in this conversation\", \"summary\": \"One workspace listing step over the real store.\", \"constraints\": [], \"steps\": [{\"id\": \"listing\", \"title\": \"List the saved files\", \"capability\": \"workspace_read\", \"output_aliases\": [\"workspace-list.json\"], \"reviewed_checks\": [{\"criterion_id\": \"workspace-list-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"path\", \"entries\"], \"output_alias\": \"workspace-list.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -47,7 +47,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"List the saved files in this conversation\", \"summary\": \"The corrected draft still names workspace_list_dir when tools are disabled.\", \"constraints\": [], \"steps\": [{\"id\": \"listing\", \"title\": \"List the saved files\", \"capability\": \"workspace_list_dir\", \"output_aliases\": [\"workspace-list.json\"], \"reviewed_checks\": [{\"criterion_id\": \"workspace-list-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"path\", \"entries\"], \"output_alias\": \"workspace-list.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
+    "{\"plan\": {\"goal\": \"List the saved files in this conversation\", \"summary\": \"The corrected draft still names workspace_read when tools are disabled.\", \"constraints\": [], \"steps\": [{\"id\": \"listing\", \"title\": \"List the saved files\", \"capability\": \"workspace_read\", \"output_aliases\": [\"workspace-list.json\"], \"reviewed_checks\": [{\"criterion_id\": \"workspace-list-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"path\", \"entries\"], \"output_alias\": \"workspace-list.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -67,7 +67,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"List the saved files in this conversation\", \"summary\": \"The corrected draft still names workspace_list_dir when tools are disabled.\", \"constraints\": [], \"steps\": [{\"id\": \"listing\", \"title\": \"List the saved files\", \"capability\": \"workspace_list_dir\", \"output_aliases\": [\"workspace-list.json\"], \"reviewed_checks\": [{\"criterion_id\": \"workspace-list-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"path\", \"entries\"], \"output_alias\": \"workspace-list.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
+    "{\"plan\": {\"goal\": \"List the saved files in this conversation\", \"summary\": \"The corrected draft still names workspace_read when tools are disabled.\", \"constraints\": [], \"steps\": [{\"id\": \"listing\", \"title\": \"List the saved files\", \"capability\": \"workspace_read\", \"output_aliases\": [\"workspace-list.json\"], \"reviewed_checks\": [{\"criterion_id\": \"workspace-list-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"path\", \"entries\"], \"output_alias\": \"workspace-list.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -87,7 +87,7 @@
   },
   "answer": {
    "parts": [
-    "{\"plan\": {\"goal\": \"List the saved files in this conversation\", \"summary\": \"The corrected draft still names workspace_list_dir when tools are disabled.\", \"constraints\": [], \"steps\": [{\"id\": \"listing\", \"title\": \"List the saved files\", \"capability\": \"workspace_list_dir\", \"output_aliases\": [\"workspace-list.json\"], \"reviewed_checks\": [{\"criterion_id\": \"workspace-list-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"path\", \"entries\"], \"output_alias\": \"workspace-list.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
+    "{\"plan\": {\"goal\": \"List the saved files in this conversation\", \"summary\": \"The corrected draft still names workspace_read when tools are disabled.\", \"constraints\": [], \"steps\": [{\"id\": \"listing\", \"title\": \"List the saved files\", \"capability\": \"workspace_read\", \"output_aliases\": [\"workspace-list.json\"], \"reviewed_checks\": [{\"criterion_id\": \"workspace-list-shape\", \"kind\": \"json_shape\", \"required\": true, \"required_keys\": [\"path\", \"entries\"], \"output_alias\": \"workspace-list.json\"}], \"milestone_id\": \"m1\"}], \"milestones\": [{\"id\": \"m1\", \"title\": \"Execute plan\", \"phase\": \"act\", \"status\": \"active\"}]}}"
    ],
    "finish_reason": "stop",
    "usage": [
@@ -101,13 +101,14 @@
   "request_keyed": true,
   "expects": {
    "tools_include": [
-    "workspace_list_dir"
+    "workspace_read"
    ]
   },
   "answer": {
    "tool_call": {
-    "name": "workspace_list_dir",
+    "name": "workspace_read",
     "arguments": {
+     "operation": "list_dir",
      "path": ".",
      "limit": 20
     }

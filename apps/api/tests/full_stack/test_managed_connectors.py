@@ -447,7 +447,7 @@ def test_managed_search_reuse_isolation_rotation_revocation_and_restart_safety(
         "JWT_SECRET": "phase5-managed-full-stack-test-signing-key",
         "JWT_EXPIRY_HOURS": "24",
         "TOOL_ENABLED_IDS": (
-            "brave_web_search,tavily_web_search,workspace_list_dir,workspace_read_file,"
+            "brave_web_search,tavily_web_search,workspace_read,"
             "aws_check_connection,aws_s3_bucket_storage,aws_s3_bucket_metadata,"
             "aws_read_catalog,aws_read"
         ),

@@ -21,6 +21,8 @@ from .schemas import (
     WorkspaceDirEntry,
     WorkspaceEditFileArguments,
     WorkspaceEditFileResult,
+    WorkspaceFsArguments,
+    WorkspaceFsResult,
     WorkspaceGlobArguments,
     WorkspaceGlobResult,
     WorkspaceGrepArguments,
@@ -32,8 +34,10 @@ from .schemas import (
     WorkspaceMkdirResult,
     WorkspaceMoveArguments,
     WorkspaceMoveResult,
+    WorkspaceReadArguments,
     WorkspaceReadFileArguments,
     WorkspaceReadFileResult,
+    WorkspaceReadResult,
     WorkspaceRegisterArtifactArguments,
     WorkspaceRegisterArtifactResult,
     WorkspaceWriteFileArguments,
@@ -268,7 +272,7 @@ async def workspace_list_dir(
             )
 
         build.count = len(entries)
-        return _fit_under_limit(build, _manifest_result_limit("workspace_list_dir"))
+        return _fit_under_limit(build, _manifest_result_limit("workspace_read"))
 
     return await _run_workspace_op(
         arguments, WorkspaceListDirArguments, context, control, mutating=False, fn=_exec
@@ -334,7 +338,7 @@ async def workspace_read_file(
             )
 
         build.count = max(line_count + len(trims) - 1, 0)
-        return _fit_under_limit(build, _manifest_result_limit("workspace_read_file"))
+        return _fit_under_limit(build, _manifest_result_limit("workspace_read"))
 
     return await _run_workspace_op(
         arguments, WorkspaceReadFileArguments, context, control, mutating=False, fn=_exec
@@ -371,7 +375,7 @@ async def workspace_glob(
             )
 
         build.count = len(matches)
-        return _fit_under_limit(build, _manifest_result_limit("workspace_glob"))
+        return _fit_under_limit(build, _manifest_result_limit("workspace_read"))
 
     return await _run_workspace_op(
         arguments, WorkspaceGlobArguments, context, control, mutating=False, fn=_exec
@@ -445,10 +449,90 @@ async def workspace_grep(
             )
 
         build.count = len(states) - 1
-        return _fit_under_limit(build, _manifest_result_limit("workspace_grep"))
+        return _fit_under_limit(build, _manifest_result_limit("workspace_read"))
 
     return await _run_workspace_op(
         arguments, WorkspaceGrepArguments, context, control, mutating=False, fn=_exec
+    )
+
+
+async def workspace_read(
+    arguments: WorkspaceReadArguments | dict,
+    context,
+    control,
+) -> WorkspaceReadResult:
+    """Dispatch one bounded read operation inside the conversation workspace.
+
+    Review S1: ``workspace_read`` is the single read capability; the
+    ``operation`` field picks one of the four per-operation handlers below.
+    The merged arguments are re-scoped to the operation's own argument
+    model before delegating, so every handler keeps its own tombstone
+    door, per-op limits, and trim ladder untouched.
+    """
+    try:
+        normalized = (
+            arguments
+            if isinstance(arguments, WorkspaceReadArguments)
+            else WorkspaceReadArguments.model_validate(arguments)
+        )
+    except ValueError as exc:
+        raise WorkspaceToolError("invalid_arguments") from exc
+
+    if normalized.operation == "list_dir":
+        return WorkspaceReadResult(
+            await workspace_list_dir(
+                WorkspaceListDirArguments(
+                    # list_dir keeps its original workspace-root default;
+                    # the merged model stores the absence as None so the
+                    # read_file required-path check stays value-based.
+                    path=normalized.path if normalized.path is not None else ".",
+                    depth=normalized.depth,
+                    limit=normalized.limit,
+                    cursor=normalized.cursor,
+                ),
+                context,
+                control,
+            )
+        )
+    if normalized.operation == "read_file":
+        return WorkspaceReadResult(
+            await workspace_read_file(
+                WorkspaceReadFileArguments(
+                    path=normalized.path,
+                    start_line=normalized.start_line,
+                    max_lines=normalized.max_lines,
+                    max_bytes=normalized.max_bytes,
+                ),
+                context,
+                control,
+            )
+        )
+    if normalized.operation == "glob":
+        return WorkspaceReadResult(
+            await workspace_glob(
+                WorkspaceGlobArguments(
+                    pattern=normalized.pattern or "",
+                    base_path=normalized.base_path,
+                    max_results=normalized.max_results,
+                ),
+                context,
+                control,
+            )
+        )
+    return WorkspaceReadResult(
+        await workspace_grep(
+            WorkspaceGrepArguments(
+                pattern=normalized.pattern or "",
+                base_path=normalized.base_path,
+                file_glob=normalized.file_glob,
+                fixed_string=normalized.fixed_string,
+                case_sensitive=normalized.case_sensitive,
+                context_lines=normalized.context_lines,
+                max_matches=normalized.max_matches,
+            ),
+            context,
+            control,
+        )
     )
 
 
@@ -595,6 +679,65 @@ async def workspace_move(
 
     return await _run_workspace_op(
         arguments, WorkspaceMoveArguments, context, control, mutating=True, fn=_exec
+    )
+
+
+async def workspace_fs(
+    arguments: WorkspaceFsArguments | dict,
+    context,
+    control,
+) -> WorkspaceFsResult:
+    """Dispatch one filesystem operation inside the conversation workspace.
+
+    Review S1: ``workspace_fs`` is the single mutating-filesystem
+    capability; the ``operation`` field picks one of the three
+    per-operation handlers. The merged arguments are re-scoped to the
+    operation's own argument model before delegating, so every handler
+    keeps its own tombstone door, archive check, and quota enforcement
+    untouched.
+    """
+    try:
+        normalized = (
+            arguments
+            if isinstance(arguments, WorkspaceFsArguments)
+            else WorkspaceFsArguments.model_validate(arguments)
+        )
+    except ValueError as exc:
+        raise WorkspaceToolError("invalid_arguments") from exc
+
+    if normalized.operation == "mkdir":
+        return WorkspaceFsResult(
+            await workspace_mkdir(
+                WorkspaceMkdirArguments(
+                    path=normalized.path,
+                    parents=normalized.parents,
+                ),
+                context,
+                control,
+            )
+        )
+    if normalized.operation == "move":
+        return WorkspaceFsResult(
+            await workspace_move(
+                WorkspaceMoveArguments(
+                    src_path=normalized.src_path or "",
+                    dst_path=normalized.dst_path or "",
+                    overwrite=normalized.overwrite,
+                    expected_sha256=normalized.expected_sha256,
+                ),
+                context,
+                control,
+            )
+        )
+    return WorkspaceFsResult(
+        await workspace_delete(
+            WorkspaceDeleteArguments(
+                path=normalized.path,
+                recursive=normalized.recursive,
+            ),
+            context,
+            control,
+        )
     )
 
 

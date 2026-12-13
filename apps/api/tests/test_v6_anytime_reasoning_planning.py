@@ -789,7 +789,7 @@ def test_publish_plan_scope_and_mode_gating(monkeypatch, tmp_path):
         return CapabilityRef(id=m.id, version=m.version, manifest_digest=m.manifest_digest)
 
     search_ref = _ref("brave_web_search")
-    read_ref = _ref("workspace_read_file")
+    read_ref = _ref("workspace_read")
 
     def _run_publish_sequence(mode: str):
         lane = _lane(monkeypatch, tmp_path, with_upload=False, content="Research Dell laptops")
@@ -872,7 +872,7 @@ def test_publish_plan_scope_and_mode_gating(monkeypatch, tmp_path):
             {"task_id": str(task_id), "plan": p3.model_dump(mode="json"), "cursor": {"new_turn_plan": False}}
         )
 
-        # Expanded scope: adding a new capability ID (workspace_read_file) not in p3
+        # Expanded scope: adding a new capability ID (workspace_read) not in p3
         p4 = p3.model_copy(
             update={
                 "revision": 4,

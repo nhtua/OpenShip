@@ -208,8 +208,8 @@ describe('GlobalSettings tool availability', () => {
   })
 
   it('groups workspace read and write tools into read-only and write policy toggles', async () => {
-    const readIds = ['workspace_list_dir', 'workspace_read_file', 'workspace_glob', 'workspace_grep']
-    const writeIds = ['workspace_mkdir', 'workspace_write_file', 'workspace_edit_file', 'workspace_delete', 'workspace_move', 'workspace_register_artifact']
+    const readIds = ['workspace_read']
+    const writeIds = ['workspace_fs', 'workspace_write_file', 'workspace_edit_file', 'workspace_register_artifact']
     const makeTools = (enabledReads: boolean, enabledWrites: boolean) => [
       ...response().tools,
       ...readIds.map((id) => ({
@@ -253,15 +253,27 @@ describe('GlobalSettings tool availability', () => {
     expect(wrapper.findAll('[data-testid="workspace-read-policy-group"]')).toHaveLength(1)
     expect(wrapper.findAll('[data-testid="workspace-write-policy-group"]')).toHaveLength(1)
     for (const id of [...readIds, ...writeIds]) {
-      expect(wrapper.find(`[data-testid="tool-policy-toggle-${id}"]`).exists()).toBe(false)
+      // Grouped tools never render an individual toggle. The read group's own
+      // toggle testid (tool-policy-toggle-workspace_read) now coincides with
+      // the merged workspace_read capability id, so that one id legitimately
+      // matches the GROUP toggle and nothing else.
+      const toggles = wrapper.findAll(`[data-testid="tool-policy-toggle-${id}"]`)
+      expect(toggles).toHaveLength(id === 'workspace_read' ? 1 : 0)
+      if (toggles.length === 1) {
+        expect(toggles[0].element.closest('li')?.getAttribute('data-testid')).toBe(
+          'workspace-read-policy-group',
+        )
+      }
     }
 
     const readToggle = wrapper.get('[data-testid="tool-policy-toggle-workspace_read"]')
     const writeToggle = wrapper.get('[data-testid="tool-policy-toggle-workspace_write"]')
     expect((readToggle.element as HTMLInputElement).checked).toBe(true)
     expect((writeToggle.element as HTMLInputElement).checked).toBe(false)
-    expect(wrapper.text()).toContain('List workspace directory')
-    expect(wrapper.text()).toContain('Search workspace contents')
+    expect(wrapper.text()).toContain('Workspace read-only access')
+    expect(wrapper.text()).toContain('Workspace write access')
+    // The deployment ceiling lists the merged read capability by its label.
+    expect(wrapper.text()).toContain('Workspace read tools')
 
     await writeToggle.setValue(true)
     await flushPromises()
@@ -287,11 +299,9 @@ describe('GlobalSettings tool availability', () => {
 
   it('applies every tool in a group when one write fails', async () => {
     const writeIds = [
-      'workspace_mkdir',
+      'workspace_fs',
       'workspace_write_file',
       'workspace_edit_file',
-      'workspace_delete',
-      'workspace_move',
       'workspace_register_artifact',
     ]
     const writeTools = writeIds.map((id) => ({
@@ -319,7 +329,7 @@ describe('GlobalSettings tool availability', () => {
     // The failed write must not cut the group short: every tool gets its request,
     // and the context reload still runs so the panel reflects what the API stored.
     expect(policyRequests.set).toHaveBeenCalledTimes(writeIds.length)
-    const expectedRevisions = [30, 31, 31, 32, 33, 34]
+    const expectedRevisions = [30, 31, 31, 32]
     writeIds.forEach((id, idx) => {
       expect(policyRequests.set).toHaveBeenNthCalledWith(idx + 1, id, {
         enabled: false,

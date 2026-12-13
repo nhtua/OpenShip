@@ -293,7 +293,7 @@ class PlanningJourney:
         # capability the plan's first step names is enabled alongside python
         # here, before the run pinned its policy revision, so the read step
         # carries the same pinned-policy authority the python step does.
-        monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute,workspace_read_file")
+        monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute,workspace_read")
         # deployment sizing stays the deployment's OWN default here: the
         # attempt ceiling every ceiling test below pins is the settings row
         # unread (planning_v2_total_attempts_per_cycle = 3, ``config.py:34``),
@@ -361,9 +361,13 @@ class PlanningJourney:
                 continue
             if call.get("name") == "python_execute":
                 call["arguments"]["input_ids"] = {"observations.csv": str(self.input_ref.id)}
-            elif call.get("name") == "workspace_read_file":
+            elif call.get("name") == "workspace_read":
                 max_bytes = call.get("arguments", {}).get("max_bytes", 4096)
-                call["arguments"] = {"path": "observations.csv", "max_bytes": max_bytes}
+                call["arguments"] = {
+                    "operation": "read_file",
+                    "path": "observations.csv",
+                    "max_bytes": max_bytes,
+                }
         self.transport = StrictScriptTransport(
             self.script, record_path=tmp_path / "model-transport-calls.jsonl"
         )
@@ -753,7 +757,7 @@ class PlanningJourney:
         from src.openship.capabilities.contracts import CapabilityRef
 
         manifest = next(
-            item for item in list_capability_manifests() if item.id == "workspace_read_file"
+            item for item in list_capability_manifests() if item.id == "workspace_read"
         )
         return CapabilityRef(
             id=manifest.id,

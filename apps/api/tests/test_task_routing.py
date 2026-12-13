@@ -338,7 +338,7 @@ def test_classify_revision_v2_gates_on_capability_scope_risk_tier_and_mutating_t
 
     search_ref = _ref("brave_web_search")
     py_ref = _ref("python_execute")
-    read_ref = _ref("workspace_read_file")
+    read_ref = _ref("workspace_read")
     mut_id = "dummy_mutating_deploy"
     mut_ref = _register_mutating_dummy(mut_id, risk_tier="mutating_external")
 

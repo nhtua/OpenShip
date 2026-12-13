@@ -686,7 +686,7 @@ def test_unavailable_diagnostics_preserve_known_completion_and_bounds():
 
 def test_material_change_requests_revision_not_automatic_repair(monkeypatch, tmp_path):
     task_id = uuid.uuid4()
-    s1 = _v2_step("discover", capability_id="workspace_list_dir", output_aliases=("files.json",))
+    s1 = _v2_step("discover", capability_id="workspace_read", output_aliases=("files.json",))
     s2 = _v2_step("compute", capability_id="python_execute", dependencies=("discover",))
     s3 = _v2_step("report", capability_id=None, dependencies=("compute",))
     prev = _v2_plan(task_id=task_id, revision=1, steps=(s1, s2, s3))
@@ -721,7 +721,7 @@ def test_material_change_requests_revision_not_automatic_repair(monkeypatch, tmp
     lane = _lane(monkeypatch, tmp_path, with_upload=True, content="Compute the mean wage and write result.json under key mean")
     execution = lane["execution"].model_copy(
         update={
-            "allowed_capabilities": (_cap_ref("python_execute"), _cap_ref("workspace_list_dir")),
+            "allowed_capabilities": (_cap_ref("python_execute"), _cap_ref("workspace_read")),
             "task_context": lane["execution"].task_context.model_copy(update={"mode": "copilot"}),
         }
     )
@@ -2696,7 +2696,7 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
                                     "title": "Read the saved wages.csv",
                                     "milestone_id": "m1",
                                     "intent": "discover the wages data in the workspace",
-                                    "capability": "workspace_read_file",
+                                    "capability": "workspace_read",
                                     "input_names": ["wages.csv"],
                                     "output_aliases": ["workspace-read.json"],
                                     "reviewed_checks": [
@@ -2764,7 +2764,7 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
                                     "title": "Read the saved wages.csv",
                                     "milestone_id": "m1",
                                     "intent": "discover the wages data in the workspace",
-                                    "capability": "workspace_read_file",
+                                    "capability": "workspace_read",
                                     "input_names": ["wages.csv"],
                                     "output_aliases": ["workspace-read.json"],
                                     "reviewed_checks": [
@@ -2826,11 +2826,15 @@ def test_connected_discovery_automatically_revises_plan_and_synthesizes_answer(
         _interpret_task_response(),
         read_plan,
         {
-            "expects": {"tools_include": ["workspace_read_file"]},
+            "expects": {"tools_include": ["workspace_read"]},
             "answer": {
                 "tool_call": {
-                    "name": "workspace_read_file",
-                    "arguments": {"path": "wages.csv", "max_bytes": 4096},
+                    "name": "workspace_read",
+                    "arguments": {
+                        "operation": "read_file",
+                        "path": "wages.csv",
+                        "max_bytes": 4096,
+                    },
                 },
                 "finish_reason": "tool_calls",
             },

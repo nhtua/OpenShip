@@ -402,15 +402,10 @@ async def test_gateway_preserves_workspace_error_codes_from_local_tool(
 @pytest.mark.parametrize(
     "capability_id",
     [
-        "workspace_list_dir",
-        "workspace_read_file",
-        "workspace_glob",
-        "workspace_grep",
-        "workspace_mkdir",
+        "workspace_read",
+        "workspace_fs",
         "workspace_write_file",
         "workspace_edit_file",
-        "workspace_delete",
-        "workspace_move",
     ],
 )
 def test_validate_workspace_result_checks_ids_size_and_conversation(
@@ -460,7 +455,7 @@ def test_validate_workspace_result_checks_ids_size_and_conversation(
             validate_workspace_result(
                 db,
                 SimpleNamespace(
-                    capability_id="workspace_list_files",
+                    capability_id="python_execute",
                     conversation_id=conversation.id,
                     project_id=project.id,
                 ),

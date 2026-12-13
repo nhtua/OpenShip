@@ -154,7 +154,7 @@ function moveOperation(
     run_id: runId,
     conversation_id: 'c1',
     logical_call_id: id,
-    capability_id: 'workspace_move',
+    capability_id: 'workspace_fs',
     capability_version: '1.0.0',
     manifest_digest: 'a'.repeat(64),
     status: 'succeeded',
@@ -190,9 +190,10 @@ function artifactSummary(
 }
 
 // The delete record is the durable source for the unlink effect: the API
-// persists `WorkspaceDeleteResult` ({ path, deleted }), and a succeeded delete
-// names the path — and everything under a deleted directory — whose mappings
-// must leave the panel's artifact id -> path map.
+// persists the delete branch of the merged workspace_fs result union
+// ({ path, deleted }), and a succeeded delete names the path — and everything
+// under a deleted directory — whose mappings must leave the panel's artifact
+// id -> path map.
 function deleteOperation(
   id: string,
   runId: string,
@@ -204,7 +205,7 @@ function deleteOperation(
     run_id: runId,
     conversation_id: 'c1',
     logical_call_id: id,
-    capability_id: 'workspace_delete',
+    capability_id: 'workspace_fs',
     capability_version: '1.0.0',
     manifest_digest: 'a'.repeat(64),
     status: 'succeeded',
@@ -1588,7 +1589,7 @@ describe('ChatView', () => {
     wrapper.unmount()
   })
 
-  it('moves an artifact path onto the same row after workspace_move and its terminal refresh', async () => {
+  it('moves an artifact path onto the same row after the workspace_fs move and its terminal refresh', async () => {
     mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([panelArtifactSummary]) as never)
     mockWorkspaceApi.getTree
       .mockResolvedValueOnce({

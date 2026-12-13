@@ -1243,7 +1243,7 @@ def _observation_lane(
     tampered=False,
     skipped=False,
     foreign=False,
-    capability_id="workspace_list_dir",
+    capability_id="workspace_read",
 ):
     """Seed one v6 lane whose step published NO rows and left its payload on the operation.
 

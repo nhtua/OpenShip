@@ -137,7 +137,7 @@ def test_read_session_delta_preserves_paired_tool_exchange_and_strips_continuati
             conversation_id=conversation_id,
             principal_id=uuid.uuid4(),
             logical_call_id="model:2:call:0",
-            capability_id="workspace_list_dir",
+            capability_id="workspace_read",
             capability_version="1",
             manifest_digest="a" * 64,
             arguments_json='{"path":"."}',
@@ -165,7 +165,7 @@ def test_read_session_delta_preserves_paired_tool_exchange_and_strips_continuati
             tool_calls=(
                 ToolCall(
                     provider_call_id=call_id,
-                    name="workspace_list_dir",
+                    name="workspace_read",
                     arguments={"path": ".", "limit": 10},
                 ),
             ),
@@ -180,7 +180,7 @@ def test_read_session_delta_preserves_paired_tool_exchange_and_strips_continuati
                         "id": "fc_1",
                         "type": "function_call",
                         "call_id": call_id,
-                        "name": "workspace_list_dir",
+                        "name": "workspace_read",
                         "arguments": '{"path":".","limit":10}',
                     },
                 ),
@@ -188,7 +188,7 @@ def test_read_session_delta_preserves_paired_tool_exchange_and_strips_continuati
         )
         tool_msg = ChatMessage(
             role="tool",
-            name="workspace_list_dir",
+            name="workspace_read",
             tool_call_id=call_id,
             content=json.dumps({"operation_id": str(op.id), "status": "succeeded"}),
         )
@@ -198,7 +198,7 @@ def test_read_session_delta_preserves_paired_tool_exchange_and_strips_continuati
             tool_calls=(
                 ToolCall(
                     provider_call_id=f"run:{run.id}:model:3:call:0",
-                    name="workspace_list_dir",
+                    name="workspace_read",
                     arguments={"path": ".", "limit": 5},
                 ),
             ),

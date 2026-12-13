@@ -264,24 +264,19 @@ def test_builtin_descriptors_match_declarative_traits():
 
     assert "workspace_list_files" not in descriptors
 
-    for ro_id in (
-        "workspace_list_dir",
-        "workspace_read_file",
-        "workspace_glob",
-        "workspace_grep",
-    ):
-        ws_ro = descriptors[ro_id]
-        assert ws_ro.io_traits.produces_artifact is False
-        assert ws_ro.io_traits.max_output_aliases == 0
-        assert ws_ro.risk_tier == "read_only_local"
-        assert ws_ro.verification_mode == "execution_outcome"
+    # Review S1: the ten workspace capabilities collapsed to five; the read
+    # family is one read_only_local capability, the filesystem family one
+    # mutating_local capability.
+    ws_read = descriptors["workspace_read"]
+    assert ws_read.io_traits.produces_artifact is False
+    assert ws_read.io_traits.max_output_aliases == 0
+    assert ws_read.risk_tier == "read_only_local"
+    assert ws_read.verification_mode == "execution_outcome"
 
     for rw_id in (
-        "workspace_mkdir",
+        "workspace_fs",
         "workspace_write_file",
         "workspace_edit_file",
-        "workspace_delete",
-        "workspace_move",
     ):
         ws_rw = descriptors[rw_id]
         assert ws_rw.io_traits.produces_artifact is False
@@ -298,6 +293,88 @@ def test_builtin_descriptors_match_declarative_traits():
     assert py.verification_mode == "artifact_criteria"
 
 
+def test_workspace_capabilities_collapse_to_five():
+    """Review S1: the ten workspace capabilities are exactly five.
+
+    The four read operations fold into ``workspace_read``, the three
+    filesystem operations into ``workspace_fs``; write, edit, and register
+    keep their own capabilities. No legacy id survives as an alias.
+    """
+    ids = {
+        item.id
+        for item in list_capability_manifests()
+        if item.id.startswith("workspace_")
+    }
+    assert ids == {
+        "workspace_read",
+        "workspace_fs",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_register_artifact",
+    }
+
+
+def test_merged_read_manifest_declares_its_four_operations():
+    manifests = {item.id: item for item in list_capability_manifests()}
+    read = manifests["workspace_read"]
+    assert set(read.operations) == {"list_dir", "read_file", "glob", "grep"}
+    assert read.effect == "read_only_local"
+    definition = get_tool_definition(read)
+    assert definition.risk_tier == "read_only_local"
+    assert definition.io_traits.produces_artifact is False
+    assert definition.io_traits.max_output_aliases == 0
+
+
+def test_merged_fs_manifest_declares_its_operations_and_mutating_tier():
+    manifests = {item.id: item for item in list_capability_manifests()}
+    fs = manifests["workspace_fs"]
+    assert set(fs.operations) == {"mkdir", "move", "delete"}
+    assert fs.effect == "mutating_local"
+    definition = get_tool_definition(fs)
+    assert definition.risk_tier == "mutating_local"
+    assert definition.io_traits.produces_artifact is False
+
+
+def test_merged_manifests_keep_the_union_of_their_limits():
+    """The merge loosens no cap: every merged operation's limit keys survive.
+
+    ``max_model_result_bytes`` collides across the read family at the same
+    value; the union keeps each named key at the strictest (max) value any
+    merged operation declared, so ``_fit_under_limit`` trims as before.
+    """
+    manifests = {item.id: item for item in list_capability_manifests()}
+    read = manifests["workspace_read"]
+    assert read.limits["max_model_result_bytes"] == 16 * 1024
+    assert read.limits["max_page_size"] == 500
+    assert read.limits["default_read_bytes"] == 12 * 1024
+    assert read.limits["max_read_bytes"] == 16 * 1024
+    assert read.limits["max_results"] == 500
+    assert read.limits["max_matches"] == 200
+    fs = manifests["workspace_fs"]
+    assert fs.limits["max_model_result_bytes"] == 16 * 1024
+
+
+def test_write_and_edit_capabilities_keep_their_tiers():
+    manifests = {item.id: item for item in list_capability_manifests()}
+    for capability_id in ("workspace_write_file", "workspace_edit_file"):
+        definition = get_tool_definition(manifests[capability_id])
+        assert definition.risk_tier == "mutating_local"
+        assert definition.io_traits.produces_artifact is False
+        assert definition.io_traits.max_output_aliases == 0
+
+
+def test_register_keeps_its_output_alias_and_io_traits():
+    """Review C5 survives the merge exactly: register stays the only
+    workspace capability with a manifest output alias and artifact traits."""
+    manifests = {item.id: item for item in list_capability_manifests()}
+    register = get_tool_definition(manifests["workspace_register_artifact"])
+    assert register.manifest.outputs[0].name == "workspace-file"
+    assert register.manifest.outputs[0].mutability == "immutable"
+    assert register.io_traits.produces_artifact is True
+    assert register.io_traits.max_output_aliases == 1
+    assert register.risk_tier == "mutating_local"
+
+
 def test_only_register_declares_an_output_alias():
     """Review C5: only the register capability declares an output alias.
 
@@ -309,7 +386,7 @@ def test_only_register_declares_an_output_alias():
     """
     manifests = {item.id: item for item in list_capability_manifests()}
     register = get_tool_definition(manifests["workspace_register_artifact"])
-    read = get_tool_definition(manifests["workspace_read_file"])
+    read = get_tool_definition(manifests["workspace_read"])
     write = get_tool_definition(manifests["workspace_write_file"])
     assert register.io_traits.produces_artifact is True
     assert register.io_traits.max_output_aliases == 1

@@ -10,6 +10,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    RootModel,
     StrictBool,
     StrictInt,
     model_validator,
@@ -125,6 +126,64 @@ class WorkspaceGrepResult(WorkspaceContract):
     truncated: bool
 
 
+class WorkspaceReadArguments(WorkspaceContract):
+    """The merged read-family arguments: `operation` picks the field set.
+
+    Review S1 collapsed list_dir, read_file, glob, and grep into one
+    ``workspace_read`` capability. Every field keeps its per-operation
+    bound. The validator enforces each operation's required fields by
+    value, so the door stays as strict as the four it replaces even after
+    the provider normalizer restores defaults: ``read_file`` requires a
+    non-null ``path`` and ``glob``/``grep`` require a non-null ``pattern``.
+    ``list_dir`` defaults ``path`` to the workspace root in the dispatcher.
+    """
+
+    operation: Literal["list_dir", "read_file", "glob", "grep"]
+    # list_dir fields
+    path: str | None = Field(default=None, min_length=1, max_length=1024)
+    depth: StrictInt = Field(default=1, ge=1, le=20)
+    limit: StrictInt = Field(default=100, ge=1, le=500)
+    cursor: str | None = Field(default=None, max_length=1024)
+    # read_file fields
+    start_line: StrictInt = Field(default=1, ge=1)
+    max_lines: StrictInt = Field(default=200, ge=1, le=2000)
+    max_bytes: StrictInt = Field(default=12288, ge=1, le=16 * 1024)
+    # glob and grep fields
+    pattern: str | None = Field(default=None, min_length=1, max_length=512)
+    base_path: str = Field(default=".", min_length=1, max_length=1024)
+    max_results: StrictInt = Field(default=200, ge=1, le=500)
+    # grep-only fields
+    file_glob: str | None = Field(default=None, min_length=1, max_length=512)
+    fixed_string: StrictBool = True
+    case_sensitive: StrictBool = True
+    context_lines: StrictInt = Field(default=0, ge=0, le=5)
+    max_matches: StrictInt = Field(default=50, ge=1, le=200)
+
+    @model_validator(mode="after")
+    def _validate_operation_requirements(self) -> WorkspaceReadArguments:
+        if self.operation == "read_file" and self.path is None:
+            raise ValueError("read_file requires path")
+        if self.operation in ("glob", "grep") and self.pattern is None:
+            raise ValueError(f"{self.operation} requires pattern")
+        return self
+
+
+class WorkspaceReadResult(
+    RootModel[
+        WorkspaceListDirResult
+        | WorkspaceReadFileResult
+        | WorkspaceGlobResult
+        | WorkspaceGrepResult
+    ]
+):
+    """The merged read-family result: one of the four per-operation results.
+
+    Every member is strict with ``extra="forbid"`` and the members' field
+    sets are pairwise incompatible, so the smart union resolves each result
+    back to exactly its operation's model.
+    """
+
+
 class WorkspaceMkdirArguments(WorkspaceContract):
     path: str = Field(min_length=1, max_length=1024)
     parents: StrictBool = True
@@ -200,6 +259,49 @@ class WorkspaceMoveResult(WorkspaceContract):
     src_path: str
     dst_path: str
     moved: bool
+
+
+class WorkspaceFsArguments(WorkspaceContract):
+    """The merged filesystem-family arguments: `operation` picks the field set.
+
+    Review S1 collapsed mkdir, move, and delete into one ``workspace_fs``
+    capability. Every field keeps its per-operation bound. The validator
+    enforces each operation's required fields by value: ``mkdir`` and
+    ``delete`` require a non-null ``path``, ``move`` requires non-null
+    ``src_path`` and ``dst_path``.
+    """
+
+    operation: Literal["mkdir", "move", "delete"]
+    # mkdir and delete fields
+    path: str | None = Field(default=None, min_length=1, max_length=1024)
+    parents: StrictBool = True
+    recursive: StrictBool = False
+    # move fields
+    src_path: str | None = Field(default=None, min_length=1, max_length=1024)
+    dst_path: str | None = Field(default=None, min_length=1, max_length=1024)
+    overwrite: StrictBool = False
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _validate_operation_requirements(self) -> WorkspaceFsArguments:
+        if self.operation in ("mkdir", "delete") and self.path is None:
+            raise ValueError(f"{self.operation} requires path")
+        if self.operation == "move" and (
+            self.src_path is None or self.dst_path is None
+        ):
+            raise ValueError("move requires src_path and dst_path")
+        return self
+
+
+class WorkspaceFsResult(
+    RootModel[WorkspaceMkdirResult | WorkspaceMoveResult | WorkspaceDeleteResult]
+):
+    """The merged filesystem-family result: one of the three per-operation results.
+
+    Every member is strict with ``extra="forbid"`` and the members' field
+    sets are pairwise incompatible, so the smart union resolves each result
+    back to exactly its operation's model.
+    """
 
 
 class WorkspaceRegisterArtifactRequest(WorkspaceContract):

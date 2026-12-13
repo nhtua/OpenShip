@@ -301,7 +301,7 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
     monkeypatch.setattr(settings, "planning_v2_total_attempts_per_cycle", 8)
     enable_sandbox(monkeypatch, tmp_path)
     monkeypatch.setattr(
-        settings, "tool_enabled_ids", "workspace_read_file,python_execute"
+        settings, "tool_enabled_ids", "workspace_read,python_execute"
     )
     monkeypatch.setattr(settings, "sandbox_profile_id", "standard")
     sandbox_catalog = _catalog(_all_profiles())
@@ -430,7 +430,7 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
         )
         assert execution.graph_version == 6
         pinned_ids = {ref.id for ref in execution.allowed_capabilities}
-        assert {"workspace_read_file", "python_execute"} <= pinned_ids
+        assert {"workspace_read", "python_execute"} <= pinned_ids
         assert any(
             ref.id == uuid.UUID(bound_id[0]) for ref in execution.selected_artifacts
         ), execution.selected_artifacts
@@ -526,7 +526,7 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
         assert next_claim.kind == "claimed" and next_claim.claim is not None
 
     read_ref = next(
-        ref for ref in execution.allowed_capabilities if ref.id == "workspace_read_file"
+        ref for ref in execution.allowed_capabilities if ref.id == "workspace_read"
     )
     producer_context = ToolInvocationContext(
         authorization=AuthorizationContext(
@@ -551,6 +551,7 @@ def test_v6_worker_composes_admitted_input_through_staging_and_reload(
             logical_call_id="producer:workspace-read",
             ref=read_ref,
             arguments={
+                "operation": "read_file",
                 "path": "lane-input.txt",
                 "start_line": 1,
                 "max_lines": 20,

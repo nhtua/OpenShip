@@ -1366,7 +1366,7 @@ def test_maintained_takeover_during_artifact_read_fences_stale_binder(
         read_manifest = next(
             item
             for item in list_capability_manifests()
-            if item.id == "workspace_read_file"
+            if item.id == "workspace_read"
         )
         read_ref = CapabilityRef(
             id=read_manifest.id,
@@ -1419,7 +1419,7 @@ def test_maintained_takeover_during_artifact_read_fences_stale_binder(
             selected_artifacts=(ref(committed_artifact),),
         )
         lane.run.execution_configuration = execution.model_dump_json()
-        monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_read_file")
+        monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_read")
         monkeypatch.setattr(settings, "workspace_host_root", str(tmp_path / "workspaces"))
         workspace_root = tmp_path / "workspaces"
         workspace_root.mkdir(parents=True, exist_ok=True)
@@ -2127,7 +2127,7 @@ def test_owned_workspace_binding_rechecks_expired_lease_before_commit(
         read_manifest = next(
             item
             for item in list_capability_manifests()
-            if item.id == "workspace_read_file"
+            if item.id == "workspace_read"
         )
         read_ref = CapabilityRef(
             id=read_manifest.id,
@@ -2158,7 +2158,7 @@ def test_owned_workspace_binding_rechecks_expired_lease_before_commit(
             selected_artifacts=(ref,),
         )
         lane.run.execution_configuration = execution.model_dump_json()
-        monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_read_file")
+        monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_read")
         monkeypatch.setattr(settings, "workspace_host_root", str(tmp_path / "workspaces"))
         workspace_root = tmp_path / "workspaces"
         workspace_root.mkdir(parents=True, exist_ok=True)

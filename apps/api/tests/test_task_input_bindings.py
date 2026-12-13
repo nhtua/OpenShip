@@ -2233,7 +2233,7 @@ def test_step_naming_no_inputs_admits_its_call_side_binding(tmp_path, monkeypatc
 def test_custom_descriptor_input_extraction_and_direct_step_binding(
     tmp_path, monkeypatch
 ):
-    """Descriptor input extraction feeds direct artifact binding without workspace_read_file."""
+    """Descriptor input extraction feeds direct artifact binding without workspace_read."""
     from pydantic import BaseModel, ConfigDict
 
     from src.openship.capabilities.contracts import (

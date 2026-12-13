@@ -99,8 +99,8 @@ async def test_bound_workspace_read_is_not_a_connector_broker_dispatch(
         workspace_store = ConversationWorkspaceStore(workspace_root)
 
         # The local workspace-read reference exactly matches the pinned capability.
-        workspace_ref = _manifest_ref("workspace_read_file")
-        assert workspace_ref.id == "workspace_read_file"
+        workspace_ref = _manifest_ref("workspace_read")
+        assert workspace_ref.id == "workspace_read"
         workspace_manifest = next(
             item for item in list_capability_manifests() if item.id == workspace_ref.id
         )
@@ -136,6 +136,7 @@ async def test_bound_workspace_read_is_not_a_connector_broker_dispatch(
             logical_call_id="consumer:workspace-read-unavailable-path",
             ref=workspace_ref,
             arguments={
+                "operation": "read_file",
                 "path": "missing.txt",
                 "start_line": 1,
                 "max_lines": 50,
@@ -189,7 +190,10 @@ async def test_bound_workspace_read_is_not_a_connector_broker_dispatch(
         assert broker_constructions == []
         connector_kinds = getattr(workspace_manifest, "connector_kinds", ())
         assert not connector_kinds
-        assert workspace_manifest.schema_version == 1
+        # The merged workspace_read manifest is schema 2 (the only version that
+        # carries ``operations``), but broker dispatch additionally requires
+        # connector_kinds — a local capability never has any, so no broker.
+        assert workspace_manifest.schema_version == 2
         # Broker dispatch is guarded by schema 2/3 plus connector_kinds.
         assert not (workspace_manifest.schema_version in (2, 3) and connector_kinds)
         assert broker_constructions == []

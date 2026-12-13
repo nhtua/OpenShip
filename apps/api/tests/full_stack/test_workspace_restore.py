@@ -67,7 +67,7 @@ def test_coordinated_restore_verifies_bytes_and_does_not_reissue_search(tmp_path
         "DATABASE_URL": database_url,
         "JWT_SECRET": "phase4-restore-test-signing-key",
         "JWT_EXPIRY_HOURS": "24",
-        "TOOL_ENABLED_IDS": "brave_web_search,tavily_web_search,workspace_list_dir,workspace_read_file",
+        "TOOL_ENABLED_IDS": "brave_web_search,tavily_web_search,workspace_read",
         "BRAVE_SEARCH_API_KEY": "synthetic-brave-test-key",
         "TAVILY_API_KEY": "synthetic-tavily-test-key",
         "WORKSPACE_ROOT": str(tmp_path / "workspaces"),

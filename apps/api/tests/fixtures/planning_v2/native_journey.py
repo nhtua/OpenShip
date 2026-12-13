@@ -1112,7 +1112,7 @@ class NativeJourney:
 
     def enable_workspace(self) -> None:
         """Enable the maintained workspace abilities over the real store."""
-        self.enable_capabilities("workspace_list_dir", "workspace_read_file")
+        self.enable_capabilities("workspace_read")
 
     def seed_workspace_file(self, path: str, content: str) -> dict:
         """Seed one UTF-8 file in the current conversation's real workspace."""

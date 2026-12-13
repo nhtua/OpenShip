@@ -62,7 +62,7 @@ def _persist_workspace_read(lane, artifact, operation_id):
         conversation_id=lane.conversation.id,
         principal_id=lane.user.id,
         logical_call_id="q2-workspace-read",
-        capability_id="workspace_read_file",
+        capability_id="workspace_read",
         capability_version="1.0.0",
         manifest_digest="a" * 64,
         arguments_json=json.dumps({"path": "binding.txt", "start_line": 1}),
