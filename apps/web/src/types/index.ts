@@ -942,6 +942,14 @@ export interface ToolOperationSummary {
     coverage?: Record<string, unknown>
     artifact?: { id: string; sha256: string; size_bytes: number; media_type: string }
     status?: 'ready'
+    // The workspace file a register operated on, and the artifact it published:
+    // the durable artifact id -> path link (WorkspaceRegisterArtifactResult).
+    path?: string
+    artifact_id?: string
+    // The endpoints of a workspace move (WorkspaceMoveResult): the path an
+    // artifact row carries follows them.
+    src_path?: string
+    dst_path?: string
     // Added with the general Python execution result; absent elsewhere.
     source?: { id: string; sha256: string; size_bytes: number; media_type: string }
     outputs?: Record<string, { id: string; sha256: string; size_bytes: number; media_type: string }>
@@ -998,6 +1006,10 @@ export interface ConversationWorkspaceSummary {
     max_bytes: number
     max_count: number
   }
+  // The tree's own bytes and file count, beside the artifact door's quota
+  // ledger: the numbers a workspace write is checked against (review E7).
+  fs_bytes: number
+  fs_files: number
 }
 
 export interface ConversationWorkspacePage {
@@ -1029,6 +1041,8 @@ export interface WorkspaceTreePage {
   entries: WorkspaceTreeEntry[]
   truncated: boolean
   next_cursor: string | null
+  // Entries the store's reserved-name and symlink filters skipped (review E7).
+  hidden_entries: number
 }
 
 export interface WorkspaceFileSlice {

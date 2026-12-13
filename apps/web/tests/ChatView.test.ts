@@ -87,6 +87,102 @@ function findByText(
   return wrapper.findAll('button').find((b) => b.text().includes(text))
 }
 
+const panelArtifactSummary = {
+  id: 'artifact-run-1',
+  sha256: 'e'.repeat(64),
+  size_bytes: 64,
+  media_type: 'text/markdown',
+  conversation_id: 'c1',
+  project_id: 'project-1',
+  name: 'report.md',
+  source: 'workspace_register',
+  status: 'ready' as const,
+  created_at: '2026-10-20T12:00:00Z',
+  mutability: 'immutable' as const,
+}
+
+// The operation record is the durable source: the API persists the tool's
+// result (`WorkspaceRegisterArtifactResult` / `WorkspaceMoveResult`), and the
+// operation read projects it back to this view.
+function registerOperation(
+  id: string,
+  runId: string,
+  createdAt: string,
+  path: string,
+  artifactId: string,
+): ToolOperationSummary {
+  return {
+    id,
+    run_id: runId,
+    conversation_id: 'c1',
+    logical_call_id: id,
+    capability_id: 'workspace_register_artifact',
+    capability_version: '1.0.0',
+    manifest_digest: 'a'.repeat(64),
+    status: 'succeeded',
+    error_code: null,
+    error: null,
+    result: {
+      path,
+      artifact_id: artifactId,
+      name: 'report.md',
+      media_type: 'text/markdown',
+      size_bytes: 64,
+      sha256: 'e'.repeat(64),
+      kind: 'analysis_output',
+      source: 'workspace_register',
+      status: 'ready',
+    },
+    artifacts: [panelArtifactSummary],
+    attempts: [],
+    created_at: createdAt,
+    updated_at: createdAt,
+    finished_at: createdAt,
+  }
+}
+
+function moveOperation(
+  id: string,
+  runId: string,
+  createdAt: string,
+  srcPath: string,
+  dstPath: string,
+): ToolOperationSummary {
+  return {
+    id,
+    run_id: runId,
+    conversation_id: 'c1',
+    logical_call_id: id,
+    capability_id: 'workspace_move',
+    capability_version: '1.0.0',
+    manifest_digest: 'a'.repeat(64),
+    status: 'succeeded',
+    error_code: null,
+    error: null,
+    result: { src_path: srcPath, dst_path: dstPath, moved: true },
+    artifacts: [],
+    attempts: [],
+    created_at: createdAt,
+    updated_at: createdAt,
+    finished_at: createdAt,
+  }
+}
+
+function panelWorkspaceResponse(items: ToolOperationSummary['artifacts']) {
+  return {
+    data: {
+      workspace: {
+        id: 'workspace-c1', conversation_id: 'c1', project_id: 'project-1',
+        schema_version: 1,
+        storage_id: 'storage-1', status: 'available', created_at: '',
+        fs_bytes: 64, fs_files: items.length,
+        quota: { committed_bytes: 64, committed_count: items.length, reserved_bytes: 0, reserved_count: 0, max_bytes: 1000, max_count: 10 },
+      },
+      files: { items, next_cursor: null },
+    },
+  }
+}
+
 function searchOperation(id: string, runId: string, createdAt: string): ToolOperationSummary {
   return {
     id,
@@ -1373,6 +1469,187 @@ describe('ChatView', () => {
 
     await vi.waitFor(() => expect(mockWorkspaceApi.getTree).toHaveBeenCalledTimes(treeCalls + 1), { timeout: wait })
     await vi.waitFor(() => expect(mockWorkspaceApi.get).toHaveBeenCalledTimes(pageCalls + 1), { timeout: wait })
+    wrapper.unmount()
+  })
+
+  it('links a run-registered artifact to its workspace path from the durable operation result', async () => {
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([panelArtifactSummary]) as never)
+    mockWorkspaceApi.getTree.mockResolvedValue({
+      data: {
+        path: '.',
+        entries: [
+          { path: 'out/report.md', name: 'report.md', type: 'file', size: 64 },
+          { path: 'notes/report.md', name: 'report.md', type: 'file', size: 12 },
+        ],
+        truncated: false,
+        next_cursor: null,
+        hidden_entries: 0,
+      },
+    } as never)
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+
+    // A run registers the file. The event it publishes names the artifact and
+    // carries NO workspace path, and the artifact list carries no path either:
+    // the only durable place the panel can read the path is the operation result.
+    const register = registerOperation('op-register-w14', 'run-1', '2026-10-20T12:00:00Z', 'out/report.md', 'artifact-run-1')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[register.id, register]]))
+    useChatStore().processDurableEvent({
+      id: 'evt-artifact-created-w14',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 1,
+      type: 'artifact.created',
+      payload: {
+        schema_version: 1,
+        artifact_id: 'artifact-run-1',
+        sha256: 'e'.repeat(64),
+        size_bytes: 64,
+        media_type: 'text/markdown',
+        name: 'report.md',
+        source: 'workspace_register',
+        status: 'ready',
+      },
+      created_at: '',
+    } as never)
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w14a',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 2,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('out/report.md'), { timeout: wait })
+
+    // Badge correlation is the exact path, never the basename: the sibling file
+    // named report.md at an unregistered path stays unbadged.
+    expect(document.body.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-entry-path="notes/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('moves an artifact path onto the same row after workspace_move and its terminal refresh', async () => {
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([panelArtifactSummary]) as never)
+    mockWorkspaceApi.getTree
+      .mockResolvedValueOnce({
+        data: {
+          path: '.',
+          entries: [{ path: 'out/report.md', name: 'report.md', type: 'file', size: 64 }],
+          truncated: false,
+          next_cursor: null,
+          hidden_entries: 0,
+        },
+      } as never)
+      .mockResolvedValue({
+        data: {
+          path: '.',
+          entries: [{ path: 'final/report.md', name: 'report.md', type: 'file', size: 64 }],
+          truncated: false,
+          next_cursor: null,
+          hidden_entries: 0,
+        },
+      } as never)
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+
+    const register = registerOperation('op-register-w14b', 'run-1', '2026-10-20T12:00:00Z', 'out/report.md', 'artifact-run-1')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[register.id, register]]))
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w14b',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 1,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('out/report.md'), { timeout: wait })
+
+    // The run moves the file and reaches its terminal event: the panel reloads
+    // tree and artifacts, and the SAME artifact row carries the new path alone.
+    const move = moveOperation('op-move-w14b', 'run-1', '2026-10-20T12:00:05Z', 'out/report.md', 'final/report.md')
+    useChatStore().toolOperationsByConversation.set(
+      'c1',
+      new Map([[register.id, register], [move.id, move]]),
+    )
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w14c',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 2,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('final/report.md'), { timeout: wait })
+
+    const rows = document.body.querySelectorAll('[data-artifact-id="artifact-run-1"]')
+    expect(rows).toHaveLength(1)
+    const panel = document.body.querySelector('[data-testid="conversation-files-panel"]')
+    expect(panel?.textContent).not.toContain('out/report.md')
+    expect(document.body.querySelector('[data-entry-path="final/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-entry-path="out/report.md"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('replays workspace operations in the order they ran, not the order they arrived', async () => {
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([panelArtifactSummary]) as never)
+    mockWorkspaceApi.getTree.mockResolvedValue({
+      data: {
+        path: '.',
+        entries: [{ path: 'ship/report.md', name: 'report.md', type: 'file', size: 64 }],
+        truncated: false,
+        next_cursor: null,
+        hidden_entries: 0,
+      },
+    } as never)
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+
+    // The move lands in the store first while it happened second: the map
+    // replays the register at 12:00:00, then the 12:00:05 move of its directory.
+    const register = registerOperation('op-register-w14d', 'run-1', '2026-10-20T12:00:00Z', 'out/report.md', 'artifact-run-1')
+    const move = moveOperation('op-move-w14d', 'run-1', '2026-10-20T12:00:05Z', 'out', 'ship')
+    useChatStore().toolOperationsByConversation.set(
+      'c1',
+      new Map([[move.id, move], [register.id, register]]),
+    )
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w14d',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 1,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('ship/report.md'), { timeout: wait })
+    expect(document.body.querySelector('[data-entry-path="ship/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
     wrapper.unmount()
   })
 })

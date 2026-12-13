@@ -131,21 +131,71 @@ const syncedWorkspacePaths = computed(() => {
   const conversationId = chat.currentConversation?.id
   return conversationId ? [...(artifacts.syncedPathsByConversation.get(conversationId) ?? [])] : []
 })
-const artifactPathsByConversation = ref<Map<string, Record<string, string>>>(new Map())
 
-// Record the workspace path under the artifact's id: the id is the identity the
-// panel rows key on, so a workspace rename updates the attribute on the same row
-// instead of producing a second row for one file.
-function recordArtifactPath(conversationId: string, artifactId: string, workspacePath: string): void {
-  if (!conversationId || !artifactId || !workspacePath) return
-  const known = artifactPathsByConversation.value.get(conversationId) ?? {}
-  if (known[artifactId] === workspacePath) return
-  artifactPathsByConversation.value.set(conversationId, { ...known, [artifactId]: workspacePath })
+// A workspace move relocates the bytes an artifact row points at: every path at
+// or under the source moves with it, so one artifact keeps one row and one path.
+function applyWorkspaceMove(paths: Record<string, string>, srcPath: string, dstPath: string): void {
+  for (const artifactId of Object.keys(paths)) {
+    const known = paths[artifactId]
+    if (known === srcPath) paths[artifactId] = dstPath
+    else if (known.startsWith(`${srcPath}/`)) paths[artifactId] = `${dstPath}/${known.slice(srcPath.length + 1)}`
+  }
 }
 
+// Registering a file from the explorer is a request this view made with the path
+// in it: the artifact id the response names is paired with that exact path.
+const manualArtifactPaths = ref<Map<string, Record<string, string>>>(new Map())
+
+function recordRegisteredPath(conversationId: string, artifactId: string, workspacePath: string): void {
+  if (!conversationId || !artifactId || !workspacePath) return
+  const known = manualArtifactPaths.value.get(conversationId) ?? {}
+  if (known[artifactId] === workspacePath) return
+  manualArtifactPaths.value.set(conversationId, { ...known, [artifactId]: workspacePath })
+}
+
+// The panel's artifact id -> path map, rebuilt on every read from durable state:
+// the operation records the API persists (a register's result names its artifact
+// and its path; a move names both endpoints) and the artifacts list. A derived
+// map cannot go stale — the terminal run event, the manual refresh, and a move
+// all reload that state, and the map follows it.
 const conversationArtifactPaths = computed(() => {
   const conversationId = chat.currentConversation?.id
-  return conversationId ? artifactPathsByConversation.value.get(conversationId) ?? {} : {}
+  if (!conversationId) return {}
+  const paths: Record<string, string> = { ...(manualArtifactPaths.value.get(conversationId) ?? {}) }
+  const ordered = conversationOperations.value
+    .filter((operation) => operation.status === 'succeeded' && operation.capability_id.startsWith('workspace_'))
+    .sort((left, right) => {
+      // The map replays operations in the order they ran: a register's path is
+      // what the later moves of the same run leave behind.
+      const leftTime = Number.isFinite(Date.parse(left.created_at ?? ''))
+        ? Date.parse(left.created_at ?? '')
+        : 0
+      const rightTime = Number.isFinite(Date.parse(right.created_at ?? ''))
+        ? Date.parse(right.created_at ?? '')
+        : 0
+      if (leftTime !== rightTime) return leftTime - rightTime
+      return left.id < right.id ? -1 : 1
+    })
+  for (const operation of ordered) {
+    const result = operation.result
+    if (!result) continue
+    if (operation.capability_id === 'workspace_register_artifact') {
+      if (typeof result.artifact_id === 'string' && typeof result.path === 'string') {
+        paths[result.artifact_id] = result.path
+      }
+    } else if (operation.capability_id === 'workspace_move') {
+      if (typeof result.src_path === 'string' && typeof result.dst_path === 'string') {
+        applyWorkspaceMove(paths, result.src_path, result.dst_path)
+      }
+    }
+  }
+  // Rows follow the artifacts list: a deleted artifact's path leaves the map with
+  // it, so its badge never outlives the row.
+  const listed = new Set(conversationFiles.value.filter((file) => file.status === 'ready').map((file) => file.id))
+  for (const artifactId of Object.keys(paths)) {
+    if (!listed.has(artifactId)) delete paths[artifactId]
+  }
+  return paths
 })
 const conversationFileCount = computed(() =>
   conversationWorkspace.value?.quota.committed_count ?? conversationFiles.value.length,
@@ -260,14 +310,10 @@ const unsubscribeChatActions = chat.$onAction(({ name, args, after }) => {
       chat.currentConversation?.id === event.conversation_id &&
       (artifacts.treeEntriesByConversation.has(event.conversation_id) || conversationFilesOpen.value)
     if (event.type === 'workspace.file_synced') {
-      const payload = event.payload as { artifact_id?: unknown; workspace_path?: unknown } | undefined
+      const payload = event.payload as { workspace_path?: unknown } | undefined
       const workspacePath = typeof payload?.workspace_path === 'string' ? payload.workspace_path : null
-      const artifactId = typeof payload?.artifact_id === 'string' ? payload.artifact_id : null
       if (workspacePath) {
         artifacts.recordSyncedPath(event.conversation_id, workspacePath)
-      }
-      if (workspacePath && artifactId) {
-        recordArtifactPath(event.conversation_id, artifactId, workspacePath)
       }
       if (panelVisible) {
         refreshActiveWorkspaceTree(event.conversation_id)
@@ -642,7 +688,7 @@ function handleDownloadTreeFile(conversationId: string, path: string, name: stri
 function registerTreeFile(conversationId: string, path: string) {
   if (chat.currentConversationReadOnly) return
   void artifacts.registerWorkspaceFile(conversationId, path).then((artifact) => {
-    if (artifact) recordArtifactPath(conversationId, artifact.id, path)
+    if (artifact) recordRegisteredPath(conversationId, artifact.id, path)
   })
 }
 

@@ -5,6 +5,7 @@ import { useArtifactsStore } from '@/stores/artifacts'
 import { useChatStore } from '@/stores/chat'
 import type {
   ConversationWorkspacePage,
+  ConversationWorkspaceSummary,
   WorkspaceFileRead,
   WorkspaceFileSlice,
   WorkspaceTreePage,
@@ -32,7 +33,7 @@ function page(
   conversationId: string,
   ids: string[],
   nextCursor: string | null = null,
-  fsUsage: { fs_bytes?: number; fs_files?: number } = {},
+  fsUsage: Pick<ConversationWorkspaceSummary, 'fs_bytes' | 'fs_files'> = { fs_bytes: 0, fs_files: 0 },
 ): ConversationWorkspacePage {
   return {
     workspace: {
@@ -43,8 +44,6 @@ function page(
       storage_id: 'storage-1',
       status: 'available',
       created_at: '2026-10-20T12:00:00Z',
-      fs_bytes: 0,
-      fs_files: 0,
       ...fsUsage,
       quota: { committed_bytes: 10, committed_count: ids.length, reserved_bytes: 0, reserved_count: 0, max_bytes: 100, max_count: 10 },
     },
@@ -365,6 +364,25 @@ describe('conversation file store', () => {
     expect(store.workspaceByConversation.get('c1')?.quota.committed_count).toBe(2)
     expect(store.registeringPath).toBeNull()
     expect(store.treeError).toBeNull()
+  })
+
+  it('carries the filesystem counters and the hidden-entry count on the shared workspace types', () => {
+    // The API reports fs_bytes/fs_files on the summary and hidden_entries on the
+    // list-dir result (review E7), so the shared types declare them: a component
+    // reads them off `ConversationWorkspaceSummary`/`WorkspaceTreePage` directly
+    // instead of a locally widened copy that silently drops them.
+    const usage: Pick<ConversationWorkspaceSummary, 'fs_bytes' | 'fs_files'> = { fs_bytes: 4096, fs_files: 3 }
+    const listDir: WorkspaceTreePage = {
+      path: '.',
+      entries: [{ path: 'notes.txt', name: 'notes.txt', type: 'file', size: 32 }],
+      truncated: false,
+      next_cursor: null,
+      hidden_entries: 3,
+    }
+
+    expect(usage.fs_bytes).toBe(4096)
+    expect(usage.fs_files).toBe(3)
+    expect(listDir.hidden_entries).toBe(3)
   })
 
   it('records synced workspace paths from tree loads and workspace.file_synced path updates', async () => {

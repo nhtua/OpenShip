@@ -269,6 +269,55 @@ describe('ConversationFiles', () => {
     expect(wrapper.text()).toContain('512 B of 1 KB used')
   })
 
+  it('marks the registered badge on the exact mapped path, never on a matching basename', async () => {
+    const wrapper = mount(ConversationFiles, {
+      props: props({
+        files: [artifact('artifact-summary', 'summary.md'), artifact('artifact-notes', 'notes.txt')],
+        artifactPaths: { 'artifact-summary': 'reports/summary.md' },
+        treePath: '.',
+        treeEntries: [
+          { path: 'reports/summary.md', name: 'summary.md', type: 'file' as const, size: 240 },
+          { path: 'scratch/notes.txt', name: 'notes.txt', type: 'file' as const, size: 64 },
+          { path: 'summary.md', name: 'summary.md', type: 'file' as const, size: 30 },
+        ],
+      }),
+    })
+
+    await wrapper.get('[data-testid="tab-workspace-files"]').trigger('click')
+
+    expect(
+      wrapper.get('[data-entry-path="reports/summary.md"]').find('[data-testid="workspace-entry-artifact-badge"]').exists(),
+    ).toBe(true)
+    // The basename of an unrelated artifact (artifact-notes → notes.txt): the
+    // workspace file at scratch/notes.txt is not that artifact, so no badge.
+    expect(
+      wrapper.get('[data-entry-path="scratch/notes.txt"]').find('[data-testid="workspace-entry-artifact-badge"]').exists(),
+    ).toBe(false)
+    // Same basename as the registered artifact, different path: no badge either.
+    expect(
+      wrapper.get('[data-entry-path="summary.md"]').find('[data-testid="workspace-entry-artifact-badge"]').exists(),
+    ).toBe(false)
+  })
+
+  it('keeps one artifact row when a move replaces its workspace path', async () => {
+    const wrapper = mount(ConversationFiles, {
+      props: props({
+        files: [artifact('artifact-1', 'report.md')],
+        artifactPaths: { 'artifact-1': 'out/report.md' },
+      }),
+    })
+
+    expect(wrapper.findAll('[data-testid="conversation-file"]')).toHaveLength(1)
+
+    await wrapper.setProps({ artifactPaths: { 'artifact-1': 'final/report.md' } })
+
+    const rows = wrapper.findAll('[data-testid="conversation-file"]')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].attributes('data-artifact-id')).toBe('artifact-1')
+    expect(rows[0].text()).toContain('final/report.md')
+    expect(rows[0].text()).not.toContain('out/report.md')
+  })
+
   it('switches All, Workspace, and Artifacts filter pills and renders badges and register controls', async () => {
     const syncedFile = { path: 'uploads/input.csv', name: 'input.csv', type: 'file' as const, size: 120 }
     const registeredFile = { path: 'reports/summary.md', name: 'summary.md', type: 'file' as const, size: 240 }
@@ -277,6 +326,7 @@ describe('ConversationFiles', () => {
     const wrapper = mount(ConversationFiles, {
       props: props({
         files: [artifact('artifact-summary', 'summary.md')],
+        artifactPaths: { 'artifact-summary': 'reports/summary.md' },
         treePath: '.',
         treeEntries: [syncedFile, registeredFile, plainFile],
         syncedPaths: ['uploads/input.csv'],

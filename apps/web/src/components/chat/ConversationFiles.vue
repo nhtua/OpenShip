@@ -8,15 +8,9 @@ import type {
   WorkspaceTreeEntry,
 } from '@/types'
 
-/** The workspace summary plus the filesystem counters it reports (review E7). */
-type WorkspaceSummaryWithUsage = ConversationWorkspaceSummary & {
-  fs_bytes?: number
-  fs_files?: number
-}
-
 const props = withDefaults(defineProps<{
   conversationId: string
-  workspace: WorkspaceSummaryWithUsage | null
+  workspace: ConversationWorkspaceSummary | null
   files: ArtifactSummary[]
   loading: boolean
   loadingMore: boolean
@@ -89,20 +83,17 @@ const showArtifactsSection = computed(() => activeTab.value === 'all' || activeT
 const showWorkspaceSection = computed(() => activeTab.value === 'all' || activeTab.value === 'workspace')
 
 const syncedPathSet = computed(() => new Set(props.syncedPaths))
-const readyArtifactNames = computed(() => {
-  const names = new Set<string>()
-  for (const file of props.files) {
-    if (file.status === 'ready') names.add(file.name)
-  }
-  return names
-})
+// The artifact ids the conversation has are the panel's rows; the badge marks a
+// tree row whose EXACT path is the workspace path of one of them. A basename
+// match is not a link: two same-named files are two different files.
+const registeredPaths = computed(() => new Set(Object.values(props.artifactPaths)))
 
 function isSyncedUpload(entry: WorkspaceTreeEntry): boolean {
   return entry.type === 'file' && (entry.path.startsWith('uploads/') || syncedPathSet.value.has(entry.path))
 }
 
 function isRegisteredArtifact(entry: WorkspaceTreeEntry): boolean {
-  return entry.type === 'file' && (readyArtifactNames.value.has(entry.name) || readyArtifactNames.value.has(entry.path))
+  return entry.type === 'file' && registeredPaths.value.has(entry.path)
 }
 
 const treeBreadcrumbs = computed(() => {
