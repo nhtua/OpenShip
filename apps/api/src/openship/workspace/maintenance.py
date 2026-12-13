@@ -35,7 +35,14 @@ from src.openship.sandboxes.source_versions import SourceVersion
 
 from .factory import configured_workspace_identity
 from .models import ConversationWorkspace
-from .posix import _TMP_PREFIX, PosixStorageError, open_dir_rel
+from .posix import (
+    _DIRECTORY_FLAGS,
+    _NOFOLLOW,
+    _TMP_PREFIX,
+    PosixStorageError,
+    is_reserved_name,
+    open_dir_rel,
+)
 from .service import WorkspaceServiceError, ensure_workspace
 from .store import ConversationWorkspaceStore, WorkspaceStoreError
 
@@ -174,14 +181,71 @@ def _canonical_artifact_key(project_id: uuid.UUID, conversation_id: uuid.UUID, a
     )
 
 
-def prune_stale_tmp(
-    store: ConversationWorkspaceStore, *, max_age_seconds: int
-) -> int:
+#: How far below a conversation directory the temp sweep walks. The conversation
+#: directory is depth 1: `uploads/` is 2, and the release door's staged name is
+#: inside it. The cap is what keeps one sweep of a deep tree a bounded walk.
+_PRUNE_MAX_DEPTH = 4
+
+
+def _prune_tmp_in_dir(dir_fd: int, cutoff: float, depth: int) -> int:
+    """Sweep aged `.openship-tmp-*` files in `dir_fd`, recursing to the depth cap.
+
+    Descriptor-relative throughout, and it creates nothing: subdirectories are
+    opened with `O_NOFOLLOW` on their own name, so a symlinked directory is never
+    entered, and a missing subtree simply is not there. Only an aged single-named
+    regular file on the temp pattern is unlinked; the store's other reserved name
+    (`.workspace-lock`) is never a sweep target, symlinks are never removed, and
+    directories are walked and never removed. The cap bounds the recursion so one
+    sweep of a hostile deep tree stays a bounded walk.
+    """
+    with os.scandir(dir_fd) as entries:
+        rows = []
+        for entry in entries:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            rows.append((entry.name, st))
+
+    swept = 0
+    for name, st in rows:
+        if not is_reserved_name(name) or not name.startswith(_TMP_PREFIX):
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            continue
+        if st.st_mtime > cutoff:
+            continue
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        swept += 1
+
+    if depth >= _PRUNE_MAX_DEPTH:
+        return swept
+    for name, st in rows:
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        try:
+            sub_fd = os.open(name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=dir_fd)
+        except OSError:
+            continue
+        try:
+            swept += _prune_tmp_in_dir(sub_fd, cutoff, depth + 1)
+        finally:
+            os.close(sub_fd)
+    return swept
+
+
+def prune_stale_tmp(store: ConversationWorkspaceStore, *, max_age_seconds: int) -> int:
     """Delete abandoned `.openship-tmp-*` entries under every conversation dir.
 
-    An interrupted atomic write leaves its temp file behind. Only entries older
-    than `max_age_seconds` are removed so an in-flight write is never disturbed,
-    and each conversation is pruned under its own write lock.
+    An interrupted atomic write leaves its temp file behind, and the verified
+    release door stages the synced copy inside `uploads/` before it unlinks, so
+    the sweep walks each conversation's nested directories, not only its top
+    level. Only entries older than `max_age_seconds` are removed so an in-flight
+    write is never disturbed, and each conversation is pruned under its own write
+    lock. The return value is the number of swept entries.
     """
     if max_age_seconds < 0:
         raise ValueError("max_age_seconds must be >= 0")
@@ -220,23 +284,7 @@ def prune_stale_tmp(
                             continue
                         raise
                     try:
-                        with os.scandir(conv_fd) as entries:
-                            for entry in entries:
-                                if not entry.name.startswith(_TMP_PREFIX):
-                                    continue
-                                try:
-                                    st = entry.stat(follow_symlinks=False)
-                                except FileNotFoundError:
-                                    continue
-                                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                                    continue
-                                if st.st_mtime > cutoff:
-                                    continue
-                                try:
-                                    os.unlink(entry.name, dir_fd=conv_fd)
-                                except FileNotFoundError:
-                                    continue
-                                pruned += 1
+                        pruned += _prune_tmp_in_dir(conv_fd, cutoff, 1)
                     finally:
                         os.close(conv_fd)
                 finally:

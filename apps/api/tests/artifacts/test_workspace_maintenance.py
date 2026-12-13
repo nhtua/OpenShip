@@ -959,3 +959,152 @@ def test_prune_stale_tmp_removes_only_stale_entries(tmp_path):
     assert not stale.exists()
     assert fresh.exists()
     assert (conv_dir / "real.txt").read_bytes() == b"keep\n"
+
+
+# --- Review wave J: the sweep must REACH a staged name nested under the conversation ---
+#
+# The move-verify-unlink release door stages the synced copy inside `uploads/`,
+# and its no-clobber undo can leave that staged name in place when the leaf is
+# occupied. A sweep of the conversation directory's top level alone therefore
+# leaves the copy behind until the whole conversation is purged. The sweep walks
+# nested directories descriptor-relative — never following symlinks, never
+# materializing a directory, bounded by `_PRUNE_MAX_DEPTH` (the conversation
+# directory is depth 1) — and keeps the age bound and the reserved-name rules:
+# only an aged `.openship-tmp-*` regular file with one name is removed.
+
+
+def _make_staged(dir_path, suffix: str, *, age_seconds: int):
+    """Write a `.openship-tmp-*` entry under `dir_path` at `age_seconds` old."""
+    path = dir_path / f"{_TMP_PREFIX}{os.getpid()}-{suffix}"
+    path.write_bytes(b"abandoned staging name")
+    stamp = time.time() - age_seconds
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def test_prune_stale_tmp_sweeps_a_staged_name_nested_in_uploads(tmp_path):
+    """The release door stages inside `uploads/`: the sweep reaps it there."""
+    from src.openship.workspace.maintenance import prune_stale_tmp
+
+    root = tmp_path / "workspaces"
+    root.mkdir(mode=0o700)
+    store = ConversationWorkspaceStore(root)
+    conversation_id = uuid.uuid4()
+    store.write_file(conversation_id, "uploads/report.csv", "the synced copy\n")
+    uploads = store.conversation_dir(conversation_id) / "uploads"
+    staged = _make_staged(uploads, "staged", age_seconds=7200)
+
+    assert prune_stale_tmp(store, max_age_seconds=3600) == 1
+
+    assert not staged.exists()
+    assert (uploads / "report.csv").read_bytes() == b"the synced copy\n"
+
+
+def test_prune_stale_tmp_sweeps_nested_staged_names_to_its_depth_cap(tmp_path):
+    """Recursion is bounded: the cap level is swept, one level past it is not."""
+    from src.openship.workspace.maintenance import _PRUNE_MAX_DEPTH, prune_stale_tmp
+
+    root = tmp_path / "workspaces"
+    root.mkdir(mode=0o700)
+    store = ConversationWorkspaceStore(root)
+    conversation_id = uuid.uuid4()
+    conv_dir = store.conversation_dir(conversation_id)
+    uploads = conv_dir / "uploads"
+    at_cap = uploads.joinpath(*["a"] * (_PRUNE_MAX_DEPTH - 2))
+    at_cap.mkdir(parents=True, mode=0o700)
+    past_cap = at_cap / "c"
+    past_cap.mkdir(mode=0o700)
+
+    swept = _make_staged(at_cap, "deep", age_seconds=7200)
+    kept = _make_staged(past_cap, "deeper", age_seconds=7200)
+
+    assert prune_stale_tmp(store, max_age_seconds=3600) == 1
+
+    assert not swept.exists()
+    assert kept.read_bytes() == b"abandoned staging name"
+    # Walking the tree creates nothing: the sweep never materializes a directory.
+    assert sorted(
+        entry.name for entry in os.scandir(conv_dir) if entry.is_dir(follow_symlinks=False)
+    ) == ["uploads"]
+
+
+def test_prune_stale_tmp_keeps_a_nested_staged_name_inside_the_age_bound(tmp_path):
+    """An in-flight nested staging name and its siblings are left untouched."""
+    from src.openship.workspace.maintenance import prune_stale_tmp
+
+    root = tmp_path / "workspaces"
+    root.mkdir(mode=0o700)
+    store = ConversationWorkspaceStore(root)
+    conversation_id = uuid.uuid4()
+    store.write_file(conversation_id, "uploads/report.csv", "the synced copy\n")
+    uploads = store.conversation_dir(conversation_id) / "uploads"
+    fresh = _make_staged(uploads, "fresh", age_seconds=0)
+    nested = uploads / "notes"
+    nested.mkdir(mode=0o700)
+    store.write_file(conversation_id, "uploads/notes/keep.txt", "nested sibling\n")
+    fresh_nested = _make_staged(nested, "fresh", age_seconds=0)
+
+    assert prune_stale_tmp(store, max_age_seconds=3600) == 0
+
+    assert fresh.read_bytes() == b"abandoned staging name"
+    assert fresh_nested.read_bytes() == b"abandoned staging name"
+    assert (uploads / "report.csv").read_bytes() == b"the synced copy\n"
+    assert (nested / "keep.txt").read_bytes() == b"nested sibling\n"
+
+
+def test_prune_stale_tmp_keeps_nested_reserved_names_and_symlinks(tmp_path):
+    """Only an aged staged regular file is swept: locks, links and dirs survive."""
+    from src.openship.workspace.maintenance import prune_stale_tmp
+
+    root = tmp_path / "workspaces"
+    root.mkdir(mode=0o700)
+    store = ConversationWorkspaceStore(root)
+    conversation_id = uuid.uuid4()
+    store.write_file(conversation_id, "uploads/report.csv", "the synced copy\n")
+    uploads = store.conversation_dir(conversation_id) / "uploads"
+    old = time.time() - 7200
+
+    staged = _make_staged(uploads, "staged", age_seconds=7200)
+    lock = uploads / ".workspace-lock"
+    lock.write_bytes(b"not the store lock\n")
+    os.utime(lock, (old, old))
+    link = uploads / f"{_TMP_PREFIX}link"
+    link.symlink_to("report.csv")
+    os.utime(link, (old, old), follow_symlinks=False)
+    nested_dir = uploads / f"{_TMP_PREFIX}dir"
+    nested_dir.mkdir()
+    os.utime(nested_dir, (old, old))
+
+    assert prune_stale_tmp(store, max_age_seconds=3600) == 1
+
+    assert not staged.exists()
+    assert lock.read_bytes() == b"not the store lock\n"
+    assert link.is_symlink()
+    assert (uploads / "report.csv").is_symlink() is False
+    assert nested_dir.is_dir()
+    assert (uploads / "report.csv").read_bytes() == b"the synced copy\n"
+
+
+def test_prune_stale_tmp_materializes_nothing_when_there_is_no_uploads_dir(tmp_path):
+    """A conversation with no nested dirs sweeps zero and gains no entries."""
+    from src.openship.workspace.maintenance import prune_stale_tmp
+
+    root = tmp_path / "workspaces"
+    root.mkdir(mode=0o700)
+    store = ConversationWorkspaceStore(root)
+    conversation_id = uuid.uuid4()
+    store.write_file(conversation_id, "real.txt", "keep\n")
+    conv_dir = store.conversation_dir(conversation_id)
+    before = sorted(entry.name for entry in os.scandir(conv_dir))
+
+    assert prune_stale_tmp(store, max_age_seconds=0) == 0
+
+    assert not (conv_dir / "uploads").exists()
+    assert sorted(entry.name for entry in os.scandir(conv_dir)) == before
+    assert (conv_dir / "real.txt").read_bytes() == b"keep\n"
+
+    # No conversation at all: the sweep opens nothing and creates nothing.
+    empty_root = tmp_path / "empty-workspaces"
+    empty_root.mkdir(mode=0o700)
+    assert prune_stale_tmp(ConversationWorkspaceStore(empty_root), max_age_seconds=0) == 0
+    assert os.listdir(empty_root) == []

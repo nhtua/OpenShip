@@ -18,6 +18,7 @@ import json
 import os
 import posixpath
 import stat
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1255,7 +1256,7 @@ def test_remove_synced_copy_touches_only_the_artifacts_conversation(tmp_path):
 # NAME onto a reserved `.openship-tmp-*` staging name in the same directory,
 # opens the staged name, and unlinks only when the inode behind it is the inode
 # whose bytes it hashed. A staged inode that is not provably the artifact's
-# copy is renamed back to its own name.
+# copy is restored to its own name.
 #
 # Finding 2. When the primary leaf holds foreign bytes the consumer lands the
 # artifact's copy on `uploads/<stem>-<artifact.id.hex[:8]>[ext]`, so the door
@@ -1354,7 +1355,14 @@ def test_remove_synced_copy_reports_no_removal_when_the_leaf_vanishes_before_the
 
 
 def test_remove_synced_copy_restores_the_leaf_when_the_staged_unlink_fails(tmp_path, monkeypatch):
-    """A failed delete is undone: the hashed inode is renamed back to its own name."""
+    """A failed delete is undone: the hashed inode lands back on its own name.
+
+    The undo is a no-clobber move (`os.link` onto the free name, then unlink of
+    the staged name), so the restore's own unlink is a second unlink of the same
+    staged name. The injected failure is therefore one-shot: the door's delete
+    fails, the undo's unlink succeeds. `leaf` is free here, so the undo leaves
+    nothing behind.
+    """
     root, artifact_store, workspace_store = _unified_storage(tmp_path)
     content = b"the artifact's own bytes\n"
     with TestSessionLocal() as db:
@@ -1365,19 +1373,23 @@ def test_remove_synced_copy_restores_the_leaf_when_the_staged_unlink_fails(tmp_p
         workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
         uploads = _uploads_dir(root, conversation_id)
         real_unlink = os.unlink
+        exploded: list[str] = []
 
-        def exploding_unlink(path, *args, **kwargs):
-            if isinstance(path, str) and path.startswith(_TMP_PREFIX):
+        def exploding_staged_unlink(path, *args, **kwargs):
+            if isinstance(path, str) and path.startswith(_TMP_PREFIX) and not exploded:
+                exploded.append(path)
                 raise OSError(errno.EIO, "staged unlink refused")
             return real_unlink(path, *args, **kwargs)
 
-        monkeypatch.setattr(os, "unlink", exploding_unlink)
+        monkeypatch.setattr(os, "unlink", exploding_staged_unlink)
         with pytest.raises(WorkspaceStoreError) as exc_info:
             remove_synced_copy(workspace_store, artifact)
     assert exc_info.value.code == "workspace_io_error"
+    assert len(exploded) == 1
 
     leaf = uploads / "report.csv"
     assert leaf.read_bytes() == content
+    assert os.lstat(leaf).st_nlink == 1
     assert _staging_names(uploads) == []
 
 
@@ -1519,4 +1531,137 @@ def test_remove_synced_copy_leaves_a_fallback_leaf_holding_foreign_bytes(tmp_pat
     uploads = _uploads_dir(root, conversation_id)
     assert not (uploads / "report.csv").exists()
     assert (uploads / fallback).read_bytes() == foreign
+    assert _staging_names(uploads) == []
+
+
+# --- Review wave J: the undo is a NO-CLOBBER move onto the leaf name (BLOCKING) ---
+#
+# The move opens a second window the wave I tests never reach. After
+# `os.rename(leaf -> staged)` the `leaf` name is FREE, and the sandbox writes
+# into this same tree through the bind mount without the conversation flock: it
+# can create its OWN file at `leaf` while the door holds the staged name. A
+# plain rename back would replace that file — an inode the door never hashed and
+# never owned. So the undo lands the staged inode on `leaf` only when the name is
+# free (`os.link` with `follow_symlinks=False`, then unlink of the staged name),
+# and leaves the staged name in place when `os.link` reports `EEXIST`. A staged
+# name the undo leaves behind is reaped by the age-bounded `prune_stale_tmp`
+# sweep, which is why the sweep reaches nested directories (asserted below).
+
+
+def test_remove_synced_copy_does_not_clobber_a_leaf_created_after_the_move(tmp_path, monkeypatch):
+    """The window between the move and the unlink: the sandbox's leaf survives the undo."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    foreign = b"the sandbox created this leaf while the door held the staged name\n"
+    uploads = tmp_path / "unset"
+    real_unlink = os.unlink
+    landed: list[int] = []
+
+    def fail_the_doors_staged_unlink(path, *args, **kwargs):
+        if isinstance(path, str) and path.startswith(_TMP_PREFIX) and not landed:
+            # The hashed inode is already staged, so `report.csv` is a free name:
+            # the out-of-band writer lands its own fresh inode there.
+            landed.append(_sandbox_replace(uploads, "report.csv", foreign))
+            raise OSError(errno.EIO, "staged unlink refused")
+        return real_unlink(path, *args, **kwargs)
+
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+        uploads = _uploads_dir(root, conversation_id)
+        monkeypatch.setattr(os, "unlink", fail_the_doors_staged_unlink)
+        with pytest.raises(WorkspaceStoreError) as exc_info:
+            remove_synced_copy(workspace_store, artifact)
+
+    assert exc_info.value.code == "workspace_io_error"
+    leaf = uploads / "report.csv"
+    # The replacement is the writer's own file: same inode, same name, same bytes.
+    assert leaf.read_bytes() == foreign
+    assert os.lstat(leaf).st_ino == landed[0]
+    assert os.lstat(leaf).st_nlink == 1
+    # The inode the door hashed is not destroyed: the undo leaves it at the staged name.
+    staged = _staging_names(uploads)
+    assert len(staged) == 1
+    assert (uploads / staged[0]).read_bytes() == content
+    assert os.lstat(uploads / staged[0]).st_nlink == 1
+
+
+def test_remove_synced_copy_left_behind_by_the_undo_is_swept_by_the_nested_prune(
+    tmp_path, monkeypatch
+):
+    """The coupling: an unrecoverable staged name is what the sweep reaps, leaf intact."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    from src.openship.workspace.maintenance import prune_stale_tmp
+
+    content = b"the artifact's own bytes\n"
+    foreign = b"the sandbox created this leaf while the door held the staged name\n"
+    uploads = tmp_path / "unset"
+    real_unlink = os.unlink
+    landed: list[int] = []
+
+    def fail_the_doors_staged_unlink(path, *args, **kwargs):
+        if isinstance(path, str) and path.startswith(_TMP_PREFIX) and not landed:
+            landed.append(_sandbox_replace(uploads, "report.csv", foreign))
+            raise OSError(errno.EIO, "staged unlink refused")
+        return real_unlink(path, *args, **kwargs)
+
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+        uploads = _uploads_dir(root, conversation_id)
+        monkeypatch.setattr(os, "unlink", fail_the_doors_staged_unlink)
+        with pytest.raises(WorkspaceStoreError):
+            remove_synced_copy(workspace_store, artifact)
+
+    staged = _staging_names(uploads)
+    assert len(staged) == 1
+    old = time.time() - 7200
+    os.utime(uploads / staged[0], (old, old))
+    assert prune_stale_tmp(workspace_store, max_age_seconds=3600) == 1
+    assert _staging_names(uploads) == []
+    assert (uploads / "report.csv").read_bytes() == foreign
+
+
+def test_remove_synced_copy_reports_no_removal_when_the_purge_takes_the_staged_name(
+    tmp_path, monkeypatch
+):
+    """A staged name a purge stole is no removal, and the undo stays silent about it."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    uploads = tmp_path / "unset"
+    staged_names: list[str] = []
+    real_rename = os.rename
+
+    def record_the_staged_name(src, dst, *, src_dir_fd=None, dst_dir_fd=None, **kwargs):
+        result = real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, **kwargs)
+        if src == "report.csv":
+            staged_names.append(dst)
+        return result
+
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+        uploads = _uploads_dir(root, conversation_id)
+        real_hash = ConversationWorkspaceStore._hash_fd
+
+        def hash_then_purge_takes_the_name(fd: int) -> str:
+            digest = real_hash(fd)
+            if staged_names:
+                os.unlink(uploads / staged_names[0])
+            return digest
+
+        monkeypatch.setattr(os, "rename", record_the_staged_name)
+        monkeypatch.setattr(workspace_store, "_hash_fd", hash_then_purge_takes_the_name, raising=False)
+        assert remove_synced_copy(workspace_store, artifact) is False
+
+    assert not (uploads / "report.csv").exists()
     assert _staging_names(uploads) == []

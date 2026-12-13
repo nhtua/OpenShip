@@ -194,20 +194,42 @@ def ensure_workspace(
 
 
 def _restore_staged_copy(parent_fd: int, staged: str, leaf: str) -> None:
-    """Move the staged inode back onto its own name: the undo of a failed delete.
+    """Land the staged inode on `leaf` only when that name is free: a no-clobber undo.
 
-    The staged inode is the file whose bytes the door hashed, so its home is
-    `leaf`. `os.rename` lands it there atomically, replacing whatever the
-    out-of-band writer put at that name in the meantime, which is the only
-    outcome that never leaves a staging name in the tree. A staged inode that is
-    already gone (a purge took the directory) has nothing to restore.
+    `os.rename` replaces the destination, and the destination is a name the
+    sandbox's bind-mount writer is free to occupy at any moment: it writes into
+    this tree without the conversation flock, so between our move and this undo
+    it can create its own file at `leaf`. Replacing that file would destroy an
+    inode this door never hashed and never owned, so the undo uses the atomic
+    no-clobber move into a free name: `os.link` (linkat, `follow_symlinks=False`)
+    lands the staged inode on `leaf` and fails with `EEXIST` when the name is
+    occupied, then the staged name is unlinked, leaving one name on one inode.
+
+    A blocked link leaves the staged name exactly where it is: the copy stays
+    recoverable under the store's reserved pattern, and `prune_stale_tmp` reaps
+    it once it passes the sweep's age bound. Every failure is logged at debug
+    and reported as no removal. The undo never raises: it runs on the exit path
+    of a delete whose outcome the caller has already been told about.
     """
     try:
-        os.rename(staged, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.link(
+            staged, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False
+        )
     except OSError as exc:
         logger.debug(
-            "workspace_copy_release_restore_failed leaf=%s error=%s",
+            "workspace_copy_release_restore_blocked leaf=%s staged=%s error=%s",
             leaf,
+            staged,
+            exc,
+        )
+        return
+    try:
+        os.unlink(staged, dir_fd=parent_fd)
+    except OSError as exc:
+        logger.debug(
+            "workspace_copy_release_restore_incomplete leaf=%s staged=%s error=%s",
+            leaf,
+            staged,
             exc,
         )
 
@@ -226,9 +248,12 @@ def _remove_staged_copy(
     can land bytes on it: what sits behind it is exactly what the `leaf` name
     held at the moment of the rename. An out-of-band replacement that landed on
     `leaf` after the hash is therefore visible here as an inode that is not the
-    one whose bytes matched, and it is renamed back rather than deleted. Every
-    exit that does not unlink runs the restore, so a failure never leaves the
-    staging name in place.
+    one whose bytes matched, and it is restored to its own name rather than
+    deleted. Every exit that does not unlink runs the restore, and the restore
+    is a no-clobber link: the door deletes only the inode it hashed, and it
+    never overwrites a name the out-of-band writer has occupied in the meantime.
+    When `leaf` is occupied, the staged name stays in the tree and the sweep
+    reaps it once it passes the age bound.
     """
     removed = False
     try:
@@ -339,12 +364,16 @@ def remove_synced_copy(store: ConversationWorkspaceStore, artifact: Artifact) ->
     That is why a release is a move and not a check: the door hashes the leaf,
     renames that NAME onto a store-reserved staging name in the same directory,
     opens the staged name, and unlinks only when the inode behind it is the
-    inode whose bytes matched. A staged inode it cannot prove is renamed back to
-    its own name. A crash between the rename and the unlink leaves the copy
-    under the store's reserved `.openship-tmp-*` pattern, invisible to listings,
-    quota, glob and grep; `prune_stale_tmp` is the sweep that reaps abandoned
-    entries of that pattern (today at the conversation dir's own level, so a
-    staged name in `uploads/` is reclaimed by the conversation's purge).
+    inode whose bytes matched. The door deletes only the inode it hashed, and
+    the undo that puts a non-matching inode back on its own name is a
+    no-clobber `os.link`: it lands on `leaf` only when that name is free,
+    because the out-of-band writer can occupy `leaf` in the window the move
+    opens. A staged inode it cannot prove, and a staged name whose undo finds
+    `leaf` occupied, stay under the store's reserved `.openship-tmp-*` pattern,
+    invisible to listings, quota, glob and grep; `prune_stale_tmp` is the sweep
+    that reaps abandoned entries of that pattern, walking nested directories to
+    its depth cap, so a staged name inside `uploads/` is reclaimed by the sweep
+    and not only by the conversation's purge.
 
     A target that is not provably this artifact's copy is left alone and
     reported as no removal: an absent conversation dir, `uploads/` dir, or leaf
