@@ -153,7 +153,7 @@ evidence; the plan is
 - resolved: C1 — `9d41f843` (one store per process) + `6f4a1a74` (cross-process conversation flock on the reserved `.workspace-lock`, bounded lock map)
 - resolved: C2 — `c65cde43` (expiry-aware purge gate, `expired` status on the absence path)
 - resolved: C3 — `77d3eb19` (workspace tombstone enforced on every workspace tool door)
-- resolved: C4 — `66ac833f` (python_execute tier `mutating_local`) + `7931e466` (quota-overrun visibility in `validate_workspace_result`). The manifest `effect="mutating_local"` half is NOT resolved: deferred as plan Task 21 (the local dispatch path cannot serve that effect; the gateway discriminator is undecided)
+- resolved: C4 — `66ac833f` (python_execute tier `mutating_local`) + `7931e466` (quota-overrun visibility in `validate_workspace_result`). The manifest `effect="mutating_local"` half is resolved by plan Task 21, `2d6dc4f3`: the gateway no longer routes on the effect label, it routes on `dispatch_surface` (derived from the sandbox profile requirement, fail-safe default `dispatch`), so python_execute states its effect honestly and keeps the branch that publishes `PythonObservation`, stages output files, and maps `PythonToolFailure`
 - resolved: C5 — `0aa45a9c` (`workspace_register_artifact` declares the output alias / deliverable)
 - resolved: C6 — `a4d58264` (move CAS destination digest + stale-tmp sweep) + `60069a2f` + `9ce5eeb2` + `63775d48` (synced-copy release: hash -> atomic rename to a reserved staging name -> verify `(st_dev, st_ino)` + digest on the staged fd -> unlink the staged inode; no-clobber `os.link` undo; nested age-bounded sweep)
 - resolved: C7 — `f8cf9235` (fail-closed when `WORKSPACE_HOST_ROOT` is unset)

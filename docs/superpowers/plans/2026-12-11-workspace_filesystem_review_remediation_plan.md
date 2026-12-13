@@ -791,6 +791,34 @@ def test_deleting_an_artifact_leaves_a_diverged_copy(store, ...):
 
 ---
 
+### Task 21: Let `python_execute` declare its effect honestly (review C4, deferred from Task 8)
+
+**Why it was deferred:** `66ac833f` (Task 8) set `risk_tier` and the description but left `effect`
+alone, because `manifest.effect` was the gateway's routing key (`gateway.py:461`). Flipping
+`python_execute` to `mutating_local` alone moved it onto the in-process branch, which cannot publish a
+`PythonObservation`, stage output files, or map a `PythonToolFailure` — isolation-verified as 5 broken
+journey tests before any of this was written.
+
+**Files:**
+- Modify: `apps/api/src/openship/capabilities/contracts.py` (the discriminator), `capabilities/definitions.py` (one derivation site), `execution/gateway.py` (the branch), `capabilities/catalog.py` (the label)
+- Test: `apps/api/tests/execution/test_contracts.py`, `tests/execution/test_definition_registry.py`, `tests/execution/test_gateway.py`, `tests/test_v6_native_abilities.py`
+
+**Interfaces:**
+- Produces: `DispatchSurface = Literal["local", "dispatch"]`, `resolve_dispatch_surface(effect, profile_requirement) -> DispatchSurface`, and `CapabilityDescriptor.dispatch_surface` (default `"dispatch"`).
+- `ToolDefinitionEntry.dispatch_surface` derives it from runtime facts only — `ProfileRequirement.required` plus the local effect labels — and `gateway.py:473` reads that, never the effect label.
+
+- [x] **Step 1: Write the failing tests.** Effect flip alone → `tests/test_v6_native_abilities.py` 5 failed / 43 passed (`the python step settled as failed code=invalid_tool_output`); discriminator present with the gateway unconverted → gateway pair 1 failed / 1 passed (`the dispatch branch's PythonToolFailure mapping must serve the call`, `assert 0 == 1`) and the registry module 3 failed / 18 passed (`[] == ['python_execute']`).
+- [x] **Step 2: Implement the discriminator, derive it in one place, key the gateway on it.** Fail-safe default `"dispatch"`: a definition that does not declare itself in-process served gets the observation branch, never the narrower local path.
+- [x] **Step 3: Pin routing truth in both directions.** The 5 merged workspace capabilities stay local (descriptor assertions plus a live gateway test: `_publish_local` reached, `_publish_python_failure` never); `mutating_local` **without** a profile requirement lands local, so the label decides nothing; `python_execute` lands dispatch and forces the `PythonToolFailure` mapping (`_publish_python_failure` reached, `_publish_local` zero). Partition test across every shipped manifest: `moved == ["python_execute"]` exactly. `aws_read_catalog` is `read_only_local` and stays in-process, matching that the local branch was never workspace-only.
+- [x] **Step 4: Run** — `tests/test_v6_native_abilities.py` 48 passed (5 restored, 43 unbroken), `tests/execution/` 140 passed, worker mapped lane 3129 passed / 29 skipped; lead re-verification at `2d6dc4f3`: targeted 242 passed, credential-free full lane 3570 passed / 29 skipped, 8 shards all exit 0.
+- [x] **Step 5: Commit** — `2d6dc4f3` (worker `354223c6`), "fix(capabilities): route dispatch by execution surface, not by effect label".
+
+**Untouched by design:** the local-result size door (`max_model_result_bytes` → `output_limit_exceeded`), `_publish_local` validation, `validate_handler_result`, `routing.py::_requires_mutating_gate`, the `PythonToolFailure` mapping, the sandbox workspace-mount fail-closed rule, and `contracts.py:117` — which gained three tests guarding a door that had none. The manifest digest moves by recomputation, pinned by a test that a relabel changes it and that keeping the old digest is refused; no literal digest is asserted.
+
+**Operator-visible change:** capability summaries (`capabilities/routes.py:301`, `capabilities/catalog.py:847`) now report `effect="mutating_local"` for `python_execute`, and its `manifest_digest` changed. An external client that branches on `effect` sees a mutating capability where it saw a read-only one; the internal web UI is inert because `apps/web/src/components/chat/ToolAttachmentMenu.vue` gates direct-attach tools on `read_only_external` **and** a closed four-id list that does not include `python_execute`.
+
+---
+
 ## Reviewer verdict log
 
 Independent read-only gate per wave. The reviewer sees commit hashes and reads mainline source; the
