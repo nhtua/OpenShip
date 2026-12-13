@@ -1333,4 +1333,46 @@ describe('ChatView', () => {
     await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-entry-synced-badge"]')).toBeTruthy(), { timeout: wait })
     wrapper.unmount()
   })
+
+  it('refreshes the files panel on the run\'s terminal event, not on a mid-run event', async () => {
+    mockWorkspaceApi.getTree.mockResolvedValue({
+      data: { path: '.', entries: [], truncated: false, next_cursor: null, hidden_entries: 0 },
+    } as never)
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+    await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+    await vi.waitFor(() => expect(mockWorkspaceApi.get).toHaveBeenCalled(), { timeout: wait })
+
+    const treeCalls = mockWorkspaceApi.getTree.mock.calls.length
+    const pageCalls = mockWorkspaceApi.get.mock.calls.length
+
+    // A mid-run event says nothing about where the tree ends up, so the panel
+    // stays quiet: the refresh is the terminal event, not a guessed window.
+    useChatStore().processDurableEvent({
+      id: 'evt-plan-proposed-w12',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 1,
+      type: 'task.plan_proposed',
+      payload: {},
+      created_at: '',
+    } as never)
+    await nextTick()
+    expect(mockWorkspaceApi.getTree).toHaveBeenCalledTimes(treeCalls)
+
+    useChatStore().processDurableEvent({
+      id: 'evt-run-succeeded-w12',
+      conversation_id: 'c1',
+      run_id: 'run-1',
+      sequence: 2,
+      type: 'run.succeeded',
+      payload: {},
+      created_at: '',
+    } as never)
+
+    await vi.waitFor(() => expect(mockWorkspaceApi.getTree).toHaveBeenCalledTimes(treeCalls + 1), { timeout: wait })
+    await vi.waitFor(() => expect(mockWorkspaceApi.get).toHaveBeenCalledTimes(pageCalls + 1), { timeout: wait })
+    wrapper.unmount()
+  })
 })

@@ -8,9 +8,15 @@ import type {
   WorkspaceTreeEntry,
 } from '@/types'
 
+/** The workspace summary plus the filesystem counters it reports (review E7). */
+type WorkspaceSummaryWithUsage = ConversationWorkspaceSummary & {
+  fs_bytes?: number
+  fs_files?: number
+}
+
 const props = withDefaults(defineProps<{
   conversationId: string
-  workspace: ConversationWorkspaceSummary | null
+  workspace: WorkspaceSummaryWithUsage | null
   files: ArtifactSummary[]
   loading: boolean
   loadingMore: boolean
@@ -22,6 +28,8 @@ const props = withDefaults(defineProps<{
   readingArtifactId: string | null
   deletingArtifactId: string | null
   readOnly?: boolean
+  /** Workspace path per artifact id: the stable link between the two lists. */
+  artifactPaths?: Record<string, string>
   treePath?: string
   treeEntries?: WorkspaceTreeEntry[]
   treeLoading?: boolean
@@ -35,6 +43,7 @@ const props = withDefaults(defineProps<{
   syncedPaths?: string[]
 }>(), {
   readOnly: false,
+  artifactPaths: () => ({}),
   treePath: '.',
   treeEntries: () => [],
   treeLoading: false,
@@ -120,6 +129,12 @@ const quotaLabel = computed(() => {
 const countQuotaLabel = computed(() => {
   if (!props.workspace) return ''
   return `${props.workspace.quota.committed_count} / ${props.workspace.quota.max_count} artifacts`
+})
+const fsUsageLabel = computed(() => {
+  const bytes = props.workspace?.fs_bytes
+  const files = props.workspace?.fs_files
+  if (bytes === undefined || files === undefined) return ''
+  return `${files} ${files === 1 ? 'file' : 'files'} · ${formatBytes(bytes)} on disk`
 })
 const workingEntriesLabel = computed(() => {
   const count = props.treeEntries.length
@@ -231,6 +246,12 @@ function isJsonFile(file: ArtifactSummary): boolean {
         <span class="font-medium text-foreground">{{ fileCount }} {{ fileCount === 1 ? 'file' : 'files' }}</span>
         <span v-if="countQuotaLabel">{{ countQuotaLabel }}</span>
         <span v-if="quotaLabel" class="truncate">{{ quotaLabel }}</span>
+        <span
+          v-if="fsUsageLabel"
+          class="truncate"
+          data-testid="conversation-files-filesystem"
+          title="Workspace filesystem usage"
+        >{{ fsUsageLabel }}</span>
         <span v-if="showWorkspaceSection" class="ml-auto truncate">{{ workingEntriesLabel }}</span>
       </div>
     </div>
@@ -266,6 +287,12 @@ function isJsonFile(file: ArtifactSummary): boolean {
           :data-artifact-id="file.id"
         >
           <span class="col-span-2 min-w-0 break-words text-sm" :title="file.name">{{ file.name }}</span>
+          <span
+            v-if="artifactPaths[file.id]"
+            class="col-span-2 min-w-0 break-words text-xs text-muted-foreground"
+            data-testid="conversation-file-path"
+            :title="`Workspace path ${artifactPaths[file.id]}`"
+          >{{ artifactPaths[file.id] }}</span>
           <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             <span class="shrink-0 text-xs text-muted-foreground">{{ statusLabel(file.status) }}</span>
             <span class="shrink-0 text-xs text-muted-foreground">{{ formatBytes(file.size_bytes) }}</span>

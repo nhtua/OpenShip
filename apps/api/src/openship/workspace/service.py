@@ -13,13 +13,29 @@ from src.openship.artifacts.models import ArtifactQuota
 from src.openship.chat.models import Conversation
 from src.openship.config import settings
 
+from .factory import build_workspace_store
 from .models import ConversationWorkspace
 from .schemas import WorkspaceQuotaSummary, WorkspaceSummary
+from .store import WorkspaceStoreError
 
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceServiceError(Exception):
     code: str
+
+
+def _fs_usage(conversation_id: uuid.UUID) -> tuple[int, int]:
+    """`(bytes, files)` of the conversation's tree, from one walk per summary.
+
+    The source is `store.conversation_usage`, the same walk a writer's quota check
+    uses, so the counters the panel shows are the ones a write is measured against.
+    An unreadable tree reports zero: the summary is a read that must answer even
+    when the volume is down, and `status` already says what is wrong.
+    """
+    try:
+        return build_workspace_store().conversation_usage(conversation_id)
+    except WorkspaceStoreError:
+        return (0, 0)
 
 
 def _workspace_summary(db: Session, workspace: ConversationWorkspace) -> WorkspaceSummary:
@@ -32,6 +48,7 @@ def _workspace_summary(db: Session, workspace: ConversationWorkspace) -> Workspa
         )
         .first()
     )
+    fs_bytes, fs_files = _fs_usage(workspace.conversation_id)
     return WorkspaceSummary(
         id=workspace.id,
         conversation_id=workspace.conversation_id,
@@ -40,6 +57,8 @@ def _workspace_summary(db: Session, workspace: ConversationWorkspace) -> Workspa
         storage_id=workspace.storage_id,
         status=workspace.status,
         created_at=workspace.created_at,
+        fs_bytes=fs_bytes,
+        fs_files=fs_files,
         quota=WorkspaceQuotaSummary(
             committed_bytes=quota.committed_bytes if quota else 0,
             committed_count=quota.committed_count if quota else 0,
@@ -62,7 +81,9 @@ def read_workspace(
     This is the GET door (review E4): a missing row is `workspace_unavailable`,
     not a repair opportunity, so a browser read is no longer a write transaction
     that takes the conversation row for update. `store` is accepted for the same
-    signature shape as `ensure_workspace`; a read has no reason to probe storage.
+    signature shape as `ensure_workspace`; a read has no reason to verify the
+    artifact volume, and the summary's filesystem counters come from the
+    workspace store's own walk (`_fs_usage`), not from that store.
     """
     conversation = (
         db.query(Conversation)

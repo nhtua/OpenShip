@@ -38,6 +38,10 @@ class WorkspaceSummary(WorkspaceContract):
     status: Literal["available", "unavailable", "deleted"]
     created_at: datetime
     quota: WorkspaceQuotaSummary
+    # The tree's own bytes and file count (`store.conversation_usage`), beside the
+    # artifact door's quota ledger: the numbers a workspace write is checked against.
+    fs_bytes: int = Field(ge=0)
+    fs_files: int = Field(ge=0)
 
 
 class WorkspaceListDirArguments(WorkspaceContract):
@@ -59,6 +63,9 @@ class WorkspaceListDirResult(WorkspaceContract):
     entries: tuple[WorkspaceDirEntry, ...]
     truncated: bool
     next_cursor: str | None = None
+    # Entries the store's filters skipped: reserved names and symlinks. Defaulted
+    # so a caller that reports only the listed entries stays valid.
+    hidden_entries: int = Field(default=0, ge=0)
 
 
 class WorkspaceReadFileArguments(WorkspaceContract):

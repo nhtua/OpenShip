@@ -131,6 +131,22 @@ const syncedWorkspacePaths = computed(() => {
   const conversationId = chat.currentConversation?.id
   return conversationId ? [...(artifacts.syncedPathsByConversation.get(conversationId) ?? [])] : []
 })
+const artifactPathsByConversation = ref<Map<string, Record<string, string>>>(new Map())
+
+// Record the workspace path under the artifact's id: the id is the identity the
+// panel rows key on, so a workspace rename updates the attribute on the same row
+// instead of producing a second row for one file.
+function recordArtifactPath(conversationId: string, artifactId: string, workspacePath: string): void {
+  if (!conversationId || !artifactId || !workspacePath) return
+  const known = artifactPathsByConversation.value.get(conversationId) ?? {}
+  if (known[artifactId] === workspacePath) return
+  artifactPathsByConversation.value.set(conversationId, { ...known, [artifactId]: workspacePath })
+}
+
+const conversationArtifactPaths = computed(() => {
+  const conversationId = chat.currentConversation?.id
+  return conversationId ? artifactPathsByConversation.value.get(conversationId) ?? {} : {}
+})
 const conversationFileCount = computed(() =>
   conversationWorkspace.value?.quota.committed_count ?? conversationFiles.value.length,
 )
@@ -229,48 +245,38 @@ watch(
   },
 )
 
-let cursorObservationConversationId: string | null = null
-let observedCursor: number | null = null
-watch(
-  () => {
-    const id = chat.currentConversation?.id ?? null
-    return [id, id ? chat.cursors.get(id) ?? null : null] as const
-  },
-  ([conversationId, cursor]) => {
-    if (!conversationId) {
-      cursorObservationConversationId = null
-      observedCursor = null
-      return
-    }
-    if (conversationId !== cursorObservationConversationId) {
-      cursorObservationConversationId = conversationId
-      observedCursor = cursor
-      return
-    }
-    if (cursor === null || cursor === observedCursor) return
-    const previous = observedCursor
-    observedCursor = cursor
-    if (previous !== null && cursor > previous && (artifacts.treeEntriesByConversation.has(conversationId) || conversationFilesOpen.value)) {
-      refreshActiveWorkspaceTree(conversationId)
-    }
-  },
-)
+// A run's terminal event is the moment its workspace writes are final: the panel
+// refreshes then, on the event the view already subscribes to. Guessing a window
+// from cursor movement refreshed the tree mid-run, on state the run was still
+// changing, and missed the writes that landed after the guess.
+const TERMINAL_RUN_EVENT_TYPES = new Set(['run.succeeded', 'run.failed', 'run_cancelled'])
 
 const unsubscribeChatActions = chat.$onAction(({ name, args, after }) => {
   if (name !== 'processDurableEvent') return
   after(() => {
     const event = args[0] as DurableEvent | undefined
-    if (!event || event.type !== 'workspace.file_synced') return
-    const payload = event.payload as { workspace_path?: unknown } | undefined
-    const workspacePath = typeof payload?.workspace_path === 'string' ? payload.workspace_path : null
-    if (workspacePath) {
-      artifacts.recordSyncedPath(event.conversation_id, workspacePath)
-    }
-    if (
+    if (!event) return
+    const panelVisible =
       chat.currentConversation?.id === event.conversation_id &&
       (artifacts.treeEntriesByConversation.has(event.conversation_id) || conversationFilesOpen.value)
-    ) {
+    if (event.type === 'workspace.file_synced') {
+      const payload = event.payload as { artifact_id?: unknown; workspace_path?: unknown } | undefined
+      const workspacePath = typeof payload?.workspace_path === 'string' ? payload.workspace_path : null
+      const artifactId = typeof payload?.artifact_id === 'string' ? payload.artifact_id : null
+      if (workspacePath) {
+        artifacts.recordSyncedPath(event.conversation_id, workspacePath)
+      }
+      if (workspacePath && artifactId) {
+        recordArtifactPath(event.conversation_id, artifactId, workspacePath)
+      }
+      if (panelVisible) {
+        refreshActiveWorkspaceTree(event.conversation_id)
+      }
+      return
+    }
+    if (TERMINAL_RUN_EVENT_TYPES.has(event.type) && panelVisible) {
       refreshActiveWorkspaceTree(event.conversation_id)
+      void artifacts.loadConversation(event.conversation_id)
     }
   })
 })
@@ -635,7 +641,9 @@ function handleDownloadTreeFile(conversationId: string, path: string, name: stri
 
 function registerTreeFile(conversationId: string, path: string) {
   if (chat.currentConversationReadOnly) return
-  void artifacts.registerWorkspaceFile(conversationId, path)
+  void artifacts.registerWorkspaceFile(conversationId, path).then((artifact) => {
+    if (artifact) recordArtifactPath(conversationId, artifact.id, path)
+  })
 }
 
 function toggleConversationFiles() {
@@ -1028,6 +1036,7 @@ onBeforeUnmount(() => {
           :reading-tree-path="artifacts.readingTreePath"
           :registering-path="artifacts.registeringPath"
           :synced-paths="syncedWorkspacePaths"
+          :artifact-paths="conversationArtifactPaths"
           @load-more="artifacts.loadMore"
           @select-file="handleSelectFile"
           @read-more="handleReadMoreFile"

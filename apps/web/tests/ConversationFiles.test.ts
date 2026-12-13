@@ -227,6 +227,48 @@ describe('ConversationFiles', () => {
     expect(wrapper.emitted('load-more-tree')?.[0]).toEqual(['conversation-1'])
   })
 
+  it('keeps one row for a renamed artifact and shows its workspace path', async () => {
+    const wrapper = mount(ConversationFiles, {
+      props: props({
+        files: [artifact('artifact-1', 'report.md')],
+        artifactPaths: { 'artifact-1': 'reports/draft.md' },
+      }),
+    })
+
+    const rows = wrapper.findAll('[data-testid="conversation-file"]')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].attributes('data-artifact-id')).toBe('artifact-1')
+    expect(rows[0].get('[data-testid="conversation-file-path"]').text()).toBe('reports/draft.md')
+
+    // The workspace file moves; the artifact keeps its id. The row is the
+    // artifact, so the rename updates the path attribute instead of splitting
+    // the same file into a second row.
+    await wrapper.setProps({ artifactPaths: { 'artifact-1': 'reports/final.md' } })
+
+    const afterRename = wrapper.findAll('[data-testid="conversation-file"]')
+    expect(afterRename).toHaveLength(1)
+    expect(afterRename[0].attributes('data-artifact-id')).toBe('artifact-1')
+    expect(afterRename[0].text()).toContain('reports/final.md')
+    expect(afterRename[0].text()).not.toContain('reports/draft.md')
+  })
+
+  it('renders filesystem usage from the workspace summary', () => {
+    const wrapper = mount(ConversationFiles, {
+      props: props({ workspace: { ...workspace, fs_bytes: 2048, fs_files: 7 } }),
+    })
+
+    const usage = wrapper.get('[data-testid="conversation-files-filesystem"]')
+    expect(usage.text()).toContain('7 files')
+    expect(usage.text()).toContain('2 KB on disk')
+  })
+
+  it('keeps the quota line when the summary reports no filesystem usage', () => {
+    const wrapper = mount(ConversationFiles, { props: props() })
+
+    expect(wrapper.find('[data-testid="conversation-files-filesystem"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('512 B of 1 KB used')
+  })
+
   it('switches All, Workspace, and Artifacts filter pills and renders badges and register controls', async () => {
     const syncedFile = { path: 'uploads/input.csv', name: 'input.csv', type: 'file' as const, size: 120 }
     const registeredFile = { path: 'reports/summary.md', name: 'summary.md', type: 'file' as const, size: 240 }

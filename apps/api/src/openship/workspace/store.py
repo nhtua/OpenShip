@@ -854,7 +854,14 @@ class ConversationWorkspaceStore:
         limit: int = 100,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        """List directory entries up to `depth` without following symlinks."""
+        """List directory entries up to `depth` without following symlinks.
+
+        `hidden_entries` counts what the walk's filters skipped at every depth it
+        reached: the reserved names (`.workspace-lock`, `.openship-tmp-*`) and
+        symlinks. They stay out of `entries` — a crashed write's temp file is not
+        an editable path — but the count says so, so a short listing is a complete
+        statement about the directory instead of a silent omission.
+        """
         if depth < 1:
             raise ValueError("depth must be >= 1")
         if limit < 1:
@@ -875,17 +882,20 @@ class ConversationWorkspaceStore:
                             "entries": [],
                             "truncated": False,
                             "next_cursor": None,
+                            "hidden_entries": 0,
                         }
                     raise
                 try:
                     target_fd = self._open_dir_rel(conv_fd, parts, create=False)
                     try:
                         collected: list[dict[str, Any]] = []
+                        hidden = [0]
                         self._collect_list_entries(
                             target_fd,
                             prefix="" if not parts else "/".join(parts),
                             remaining_depth=depth,
                             out=collected,
+                            hidden=hidden,
                         )
                     finally:
                         os.close(target_fd)
@@ -905,6 +915,7 @@ class ConversationWorkspaceStore:
             "entries": page,
             "truncated": has_more,
             "next_cursor": next_cursor,
+            "hidden_entries": hidden[0],
         }
 
     def _collect_list_entries(
@@ -914,17 +925,20 @@ class ConversationWorkspaceStore:
         prefix: str,
         remaining_depth: int,
         out: list[dict[str, Any]],
+        hidden: list[int],
     ) -> None:
         with os.scandir(dir_fd) as it:
             entries = sorted(it, key=lambda e: e.name)
         for entry in entries:
             if is_reserved_name(entry.name):
+                hidden[0] += 1
                 continue
             try:
                 st = entry.stat(follow_symlinks=False)
             except FileNotFoundError:
                 continue
             if stat.S_ISLNK(st.st_mode):
+                hidden[0] += 1
                 continue
             rel_path = f"{prefix}/{entry.name}" if prefix else entry.name
             if stat.S_ISDIR(st.st_mode):
@@ -941,6 +955,7 @@ class ConversationWorkspaceStore:
                             prefix=rel_path,
                             remaining_depth=remaining_depth - 1,
                             out=out,
+                            hidden=hidden,
                         )
                     finally:
                         os.close(sub_fd)

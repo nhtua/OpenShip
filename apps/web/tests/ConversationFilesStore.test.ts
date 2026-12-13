@@ -28,7 +28,12 @@ const mockWorkspace = vi.mocked(workspaceApi)
 const mockArtifacts = vi.mocked(artifactsApi)
 const mockConversations = vi.mocked(conversationsApi)
 
-function page(conversationId: string, ids: string[], nextCursor: string | null = null): ConversationWorkspacePage {
+function page(
+  conversationId: string,
+  ids: string[],
+  nextCursor: string | null = null,
+  fsUsage: { fs_bytes?: number; fs_files?: number } = {},
+): ConversationWorkspacePage {
   return {
     workspace: {
       id: `workspace-${conversationId}`,
@@ -38,6 +43,9 @@ function page(conversationId: string, ids: string[], nextCursor: string | null =
       storage_id: 'storage-1',
       status: 'available',
       created_at: '2026-10-20T12:00:00Z',
+      fs_bytes: 0,
+      fs_files: 0,
+      ...fsUsage,
       quota: { committed_bytes: 10, committed_count: ids.length, reserved_bytes: 0, reserved_count: 0, max_bytes: 100, max_count: 10 },
     },
     files: {
@@ -99,6 +107,21 @@ describe('conversation file store', () => {
     expect(mockWorkspace.get).toHaveBeenNthCalledWith(2, 'c1', { limit: 50, cursor: 'cursor-2' })
     expect(store.workspaceByConversation.get('c1')?.id).toBe('workspace-c1')
     expect(store.byConversation.get('c1')?.map((item) => item.id)).toEqual(['file-1', 'file-2'])
+  })
+
+  it('carries the filesystem counters to the summary from one workspace request', async () => {
+    mockWorkspace.get.mockResolvedValueOnce({
+      data: page('c1', ['file-1'], null, { fs_bytes: 4096, fs_files: 3 }),
+    } as never)
+    const store = useArtifactsStore()
+
+    await store.loadConversation('c1')
+
+    const summary = store.workspaceByConversation.get('c1')
+    expect(summary?.fs_bytes).toBe(4096)
+    expect(summary?.fs_files).toBe(3)
+    expect(summary?.quota.committed_bytes).toBe(10)
+    expect(mockWorkspace.get).toHaveBeenCalledTimes(1)
   })
 
   it('keeps reads tied to an exact artifact and ignores a delayed response after switching conversations', async () => {

@@ -240,6 +240,153 @@ def test_file_routes_run_the_store_calls_off_the_event_loop(monkeypatch, tmp_pat
         assert all("asyncio" in name for name in read_threads + open_threads)
 
 
+def test_list_dir_reports_hidden_entries(tmp_path):
+    """Entries the reserved filters skip are counted, not silently dropped (review E7).
+
+    A crashed write leaves a `.openship-tmp-*` file that keeps eating quota, and
+    the lock file and any symlink are invisible for the same reason: the model
+    sees a tree with free space it cannot list. The count is what the walk's
+    filters skipped, so a listing that says "2 entries, 3 hidden" is a complete
+    statement about the directory.
+    """
+    import os
+
+    from src.openship.workspace.posix import _LOCK_NAME, _TMP_PREFIX
+    from src.openship.workspace.store import ConversationWorkspaceStore
+
+    root = tmp_path / "workspaces"
+    root.mkdir(mode=0o700)
+    store = ConversationWorkspaceStore(root)
+    conversation_id = uuid.uuid4()
+    store.write_file(conversation_id, "notes/a.md", "hello\n")
+
+    conv_dir = store.conversation_dir(conversation_id)
+    os.symlink("notes", conv_dir / "notes_link")
+    (conv_dir / f"{_TMP_PREFIX}crashed-write").write_text("leftover", encoding="utf-8")
+    assert (conv_dir / _LOCK_NAME).is_file()
+
+    listed = store.list_dir(conversation_id, ".", depth=2, limit=100)
+
+    assert listed["hidden_entries"] == 3
+    listed_paths = [entry["path"] for entry in listed["entries"]]
+    assert listed_paths == ["notes", "notes/a.md"]
+    assert _LOCK_NAME not in listed_paths
+    assert not any(name.startswith(_TMP_PREFIX) for name in listed_paths)
+    assert "notes_link" not in listed_paths
+
+
+def test_workspace_summary_reports_fs_usage(monkeypatch, tmp_path):
+    """The summary reports the tree's bytes and files beside the quota counters.
+
+    Quota counters are what the artifact door reserved; they say nothing about
+    the working tree the model writes. `fs_bytes`/`fs_files` are
+    `store.conversation_usage`, so the numbers the panel shows are the numbers a
+    write is checked against, from one walk per summary build.
+    """
+    from src.openship.artifacts.filesystem import LocalArtifactStore
+    from src.openship.auth.models import User
+    from src.openship.chat.models import Conversation
+    from src.openship.config import settings
+    from src.openship.workspace.models import Project
+    from src.openship.workspace.service import ensure_workspace, read_workspace
+    from src.openship.workspace.store import ConversationWorkspaceStore
+    from tests.conftest import TestSessionLocal
+
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir(mode=0o700)
+    monkeypatch.setattr(settings, "workspace_root", workspace_root)
+    workspace_store = ConversationWorkspaceStore(workspace_root)
+
+    artifact_root = tmp_path / "artifacts"
+    storage_id = uuid.uuid4()
+    LocalArtifactStore(artifact_root, storage_id).initialize()
+    monkeypatch.setattr(settings, "artifact_root", artifact_root)
+    monkeypatch.setattr(settings, "artifact_storage_id", storage_id)
+
+    with TestSessionLocal() as db:
+        suffix = uuid.uuid4().hex
+        user = User(
+            username=f"fs_usage_{suffix[:10]}",
+            email=f"fs_usage_{suffix}@example.test",
+            password_hash="fixture-hash",
+        )
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name="FS usage fixture")
+        db.add(project)
+        db.flush()
+        conversation = Conversation(
+            user_id=user.id, project_id=project.id, title="FS usage conversation"
+        )
+        db.add(conversation)
+        db.commit()
+
+        workspace_store.write_file(conversation.id, "notes/a.md", "hello\n")
+        workspace_store.write_file(conversation.id, "notes/b.md", "world!\n")
+        expected = workspace_store.conversation_usage(conversation.id)
+        assert expected == (len(b"hello\n") + len(b"world!\n"), 2)
+
+        artifact_store = LocalArtifactStore(artifact_root, storage_id)
+        summary = ensure_workspace(db, user.id, conversation.id, artifact_store)
+        db.commit()
+
+        assert (summary.fs_bytes, summary.fs_files) == expected
+        # The quota counters keep their meaning: the artifact door's ledger.
+        assert summary.quota.max_bytes == settings.artifact_conversation_quota_bytes
+        assert summary.quota.committed_bytes == 0
+
+        payload = read_workspace(db, user.id, conversation.id, artifact_store)
+        assert payload["fs_bytes"] == expected[0]
+        assert payload["fs_files"] == expected[1]
+
+
+def test_workspace_summary_survives_an_unreadable_tree(monkeypatch, tmp_path):
+    """A missing workspace root reports zero usage instead of failing the summary.
+
+    The GET door has to stay a read that answers: an unmounted volume is a zero
+    usage report next to a status that says what is wrong, not a 500.
+    """
+    from src.openship.artifacts.filesystem import LocalArtifactStore
+    from src.openship.auth.models import User
+    from src.openship.chat.models import Conversation
+    from src.openship.config import settings
+    from src.openship.workspace.models import Project
+    from src.openship.workspace.service import ensure_workspace
+    from tests.conftest import TestSessionLocal
+
+    monkeypatch.setattr(settings, "workspace_root", tmp_path / "unmounted")
+    artifact_root = tmp_path / "artifacts"
+    storage_id = uuid.uuid4()
+    LocalArtifactStore(artifact_root, storage_id).initialize()
+    monkeypatch.setattr(settings, "artifact_root", artifact_root)
+    monkeypatch.setattr(settings, "artifact_storage_id", storage_id)
+
+    with TestSessionLocal() as db:
+        suffix = uuid.uuid4().hex
+        user = User(
+            username=f"fs_zero_{suffix[:10]}",
+            email=f"fs_zero_{suffix}@example.test",
+            password_hash="fixture-hash",
+        )
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name="Zero usage fixture")
+        db.add(project)
+        db.flush()
+        conversation = Conversation(
+            user_id=user.id, project_id=project.id, title="Zero usage conversation"
+        )
+        db.add(conversation)
+        db.commit()
+
+        summary = ensure_workspace(
+            db, user.id, conversation.id, LocalArtifactStore(artifact_root, storage_id)
+        )
+
+        assert (summary.fs_bytes, summary.fs_files) == (0, 0)
+        assert summary.status == "available"
+
+
 def test_workspace_has_no_relative_root_layout():
     """The stored `relative_root` layout is dead (review E1).
 

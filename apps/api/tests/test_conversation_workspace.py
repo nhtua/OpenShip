@@ -286,9 +286,17 @@ def test_workspace_tree_file_and_download_routes(monkeypatch, tmp_path):
             "entries": [],
             "truncated": False,
             "next_cursor": None,
+            "hidden_entries": 0,
         }
 
+        # The lock file the write below materializes is hidden, and counted.
         store.write_file(conversation.id, "README.md", "line1\nline2\nline3\nline4\nline5\n")
+        hidden_resp = client.get(f"/api/conversations/{conversation.id}/workspace/tree")
+        assert hidden_resp.status_code == 200
+        assert hidden_resp.json()["hidden_entries"] == 1
+        assert all(
+            entry["name"] != ".workspace-lock" for entry in hidden_resp.json()["entries"]
+        )
         store.write_file(conversation.id, "src/app.py", "print('hello')\nprint('world')\n")
         # Unified layout: conversation trees live under <root>/<subdir>/<conv_id>
         # with subdir defaulting to "workspaces", not directly under the root.
