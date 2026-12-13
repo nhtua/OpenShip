@@ -1363,9 +1363,11 @@ def validate_workspace_result(db: Session, operation: ToolOperation, result):
         ).validate_public_result(payload)
     except (LookupError, ValidationError, TypeError, ValueError) as exc:
         raise ToolPublicationError("invalid_tool_output") from exc
-    # Review S2: the size gate reads the manifest-declared limit through the
-    # one resolver every enforcement site shares, instead of re-hardcoding
-    # 16 KiB here. The literal default only covers a workspace id the catalog
+    # Review S2: the manifest is the single declared source of the limit. This
+    # gate and the workspace trim are its two resolver call sites; the gateway
+    # local-result door and the generic publish_* gates read the same declared
+    # value from their in-scope definition manifest, deliberately not resolver
+    # call sites. The literal default only covers a workspace id the catalog
     # does not declare - it keeps this gate exactly as strict as before.
     if len(canonical_json(data)) > manifest_result_limit(
         operation.capability_id, 16 * 1024
