@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import re
 import uuid
 from urllib.parse import unquote_to_bytes
@@ -16,12 +17,17 @@ from src.openship.artifacts.models import Artifact, ArtifactQuota
 from src.openship.chat.models import Conversation
 from src.openship.config import settings
 from src.openship.runs.models import ACTIVE_RUN_STATUSES, Run
+from src.openship.workspace.factory import build_workspace_store
 from src.openship.workspace.lifecycle import (
     ArchiveStateError,
     archive_http_error,
     assert_active_conversation,
 )
 from src.openship.workspace.models import Project
+from src.openship.workspace.service import remove_synced_copy
+from src.openship.workspace.store import WorkspaceStoreError
+
+logger = logging.getLogger(__name__)
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SEARCH_KIND = "search_result"
@@ -398,6 +404,37 @@ def require_artifact_not_pinned(db: Session, artifact: Artifact) -> None:
             raise _error(409, "artifact_is_pinned", "Artifact is selected by an active run")
 
 
+def _release_synced_copy(artifact: Artifact) -> None:
+    """Drop the conversation workspace's copy of this artifact's bytes, best effort.
+
+    Review E3. The leaf under `uploads/` is a copy the sync consumer made, so
+    releasing it is the last step of a delete that has already recorded its
+    tombstone: `remove_synced_copy` takes the conversation write lock and
+    unlinks only an exact sha256 match. Every workspace-side failure is reported
+    at debug and dropped here - the volume is down, the target is a symlink, the
+    unlink fails, the display name cannot be resolved - because the delete's
+    authorization, quota transfer, tombstone and event publishing must never
+    depend on the workspace volume. A copy this door could not prove is left in
+    place; the conversation's own purge takes the tree with it.
+    """
+    try:
+        remove_synced_copy(build_workspace_store(), artifact)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        WorkspaceStoreError,
+    ) as exc:
+        logger.debug(
+            "artifact_workspace_copy_release_failed artifact_id=%s type=%s code=%s",
+            artifact.id,
+            type(exc).__name__,
+            getattr(exc, "code", ""),
+        )
+
+
 def finish_artifact_delete(db: Session, artifact_id: uuid.UUID) -> Artifact:
     artifact = _lock_artifact_and_scopes(db, artifact_id)
     if artifact.status == "deleted":
@@ -412,6 +449,7 @@ def finish_artifact_delete(db: Session, artifact_id: uuid.UUID) -> Artifact:
         quota.committed_count = max(0, quota.committed_count - 1)
     artifact.status = "deleted"
     db.flush()
+    _release_synced_copy(artifact)
     return artifact
 
 

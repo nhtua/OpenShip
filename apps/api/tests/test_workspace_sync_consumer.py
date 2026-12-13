@@ -41,7 +41,8 @@ from src.openship.messaging.workspace_sync_consumer import (
 )
 from src.openship.runs.models import Event
 from src.openship.workspace.models import Project
-from src.openship.workspace.store import ConversationWorkspaceStore
+from src.openship.workspace.service import remove_synced_copy
+from src.openship.workspace.store import ConversationWorkspaceStore, WorkspaceStoreError
 from tests.conftest import TestSessionLocal
 
 UPLOADS_SUBDIR = "workspaces"
@@ -1115,3 +1116,127 @@ async def test_run_worker_cancels_sibling_and_propagates_consumer_failure():
         )
     assert cancel_seen.is_set()
     assert closed == [True]
+
+
+# --- E3: the synced copy is released with the artifact it mirrors ---
+#
+# The consumer writes `uploads/<sanitized display_name>`. `remove_synced_copy`
+# is the matching release door: it resolves that same leaf for the artifact's
+# own conversation under the same conversation write lock, and unlinks it only
+# when the leaf's recorded sha256 is exactly the artifact's. A diverged,
+# missing, unreadable, symlinked, foreign-conversation or hardlinked target is
+# left alone, and a target that cannot be proven is never deleted.
+
+
+def test_remove_synced_copy_deletes_the_leaf_holding_the_artifacts_digest(tmp_path):
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"quarterly report payload\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+        assert remove_synced_copy(workspace_store, artifact) is True
+
+    uploads = _uploads_dir(root, conversation_id)
+    assert not (uploads / "report.csv").exists()
+    # The release door unlinks the mirrored leaf only: the uploads dir survives.
+    assert uploads.is_dir()
+
+
+def test_remove_synced_copy_leaves_a_diverged_leaf_and_reports_no_removal(tmp_path):
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    diverged = b"somebody else edited this file\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "uploads/report.csv", diverged.decode())
+        assert remove_synced_copy(workspace_store, artifact) is False
+
+    leaf = _uploads_dir(root, conversation_id) / "report.csv"
+    assert leaf.read_bytes() == diverged
+    info = os.lstat(leaf)
+    assert stat.S_ISREG(info.st_mode)
+    assert info.st_nlink == 1
+
+
+def test_remove_synced_copy_reports_no_removal_for_a_missing_target(tmp_path):
+    """No synced copy: nothing to remove, and no workspace side effects."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"never copied into the workspace\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        assert remove_synced_copy(workspace_store, artifact) is False
+
+    # The probe opens the conversation dir read-side, so an absent target does
+    # not materialize the conversation dir, its lock file, or an uploads dir.
+    assert not (root / UPLOADS_SUBDIR / str(conversation_id)).exists()
+
+
+def test_remove_synced_copy_refuses_a_symlinked_leaf(tmp_path):
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "keep.txt", content.decode())
+        workspace_store.mkdir(conversation_id, "uploads")
+        uploads = _uploads_dir(root, conversation_id)
+        (uploads / "report.csv").symlink_to("../keep.txt")
+
+        with pytest.raises(WorkspaceStoreError) as exc_info:
+            remove_synced_copy(workspace_store, artifact)
+        assert exc_info.value.code == "symlink_not_allowed"
+
+    uploads = _uploads_dir(root, conversation_id)
+    assert (uploads / "report.csv").is_symlink()
+    assert (root / UPLOADS_SUBDIR / str(conversation_id) / "keep.txt").read_bytes() == content
+
+
+def test_remove_synced_copy_refuses_a_hardlinked_leaf(tmp_path):
+    """A leaf with more than one name is not the artifact's copy to remove."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"shared bytes payload\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+        uploads = _uploads_dir(root, conversation_id)
+        os.link(uploads / "report.csv", uploads / "keep.txt")
+
+        assert remove_synced_copy(workspace_store, artifact) is False
+
+    assert (uploads / "report.csv").read_bytes() == content
+    assert (uploads / "keep.txt").read_bytes() == content
+
+
+def test_remove_synced_copy_touches_only_the_artifacts_conversation(tmp_path):
+    """Same display name, same bytes, two conversations: only the owner's copy goes."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the same payload in two conversations\n"
+    with TestSessionLocal() as db:
+        _user_a, _project_a, conversation_a = _conversation(db)
+        _user_b, _project_b, conversation_b = _conversation(db)
+        db.commit()
+        artifact_a = _ready_upload_artifact(db, artifact_store, conversation_a, content, "report.csv")
+        _ready_upload_artifact(db, artifact_store, conversation_b, content, "report.csv")
+        workspace_store.write_file(conversation_a.id, "uploads/report.csv", content.decode())
+        workspace_store.write_file(conversation_b.id, "uploads/report.csv", content.decode())
+        other_leaf = root / UPLOADS_SUBDIR / str(conversation_b.id) / "uploads" / "report.csv"
+
+        assert remove_synced_copy(workspace_store, artifact_a) is True
+        assert other_leaf.read_bytes() == content
+
+    assert not (root / UPLOADS_SUBDIR / str(conversation_a.id) / "uploads" / "report.csv").exists()
+    assert other_leaf.read_bytes() == content

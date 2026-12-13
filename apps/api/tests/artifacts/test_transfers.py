@@ -2,10 +2,12 @@ import base64
 import hashlib
 import json
 import uuid
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
 
+import src.openship.artifacts.service as artifacts_service
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.artifacts.models import ArtifactQuota
 from src.openship.artifacts.service import (
@@ -20,8 +22,9 @@ from src.openship.auth.models import User
 from src.openship.chat.models import Conversation
 from src.openship.config import settings
 from src.openship.database.session import SessionLocal
-from src.openship.runs.models import Run
+from src.openship.runs.models import Event, Run
 from src.openship.workspace.models import Project
+from src.openship.workspace.store import ConversationWorkspaceStore, WorkspaceStoreError
 
 
 def _conversation(db):
@@ -279,3 +282,224 @@ def test_reservation_rejects_conversation_project_mismatch():
         assert error.value.status_code == 404
     finally:
         db.close()
+
+
+# --- Review E3: the artifact delete takes its synced workspace copy with it ---
+#
+# The workspace-sync consumer lands `uploads/<sanitized display_name>` beside
+# the conversation. Deleting the artifact must take that copy with it, but only
+# when the leaf's recorded sha256 is exactly the artifact's, and never at the
+# cost of the delete: every workspace-side failure is swallowed after the row
+# is tombstoned, leaving the delete's own validation, quota transfer and event
+# publishing exactly as they were.
+
+_WORKSPACE_SUBDIR = "workspaces"
+
+
+def _workspace_volume(monkeypatch, tmp_path) -> Path:
+    """Point the configured workspace root at an empty volume; return that root."""
+    root = tmp_path / "workspace-volume"
+    root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "workspace_root", root)
+    return root
+
+
+def _upload_leaf(root: Path, conversation_id: uuid.UUID, name: str) -> Path:
+    return root / _WORKSPACE_SUBDIR / str(conversation_id) / "uploads" / name
+
+
+def _ready_upload(db, project, conversation, content: bytes, display_name: str):
+    """A ready upload artifact whose recorded sha256 is the digest of `content`."""
+    digest = hashlib.sha256(content).hexdigest()
+    artifact = reserve_artifact(
+        db,
+        conversation.id,
+        project.id,
+        len(content),
+        "upload",
+        str(uuid.uuid4()),
+        expected_sha256=digest,
+        display_name=display_name,
+        media_type="text/plain",
+        source="upload",
+    )
+    mark_artifact_ready(
+        db,
+        artifact.id,
+        ArtifactRef(
+            id=artifact.id,
+            sha256=digest,
+            size_bytes=len(content),
+            media_type="text/plain",
+        ),
+    )
+    db.commit()
+    return artifact
+
+
+def _delete(db, user_id, artifact_id) -> str:
+    """The route's service sequence: durable tombstone, then finish the delete."""
+    begin_artifact_delete(db, user_id, artifact_id)
+    db.commit()
+    deleted = finish_artifact_delete(db, artifact_id)
+    db.commit()
+    return deleted.status
+
+
+def test_delete_removes_the_synced_copy_and_keeps_its_own_transfers(monkeypatch, tmp_path):
+    root = _workspace_volume(monkeypatch, tmp_path)
+    workspace_store = ConversationWorkspaceStore(root)
+    content = b"report body\n"
+    db = SessionLocal()
+    try:
+        project, conversation = _conversation(db)
+        artifact = _ready_upload(db, project, conversation, content, "report.csv")
+        workspace_store.write_file(conversation.id, "uploads/report.csv", content.decode())
+        status = _delete(db, conversation.user_id, artifact.id)
+        quotas = db.query(ArtifactQuota).filter(ArtifactQuota.project_id == project.id).all()
+        # The route publishes `artifact.deleted`; the delete path adds no event,
+        # no status value and no row of its own.
+        events = db.query(Event).filter_by(conversation_id=conversation.id).count()
+        conversation_id = conversation.id
+    finally:
+        db.close()
+
+    assert status == "deleted"
+    assert len(quotas) == 2
+    assert all(row.committed_bytes == 0 and row.committed_count == 0 for row in quotas)
+    assert events == 0
+    assert not _upload_leaf(root, conversation_id, "report.csv").exists()
+
+
+def test_delete_leaves_a_diverged_sync_copy_in_place_and_still_finishes(monkeypatch, tmp_path):
+    root = _workspace_volume(monkeypatch, tmp_path)
+    workspace_store = ConversationWorkspaceStore(root)
+    content = b"the artifact's own bytes\n"
+    diverged = b"somebody else wrote this file\n"
+    db = SessionLocal()
+    try:
+        project, conversation = _conversation(db)
+        artifact = _ready_upload(db, project, conversation, content, "report.csv")
+        workspace_store.write_file(conversation.id, "uploads/report.csv", diverged.decode())
+        status = _delete(db, conversation.user_id, artifact.id)
+        quotas = db.query(ArtifactQuota).filter(ArtifactQuota.project_id == project.id).all()
+        conversation_id = conversation.id
+    finally:
+        db.close()
+
+    assert status == "deleted"
+    assert all(row.committed_bytes == 0 and row.committed_count == 0 for row in quotas)
+    assert _upload_leaf(root, conversation_id, "report.csv").read_bytes() == diverged
+
+
+def test_delete_finishes_when_the_sync_copy_is_missing(monkeypatch, tmp_path):
+    root = _workspace_volume(monkeypatch, tmp_path)
+    content = b"never synced into the workspace\n"
+    db = SessionLocal()
+    try:
+        project, conversation = _conversation(db)
+        artifact = _ready_upload(db, project, conversation, content, "report.csv")
+        status = _delete(db, conversation.user_id, artifact.id)
+        conversation_id = conversation.id
+    finally:
+        db.close()
+
+    assert status == "deleted"
+    # No workspace volume traffic for a conversation that never had a copy:
+    # the delete does not materialize the conversation dir.
+    assert not (root / _WORKSPACE_SUBDIR / str(conversation_id)).exists()
+
+
+def test_delete_finishes_and_removes_nothing_for_a_symlinked_sync_copy(monkeypatch, tmp_path):
+    root = _workspace_volume(monkeypatch, tmp_path)
+    workspace_store = ConversationWorkspaceStore(root)
+    content = b"the artifact's own bytes\n"
+    db = SessionLocal()
+    try:
+        project, conversation = _conversation(db)
+        artifact = _ready_upload(db, project, conversation, content, "report.csv")
+        workspace_store.write_file(conversation.id, "keep.txt", content.decode())
+        workspace_store.mkdir(conversation.id, "uploads")
+        _upload_leaf(root, conversation.id, "report.csv").symlink_to("../keep.txt")
+        status = _delete(db, conversation.user_id, artifact.id)
+        conversation_id = conversation.id
+    finally:
+        db.close()
+
+    assert status == "deleted"
+    leaf = _upload_leaf(root, conversation_id, "report.csv")
+    assert leaf.is_symlink()
+    assert (root / _WORKSPACE_SUBDIR / str(conversation_id) / "keep.txt").read_bytes() == content
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        OSError("workspace volume is down"),
+        WorkspaceStoreError("workspace_unavailable", "workspace root is not readable"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "not text"),
+        ValueError("workspace quota limits must be >= 1"),
+        TypeError("display_name is not a str"),
+        AttributeError("'NoneType' object has no attribute 'replace'"),
+    ],
+)
+def test_delete_swallows_every_workspace_side_failure(monkeypatch, tmp_path, caplog, failure):
+    root = _workspace_volume(monkeypatch, tmp_path)
+    workspace_store = ConversationWorkspaceStore(root)
+    content = b"report body\n"
+
+    def exploding_store():
+        raise failure
+
+    monkeypatch.setattr(artifacts_service, "build_workspace_store", exploding_store)
+    caplog.set_level("DEBUG")
+    db = SessionLocal()
+    try:
+        project, conversation = _conversation(db)
+        artifact = _ready_upload(db, project, conversation, content, "report.csv")
+        workspace_store.write_file(conversation.id, "uploads/report.csv", content.decode())
+        status = _delete(db, conversation.user_id, artifact.id)
+        quotas = db.query(ArtifactQuota).filter(ArtifactQuota.project_id == project.id).all()
+        conversation_id = conversation.id
+    finally:
+        db.close()
+
+    assert status == "deleted"
+    assert all(row.committed_bytes == 0 and row.committed_count == 0 for row in quotas)
+    assert _upload_leaf(root, conversation_id, "report.csv").read_bytes() == content
+    assert any(record.levelname == "DEBUG" for record in caplog.records)
+
+
+def test_delete_still_refuses_a_staging_artifact_and_leaves_its_sync_copy(monkeypatch, tmp_path):
+    """The delete's own door stays shut: a refused delete removes no workspace bytes."""
+    root = _workspace_volume(monkeypatch, tmp_path)
+    workspace_store = ConversationWorkspaceStore(root)
+    content = b"reservation only\n"
+    digest = hashlib.sha256(content).hexdigest()
+    db = SessionLocal()
+    try:
+        project, conversation = _conversation(db)
+        artifact = reserve_artifact(
+            db,
+            conversation.id,
+            project.id,
+            len(content),
+            "upload",
+            str(uuid.uuid4()),
+            expected_sha256=digest,
+            display_name="report.csv",
+            media_type="text/plain",
+            source="upload",
+        )
+        db.commit()
+        workspace_store.write_file(conversation.id, "uploads/report.csv", content.decode())
+        with pytest.raises(HTTPException) as error:
+            begin_artifact_delete(db, conversation.user_id, artifact.id)
+        assert error.value.status_code == 409
+        db.rollback()
+        assert artifact.status == "staging"
+        conversation_id = conversation.id
+    finally:
+        db.close()
+
+    assert _upload_leaf(root, conversation_id, "report.csv").read_bytes() == content

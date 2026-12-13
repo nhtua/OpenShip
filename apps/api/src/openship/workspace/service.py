@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -9,19 +10,32 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from src.openship.artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
-from src.openship.artifacts.models import ArtifactQuota
+from src.openship.artifacts.models import Artifact, ArtifactQuota
 from src.openship.chat.models import Conversation
 from src.openship.config import settings
 
 from .factory import build_workspace_store
 from .models import ConversationWorkspace
 from .schemas import WorkspaceQuotaSummary, WorkspaceSummary
-from .store import WorkspaceStoreError
+from .store import (
+    ConversationWorkspaceStore,
+    WorkspaceStoreError,
+    _map_open_error,
+    _parse_rel_path,
+    _reject_reserved_parts,
+    _validate_conversation_id,
+)
 
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceServiceError(Exception):
     code: str
+
+
+#: Store codes that mean "there is no copy of this artifact to release": the
+#: target is absent, or it is not a single-named regular file. `remove_synced_copy`
+#: answers "nothing removed" for them; hostile state keeps raising.
+_NO_REMOVAL_CODES = frozenset({"path_not_found", "not_regular_file"})
 
 
 def _fs_usage(conversation_id: uuid.UUID) -> tuple[int, int]:
@@ -172,3 +186,105 @@ def ensure_workspace(
         db.flush()
 
     return _workspace_summary(db, workspace)
+
+
+def _unlink_matching_copy(
+    store: ConversationWorkspaceStore, conv_id: uuid.UUID, parts: tuple[str, ...], sha256: str
+) -> bool:
+    """Unlink `parts` under the conversation's write lock when its bytes hash to `sha256`.
+
+    Every step is descriptor-relative, so the leaf that is hashed is the leaf at
+    that name: a digest match, the same inode at unlink time, and an
+    unlinked-regular single-named file are all required before the unlink.
+    """
+    leaf = parts[-1]
+    root_fd = store._open_root()
+    try:
+        conv_fd, _ = store._open_conv_dir(root_fd, conv_id, create=False)
+        try:
+            parent_fd = store._open_dir_rel(conv_fd, parts[:-1], create=False)
+            try:
+                file_fd, _st = store._open_regular_file(parent_fd, leaf)
+                try:
+                    if store._hash_fd(file_fd) != sha256:
+                        return False
+                    try:
+                        path_st = os.lstat(leaf, dir_fd=parent_fd)
+                    except OSError:
+                        # The leaf is gone: there is nothing left to remove.
+                        return False
+                    hashed_st = os.fstat(file_fd)
+                    if (path_st.st_dev, path_st.st_ino) != (
+                        hashed_st.st_dev,
+                        hashed_st.st_ino,
+                    ):
+                        # A replacement landed after the hash: the bytes that
+                        # matched are not the bytes at this name now.
+                        return False
+                    try:
+                        os.unlink(leaf, dir_fd=parent_fd)
+                    except OSError as exc:
+                        raise _map_open_error(exc, f"failed to remove {leaf}") from exc
+                    return True
+                finally:
+                    os.close(file_fd)
+            finally:
+                os.close(parent_fd)
+        finally:
+            os.close(conv_fd)
+    finally:
+        os.close(root_fd)
+
+
+def remove_synced_copy(store: ConversationWorkspaceStore, artifact: Artifact) -> bool:
+    """Delete the workspace leaf that mirrors this artifact's bytes, on exact match only.
+
+    Review E3: the sync consumer writes `uploads/<sanitized display_name>` for
+    this artifact's conversation, and this is that copy's matching release door.
+    The leaf is resolved with the consumer's own sanitizer, opened under the
+    conversation write lock (the lock every writer of this conversation takes),
+    hashed, and unlinked only when the digest on disk equals the artifact's
+    recorded sha256 on the very inode that was hashed. The artifact's recorded
+    sha256 is the whole rule, exactly as it is the sync's idempotency key.
+
+    A target that is not provably this artifact's copy is left alone and
+    reported as no removal: an absent conversation dir, `uploads/` dir, or leaf
+    (`path_not_found`), a leaf with more than one name (`not_regular_file`), a
+    digest that differs, or a leaf a foreign writer replaced between the hash
+    and the unlink. The conversation dir is probed read-side first, so a
+    conversation that never had a copy pays nothing here: no dir, no lock file.
+    Hostile or unavailable state (`symlink_not_allowed`, an unreadable root, an
+    unlink that fails) keeps raising: this door reports what it found, and the
+    caller decides what a workspace failure means.
+    """
+    # Imported here, not at module scope: the consumer's sanitizer authored the
+    # leaf name, and a module-level import would close the import cycle
+    # artifacts.service -> workspace.service -> the sync consumer ->
+    # artifacts.maintenance -> artifacts.service.
+    from ..messaging.workspace_sync_consumer import _sanitize_upload_filename
+
+    conv_id = _validate_conversation_id(artifact.conversation_id)
+    parts = _parse_rel_path(
+        f"uploads/{_sanitize_upload_filename(artifact.display_name, artifact.id)}",
+        allow_root=False,
+    )
+    _reject_reserved_parts(parts)
+
+    root_fd = store._open_root()
+    try:
+        probe_fd, _ = store._open_conv_dir(root_fd, conv_id, create=False)
+        os.close(probe_fd)
+    except WorkspaceStoreError as exc:
+        if exc.code in _NO_REMOVAL_CODES:
+            return False
+        raise
+    finally:
+        os.close(root_fd)
+
+    with store._conversation_write_lock(conv_id):
+        try:
+            return _unlink_matching_copy(store, conv_id, parts, artifact.sha256)
+        except WorkspaceStoreError as exc:
+            if exc.code in _NO_REMOVAL_CODES:
+                return False
+            raise
