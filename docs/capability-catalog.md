@@ -54,4 +54,8 @@ The workspace family is five capabilities. Review S1 collapsed the former ten (f
 
 - **Limits never loosen on merge.** A merged manifest's `limits` are the union of its operations' declared limits: every named key keeps the value any merged operation declared (the maximum). No cap, tier, tombstone door, reserved-name filter, authorization check, or output policy may be weakened by a merge.
 - **No shims.** A retired capability id is removed from the catalog, the registry, `TOOL_ENABLED_IDS` expectations, the web toggles, and fixtures in the same change. Dispatchers accept only the merged ids.
+- **Upgrading `TOOL_ENABLED_IDS`.** `TOOL_ENABLED_IDS` is a deployment ceiling, not a default allow-list: unset is the default (`.env.example` says to leave it unset) and means no ceiling, so normal operator enablement applies and the merge had no populated default list to migrate.
+  A deployment that set one must rewrite it for the merge `1c60f673`: list the five post-merge ids `workspace_read`, `workspace_fs`, `workspace_write_file`, `workspace_edit_file`, `workspace_register_artifact`.
+  Drop the retired ids: `workspace_list_dir`, `workspace_read_file`, `workspace_glob`, `workspace_grep`, `workspace_mkdir`, `workspace_move`, `workspace_delete`.
+  A stale ceiling fails closed, not open: retired ids match no capability, so every workspace tool falls outside the ceiling and is disabled, and no tool is enabled that should not be. Check here first when a deployment reports missing workspace tools after an upgrade.
 - **Schema versions.** Merged multi-operation manifests are schema version 2 (the only version with an `operations` field); single-operation manifests stay version 1.
