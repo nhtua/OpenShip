@@ -1438,6 +1438,7 @@ def test_maintained_takeover_during_artifact_read_fences_stale_binder(
                 logical_call_id=f"q3b:{uuid.uuid4()}",
                 ref=read_ref,
                 arguments={
+                    "operation": "read_file",
                     "path": "evidence.txt",
                     "start_line": 1,
                     "max_lines": 8,
@@ -2178,6 +2179,7 @@ def test_owned_workspace_binding_rechecks_expired_lease_before_commit(
                 logical_call_id=f"lease-check:{uuid.uuid4()}",
                 ref=read_ref,
                 arguments={
+                    "operation": "read_file",
                     "path": "lease.txt",
                     "start_line": 1,
                     "max_lines": 8,

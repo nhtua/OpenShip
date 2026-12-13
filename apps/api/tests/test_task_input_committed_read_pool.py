@@ -65,7 +65,9 @@ def _persist_workspace_read(lane, artifact, operation_id):
         capability_id="workspace_read",
         capability_version="1.0.0",
         manifest_digest="a" * 64,
-        arguments_json=json.dumps({"path": "binding.txt", "start_line": 1}),
+        arguments_json=json.dumps(
+            {"operation": "read_file", "path": "binding.txt", "start_line": 1}
+        ),
         arguments_digest="b" * 64,
         request_digest="c" * 64,
         configuration_revision="q2",

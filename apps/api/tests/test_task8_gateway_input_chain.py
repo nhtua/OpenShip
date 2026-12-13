@@ -630,6 +630,7 @@ async def test_gateway_dispatch_rehydrates_persisted_task_pin_and_stages_exact_b
                 logical_call_id="consumer:producer-only-capability",
                 ref=read_ref,
                 arguments={
+                    "operation": "read_file",
                     "path": "source.txt",
                     "start_line": 1,
                     "max_lines": 50,
