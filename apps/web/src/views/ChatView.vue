@@ -132,25 +132,90 @@ const syncedWorkspacePaths = computed(() => {
   return conversationId ? [...(artifacts.syncedPathsByConversation.get(conversationId) ?? [])] : []
 })
 
+// The panel's map is a fact about NOW plus the history that produced it, so each
+// mapping carries WHEN it became true. An operation that ran before that instant
+// describes a world the mapping is not part of and must not touch it.
+type ArtifactPathMapping = { path: string; since: string }
+
+const TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d{1,9}))?(?:(Z|z)|([+-])(\d{2}):?(\d{2}))?$/
+
+// A `created_at` as a comparable instant: epoch seconds plus a microsecond
+// fraction. A trailing `Z` is the same as `+00:00`, the numeric offset is
+// subtracted, and 0-9 fractional digits are read as the decimal fraction they
+// name. A lexicographic string compare is wrong the moment the formats differ
+// ('.2' names a LATER instant than '.199999'; '05:00:00-08:00' is 13:00Z, after
+// '12:00:00Z'), and `Date.parse` collapses the sub-millisecond digits the API's
+// `(created_at, id)` order in `execution/reads.py` depends on.
+function timestampInstant(value: string | null | undefined): [number, number] | null {
+  const match = value ? TIMESTAMP_PATTERN.exec(value) : null
+  if (!match) return null
+  const epochMs = Date.UTC(
+    Number(match[1]), Number(match[2]) - 1, Number(match[3]),
+    Number(match[4]), Number(match[5]), Number(match[6] ?? '0'),
+  )
+  const offsetSign = match[9] === '-' ? -1 : 1
+  const offsetSeconds = match[9] ? offsetSign * (Number(match[10]) * 3600 + Number(match[11]) * 60) : 0
+  return [Math.floor(epochMs / 1000) - offsetSeconds, Number((match[7] ?? '0').padEnd(6, '0').slice(0, 6))]
+}
+
+// The API's own read order: the instant, then the id on equality. An
+// unparseable timestamp sorts first, the way the empty string did before.
+function compareTimestamps(left: string | null | undefined, right: string | null | undefined): number {
+  const leftInstant = timestampInstant(left)
+  const rightInstant = timestampInstant(right)
+  if (!leftInstant || !rightInstant) return leftInstant ? 1 : rightInstant ? -1 : 0
+  if (leftInstant[0] !== rightInstant[0]) return leftInstant[0] < rightInstant[0] ? -1 : 1
+  if (leftInstant[1] !== rightInstant[1]) return leftInstant[1] < rightInstant[1] ? -1 : 1
+  return 0
+}
+
+// The replay cutoff, inclusive: an operation reaches a mapping when it ran at or
+// after the instant that mapping became true. A mapping with no readable
+// baseline keeps the old no-cutoff behaviour.
+function ranAtOrAfter(operationCreatedAt: string | null | undefined, mapping: ArtifactPathMapping): boolean {
+  const operation = timestampInstant(operationCreatedAt)
+  const baseline = timestampInstant(mapping.since)
+  if (!operation || !baseline) return true
+  if (operation[0] !== baseline[0]) return operation[0] > baseline[0]
+  return operation[1] >= baseline[1]
+}
+
 // A workspace move relocates the bytes an artifact row points at: every path at
 // or under the source moves with it, so one artifact keeps one row and one path.
-function applyWorkspaceMove(paths: Record<string, string>, srcPath: string, dstPath: string): void {
-  for (const artifactId of Object.keys(paths)) {
-    const known = paths[artifactId]
-    if (known === srcPath) paths[artifactId] = dstPath
-    else if (known.startsWith(`${srcPath}/`)) paths[artifactId] = `${dstPath}/${known.slice(srcPath.length + 1)}`
+// A mapping established AFTER the move keeps its own path — the move predates it.
+function applyWorkspaceMove(
+  mappings: Record<string, ArtifactPathMapping>,
+  srcPath: string,
+  dstPath: string,
+  operationCreatedAt: string,
+): void {
+  for (const artifactId of Object.keys(mappings)) {
+    const known = mappings[artifactId]
+    if (!ranAtOrAfter(operationCreatedAt, known)) continue
+    if (known.path === srcPath) mappings[artifactId] = { path: dstPath, since: known.since }
+    else if (known.path.startsWith(`${srcPath}/`)) {
+      mappings[artifactId] = { path: `${dstPath}/${known.path.slice(srcPath.length + 1)}`, since: known.since }
+    }
   }
 }
 
 // Registering a file from the explorer is a request this view made with the path
-// in it: the artifact id the response names is paired with that exact path.
-const manualArtifactPaths = ref<Map<string, Record<string, string>>>(new Map())
+// in it: the artifact id the response names is paired with that exact path, and
+// the summary the register door returned names when that became true.
+const manualArtifactPaths = ref<Map<string, Record<string, ArtifactPathMapping>>>(new Map())
 
-function recordRegisteredPath(conversationId: string, artifactId: string, workspacePath: string): void {
+function recordRegisteredPath(
+  conversationId: string,
+  artifactId: string,
+  workspacePath: string,
+  registeredAt: string,
+): void {
   if (!conversationId || !artifactId || !workspacePath) return
   const known = manualArtifactPaths.value.get(conversationId) ?? {}
-  if (known[artifactId] === workspacePath) return
-  manualArtifactPaths.value.set(conversationId, { ...known, [artifactId]: workspacePath })
+  const mapping = { path: workspacePath, since: registeredAt }
+  if (known[artifactId]?.path === mapping.path && known[artifactId]?.since === mapping.since) return
+  manualArtifactPaths.value.set(conversationId, { ...known, [artifactId]: mapping })
 }
 
 // The panel's artifact id -> path map, rebuilt on every read from durable state:
@@ -161,33 +226,46 @@ function recordRegisteredPath(conversationId: string, artifactId: string, worksp
 // names the path it removed) replay ON TOP in the order they ran. A derived
 // map cannot go stale — the terminal run event, the manual refresh, and a move
 // all reload that state, and the map follows it.
+//
+// The seed is current truth and the records are the FULL history, so the replay
+// is scoped per mapping: an effect reaches a mapping only when its operation ran
+// at or after the moment that mapping became true (its `since`). Without that
+// cutoff, the history erases the present — a delete of out/a from before a
+// registration of out/a drops the mapping the files list just seeded, and an
+// older move of out/a relocates a path that was never moved.
 const conversationArtifactPaths = computed(() => {
   const conversationId = chat.currentConversation?.id
   if (!conversationId) return {}
-  const paths: Record<string, string> = {}
+  const mappings: Record<string, ArtifactPathMapping> = {}
+  // The durable row is CURRENT truth: its path is what the registration door
+  // persisted, and its created_at is when that became true.
   for (const file of conversationFiles.value) {
-    if (file.workspace_path) paths[file.id] = file.workspace_path
+    if (file.workspace_path) mappings[file.id] = { path: file.workspace_path, since: file.created_at }
   }
-  Object.assign(paths, manualArtifactPaths.value.get(conversationId) ?? {})
+  Object.assign(mappings, manualArtifactPaths.value.get(conversationId) ?? {})
   const ordered = conversationOperations.value
     .filter((operation) => operation.status === 'succeeded' && operation.capability_id.startsWith('workspace_'))
     .sort((left, right) => {
       // The map replays operations in the order they ran: a register's path is
       // what the later moves and deletes of the same run leave behind. Compare
-      // the FULL timestamp string — Date.parse collapses sub-millisecond
-      // differences into one millisecond and would re-order by id, unlike the
-      // API read, which orders by the exact (created_at, id).
-      const leftTime = left.created_at ?? ''
-      const rightTime = right.created_at ?? ''
-      if (leftTime !== rightTime) return leftTime < rightTime ? -1 : 1
+      // normalized instants, matching the API read's exact (created_at, id)
+      // order; a string compare is order-blind across offsets and precisions.
+      const byTime = compareTimestamps(left.created_at ?? '', right.created_at ?? '')
+      if (byTime) return byTime
       return left.id < right.id ? -1 : 1
     })
   for (const operation of ordered) {
     const result = operation.result
     if (!result) continue
+    const at = operation.created_at ?? ''
     if (operation.capability_id === 'workspace_register_artifact') {
       if (typeof result.artifact_id === 'string' && typeof result.path === 'string') {
-        paths[result.artifact_id] = result.path
+        // A run-driven registration: the mapping is true from this operation on,
+        // so its own later state — the moves and deletes after it — relocates it.
+        // A mapping the files list seeded from a LATER registration is a newer
+        // fact, so this register leaves it alone, as every other effect does.
+        const known = mappings[result.artifact_id]
+        if (!known || ranAtOrAfter(at, known)) mappings[result.artifact_id] = { path: result.path, since: at }
       }
     } else if (operation.capability_id === 'workspace_fs') {
       // The merged workspace_fs capability carries mkdir, move, and delete,
@@ -198,27 +276,36 @@ const conversationArtifactPaths = computed(() => {
         // An overwrite move replaces the bytes at the destination: any OTHER
         // artifact mapped there no longer holds them, so its mapping leaves
         // before the moving artifact takes the path. The move result carries
-        // only the endpoints — the collision is read off the map.
-        for (const artifactId of Object.keys(paths)) {
-          if (paths[artifactId] === result.dst_path) delete paths[artifactId]
+        // only the endpoints — the collision is read off the map, and only for
+        // mappings the move can reach: one registered after the move is a newer
+        // fact the move says nothing about.
+        for (const artifactId of Object.keys(mappings)) {
+          const known = mappings[artifactId]
+          if (known.path === result.dst_path && ranAtOrAfter(at, known)) delete mappings[artifactId]
         }
-        applyWorkspaceMove(paths, result.src_path, result.dst_path)
+        applyWorkspaceMove(mappings, result.src_path, result.dst_path, at)
       } else if (result.deleted === true && typeof result.path === 'string') {
         // A succeeded delete names the path it removed: the mapping leaves the
         // map, and so does every mapping under it when a directory was deleted.
-        // The artifact ROW stays — the artifact outlives the file.
-        for (const artifactId of Object.keys(paths)) {
-          const known = paths[artifactId]
-          if (known === result.path || known.startsWith(`${result.path}/`)) delete paths[artifactId]
+        // The artifact ROW stays — the artifact outlives the file. A mapping
+        // registered after the delete (the file written back and registered
+        // again) is newer than the delete's fact, so the delete leaves it.
+        for (const artifactId of Object.keys(mappings)) {
+          const known = mappings[artifactId]
+          if (
+            (known.path === result.path || known.path.startsWith(`${result.path}/`))
+            && ranAtOrAfter(at, known)
+          ) delete mappings[artifactId]
         }
       }
     }
   }
   // Rows follow the artifacts list: a deleted artifact's path leaves the map with
   // it, so its badge never outlives the row.
+  const paths: Record<string, string> = {}
   const listed = new Set(conversationFiles.value.filter((file) => file.status === 'ready').map((file) => file.id))
-  for (const artifactId of Object.keys(paths)) {
-    if (!listed.has(artifactId)) delete paths[artifactId]
+  for (const artifactId of Object.keys(mappings)) {
+    if (listed.has(artifactId)) paths[artifactId] = mappings[artifactId].path
   }
   return paths
 })
@@ -713,7 +800,10 @@ function handleDownloadTreeFile(conversationId: string, path: string, name: stri
 function registerTreeFile(conversationId: string, path: string) {
   if (chat.currentConversationReadOnly) return
   void artifacts.registerWorkspaceFile(conversationId, path).then((artifact) => {
-    if (artifact) recordRegisteredPath(conversationId, artifact.id, path)
+    // The register door returns the summary it persisted: its workspace_path is
+    // the normalized path, and its created_at is the proven instant the mapping
+    // became true. No clock here — the same fields a reload seeds from.
+    if (artifact) recordRegisteredPath(conversationId, artifact.id, artifact.workspace_path ?? path, artifact.created_at)
   })
 }
 

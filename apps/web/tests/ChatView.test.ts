@@ -257,6 +257,72 @@ function searchOperation(id: string, runId: string, createdAt: string): ToolOper
   }
 }
 
+// A files-list row that carries the durable workspace path: the registration
+// door persisted the path NEXT TO the instant the registration happened, and
+// that instant is the mapping's baseline — the replay may only change a mapping
+// from operations that ran at or after it.
+function seededArtifact(id: string, name: string, workspacePath: string, createdAt: string): ArtifactSummary {
+  return { ...artifactSummary(id, name, createdAt), workspace_path: workspacePath }
+}
+
+function panelTree(entries: Array<{ path: string; name: string; size: number }>): void {
+  mockWorkspaceApi.getTree.mockResolvedValue({
+    data: {
+      path: '.',
+      entries: entries.map((entry) => ({ ...entry, type: 'file' as const })),
+      truncated: false,
+      next_cursor: null,
+      hidden_entries: 0,
+    },
+  } as never)
+}
+
+// The artifact row shows its workspace path as an attribute; a row with no
+// mapping shows no such element.
+function mappedPath(artifactId: string): string | null {
+  const element = document.body.querySelector(
+    `[data-artifact-id="${artifactId}"] [data-testid="conversation-file-path"]`,
+  )
+  return element ? element.textContent : null
+}
+
+function entryBadge(path: string): boolean {
+  return Boolean(
+    document.body.querySelector(`[data-entry-path="${path}"] [data-testid="workspace-entry-artifact-badge"]`),
+  )
+}
+
+function terminalRunEvent(id: string, sequence: number): void {
+  useChatStore().processDurableEvent({
+    id,
+    conversation_id: 'c1',
+    run_id: 'run-1',
+    sequence,
+    type: 'run.succeeded',
+    payload: {},
+    created_at: '',
+  } as never)
+}
+
+// Operation records reach the map through Vue's nextTick queue, and a run's
+// terminal event reloads the durable reads on top of that. Drain both queues
+// before reading the map, so the assertion sees the replay, not a pending tick.
+async function settle(): Promise<void> {
+  for (let index = 0; index < 4; index += 1) {
+    await nextTick()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+}
+
+async function openAllFilesTab(
+  wrapper: { find: (selector: string) => { exists: () => boolean }; get: (selector: string) => { trigger: (event: string) => Promise<void> } },
+): Promise<void> {
+  await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
+  await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
+  document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+  await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+}
+
 describe('ChatView', () => {
   beforeEach(() => {
     document.body.innerHTML = ''
@@ -2053,5 +2119,280 @@ describe('ChatView', () => {
     ).toBe('src/main.py'), { timeout: wait })
     expect(document.body.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
     reload.wrapper.unmount()
+  })
+
+  it('keeps a path the files list persisted after a delete that succeeded before the registration', async () => {
+    // The reviewer's window: the run deleted out/a at t0; the file was written
+    // back and registered from the Files panel at t1. The re-registration is a
+    // REST call, so NO operation record names it — the durable files list is
+    // the only place the panel learns out/a is mapped again. On reload the
+    // history replay must not let the older delete erase the newer fact.
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([
+      seededArtifact('artifact-reg-k1', 'main.py', 'out/a', '2026-10-20T12:00:10Z'),
+    ]) as never)
+    panelTree([{ path: 'out/a', name: 'main.py', size: 42 }])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+    // The reload seeds the mapping from the durable row.
+    expect(mappedPath('artifact-reg-k1')).toBe('out/a')
+
+    const del = deleteOperation('op-delete-k1', 'run-1', '2026-10-20T12:00:00Z', 'out/a')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[del.id, del]]))
+    terminalRunEvent('evt-run-succeeded-k1', 1)
+    await settle()
+
+    expect(mappedPath('artifact-reg-k1')).toBe('out/a')
+    expect(entryBadge('out/a')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps a path the files list persisted after a move of that path ran before the registration', async () => {
+    // out/a -> out/b succeeded at t0. The artifact was registered AT out/a at
+    // t1, so the older move describes a world this mapping is not part of: it
+    // must not relocate the newer registration to out/b.
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([
+      seededArtifact('artifact-reg-k2', 'main.py', 'out/a', '2026-10-20T12:00:10Z'),
+    ]) as never)
+    panelTree([
+      { path: 'out/a', name: 'main.py', size: 42 },
+      { path: 'out/b', name: 'b.py', size: 8 },
+    ])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+    expect(mappedPath('artifact-reg-k2')).toBe('out/a')
+
+    const move = moveOperation('op-move-k2', 'run-1', '2026-10-20T12:00:00Z', 'out/a', 'out/b')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[move.id, move]]))
+    terminalRunEvent('evt-run-succeeded-k2', 1)
+    await settle()
+
+    expect(mappedPath('artifact-reg-k2')).toBe('out/a')
+    expect(entryBadge('out/a')).toBe(true)
+    expect(entryBadge('out/b')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps a path the files list persisted when an overwrite move onto it ran before the registration', async () => {
+    // A move at t0 lands on out/a, where an explorer registered its own file at
+    // t1. The t0 collision sweep may clear mappings that existed then; the
+    // registration is newer, so it keeps out/a — and the moving artifact of the
+    // t0 move owns out/a too, because its bytes are there.
+    const mover = artifactSummary('artifact-run-k3', 'draft.md', '2026-10-20T11:59:50Z')
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([
+      mover,
+      seededArtifact('artifact-reg-k3', 'main.py', 'out/a', '2026-10-20T12:00:10Z'),
+    ]) as never)
+    panelTree([
+      { path: 'out/a', name: 'main.py', size: 42 },
+      { path: 'draft/a', name: 'draft.md', size: 64 },
+    ])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+
+    const registerMover = registerOperation('op-register-k3', 'run-1', '2026-10-20T11:59:50Z', 'draft/a', 'artifact-run-k3', [mover])
+    const move = moveOperation('op-move-k3', 'run-1', '2026-10-20T12:00:00Z', 'draft/a', 'out/a')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[registerMover.id, registerMover], [move.id, move]]))
+    terminalRunEvent('evt-run-succeeded-k3', 1)
+    await settle()
+
+    // The moving artifact of the t0 move owns the destination; the t1
+    // registration is not cleared by it.
+    expect(mappedPath('artifact-run-k3')).toBe('out/a')
+    expect(mappedPath('artifact-reg-k3')).toBe('out/a')
+    expect(document.body.querySelector('[data-artifact-id="artifact-reg-k3"]')).toBeTruthy()
+    expect(entryBadge('out/a')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('drops the seeded mappings when a delete succeeds after the registrations', async () => {
+    // NO REGRESSION: the cutoff is inclusive, so a delete that ran after a
+    // registration still drops that mapping, including the seeded descendants
+    // under a deleted directory. The rows stay — the artifacts outlive the files.
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([
+      seededArtifact('artifact-reg-k4', 'report.md', 'out/report.md', '2026-10-20T12:00:10Z'),
+      seededArtifact('artifact-reg-k4b', 'deep.md', 'out/notes/deep.md', '2026-10-20T12:00:11Z'),
+      seededArtifact('artifact-reg-k4c', 'other.md', 'keep/other.md', '2026-10-20T12:00:12Z'),
+    ]) as never)
+    panelTree([
+      { path: 'out/report.md', name: 'report.md', size: 64 },
+      { path: 'out/notes/deep.md', name: 'deep.md', size: 8 },
+      { path: 'keep/other.md', name: 'other.md', size: 16 },
+    ])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+    expect(mappedPath('artifact-reg-k4')).toBe('out/report.md')
+    expect(mappedPath('artifact-reg-k4b')).toBe('out/notes/deep.md')
+
+    const del = deleteOperation('op-delete-k4', 'run-1', '2026-10-20T12:00:20Z', 'out')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[del.id, del]]))
+    terminalRunEvent('evt-run-succeeded-k4', 1)
+    await settle()
+
+    expect(mappedPath('artifact-reg-k4')).toBeNull()
+    expect(mappedPath('artifact-reg-k4b')).toBeNull()
+    expect(mappedPath('artifact-reg-k4c')).toBe('keep/other.md')
+    expect(document.body.querySelector('[data-artifact-id="artifact-reg-k4"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-artifact-id="artifact-reg-k4b"]')).toBeTruthy()
+    expect(entryBadge('out/report.md')).toBe(false)
+    expect(entryBadge('out/notes/deep.md')).toBe(false)
+    expect(entryBadge('keep/other.md')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('follows a move that lands on an operation-established mapping below a millisecond later', async () => {
+    // A run-driven register at t0 establishes the mapping with the register's
+    // own created_at as its baseline. The move 0.5 ms later is at-or-after that
+    // baseline, so the mapping follows the file to the post-move path.
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([panelArtifactSummary]) as never)
+    panelTree([{ path: 'ship/report.md', name: 'report.md', size: 64 }])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+
+    const register = registerOperation('op-register-k5', 'run-1', '2026-12-12T10:00:00.100000+00:00', 'out/report.md', 'artifact-run-1')
+    const move = moveOperation('op-move-k5', 'run-1', '2026-12-12T10:00:00.100500+00:00', 'out', 'ship')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[move.id, move], [register.id, register]]))
+    terminalRunEvent('evt-run-succeeded-k5', 1)
+    await settle()
+
+    expect(mappedPath('artifact-run-1')).toBe('ship/report.md')
+    expect(entryBadge('ship/report.md')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('applies an operation recorded at exactly the instant a seeded registration happened', async () => {
+    // The baseline is INCLUSIVE: an operation at the mapping's own instant
+    // describes that state, so the delete of the seeded path takes it.
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([
+      seededArtifact('artifact-reg-k6', 'main.py', 'out/a', '2026-10-20T12:00:00.000000Z'),
+    ]) as never)
+    panelTree([{ path: 'out/a', name: 'main.py', size: 42 }])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+    expect(mappedPath('artifact-reg-k6')).toBe('out/a')
+
+    const del = deleteOperation('op-delete-k6', 'run-1', '2026-10-20T12:00:00Z', 'out/a')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[del.id, del]]))
+    terminalRunEvent('evt-run-succeeded-k6', 1)
+    await settle()
+
+    expect(mappedPath('artifact-reg-k6')).toBeNull()
+    expect(document.body.querySelector('[data-artifact-id="artifact-reg-k6"]')).toBeTruthy()
+    expect(entryBadge('out/a')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('orders the replay by the instant a timestamp names, not by its text', async () => {
+    // The move's created_at is written with a -08:00 offset: 05:00-08:00 IS
+    // 13:00Z, one hour AFTER the register. A lexicographic string compare reads
+    // '05' < '12' and runs the move first, leaving the pre-move path. The API
+    // read orders by the instant, so the map must too.
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([panelArtifactSummary]) as never)
+    panelTree([{ path: 'ship/report.md', name: 'report.md', size: 64 }])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+
+    const register = registerOperation('op-z-register-k7', 'run-1', '2026-10-20T12:00:00Z', 'out/report.md', 'artifact-run-1')
+    const move = moveOperation('op-a-move-k7', 'run-1', '2026-10-20T05:00:00-08:00', 'out', 'ship')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[move.id, move], [register.id, register]]))
+    terminalRunEvent('evt-run-succeeded-k7', 1)
+    await settle()
+
+    expect(mappedPath('artifact-run-1')).toBe('ship/report.md')
+    expect(entryBadge('ship/report.md')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('compares a mapping baseline across timestamp formats when scoping the replay', async () => {
+    // Baselines arrive in mixed formats. The delete of out/a names the SAME
+    // instant as that registration through a -05:00 offset, so it applies. The
+    // delete of out/b is 0.000001 s BEFORE that registration (.199999 < .2), so
+    // it must not touch it — a string compare reads '.199999' < '.2' as equal
+    // ordering luck and an offset-blind compare misses the -05:00 instant.
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([
+      seededArtifact('artifact-reg-k8a', 'a.py', 'out/a', '2026-10-20T12:00:00.100000Z'),
+      seededArtifact('artifact-reg-k8b', 'b.py', 'out/b', '2026-10-20T12:00:00.2Z'),
+    ]) as never)
+    panelTree([
+      { path: 'out/a', name: 'a.py', size: 8 },
+      { path: 'out/b', name: 'b.py', size: 8 },
+    ])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+    expect(mappedPath('artifact-reg-k8a')).toBe('out/a')
+    expect(mappedPath('artifact-reg-k8b')).toBe('out/b')
+
+    const delA = deleteOperation('op-delete-k8a', 'run-1', '2026-10-20T07:00:00.100000-05:00', 'out/a')
+    const delB = deleteOperation('op-delete-k8b', 'run-1', '2026-10-20T12:00:00.199999Z', 'out/b')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[delA.id, delA], [delB.id, delB]]))
+    terminalRunEvent('evt-run-succeeded-k8', 1)
+    await settle()
+
+    expect(mappedPath('artifact-reg-k8a')).toBeNull()
+    expect(mappedPath('artifact-reg-k8b')).toBe('out/b')
+    expect(entryBadge('out/a')).toBe(false)
+    expect(entryBadge('out/b')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('breaks a replay tie between differing fractional precisions on the id', async () => {
+    // .1+00:00 and .10Z name the SAME instant. The API read orders equal
+    // timestamps by id, so the move ('op-a-...') runs first and the register
+    // ('op-z-...') last: the registered path is what remains. A string compare
+    // reads '.1+00:00' < '.10Z' and puts the register first.
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([panelArtifactSummary]) as never)
+    panelTree([
+      { path: 'out/report.md', name: 'report.md', size: 64 },
+      { path: 'ship/report.md', name: 'report.md', size: 64 },
+    ])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+
+    const register = registerOperation('op-z-register-k9', 'run-1', '2026-12-12T10:00:00.1+00:00', 'out/report.md', 'artifact-run-1')
+    const move = moveOperation('op-a-move-k9', 'run-1', '2026-12-12T10:00:00.10Z', 'out', 'ship')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[move.id, move], [register.id, register]]))
+    terminalRunEvent('evt-run-succeeded-k9', 1)
+    await settle()
+
+    expect(mappedPath('artifact-run-1')).toBe('out/report.md')
+    expect(entryBadge('out/report.md')).toBe(true)
+    expect(entryBadge('ship/report.md')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps a seeded mapping when a register operation recorded an earlier path', async () => {
+    // The same cutoff on the register effect: the run's registration of out/a
+    // at t0 is history, and the row the files list carries names out/b as the
+    // path its artifact's bytes sit at NOW, at t1. Replaying the older register
+    // must not move the row back to a path the durable read rejected.
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([
+      seededArtifact('artifact-reg-k10', 'main.py', 'out/b', '2026-10-20T12:00:10Z'),
+    ]) as never)
+    panelTree([
+      { path: 'out/a', name: 'a.py', size: 8 },
+      { path: 'out/b', name: 'main.py', size: 42 },
+    ])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+    expect(mappedPath('artifact-reg-k10')).toBe('out/b')
+
+    const register = registerOperation('op-register-k10', 'run-1', '2026-10-20T12:00:00Z', 'out/a', 'artifact-reg-k10')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[register.id, register]]))
+    terminalRunEvent('evt-run-succeeded-k10', 1)
+    await settle()
+
+    expect(mappedPath('artifact-reg-k10')).toBe('out/b')
+    expect(entryBadge('out/b')).toBe(true)
+    expect(entryBadge('out/a')).toBe(false)
+    wrapper.unmount()
   })
 })
