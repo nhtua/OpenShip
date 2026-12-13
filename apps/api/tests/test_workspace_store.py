@@ -24,6 +24,7 @@ from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
 from src.openship.workspace.posix import _LOCK_NAME, _TMP_PREFIX
 from src.openship.workspace.store import (
+    _READ_CHUNK,
     WORKSPACE_ERROR_CODES,
     ConversationWorkspaceStore,
     WorkspaceStoreError,
@@ -963,6 +964,107 @@ def test_grep_stops_at_max_matches(tmp_path: Path) -> None:
     # are never opened, so the scan counters report what the search really did.
     assert result["files_scanned"] == 5
     assert result["bytes_scanned"] == sum(len(text) for text in bodies[:5])
+
+
+@pytest.mark.parametrize(
+    ("tail", "context_lines"),
+    [
+        (b"\x00\x01\x02 binary tail", 0),
+        (b"\x00\x01\x02 binary tail", 1),
+        (b"\xc3\x28 not utf-8", 0),
+        (b"\xc3\x28 not utf-8", 1),
+    ],
+    ids=[
+        "nul-no-context",
+        "nul-with-context",
+        "bad-utf8-no-context",
+        "bad-utf8-with-context",
+    ],
+)
+def test_literal_grep_classifies_whole_file_before_reporting_matches(
+    tmp_path: Path, tail: bytes, context_lines: int
+) -> None:
+    """The match cap must not outrun the whole-file text classification.
+
+    A file whose first read chunk holds the needle but whose tail carries a
+    NUL byte or invalid UTF-8 is not text: the literal scan must reject it
+    exactly like the whole-file regex collector, even though the cap was
+    already satisfied by its first line.
+    """
+    store = _make_store(tmp_path)
+    cid = uuid4()
+    conv_dir = store.ensure_conversation_dir(cid)
+
+    # The needle sits in the first 64 KiB chunk; the padding pushes the tail
+    # into a later chunk, so an early exit would never look at it.
+    pad = "a" * 100 + "\n"
+    body = ("needle\n" + pad * (_READ_CHUNK // len(pad) + 1)).encode("utf-8")
+    assert len(body) > _READ_CHUNK
+
+    (conv_dir / "bad.txt").write_bytes(body + tail)
+    (conv_dir / "good.txt").write_bytes(body)
+
+    result = store.grep(cid, "needle", context_lines=context_lines, max_matches=1)
+
+    # "bad.txt" sorts first: it must be skipped, leaving "good.txt" as the
+    # single match; a skipped file is not counted as scanned.
+    assert [match["path"] for match in result["matches"]] == ["good.txt"]
+    assert result["files_scanned"] == 1
+    assert result["truncated"] is True
+
+    # Regex mode reads whole files and has always skipped the bad tail.
+    rx = store.grep(cid, "needle", fixed_string=False, max_matches=1)
+    assert [match["path"] for match in rx["matches"]] == ["good.txt"]
+    assert rx["files_scanned"] == 1
+
+
+def test_literal_grep_deadline_fires_between_read_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The grep deadline must bound slow chunked reads, not only line yields.
+
+    A single very long line yields nothing until it ends, so the every-512-
+    line check cannot fire during the reads. A fake clock that advances only
+    when a chunk is actually read proves the timeout stops the scan between
+    chunks instead of after the last one.
+    """
+    store = _make_store(tmp_path, grep_timeout_seconds=2.0)
+    cid = uuid4()
+    conv_dir = store.ensure_conversation_dir(cid)
+    total_chunks = 10
+    (conv_dir / "huge.txt").write_bytes(b"x" * (total_chunks * _READ_CHUNK))
+
+    class FakeClock:
+        """monotonic() advances only inside the patched os.read below."""
+
+        def __init__(self) -> None:
+            self.now = 0.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+    clock = FakeClock()
+    real_read = os.read
+    state = {"chunks_read": 0}
+
+    def advancing_read(fd: int, size: int) -> bytes:
+        data = real_read(fd, size)
+        if data:
+            state["chunks_read"] += 1
+            clock.now += 1.0
+        return data
+
+    monkeypatch.setattr("src.openship.workspace.store.time", clock)
+    monkeypatch.setattr("src.openship.workspace.store.os.read", advancing_read)
+
+    with pytest.raises(WorkspaceStoreError) as exc_info:
+        store.grep(cid, "needle")
+
+    assert exc_info.value.code == "search_timeout"
+    # The deadline is 2.0 fake seconds and every chunk burns one: the scan
+    # must stop after about two chunks, not read all ten and only notice at
+    # the final line yield.
+    assert state["chunks_read"] <= 3
 
 
 def test_subdir_parameter_layout(tmp_path: Path) -> None:

@@ -1699,14 +1699,22 @@ class ConversationWorkspaceStore:
 
         Lines are cut on the same boundaries as `str.splitlines()`; only the
         current line is buffered, so a large file costs one chunk of memory.
-        Returns the matches and the bytes read, or None for a file the whole-file
-        reader skipped: NUL bytes, or bytes that are not UTF-8.
+        Once `max_matches` is reached the scan stops matching but keeps
+        draining the file in chunks, so the tail still passes the whole-file
+        text classification before any match is accepted. Returns the matches
+        and the bytes read, or None for a file the whole-file reader skips:
+        NUL bytes, or bytes that are not UTF-8.
         """
         decoder = codecs.getincrementaldecoder("utf-8")("strict")
         bytes_read = 0
 
         def read_piece() -> bytes:
             nonlocal bytes_read
+            # The deadline is checked per read chunk: a single very long line
+            # yields nothing until it ends, so the per-line check in the
+            # consumer loop cannot bound a slow read on its own.
+            if time.monotonic() >= deadline:
+                raise WorkspaceStoreError("search_timeout", "grep search timed out")
             chunk = os.read(fd, _READ_CHUNK)
             if not chunk:
                 return chunk
@@ -1780,11 +1788,11 @@ class ConversationWorkspaceStore:
                         if needed > 1:
                             still_open.append((entry, needed - 1))
                     after_open = still_open
-                    if capped:
-                        if not after_open:
-                            # Every match has its full context window.
-                            return matches, bytes_read
-                        continue
+                if capped:
+                    # Stop matching, but keep draining: the file tail must pass
+                    # the same NUL/UTF-8 classification as the whole-file
+                    # reader, so a non-text tail rejects the whole file.
+                    continue
                 haystack = line if case_sensitive else line.lower()
                 if haystack.find(needle) >= 0:
                     entry: dict[str, Any] = {
@@ -1798,8 +1806,6 @@ class ConversationWorkspaceStore:
                         after_open.append((entry, context_lines))
                     matches.append(entry)
                     if len(matches) >= max_matches:
-                        if context_lines == 0:
-                            return matches, bytes_read
                         capped = True
                 if context_lines > 0:
                     before.append(line)
