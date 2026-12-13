@@ -672,14 +672,14 @@ async def test_workspace_list_dir_reports_hidden_entries(tmp_path):
 def test_manifest_result_limit_matches_each_workspace_manifest():
     """The trim limit comes from the manifest, not a second constant (review S2).
 
-    `_manifest_result_limit(capability_id)` must equal the catalog's
+    `manifest_result_limit(capability_id)` must equal the catalog's
     `max_model_result_bytes` for each merged workspace capability that
     trims - the read family now shares one manifest - mirroring the
     gateway's fallback shape, so moving a manifest limit moves the tool
     trims with it.
     """
     from src.openship.capabilities.catalog import list_capability_manifests
-    from src.openship.workspace.tools import _manifest_result_limit
+    from src.openship.workspace.tools import manifest_result_limit
 
     manifest_limits = {
         manifest.id: int(manifest.limits["max_model_result_bytes"])
@@ -688,7 +688,7 @@ def test_manifest_result_limit_matches_each_workspace_manifest():
     }
     assert set(manifest_limits) == {"workspace_read", "workspace_edit_file"}
     for capability_id, expected in manifest_limits.items():
-        assert _manifest_result_limit(capability_id) == expected
+        assert manifest_result_limit(capability_id) == expected
 
 
 def test_merged_workspace_arguments_enforce_per_operation_requirements():
@@ -966,13 +966,13 @@ def test_shared_result_limit_resolver_falls_back_to_the_caller_default():
     rejection is loosened and none is invented: the manifest-declared value
     wins whenever the catalog knows the capability.
     """
-    from src.openship.workspace.tools import _manifest_result_limit
+    from src.openship.workspace.tools import manifest_result_limit
 
-    _manifest_result_limit.cache_clear()
+    manifest_result_limit.cache_clear()
     try:
-        assert _manifest_result_limit("no_such_capability", 4096) == 4096
+        assert manifest_result_limit("no_such_capability", 4096) == 4096
         with pytest.raises(WorkspaceToolError) as refused:
-            _manifest_result_limit("no_such_capability")
+            manifest_result_limit("no_such_capability")
         assert refused.value.code == "workspace_unavailable"
     finally:
-        _manifest_result_limit.cache_clear()
+        manifest_result_limit.cache_clear()

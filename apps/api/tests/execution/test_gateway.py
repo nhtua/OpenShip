@@ -496,7 +496,7 @@ def test_validate_workspace_result_enforces_the_manifest_declared_limit(monkeypa
     raised limit accepts one the old gate rejected).
     """
     from src.openship.capabilities import catalog as catalog_module
-    from src.openship.workspace.tools import _manifest_result_limit
+    from src.openship.workspace.tools import manifest_result_limit
 
     real = catalog_module.list_capability_manifests()
 
@@ -551,7 +551,7 @@ def test_validate_workspace_result_enforces_the_manifest_declared_limit(monkeypa
         monkeypatch.setattr(
             catalog_module, "list_capability_manifests", lambda: with_workspace_read_limit(512)
         )
-        _manifest_result_limit.cache_clear()
+        manifest_result_limit.cache_clear()
         try:
             with pytest.raises(ToolPublicationError) as oversized:
                 validate_workspace_result(
@@ -561,7 +561,7 @@ def test_validate_workspace_result_enforces_the_manifest_declared_limit(monkeypa
                 )
             assert oversized.value.code == "output_limit_exceeded"
         finally:
-            _manifest_result_limit.cache_clear()
+            manifest_result_limit.cache_clear()
 
         # Raised to 64 KiB: a 32 KiB result - over the hardcoded 16 KiB -
         # must now validate because the manifest says so.
@@ -570,14 +570,14 @@ def test_validate_workspace_result_enforces_the_manifest_declared_limit(monkeypa
             "list_capability_manifests",
             lambda: with_workspace_read_limit(64 * 1024),
         )
-        _manifest_result_limit.cache_clear()
+        manifest_result_limit.cache_clear()
         try:
             validated = validate_workspace_result(
                 db, op, {"label": "y" * (32 * 1024), "result_id": str(uuid.uuid4())}
             )
             assert len(validated["label"]) == 32 * 1024
         finally:
-            _manifest_result_limit.cache_clear()
+            manifest_result_limit.cache_clear()
     finally:
         db.close()
 

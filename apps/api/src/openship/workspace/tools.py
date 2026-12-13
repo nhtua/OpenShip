@@ -145,7 +145,7 @@ def _authorize_conversation(db, context, *, mutating: bool) -> Conversation:
 
 
 @cache
-def _manifest_result_limit(capability_id: str, default: int | None = None) -> int:
+def manifest_result_limit(capability_id: str, default: int | None = None) -> int:
     """The manifest-declared model-result byte limit for one capability.
 
     This is the single source every enforcement site reads: moving
@@ -282,7 +282,7 @@ async def workspace_list_dir(
             )
 
         build.count = len(entries)
-        return _fit_under_limit(build, _manifest_result_limit("workspace_read"))
+        return _fit_under_limit(build, manifest_result_limit("workspace_read"))
 
     return await _run_workspace_op(
         arguments, WorkspaceListDirArguments, context, control, mutating=False, fn=_exec
@@ -348,7 +348,7 @@ async def workspace_read_file(
             )
 
         build.count = max(line_count + len(trims) - 1, 0)
-        return _fit_under_limit(build, _manifest_result_limit("workspace_read"))
+        return _fit_under_limit(build, manifest_result_limit("workspace_read"))
 
     return await _run_workspace_op(
         arguments, WorkspaceReadFileArguments, context, control, mutating=False, fn=_exec
@@ -385,7 +385,7 @@ async def workspace_glob(
             )
 
         build.count = len(matches)
-        return _fit_under_limit(build, _manifest_result_limit("workspace_read"))
+        return _fit_under_limit(build, manifest_result_limit("workspace_read"))
 
     return await _run_workspace_op(
         arguments, WorkspaceGlobArguments, context, control, mutating=False, fn=_exec
@@ -459,7 +459,7 @@ async def workspace_grep(
             )
 
         build.count = len(states) - 1
-        return _fit_under_limit(build, _manifest_result_limit("workspace_read"))
+        return _fit_under_limit(build, manifest_result_limit("workspace_read"))
 
     return await _run_workspace_op(
         arguments, WorkspaceGrepArguments, context, control, mutating=False, fn=_exec
@@ -644,7 +644,7 @@ async def workspace_edit_file(
             )
 
         build.count = len(states) - 1
-        return _fit_under_limit(build, _manifest_result_limit("workspace_edit_file"))
+        return _fit_under_limit(build, manifest_result_limit("workspace_edit_file"))
 
     return await _run_workspace_op(
         arguments, WorkspaceEditFileArguments, context, control, mutating=True, fn=_exec
