@@ -18,12 +18,14 @@ from src.openship.capabilities.contracts import (
     CapabilityIOTraits,
     CapabilityManifestLike,
     ConnectorRef,
+    DispatchSurface,
     ProfileRequirement,
     RiskTier,
     ToolFailure,
     ToolFailureReportV1,
     VerificationMode,
     canonical_json,
+    resolve_dispatch_surface,
 )
 from src.openship.tools.aws.checks import aws_check_connection
 from src.openship.tools.aws.contracts import (
@@ -255,6 +257,19 @@ class ToolDefinitionEntry:
     def id(self) -> str:
         return self.manifest.id
 
+    @property
+    def dispatch_surface(self) -> DispatchSurface:
+        """The gateway branch that serves this capability.
+
+        Review C4 / plan Task 21: derived from the runtime facts the gateway
+        branch actually provides - the sandbox profile requirement plus the
+        local effect labels - and never from ``manifest.effect`` alone. The
+        gateway reads this, so relabelling a capability's security semantics
+        cannot move it onto the in-process path that cannot publish its
+        observation, stage its output files, or map its typed tool failures.
+        """
+        return resolve_dispatch_surface(self.manifest.effect, self.profile_requirement)
+
     def validate_arguments(self, value: Any) -> BaseModel:
         return self.argument_model.model_validate(value)
 
@@ -301,6 +316,7 @@ class ToolDefinitionEntry:
             output_schema=self.manifest.output_schema,
             io_traits=self.io_traits,
             verification_mode=self.verification_mode,
+            dispatch_surface=self.dispatch_surface,
         )
 
     def project_failure(

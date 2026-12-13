@@ -27,12 +27,14 @@ from src.openship.capabilities.contracts import (
     ConnectorRef,
     ExecutionConfig,
     ExecutionConfigV2,
+    ProfileRequirement,
     ToolInvocationContext,
     canonical_digest,
 )
 from src.openship.capabilities.definitions import (
     TOOL_HANDLER_OVERRIDES,
     ToolDefinitionEntry,
+    get_tool_definition,
     implementation_digest_for,
     register_tool_definition,
     unregister_tool_definition,
@@ -94,7 +96,10 @@ def _running_tool(db, *, tool_id="brave_web_search", worker_id="gateway-worker")
     )
     db.add(conversation)
     db.flush()
-    local = manifest.effect in {"read_only_local", "mutating_local"}
+    # Review C4 / plan Task 21: the gateway picks the serving branch by the
+    # definition's dispatch surface, not by the manifest effect label, so the
+    # fixture mirrors the surface too.
+    local = get_tool_definition(manifest).dispatch_surface == "local"
     refs = (ref,)
     execution = ExecutionConfig(
         graph_kind="chat" if local else "tool",
@@ -1505,6 +1510,182 @@ async def test_gateway_dispatches_mutating_local_tool_with_verified_workspace_st
         assert result.artifacts == ()
         assert result.result == {"label": "mutated-1", "result_id": str(object_id)}
         assert seen_workspace_stores == [workspace_store]
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)
+
+
+def _instrument_publication_paths(monkeypatch):
+    """Record which gateway publication path serves a call."""
+    local_calls: list[dict] = []
+    python_failure_calls: list[tuple] = []
+    real_local = ToolGateway._publish_local
+    real_python_failure = ToolGateway._publish_python_failure
+
+    def _local(self, **kwargs):
+        local_calls.append(kwargs)
+        return real_local(self, **kwargs)
+
+    def _python_failure(self, *args, **kwargs):
+        python_failure_calls.append((args, kwargs))
+        return real_python_failure(self, *args, **kwargs)
+
+    monkeypatch.setattr(ToolGateway, "_publish_local", _local)
+    monkeypatch.setattr(ToolGateway, "_publish_python_failure", _python_failure)
+    return local_calls, python_failure_calls
+
+
+def _python_failure_entry(manifest, failures):
+    from src.openship.sandboxes.reports import (
+        DiagnosticSummaryV1,
+        PythonExecutionReportV1,
+        PythonProcessObservationV1,
+        PythonToolFailure,
+    )
+
+    async def handler(_arguments, _invocation, _control):
+        failures.append(True)
+        raise PythonToolFailure(
+            report=PythonExecutionReportV1(
+                operation_id=uuid.uuid4(),
+                run_id=uuid.uuid4(),
+                source_artifact_id=uuid.uuid4(),
+                source_digest="b" * 64,
+                outcome="python_exception",
+                completion_observed=True,
+                exit_code=1,
+                diagnostics=DiagnosticSummaryV1(
+                    stderr="ValueError: bad column",
+                    exception_type="ValueError",
+                    exception_message="bad column",
+                ),
+            ),
+            observation=PythonProcessObservationV1(
+                completion_observed=True,
+                dispatch_possible=True,
+                exit_code=1,
+                stderr="ValueError: bad column",
+            ),
+        )
+
+    return ToolDefinitionEntry(
+        manifest=manifest,
+        description=manifest.description,
+        argument_model=RegistryArguments,
+        result_model=RegistryPublicResult,
+        handler=handler,
+        handler_result_model=RegistryHandlerResult,
+        implementation_files=("tests/execution/test_gateway.py",),
+        profile_requirement=ProfileRequirement(required=True),
+    )
+
+
+@pytest.mark.asyncio
+async def test_gateway_serves_local_effect_profile_backed_capability_on_the_dispatch_branch(
+    monkeypatch, tmp_path
+):
+    """Review C4 / plan Task 21: ``effect`` no longer selects the serving branch.
+
+    A capability that declares ``effect="mutating_local"`` AND needs a sandbox
+    profile is served by the dispatch branch, which owns the ``PythonToolFailure``
+    -> typed Python report mapping (the ``PythonObservation`` publication path).
+    Keyed on the effect label, the same call fell into the in-process local
+    branch, whose generic ``map_error`` escape has no python report mapping.
+    """
+    manifest = _registry_manifest(effect="mutating_local")
+    failures: list[bool] = []
+    entry = _python_failure_entry(manifest, failures)
+    register_tool_definition(entry)
+    local_calls, python_failure_calls = _instrument_publication_paths(monkeypatch)
+    assert entry.dispatch_surface == "dispatch"
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
+    context_store = LocalArtifactStore(tmp_path / "store", uuid.uuid4())
+    context_store.initialize()
+    db = SessionLocal()
+    try:
+        _user, _project, _conversation, _run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        context.artifact_store = context_store
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id="model:0:sandboxed-local-effect",
+            ref=ref,
+            arguments={"count": 1},
+            control=InvocationControl(),
+        )
+        assert failures == [True]
+        assert len(python_failure_calls) == 1, (
+            "the dispatch branch's PythonToolFailure mapping must serve the call"
+        )
+        assert local_calls == [], "the in-process local path must not serve it"
+        assert result.status == "failed"
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)
+
+
+@pytest.mark.asyncio
+async def test_gateway_serves_local_effect_capability_without_profile_on_the_local_path(
+    monkeypatch, tmp_path
+):
+    """Review C4 / plan Task 21: the surface, not the label, decides the branch.
+
+    The workspace family's shape - ``effect="mutating_local"`` with no sandbox
+    profile requirement - keeps the in-process local publication path:
+    ``_publish_local`` serves it, no artifact is published, and the dispatch
+    branch's python mapping is never reached.
+    """
+    manifest = _registry_manifest(
+        effect="mutating_local",
+        enablement_requirements=("conversation_workspace",),
+    )
+    object_id = uuid.uuid4()
+
+    async def handler(arguments, _invocation, _control):
+        return RegistryHandlerResult(
+            private_label=f"local-{arguments.count}", object_id=object_id
+        )
+
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description=manifest.description,
+        argument_model=RegistryArguments,
+        result_model=RegistryPublicResult,
+        handler=handler,
+        handler_result_model=RegistryHandlerResult,
+        implementation_files=("tests/execution/test_gateway.py",),
+        result_projector=lambda value: {
+            "label": value["private_label"],
+            "result_id": value["object_id"],
+        },
+    )
+    register_tool_definition(entry)
+    local_calls, python_failure_calls = _instrument_publication_paths(monkeypatch)
+    assert entry.dispatch_surface == "local"
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir()
+    db = SessionLocal()
+    try:
+        _user, _project, _conversation, _run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        context.workspace_store = ConversationWorkspaceStore(workspace_root)
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id="model:0:local-surface",
+            ref=ref,
+            arguments={"count": 1},
+            control=InvocationControl(),
+        )
+        assert result.status == "succeeded", result.error
+        assert len(local_calls) == 1, "the local publication path must serve it"
+        assert python_failure_calls == []
+        assert result.artifacts == ()
+        assert result.result == {"label": "local-1", "result_id": str(object_id)}
     finally:
         db.close()
         unregister_tool_definition(manifest.id)

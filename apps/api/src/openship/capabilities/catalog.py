@@ -711,9 +711,14 @@ def _python_manifest() -> CapabilityManifest:
             "src/openship/execution/admission.py", "src/openship/execution/gateway.py",
             "src/openship/execution/publication.py", "src/openship/artifacts/filesystem.py",
         )),
+        # Review C4 / plan Task 21: the sandbox mounts the conversation's
+        # read-write /workspace tree, so this call is a local mutation, never an
+        # ad-hoc read-only read. The label is security semantics only; the
+        # gateway serves it on the dispatch branch via the definition's
+        # dispatch_surface, so relabelling does not move it in process.
         "input_schema": PythonArguments.model_json_schema(),
         "output_schema": PythonResult.model_json_schema(),
-        "effect": "read_only_external", "enablement_requirements": ("operator_enabled", "sandbox_runtime"),
+        "effect": "mutating_local", "enablement_requirements": ("operator_enabled", "sandbox_runtime"),
         "limits": {"timeout_seconds": 30, "max_model_result_bytes": 256 * 1024},
         "outputs": (OutputPolicy(name="python-output", mutability="immutable").model_dump(mode="json"),),
         "execution_kind": "maintained", "credential_binding_ref": None,

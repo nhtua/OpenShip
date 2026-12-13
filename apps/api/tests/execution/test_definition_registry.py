@@ -26,6 +26,7 @@ from src.openship.capabilities.contracts import (
     canonical_digest,
     decode_capability_manifest,
     decode_execution_config,
+    resolve_dispatch_surface,
 )
 from src.openship.capabilities.definitions import (
     ToolDefinitionEntry,
@@ -405,7 +406,8 @@ def test_python_execute_is_tiered_as_a_local_mutation():
 
     The sandbox bind mount gives Python the conversation's read-write
     /workspace tree, so arbitrary code inside that mount is never an ad-hoc
-    read-only call: the definition risk_tier declares ``mutating_local``.
+    read-only call: the manifest effect and the definition risk_tier both
+    declare ``mutating_local``.
     """
     manifest = next(
         item for item in list_capability_manifests() if item.id == "python_execute"
@@ -413,11 +415,111 @@ def test_python_execute_is_tiered_as_a_local_mutation():
     definition = get_tool_definition(manifest)
     descriptor = definition.to_descriptor()
 
-    # The manifest effect change is deferred to the gateway-adaptation task
-    # (plan Task 21): effect routes gateway dispatch, and the in-process local
-    # path cannot publish PythonObservation or stage python outputs yet.
+    assert manifest.effect == "mutating_local"
     assert descriptor.risk_tier == "mutating_local"
     assert descriptor.io_traits.produces_artifact is True
+
+
+def test_python_execute_declares_local_effect_yet_keeps_the_sandbox_dispatch_surface():
+    """Review C4 / plan Task 21: ``effect`` is a security label, not the routing key.
+
+    ``python_execute`` runs arbitrary code against the conversation's RW
+    /workspace mount, so it declares ``effect="mutating_local"``. It is still
+    served by the gateway's sandbox/dispatch branch, because the branch is
+    chosen by ``dispatch_surface`` - derived from the profile requirement the
+    call needs - and not by the effect label. The local path cannot publish a
+    ``PythonObservation``, stage python output files, or map
+    ``PythonToolFailure``; the dispatch branch does all three.
+    """
+    definition = get_tool_definition_by_id("python_execute")
+    descriptor = definition.to_descriptor()
+
+    assert definition.manifest.effect == "mutating_local"
+    assert definition.profile_requirement.required is True
+    assert definition.dispatch_surface == "dispatch"
+    assert descriptor.dispatch_surface == "dispatch"
+
+
+def test_dispatch_surface_keeps_the_five_workspace_capabilities_on_the_local_path():
+    """Behavior is unchanged for the merged workspace family: local effect plus no
+    sandbox profile requirement keeps the in-process local publication path.
+    """
+    manifests = {item.id: item for item in list_capability_manifests()}
+    for capability_id in (
+        "workspace_read",
+        "workspace_fs",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_register_artifact",
+    ):
+        definition = get_tool_definition(manifests[capability_id])
+        assert definition.manifest.effect in {"read_only_local", "mutating_local"}
+        assert definition.profile_requirement.required is False
+        assert definition.dispatch_surface == "local", capability_id
+        assert definition.to_descriptor().dispatch_surface == "local", capability_id
+
+
+def test_dispatch_surface_keeps_sandbox_and_external_capabilities_on_dispatch():
+    """Every capability the dispatch branch serves today stays there.
+
+    ``sandbox_analysis`` is the proof the discriminator is the profile
+    requirement and not the ``sandbox_runtime`` enablement string: it needs the
+    sandbox runtime, declares no profile requirement, and reaches the dispatch
+    branch through its ``read_only_external`` effect exactly as before.
+    """
+    for capability_id in (
+        "python_execute",
+        "sandbox_analysis",
+        "download_file",
+        "web_fetch",
+        "brave_web_search",
+        "tavily_web_search",
+        "aws_check_connection",
+        "aws_read",
+        "aws_s3_bucket_storage",
+        "aws_s3_bucket_metadata",
+    ):
+        definition = get_tool_definition_by_id(capability_id)
+        assert definition.dispatch_surface == "dispatch", capability_id
+
+
+def test_dispatch_surface_reproduces_the_effect_rule_for_every_other_capability():
+    """Task 21 changes routing for exactly one capability.
+
+    For every capability that declares no sandbox profile, the dispatch surface
+    equals what the pre-Task-21 effect rule chose, so nothing else moves branch.
+    ``aws_read_catalog`` is the non-workspace capability that proves the local
+    path was never a workspace-only path: it is ``read_only_local`` and stays
+    served in process.
+    """
+    moved = []
+    for manifest in list_capability_manifests():
+        definition = get_tool_definition(manifest)
+        served_locally_before = manifest.effect in {"read_only_local", "mutating_local"}
+        if (definition.dispatch_surface == "local") is not served_locally_before:
+            moved.append(manifest.id)
+        if manifest.id == "python_execute":
+            assert definition.profile_requirement.required is True
+    assert moved == ["python_execute"], moved
+
+
+def test_mutating_local_effect_without_a_profile_requirement_is_a_local_surface():
+    """The surface, not the label, decides the branch.
+
+    A definition that declares ``mutating_local`` and needs no sandbox profile
+    keeps the in-process local path; the same effect plus a required profile
+    moves to the dispatch branch.
+    """
+    local_effect = resolve_dispatch_surface(
+        "mutating_local", ProfileRequirement(required=False)
+    )
+    sandboxed = resolve_dispatch_surface("mutating_local", ProfileRequirement(required=True))
+    assert local_effect == "local"
+    assert sandboxed == "dispatch"
+    assert (
+        resolve_dispatch_surface("read_only_external", ProfileRequirement(required=False))
+        == "dispatch"
+    )
 
 
 def test_python_execute_projects_execution_reports_and_exceptions():

@@ -463,7 +463,14 @@ class ToolGateway:
         renewal = asyncio.create_task(
             self._renew_slot(claim, slot_id, slot_lost, control)
         )
-        if manifest.effect in {"read_only_local", "mutating_local"}:
+        # Review C4 / plan Task 21: the serving branch is the definition's
+        # dispatch surface, derived from the runtime facts this call needs (the
+        # sandbox profile) - not the manifest's `effect` label. `effect` states
+        # what the call may do to the world and drives the mutation gates;
+        # keying the branch on it forced a profile-backed local mutation onto the
+        # in-process path, which cannot publish an observation, stage output
+        # files, or map a typed Python failure.
+        if definition.dispatch_surface == "local":
             local_result = None
             local_failure = None
             try:

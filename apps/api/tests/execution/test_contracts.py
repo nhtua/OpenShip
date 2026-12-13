@@ -491,6 +491,96 @@ def test_mutating_local_effect_is_accepted_across_manifest_and_summary_contracts
     assert project_summary.effect == "mutating_local"
 
 
+def _v2_external_fields(**overrides):
+    fields = {
+        "schema_version": 2,
+        "id": "bound_connector_tool",
+        "version": "1.0.0",
+        "implementation_digest": "a" * 64,
+        "description": "Read from a connector-bound external service.",
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+        "effect": "read_only_external",
+        "enablement_requirements": ("operator_enabled",),
+        "limits": {"timeout_seconds": 5},
+        "outputs": (),
+        "connector_kinds": (),
+        "operations": (),
+        "target_kinds": (),
+        "execution_kind": "maintained",
+    }
+    fields.update(overrides)
+    return fields
+
+
+def test_external_v2_capability_without_a_connector_kind_is_refused():
+    """Review C4 / plan Task 21: the connector-kind door stays exactly as written.
+
+    An external v2 capability with no connector kind has nothing to authorize
+    against, so the validator refuses it. Task 21 only moves ``python_execute``
+    off the ``read_only_external`` side of this rule; it does not widen it.
+    """
+    unsigned = _v2_external_fields()
+    with pytest.raises(ValidationError) as refused:
+        CapabilityManifestV2(**unsigned, manifest_digest=canonical_digest(unsigned))
+    assert "external v2 capabilities require a connector kind" in str(refused.value)
+
+
+def test_external_v2_capability_with_a_connector_kind_is_accepted():
+    unsigned = _v2_external_fields(connector_kinds=("brave",))
+    manifest = CapabilityManifestV2(
+        **unsigned, manifest_digest=canonical_digest(unsigned)
+    )
+    assert manifest.effect == "read_only_external"
+    assert manifest.connector_kinds == ("brave",)
+
+
+def test_local_effect_v2_capability_without_a_connector_kind_is_accepted():
+    """The connector door keys on ``read_only_external`` only.
+
+    A ``mutating_local`` capability with no connector kind is a local mutation
+    with no external dependency to bind: it validates. This is the side
+    ``python_execute`` moves onto in Task 21.
+    """
+    unsigned = _v2_external_fields(id="workspace_local_tool", effect="mutating_local")
+    manifest = CapabilityManifestV2(
+        **unsigned, manifest_digest=canonical_digest(unsigned)
+    )
+    assert manifest.effect == "mutating_local"
+    assert manifest.connector_kinds == ()
+
+
+def test_python_execute_manifest_digest_moves_by_recomputation():
+    """Review C4 / plan Task 21: no pinned literal digest for python_execute.
+
+    The shipped digest is the canonical digest over the manifest's own fields,
+    so declaring ``mutating_local`` moves the digest by recomputation. A copy
+    that flips the label while keeping the old digest is refused: ``effect`` is
+    inside the digest, so a stale pin cannot survive the relabel.
+    """
+    shipped = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    # Python-mode dump: the manifest's tuple fields must stay tuples, because
+    # the shipped digest is taken over the Python values the catalog built.
+    fields = shipped.model_dump(exclude={"manifest_digest"})
+    assert (
+        CapabilityManifest(**fields, manifest_digest=canonical_digest(fields))
+    ).manifest_digest == shipped.manifest_digest
+
+    relabelled = {**fields, "effect": "read_only_external"}
+    relabelled_digest = canonical_digest(relabelled)
+    assert relabelled_digest != shipped.manifest_digest
+    assert (
+        CapabilityManifest(**relabelled, manifest_digest=relabelled_digest).effect
+        == "read_only_external"
+    )
+
+    with pytest.raises(ValidationError) as refused:
+        CapabilityManifest(**relabelled, manifest_digest=shipped.manifest_digest)
+    assert "manifest_digest does not match the canonical manifest" in str(refused.value)
+
+
 def test_tool_invocation_context_preserves_args_and_accepts_workspace_store():
     from uuid import uuid4
 
