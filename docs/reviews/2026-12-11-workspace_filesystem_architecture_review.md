@@ -197,8 +197,9 @@ evidence; the plan is
 
 ## 9. Verification (added at remediation; section 7 was accurate when written)
 
-- Credential-free full lane on the branch tip: 3555 passed, 29 skipped, 8 shards, every shard exit 0.
-- Postgres lane: see the plan's Task rows and the tip's acceptance record (chain head `planning051`).
+- Credential-free full lane: 3555 passed, 29 skipped, 8 shards, every shard exit 0 (see the plan's Acceptance gate for the hash each lane ran at and the tip re-run).
+- Postgres lane (`-m "postgres and not jetstream"`, chain head `planning051`): **246 passed, 0 errors** run single-shard. The 2-shard auto-split total was 246 passed with 2 ERRORS, both at FIXTURE setup in `tests/integration/test_task_decisions_postgres.py` (its fixture CREATEs/DROPs a per-test database from the service URL); the same module passes 4/4 under `--shards 1`, so those are shard contention on the one Postgres service, not a defect. The contention-free number is the one to cite.
+- Merged `workspace_fs` result-shape disjointness is pinned in `apps/web/tests/ChatView.test.ts`, and the dispatch site carries the invariant: shape-reading a `workspace_fs` result requires the `operation` discriminator. Merged-argument inert permissiveness is written into `workspace/schemas.py` and both dispatchers, with a behavior pin. `validate_workspace_result` no longer re-hardcodes 16 KiB: it reads the capability manifest through `workspace/tools.py::_manifest_result_limit`, and the threshold test moves the declared limit in both directions.
 - Web: 546 tests across 46 files, `vue-tsc` clean, `vite build` ok.
 - Preflight: `scripts/openship-stack -e dev bootstrap --check` reports every stream and consumer ready
   (including `workspace-sync-v1`); an empty `WORKSPACE_HOST_ROOT` is refused by `scripts/openship-stack`
