@@ -2395,4 +2395,77 @@ describe('ChatView', () => {
     expect(entryBadge('out/a')).toBe(false)
     wrapper.unmount()
   })
+
+  it('lands a run-driven register at the same instant a seeded mapping became true', async () => {
+    // The same-instant pin: the run's register and the files-list seed name the
+    // SAME instant to the microsecond. The baseline is inclusive, so the register
+    // effect still lands on its own artifact key — and it writes that key only:
+    // the seeded mapping for a DIFFERENT artifact on the same path is not erased.
+    const instant = '2026-12-12T10:00:00.100000+00:00'
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([
+      seededArtifact('artifact-reg-k11', 'main.py', 'out/old.md', instant),
+      seededArtifact('artifact-seed-k11', 'other.md', 'out/a', instant),
+    ]) as never)
+    panelTree([
+      { path: 'out/a', name: 'other.md', size: 8 },
+      { path: 'out/old.md', name: 'main.py', size: 42 },
+    ])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+    expect(mappedPath('artifact-reg-k11')).toBe('out/old.md')
+    expect(mappedPath('artifact-seed-k11')).toBe('out/a')
+
+    const register = registerOperation('op-register-k11', 'run-1', instant, 'out/a', 'artifact-reg-k11', [
+      artifactSummary('artifact-reg-k11', 'main.py', instant),
+    ])
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[register.id, register]]))
+    terminalRunEvent('evt-run-succeeded-k11', 1)
+    await settle()
+
+    // The register at the mapping's OWN instant applies (inclusive baseline):
+    // the registered artifact carries the operation's path...
+    expect(mappedPath('artifact-reg-k11')).toBe('out/a')
+    // ...and the seeded mapping of the different artifact on that path stands.
+    expect(mappedPath('artifact-seed-k11')).toBe('out/a')
+    expect(entryBadge('out/a')).toBe(true)
+    expect(entryBadge('out/old.md')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps the no-cutoff behavior for a mapping whose created_at is unreadable', async () => {
+    // The permissive fallback, pinned through the observable outcome: a mapping
+    // seeded with an unparseable created_at has no readable baseline, so the
+    // replay keeps its pre-fix no-cutoff behavior — the delete still drops it
+    // and the move still relocates the other. A strict reading that refused
+    // unreadable baselines would leave both untouched.
+    mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([
+      seededArtifact('artifact-reg-k12', 'main.py', 'out/a', 'not-a-timestamp'),
+      seededArtifact('artifact-reg-k12b', 'deep.md', 'out/notes/deep.md', 'not-a-timestamp'),
+    ]) as never)
+    panelTree([
+      { path: 'out/a', name: 'main.py', size: 42 },
+      { path: 'out/notes/deep.md', name: 'deep.md', size: 8 },
+      { path: 'ship/notes/deep.md', name: 'deep.md', size: 8 },
+    ])
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await openAllFilesTab(wrapper)
+    expect(mappedPath('artifact-reg-k12')).toBe('out/a')
+    expect(mappedPath('artifact-reg-k12b')).toBe('out/notes/deep.md')
+
+    const del = deleteOperation('op-delete-k12', 'run-1', '2026-10-20T12:00:00Z', 'out/a')
+    const move = moveOperation('op-move-k12', 'run-1', '2026-10-20T12:00:05Z', 'out', 'ship')
+    useChatStore().toolOperationsByConversation.set('c1', new Map([[del.id, del], [move.id, move]]))
+    terminalRunEvent('evt-run-succeeded-k12', 1)
+    await settle()
+
+    expect(mappedPath('artifact-reg-k12')).toBeNull()
+    expect(mappedPath('artifact-reg-k12b')).toBe('ship/notes/deep.md')
+    // The artifact rows outlive the files: the dropped mapping leaves the row.
+    expect(document.body.querySelector('[data-artifact-id="artifact-reg-k12"]')).toBeTruthy()
+    expect(entryBadge('out/a')).toBe(false)
+    expect(entryBadge('ship/notes/deep.md')).toBe(true)
+    wrapper.unmount()
+  })
 })

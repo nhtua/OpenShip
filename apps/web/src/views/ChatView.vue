@@ -170,9 +170,10 @@ function compareTimestamps(left: string | null | undefined, right: string | null
   return 0
 }
 
-// The replay cutoff, inclusive: an operation reaches a mapping when it ran at or
-// after the instant that mapping became true. A mapping with no readable
-// baseline keeps the old no-cutoff behaviour.
+// The replay cutoff, stated as two contracts. (a) The baseline is INCLUSIVE: an
+// operation at exactly the instant the mapping became true applies to it.
+// (b) A mapping with no readable baseline keeps the old no-cutoff behaviour —
+// a null created_at is treated as no baseline.
 function ranAtOrAfter(operationCreatedAt: string | null | undefined, mapping: ArtifactPathMapping): boolean {
   const operation = timestampInstant(operationCreatedAt)
   const baseline = timestampInstant(mapping.since)
