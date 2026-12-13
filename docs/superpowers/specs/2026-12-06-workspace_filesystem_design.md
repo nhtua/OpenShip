@@ -30,7 +30,7 @@
 
 ### A. Keying, Layout & Coexistence
 - **Key by `conversation_id` (not `run_id`):** Conversations span multiple sequential turns/runs, OpenShip already serializes active runs per conversation (`ACTIVE_RUN_STATUSES` + `Conversation` `FOR UPDATE`), and `WorkflowSandbox` is already 1:1 per `(project_id, conversation_id)`. Files and `.git` state persist across turns and sandbox recycles.
-- **Directory layout:** `<WORKSPACE_ROOT>/<conversation_id>/` (canonical lowercase UUIDv4, single path segment). Postgres `conversations` remains the authoritative `(user_id, project_id, conversation_id)` ownership index.
+- **Directory layout:** `<WORKSPACE_ROOT>/workspaces/<conversation_id>/` — the store's default `subdir="workspaces"` puts every conversation one segment below the root (section B), so the root itself never holds conversation directories. Canonical lowercase UUIDv4, single path segment. Postgres `conversations` remains the authoritative `(user_id, project_id, conversation_id)` ownership index.
 - **Strict separation from `ARTIFACT_ROOT`:** Keep `ARTIFACT_ROOT` immutable for attachments, chart outputs, Python source lineage, and `TaskInputBinding` provenance. `WORKSPACE_ROOT` holds the mutable per-conversation working tree, with an optional import/export bridge between artifacts and workspace files.
 
 ### B. Host, Container & Sandbox Mount Model
@@ -38,7 +38,7 @@
   - `WORKSPACE_HOST_ROOT`: configurable absolute host directory (e.g. `${OPENSHIP_WORKSPACE_HOST_ROOT:-./.openship/workspaces}`).
   - `WORKSPACE_ROOT`: container mount point (default `/var/lib/openship/workspaces`).
 - **Mounts:**
-  - `worker`: `${WORKSPACE_HOST_ROOT}:/var/lib/openship/workspaces:rw` (creates `<conversation_id>/` lazily with mode `0700`, UID/GID `1000:1000`).
+  - `worker`: `${WORKSPACE_HOST_ROOT}:/var/lib/openship/workspaces:rw` (creates `workspaces/<conversation_id>/` lazily with mode `0700`, UID/GID `1000:1000`).
   - `api`: `${WORKSPACE_HOST_ROOT}:/var/lib/openship/workspaces:ro` (Phase 1 read-only explorer/preview; `:rw` only if browser-side workspace writes are desired).
   - `opensandbox-server`: does not mount workspaces itself; `config.toml` requires non-empty `[storage] allowed_host_paths = ["<ABSOLUTE_WORKSPACE_HOST_ROOT>"]` (fail-closed in stack init/preflight if empty).
   - **Per-sandbox mount:** The store's default `subdir="workspaces"` places each conversation at `<WORKSPACE_ROOT>/workspaces/<conversation_id>`, and the worker ensures that directory exists, then `OpenSandboxClient.create()` mounts **only that conversation's directory** to `/workspace` (`subPath: "<conversation_id>"`, `mountPath: "/workspace"`, `readOnly: false`) because the client joins `workspaces` onto `WORKSPACE_HOST_ROOT`. The directory the API writes and the directory the sandbox mounts are BOTH `${WORKSPACE_HOST_ROOT}/workspaces/<conversation_id>`. `RuntimeRequirements.key` includes workspace mount state so an unmounted sandbox is never reused for a workspace-mounted run.
