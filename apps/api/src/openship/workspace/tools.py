@@ -148,10 +148,16 @@ def _authorize_conversation(db, context, *, mutating: bool) -> Conversation:
 def manifest_result_limit(capability_id: str, default: int | None = None) -> int:
     """The manifest-declared model-result byte limit for one capability.
 
-    This is the single source every enforcement site reads: moving
-    `max_model_result_bytes` in a manifest moves the tool trims, the
-    gateway's local-result door, and the publication size gates with it,
-    and needs no code change anywhere. The catalog import stays lazy (this
+    Every site that trims or size-checks a model result reads the
+    manifest-declared value, never a literal, and moving
+    `max_model_result_bytes` in a manifest moves them with no code change
+    anywhere. Two of them read it through this resolver: the workspace tool
+    trims and `execution/publication.py::validate_workspace_result`. The
+    gateway's local-result door (`execution/gateway.py:480`) and the
+    `publish_*` gates read the same manifest value from the definition
+    manifest in their own scope and deliberately do NOT come through this
+    cache, so a test that registers a definition dynamically cannot be
+    served a cached limit. The catalog import stays lazy (this
     module's import graph must not gain it) and `functools.cache` builds
     the manifest list once per process per capability id, never per handler
     call - a test that changes a declared limit must call `.cache_clear()`.

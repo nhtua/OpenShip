@@ -910,13 +910,14 @@ _WORKSPACE_TOOL_SPECS: dict[
         ),
         "Read or search files in the conversation workspace.",
         (
-            "Set operation to list_dir, read_file, glob, or grep. Each "
-            "operation accepts only its own fields: list_dir takes "
+            "Set operation to list_dir, read_file, glob, or grep. Send only "
+            "the fields your operation uses: list_dir takes "
             "path/depth/limit/cursor; read_file takes path plus optional "
             "start_line/max_lines/max_bytes; glob takes pattern plus optional "
             "base_path/max_results; grep takes pattern plus optional "
             "base_path/file_glob/fixed_string/case_sensitive/context_lines/"
-            "max_matches."
+            "max_matches. A field belonging to a sibling operation is "
+            "accepted and ignored; it never widens what the operation does."
         ),
     ),
     "workspace_fs": (
@@ -934,7 +935,9 @@ _WORKSPACE_TOOL_SPECS: dict[
             "Set operation to mkdir, move, or delete. mkdir takes path plus "
             "optional parents; move takes src_path/dst_path plus optional "
             "overwrite/expected_sha256; delete takes path plus optional "
-            "recursive. The workspace root '.' cannot be deleted."
+            "recursive. The workspace root '.' cannot be deleted. A field "
+            "belonging to a sibling operation is accepted and ignored; it "
+            "never widens what the operation does."
         ),
     ),
     "workspace_write_file": (
