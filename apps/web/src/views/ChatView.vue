@@ -154,15 +154,21 @@ function recordRegisteredPath(conversationId: string, artifactId: string, worksp
 }
 
 // The panel's artifact id -> path map, rebuilt on every read from durable state:
-// the operation records the API persists (a register's result names its artifact
-// and its path; a move names both endpoints; a delete names the path it removed)
-// and the artifacts list. A derived
+// the files list seeds it with the workspace path the registration door
+// persisted (so a page reload re-links even an explorer register, which leaves
+// no operation record), and the operation records the API persists (a register's
+// result names its artifact and its path; a move names both endpoints; a delete
+// names the path it removed) replay ON TOP in the order they ran. A derived
 // map cannot go stale — the terminal run event, the manual refresh, and a move
 // all reload that state, and the map follows it.
 const conversationArtifactPaths = computed(() => {
   const conversationId = chat.currentConversation?.id
   if (!conversationId) return {}
-  const paths: Record<string, string> = { ...(manualArtifactPaths.value.get(conversationId) ?? {}) }
+  const paths: Record<string, string> = {}
+  for (const file of conversationFiles.value) {
+    if (file.workspace_path) paths[file.id] = file.workspace_path
+  }
+  Object.assign(paths, manualArtifactPaths.value.get(conversationId) ?? {})
   const ordered = conversationOperations.value
     .filter((operation) => operation.status === 'succeeded' && operation.capability_id.startsWith('workspace_'))
     .sort((left, right) => {

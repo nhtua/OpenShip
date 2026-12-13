@@ -371,6 +371,9 @@ def register_workspace_file_as_artifact(
             source=source,
             originating_run_id=originating_run_id,
             originating_operation_id=originating_operation_id,
+            # The durable path the Files panel re-reads after a reload: the
+            # exact validated segments joined, never a basename or prompt text.
+            workspace_path="/".join(parts),
         )
     except HTTPException as exc:
         raise _http_exc_to_registration_error(exc) from exc

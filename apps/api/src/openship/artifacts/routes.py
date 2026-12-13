@@ -134,6 +134,7 @@ def _summary(artifact: Artifact) -> dict:
         status=artifact.status,
         created_at=artifact.created_at,
         mutability=artifact.mutability,
+        workspace_path=artifact.workspace_path,
     )
     return summary.model_dump(mode="json")
 

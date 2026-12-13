@@ -39,11 +39,13 @@ TABLES = (
 #: ``INSTALLED_HEAD_REVISION`` (Task 1's additive planning048 over Task 19B's
 #: planning047, now followed by planning049 (the single-run-per-conversation
 #: revision: it drops the per-run message and repair-exhaustion uniqueness
-#: indexes and widens the tool-owned artifact media check to admit CSV). Every
+#: indexes and widens the tool-owned artifact media check to admit CSV),
+#: planning050 (the workspace-layout drop) and planning051 (the workspace
+#: artifact path addition). Every
 #: claim this module makes is about checkpoint/ownership/fence behavior, not
 #: about one specific revision, so the fixture lands at the CURRENT head and
 #: asserts this constant instead of a stale literal.
-INSTALLED_HEAD_REVISION = "planning050"
+INSTALLED_HEAD_REVISION = "planning051"
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +86,8 @@ def pg_lane(tmp_path_factory):
     module used to run ``upgrade head`` while asserting the stamp
     ``planning040``; head has since moved past planning047 (planning046 at
     Task 18, planning047 at Task 19B, planning048 Task 1's additive
-    generation marker) to planning049 and the planning050 layout drop, the head
+    generation marker) to planning049, the planning050 layout drop and the
+    planning051 workspace-path addition, the head
     the fixture lands on. The fixture now migrates to the CURRENT head and
     asserts the module's ``INSTALLED_HEAD_REVISION`` constant, keeping the
     head-regression coverage instead of pinning any old revision literal.

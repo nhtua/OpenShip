@@ -829,6 +829,9 @@ export interface ArtifactSummary {
   status: 'staging' | 'ready' | 'deleting' | 'deleted' | 'unavailable'
   created_at: string
   mutability: 'immutable' | 'mutable'
+  // Normalized workspace-relative path of the snapshotted file, filled only
+  // by the workspace registration door; null for every other artifact.
+  workspace_path?: string | null
 }
 
 export interface SearchResultItem {

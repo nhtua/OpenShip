@@ -142,13 +142,14 @@ BASE_COMMIT = "596296c"
 HEAD_REVISION = "planning047"
 #: The head the installed schema tree reports: Task 1's runtime-generation
 #: migration added ``planning048`` over this evidence's ``planning047``, the
-#: single-run step added ``planning049``, and the dead workspace layout drop
-#: added ``planning050``. Legs that walk the chain to ``head`` stamp here; legs
+#: single-run step added ``planning049``, the dead workspace layout drop
+#: added ``planning050``, and the workspace artifact path addition added
+#: ``planning051``. Legs that walk the chain to ``head`` stamp here; legs
 #: pinned to the single ``planning047`` step keep ``HEAD_REVISION``.
-INSTALLED_HEAD_REVISION = "planning050"
+INSTALLED_HEAD_REVISION = "planning051"
 #: Revisions the installed tree holds (47 maintained plus the runtime-generation,
-#: single-run and layout-drop steps).
-INSTALLED_REVISION_COUNT = 50
+#: single-run, layout-drop and workspace-path steps).
+INSTALLED_REVISION_COUNT = 51
 SEGMENT_START = "inbox038"
 #: The segment in order; each step is one alembic ``upgrade`` command.
 SEGMENT_STEPS = (
@@ -190,6 +191,7 @@ NEW_REVISION_FILE = "apps/api/alembic/versions/047_repair_exhausted_event_unique
 THIS_GENERATION_REVISION_FILE = "apps/api/alembic/versions/048_v6_native_runtime_generation.py"
 CONTINUITY_REVISION_FILE = "apps/api/alembic/versions/049_single_run_per_conversation.py"
 LAYOUT_DROP_REVISION_FILE = "apps/api/alembic/versions/050_drop_workspace_relative_root.py"
+WORKSPACE_PATH_REVISION_FILE = "apps/api/alembic/versions/051_workspace_artifact_path.py"
 #: The narrow identity index ``planning047`` owns (key
 #: ``(conversation_id, run_id, type)``, predicate
 #: ``type = 'task.repair_exhausted' AND run_id IS NOT NULL``).
@@ -547,21 +549,34 @@ def _seed_binding_rows(db: Session, seeded: dict) -> None:
     045 also bound the artifact side of the pin, so the referenced artifact
     row has to exist before the binding that names it.
     """
-    artifact = Artifact(
-        id=(artifact_id := uuid_module.uuid4()),
-        project_id=seeded["project"],
-        conversation_id=seeded["conversation"],
-        kind="upload",
-        media_type="text/plain",
-        display_name="chain-input.txt",
-        size_bytes=12,
-        sha256="d" * 64,
-        relative_storage_key=f"chain/{uuid_module.uuid4()}/content",
-        status="ready",
-        mutability="immutable",
-        source="upload",
+    # The pin landed at 045, well before the workspace path column (051,
+    # nullable): the artifact row is written over the model's columns MINUS
+    # the path - the shape the pinned era really had, and still valid at
+    # head, where the column is nullable and this write never names it (the
+    # same insert-over-legacy-columns pattern the conversations seed uses
+    # for the generation marker).
+    artifact_id = uuid_module.uuid4()
+    pre_path_columns = [
+        column.copy()
+        for column in Artifact.__table__.columns
+        if column.name != "workspace_path"
+    ]
+    db.execute(
+        insert(Table("artifacts", MetaData(), *pre_path_columns)).values(
+            id=artifact_id,
+            project_id=seeded["project"],
+            conversation_id=seeded["conversation"],
+            kind="upload",
+            media_type="text/plain",
+            display_name="chain-input.txt",
+            size_bytes=12,
+            sha256="d" * 64,
+            relative_storage_key=f"chain/{uuid_module.uuid4()}/content",
+            status="ready",
+            mutability="immutable",
+            source="upload",
+        )
     )
-    db.add(artifact)
     db.flush()
     db.add(
         TaskInputBinding(
@@ -573,9 +588,9 @@ def _seed_binding_rows(db: Session, seeded: dict) -> None:
             session_epoch=1,
             step_id="inspect",
             artifact_id=artifact_id,
-            artifact_sha256=artifact.sha256,
-            artifact_size_bytes=artifact.size_bytes,
-            artifact_media_type=artifact.media_type,
+            artifact_sha256="d" * 64,
+            artifact_size_bytes=12,
+            artifact_media_type="text/plain",
             purpose="source-input",
         )
     )
@@ -1057,20 +1072,22 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
     }
     # 19B-N3, era-updated for the continuity step: the set proof is 46 BASE
     # files PLUS the planning047 file plus the planning048 generation step
-    # plus this generation's planning049 file plus the planning050 layout drop.
+    # plus this generation's planning049 file plus the planning050 layout drop
+    # plus the planning051 workspace-path addition.
     assert on_disk == set(base_paths) | {
         NEW_REVISION_FILE,
         THIS_GENERATION_REVISION_FILE,
         CONTINUITY_REVISION_FILE,
         LAYOUT_DROP_REVISION_FILE,
+        WORKSPACE_PATH_REVISION_FILE,
     }, (
-        f"revision-file set is not BASE plus exactly the four delta files: "
-        f"{sorted(on_disk ^ (set(base_paths) | {NEW_REVISION_FILE, THIS_GENERATION_REVISION_FILE, CONTINUITY_REVISION_FILE, LAYOUT_DROP_REVISION_FILE}))}"
+        f"revision-file set is not BASE plus exactly the five delta files: "
+        f"{sorted(on_disk ^ (set(base_paths) | {NEW_REVISION_FILE, THIS_GENERATION_REVISION_FILE, CONTINUITY_REVISION_FILE, LAYOUT_DROP_REVISION_FILE, WORKSPACE_PATH_REVISION_FILE}))}"
     )
     base_version_files = [line for line in base_paths if "/versions/" in line]
     on_disk_version_files = [line for line in on_disk if "/versions/" in line]
     assert len(base_version_files) == 46, sorted(base_version_files)
-    assert len(on_disk_version_files) == 50, sorted(on_disk_version_files)
+    assert len(on_disk_version_files) == 51, sorted(on_disk_version_files)
     for path in base_paths:
         blob = _git_bytes("show", f"{BASE_COMMIT}:{path}")
         assert blob.returncode == 0, blob.stderr
@@ -1107,9 +1124,10 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
         THIS_GENERATION_REVISION_FILE,
         CONTINUITY_REVISION_FILE,
         LAYOUT_DROP_REVISION_FILE,
+        WORKSPACE_PATH_REVISION_FILE,
     }, (
         f"the tracked delta plus staged-or-untracked additions under apps/api/alembic must "
-        f"be exactly the planning047, planning048, planning049 and planning050 revision files: got "
+        f"be exactly the planning047, planning048, planning049, planning050 and planning051 revision files: got "
         f"{sorted(tracked_names | added_names)}"
     )
 
@@ -1128,9 +1146,9 @@ def test_migration_files_untouched_and_head_single(pg_populated_lane):
 def test_downgrade_with_v6_rows_refuses_on_postgres(pg_populated_lane):
     """``downgrade planning045`` from the head refuses and loses nothing.
 
-    Alembic runs the multi-revision walk ``planning050 -> planning049 ->
-    planning048 -> planning047 -> planning046 -> planning045`` inside ONE
-    PostgreSQL transaction: ``planning046``'s coded preflight refuses because
+    Alembic runs the multi-revision walk ``planning051 -> planning050 ->
+    planning049 -> planning048 -> planning047 -> planning046 -> planning045``
+    inside ONE PostgreSQL transaction: ``planning046``'s coded preflight refuses because
     task-owned v6 decisions and grants exist, and the refusal rolls the walk
     back ATOMICALLY
     - the stamp never leaves the head, the index the head DROPS stays dropped

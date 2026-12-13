@@ -24,10 +24,11 @@ from tests.integration.postgres import bounded_postgres_url
 
 pytestmark = [pytest.mark.postgres]
 
-#: The head the replayed chain stamps: ``planning050`` drops the dead
-#: ``conversation_workspaces.relative_root`` layout, so a chain that reaches
-#: ``head`` ends there with the column gone.
-CHAIN_HEAD_REVISION = "planning050"
+#: The head the replayed chain stamps: ``planning051`` adds the nullable
+#: ``artifacts.workspace_path`` column over ``planning050`` (which drops the
+#: dead ``conversation_workspaces.relative_root`` layout), so a chain that
+#: reaches ``head`` ends there with the column present.
+CHAIN_HEAD_REVISION = "planning051"
 
 
 def _alembic_ini(api_root: Path, path: Path, url: str) -> Path:
@@ -125,6 +126,13 @@ def test_upgrade_is_additive_lazy_and_downgrade_protects_workspace_bindings(tmp_
     assert "relative_root" not in {
         column["name"] for column in inspect(engine).get_columns("conversation_workspaces")
     }, "planning050 dropped the dead relative_root layout"
+    artifact_columns = {
+        column["name"]: column for column in inspect(engine).get_columns("artifacts")
+    }
+    assert "workspace_path" in artifact_columns, (
+        "planning051 added the durable workspace path column"
+    )
+    assert artifact_columns["workspace_path"]["nullable"] is True
     assert not artifact_root.exists()
 
     with engine.begin() as connection:
@@ -144,6 +152,41 @@ def test_upgrade_is_additive_lazy_and_downgrade_protects_workspace_bindings(tmp_
     assert refused.returncode != 0
     assert "refusing to downgrade" in refused.stderr.lower()
     assert "workspace" in refused.stderr.lower()
+    engine.dispose()
+
+
+def test_planning051_adds_the_workspace_path_column_and_its_downgrade_drops_it(tmp_path):
+    """The one-step leg over planning050 adds, then removes, the nullable column."""
+    api_root = Path(__file__).parents[2]
+    db_path = tmp_path / "workspace-path-migration.db"
+    ini = _alembic_ini(api_root, tmp_path / "alembic.ini", f"sqlite:///{db_path}")
+
+    upgraded = _alembic(api_root, ini, "upgrade", "head")
+    assert upgraded.returncode == 0, upgraded.stderr
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.connect() as connection:
+        assert (
+            connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            == CHAIN_HEAD_REVISION
+        )
+    columns = {
+        column["name"]: column for column in inspect(engine).get_columns("artifacts")
+    }
+    assert "workspace_path" in columns
+    assert columns["workspace_path"]["nullable"] is True
+    engine.dispose()
+
+    downgraded = _alembic(api_root, ini, "downgrade", "planning050")
+    assert downgraded.returncode == 0, downgraded.stderr
+    engine = create_engine(f"sqlite:///{db_path}")
+    assert "workspace_path" not in {
+        column["name"] for column in inspect(engine).get_columns("artifacts")
+    }
+    with engine.connect() as connection:
+        assert (
+            connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            == "planning050"
+        )
     engine.dispose()
 
 

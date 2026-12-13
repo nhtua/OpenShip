@@ -401,3 +401,34 @@ def test_workspace_has_no_relative_root_layout():
 
     assert "relative_root" not in ConversationWorkspace.__table__.columns
     assert "relative_root" not in WorkspaceSummary.model_fields
+
+
+def test_artifact_workspace_path_column_is_durable_and_nullable():
+    """The registration door's path lives in its own nullable column.
+
+    `Artifact.provenance` is prompt-derived text (the execution publication
+    fills it) and must never ride a list payload, so the workspace path
+    cannot share that column: it gets a dedicated nullable column that only
+    `register_workspace_file_as_artifact` fills, and `ArtifactSummary`
+    exposes it as `workspace_path` - null for every other artifact.
+    """
+    from src.openship.artifacts.contracts import ArtifactSummary
+    from src.openship.artifacts.models import Artifact
+
+    columns = Artifact.__table__.columns
+    assert "workspace_path" in columns
+    assert columns["workspace_path"].nullable is True
+    assert "workspace_path" in ArtifactSummary.model_fields
+    assert ArtifactSummary.model_fields["workspace_path"].default is None
+
+
+def test_alembic_chain_has_a_single_head_at_planning051():
+    """The workspace-path addition is the single linear chain head."""
+    from pathlib import Path
+
+    from alembic.script import ScriptDirectory
+
+    api_root = Path(__file__).parents[1]
+    scripts = ScriptDirectory(str(api_root / "alembic"))
+    assert scripts.get_heads() == ["planning051"]
+    assert len(list((api_root / "alembic" / "versions").glob("[0-9]*.py"))) == 51

@@ -124,6 +124,45 @@ def test_archive_during_upload_rejects_publication_and_preserves_existing_files(
         db.close()
 
 
+def test_uploaded_artifact_reports_a_null_workspace_path(tmp_path, monkeypatch):
+    """Only the workspace registration door fills ``workspace_path``.
+
+    An upload never snapshotted a workspace file, so its summary reports
+    null: the field is on every artifact payload, but carries a value only
+    for artifacts produced by ``register_workspace_file_as_artifact``.
+    """
+    from src.openship.artifacts.filesystem import LocalArtifactStore
+
+    storage_id = uuid.uuid4()
+    root = Path(tmp_path / "artifacts")
+    monkeypatch.setattr(settings, "artifact_root", root)
+    monkeypatch.setattr(settings, "artifact_storage_id", storage_id)
+    store = LocalArtifactStore(root, storage_id)
+    store.initialize()
+    db = SessionLocal()
+    try:
+        user, _project, conversation = _owned_conversation(db)
+        body = b"upload only\n"
+        uploaded = asyncio.run(
+            upload_artifact(
+                str(conversation.id),
+                _request(
+                    (body,),
+                    key=str(uuid.uuid4()),
+                    body_digest=hashlib.sha256(body).digest(),
+                ),
+                db,
+                user,
+            )
+        )
+        artifact_id = json.loads(uploaded.body)["id"]
+        visible = asyncio.run(list_artifacts(str(conversation.id), 50, None, db, user))
+        entry = next(item for item in visible["items"] if item["id"] == artifact_id)
+        assert entry["workspace_path"] is None
+    finally:
+        db.close()
+
+
 def _request(body_chunks, *, key, body_digest, name="report.txt", media_type="text/plain"):
     chunks = list(body_chunks)
     headers = [

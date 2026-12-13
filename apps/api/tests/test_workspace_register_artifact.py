@@ -196,6 +196,47 @@ def test_service_uses_configured_unified_stores_by_default(monkeypatch, tmp_path
         _assert_private_regular_file(stored, content)
 
 
+def test_service_persists_the_workspace_path_of_the_registered_file(monkeypatch, tmp_path):
+    """The registration door remembers WHICH workspace file it snapshotted.
+
+    The Files panel re-links an artifact to its path from the durable files
+    list after a reload, so the row carries the normalized relative path the
+    door validated - the exact joined segments, never a basename and never
+    prompt-derived text.
+    """
+    _root, artifact_store, workspace_store = _unified(monkeypatch, tmp_path)
+    with TestSessionLocal() as db:
+        user, _project, conversation = _conversation(db)
+        db.commit()
+        workspace_store.write_file(conversation.id, "notes/report.txt", "path me\n")
+        workspace_store.write_file(conversation.id, "top.txt", "root leaf\n")
+
+        nested = register_workspace_file_as_artifact(
+            db,
+            user_id=user.id,
+            conversation_id=conversation.id,
+            relative_path="notes/report.txt",
+            workspace_store=workspace_store,
+            artifact_store=artifact_store,
+            request_key=str(uuid.uuid4()),
+        )
+        root_leaf = register_workspace_file_as_artifact(
+            db,
+            user_id=user.id,
+            conversation_id=conversation.id,
+            relative_path="top.txt",
+            workspace_store=workspace_store,
+            artifact_store=artifact_store,
+            request_key=str(uuid.uuid4()),
+        )
+        db.commit()
+
+        assert nested.workspace_path == "notes/report.txt"
+        assert root_leaf.workspace_path == "top.txt"
+        row = db.query(Artifact).filter_by(id=nested.id).one()
+        assert row.workspace_path == "notes/report.txt"
+
+
 @pytest.mark.parametrize(
     "leaf,content,media_type,code,status",
     [
@@ -329,6 +370,8 @@ def test_service_replay_is_idempotent_and_conflicts_on_divergent_content(
         )
         db.commit()
         assert second.id == first.id
+        # The replayed row keeps the path the original registration persisted.
+        assert second.workspace_path == "replay.txt"
         assert (
             db.query(Artifact).filter_by(conversation_id=conversation.id).count() == 1
         )
@@ -375,6 +418,8 @@ def test_register_route_snapshots_file_and_returns_201(monkeypatch, tmp_path):
         assert body["source"] == "user"
         assert body["mutability"] == "immutable"
         assert body["name"] == "notes.txt"
+        # The durable path the Files panel re-reads after a reload.
+        assert body["workspace_path"] == "notes.txt"
 
         artifact_id = uuid.UUID(body["id"])
         stored = (
@@ -385,6 +430,39 @@ def test_register_route_snapshots_file_and_returns_201(monkeypatch, tmp_path):
         _assert_private_regular_file(stored, content)
         row = db.query(Artifact).filter_by(id=artifact_id).one()
         assert row.status == "ready"
+
+
+def test_files_list_reports_the_durable_workspace_path(monkeypatch, tmp_path):
+    """The durable files list carries the registered path so a reload re-links.
+
+    This is the read the Files panel rebuilds its artifact id -> path map
+    from after a page reload: an explorer register leaves no operation
+    record, so the artifact row itself must name the path.
+    """
+    from src.openship.workspace.service import ensure_workspace
+
+    _root, artifact_store, workspace_store = _unified(monkeypatch, tmp_path)
+    with TestSessionLocal() as db:
+        user, _project, conversation = _conversation(db)
+        db.commit()
+        # The GET door reads the workspace binding; it never creates one.
+        ensure_workspace(db, user.id, conversation.id, artifact_store)
+        db.commit()
+        workspace_store.write_file(conversation.id, "deep/nested.txt", "listed\n")
+        client = _client(db, user)
+
+        registered = client.post(
+            _register_url(conversation.id), json={"path": "deep/nested.txt"}
+        )
+        assert registered.status_code == 201, registered.text
+
+        listing = client.get(f"/api/conversations/{conversation.id}/workspace")
+        assert listing.status_code == 200, listing.text
+        items = listing.json()["files"]["items"]
+        entry = next(
+            item for item in items if item["id"] == registered.json()["id"]
+        )
+        assert entry["workspace_path"] == "deep/nested.txt"
 
 
 def test_register_route_404s_unknown_conversation_and_missing_file(monkeypatch, tmp_path):
@@ -653,6 +731,8 @@ async def test_workspace_register_artifact_tool_snapshots_file_end_to_end(
             # names the artifact, so the alias is the leaf too.
             assert row.request_key == f"{operation_id}:summary.txt"
             assert row.originating_operation_id == operation_id
+            # The tool surface persists the same durable path as the REST door.
+            assert row.workspace_path == "outputs/summary.txt"
             stored = root / "artifacts" / row.relative_storage_key
             _assert_private_regular_file(stored, content)
 

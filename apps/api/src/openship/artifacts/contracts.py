@@ -28,6 +28,9 @@ class ArtifactSummary(ArtifactRef):
     status: Literal["staging", "ready", "deleting", "deleted", "unavailable"]
     created_at: datetime
     mutability: Literal["immutable", "mutable"] = "immutable"
+    # Normalized workspace-relative path, filled only for artifacts produced by
+    # the workspace registration door; null for every other artifact.
+    workspace_path: str | None = Field(default=None, max_length=1024)
 
 
 class StagedArtifact(ArtifactContract):

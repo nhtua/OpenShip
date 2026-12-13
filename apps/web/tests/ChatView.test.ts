@@ -1983,7 +1983,7 @@ describe('ChatView', () => {
     wrapper.unmount()
   })
 
-  it('keeps an explorer-registered link across a panel refresh but not a page reload, because nothing durable carries the path', async () => {
+  it('keeps an explorer-registered link across a page reload because the files list carries the durable workspace path', async () => {
     const registeredArtifact = {
       id: 'artifact-reg-w12',
       sha256: 'd'.repeat(64),
@@ -1996,6 +1996,10 @@ describe('ChatView', () => {
       status: 'ready',
       created_at: '2026-10-20T12:00:00Z',
       mutability: 'immutable',
+      // The API persists the path the registration door validated, so the
+      // durable files list - not the session that made the call - is what a
+      // reload rebuilds the artifact id -> path map from.
+      workspace_path: 'src/main.py',
     }
     mockWorkspaceApi.get.mockResolvedValue(panelWorkspaceResponse([registeredArtifact]) as never)
     mockWorkspaceApi.getTree.mockResolvedValue({
@@ -2034,21 +2038,20 @@ describe('ChatView', () => {
 
     wrapper.unmount()
 
-    // A page reload: the stores rehydrate from the durable reads only. The
-    // artifact ROW is durable (the files list carries it), but an explorer
-    // register creates no operation record and the API persists no workspace
-    // path on the artifact — so the map rebuilds WITHOUT the link. This test
-    // documents the accepted limit; the durable fix is an API field (a
-    // workspace_path on the artifact row/summary, or a persisted register
-    // operation for explorer registrations), not a client-side cache.
+    // A page reload: the stores rehydrate from the durable reads only. An
+    // explorer register creates no operation record, but the files list now
+    // carries the workspace_path the registration door persisted, so the map
+    // rebuilds WITH the link - the exact-path badge included.
     const reload = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(reload.wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await reload.wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
     document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
     await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
     await vi.waitFor(() => expect(document.body.querySelector('[data-artifact-id="artifact-reg-w12"]')).toBeTruthy(), { timeout: wait })
-    expect(document.body.querySelector('[data-artifact-id="artifact-reg-w12"] [data-testid="conversation-file-path"]')).toBeNull()
-    expect(document.body.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    await vi.waitFor(() => expect(
+      document.body.querySelector('[data-artifact-id="artifact-reg-w12"] [data-testid="conversation-file-path"]')?.textContent,
+    ).toBe('src/main.py'), { timeout: wait })
+    expect(document.body.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
     reload.wrapper.unmount()
   })
 })

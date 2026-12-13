@@ -166,6 +166,7 @@ def reserve_artifact(
     originating_run_id: uuid.UUID | None = None,
     originating_operation_id: uuid.UUID | None = None,
     provenance: str | None = None,
+    workspace_path: str | None = None,
 ) -> Artifact:
     """Reserve per-conversation and project quota without committing the caller's transaction."""
     if kind not in (
@@ -276,6 +277,7 @@ def reserve_artifact(
         mutability="immutable",
         source=source or kind,
         provenance=provenance,
+        workspace_path=workspace_path,
         request_key=normalized_key,
         reserved_bytes=max_bytes,
     )

@@ -218,6 +218,7 @@ async def get_conversation_workspace(
                     status=row.status,
                     created_at=row.created_at,
                     mutability=row.mutability,
+                    workspace_path=row.workspace_path,
                 ).model_dump(mode="json")
                 for row in rows
             ],
@@ -314,6 +315,7 @@ async def register_conversation_workspace_file(
         status=artifact.status,
         created_at=artifact.created_at,
         mutability=artifact.mutability,
+        workspace_path=artifact.workspace_path,
     )
 
 

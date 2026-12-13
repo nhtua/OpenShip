@@ -1,12 +1,12 @@
 """PostgreSQL qualification of the planning046 continuation-decision records.
 
 Three legs, mirroring the 045 module's PostgreSQL patterns: a fresh schema
-upgrades to ``planning045`` and then to the current head ``planning050``; a
+upgrades to ``planning045`` and then to the current head ``planning051``; a
 schema stamped at the real inbox038 surface carrying v5 decision rows upgrades
 through the whole chain with those rows intact; and a downgrade refuses while
 v6 decisions and grants exist - PostgreSQL runs the multi-revision walk in ONE
 transaction, so ``planning046``'s coded refusal unwinds the whole
-``planning050 -> planning045`` attempt and the head stays ``planning050`` with
+``planning051 -> planning045`` attempt and the head stays ``planning051`` with
 every row intact.
 Credentials are never written: the endpoint comes from the process environment
 only.
@@ -43,12 +43,13 @@ from tests.fixtures.planning_v2.pg_scope import (
 pytestmark = pytest.mark.postgres
 
 #: The installed Alembic head and the revision-file count of the installed
-#: chain (planning050, the workspace-layout drop over the single-run
+#: chain (planning051, the workspace artifact path addition over the
+#: workspace-layout drop planning050 over the single-run
 #: planning049 over Task 1's additive planning048 over planning047): the same pin
 #: as ``test_planning_v2_migration_postgres.py``. The chain, preservation and
 #: refusal claims below are about behavior at head, not these literals.
-INSTALLED_HEAD_REVISION = "planning050"
-INSTALLED_REVISION_COUNT = 50
+INSTALLED_HEAD_REVISION = "planning051"
+INSTALLED_REVISION_COUNT = 51
 
 
 def _run_alembic(api_root: Path, tmp_path: Path, url: str, *args: str):
