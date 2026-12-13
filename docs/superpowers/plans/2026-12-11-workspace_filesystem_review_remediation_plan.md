@@ -807,7 +807,9 @@ lead re-runs the gates in mainline. Verdicts are recorded as delivered, with the
 | `d375a7b7` | resolver published as module API (`manifest_result_limit`) | accept |
 | `c07afd18` | plan/review records | accept |
 | `251d12b5` | verdict log + accepted limits | accept (delivered twice, same verdict) |
-| `a54f7cbf`, `5ab8b64f` + `3cead4d7` + `2cc9db82`, `1990fc78` | wave M close-out: cutoff comment naming both unreadable halves, the spec shared-directory equality, the merged-argument + resolver docstring precision fixes | **pending** — requested as one line each; the reviewer's provider kept faulting mid-generation |
+| `a54f7cbf` | replay-cutoff comment naming both unreadable halves | accept — "ChatView.vue:173-176 states inclusive baseline and no-cutoff when either instant is unreadable/null. The equal-instant register maps its own artifact id to its result path; it does not delete a different artifact id at that path, which is the wanted observable" |
+| `5ab8b64f` + `3cead4d7` + `2cc9db82`, `1990fc78`, `2d6dc4f3` | wave M/N close-out: the spec shared-directory equality, the merged-argument + resolver docstring precision fixes, Task 21's dispatch discriminator | **pending** — requested as one line each; the reviewer's provider kept faulting mid-generation |
+| `publication.py:1366-1369` (found while accepting `3d7011e2`) | NON-BLOCKING: the comment claimed "the one resolver every enforcement site shares" — the gateway local-result door (`gateway.py:486-488`) and the generic `publish_*` gates read their in-scope definition manifest directly | dispatched to the Macata slot, comment-only fix |
 
 **S2 scope ruling, recorded verbatim as the gate's answer to the question the lead asked:** "S2 is CLOSED on the stated scope. The manifest's `max_model_result_bytes` remains the single declared source; workspace trim handlers and `validate_workspace_result` use `manifest_result_limit`, while the gateway and generic `publish_*` gates read the resolved definition manifest directly on each operation. That preserves dynamic-definition behavior and does not duplicate a threshold value requiring every site to use the cached resolver."
 
