@@ -34,7 +34,7 @@ Plan written 2026-12-11 against the review at HEAD of this worktree, executed by
 | 4 | C3 tombstone | done — `77d3eb19`; 35 passed tools+maintenance modules, 63 passed regression modules (other `workspace.tools` importers). Deviation: the plan's `shutil.rmtree` anchor does not exist in `maintenance.py` in this tree (purged bytes are removed inside `store.purge_conversation_dir`); the invariant comment sits above the `purge_conversation_dir` call with truthful wording |
 | 5 | C2 purge gate | done — `c65cde43`; 27 passed module, 3023 passed affected lane at commit hook. blocked: postgres gate not run (OPENSHIP_TEST_PLANNING_V2_POSTGRES / TEST_POSTGRES_URL unset) |
 | 6 | C6 move CAS, Q5 temp sweep | done — `a4d58264`; 64 passed across the three assigned modules, affected lane green at commit hook. Deviations: `WorkspaceStoreError` accepts the tool-layer `invalid_arguments` without extending `WORKSPACE_ERROR_CODES`; `prune_stale_tmp` is implemented but not wired (no production scheduler calls workspace maintenance in `src`, so the plan's "existing maintenance entry" does not exist — wiring is out of scope); the pre-existing move-overwrite test now supplies the destination digest, as the CAS contract requires. Includes the reviewer's docstring relabel. Reviewer follow-up (digest on a directory destination hit `is_a_directory` first): fixed in `cc8fce94` — the non-regular digest rejection runs before the source/destination type checks; regression test added (28 passed) |
-| 7 | C5 deliverable declaration | todo |
+| 7 | C5 deliverable declaration | done — `0aa45a9c`; 162 passed (test_workspace_register_artifact + test_workspace_task_input_flow + `tests/execution/`), worker's full lane 3053 passed / 29 skipped at commit. `workspace_register_artifact` is the only workspace capability with a manifest output (`workspace-file`, immutable) and register-only `io_traits` (`produces_artifact=True`, `max_output_aliases=1`, registrable media types); its idempotency key is now `f"{operation_id}:{display_name}"` with the `operation_id is None` fallback kept; every other workspace capability keeps `outputs=()` and `CapabilityIOTraits()`. Deliverable test proves step A (register → verify passes, evidence refs are artifacts/operation digests) and the write-only control B (`report.csv` in `missing`). Deviation the reviewer should check: `gateway.py` exempts register from the generic `reserve_output` pre-reservation (it reserves its own artifact under the alias-scoped key inside the handler), so the change is 8 files, not the plan's 4 |
 | 8 | C4 tier | partial — `66ac833f`: risk_tier + description + tests (101 passed 5-file gate, 3009 passed full lane). Manifest `effect` deferred to Task 21: effect drives gateway dispatch (`gateway.py:461`) and the local path cannot publish PythonObservation; changing it alone broke 5 journey tests (isolation-verified) |
 | 9 | C7 host root, E8 | done — `f8cf9235`; 23 passed target run, 30 passed step-5 run, 16 passed packaging repin, full affected lane 3013 passed at commit hook |
 | 10 | C4 quota visibility | done — `7931e466`; 11 passed task module, 126 passed `tests/execution/`, RED→GREEN, affected lane green at commit hook (worker session was cancelled mid-hook; the coordinator landed the commit from the verified worktree). One warning per over-quota workspace result via the factory store, `verify()`-gated, measurement failures swallowed at debug; enforcement untouched |
@@ -349,7 +349,7 @@ Verified state to start from, so the task is not built on the review's wording: 
 - Every other workspace capability keeps `outputs=()` and `CapabilityIOTraits()`, so `workspace_write_file` alone still cannot declare a deliverable and stays `is_result_only`.
 - The publication hook is not touched: `publication.py:1249-1269` is the existing behavior the new test pins.
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
 
 ```python
 # tests/execution/test_definition_registry.py
@@ -365,10 +365,10 @@ def test_register_keys_the_artifact_by_the_declared_alias(...):
     # and json.loads(operation.output_artifact_ids) == [str(artifact_id)]
 ```
 
-- [ ] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_register_artifact.py tests/execution/test_definition_registry.py` → FAIL.
-- [ ] **Step 3: Implement the declaration change** (catalog manifest, per-id `io_traits` in the `_WORKSPACE_TOOL_SPECS` branch, description and prompt hint). `manifest_digest` is derived from the manifest fields, so run the registry tests and update any literal digest assertion in the same commit.
-- [ ] **Step 4: Implement the `request_key` change** at `workspace/tools.py:540`, keeping the `operation_id is None` fallback (`registration.py:358` accepts `None` and generates a uuid4 key).
-- [ ] **Step 5: Write and run the deliverable test** in `tests/test_workspace_task_input_flow.py`.
+- [x] **Step 2: Run to confirm failure** — `cd apps/api && uv run python scripts/run_selected_tests.py tests/test_workspace_register_artifact.py tests/execution/test_definition_registry.py` → FAIL.
+- [x] **Step 3: Implement the declaration change** (catalog manifest, per-id `io_traits` in the `_WORKSPACE_TOOL_SPECS` branch, description and prompt hint). `manifest_digest` is derived from the manifest fields, so run the registry tests and update any literal digest assertion in the same commit.
+- [x] **Step 4: Implement the `request_key` change** at `workspace/tools.py:540`, keeping the `operation_id is None` fallback (`registration.py:358` accepts `None` and generates a uuid4 key).
+- [x] **Step 5: Write and run the deliverable test** in `tests/test_workspace_task_input_flow.py`.
 
 ```python
 def test_a_workspace_step_is_verified_only_by_the_registered_artifact(...):
@@ -379,8 +379,8 @@ def test_a_workspace_step_is_verified_only_by_the_registered_artifact(...):
     #   → verify_task(...).passed is False and "report.csv" in result.missing
 ```
 
-- [ ] **Step 6: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace_register_artifact.py tests/test_workspace_task_input_flow.py tests/execution/` → PASS. If a recorded planning fixture replays a plan naming the register capability, regenerate it in the same commit and say so in the commit body.
-- [ ] **Step 7: Commit** — `git commit -m "feat(workspace): let a plan step declare the registered file as its deliverable"`
+- [x] **Step 6: Run** — `uv run python scripts/run_selected_tests.py tests/test_workspace_register_artifact.py tests/test_workspace_task_input_flow.py tests/execution/` → PASS. If a recorded planning fixture replays a plan naming the register capability, regenerate it in the same commit and say so in the commit body.
+- [x] **Step 7: Commit** — `git commit -m "feat(workspace): let a plan step declare the registered file as its deliverable"`
 
 ---
 
