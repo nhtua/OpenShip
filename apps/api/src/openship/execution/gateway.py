@@ -393,7 +393,12 @@ class ToolGateway:
                     64 * 1024,
                 )
             ),
-            reserve_output=bool(manifest.outputs),
+            # Review C5: register declares a manifest output alias, but it
+            # reserves its own artifact inside the handler under the
+            # alias-scoped request key; the gateway's generic pre-reservation
+            # shapes (search/upload/analysis) do not fit it.
+            reserve_output=bool(manifest.outputs)
+            and manifest.id != "workspace_register_artifact",
             artifact_kind=definition.artifact_kind or "search_result",
             artifact_name=definition.artifact_name,
         )

@@ -36,7 +36,7 @@ from src.openship.runs.task_graph import (
     _selected_task_input_ids,
 )
 from src.openship.runs.tasks import inputs as task_inputs
-from src.openship.runs.tasks.contracts import TaskPlan, TaskStep
+from src.openship.runs.tasks.contracts import TaskAssessment, TaskPlan, TaskStep
 from src.openship.runs.tasks.inputs import (
     bind_task_inputs_for_step,
 )
@@ -46,6 +46,8 @@ from src.openship.runs.tasks.models import (
     TaskRecord,
     TaskRunBinding,
 )
+from src.openship.runs.tasks.state import record_verification, save_plan
+from src.openship.runs.tasks.verification import verify_step, verify_task
 from src.openship.workspace.factory import build_workspace_store
 
 
@@ -184,6 +186,8 @@ from tests.conftest import TestSessionLocal
 from tests.integration.postgres import bounded_postgres_url
 from tests.sandboxes.test_tool import Lane
 from tests.test_task_input_bindings import _prior_run, _v6_task
+from tests.test_task_state import _identity
+from tests.test_task_verification import _attempt, _publish, _store
 
 
 @pytest.fixture
@@ -996,3 +1000,201 @@ def test_workspace_write_within_quota_stays_silent_at_publication(
         ]
     finally:
         lane.db.close()
+
+
+def _committed_tool_operation(db, run, user_id, manifest, *, arguments, result):
+    """One committed, succeeded tool operation, seeded directly (v5 template).
+
+    The row carries the identities verification reads - the run, the scope and
+    a request/result digest pair - without replaying the gateway, so the case
+    tests the verification semantics rather than the dispatch machinery.
+    """
+    operation = ToolOperation(
+        run_id=run.id,
+        project_id=run.project_id,
+        conversation_id=run.conversation_id,
+        principal_id=user_id,
+        logical_call_id=f"model:0:{manifest.id}",
+        capability_id=manifest.id,
+        capability_version=manifest.version,
+        manifest_digest=manifest.manifest_digest,
+        arguments_json=json.dumps(arguments),
+        arguments_digest="a" * 64,
+        request_digest="e" * 64,
+        input_artifact_refs="[]",
+        configuration_revision="1",
+        execution_bundle_digest="f" * 64,
+        status="succeeded",
+        result_json=json.dumps(result),
+        result_digest="c" * 64,
+        output_artifact_ids="[]",
+    )
+    db.add(operation)
+    db.flush()
+    return operation
+
+
+def test_a_workspace_step_is_verified_only_by_the_registered_artifact(
+    monkeypatch, tmp_path
+):
+    """Review C5: a step naming a workspace file passes only on its artifact.
+
+    Step A seeds the full chain the register capability produces: a committed
+    register operation, the published artifact bytes really stored, the bound
+    attempt and the recorded verification - the task then verifies on the
+    registered artifact alone. Step B is the control: the same write ran and
+    committed, but the file was never registered, so the declared deliverable
+    stays missing and the task stays failed. A write without a registration
+    can never declare a deliverable.
+    """
+    store = _store(monkeypatch, tmp_path)
+    register_manifest = next(
+        item
+        for item in list_capability_manifests()
+        if item.id == "workspace_register_artifact"
+    )
+    write_manifest = next(
+        item
+        for item in list_capability_manifests()
+        if item.id == "workspace_write_file"
+    )
+    register_ref = CapabilityRef(
+        id=register_manifest.id,
+        version=register_manifest.version,
+        manifest_digest=register_manifest.manifest_digest,
+    )
+    write_ref = CapabilityRef(
+        id=write_manifest.id,
+        version=write_manifest.version,
+        manifest_digest=write_manifest.manifest_digest,
+    )
+    report_bytes = b"quarter,revenue\nq1,10\n"
+
+    def report_plan(capability):
+        return TaskPlan(
+            revision=1,
+            intent="Write the report file and register it as the deliverable.",
+            steps=(
+                TaskStep(
+                    id="report",
+                    intent="Write out/report.csv and register it",
+                    capability=capability,
+                    expected_outputs=("report.csv",),
+                    completion_checks=("report.csv is registered",),
+                ),
+            ),
+            available_capabilities=(capability,),
+            status="validated",
+        )
+
+    # Step A: the write ran, the file was registered, the artifact proves it.
+    with TestSessionLocal() as db:
+        user, _project, _conversation, run, claim = _identity(db)
+        save_plan(db, claim, report_plan(register_ref), expected_revision=0)
+        operation = _committed_tool_operation(
+            db,
+            run,
+            user.id,
+            register_manifest,
+            arguments={"path": "out/report.csv", "display_name": "report.csv"},
+            result={"status": "ready"},
+        )
+        artifact = _publish(
+            db,
+            store,
+            run,
+            operation,
+            name="report.csv",
+            media_type="text/csv",
+            data=report_bytes,
+        )
+        operation.result_json = json.dumps(
+            {
+                "path": "out/report.csv",
+                "artifact_id": str(artifact.id),
+                "name": "report.csv",
+                "media_type": "text/csv",
+                "size_bytes": len(report_bytes),
+                "sha256": artifact.sha256,
+                "kind": "analysis_output",
+                "source": "tool",
+                "status": "ready",
+            }
+        )
+        _attempt(db, claim, "report", operation)
+        run_id = run.id
+        artifact_sha = artifact.sha256
+        db.commit()
+
+    with TestSessionLocal() as db:
+        report = verify_step(
+            db,
+            run_id=run_id,
+            step_id="report",
+            assessment=TaskAssessment(
+                classification="task",
+                explanation="The step registered the report file.",
+                evidence_refs=(
+                    "operation:" + "e" * 64,
+                    f"artifact:{artifact_sha}",
+                ),
+                missing_information=(),
+                failure="none",
+            ),
+        )
+        assert report.passed is True, report.explanation
+        assert report.missing == ()
+        progress = record_verification(db, claim, step_id="report", report=report)
+        assert progress.verified_steps == ("report",)
+        db.commit()
+
+    with TestSessionLocal() as db:
+        task_report = verify_task(
+            db,
+            run_id=run_id,
+            assessment=TaskAssessment(
+                classification="task",
+                explanation="The report file is registered.",
+                evidence_refs=(f"artifact:{artifact_sha}",),
+                missing_information=(),
+                failure="none",
+            ),
+        )
+        assert task_report.passed is True, task_report.explanation
+        assert task_report.missing == ()
+        assert task_report.evidence_refs
+        assert all(
+            ref.startswith(("artifact:", "operation:"))
+            for ref in task_report.evidence_refs
+        )
+
+    # Step B (control): the same write committed, but nothing was registered.
+    with TestSessionLocal() as db:
+        user, _project, _conversation, run, claim = _identity(db)
+        save_plan(db, claim, report_plan(write_ref), expected_revision=0)
+        operation = _committed_tool_operation(
+            db,
+            run,
+            user.id,
+            write_manifest,
+            arguments={"path": "out/report.csv", "content": report_bytes.decode()},
+            result={"path": "out/report.csv", "bytes_written": len(report_bytes)},
+        )
+        _attempt(db, claim, "report", operation)
+        run_id = run.id
+        db.commit()
+
+    with TestSessionLocal() as db:
+        task_report = verify_task(
+            db,
+            run_id=run_id,
+            assessment=TaskAssessment(
+                classification="task",
+                explanation="The step wrote the report file.",
+                evidence_refs=(),
+                missing_information=(),
+                failure="none",
+            ),
+        )
+        assert task_report.passed is False
+        assert "report.csv" in task_report.missing

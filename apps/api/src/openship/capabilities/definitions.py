@@ -1006,9 +1006,9 @@ _WORKSPACE_TOOL_SPECS: dict[
         WorkspaceRegisterArtifactResult,
         workspace_register_artifact,
         "mutating_local",
-        "Register a regular file from this conversation's workspace as an immutable conversation artifact.",
+        "Register a regular file from this conversation's workspace as an immutable conversation artifact. A plan step is verified by the registered artifact, never by the write itself.",
         "Register a workspace file as an immutable artifact.",
-        "Pass relative path and optional display_name and media_type (text/plain, text/csv, application/json, image/png, image/jpeg).",
+        "Pass relative path and optional display_name and media_type (text/plain, text/csv, application/json, image/png, image/jpeg). Declare one output alias naming the file you register, and pass `display_name` equal to that alias. A plan step is verified by the registered artifact, never by the write itself.",
     ),
 }
 
@@ -1073,7 +1073,24 @@ def _builtin_definition(manifest: CapabilityManifestLike) -> ToolDefinitionEntry
             prompt_hints=prompt_hints,
             risk_tier=risk_tier,
             profile_requirement=ProfileRequirement(),
-            io_traits=CapabilityIOTraits(),
+            # Review C5: only the register capability produces an artifact a
+            # plan step can declare as its deliverable; every other workspace
+            # capability keeps the empty traits so a bare write cannot.
+            io_traits=(
+                CapabilityIOTraits(
+                    produces_artifact=True,
+                    max_output_aliases=1,
+                    media_types=(
+                        "text/plain",
+                        "application/json",
+                        "text/csv",
+                        "image/png",
+                        "image/jpeg",
+                    ),
+                )
+                if manifest.id == "workspace_register_artifact"
+                else CapabilityIOTraits()
+            ),
             verification_mode="execution_outcome",
             diagnostic_projector=_make_diagnostic_projector(
                 manifest.id, _workspace_error, "workspace_unavailable"

@@ -98,13 +98,22 @@ def test_tool_ids_and_connector_kinds_are_independent():
         "workspace_edit_file",
         "workspace_delete",
         "workspace_move",
-        "workspace_register_artifact",
     ):
         manifest = manifests[capability_id]
         assert manifest.effect == "mutating_local"
         assert manifest.credential_binding_ref is None
         assert manifest.outputs == ()
         assert "conversation_id" not in manifest.input_schema["properties"]
+    # Review C5: the register capability alone declares one immutable output
+    # alias - the deliverable a plan step names - while every other workspace
+    # capability stays output-free.
+    register = manifests["workspace_register_artifact"]
+    assert register.effect == "mutating_local"
+    assert register.credential_binding_ref is None
+    assert len(register.outputs) == 1
+    assert register.outputs[0].name == "workspace-file"
+    assert register.outputs[0].mutability == "immutable"
+    assert "conversation_id" not in register.input_schema["properties"]
 
     assert "aws_s3_list_bound_buckets" not in manifests
 

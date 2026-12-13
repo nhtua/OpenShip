@@ -298,6 +298,31 @@ def test_builtin_descriptors_match_declarative_traits():
     assert py.verification_mode == "artifact_criteria"
 
 
+def test_only_register_declares_an_output_alias():
+    """Review C5: only the register capability declares an output alias.
+
+    A plan step whose product is a workspace file is verified by the
+    registered artifact, so ``workspace_register_artifact`` produces an
+    artifact under one immutable output policy; every other workspace
+    capability keeps zero aliases and no outputs, so a bare write can never
+    declare a deliverable.
+    """
+    manifests = {item.id: item for item in list_capability_manifests()}
+    register = get_tool_definition(manifests["workspace_register_artifact"])
+    read = get_tool_definition(manifests["workspace_read_file"])
+    write = get_tool_definition(manifests["workspace_write_file"])
+    assert register.io_traits.produces_artifact is True
+    assert register.io_traits.max_output_aliases == 1
+    assert register.manifest.outputs[0].name == "workspace-file"
+    assert register.manifest.outputs[0].mutability == "immutable"
+    assert read.io_traits.produces_artifact is False
+    assert read.io_traits.max_output_aliases == 0
+    assert read.manifest.outputs == ()
+    assert write.io_traits.produces_artifact is False
+    assert write.io_traits.max_output_aliases == 0
+    assert write.manifest.outputs == ()
+
+
 def test_python_execute_is_tiered_as_a_local_mutation():
     """Review C4: the mounted Python capability is a conversation-local mutation.
 

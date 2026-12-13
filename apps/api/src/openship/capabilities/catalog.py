@@ -600,6 +600,18 @@ def _workspace_manifests() -> tuple[CapabilityManifest, ...]:
     )
     manifests = []
     for capability_id, effect, arguments, result, limits in declarations:
+        # Review C5: only the register capability declares an output alias, so
+        # a plan step can name the registered file as its deliverable; every
+        # other workspace capability stays output-free and cannot.
+        outputs = (
+            (
+                OutputPolicy(
+                    name="workspace-file", mutability="immutable"
+                ).model_dump(mode="json"),
+            )
+            if capability_id == "workspace_register_artifact"
+            else ()
+        )
         fields = {
             "schema_version": 1,
             "id": capability_id,
@@ -610,7 +622,7 @@ def _workspace_manifests() -> tuple[CapabilityManifest, ...]:
             "effect": effect,
             "enablement_requirements": ("operator_enabled", "conversation_workspace"),
             "limits": limits,
-            "outputs": (),
+            "outputs": outputs,
             "execution_kind": "maintained",
             "credential_binding_ref": None,
         }

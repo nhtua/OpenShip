@@ -14,7 +14,7 @@ import json
 import os
 import stat
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -27,14 +27,18 @@ from src.openship.auth.routes import require_jwt
 from src.openship.capabilities.catalog import list_capability_manifests
 from src.openship.capabilities.contracts import (
     AuthorizationContext,
+    CapabilityRef,
     ExecutionConfig,
     ToolInvocationContext,
 )
 from src.openship.chat.models import Conversation
 from src.openship.config import settings
 from src.openship.database.session import get_db
+from src.openship.execution.gateway import ToolGateway
+from src.openship.execution.models import ToolOperation
 from src.openship.providers.control import InvocationControl
-from src.openship.runs.models import Event
+from src.openship.runs.models import Event, Run, RunJob
+from src.openship.runs.queue import Claim
 from src.openship.workspace.models import Project
 from src.openship.workspace.registration import (
     WorkspaceRegistrationError,
@@ -643,9 +647,11 @@ async def test_workspace_register_artifact_tool_snapshots_file_end_to_end(
 
         with TestSessionLocal() as observer:
             row = observer.query(Artifact).filter_by(id=result.artifact_id).one()
-            # The tool's request_key contract: "<operation-uuid>:ws-tool" satisfies
-            # reserve_artifact's "<uuid>[:alias]" format (it would otherwise 422).
-            assert row.request_key == f"{operation_id}:ws-tool"
+            # The tool's request_key contract: "<operation-uuid>:<display-name>"
+            # satisfies reserve_artifact's "<uuid>[:alias]" format (it would
+            # otherwise 422). With no explicit display_name the workspace leaf
+            # names the artifact, so the alias is the leaf too.
+            assert row.request_key == f"{operation_id}:summary.txt"
             assert row.originating_operation_id == operation_id
             stored = root / "artifacts" / row.relative_storage_key
             _assert_private_regular_file(stored, content)
@@ -689,6 +695,100 @@ async def test_workspace_register_artifact_tool_refuses_foreign_conversation(
             )
         assert caught.value.code == "workspace_unavailable"
         assert db.query(Artifact).filter_by(conversation_id=conversation.id).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_register_keys_the_artifact_by_the_declared_alias(monkeypatch, tmp_path):
+    """Review C5: a gateway tool run keys the artifact by its declared alias.
+
+    The real capability dispatches end to end through the gateway: the
+    operation records the registered artifact in ``output_artifact_ids``, and
+    the artifact's ``request_key`` is the alias scope
+    ``f"{operation_id}:{display_name}"`` that ``reserve_artifact`` validates
+    for analysis outputs - not the fixed ``ws-tool`` sentinel.
+    """
+    root, artifact_store, workspace_store = _unified(monkeypatch, tmp_path)
+    with TestSessionLocal() as db:
+        user, project, conversation = _conversation(db)
+        db.commit()
+        content = b"a,b\n1,2\n"
+        workspace_store.write_file(conversation.id, "out/report.csv", content.decode())
+        manifest = next(
+            item
+            for item in list_capability_manifests()
+            if item.id == "workspace_register_artifact"
+        )
+        ref = CapabilityRef(
+            id=manifest.id,
+            version=manifest.version,
+            manifest_digest=manifest.manifest_digest,
+        )
+        execution = ExecutionConfig(
+            graph_kind="chat",
+            graph_version=2,
+            allowed_capabilities=(ref,),
+        )
+        run = Run(
+            conversation_id=conversation.id,
+            project_id=project.id,
+            client_request_id=str(uuid.uuid4()),
+            status="running",
+            kind="chat",
+            graph_version=2,
+            fence=1,
+            execution_configuration=execution.model_dump_json(),
+        )
+        db.add(run)
+        db.flush()
+        job = RunJob(
+            run_id=run.id,
+            fence=1,
+            owner_id="register-worker",
+            lease_until=datetime.now(UTC) + timedelta(minutes=5),
+        )
+        db.add(job)
+        db.commit()
+        claim = Claim(
+            run_id=run.id,
+            fence=1,
+            lease_until=job.lease_until,
+            worker_id="register-worker",
+            user_id=user.id,
+        )
+        context = ToolInvocationContext(
+            authorization=AuthorizationContext(
+                principal_id=user.id,
+                project_id=project.id,
+                conversation_id=conversation.id,
+                action="execute_tool",
+                target_id=str(run.id),
+            ),
+            execution=execution,
+            credential_resolver=lambda _name: None,
+            artifact_store=artifact_store,
+            session_factory=TestSessionLocal,
+            claim=claim,
+            workspace_store=workspace_store,
+        )
+
+        result = await ToolGateway(TestSessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id="model:0:register-alias",
+            ref=ref,
+            arguments={"path": "out/report.csv", "display_name": "report.csv"},
+            control=InvocationControl(),
+        )
+
+        assert result.status == "succeeded", result.error
+        operation = db.query(ToolOperation).filter_by(run_id=run.id).one()
+        artifact_ids = json.loads(operation.output_artifact_ids)
+        assert len(artifact_ids) == 1
+        artifact = db.query(Artifact).filter_by(id=uuid.UUID(artifact_ids[0])).one()
+        assert artifact.display_name == "report.csv"
+        assert artifact.request_key == f"{operation.id}:report.csv"
+        stored = root / "artifacts" / artifact.relative_storage_key
+        _assert_private_regular_file(stored, content)
 
 
 def test_tool_request_key_matches_reserve_uuid_alias_contract(monkeypatch, tmp_path):

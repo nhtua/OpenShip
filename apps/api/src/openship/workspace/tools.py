@@ -557,7 +557,18 @@ async def workspace_register_artifact(
         run_id = getattr(context, "run_id", None)
         if run_id is None and claim is not None:
             run_id = getattr(claim, "run_id", None)
-        request_key = f"{operation_id}:ws-tool" if operation_id is not None else None
+        # Review C5: the idempotency key is the artifact's alias scope, so the
+        # registered file is keyed by the display name the step declared (the
+        # workspace leaf by default). reserve_artifact accepts "<uuid>:<alias>"
+        # for analysis outputs; a None operation keeps the uuid4 fallback.
+        display_name = (
+            args.display_name
+            if args.display_name is not None
+            else args.path.split("/")[-1]
+        )
+        request_key = (
+            f"{operation_id}:{display_name}" if operation_id is not None else None
+        )
         try:
             artifact = register_workspace_file_as_artifact(
                 db,
