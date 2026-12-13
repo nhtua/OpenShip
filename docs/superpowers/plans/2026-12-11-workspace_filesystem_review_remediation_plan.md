@@ -802,7 +802,14 @@ lead re-runs the gates in mainline. Verdicts are recorded as delivered, with the
 | `63775d48` | Task 20 round 3 restore + nested prune | accept-with-findings — wave J TOCTOU CLOSED; no-clobber link means an occupied leaf (symlink included) yields EEXIST and no removal; `nlink = 2` residue is retained until purge by design; depth 4 explicit and tested, `uploads/` at depth 2 swept |
 | `88edea85` | durable `workspace_path` + web seed | accept — payload exposes only `workspace_path`, never `provenance`; list routes are conversation/owner scoped; non-workspace artifacts null; `planning051` inspector-guarded add/drop sound; the legacy `Artifact` seed at `test_planning_v2_migration_postgres.py:552-579` is honest (pre-051 column list excludes `workspace_path` and carries the row forward) |
 | `8cd7867d` + `ce55ace6` | seed-vs-history replay pair | accept — the pair is closed by `ce55ace6`; the reviewer found no remaining blocker at `ChatView.vue:164-184` |
-| `4c3ec08f`, `3d7011e2`, `d375a7b7`, `c07afd18` | wave M: web cutoff pins, single-sourced limit + written contracts, resolver published as module API, docs | pending |
+| `4c3ec08f` | web replay-cutoff pins | accept |
+| `3d7011e2` | single-sourced limit + written contracts | accept — "S2 is closed on this scope: gateway/publication generic paths read the current definition manifest directly, while workspace trims and `validate_workspace_result` use the shared resolver; all consume the same declared limit, and routing every dynamic-definition path through a cached catalog resolver is unnecessary" |
+| `d375a7b7` | resolver published as module API (`manifest_result_limit`) | accept |
+| `c07afd18` | plan/review records | accept |
+| `251d12b5` | verdict log + accepted limits | accept (delivered twice, same verdict) |
+| `a54f7cbf`, `5ab8b64f` + `3cead4d7` + `2cc9db82`, `1990fc78` | wave M close-out: cutoff comment naming both unreadable halves, the spec shared-directory equality, the merged-argument + resolver docstring precision fixes | **pending** — requested as one line each; the reviewer's provider kept faulting mid-generation |
+
+**S2 scope ruling, recorded verbatim as the gate's answer to the question the lead asked:** "S2 is CLOSED on the stated scope. The manifest's `max_model_result_bytes` remains the single declared source; workspace trim handlers and `validate_workspace_result` use `manifest_result_limit`, while the gateway and generic `publish_*` gates read the resolved definition manifest directly on each operation. That preserves dynamic-definition behavior and does not duplicate a threshold value requiring every site to use the cached resolver."
 
 Retired framing, recorded so it is not re-litigated: the sweep's depth cap reaching `uploads/` retired the
 "prune cannot reach `uploads/`" finding; the durable `workspace_path` closed the "no durable source for the
