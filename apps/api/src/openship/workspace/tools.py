@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from functools import cache
 from typing import ClassVar, TypeVar
 
 from pydantic import BaseModel
@@ -39,8 +40,6 @@ from .schemas import (
     WorkspaceWriteFileResult,
 )
 from .store import ConversationWorkspaceStore, WorkspaceStoreError
-
-_MAX_RESULT_BYTES = 16 * 1024
 
 _ArgsT = TypeVar("_ArgsT", bound=BaseModel)
 _ResT = TypeVar("_ResT", bound=BaseModel)
@@ -141,8 +140,46 @@ def _authorize_conversation(db, context, *, mutating: bool) -> Conversation:
     return conversation
 
 
-def _fits_limit(result: BaseModel) -> bool:
-    return len(canonical_json(result.model_dump(mode="json"))) <= _MAX_RESULT_BYTES
+@cache
+def _manifest_result_limit(capability_id: str) -> int:
+    """The manifest-declared model-result byte limit for one workspace tool.
+
+    The capability catalog is the enforcement source the gateway already
+    consults, so moving `max_model_result_bytes` in a manifest moves the tool
+    trims with it and needs no code change here. The fallback mirrors the
+    gateway's shape. The catalog import stays lazy (this module's import
+    graph must not gain it) and `functools.cache` builds the manifest list
+    once per process per capability id, never per handler call.
+    """
+    from src.openship.capabilities.catalog import list_capability_manifests
+
+    for manifest in list_capability_manifests():
+        if manifest.id == capability_id:
+            return int(manifest.limits.get("max_model_result_bytes", 16 * 1024))
+    raise WorkspaceToolError("workspace_unavailable")
+
+
+def _fit_under_limit(build: Callable[[int], BaseModel], limit: int) -> BaseModel:
+    """Shrink a tool result until it fits the model-result byte limit.
+
+    `build` maps a shrinking count to the handler's result for that step of
+    the shrink: the item handlers (list_dir, glob) keep `count` items, while
+    the character-shrinking handlers (read_file, grep, edit_file) index their
+    own deterministic candidate ladder - largest first, ending in the empty
+    variant - with `build.count - count`. `build.count` is the handler's own
+    starting count. This function owns the only fit-check loop; every other
+    field (`truncated`, `next_cursor`, ...) stays the handler's. Raises
+    `WorkspaceToolError("workspace_unavailable")` when even `build(0)`
+    overflows - the same escape the original per-handler loops used.
+    """
+    count: int = build.count
+    while True:
+        result = build(count)
+        if len(canonical_json(result.model_dump(mode="json"))) <= limit:
+            return result
+        if count == 0:
+            raise WorkspaceToolError("workspace_unavailable")
+        count -= 1
 
 
 async def _run_workspace_op(
@@ -211,20 +248,27 @@ async def workspace_list_dir(
         entries = tuple(WorkspaceDirEntry.model_validate(item) for item in raw["entries"])
         truncated = bool(raw["truncated"])
         next_cursor = raw["next_cursor"]
-        while True:
-            result = WorkspaceListDirResult(
+        # The store counts what its filters skipped (reserved names, symlinks);
+        # every rebuild must pass that through or the listing under-reports.
+        hidden_entries = int(raw.get("hidden_entries", 0))
+
+        def build(count: int) -> WorkspaceListDirResult:
+            kept = entries[:count]
+            if count == len(entries):
+                kept_truncated, kept_cursor = truncated, next_cursor
+            else:
+                kept_truncated = True
+                kept_cursor = kept[-1].path if kept else None
+            return WorkspaceListDirResult(
                 path=raw["path"],
-                entries=entries,
-                truncated=truncated,
-                next_cursor=next_cursor,
+                entries=kept,
+                truncated=kept_truncated,
+                next_cursor=kept_cursor,
+                hidden_entries=hidden_entries,
             )
-            if _fits_limit(result):
-                return result
-            if not entries:
-                raise WorkspaceToolError("workspace_unavailable")
-            entries = entries[:-1]
-            truncated = True
-            next_cursor = entries[-1].path if entries else None
+
+        build.count = len(entries)
+        return _fit_under_limit(build, _manifest_result_limit("workspace_list_dir"))
 
     return await _run_workspace_op(
         arguments, WorkspaceListDirArguments, context, control, mutating=False, fn=_exec
@@ -251,34 +295,46 @@ async def workspace_read_file(
             max_bytes=args.max_bytes,
         )
         content: str = raw["content"]
-        end_line: int = raw["end_line"]
-        truncated: bool = bool(raw["truncated"])
         lines = content.split("\n") if content else []
-        while True:
-            result = WorkspaceReadFileResult(
+        line_count = len(lines)
+        # Deterministic candidate ladder, largest first: the full window, then
+        # trailing lines popped one at a time, then quarter-trims of the single
+        # remaining line, ending with the empty-content variant - the same
+        # order the original loop walked. The pop stage stays lazy (its joins
+        # are O(content) each); the trim ladder is a handful of cheap slices,
+        # so it is precomputed.
+        trim_end = raw["start_line"] if line_count >= 2 else raw["end_line"]
+        trims: list[tuple[str, int]] = []
+        if lines and lines[0]:
+            text = lines[0]
+            while text:
+                text = text[:-max(1, len(text) // 4)]
+                trims.append((text, trim_end if text else 0))
+
+        def build(count: int) -> WorkspaceReadFileResult:
+            step = build.count - count
+            if step == 0:
+                body, end, over = content, raw["end_line"], bool(raw["truncated"])
+            elif step < line_count:
+                kept = lines[: line_count - step]
+                body = "\n".join(kept)
+                end = raw["start_line"] + len(kept) - 1
+                over = True
+            else:
+                body, end = trims[step - line_count]
+                over = True
+            return WorkspaceReadFileResult(
                 path=raw["path"],
                 start_line=raw["start_line"],
-                end_line=end_line,
+                end_line=end,
                 total_lines=raw["total_lines"],
-                truncated=truncated,
+                truncated=over,
                 sha256=raw["sha256"],
-                content=content,
+                content=body,
             )
-            if _fits_limit(result):
-                return result
-            truncated = True
-            if len(lines) > 1:
-                lines.pop()
-                content = "\n".join(lines)
-                end_line = raw["start_line"] + len(lines) - 1
-            elif content:
-                step = max(1, len(content) // 4)
-                content = content[:-step]
-                lines = [content] if content else []
-                if not content:
-                    end_line = 0
-            else:
-                raise WorkspaceToolError("workspace_unavailable")
+
+        build.count = max(line_count + len(trims) - 1, 0)
+        return _fit_under_limit(build, _manifest_result_limit("workspace_read_file"))
 
     return await _run_workspace_op(
         arguments, WorkspaceReadFileArguments, context, control, mutating=False, fn=_exec
@@ -305,19 +361,17 @@ async def workspace_glob(
         )
         matches = tuple(raw["matches"])
         truncated = bool(raw["truncated"])
-        while True:
-            result = WorkspaceGlobResult(
+
+        def build(count: int) -> WorkspaceGlobResult:
+            return WorkspaceGlobResult(
                 base_path=raw["base_path"],
                 pattern=raw["pattern"],
-                matches=matches,
-                truncated=truncated,
+                matches=matches[:count],
+                truncated=truncated if count == len(matches) else True,
             )
-            if _fits_limit(result):
-                return result
-            if not matches:
-                raise WorkspaceToolError("workspace_unavailable")
-            matches = matches[:-1]
-            truncated = True
+
+        build.count = len(matches)
+        return _fit_under_limit(build, _manifest_result_limit("workspace_glob"))
 
     return await _run_workspace_op(
         arguments, WorkspaceGlobArguments, context, control, mutating=False, fn=_exec
@@ -357,37 +411,41 @@ async def workspace_grep(
             for item in raw["matches"]
         )
         truncated = bool(raw["truncated"])
-        while True:
-            result = WorkspaceGrepResult(
+        # Deterministic candidate ladder, largest first: the full match set,
+        # tail-dropped sizes, the survivor's context stripped, quarter-trims of
+        # its text, and finally the empty set - the same order the original
+        # loop walked.
+        states: list[tuple[WorkspaceGrepMatch, ...]] = [matches]
+        for size in range(len(matches) - 1, 0, -1):
+            states.append(matches[:size])
+        if matches:
+            only = matches[0]
+            if only.before is not None or only.after is not None:
+                states.append(
+                    (WorkspaceGrepMatch(path=only.path, line=only.line, text=only.text),)
+                )
+            text = only.text
+            while text:
+                text = text[:-max(1, len(text) // 4)]
+                if text:
+                    states.append(
+                        (WorkspaceGrepMatch(path=only.path, line=only.line, text=text),)
+                    )
+            states.append(())
+
+        def build(count: int) -> WorkspaceGrepResult:
+            step = build.count - count
+            return WorkspaceGrepResult(
                 base_path=raw["base_path"],
                 pattern=raw["pattern"],
-                matches=matches,
+                matches=states[step],
                 files_scanned=raw["files_scanned"],
                 bytes_scanned=raw["bytes_scanned"],
-                truncated=truncated,
+                truncated=truncated if step == 0 else True,
             )
-            if _fits_limit(result):
-                return result
-            truncated = True
-            if len(matches) > 1:
-                matches = matches[:-1]
-            elif len(matches) == 1:
-                only = matches[0]
-                if only.before is not None or only.after is not None:
-                    matches = (
-                        WorkspaceGrepMatch(path=only.path, line=only.line, text=only.text),
-                    )
-                elif only.text:
-                    step = max(1, len(only.text) // 4)
-                    matches = (
-                        WorkspaceGrepMatch(
-                            path=only.path, line=only.line, text=only.text[:-step]
-                        ),
-                    )
-                else:
-                    matches = ()
-            else:
-                raise WorkspaceToolError("workspace_unavailable")
+
+        build.count = len(states) - 1
+        return _fit_under_limit(build, _manifest_result_limit("workspace_grep"))
 
     return await _run_workspace_op(
         arguments, WorkspaceGrepArguments, context, control, mutating=False, fn=_exec
@@ -463,22 +521,27 @@ async def workspace_edit_file(
         )
         diff: str = raw["diff"]
         diff_truncated = bool(raw["diff_truncated"])
-        while True:
-            result = WorkspaceEditFileResult(
+        # Quarter-trim ladder on the diff, largest first, ending with the
+        # empty diff - the same order the original loop walked.
+        states: list[str] = [diff]
+        text = diff
+        while text:
+            text = text[:-max(1, len(text) // 4)]
+            states.append(text)
+
+        def build(count: int) -> WorkspaceEditFileResult:
+            step = build.count - count
+            return WorkspaceEditFileResult(
                 path=raw["path"],
                 sha256=raw["sha256"],
                 previous_sha256=raw["previous_sha256"],
-                diff=diff,
-                diff_truncated=diff_truncated,
+                diff=states[step],
+                diff_truncated=diff_truncated if step == 0 else True,
                 bytes_written=raw["bytes_written"],
             )
-            if _fits_limit(result):
-                return result
-            if not diff:
-                raise WorkspaceToolError("workspace_unavailable")
-            diff_truncated = True
-            step = max(1, len(diff) // 4)
-            diff = diff[:-step]
+
+        build.count = len(states) - 1
+        return _fit_under_limit(build, _manifest_result_limit("workspace_edit_file"))
 
     return await _run_workspace_op(
         arguments, WorkspaceEditFileArguments, context, control, mutating=True, fn=_exec

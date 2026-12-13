@@ -536,3 +536,164 @@ async def test_workspace_move_passes_the_destination_digest_through(tmp_path):
         )
         assert moved.moved is True
         assert store.read_file(conversation.id, "dst.txt")["content"] == "1: new"
+
+
+def test_trim_helper_is_the_only_shrink_loop():
+    """Task 12 (review S2): the fit-check/shrink loop exists exactly once.
+
+    `_fit_under_limit(build, limit)` calls `build(count)` with a count
+    shrinking from the handler's own `build.count`, returns the first result
+    that fits `limit`, and raises the same `workspace_unavailable` escape the
+    old per-handler loops used when even `build(0)` overflows.
+    """
+    from src.openship.workspace.schemas import WorkspaceGlobResult
+    from src.openship.workspace.tools import _fit_under_limit
+
+    calls: list[int] = []
+
+    def build(count: int) -> WorkspaceGlobResult:
+        calls.append(count)
+        return WorkspaceGlobResult(
+            base_path=".",
+            pattern="p",
+            matches=tuple("x" * 10 for _ in range(count)),
+            truncated=False,
+        )
+
+    build.count = 5
+    # Each kept match adds exactly 12 canonical-JSON bytes (a quoted 10-char
+    # string plus its separator), so a limit of empty-result size + 25 fits at
+    # most 2 matches: counts 5, 4, 3 overflow and 2 is the first that fits.
+    empty = WorkspaceGlobResult(base_path=".", pattern="p", matches=(), truncated=False)
+    base = len(canonical_json(empty.model_dump(mode="json")))
+    result = _fit_under_limit(build, base + 25)
+    assert len(result.matches) == 2
+    assert calls == [5, 4, 3, 2]
+
+    calls.clear()
+
+    def build_never_fits(count: int) -> WorkspaceGlobResult:
+        calls.append(count)
+        return WorkspaceGlobResult(
+            base_path=".", pattern="p", matches=("z" * 200,), truncated=False
+        )
+
+    build_never_fits.count = 1
+    with pytest.raises(WorkspaceToolError) as caught:
+        _fit_under_limit(build_never_fits, base)
+    assert caught.value.code == "workspace_unavailable"
+    assert calls == [1, 0]
+
+
+@pytest.mark.asyncio
+async def test_list_dir_trim_keeps_the_cursor_and_truncated_flag(tmp_path):
+    """An over-limit listing shrinks from the tail and keeps paging intact.
+
+    The trim must drop entries from the tail, raise `truncated`, and point
+    `next_cursor` at the last kept entry, so the next page resumes exactly
+    where the trimmed page stopped - no gaps, no duplicates, even when the
+    second page is trimmed too.
+    """
+    store = ConversationWorkspaceStore(tmp_path, max_bytes=1_000_000, max_files=300)
+    with TestSessionLocal() as db:
+        user, project, conversation = _conversation(db)
+        db.commit()
+        ctx = _context(user, project, conversation, store)
+        ctrl = InvocationControl()
+
+        names = [f"page-{i:04d}-{'x' * 190}.txt" for i in range(60)]
+        for name in names:
+            await workspace_write_file(
+                WorkspaceWriteFileArguments(path=name, content="body\n"), ctx, ctrl
+            )
+
+        first = await workspace_list_dir(
+            WorkspaceListDirArguments(depth=1, limit=500), ctx, ctrl
+        )
+        assert 0 < len(first.entries) < len(names)
+        assert first.truncated is True
+        assert first.next_cursor == first.entries[-1].path
+
+        seen = [entry.path for entry in first.entries]
+        cursor = first.next_cursor
+        for _ in range(10):
+            page = await workspace_list_dir(
+                WorkspaceListDirArguments(depth=1, limit=500, cursor=cursor), ctx, ctrl
+            )
+            seen.extend(entry.path for entry in page.entries)
+            if not page.next_cursor:
+                break
+            cursor = page.next_cursor
+        else:
+            pytest.fail("paging did not converge")
+
+        assert seen == sorted(names)
+
+
+@pytest.mark.asyncio
+async def test_workspace_list_dir_reports_hidden_entries(tmp_path):
+    """The tool rebuild passes the store's hidden-entry count through (review S2).
+
+    Symlinks, `.openship-tmp-*` remnants of crashed writes and the conversation
+    lock file are invisible to the walk but keep eating quota; a listing that
+    silently reports zero hidden entries tells the model the tree is emptier
+    than it is.
+    """
+    from src.openship.workspace.posix import _LOCK_NAME, _TMP_PREFIX
+
+    store = ConversationWorkspaceStore(tmp_path)
+    with TestSessionLocal() as db:
+        user, project, conversation = _conversation(db)
+        db.commit()
+        ctx = _context(user, project, conversation, store)
+        ctrl = InvocationControl()
+
+        conv_dir = store.ensure_conversation_dir(conversation.id)
+        os.symlink("visible.txt", conv_dir / "notes_link")
+        (conv_dir / f"{_TMP_PREFIX}crashed-write").write_text(
+            "leftover", encoding="utf-8"
+        )
+        await workspace_write_file(
+            WorkspaceWriteFileArguments(path="visible.txt", content="hello\n"), ctx, ctrl
+        )
+        assert (conv_dir / _LOCK_NAME).is_file()
+
+        listed = await workspace_list_dir(
+            WorkspaceListDirArguments(depth=1, limit=100), ctx, ctrl
+        )
+        assert [entry.path for entry in listed.entries] == ["visible.txt"]
+        assert listed.hidden_entries >= 2
+
+
+def test_manifest_result_limit_matches_each_workspace_manifest():
+    """The trim limit comes from the manifest, not a second constant (review S2).
+
+    `_manifest_result_limit(capability_id)` must equal the catalog's
+    `max_model_result_bytes` for each of the five trimmed workspace
+    capabilities, mirroring the gateway's fallback shape, so moving a
+    manifest limit moves the tool trims with it.
+    """
+    from src.openship.capabilities.catalog import list_capability_manifests
+    from src.openship.workspace.tools import _manifest_result_limit
+
+    manifest_limits = {
+        manifest.id: int(manifest.limits["max_model_result_bytes"])
+        for manifest in list_capability_manifests()
+        if manifest.id
+        in {
+            "workspace_list_dir",
+            "workspace_read_file",
+            "workspace_glob",
+            "workspace_grep",
+            "workspace_edit_file",
+        }
+    }
+    assert set(manifest_limits) == {
+        "workspace_list_dir",
+        "workspace_read_file",
+        "workspace_glob",
+        "workspace_grep",
+        "workspace_edit_file",
+    }
+    for capability_id, expected in manifest_limits.items():
+        assert _manifest_result_limit(capability_id) == expected
