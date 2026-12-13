@@ -789,6 +789,31 @@ def test_deleting_an_artifact_leaves_a_diverged_copy(store, ...):
 
 ---
 
+## Reviewer verdict log
+
+Independent read-only gate per wave. The reviewer sees commit hashes and reads mainline source; the
+lead re-runs the gates in mainline. Verdicts are recorded as delivered, with the wave that produced them.
+
+| Commit | Subject | Verdict |
+| --- | --- | --- |
+| `1c60f673` | S1 ten -> five capabilities | accept-with-findings — cross-operation fields are inert permissiveness (the dispatcher re-scopes), no widened filesystem action; per-op caps match; tiers, tombstone and reserved-name doors stay per handler |
+| `63775d48` | Task 20 round 3 restore + nested prune | accept-with-findings — wave J TOCTOU CLOSED; no-clobber link means an occupied leaf (symlink included) yields EEXIST and no removal; `nlink = 2` residue is retained until purge by design; depth 4 explicit and tested, `uploads/` at depth 2 swept |
+| `88edea85` | durable `workspace_path` + web seed | accept — payload exposes only `workspace_path`, never `provenance`; list routes are conversation/owner scoped; non-workspace artifacts null; `planning051` inspector-guarded add/drop sound; the legacy `Artifact` seed at `test_planning_v2_migration_postgres.py:552-579` is honest (pre-051 column list excludes `workspace_path` and carries the row forward) |
+| `8cd7867d` + `ce55ace6` | seed-vs-history replay pair | accept — the pair is closed by `ce55ace6`; the reviewer found no remaining blocker at `ChatView.vue:164-184` |
+| `4c3ec08f`, `3d7011e2`, `d375a7b7`, `c07afd18` | wave M: web cutoff pins, single-sourced limit + written contracts, resolver published as module API, docs | pending |
+
+Retired framing, recorded so it is not re-litigated: the sweep's depth cap reaching `uploads/` retired the
+"prune cannot reach `uploads/`" finding; the durable `workspace_path` closed the "no durable source for the
+explorer register link" finding (the reviewer confirmed twice that no durable source existed); the duplicated
+result-threshold source is closed by `3d7011e2` + `d375a7b7` with every hard guard retained.
+
+Accepted-limit rulings from the gate, restated here because they are rulings and not oversights: the
+artifact badge is provenance, not liveness (an out-of-band sandbox removal has no operation record, so the
+persisted path can name a path with no file); a staged name left by a failed restore undo is a hidden
+duplicate reclaimed only by the whole-conversation purge; staged names deeper than `_PRUNE_MAX_DEPTH = 4` fall
+to that same purge, an implied maintenance path rather than a guaranteed sweep step; merged arguments accept
+declared fields of sibling operations and ignore them.
+
 ## Coverage Map
 
 Every finding in the review, and the task that removes it.
