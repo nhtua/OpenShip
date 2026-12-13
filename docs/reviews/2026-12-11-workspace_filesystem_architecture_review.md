@@ -197,13 +197,37 @@ evidence; the plan is
 
 ## 9. Verification (added at remediation; section 7 was accurate when written)
 
-- Credential-free full lane: 3555 passed, 29 skipped, 8 shards, every shard exit 0 (see the plan's Acceptance gate for the hash each lane ran at and the tip re-run).
+- Credential-free full lane: **3559 passed, 29 skipped, 8 shards, every shard exit 0** at the tip `1990fc78` (an earlier run at `d8c85e75` was 3555; the plan's Acceptance gate carries each lane's hash).
 - Postgres lane (`-m "postgres and not jetstream"`, chain head `planning051`): **246 passed, 0 errors** run single-shard. The 2-shard auto-split total was 246 passed with 2 ERRORS, both at FIXTURE setup in `tests/integration/test_task_decisions_postgres.py` (its fixture CREATEs/DROPs a per-test database from the service URL); the same module passes 4/4 under `--shards 1`, so those are shard contention on the one Postgres service, not a defect. The contention-free number is the one to cite.
-- Merged `workspace_fs` result-shape disjointness is pinned in `apps/web/tests/ChatView.test.ts`, and the dispatch site carries the invariant: shape-reading a `workspace_fs` result requires the `operation` discriminator. Merged-argument inert permissiveness is written into `workspace/schemas.py` and both dispatchers, with a behavior pin. `validate_workspace_result` no longer re-hardcodes 16 KiB: it reads the capability manifest through `workspace/tools.py::_manifest_result_limit`, and the threshold test moves the declared limit in both directions.
-- Web: 546 tests across 46 files, `vue-tsc` clean, `vite build` ok.
+- Merged `workspace_fs` result-shape disjointness is pinned in `apps/web/tests/ChatView.test.ts`, and the dispatch site carries the invariant: shape-reading a `workspace_fs` result requires the `operation` discriminator. Merged-argument inert permissiveness is written into `workspace/schemas.py` and both dispatchers, with a behavior pin. `validate_workspace_result` no longer re-hardcodes 16 KiB: it reads the capability manifest through `workspace/tools.py::manifest_result_limit` (public module API since `d375a7b7`), and the threshold test moves the declared limit in both directions.
+- Web: 549 tests across 46 files, `vue-tsc` clean, `vite build` ok (tip `a54f7cbf` and later; no executable web change since).
 - Preflight: `scripts/openship-stack -e dev bootstrap --check` reports every stream and consumer ready
   (including `workspace-sync-v1`); an empty `WORKSPACE_HOST_ROOT` is refused by `scripts/openship-stack`
   and by `scripts/init_sandbox.py`.
-- Not yet run: the live gVisor gofer write-visibility check (plan acceptance item, section 7's last
-  sentence). Until it runs, the spec's "cooperating writer" claim for the bind-mount writer is unverified
-  behavior, not measured fact.
+- **Live gVisor gofer write-visibility check: RUN, and it PASSES in both directions** (2026-12-13,
+  provider-level probe against the authenticated dev gateway on `127.0.0.1:18080`, runtime `runsc`,
+  image `openship-sandbox-logs-data:e927eba3…`). The probe used python_execute's own transport — the
+  same create body as `sandboxes/client.py:117-129` (`host.path = ${WORKSPACE_HOST_ROOT}/workspaces`,
+  `subPath = <conversation_id>`, `mountPath = /workspace`, `readOnly: false`) and the same proxy-44772
+  `/command` shape (`argv: [python, …]`, `uid/gid 1000`, `cwd: /workspace`,
+  `envs.OPENSHIP_WORKSPACE_DIR = /workspace`). It did **not** run through the gateway/agent journey: no
+  model call, no DB run, so the gateway's own publish/validation ceremony is untested by this probe.
+  - Sandbox -> host: a file written inside the sandbox at `/workspace/probe.txt` appeared on the host at
+    `${WORKSPACE_HOST_ROOT}/workspaces/<conversation_id>/probe.txt` with the same content, and the store's
+    own `read_file` returned the same SHA-256 (`7b57b79b5f53…`) the host computed. `list_dir` listed it,
+    `conversation_usage` counted it, and `hidden_entries: 1` was the `.workspace-lock` — the store's
+    accounting treats a sandbox-written file exactly like a store-written one. Guest `uid/gid 1000:1000`
+    and mode `0600` are preserved on the host.
+  - Host -> sandbox: a file written through `ConversationWorkspaceStore.write_file` before the sandbox
+    started was read back inside the sandbox at `/workspace/host_marker.txt`.
+  - `st_ino` differs by design: the guest saw inode `2`, the host saw `157745223`. The gofer presents a
+    distinct guest inode for the same host file, so cross-boundary identity is **content**, not inode
+    identity. No write-visibility lag was observed in this run.
+  - What this does NOT buy: the guest lists `.workspace-lock` as an ordinary entry, so the sandbox writer
+    can see and remove the lock **name**; gofer gives visibility, not lock cooperation. The accepted limit
+    that the flock does not serialize the bind-mount writer stands, and is now measured rather than
+    assumed. The spec's "cooperating writer" claim is therefore true for **write visibility** and false
+    for **locking**: the bind-mount writer is a visible writer, not a lock-respecting one.
+  - Operator note: `-e dev --sandbox start` publishes nothing on loopback. The authenticated gateway on
+    `127.0.0.1:18080` comes only from `docker-compose.sandbox.yml`, so a host-client probe needs that
+    file added when recreating the gateway.

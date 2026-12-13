@@ -97,7 +97,7 @@
 Answer to the review's Q1–Q2 (`docs/reviews/2026-12-11-workspace_filesystem_architecture_review.md` §4), recorded 2026-12-11:
 
 1. **Authoritative writer:** the durable worker's `ConversationWorkspaceStore` is the authoritative writer of workspace bytes and the only writer that takes the per-conversation flock.
-2. **Cooperating second writer:** a mounted Python sandbox does not take the lock — it is a cooperating second writer, one sandbox per conversation (`uq_workflow_sandboxes_scope`, `sandboxes/models.py:62`) with a provider TTL, and the store's byte-level checks are what catch its writes.
+2. **Second writer: visible, not lock-respecting.** A mounted Python sandbox does not take the lock — it is a second writer, one sandbox per conversation (`uq_workflow_sandboxes_scope`, `sandboxes/models.py:62`) with a provider TTL, and the store's byte-level checks are what catch its writes. Measured 2026-12-13 (review §9): the bind mount is visible through the gVisor gofer in **both** directions — a sandbox write lands on the host and the store reads it back with a matching digest, a store write is readable inside the sandbox — while the guest lists `.workspace-lock` as an ordinary entry. Cooperation is byte-level (visibility plus the store's checks), never lock-level.
 3. **No API writer:** the API explorer stays read-only per A4 and never writes workspace bytes.
 4. **Concurrency model:** the expected process count is N API processes, 1 durable worker, and 1 sync consumer, so cross-process locking is required and DB row locks are not the mechanism for filesystem races.
 
