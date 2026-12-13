@@ -12,6 +12,7 @@ settling transient failures with nak and permanent ones with ack.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ import posixpath
 import stat
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +43,7 @@ from src.openship.messaging.workspace_sync_consumer import (
 )
 from src.openship.runs.models import Event
 from src.openship.workspace.models import Project
+from src.openship.workspace.posix import _TMP_PREFIX
 from src.openship.workspace.service import remove_synced_copy
 from src.openship.workspace.store import ConversationWorkspaceStore, WorkspaceStoreError
 from tests.conftest import TestSessionLocal
@@ -1240,3 +1243,280 @@ def test_remove_synced_copy_touches_only_the_artifacts_conversation(tmp_path):
 
     assert not (root / UPLOADS_SUBDIR / str(conversation_a.id) / "uploads" / "report.csv").exists()
     assert other_leaf.read_bytes() == content
+
+
+# --- Review wave I: the door MOVES the leaf before it deletes it (findings 1+2) ---
+#
+# Finding 1. The conversation write lock serializes the store's own writers and
+# the API. It does NOT serialize the sandbox, which writes into the same tree
+# through the bind mount without taking the lock. A check-then-unlink on the
+# leaf NAME therefore removes whatever is at that name when the delete happens,
+# not the bytes the door hashed. So the door: hashes the leaf, renames that
+# NAME onto a reserved `.openship-tmp-*` staging name in the same directory,
+# opens the staged name, and unlinks only when the inode behind it is the inode
+# whose bytes it hashed. A staged inode that is not provably the artifact's
+# copy is renamed back to its own name.
+#
+# Finding 2. When the primary leaf holds foreign bytes the consumer lands the
+# artifact's copy on `uploads/<stem>-<artifact.id.hex[:8]>[ext]`, so the door
+# probes that leaf too, with the same protocol.
+#
+# `staging_names()` is the invariant every outcome is checked against: a
+# `.openship-tmp-*` entry left in `uploads/` is a copy that escaped the door,
+# and the maintenance sweep is the only thing that reaps it.
+
+
+def _staging_names(uploads: Path) -> list[str]:
+    return sorted(entry.name for entry in os.scandir(uploads) if entry.name.startswith(_TMP_PREFIX))
+
+
+def _sandbox_replace(uploads: Path, leaf: str, payload: bytes) -> int:
+    """Replace `leaf` the way the sandbox's bind-mount writer does: publish a fresh
+    inode onto the name with `os.replace`, and take no conversation lock."""
+    staged = uploads / f"sandbox-{uuid.uuid4().hex}"
+    fd = os.open(
+        staged,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+    os.replace(staged, uploads / leaf)
+    return os.lstat(uploads / leaf).st_ino
+
+
+def _fallback_leaf_name(artifact, display_name: str) -> str:
+    """The consumer's collision-fallback leaf, derived exactly as the consumer derives it."""
+    stem, ext = posixpath.splitext(_sanitize_upload_filename(display_name, artifact.id))
+    return f"{stem}-{artifact.id.hex[:8]}{ext}"
+
+
+def test_remove_synced_copy_survives_a_leaf_the_sandbox_replaces_at_the_move(tmp_path, monkeypatch):
+    """The inode the door unlinks is the inode it hashed: the replacement survives."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    foreign = b"landed through the bind mount after the door hashed the leaf\n"
+    uploads = tmp_path / "unset"
+    real_rename = os.rename
+    replaced: list[int] = []
+
+    def replace_at_the_move(src, dst, *, src_dir_fd=None, dst_dir_fd=None, **kwargs):
+        # The out-of-band writer lands its replacement exactly in the window the
+        # door leaves open between its last look at the name and its delete.
+        if not replaced and src == "report.csv":
+            replaced.append(_sandbox_replace(uploads, "report.csv", foreign))
+        return real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, **kwargs)
+
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+        uploads = _uploads_dir(root, conversation_id)
+        monkeypatch.setattr(os, "rename", replace_at_the_move)
+        assert remove_synced_copy(workspace_store, artifact) is False
+
+    leaf = uploads / "report.csv"
+    assert leaf.read_bytes() == foreign
+    # The replacement is the very file the writer published: same inode, same name.
+    assert os.lstat(leaf).st_ino == replaced[0]
+    assert _staging_names(uploads) == []
+
+
+def test_remove_synced_copy_reports_no_removal_when_the_leaf_vanishes_before_the_move(
+    tmp_path, monkeypatch
+):
+    """A leaf removed out-of-band after the hash is no removal, and no side effects."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+        uploads = _uploads_dir(root, conversation_id)
+        real_hash = ConversationWorkspaceStore._hash_fd
+
+        def hash_then_vanish(fd: int) -> str:
+            digest = real_hash(fd)
+            os.unlink(uploads / "report.csv")
+            return digest
+
+        monkeypatch.setattr(workspace_store, "_hash_fd", hash_then_vanish, raising=False)
+        assert remove_synced_copy(workspace_store, artifact) is False
+
+    assert not (uploads / "report.csv").exists()
+    assert _staging_names(uploads) == []
+
+
+def test_remove_synced_copy_restores_the_leaf_when_the_staged_unlink_fails(tmp_path, monkeypatch):
+    """A failed delete is undone: the hashed inode is renamed back to its own name."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+        uploads = _uploads_dir(root, conversation_id)
+        real_unlink = os.unlink
+
+        def exploding_unlink(path, *args, **kwargs):
+            if isinstance(path, str) and path.startswith(_TMP_PREFIX):
+                raise OSError(errno.EIO, "staged unlink refused")
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "unlink", exploding_unlink)
+        with pytest.raises(WorkspaceStoreError) as exc_info:
+            remove_synced_copy(workspace_store, artifact)
+    assert exc_info.value.code == "workspace_io_error"
+
+    leaf = uploads / "report.csv"
+    assert leaf.read_bytes() == content
+    assert _staging_names(uploads) == []
+
+
+def test_remove_synced_copy_leaves_no_staging_name_after_a_verified_removal(tmp_path):
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+        assert remove_synced_copy(workspace_store, artifact) is True
+
+    uploads = _uploads_dir(root, conversation_id)
+    assert not (uploads / "report.csv").exists()
+    assert _staging_names(uploads) == []
+
+
+def test_remove_synced_copy_leaves_no_staging_name_behind_a_diverged_leaf(tmp_path):
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    diverged = b"somebody else edited this file\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        workspace_store.write_file(conversation_id, "uploads/report.csv", diverged.decode())
+        assert remove_synced_copy(workspace_store, artifact) is False
+
+    uploads = _uploads_dir(root, conversation_id)
+    assert (uploads / "report.csv").read_bytes() == diverged
+    assert _staging_names(uploads) == []
+
+
+# --- Finding 2: the collision-fallback leaf is a real copy, so it is released too ---
+
+
+def test_remove_synced_copy_removes_the_collision_fallback_leaf(tmp_path):
+    """The copy landed on `uploads/<stem>-<id8><ext>`: deleting the artifact removes it."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        fallback = _fallback_leaf_name(artifact, "report.csv")
+        assert fallback == f"report-{artifact.id.hex[:8]}.csv"
+        workspace_store.write_file(conversation_id, f"uploads/{fallback}", content.decode())
+        assert remove_synced_copy(workspace_store, artifact) is True
+
+    uploads = _uploads_dir(root, conversation_id)
+    assert not (uploads / fallback).exists()
+    assert _staging_names(uploads) == []
+
+
+def test_remove_synced_copy_removes_the_extensionless_fallback_leaf(tmp_path):
+    """A display name the sanitizer maps to `upload-<id8>` keeps the same fallback split."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"hostile display name payload\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _raw_artifact(db, conversation, display_name="..", content=content)
+        _publish_raw(db, artifact_store, conversation, artifact, content)
+        conversation_id = conversation.id
+        primary = _sanitize_upload_filename("..", artifact.id)
+        fallback = _fallback_leaf_name(artifact, "..")
+        assert primary == f"upload-{artifact.id.hex[:8]}"
+        assert fallback == f"upload-{artifact.id.hex[:8]}-{artifact.id.hex[:8]}"
+        workspace_store.write_file(conversation_id, f"uploads/{fallback}", content.decode())
+        assert remove_synced_copy(workspace_store, artifact) is True
+
+    uploads = _uploads_dir(root, conversation_id)
+    assert not (uploads / fallback).exists()
+    assert _staging_names(uploads) == []
+
+
+def test_remove_synced_copy_removes_only_the_fallback_when_the_primary_holds_foreign_bytes(
+    tmp_path,
+):
+    """The shape the consumer produces on a collision: only the artifact's copy goes."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    foreign = b"another upload owns this leaf\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        fallback = _fallback_leaf_name(artifact, "report.csv")
+        workspace_store.write_file(conversation_id, "uploads/report.csv", foreign.decode())
+        workspace_store.write_file(conversation_id, f"uploads/{fallback}", content.decode())
+        assert remove_synced_copy(workspace_store, artifact) is True
+
+    uploads = _uploads_dir(root, conversation_id)
+    assert (uploads / "report.csv").read_bytes() == foreign
+    assert not (uploads / fallback).exists()
+    assert _staging_names(uploads) == []
+
+
+def test_remove_synced_copy_removes_both_leaves_when_both_carry_the_artifacts_bytes(tmp_path):
+    """Redelivery after a collision leaves two exact copies; a delete releases both."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        fallback = _fallback_leaf_name(artifact, "report.csv")
+        workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+        workspace_store.write_file(conversation_id, f"uploads/{fallback}", content.decode())
+        assert remove_synced_copy(workspace_store, artifact) is True
+
+    uploads = _uploads_dir(root, conversation_id)
+    assert not (uploads / "report.csv").exists()
+    assert not (uploads / fallback).exists()
+    assert _staging_names(uploads) == []
+
+
+def test_remove_synced_copy_leaves_a_fallback_leaf_holding_foreign_bytes(tmp_path):
+    """The fallback leaf is a candidate, not a target: foreign bytes survive there too."""
+    root, artifact_store, workspace_store = _unified_storage(tmp_path)
+    content = b"the artifact's own bytes\n"
+    foreign = b"the neighbouring upload's bytes\n"
+    with TestSessionLocal() as db:
+        _user, _project, conversation = _conversation(db)
+        db.commit()
+        artifact = _ready_upload_artifact(db, artifact_store, conversation, content, "report.csv")
+        conversation_id = conversation.id
+        fallback = _fallback_leaf_name(artifact, "report.csv")
+        workspace_store.write_file(conversation_id, "uploads/report.csv", content.decode())
+        workspace_store.write_file(conversation_id, f"uploads/{fallback}", foreign.decode())
+        assert remove_synced_copy(workspace_store, artifact) is True
+
+    uploads = _uploads_dir(root, conversation_id)
+    assert not (uploads / "report.csv").exists()
+    assert (uploads / fallback).read_bytes() == foreign
+    assert _staging_names(uploads) == []

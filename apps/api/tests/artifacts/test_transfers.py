@@ -437,13 +437,13 @@ def test_delete_finishes_and_removes_nothing_for_a_symlinked_sync_copy(monkeypat
     [
         OSError("workspace volume is down"),
         WorkspaceStoreError("workspace_unavailable", "workspace root is not readable"),
+        WorkspaceStoreError("invalid_path", "reserved workspace name is not writable: .openship-tmp-7-1"),
         UnicodeDecodeError("utf-8", b"\xff", 0, 1, "not text"),
         ValueError("workspace quota limits must be >= 1"),
-        TypeError("display_name is not a str"),
-        AttributeError("'NoneType' object has no attribute 'replace'"),
     ],
 )
 def test_delete_swallows_every_workspace_side_failure(monkeypatch, tmp_path, caplog, failure):
+    """Only the environmental and domain set the release door can actually hit."""
     root = _workspace_volume(monkeypatch, tmp_path)
     workspace_store = ConversationWorkspaceStore(root)
     content = b"report body\n"
@@ -468,6 +468,44 @@ def test_delete_swallows_every_workspace_side_failure(monkeypatch, tmp_path, cap
     assert all(row.committed_bytes == 0 and row.committed_count == 0 for row in quotas)
     assert _upload_leaf(root, conversation_id, "report.csv").read_bytes() == content
     assert any(record.levelname == "DEBUG" for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        TypeError("display_name is not a str"),
+        AttributeError("'NoneType' object has no attribute 'replace'"),
+    ],
+)
+def test_delete_propagates_a_programming_defect_in_the_release_door(
+    monkeypatch, tmp_path, caplog, defect
+):
+    """A typo is not an I/O condition: swallowing it hides the bug and the copy."""
+    root = _workspace_volume(monkeypatch, tmp_path)
+    workspace_store = ConversationWorkspaceStore(root)
+    content = b"report body\n"
+
+    def exploding_store():
+        raise defect
+
+    monkeypatch.setattr(artifacts_service, "build_workspace_store", exploding_store)
+    caplog.set_level("DEBUG")
+    db = SessionLocal()
+    try:
+        project, conversation = _conversation(db)
+        artifact = _ready_upload(db, project, conversation, content, "report.csv")
+        workspace_store.write_file(conversation.id, "uploads/report.csv", content.decode())
+        begin_artifact_delete(db, conversation.user_id, artifact.id)
+        db.commit()
+        with pytest.raises(type(defect)):
+            finish_artifact_delete(db, artifact.id)
+        db.rollback()
+        conversation_id = conversation.id
+    finally:
+        db.close()
+
+    assert _upload_leaf(root, conversation_id, "report.csv").read_bytes() == content
+    assert "artifact_workspace_copy_release_failed" not in caplog.text
 
 
 def test_delete_still_refuses_a_staging_artifact_and_leaves_its_sync_copy(monkeypatch, tmp_path):

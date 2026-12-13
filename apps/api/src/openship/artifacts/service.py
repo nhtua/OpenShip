@@ -410,23 +410,25 @@ def _release_synced_copy(artifact: Artifact) -> None:
     Review E3. The leaf under `uploads/` is a copy the sync consumer made, so
     releasing it is the last step of a delete that has already recorded its
     tombstone: `remove_synced_copy` takes the conversation write lock and
-    unlinks only an exact sha256 match. Every workspace-side failure is reported
-    at debug and dropped here - the volume is down, the target is a symlink, the
-    unlink fails, the display name cannot be resolved - because the delete's
-    authorization, quota transfer, tombstone and event publishing must never
-    depend on the workspace volume. A copy this door could not prove is left in
-    place; the conversation's own purge takes the tree with it.
+    unlinks only an exact sha256 match.
+
+    What is dropped here is the environmental and domain set this door can
+    actually hit: the volume is down or a syscall fails (`OSError`), the leaf
+    name cannot be encoded or the bytes decoded (`UnicodeDecodeError`), a value
+    the store validates is out of range (`ValueError`), and every store domain
+    code (`WorkspaceStoreError`, whose `invalid_path` is the bad-leaf-name case).
+    The delete's authorization, quota transfer, tombstone and event publishing
+    must never depend on the workspace volume, so those stay invisible at debug.
+
+    `TypeError` and `AttributeError` are not in the set. They mean the release
+    door itself is broken - a typo'd attribute on the artifact row, a
+    `display_name` that is not a string - and swallowing them hides the defect
+    while leaving the copy behind forever. A programming error is raised, not
+    logged.
     """
     try:
         remove_synced_copy(build_workspace_store(), artifact)
-    except (
-        OSError,
-        UnicodeDecodeError,
-        ValueError,
-        TypeError,
-        AttributeError,
-        WorkspaceStoreError,
-    ) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, WorkspaceStoreError) as exc:
         logger.debug(
             "artifact_workspace_copy_release_failed artifact_id=%s type=%s code=%s",
             artifact.id,

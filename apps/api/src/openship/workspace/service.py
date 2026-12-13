@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import posixpath
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -21,10 +23,13 @@ from .store import (
     ConversationWorkspaceStore,
     WorkspaceStoreError,
     _map_open_error,
+    _new_tmp_name,
     _parse_rel_path,
     _reject_reserved_parts,
     _validate_conversation_id,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,14 +193,75 @@ def ensure_workspace(
     return _workspace_summary(db, workspace)
 
 
-def _unlink_matching_copy(
+def _restore_staged_copy(parent_fd: int, staged: str, leaf: str) -> None:
+    """Move the staged inode back onto its own name: the undo of a failed delete.
+
+    The staged inode is the file whose bytes the door hashed, so its home is
+    `leaf`. `os.rename` lands it there atomically, replacing whatever the
+    out-of-band writer put at that name in the meantime, which is the only
+    outcome that never leaves a staging name in the tree. A staged inode that is
+    already gone (a purge took the directory) has nothing to restore.
+    """
+    try:
+        os.rename(staged, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except OSError as exc:
+        logger.debug(
+            "workspace_copy_release_restore_failed leaf=%s error=%s",
+            leaf,
+            exc,
+        )
+
+
+def _remove_staged_copy(
+    store: ConversationWorkspaceStore,
+    parent_fd: int,
+    leaf: str,
+    staged: str,
+    sha256: str,
+    hashed: os.stat_result,
+) -> bool:
+    """Unlink the staged name only when the inode behind it is the inode that was hashed.
+
+    The staged name is store-reserved and freshly generated, so no other writer
+    can land bytes on it: what sits behind it is exactly what the `leaf` name
+    held at the moment of the rename. An out-of-band replacement that landed on
+    `leaf` after the hash is therefore visible here as an inode that is not the
+    one whose bytes matched, and it is renamed back rather than deleted. Every
+    exit that does not unlink runs the restore, so a failure never leaves the
+    staging name in place.
+    """
+    removed = False
+    try:
+        staged_fd, _st = store._open_regular_file(parent_fd, staged)
+        try:
+            moved_st = os.fstat(staged_fd)
+            if (moved_st.st_dev, moved_st.st_ino) != (hashed.st_dev, hashed.st_ino):
+                return False
+            if store._hash_fd(staged_fd) != sha256:
+                return False
+        finally:
+            os.close(staged_fd)
+        try:
+            os.unlink(staged, dir_fd=parent_fd)
+        except OSError as exc:
+            raise _map_open_error(exc, f"failed to remove {leaf}") from exc
+        removed = True
+        return True
+    finally:
+        if not removed:
+            _restore_staged_copy(parent_fd, staged, leaf)
+
+
+def _remove_matching_copy(
     store: ConversationWorkspaceStore, conv_id: uuid.UUID, parts: tuple[str, ...], sha256: str
 ) -> bool:
-    """Unlink `parts` under the conversation's write lock when its bytes hash to `sha256`.
+    """Hash `parts`, move it onto a staging name, then delete only the moved inode.
 
-    Every step is descriptor-relative, so the leaf that is hashed is the leaf at
-    that name: a digest match, the same inode at unlink time, and an
-    unlinked-regular single-named file are all required before the unlink.
+    Descriptor-relative throughout, under the conversation's write lock. That
+    lock serializes the store's writers and the API; the sandbox's bind-mount
+    writer does not take it, which is why this is a move-verify-unlink and never
+    a check-then-unlink on the leaf name: a name is a name, and the out-of-band
+    writer can put any inode behind it between the check and the delete.
     """
     leaf = parts[-1]
     root_fd = store._open_root()
@@ -208,26 +274,18 @@ def _unlink_matching_copy(
                 try:
                     if store._hash_fd(file_fd) != sha256:
                         return False
-                    try:
-                        path_st = os.lstat(leaf, dir_fd=parent_fd)
-                    except OSError:
-                        # The leaf is gone: there is nothing left to remove.
-                        return False
-                    hashed_st = os.fstat(file_fd)
-                    if (path_st.st_dev, path_st.st_ino) != (
-                        hashed_st.st_dev,
-                        hashed_st.st_ino,
-                    ):
-                        # A replacement landed after the hash: the bytes that
-                        # matched are not the bytes at this name now.
-                        return False
-                    try:
-                        os.unlink(leaf, dir_fd=parent_fd)
-                    except OSError as exc:
-                        raise _map_open_error(exc, f"failed to remove {leaf}") from exc
-                    return True
+                    hashed = os.fstat(file_fd)
                 finally:
                     os.close(file_fd)
+                staged = _new_tmp_name()
+                try:
+                    os.rename(leaf, staged, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                except FileNotFoundError:
+                    # The leaf is gone: there is nothing left to remove.
+                    return False
+                except OSError as exc:
+                    raise _map_open_error(exc, f"failed to move {leaf}") from exc
+                return _remove_staged_copy(store, parent_fd, leaf, staged, sha256, hashed)
             finally:
                 os.close(parent_fd)
         finally:
@@ -236,39 +294,71 @@ def _unlink_matching_copy(
         os.close(root_fd)
 
 
-def remove_synced_copy(store: ConversationWorkspaceStore, artifact: Artifact) -> bool:
-    """Delete the workspace leaf that mirrors this artifact's bytes, on exact match only.
+def _synced_copy_candidates(artifact: Artifact) -> list[tuple[str, ...]]:
+    """Every leaf the sync consumer can have written this artifact's bytes to.
 
-    Review E3: the sync consumer writes `uploads/<sanitized display_name>` for
-    this artifact's conversation, and this is that copy's matching release door.
-    The leaf is resolved with the consumer's own sanitizer, opened under the
-    conversation write lock (the lock every writer of this conversation takes),
-    hashed, and unlinked only when the digest on disk equals the artifact's
-    recorded sha256 on the very inode that was hashed. The artifact's recorded
-    sha256 is the whole rule, exactly as it is the sync's idempotency key.
-
-    A target that is not provably this artifact's copy is left alone and
-    reported as no removal: an absent conversation dir, `uploads/` dir, or leaf
-    (`path_not_found`), a leaf with more than one name (`not_regular_file`), a
-    digest that differs, or a leaf a foreign writer replaced between the hash
-    and the unlink. The conversation dir is probed read-side first, so a
-    conversation that never had a copy pays nothing here: no dir, no lock file.
-    Hostile or unavailable state (`symlink_not_allowed`, an unreadable root, an
-    unlink that fails) keeps raising: this door reports what it found, and the
-    caller decides what a workspace failure means.
+    The consumer authors the primary leaf with its own sanitizer, and its
+    collision fallback splits that same sanitized name with `posixpath.splitext`
+    and appends `artifact.id.hex[:8]`. Mirroring those two lines is what keeps
+    the release door naming the leaves the writer names: a copy that landed on
+    the fallback leaf is still this artifact's copy, and a delete that only
+    looked at the primary leaf left it behind.
     """
     # Imported here, not at module scope: the consumer's sanitizer authored the
-    # leaf name, and a module-level import would close the import cycle
+    # leaf names, and a module-level import would close the import cycle
     # artifacts.service -> workspace.service -> the sync consumer ->
     # artifacts.maintenance -> artifacts.service.
     from ..messaging.workspace_sync_consumer import _sanitize_upload_filename
 
+    safe_name = _sanitize_upload_filename(artifact.display_name, artifact.id)
+    stem, ext = posixpath.splitext(safe_name)
+    candidates: list[tuple[str, ...]] = []
+    for rel_path in dict.fromkeys(
+        (f"uploads/{safe_name}", f"uploads/{stem}-{artifact.id.hex[:8]}{ext}")
+    ):
+        parts = _parse_rel_path(rel_path, allow_root=False)
+        _reject_reserved_parts(parts)
+        candidates.append(parts)
+    return candidates
+
+
+def remove_synced_copy(store: ConversationWorkspaceStore, artifact: Artifact) -> bool:
+    """Delete the workspace leaves that mirror this artifact's bytes, on exact match only.
+
+    Review E3: the sync consumer writes `uploads/<sanitized display_name>` for
+    this artifact's conversation, and this is that copy's matching release door.
+    Every candidate leaf is resolved with the consumer's own sanitizer (primary
+    first, then the collision fallback `uploads/<stem>-<artifact.id.hex[:8]>[ext]`),
+    and released only when the digest on disk equals the artifact's recorded
+    sha256 on the very inode that was hashed. The artifact's recorded sha256 is
+    the whole rule, exactly as it is the sync's idempotency key.
+
+    What the lock does and does not buy: `_conversation_write_lock` serializes
+    the store's writers and the API explorer. It does NOT serialize the sandbox,
+    which writes into the same tree through the bind mount without taking it.
+    That is why a release is a move and not a check: the door hashes the leaf,
+    renames that NAME onto a store-reserved staging name in the same directory,
+    opens the staged name, and unlinks only when the inode behind it is the
+    inode whose bytes matched. A staged inode it cannot prove is renamed back to
+    its own name. A crash between the rename and the unlink leaves the copy
+    under the store's reserved `.openship-tmp-*` pattern, invisible to listings,
+    quota, glob and grep; `prune_stale_tmp` is the sweep that reaps abandoned
+    entries of that pattern (today at the conversation dir's own level, so a
+    staged name in `uploads/` is reclaimed by the conversation's purge).
+
+    A target that is not provably this artifact's copy is left alone and
+    reported as no removal: an absent conversation dir, `uploads/` dir, or leaf
+    (`path_not_found`), a leaf with more than one name (`not_regular_file`), a
+    digest that differs, a leaf the sandbox replaced after the hash, and a
+    staged inode that is not the inode that was hashed. The conversation dir is
+    probed read-side first, so a conversation that never had a copy pays nothing
+    here: no dir, no lock file. Hostile or unavailable state
+    (`symlink_not_allowed`, an unreadable root, a move or unlink that fails)
+    keeps raising: this door reports what it found, and the caller decides what
+    a workspace failure means.
+    """
     conv_id = _validate_conversation_id(artifact.conversation_id)
-    parts = _parse_rel_path(
-        f"uploads/{_sanitize_upload_filename(artifact.display_name, artifact.id)}",
-        allow_root=False,
-    )
-    _reject_reserved_parts(parts)
+    candidates = _synced_copy_candidates(artifact)
 
     root_fd = store._open_root()
     try:
@@ -281,10 +371,16 @@ def remove_synced_copy(store: ConversationWorkspaceStore, artifact: Artifact) ->
     finally:
         os.close(root_fd)
 
+    removed = False
     with store._conversation_write_lock(conv_id):
-        try:
-            return _unlink_matching_copy(store, conv_id, parts, artifact.sha256)
-        except WorkspaceStoreError as exc:
-            if exc.code in _NO_REMOVAL_CODES:
-                return False
-            raise
+        for parts in candidates:
+            # An absent candidate leaf is the normal case (the collision fallback
+            # exists only when the primary was held by foreign bytes), so a
+            # no-removal code retires that candidate and the loop moves on.
+            try:
+                removed = _remove_matching_copy(store, conv_id, parts, artifact.sha256) or removed
+            except WorkspaceStoreError as exc:
+                if exc.code in _NO_REMOVAL_CODES:
+                    continue
+                raise
+        return removed

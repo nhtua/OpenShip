@@ -175,6 +175,16 @@ def _reject_reserved_parts(parts: tuple[str, ...]) -> None:
             )
 
 
+def _new_tmp_name() -> str:
+    """The store's reserved staging name: `.openship-tmp-<pid>-<uuid4>`.
+
+    Every in-progress write and move uses this one pattern, so `is_reserved_name`
+    hides it from listings, quota, glob and grep, and the maintenance sweep
+    `prune_stale_tmp` is the one thing that reaps an abandoned entry.
+    """
+    return f"{_TMP_PREFIX}{os.getpid()}-{uuid.uuid4().hex}"
+
+
 def _compile_glob(pattern: str) -> re.Pattern[str]:
     if (
         not isinstance(pattern, str)
@@ -2132,7 +2142,7 @@ class ConversationWorkspaceStore:
         expected_sha256: str | None,
         overwrite: bool = True,
     ) -> tuple[int, str]:
-        tmp_name = f"{_TMP_PREFIX}{os.getpid()}-{uuid.uuid4().hex}"
+        tmp_name = _new_tmp_name()
         flags = (
             os.O_WRONLY
             | os.O_CREAT
