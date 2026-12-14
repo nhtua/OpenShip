@@ -1,7 +1,7 @@
 # Workspace Filesystem Storage — Detailed Implementation Plan
 
 > **Coordinator:** `@coordinator`  
-> **Architecture Spec:** [workspace_filesystem_design.md](file:///home/liam/.gemini/antigravity/brain/6ce56b13-9e4d-4b07-9454-4218d1f1b7c7/workspace_filesystem_design.md)  
+> **Architecture Spec:** [workspace_filesystem_design.md](../specs/2026-12-06-workspace_filesystem_design.md)  
 > **Confirmed Decisions:** A1 (Hybrid worker stdlib + OpenSandbox `/workspace`), A2 (`mode == "auto"` accepts `mutating_local` with plan; `mutating_external` still gates), A3 (Clean replacement of `workspace_*`, no backward compatibility for old workspace data/tool contracts), A4 (`api` mounts `WORKSPACE_ROOT` `:ro` in Phase 1).
 
 ---
@@ -88,7 +88,7 @@
 # Phase 2 Ledger — Artifact + Workspace Storage Merge
 
 > **Status:** INTERRUPTED (weekly Gemini quota exhausted, resets 2026-12-12T23:37Z). Waves 1–3 implemented by workers; Wave 4 (tests) NOT done. All swarm workers cancelled. Progress below is as reported by workers on the board (`#42`–`#78`) and was **not independently re-validated** by the coordinator.
-> **Worktree:** `/home/liam/Dev/github.com/nhtua/openship/.worktrees/workspace-filesystem-storage` (branch `task/workspace-filesystem-storage`). Phase 2 changes are **uncommitted** on top of commits `93e2ed6c` and `3ef9e778`.
+> **Location:** branch `task/workspace-filesystem-storage`. The Phase 2 worker drafts below were superseded; this work landed on the same branch through the review-remediation plan (`2026-12-11-workspace_filesystem_review_remediation_plan.md`), so the "uncommitted" status recorded here is historical, and commits `93e2ed6c` and `3ef9e778` are its ancestors.
 > **Board:** swarm "Merge Artifact & Workspace Architecture", head `#78`. Manifest `#52` (architect), refined contracts `#53`.
 
 ## User-Approved Decisions (Phase 2)
