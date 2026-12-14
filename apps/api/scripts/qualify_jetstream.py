@@ -102,6 +102,114 @@ def _check_junit(path: Path) -> None:
     print(f"JetStream qualification: {tests} tests, no skips")
 
 
+def nats_config(
+    auth: dict[str, dict[str, str]], control_installation_id: uuid.UUID
+) -> dict:
+    """Return the disposable broker's configuration.
+
+    JSON is a format the server accepts, and a dict keeps the role grants
+    readable from a test instead of scraping them out of a config template.
+
+    The grants mirror ``scripts/init_messaging.py``, the configuration deployed
+    environments get: ``runtime`` stands in for the worker, ``relay`` for the
+    relay. Every consumer in ``topology.REQUIRED_CONSUMERS`` must be
+    inspectable by both roles, because ``ensure_topology(apply=False)`` reads
+    each consumer's info and ``TopologyReport.ready`` only reports ready when
+    all of them answer. The worker also pulls and acks the workspace sync
+    durable from ``OS_EVENTS``.
+    """
+    installation = control_installation_id.hex
+    return {
+        "listen": "0.0.0.0:4222",
+        "jetstream": {
+            "store_dir": "/data",
+            "max_mem_store": 67108864,
+            "max_file_store": 2147483648,
+            "sync_interval": "100ms",
+        },
+        "authorization": {
+            "users": [
+                {
+                    "user": auth["admin"]["user"],
+                    "password": auth["admin"]["password"],
+                    "permissions": {"publish": [">"], "subscribe": [">"]},
+                },
+                {
+                    "user": auth["restricted"]["user"],
+                    "password": auth["restricted"]["password"],
+                    "permissions": {
+                        "publish": ["openship.test.>"],
+                        "subscribe": ["_INBOX.>"],
+                    },
+                },
+                {
+                    "user": auth["relay"]["user"],
+                    "password": auth["relay"]["password"],
+                    "permissions": {
+                        "publish": [
+                            "openship.>",
+                            "$JS.API.STREAM.INFO.>",
+                            "$JS.API.CONSUMER.INFO.OS_RUNS.run-v1",
+                            "$JS.API.CONSUMER.INFO.OS_MAINTENANCE.maintenance-v1",
+                            "$JS.API.CONSUMER.INFO.OS_EVENTS.workspace-sync-v1",
+                            "$JS.API.CONSUMER.INFO.OS_ADVISORIES.exhaustion-v1",
+                        ],
+                        "subscribe": ["_INBOX.>"],
+                    },
+                },
+                {
+                    "user": auth["runtime"]["user"],
+                    "password": auth["runtime"]["password"],
+                    "permissions": {
+                        "publish": [
+                            "$JS.API.STREAM.INFO.OS_RUNS",
+                            "$JS.API.STREAM.INFO.OS_MAINTENANCE",
+                            "$JS.API.STREAM.INFO.OS_EVENTS",
+                            "$JS.API.STREAM.INFO.OS_CONTROLS",
+                            "$JS.API.STREAM.INFO.OS_FAILURES",
+                            "$JS.API.STREAM.INFO.OS_ADVISORIES",
+                            "$JS.API.CONSUMER.INFO.OS_RUNS.run-v1",
+                            "$JS.API.CONSUMER.INFO.OS_MAINTENANCE.maintenance-v1",
+                            "$JS.API.CONSUMER.INFO.OS_EVENTS.workspace-sync-v1",
+                            "$JS.API.CONSUMER.INFO.OS_ADVISORIES.exhaustion-v1",
+                            "$JS.API.CONSUMER.MSG.NEXT.OS_RUNS.run-v1",
+                            "$JS.API.CONSUMER.MSG.NEXT.OS_MAINTENANCE.maintenance-v1",
+                            "$JS.API.CONSUMER.MSG.NEXT.OS_EVENTS.workspace-sync-v1",
+                            "$JS.API.CONSUMER.MSG.NEXT.OS_ADVISORIES.exhaustion-v1",
+                            "$JS.API.STREAM.MSG.GET.OS_RUNS",
+                            "$JS.API.STREAM.MSG.DELETE.OS_RUNS",
+                            "$JS.ACK.OS_RUNS.run-v1.>",
+                            "$JS.ACK.OS_MAINTENANCE.maintenance-v1.>",
+                            "$JS.ACK.OS_EVENTS.workspace-sync-v1.>",
+                            "$JS.ACK.OS_ADVISORIES.exhaustion-v1.>",
+                            f"openship.{installation}.v1.reply.*.*",
+                        ],
+                        "subscribe": [
+                            "_INBOX.runtime.>",
+                            f"openship.{installation}.v1.rpc.worker.health",
+                            f"openship.{installation}.v1.control.*",
+                        ],
+                    },
+                },
+                {
+                    "user": auth["api"]["user"],
+                    "password": auth["api"]["password"],
+                    "permissions": {
+                        "publish": [
+                            f"openship.{installation}.v1.rpc.worker.health",
+                            f"$JS.API.CONSUMER.CREATE.OS_EVENTS.*.openship.{installation}.v1.event.>",
+                        ],
+                        "subscribe": [
+                            f"openship.{installation}.v1.reply.*.*",
+                            f"openship.{installation}.v1.inbox.api.>",
+                        ],
+                    },
+                },
+            ]
+        },
+    }
+
+
 def main() -> int:
     versions = _load_versions()
     if not os.environ.get("TEST_POSTGRES_URL"):
@@ -145,80 +253,8 @@ def main() -> int:
         config_file = temp_dir / "nats.conf"
         result_file = temp_dir / "results.xml"
         _write_private(auth_file, json.dumps(auth))
-        config = f'''\
-listen: 0.0.0.0:4222
-jetstream {{
-  store_dir: "/data"
-  max_mem_store: 67108864
-  max_file_store: 2147483648
-  sync_interval: 100ms
-}}
-authorization {{
-  users: [
-    {{
-      user: "{auth["admin"]["user"]}"
-      password: "{auth["admin"]["password"]}"
-      permissions: {{ publish: [">"], subscribe: [">"] }}
-    }}
-    {{
-      user: "{auth["restricted"]["user"]}"
-      password: "{auth["restricted"]["password"]}"
-      permissions: {{ publish: ["openship.test.>"], subscribe: ["_INBOX.>"] }}
-    }}
-    {{
-      user: "{auth["relay"]["user"]}"
-      password: "{auth["relay"]["password"]}"
-      permissions: {{
-        publish: ["openship.>", "$JS.API.STREAM.INFO.>",
-          "$JS.API.CONSUMER.INFO.OS_RUNS.run-v1",
-          "$JS.API.CONSUMER.INFO.OS_MAINTENANCE.maintenance-v1",
-          "$JS.API.CONSUMER.INFO.OS_ADVISORIES.exhaustion-v1"],
-        subscribe: ["_INBOX.>"]
-      }}
-    }}
-    {{
-      user: "{auth["runtime"]["user"]}"
-      password: "{auth["runtime"]["password"]}"
-      permissions: {{
-        publish: [
-          "$JS.API.STREAM.INFO.OS_RUNS", "$JS.API.STREAM.INFO.OS_MAINTENANCE",
-          "$JS.API.STREAM.INFO.OS_EVENTS", "$JS.API.STREAM.INFO.OS_CONTROLS",
-          "$JS.API.STREAM.INFO.OS_FAILURES", "$JS.API.STREAM.INFO.OS_ADVISORIES",
-          "$JS.API.CONSUMER.INFO.OS_RUNS.run-v1",
-          "$JS.API.CONSUMER.INFO.OS_MAINTENANCE.maintenance-v1",
-          "$JS.API.CONSUMER.INFO.OS_ADVISORIES.exhaustion-v1",
-          "$JS.API.CONSUMER.MSG.NEXT.OS_RUNS.run-v1",
-          "$JS.API.CONSUMER.MSG.NEXT.OS_MAINTENANCE.maintenance-v1",
-          "$JS.API.CONSUMER.MSG.NEXT.OS_ADVISORIES.exhaustion-v1",
-          "$JS.API.STREAM.MSG.GET.OS_RUNS",
-          "$JS.API.STREAM.MSG.DELETE.OS_RUNS",
-          "$JS.ACK.OS_RUNS.run-v1.>", "$JS.ACK.OS_MAINTENANCE.maintenance-v1.>",
-          "$JS.ACK.OS_ADVISORIES.exhaustion-v1.>",
-          "openship.{control_installation_id.hex}.v1.reply.*.*"
-        ],
-        subscribe: ["_INBOX.runtime.>",
-          "openship.{control_installation_id.hex}.v1.rpc.worker.health",
-          "openship.{control_installation_id.hex}.v1.control.*"]
-      }}
-    }}
-    {{
-      user: "{auth["api"]["user"]}"
-      password: "{auth["api"]["password"]}"
-      permissions: {{
-        publish: [
-          "openship.{control_installation_id.hex}.v1.rpc.worker.health",
-          "$JS.API.CONSUMER.CREATE.OS_EVENTS.*.openship.{control_installation_id.hex}.v1.event.>"
-        ],
-        subscribe: [
-          "openship.{control_installation_id.hex}.v1.reply.*.*",
-          "openship.{control_installation_id.hex}.v1.inbox.api.>"
-        ]
-      }}
-    }}
-  ]
-}}
-'''
-        _write_private(config_file, config)
+        config = nats_config(auth, control_installation_id)
+        _write_private(config_file, json.dumps(config))
 
         volume_suffix = (
             ",Z" if Path(runtime).name == "podman" and sys.platform == "linux" else ""

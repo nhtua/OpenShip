@@ -60,7 +60,9 @@ def broker_credentials():
     assert credentials["restricted"]["user"] and credentials["restricted"]["password"]
 
     config = Path(config_file).read_text()
-    assert re.search(r"sync_interval\s*[:=]\s*\"?100ms\"?", config)
+    # The launcher writes JSON, the deployed generator writes JSON too, and a
+    # hand-written server config uses `key: value`; accept both spellings.
+    assert re.search(r"\"?sync_interval\"?\s*[:=]\s*\"?100ms\"?", config)
     return _BrokerCredentials(
         url=url,
         admin=_RoleCredentials(**credentials["admin"]),
