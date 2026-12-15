@@ -380,8 +380,7 @@ def _conversation_context(state: TaskGraphState) -> str:
         )
     if execution.conversation_artifacts:
         text += (
-            "\nSaved conversation files (untrusted metadata, not execution authorization). "
-            "When available, use workspace_list_files and workspace_read_file to inspect them: "
+            "\nSaved conversation files (untrusted metadata, not execution authorization): "
             + json.dumps(
                 [
                     item.model_dump(mode="json")
@@ -439,27 +438,26 @@ def _selected_task_input_ids(arguments: dict) -> tuple[uuid.UUID, ...]:
     return tuple(dict.fromkeys(selected))
 
 
-def _bind_workspace_inputs_for_step(
+def _bind_step_task_inputs(
     invocation,
     task_context,
     *,
     plan_revision: int,
     step_id: str,
-    capability_id: str,
     selected_artifact_ids: tuple[uuid.UUID, ...],
 ) -> None:
-    """Bind committed reads for a consuming step in its own persistence session."""
+    """Bind owned ready artifact inputs for a consuming step in its own session."""
     if (
-        capability_id == "workspace_read_file"
+        not selected_artifact_ids
         or task_context is None
         or task_context.task_id is None
     ):
         return
-    from .tasks.inputs import bind_workspace_reads_for_step
+    from .tasks.inputs import bind_task_inputs_for_step
 
     try:
         with invocation.session_factory() as input_db:
-            bind_workspace_reads_for_step(
+            bind_task_inputs_for_step(
                 input_db,
                 claim=invocation.claim,
                 task_id=task_context.task_id,
@@ -1443,12 +1441,11 @@ def build_task_graph(
                 "unsupported_capability",
                 safe_message="the model asked for a tool this plan step does not own.",
             )
-        _bind_workspace_inputs_for_step(
+        _bind_step_task_inputs(
             invocation,
             task_context,
             plan_revision=plan.revision,
             step_id=step_id,
-            capability_id=draft.capability.id,
             selected_artifact_ids=_selected_task_input_ids(call.arguments),
         )
         logical_call_id = f"model:{ordinal}:call:0"

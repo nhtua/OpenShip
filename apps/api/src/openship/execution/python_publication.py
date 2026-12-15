@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid5
@@ -39,7 +40,7 @@ from src.openship.runs.tasks.allowances import settle_dispatch_reservations
 from src.openship.runs.tasks.contracts import task_call_bindings_from_json
 from src.openship.runs.tasks.models import TaskPlanRecord, TaskStepAttempt
 from src.openship.runs.tasks.v6_state import task_for_run
-from src.openship.sandboxes.contracts import ExecutionRequest, OutputSpec
+from src.openship.sandboxes.contracts import ExecutionRequest, OutputSpec, _alias
 from src.openship.sandboxes.python_tool import PythonArguments
 from src.openship.sandboxes.reports import (
     PythonExecutionReportV1,
@@ -63,6 +64,35 @@ _SAFE_FINDINGS = frozenset({
     "output listing exceeded limit",
     "unexpected output file",
 })
+_INVALID_FINDING_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def _is_safe_finding(value: str) -> bool:
+    """Allow fixed finding literals and bounded client output-validation findings."""
+    if value in _SAFE_FINDINGS:
+        return True
+    prefix, sep, rest = value.partition(":")
+    if not sep:
+        return False
+    if prefix in ("missing", "oversized"):
+        try:
+            _alias(rest)
+        except ValueError:
+            return False
+        return True
+    if prefix == "invalid":
+        alias, sep2, code = rest.rpartition(":")
+        if not sep2 or not _INVALID_FINDING_CODE_RE.fullmatch(code):
+            return False
+        if alias != "*":
+            try:
+                _alias(alias)
+            except ValueError:
+                return False
+        return True
+    return False
+
+
 _INVALID_REPORT_ERRORS = (
     ValidationError,
     PydanticSerializationError,
@@ -96,7 +126,7 @@ def _validate_diagnostic_availability(report: PythonExecutionReportV1) -> None:
             raise ValueError("unavailable diagnostics must not contain diagnostic evidence")
         if report.findings:
             raise ValueError("unavailable diagnostics must not contain findings")
-    if any(value not in _SAFE_FINDINGS for value in report.findings):
+    if any(not _is_safe_finding(value) for value in report.findings):
         raise ValueError("report findings must use known safe codes")
 
 
@@ -348,8 +378,11 @@ def _build_failed_python_envelope(
 
 def _failure_message(envelope: FailedPythonReportV1) -> str:
     if envelope.outcome == "python_exception":
-        detail = f"{envelope.exception_type}: {envelope.exception_message}"
-        detail = detail.rstrip(": ")
+        detail = (
+            f"{envelope.exception_type}: {envelope.exception_message}"
+            if envelope.exception_message
+            else envelope.exception_type
+        )
         body = f"Python exited with code {envelope.exit_code}: {detail}"
     elif envelope.outcome == "process_failed":
         body = f"Python process exited with code {envelope.exit_code}"

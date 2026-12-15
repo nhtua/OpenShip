@@ -29,6 +29,7 @@ def _report(*, status="ready"):
             ConsumerResult("OS_RUNS", "run-v1", "ready"),
             ConsumerResult("OS_MAINTENANCE", "maintenance-v1", "ready"),
             ConsumerResult("OS_ADVISORIES", "exhaustion-v1", "ready"),
+            ConsumerResult("OS_EVENTS", "workspace-sync-v1", "ready"),
         ),
     )
 
@@ -241,6 +242,7 @@ def test_check_and_doctor_report_missing_consumer_as_not_ready(monkeypatch, caps
             ConsumerResult("OS_RUNS", "run-v1", "missing"),
             ConsumerResult("OS_MAINTENANCE", "maintenance-v1", "ready"),
             ConsumerResult("OS_ADVISORIES", "exhaustion-v1", "ready"),
+            ConsumerResult("OS_EVENTS", "workspace-sync-v1", "ready"),
         ),
     )
 

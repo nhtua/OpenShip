@@ -1024,3 +1024,449 @@ def test_custom_descriptor_tool_with_runtime_params_and_no_prior_read_dispatches
     finally:
         unregister_tool_definition("custom_descriptor_query")
         unregister_tool_definition("decoy_unselected_tool")
+
+
+def test_python_repair_does_not_overwrite_repaired_source_with_plan_runtime_params(
+    monkeypatch, tmp_path
+):
+    """Regression for bac4d7d4: plan-pinned runtime_params['source'] must not lock
+    or overwrite repaired python_execute source on subsequent repair attempts."""
+    import json
+    from types import SimpleNamespace
+
+    from src.openship.capabilities.catalog import list_capability_manifests
+    from src.openship.capabilities.contracts import CapabilityRef
+    from src.openship.execution.models import ToolOperation
+    from src.openship.providers.contracts import (
+        AdapterOptions,
+        PinnedProviderConfig,
+        ProviderCapabilities,
+        ProviderTurnResult,
+        RunLimits,
+        RunModelConfig,
+        ToolCall,
+    )
+    from src.openship.runs.models import Run
+    from src.openship.runs.nodes.execution import build_nodes as build_execution_nodes
+    from src.openship.runs.nodes.planning import build_nodes as build_planning_nodes
+    from src.openship.runs.sessions.runtime import SessionRuntime
+    from src.openship.runs.tasks.models import TaskStepAttempt
+    from src.openship.runs.tasks.v6_contracts import TaskPlanV2, TaskStepV2
+    from tests.conftest import TestSessionLocal
+    from tests.test_v6_native_plan import _lane
+
+    goal = "Inspect uploaded CSV schema."
+    lane = _lane(monkeypatch, tmp_path, with_upload=False, content=goal, max_model_turns=8)
+    python_manifest = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    python_ref = CapabilityRef(
+        id=python_manifest.id,
+        version=python_manifest.version,
+        manifest_digest=python_manifest.manifest_digest,
+    )
+    execution = lane["execution"].model_copy(
+        update={"allowed_capabilities": (python_ref,)}
+    )
+    with TestSessionLocal() as db:
+        run = db.get(Run, lane["run_id"])
+        assert run is not None
+        run.execution_configuration = execution.model_dump_json()
+        db.commit()
+
+    broken_source = "p = Path(inputs['data'])\n"
+    fixed_source = (
+        "import os, json\n"
+        "from pathlib import Path\n"
+        "p = Path(os.environ['OPENSHIP_INPUT_DIR']) / 'data'\n"
+        "(Path(os.environ['OPENSHIP_OUTPUT_DIR']) / 'inspection').write_text(json.dumps({'ok': True}))\n"
+    )
+    task_id = uuid.uuid5(lane["session_id"], f"task:{lane['message_id']}")
+    plan = TaskPlanV2(
+        task_id=task_id,
+        revision=1,
+        goal=goal,
+        summary="Inspect CSV with python_execute.",
+        steps=(
+            TaskStepV2(
+                id="inspect",
+                title="Inspect CSV",
+                capability=python_ref,
+                runtime_params={
+                    "source": broken_source,
+                    "output_media": {"inspection": "application/json"},
+                },
+                output_aliases=("inspection",),
+                completion_criteria=(),
+            ),
+        ),
+    )
+
+    entries = [
+        {
+            "id": str(uuid.uuid4()),
+            "sequence": 0,
+            "provenance": {
+                "kind": "message",
+                "record_id": str(lane["message_id"]),
+                "run_id": str(lane["run_id"]),
+            },
+            "message": {"role": "user", "content": goal},
+        }
+    ]
+    captured_requests = []
+    dispatched_args = []
+
+    def step_turn(request):
+        captured_requests.append(request)
+        return ProviderTurnResult(
+            text="",
+            tool_calls=(
+                ToolCall(
+                    provider_call_id="call_repair_0",
+                    name="python_execute",
+                    arguments={
+                        "source": fixed_source,
+                        "input_ids": {},
+                        "output_media": {},
+                    },
+                ),
+            ),
+            selected_profile_id="primary-fixture",
+            finish_reason="tool_calls",
+        )
+
+    def dispatch_call(*, logical_call_id, ref, arguments, inputs, task_step_context=None):
+        dispatched_args.append(dict(arguments))
+        op_id = uuid.uuid4()
+        with TestSessionLocal() as db:
+            db.add(
+                ToolOperation(
+                    id=op_id,
+                    run_id=lane["run_id"],
+                    project_id=lane["project_id"],
+                    conversation_id=lane["conversation_id"],
+                    principal_id=lane["user_id"],
+                    logical_call_id=logical_call_id,
+                    capability_id=ref.id,
+                    capability_version=ref.version,
+                    manifest_digest=ref.manifest_digest,
+                    arguments_json=json.dumps(arguments),
+                    arguments_digest="d" * 64,
+                    request_digest="e" * 64,
+                    configuration_revision="1",
+                    execution_bundle_digest="f" * 64,
+                    status="succeeded",
+                    result_json=json.dumps({"exit_code": 0, "outputs": {}}),
+                    result_digest="1" * 64,
+                )
+            )
+            db.commit()
+        return {
+            "operation_id": str(op_id),
+            "status": "succeeded",
+            "result": {"exit_code": 0, "outputs": {}},
+        }
+
+    model_config = RunModelConfig(
+        schema_version=1,
+        primary=PinnedProviderConfig(
+            id="primary-fixture",
+            label="Primary",
+            adapter="openai",
+            model="gpt-5-mini",
+            endpoint="https://example.invalid/v1",
+            api_version="chat-completions",
+            credential_ref="TEST",
+            capabilities=ProviderCapabilities(
+                streaming=True,
+                usage_reporting=True,
+                context_tokens=32_768,
+                max_output_tokens=4_096,
+                tool_calls=True,
+            ),
+            adapter_options=AdapterOptions(
+                adapter="openai", output_limit_parameter="max_tokens"
+            ),
+            profile_revision="r" * 64,
+        ),
+        fallbacks=(),
+        limits=RunLimits(),
+    )
+    clients = SimpleNamespace(step_turn=step_turn, dispatch=dispatch_call)
+
+    def runtime_factory():
+        return SessionRuntime(
+            owner=SimpleNamespace(stop=lambda: False),
+            claim=lane["claim"],
+            execution=execution,
+            model_config=model_config,
+            session_factory=TestSessionLocal,
+            clients=clients,
+            run_id=lane["run_id"],
+        )
+
+    plan_nodes = build_planning_nodes(runtime_factory=runtime_factory)
+    exec_nodes = build_execution_nodes(runtime_factory=runtime_factory)
+    pub_out = plan_nodes["publish_plan"](
+        {"plan": json.loads(plan.model_dump_json()), "task_id": str(task_id)}
+    )
+    with TestSessionLocal() as db:
+        prior_op = ToolOperation(
+            run_id=lane["run_id"],
+            project_id=lane["project_id"],
+            conversation_id=lane["conversation_id"],
+            principal_id=lane["user_id"],
+            logical_call_id="prior:0:call:0",
+            capability_id="python_execute",
+            capability_version=python_ref.version,
+            manifest_digest=python_ref.manifest_digest,
+            arguments_json=json.dumps({"source": broken_source, "output_media": {"inspection": "application/json"}}),
+            arguments_digest="a" * 64,
+            request_digest="b" * 64,
+            configuration_revision="1",
+            execution_bundle_digest="c" * 64,
+            status="failed",
+            error_code="python_exception",
+        )
+        db.add(prior_op)
+        db.flush()
+        db.add(
+            TaskStepAttempt(
+                task_id=task_id,
+                run_id=lane["run_id"],
+                plan_revision=1,
+                step_id="inspect",
+                ordinal=1,
+                graph_version=6,
+                status="failed",
+                operation_id=prior_op.id,
+            )
+        )
+        db.commit()
+
+    repair_cursor = {
+        **pub_out["task_cursor"],
+        "repair_step_id": "inspect",
+        "repair_diagnosis": "Use OPENSHIP_INPUT_DIR instead of undefined inputs.",
+    }
+    step_out = exec_nodes["task_step"](
+        {"entries": entries, "plan": pub_out["plan"], "task_cursor": repair_cursor}
+    )
+    step_prompt = captured_requests[0].messages[-1].content
+    prebound_lines = [
+        line for line in step_prompt.splitlines() if "Pre-bound runtime parameters" in line
+    ]
+    assert len(prebound_lines) == 1
+    assert '"source"' not in prebound_lines[0]
+    assert broken_source not in step_prompt
+    assert '"output_media":{"inspection":"application/json"}' in step_prompt
+
+    step_args = json.loads(step_out["task_cursor"]["arguments_json"])
+    assert step_args["source"] == fixed_source
+    assert step_args["output_media"] == {"inspection": "application/json"}
+
+    exec_nodes["dispatch"](
+        {
+            "entries": entries + step_out["entries"],
+            "plan": pub_out["plan"],
+            "task_cursor": step_out["task_cursor"],
+        }
+    )
+    assert len(dispatched_args) == 1
+    assert dispatched_args[0]["source"] == fixed_source
+    assert dispatched_args[0]["output_media"] == {"inspection": "application/json"}
+
+
+def test_task_step_retries_invalid_tool_arguments_and_fails_fast_on_runtime_params(
+    monkeypatch, tmp_path
+):
+    """Invalid model tool arguments trigger bounded correction retries; invalid
+    pinned runtime_params fail immediately without wasting model turns."""
+    import json
+    from types import SimpleNamespace
+
+    from src.openship.capabilities.catalog import list_capability_manifests
+    from src.openship.capabilities.contracts import CapabilityRef
+    from src.openship.providers.contracts import (
+        AdapterOptions,
+        PinnedProviderConfig,
+        ProviderCapabilities,
+        ProviderTurnResult,
+        RunLimits,
+        RunModelConfig,
+        ToolCall,
+    )
+    from src.openship.providers.errors import ProviderError
+    from src.openship.runs.models import Run
+    from src.openship.runs.nodes.execution import build_nodes as build_execution_nodes
+    from src.openship.runs.nodes.planning import build_nodes as build_planning_nodes
+    from src.openship.runs.sessions.runtime import SessionRuntime
+    from src.openship.runs.tasks.models import TaskRecord
+    from src.openship.runs.tasks.v6_contracts import TaskPlanV2, TaskStepV2
+    from tests.conftest import TestSessionLocal
+    from tests.test_v6_native_plan import _lane
+
+    python_manifest = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    python_ref = CapabilityRef(
+        id=python_manifest.id,
+        version=python_manifest.version,
+        manifest_digest=python_manifest.manifest_digest,
+    )
+    model_config = RunModelConfig(
+        schema_version=1,
+        primary=PinnedProviderConfig(
+            id="primary-fixture",
+            label="Primary",
+            adapter="openai",
+            model="gpt-5-mini",
+            endpoint="https://example.invalid/v1",
+            api_version="chat-completions",
+            credential_ref="TEST",
+            capabilities=ProviderCapabilities(
+                streaming=True,
+                usage_reporting=True,
+                context_tokens=32_768,
+                max_output_tokens=4_096,
+                tool_calls=True,
+            ),
+            adapter_options=AdapterOptions(
+                adapter="openai", output_limit_parameter="max_tokens"
+            ),
+            profile_revision="r" * 64,
+        ),
+        fallbacks=(),
+        limits=RunLimits(),
+    )
+
+    def _setup(goal: str, runtime_params: dict, scripted_args: list[dict]):
+        lane = _lane(monkeypatch, tmp_path, with_upload=False, content=goal, max_model_turns=8)
+        execution = lane["execution"].model_copy(
+            update={"allowed_capabilities": (python_ref,)}
+        )
+        with TestSessionLocal() as db:
+            run = db.get(Run, lane["run_id"])
+            assert run is not None
+            run.execution_configuration = execution.model_dump_json()
+            db.commit()
+        task_id = uuid.uuid5(lane["session_id"], f"task:{lane['message_id']}")
+        plan = TaskPlanV2(
+            task_id=task_id,
+            revision=1,
+            goal=goal,
+            summary="Test tool schema correction",
+            steps=(
+                TaskStepV2(
+                    id="chart",
+                    title="Render chart",
+                    capability=python_ref,
+                    runtime_params=runtime_params,
+                    output_aliases=(),
+                    completion_criteria=(),
+                ),
+            ),
+        )
+        captured_requests = []
+
+        def step_turn(request):
+            idx = len(captured_requests)
+            captured_requests.append(request)
+            args = scripted_args[min(idx, len(scripted_args) - 1)]
+            return ProviderTurnResult(
+                text="",
+                tool_calls=(
+                    ToolCall(
+                        provider_call_id=f"call_corr_{idx}",
+                        name="python_execute",
+                        arguments=args,
+                    ),
+                ),
+                selected_profile_id="primary-fixture",
+                finish_reason="tool_calls",
+            )
+
+        clients = SimpleNamespace(step_turn=step_turn)
+
+        def runtime_factory():
+            return SessionRuntime(
+                owner=SimpleNamespace(stop=lambda: False),
+                claim=lane["claim"],
+                execution=execution,
+                model_config=model_config,
+                session_factory=TestSessionLocal,
+                clients=clients,
+                run_id=lane["run_id"],
+            )
+
+        entries = [
+            {
+                "id": str(uuid.uuid4()),
+                "sequence": 0,
+                "provenance": {
+                    "kind": "message",
+                    "record_id": str(lane["message_id"]),
+                    "run_id": str(lane["run_id"]),
+                },
+                "message": {"role": "user", "content": goal},
+            }
+        ]
+        pub = build_planning_nodes(runtime_factory=runtime_factory)["publish_plan"](
+            {"plan": json.loads(plan.model_dump_json()), "task_id": str(task_id)}
+        )
+        exec_nodes = build_execution_nodes(
+            runtime_factory=runtime_factory, corrections=2
+        )
+        return task_id, entries, pub, exec_nodes, captured_requests
+
+    # 1) Model emits bad output_media first, then corrects on retry.
+    t1, e1, p1, ex1, reqs1 = _setup(
+        "Create chart",
+        {},
+        [
+            {"source": "print(1)", "output_media": {"chart_py": "text/x-python"}},
+            {"source": "print(1)", "output_media": {"chart_png": "image/png"}},
+        ],
+    )
+    out1 = ex1["task_step"]({"entries": e1, "plan": p1["plan"], "task_cursor": p1["task_cursor"]})
+    assert len(reqs1) == 2
+    assert "output_media" in reqs1[1].messages[-1].content
+    assert "image/png" in reqs1[1].messages[-1].content
+    assert json.loads(out1["task_cursor"]["arguments_json"])["output_media"] == {
+        "chart_png": "image/png"
+    }
+    with TestSessionLocal() as db:
+        bindings = json.loads(db.get(TaskRecord, t1).call_bindings_json or "[]")
+        assert len(bindings) == 1
+
+    # 2) Exhausted corrections raise invalid_request with detail and record no binding.
+    t2, e2, p2, ex2, reqs2 = _setup(
+        "Create chart exhaust",
+        {},
+        [{"source": "print(1)", "output_media": {"chart_py": "text/x-python"}}],
+    )
+    with pytest.raises(ProviderError) as err2:
+        ex2["task_step"]({"entries": e2, "plan": p2["plan"], "task_cursor": p2["task_cursor"]})
+    assert err2.value.code == "invalid_request"
+    assert "output_media" in err2.value.safe_message
+    assert len(reqs2) == 3
+    with TestSessionLocal() as db:
+        bindings = json.loads(db.get(TaskRecord, t2).call_bindings_json or "[]")
+        assert bindings == []
+
+    # 3) Plan-pinned invalid runtime_params fail immediately without correction turns.
+    t3, e3, p3, ex3, reqs3 = _setup(
+        "Pinned bad runtime_params",
+        {"source_id": "not-a-uuid"},
+        [{"input_ids": {}, "output_media": {}}],
+    )
+    with pytest.raises(ProviderError) as err3:
+        ex3["task_step"]({"entries": e3, "plan": p3["plan"], "task_cursor": p3["task_cursor"]})
+    assert err3.value.code == "invalid_request"
+    assert "source_id" in err3.value.safe_message
+    assert len(reqs3) == 1
+    with TestSessionLocal() as db:
+        bindings = json.loads(db.get(TaskRecord, t3).call_bindings_json or "[]")
+        assert bindings == []
+

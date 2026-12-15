@@ -758,7 +758,7 @@ def test_auto_announces_plan_then_downloads_executes_and_verifies(monkeypatch):
     assert durable["decisions"] == []
 
 
-def test_follow_up_reads_prior_weather_artifact_and_answers(monkeypatch):
+def test_follow_up_reads_prior_weather_artifact_and_answers(monkeypatch, tmp_path):
     """A new worker turn must use saved bytes, not merely see a filename.
 
     The first graph uses its existing simulated download/sandbox gateway, which
@@ -770,6 +770,7 @@ def test_follow_up_reads_prior_weather_artifact_and_answers(monkeypatch):
     from src.openship.chat.models import Message
     from src.openship.runs.service import submit_turn
     from src.openship.runs.worker import Worker
+    from src.openship.workspace.store import ConversationWorkspaceStore
     from tests.test_task_admission import (
         _agentic_profiles,
         _no_managed_search_connectors,
@@ -784,7 +785,7 @@ def test_follow_up_reads_prior_weather_artifact_and_answers(monkeypatch):
     assert outcome["assistant_response"] == "Task completed; all plan steps were verified."
     with TestSessionLocal() as db:
         weather = db.query(Artifact).filter_by(originating_run_id=lane.run_id, display_name="averages.json").one()
-        artifact_id = weather.id
+        assert weather.status == "ready"
         run = db.get(Run, lane.run_id)
         run.status = "completed"
         db.add_all([
@@ -793,18 +794,25 @@ def test_follow_up_reads_prior_weather_artifact_and_answers(monkeypatch):
         ])
         db.commit()
 
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir()
+    monkeypatch.setattr(settings, "workspace_root", workspace_root)
+    ConversationWorkspaceStore(workspace_root).write_file(
+        lane.conversation_id, "averages.json", '{"averages": {"mean": 1.75}}'
+    )
+
     _agentic_profiles(monkeypatch)
     _no_managed_search_connectors(monkeypatch)
-    monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_list_files,workspace_read_file")
+    monkeypatch.setattr(settings, "tool_enabled_ids", "workspace_read")
     plan = _plan_payload()
     plan["plan"]["steps"] = [{
         "id": "read", "intent": "Read the saved averages", "depends_on": [],
-        "capability": "workspace_read_file", "profile_id": None,
+        "capability": "workspace_read", "profile_id": None,
         "expected_outputs": [], "completion_checks": ["the saved averages were read"],
     }]
     transport = serve_requests(monkeypatch, [
         _answer(_assessment_payload()), _answer(plan),
-        _call("read-weather", "workspace_read_file", {"artifact_id": str(artifact_id), "offset": 0, "max_bytes": 1000}),
+        _call("read-weather", "workspace_read", {"operation": "read_file", "path": "averages.json", "start_line": 1, "max_lines": 200, "max_bytes": 1000}),
         _prose("The average temperature is 1.75."),
     ])
     with TestSessionLocal() as db:
@@ -823,7 +831,7 @@ def test_follow_up_reads_prior_weather_artifact_and_answers(monkeypatch):
     assert claim is not None and claim.run_id == followup_id
     Worker(worker_id="weather-followup", session_factory=TestSessionLocal, checkpointer=None).process_job(claim)
     with TestSessionLocal() as db:
-        read = db.query(ToolOperation).filter_by(run_id=followup_id, capability_id="workspace_read_file").one_or_none()
+        read = db.query(ToolOperation).filter_by(run_id=followup_id, capability_id="workspace_read").one_or_none()
         assert read is not None, (
             db.get(Run, followup_id).status,
             [(m.role, m.content) for m in db.query(Message).filter_by(run_id=followup_id).all()],

@@ -928,3 +928,93 @@ async def test_v6_interrupted_capture_blocks_dispatch(monkeypatch, tmp_path):
         ), "interrupted staging is reconciled away"
     finally:
         lane.db.close()
+
+
+@pytest.mark.asyncio
+async def test_v6_identical_source_retry_and_invalid_lineage_never_report_provider_unavailable(
+    monkeypatch, tmp_path
+):
+    from src.openship.execution.gateway import _PRE_DISPATCH_MESSAGES, ToolGateway
+    from src.openship.execution.publication import _ERROR_MESSAGES
+    from src.openship.providers.control import InvocationControl
+
+    lane, provider, task, python_ref, input_ref = _v6_python_lane(monkeypatch, tmp_path)
+    try:
+        initial = b"print('analysis v1')\n"
+        _seed_analysis_v1(lane, task, initial)
+        gateway = ToolGateway(lane.session_factory)
+        repeated = await gateway.execute_tool(
+            claim=lane.claim,
+            context=lane.context(),
+            logical_call_id="model:1:call:2",
+            ref=python_ref,
+            arguments=_v6_route_arguments(input_ref, initial),
+            inputs=(),
+            task_step_context=_v6_task_step_context(task),
+            control=InvocationControl(),
+        )
+        assert repeated.status == "failed"
+        assert repeated.error is not None
+        assert repeated.error.code == "python_source_identical_retry"
+        assert (
+            repeated.error.message
+            == _PRE_DISPATCH_MESSAGES["python_source_identical_retry"]
+            == _ERROR_MESSAGES["python_source_identical_retry"]
+        )
+        assert "unavailable" not in repeated.error.message.lower()
+        assert provider.commands == []
+    finally:
+        lane.db.close()
+
+    mismatch_dir = tmp_path / "mismatch"
+    mismatch_dir.mkdir()
+    mismatch_lane, mismatch_provider, mismatch_task, mismatch_ref, mismatch_input = (
+        _v6_python_lane(monkeypatch, mismatch_dir)
+    )
+    try:
+        from src.openship.sandboxes.source_versions import SourceSeries, SourceVersion
+
+        stale_series_id = uuid4()
+        mismatch_lane.db.add(
+            SourceSeries(
+                series_id=stale_series_id,
+                task_id=mismatch_task.id,
+                step_id="analysis",
+            )
+        )
+        mismatch_lane.db.add(
+            SourceVersion(
+                series_id=stale_series_id,
+                task_id=mismatch_task.id,
+                step_id="analysis",
+                version=1,
+                source_sha256=hashlib.sha256(b"prior").hexdigest(),
+                capture_state="capturing",
+                parent_source_id=None,
+                originating_operation_id=uuid4(),
+                reason_digest=hashlib.sha256(b"initial").hexdigest(),
+            )
+        )
+        mismatch_lane.db.commit()
+        mismatched = await ToolGateway(mismatch_lane.session_factory).execute_tool(
+            claim=mismatch_lane.claim,
+            context=mismatch_lane.context(),
+            logical_call_id="model:1:call:1",
+            ref=mismatch_ref,
+            arguments=_v6_route_arguments(mismatch_input, b"print('new source')\n"),
+            inputs=(),
+            task_step_context=_v6_task_step_context(mismatch_task),
+            control=InvocationControl(),
+        )
+        assert mismatched.status == "failed"
+        assert mismatched.error is not None
+        assert mismatched.error.code == "python_source_lineage_invalid"
+        assert (
+            mismatched.error.message
+            == _PRE_DISPATCH_MESSAGES["python_source_lineage_invalid"]
+            == _ERROR_MESSAGES["python_source_lineage_invalid"]
+        )
+        assert "unavailable" not in mismatched.error.message.lower()
+        assert mismatch_provider.commands == []
+    finally:
+        mismatch_lane.db.close()

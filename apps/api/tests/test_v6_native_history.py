@@ -137,17 +137,19 @@ def test_read_session_delta_preserves_paired_tool_exchange_and_strips_continuati
             conversation_id=conversation_id,
             principal_id=uuid.uuid4(),
             logical_call_id="model:2:call:0",
-            capability_id="workspace_list_files",
+            capability_id="workspace_read",
             capability_version="1",
             manifest_digest="a" * 64,
-            arguments_json="{}",
+            arguments_json='{"path":"."}',
             arguments_digest="a" * 64,
             request_digest="a" * 64,
             configuration_revision="1",
             execution_bundle_digest="a" * 64,
             status="succeeded",
-            result_json='{"items":[]}',
-            result_digest=hashlib.sha256(b'{"items":[]}').hexdigest(),
+            result_json='{"path":".","entries":[],"truncated":false,"next_cursor":null}',
+            result_digest=hashlib.sha256(
+                b'{"path":".","entries":[],"truncated":false,"next_cursor":null}'
+            ).hexdigest(),
         )
         # Use conversation's real user_id for principal_id
         from src.openship.chat.models import Conversation
@@ -163,8 +165,8 @@ def test_read_session_delta_preserves_paired_tool_exchange_and_strips_continuati
             tool_calls=(
                 ToolCall(
                     provider_call_id=call_id,
-                    name="workspace_list_files",
-                    arguments={"limit": 10},
+                    name="workspace_read",
+                    arguments={"path": ".", "limit": 10},
                 ),
             ),
             continuation=ResponsesContinuation(
@@ -178,15 +180,15 @@ def test_read_session_delta_preserves_paired_tool_exchange_and_strips_continuati
                         "id": "fc_1",
                         "type": "function_call",
                         "call_id": call_id,
-                        "name": "workspace_list_files",
-                        "arguments": '{"limit":10}',
+                        "name": "workspace_read",
+                        "arguments": '{"path":".","limit":10}',
                     },
                 ),
             ),
         )
         tool_msg = ChatMessage(
             role="tool",
-            name="workspace_list_files",
+            name="workspace_read",
             tool_call_id=call_id,
             content=json.dumps({"operation_id": str(op.id), "status": "succeeded"}),
         )
@@ -196,8 +198,8 @@ def test_read_session_delta_preserves_paired_tool_exchange_and_strips_continuati
             tool_calls=(
                 ToolCall(
                     provider_call_id=f"run:{run.id}:model:3:call:0",
-                    name="workspace_list_files",
-                    arguments={"limit": 5},
+                    name="workspace_read",
+                    arguments={"path": ".", "limit": 5},
                 ),
             ),
         )
@@ -285,6 +287,7 @@ def test_task_step_and_dispatch_persist_paired_tool_exchange_entries(
     )
     conversation_id = journey.create_conversation(title="Tool exchange")
     journey.enable_workspace()
+    journey.seed_workspace_file("wages.csv", "city,wage\nAlder,10\n")
     journey.upload_csv("wages.csv", "city,wage\nAlder,10\n")
     journey.set_agent_mode("auto")
     assert journey.submit("List the saved files in this conversation")["status_code"] == 202

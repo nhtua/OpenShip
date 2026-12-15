@@ -49,6 +49,7 @@ def role_permissions(role: str) -> dict | None:
                     "$JS.API.CONSUMER.INFO.>",
                     "$JS.API.CONSUMER.MSG.NEXT.OS_RUNS.run-v1",
                     "$JS.API.CONSUMER.MSG.NEXT.OS_MAINTENANCE.maintenance-v1",
+                    "$JS.API.CONSUMER.MSG.NEXT.OS_EVENTS.workspace-sync-v1",
                     "$JS.API.CONSUMER.MSG.NEXT.OS_ADVISORIES.exhaustion-v1",
                     "$JS.API.STREAM.MSG.GET.OS_RUNS",
                     "$JS.API.STREAM.MSG.DELETE.OS_RUNS",
@@ -79,6 +80,7 @@ def role_permissions(role: str) -> dict | None:
                     "$JS.API.STREAM.INFO.OS_ADVISORIES",
                     "$JS.API.CONSUMER.INFO.OS_RUNS.run-v1",
                     "$JS.API.CONSUMER.INFO.OS_MAINTENANCE.maintenance-v1",
+                    "$JS.API.CONSUMER.INFO.OS_EVENTS.workspace-sync-v1",
                     "$JS.API.CONSUMER.INFO.OS_ADVISORIES.exhaustion-v1",
                 ]
             },

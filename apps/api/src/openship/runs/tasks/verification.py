@@ -30,10 +30,10 @@ import json
 from uuid import UUID
 
 from ...artifacts.contracts import ArtifactRef
-from ...artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
+from ...artifacts.filesystem import ArtifactStorageError
+from ...artifacts.maintenance import configured_store
 from ...artifacts.models import Artifact
 from ...capabilities.contracts import canonical_digest
-from ...config import settings
 from ...execution.models import ToolOperation
 from .contracts import TaskAssessment, VerificationCheck, VerificationReport
 from .models import TaskStepAttempt
@@ -179,8 +179,8 @@ def _stored_bytes(artifact: Artifact) -> bytes | None:
     descriptor, and the digest here is recomputed from what is actually read,
     so bytes swapped in after publication fail instead of verifying.
     """
-    store = LocalArtifactStore(settings.artifact_root, settings.artifact_storage_id)
     try:
+        store = configured_store()
         with store.open_verified(artifact) as handle:
             data = handle.read()
     except ArtifactStorageError:

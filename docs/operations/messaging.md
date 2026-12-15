@@ -49,7 +49,7 @@ Use `-e ENV` as shorthand for `--environment ENV`; for example,
 | --- | --- |
 | `--environment ENV doctor` | ENV is `local`, `dev` or `prod`. The wrapper requires `uv` for local operations, Docker Compose 2.24+ for Docker stacks, or Podman with a configured Compose provider; the CLI checks PostgreSQL, JetStream resources, auth and advisory capacity without printing secrets. |
 | `... init-messaging [--tls-cert FILE --tls-key FILE --tls-ca FILE]` | Creates role credentials and NATS server configs. Dev `start` creates them automatically when the required credential files are all absent; a partial setup is refused to avoid credential rotation. Local/prod use this command explicitly. TLS options are required for production and rejected for local/dev. Files are mode 0600 under a mode 0700 directory; the command never overwrites credentials or generates Connector, artifact or database installation identities. |
-| `... init-artifacts` | Explicitly initializes or verifies the configured artifact root. Dev `start` does this automatically before app services; local/prod use the explicit command. Dev/prod use a one-shot `worker` container with the selected engine. The marker is created only in an empty root; an existing marker must match `ARTIFACT_STORAGE_ID`. |
+| `... init-artifacts` | Explicitly initializes or verifies the configured storage root, creating the unified `workspaces/` and `artifacts/` directories and the `.storage-id` marker. Dev `start` does this automatically before app services; local/prod use the explicit command. Dev/prod use a one-shot `worker` container with the selected engine. The marker is created only in an empty root; an existing marker must match `ARTIFACT_STORAGE_ID`. |
 | `... up-dependencies [--only SERVICE[,SERVICE...]]` | Local mode only. With no selector, starts PostgreSQL, NATS and NATS NUI under the stable `openship` project and records which services this wrapper started. Accepts comma-separated `postgres`, `nats` and `nats-nui`; `--only nats,nats-nui` starts NATS and NUI, and selecting `nats-nui` alone also starts its NATS dependency. NUI imports a protected local connection profile at startup; click Connect once in the UI. The command never deletes volumes. |
 | `... bootstrap --check` / `--apply` | Run a one-shot privileged messaging bootstrap, then remove that process. Check is read-only; apply creates missing compatible resources, refuses destructive drift. |
 | `... startup preview` / `startup apply --cutover-id UUID --dev-confirmed --writers-stopped` | Read-only startup-state classification and a gated dev cutover apply. The stable ID binds apply to the preview; the extra flag identifies disposable dev automation. Production operators use a separately created ID with `cutover preview` and `cutover apply`. |
@@ -92,25 +92,28 @@ interpret a command error as a partial or successful operation.
 | Processes | Native API, worker, relay and Vite; native or Compose DB/NATS. | Root and dev Compose files through the selected engine; Vite, Uvicorn, worker and relay all reload source changes. | Standalone `docker-compose.prod.yml` through the selected engine; never combined with the dev file. |
 | Environment | Existing `apps/api/.env`; optional root `.env` selects a Compose engine for managed dependencies. | Root `.env` supplies settings and selects `CONTAINER_ENGINE` (`docker` by default). | Explicit protected `.env.prod`; may select `CONTAINER_ENGINE`; require supplied production values. |
 | Broker URL | Loopback, default port 4222. | Service DNS `nats:4222`. | Private service DNS with TLS validation; no published broker port. |
-| Broker state | Explicit stable host directory, or existing Compose project `natsdata`. | Separate `openship-dev_natsdata` volume. | Explicit stable production `natsdata`; existing production DB/artifact volumes are mapped deliberately. |
+| Broker state | Explicit stable host directory, or existing Compose project `natsdata`. | Separate `openship-dev_natsdata` volume. | Explicit stable production `natsdata`; the existing production DB volume is mapped deliberately. |
 | Access | API/Vite/DB/broker and optional NATS NUI bind loopback; dev credentials still required. | API/web publish on `DEV_BIND_ADDRESS` (default `0.0.0.0`); NUI binds loopback on port 31312; PostgreSQL and NATS stay private on Compose DNS. | Web ingress only, bound to host loopback for a host reverse proxy; DB, API, broker and monitoring private by default. |
-| Artifacts/Connectors | Existing local paths and keyrings shared by API/worker. | Separate `openship-dev_artifactdata` volume and read-only `./secrets` mounts. | Same identities, protected volume and role-specific secret mounts; preserve all existing keys. |
+| Artifacts/Connectors | Existing local paths and keyrings shared by API/worker. | Shared `WORKSPACE_HOST_ROOT` storage host directory bind-mounted `:rw` into api and worker, plus read-only `./secrets` mounts. | Same identities, protected storage host directory and role-specific secret mounts; preserve all existing keys. |
 | Build/reload | Existing `uv`/`pnpm` commands. | Source-mounted dev targets with container dependencies; watchers poll host mounts. `--reload` is an optional compatibility alias. | Immutable API/web/PostgreSQL/NATS image digests; no source mounts, build-on-start or reload. |
 | Lifecycle | Start NATS/DB, apply migrations/bootstrap, then supervise API, worker, relay and web as separate processes. | PostgreSQL health + migration + authenticated JetStream bootstrap before API/worker/relay; API readiness checks worker health. | PostgreSQL health + one-shot migration and bootstrap, restart policies, bounded logs/resources and graceful stops. |
 
 The local dependency project is `openship`; the dev stack uses the separate
 `openship-dev` project so both environments do not try to manage containers
 with the same names. Production explicitly maps the legacy `openship_pgdata`
-and `openship_artifactdata` volume names and adds `openship_natsdata`. The dev
-project therefore has separate `openship-dev_*` volumes. Existing volumes
-under the previous shared `openship` project remain intact and are not migrated
-or deleted. The first start of the separated dev project uses a new database,
-artifact and NATS volume; copy or restore data explicitly if the previous
-shared-project data is needed. Verify actual volume names before an upgrade. A
-newly named volume is an empty installation, not a migration. Preserve
-`ARTIFACT_STORAGE_ID`, marker, `CONNECTOR_INSTALLATION_ID`, keyrings and
-defaults. Runtime NATS subjects use the database installation identity; do not
-generate another namespace at every start.
+volume name and adds `openship_natsdata`; the former `artifactdata` volume is
+gone, replaced by the `WORKSPACE_HOST_ROOT` storage host directory bind-mounted
+into api and worker. The dev project therefore has separate `openship-dev_*`
+volumes. Existing volumes under the previous shared `openship` project remain
+intact and are not migrated or deleted. The first start of the separated dev
+project uses a new database and NATS volume; copy or restore data explicitly if
+the previous shared-project data is needed. Verify actual volume names before
+an upgrade. A newly named volume is an empty installation, not a migration;
+artifact bytes left in an old `artifactdata` volume are not migrated
+automatically into the unified storage root. Preserve `ARTIFACT_STORAGE_ID`,
+marker, `CONNECTOR_INSTALLATION_ID`, keyrings and defaults. Runtime NATS
+subjects use the database installation identity; do not generate another
+namespace at every start.
 
 New non-secret settings and concurrency/backlog defaults are specified in the
 design. `NATS_AUTH_FILE` selects each process's role-specific auth file; it
@@ -179,15 +182,18 @@ The Python messaging CLI implements `bootstrap --check`, `bootstrap --apply`,
 bounded exhaustion `reconcile --preview` / `--apply` flow.
 Bootstrap checks are read-only. Bootstrap apply creates missing resources and
 reports existing drift without rewriting streams or consumers. Readiness includes
-`run-v1` on `OS_RUNS`, `maintenance-v1` on `OS_MAINTENANCE`, and `exhaustion-v1`
-on `OS_ADVISORIES`. The execution durables are filtered to this installation's
-exact command subjects. `exhaustion-v1` is filtered to
+`run-v1` on `OS_RUNS`, `maintenance-v1` on `OS_MAINTENANCE`, `exhaustion-v1`
+on `OS_ADVISORIES`, and `workspace-sync-v1` on `OS_EVENTS`. The execution
+durables are filtered to this installation's exact command subjects.
+`exhaustion-v1` is filtered to
 `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.OS_RUNS.run-v1`; it captures
 MaxDeliver notices so a worker restart does not lose exhaustion observations.
-All three use explicit ACK, instant replay, persistent state and one replica.
-The run and maintenance consumers use MaxDeliver 10; the advisory observer
-uses unlimited redelivery. All use a 30-second AckWait with no BackOff or
-inactivity deletion.
+`workspace-sync-v1` is filtered to this installation's event subjects and
+copies uploaded artifacts into conversation workspaces. All four use explicit
+ACK, instant replay, persistent state and one replica. The run, maintenance
+and workspace-sync consumers use MaxDeliver 10; the advisory observer uses
+unlimited redelivery. All use a 30-second AckWait with no BackOff or inactivity
+deletion.
 
 `OS_ADVISORIES` is a 64 MiB, no-age-expiry work-queue stream with `DiscardNew`.
 Its durable consumer must be bound before the worker binds `run-v1`; worker
@@ -369,7 +375,8 @@ and leaves volumes in place. The `apps/api/.env` file supplies
 `DATABASE_URL`, model settings and the stable `ARTIFACT_STORAGE_ID`.
 `init-artifacts` runs the maintenance initializer from `apps/api`; it
 initializes an empty root or verifies the existing storage marker without
-replacing it. `NATS_AUTH_FILE` is selected per process below; `NATS_SERVERS`
+replacing it, and creates the unified root's `workspaces/` and `artifacts/`
+directories. `NATS_AUTH_FILE` is selected per process below; `NATS_SERVERS`
 defaults to loopback.
 
 For source development, keep the current native hot-reload workflow. Run each
@@ -422,8 +429,8 @@ From the repository root, prepare `.env` and run the wrapper. Set
 `CONTAINER_ENGINE=podman` in `.env` to use Podman; the default is Docker. You
 can override the file setting for one command with
 `CONTAINER_ENGINE=podman scripts/openship-stack ...`. Dev `start` creates
-missing protected NATS credentials and initializes or verifies the artifact
-volume before starting application services. Set a stable
+missing protected NATS credentials and initializes or verifies the storage
+root before starting application services. Set a stable
 `ARTIFACT_STORAGE_ID` in `.env`; startup never generates or changes it.
 
 ```bash
@@ -436,12 +443,12 @@ scripts/openship-stack --environment dev doctor
 
 The root file adds persistent PostgreSQL, NATS, NATS NUI, messaging bootstrap
 and relay services. `start` first creates missing protected dev NATS
-credentials and initializes or verifies the mounted artifact volume. It then
+credentials and initializes or verifies the mounted storage root. It then
 generates the protected dev NUI context, brings up PostgreSQL/NATS, runs
 migration and bootstrap as one-shot commands, then checks the persisted
 messaging state. It reuses complete existing NATS credentials and refuses to
 repair a partial credential set automatically. The artifact marker must match
-the configured `ARTIFACT_STORAGE_ID`; a non-empty volume without its marker or
+the configured `ARTIFACT_STORAGE_ID`; a non-empty root without its marker or
 with another ID stops startup without replacing data. On an inactive
 installation, the first plain
 `start` prints a read-only cutover preview and stable ID, then exits without
@@ -474,12 +481,12 @@ client with Vite on port 5173. The API and Vite watchers poll their mounted
 source; worker and relay use watchdog polling because Docker/Podman may not
 forward host file notifications. Polling can use more CPU on large source
 trees. Dependency/lockfile changes need a rebuild. API and worker preserve the
-existing model configuration, artifact volume and Connector secret mounts.
+existing model configuration, storage root and Connector secret mounts.
 Messaging credentials are mounted one role at a time from `.openship`, not
 through Connector `./secrets`. Automatic artifact initialization refuses a
 non-empty root without its marker or a marker whose value differs from
-`ARTIFACT_STORAGE_ID`. For an existing store, keep its current ID and volume.
-The explicit `init-artifacts` command remains available for operator use.
+`ARTIFACT_STORAGE_ID`. For an existing store, keep its current ID and storage
+root. The explicit `init-artifacts` command remains available for operator use.
 
 When upgrading an existing dev stack to this default reload setup, recreate
 its containers once with the wrapper. This preserves named volumes; later
@@ -516,9 +523,11 @@ JetStream data.
 
 Copy `.env.prod.example` to mode `0600` `.env.prod`, replace every example,
 and publish immutable API/web/PostgreSQL images. The NATS server reference is
-pinned in `deploy/versions.env`. Preserve the current Compose project and volume
-mapping (`openship_pgdata`, `openship_artifactdata`) and provide existing
-artifact and Connector identities/keys. Use a production NATS certificate
+pinned in `deploy/versions.env`. Preserve the current Compose project and the
+`openship_pgdata` volume mapping, and provide existing artifact and Connector
+identities/keys. The former `openship_artifactdata` volume is gone: storage is
+the `WORKSPACE_HOST_ROOT` host directory, and old artifact bytes are not
+migrated automatically. Use a production NATS certificate
 whose SAN covers the Compose service DNS name `nats`, and provide the issuing
 CA. The wrapper validates secrets/image digests without printing their values.
 Set `CONTAINER_ENGINE=podman` in the protected `.env.prod` to use Podman; Docker
@@ -533,7 +542,7 @@ chmod 600 .env.prod
 scripts/openship-stack --environment prod init-messaging \
   --tls-cert /path/to/server.crt --tls-key /path/to/server.key \
   --tls-ca /path/to/ca.crt
-# Only for a deliberately new, empty artifact volume after confirming its mapping:
+# Only for a deliberately new, empty storage root after confirming its mapping:
 scripts/openship-stack --environment prod init-artifacts
 scripts/openship-stack --environment prod start
 scripts/openship-stack --environment prod doctor
@@ -553,9 +562,9 @@ binds web only to host loopback for a host HTTPS reverse proxy; it publishes no
 API, database, NATS, or monitoring port.
 
 Run `init-artifacts` only when provisioning a new, confirmed-empty production
-artifact volume. For an existing installation, preserve the mapped volume and
-its current `ARTIFACT_STORAGE_ID`; a missing marker is a storage recovery issue,
-not a reason to initialize a replacement store.
+storage root. For an existing installation, preserve the mapped host directory
+and its current `ARTIFACT_STORAGE_ID`; a missing marker is a storage recovery
+issue, not a reason to initialize a replacement store.
 
 Set production restart policies, CPU/memory limits and bounded logs for each
 long-running service. Worker shutdown stops new pulls, drains active runs

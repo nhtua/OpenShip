@@ -8,13 +8,11 @@ check, not mathematically at the commit instant.
 from __future__ import annotations
 
 import hashlib
-import json
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 
 from fastapi import HTTPException
-from pydantic import ValidationError
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
@@ -22,12 +20,11 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool, QueuePool
 
 from ...artifacts.contracts import ArtifactRef
-from ...artifacts.filesystem import ArtifactStorageError, LocalArtifactStore
+from ...artifacts.filesystem import ArtifactStorageError
+from ...artifacts.maintenance import configured_store
 from ...artifacts.models import Artifact
-from ...capabilities.definitions import get_tool_definition_by_id
 from ...config import settings
 from ...execution.admission import require_live_claim
-from ...execution.models import ToolOperation
 from ...runs.models import Run
 from ...runs.queue import Claim
 from ...runs.sessions.models import ConversationSession
@@ -37,7 +34,6 @@ from .models import (
     TaskPlanRecord,
     TaskRecord,
     TaskRunBinding,
-    TaskStepAttempt,
 )
 from .v6_contracts import read_canonical_plan
 
@@ -192,8 +188,8 @@ def _independent_session(db: Session):
 
 def _verify_artifact_bytes(row: Artifact, reference: ArtifactRef) -> None:
     """Verify stored bytes outside a database lock/transactional row lock."""
-    store = LocalArtifactStore(settings.artifact_root, settings.artifact_storage_id)
     try:
+        store = configured_store()
         with store.open_verified(row) as stream:
             digest = hashlib.sha256()
             size = 0
@@ -743,181 +739,51 @@ def _bind_task_input(
     return binding
 
 
-def bind_workspace_read_input(
-    db: Session,
-    *,
-    claim: Claim,
-    task_id: uuid.UUID,
-    plan_revision: int,
-    step_id: str,
-    operation_id: uuid.UUID,
-) -> TaskInputBinding:
-    """Bind only an operation selected by the shared step-level authority.
-
-    This is the single-operation view of the step-level contract; production
-    steps use ``bind_workspace_reads_for_step``. Selection must yield exactly
-    one committed, succeeded, attempt-linked origin before binding starts; every
-    path to the binder carries that selected reference as ``expected_reference``.
-    Missing origins refuse as ``task_input_workspace_read_required``, multiple
-    origins as ``task_input_workspace_read_ambiguous``, and genuinely
-    non-succeeded operations as ``task_input_workspace_read_incomplete``.
-    Caller-held operations that have not been committed refuse as
-    ``task_input_workspace_read_uncommitted``.
-    Lease and ownership are checked with database time before the controlled
-    commit.
-    """
-    engine = db.get_bind()
-    with _independent_session(db):
-        pass
-    if not isinstance(operation_id, uuid.UUID):
-        raise _refused(
-            "task_input_reference_required",
-            "Select a committed workspace-read operation, not a filename",
-        )
-    try:
-        expected_reference = _require_selected_workspace_read_origin(
-            db, claim=claim, task_id=task_id, operation_id=operation_id
-        )
-    except HTTPException as refused:
-        code = refused.detail.get("error", {}).get("code")
-        if code == "task_input_workspace_read_required" and _is_uncommitted_operation(
-            db, operation_id
+def _select_owned_artifacts(
+    committed_db: Session,
+    run: Run,
+    selected_artifact_ids: tuple[uuid.UUID, ...],
+) -> tuple[ArtifactRef, ...]:
+    """Resolve committed ready artifact references owned by the current scope."""
+    rows = {
+        row.id: row
+        for row in committed_db.query(Artifact)
+        .filter(Artifact.id.in_(selected_artifact_ids))
+        .all()
+    }
+    selected: list[ArtifactRef] = []
+    for artifact_id in selected_artifact_ids:
+        row = rows.get(artifact_id)
+        if (
+            row is None
+            or row.project_id != run.project_id
+            or row.conversation_id != run.conversation_id
         ):
             raise _refused(
-                "task_input_workspace_read_uncommitted",
-                "The workspace-read operation is not committed",
-            ) from None
-        raise
-    with Session(bind=engine, expire_on_commit=False) as owned_db:
-        try:
-            binding = _bind_workspace_read_input(
-                owned_db,
-                claim=claim,
-                task_id=task_id,
-                plan_revision=plan_revision,
-                step_id=step_id,
-                operation_id=operation_id,
-                expected_reference=expected_reference,
+                "task_input_scope_mismatch",
+                "Artifact is outside the current conversation",
             )
-        except HTTPException as refused:
-            code = refused.detail.get("error", {}).get("code")
-            if (
-                code == "task_input_workspace_read_not_found"
-                and _is_uncommitted_operation(db, operation_id)
-            ):
-                raise _refused(
-                    "task_input_workspace_read_uncommitted",
-                    "The workspace-read operation is not committed",
-                ) from None
-            raise
-        from ...execution.admission import require_live_claim_at_db_clock
-
-        require_live_claim_at_db_clock(owned_db, claim)
-        owned_db.commit()
-        return binding
-
-
-def _is_uncommitted_operation(db: Session, operation_id: uuid.UUID) -> bool:
-    caller_has_operation = any(
-        isinstance(candidate, ToolOperation) and candidate.id == operation_id
-        for candidate in (*db.new, *db.identity_map.values())
-    )
-    if not caller_has_operation:
-        return False
-    with _independent_session(db) as committed_db:
-        return (
-            committed_db.query(ToolOperation.id)
-            .filter(ToolOperation.id == operation_id)
-            .one_or_none()
-            is None
-        )
-
-
-def _bind_workspace_read_input(
-    db: Session,
-    *,
-    claim: Claim,
-    task_id: uuid.UUID,
-    plan_revision: int,
-    step_id: str,
-    operation_id: uuid.UUID,
-    prepare_only: bool = False,
-    expected_reference: ArtifactRef | None = None,
-) -> TaskInputBinding | _BindingSnapshot:
-    """Bind only the exact artifact returned by a committed workspace read.
-
-    The operation proves that the consumer read the artifact; it does not
-    transfer any of the producer's connector or executable-source authority.
-    """
-    if not isinstance(operation_id, uuid.UUID):
-        raise _refused(
-            "task_input_reference_required",
-            "Select a committed workspace-read operation, not a filename",
-        )
-    run = require_live_claim(db, claim, lock=False)
-    # A separate connection is essential: the caller may contain an
-    # uncommitted publication row that is not evidence available to another
-    # transaction. Copy scalar values before closing this read-only session.
-    with _independent_session(db) as committed_db:
-        persisted = (
-            committed_db.query(ToolOperation)
-            .filter(ToolOperation.id == operation_id)
-            .populate_existing()
-            .one_or_none()
-        )
-        if persisted is None:
+        if row.status != "ready" or row.mutability != "immutable":
             raise _refused(
-                "task_input_workspace_read_not_found",
-                "The workspace-read operation does not exist",
+                "task_input_unavailable", "The exact task input is not ready"
             )
-        operation = {
-            column.name: getattr(persisted, column.name)
-            for column in ToolOperation.__table__.columns
-        }
-    if not _is_read_origin_capability(operation["capability_id"]):
-        raise _refused(
-            "task_input_workspace_read_required",
-            "The selected operation is not a workspace read",
+        if row.sha256 == "0" * 64:
+            raise _refused(
+                "task_input_digest_changed",
+                "The task input digest is unverified",
+            )
+        selected.append(
+            ArtifactRef(
+                id=row.id,
+                sha256=row.sha256,
+                size_bytes=row.size_bytes,
+                media_type=row.media_type,
+            )
         )
-    if operation["status"] != "succeeded":
-        raise _refused(
-            "task_input_workspace_read_incomplete",
-            "The workspace read did not commit a successful result",
-        )
-    if (
-        operation["project_id"] != run.project_id
-        or operation["conversation_id"] != run.conversation_id
-        or operation["run_id"] != run.id
-    ):
-        raise _refused(
-            "task_input_scope_mismatch",
-            "The workspace read is outside the current consumer scope",
-        )
-    reference = _read_origin_reference_from_payload(
-        capability_id=operation["capability_id"],
-        result_json=operation["result_json"],
-        result_digest=operation["result_digest"],
-        arguments_json=operation["arguments_json"],
-    )
-    if expected_reference is not None and reference != expected_reference:
-        raise _refused(
-            "task_input_workspace_read_changed",
-            "The committed workspace-read artifact changed after selection",
-        )
-    return _bind_task_input(
-        db,
-        claim=claim,
-        task_id=task_id,
-        plan_revision=plan_revision,
-        step_id=step_id,
-        artifact=reference,
-        purpose="data",
-        bytes_verified=False,
-        prepare_only=prepare_only,
-    )
+    return tuple(selected)
 
 
-def bind_workspace_reads_for_step(
+def bind_task_inputs_for_step(
     db: Session,
     *,
     claim: Claim,
@@ -926,12 +792,7 @@ def bind_workspace_reads_for_step(
     step_id: str,
     selected_artifact_ids: tuple[uuid.UUID, ...],
 ) -> tuple[TaskInputBinding, ...]:
-    """Select and bind every step input in one owned transaction.
-
-    This is the production step-level selector. It narrows committed read
-    operations to artifacts selected by the step, then resolves each operation
-    within one transaction.
-    """
+    """Select and bind owned ready step artifact inputs in one transaction."""
     if not selected_artifact_ids:
         return ()
     if len(set(selected_artifact_ids)) != len(selected_artifact_ids):
@@ -940,32 +801,28 @@ def bind_workspace_reads_for_step(
         )
     with _independent_session(db) as committed_db:
         run = require_live_claim(committed_db, claim, lock=False)
-        references = _select_workspace_read_origins(
-            committed_db, run, task_id, selected_artifact_ids
-        )
-    selected = tuple(candidates[0] for candidates in references)
+        selected = _select_owned_artifacts(committed_db, run, selected_artifact_ids)
     engine = db.get_bind()
-    with _independent_session(db):
-        pass
     prepared = []
-    for operation_id, reference in sorted(selected, key=lambda item: item[1].id.int):
+    for reference in sorted(selected, key=lambda item: item.id.int):
         with Session(bind=engine, expire_on_commit=False) as prepare_db:
-            snapshot = _bind_workspace_read_input(
+            snapshot = _bind_task_input(
                 prepare_db,
                 claim=claim,
                 task_id=task_id,
                 plan_revision=plan_revision,
                 step_id=step_id,
-                operation_id=operation_id,
+                artifact=reference,
+                purpose="data",
+                bytes_verified=False,
                 prepare_only=True,
-                expected_reference=reference,
             )
             prepared.append((reference, snapshot))
     prepared_by_id = {reference.id: snapshot for reference, snapshot in prepared}
     with Session(bind=engine, expire_on_commit=False) as owned_db:
         try:
             bound_by_artifact = {}
-            for _, reference in sorted(selected, key=lambda item: item[1].id.int):
+            for reference in sorted(selected, key=lambda item: item.id.int):
                 bound_by_artifact[reference.id] = _bind_task_input(
                     owned_db,
                     claim=claim,
@@ -978,7 +835,7 @@ def bind_workspace_reads_for_step(
                     snapshot=prepared_by_id[reference.id],
                 )
             bindings = tuple(
-                bound_by_artifact[reference.id] for _, reference in selected
+                bound_by_artifact[reference.id] for reference in selected
             )
             from ...execution.admission import require_live_claim_at_db_clock
 
@@ -988,206 +845,3 @@ def bind_workspace_reads_for_step(
         except Exception:
             owned_db.rollback()
             raise
-
-
-def _is_read_origin_capability(capability_id: str) -> bool:
-    """Return whether a capability is an admitted read-origin producer."""
-    try:
-        descriptor = get_tool_definition_by_id(capability_id).to_descriptor()
-    except LookupError:
-        return False
-    return (
-        descriptor.risk_tier == "read_only_local"
-        and descriptor.io_traits.produces_artifact
-        and not descriptor.io_traits.requires_prior_read
-    )
-
-
-def _read_origin_reference_from_payload(
-    *,
-    capability_id: str,
-    result_json: str | None,
-    result_digest: str | None,
-    arguments_json: str | None,
-) -> ArtifactRef:
-    try:
-        if not result_json:
-            raise ValueError("missing operation result")
-        encoded = result_json.encode("utf-8")
-        if hashlib.sha256(encoded).hexdigest() != result_digest:
-            raise ValueError("operation result digest mismatch")
-        entry = get_tool_definition_by_id(capability_id)
-        result = entry.result_model.model_validate_json(result_json)
-        arguments = json.loads(arguments_json)
-        if not isinstance(arguments, dict):
-            raise TypeError("operation arguments must be a JSON object")
-        if hasattr(result, "version_id") and result.artifact_id != result.version_id:
-            raise ValueError("workspace result does not match the operation")
-        if (
-            "artifact_id" in entry.argument_model.model_fields
-            and arguments.get("artifact_id") != str(result.artifact_id)
-        ):
-            raise ValueError("workspace result does not match the operation")
-        if hasattr(result, "offset") and result.offset != arguments.get("offset", 0):
-            raise ValueError("workspace result does not match the operation")
-        if (
-            hasattr(result, "artifact_id")
-            and hasattr(result, "sha256")
-            and hasattr(result, "size_bytes")
-            and hasattr(result, "media_type")
-        ):
-            return ArtifactRef(
-                id=result.artifact_id,
-                sha256=result.sha256,
-                size_bytes=result.size_bytes,
-                media_type=result.media_type,
-            )
-        artifact = getattr(result, "artifact", None)
-        if isinstance(artifact, ArtifactRef):
-            return artifact
-        raise ValueError("read result does not expose an artifact reference")
-    except (
-        AttributeError,
-        LookupError,
-        TypeError,
-        ValueError,
-        ValidationError,
-        json.JSONDecodeError,
-    ):
-        raise _refused(
-            "task_input_workspace_read_invalid",
-            "The committed workspace read result is invalid",
-        ) from None
-
-
-def _workspace_read_reference(operation: ToolOperation) -> ArtifactRef:
-    return _read_origin_reference_from_payload(
-        capability_id=operation.capability_id,
-        result_json=operation.result_json,
-        result_digest=operation.result_digest,
-        arguments_json=operation.arguments_json,
-    )
-
-
-def _select_workspace_read_origins(
-    committed_db: Session,
-    run: Run,
-    task_id: uuid.UUID,
-    selected_artifact_ids: tuple[uuid.UUID, ...],
-    *,
-    requested_operation_id: uuid.UUID | None = None,
-) -> tuple[tuple[tuple[uuid.UUID, ArtifactRef], ...], ...]:
-    """Apply the single attempt-linked origin selection rule for both entries."""
-    eligible_operations = (
-        committed_db.query(ToolOperation)
-        .join(TaskStepAttempt, TaskStepAttempt.operation_id == ToolOperation.id)
-        .filter(
-            TaskStepAttempt.task_id == task_id,
-            TaskStepAttempt.status == "succeeded",
-            ToolOperation.run_id == run.id,
-            ToolOperation.project_id == run.project_id,
-            ToolOperation.conversation_id == run.conversation_id,
-            ToolOperation.status == "succeeded",
-        )
-    )
-    if requested_operation_id is not None:
-        requested_operation = eligible_operations.filter(
-            ToolOperation.id == requested_operation_id
-        ).one_or_none()
-        if requested_operation is None or not _is_read_origin_capability(
-            requested_operation.capability_id
-        ):
-            raise _refused(
-                "task_input_workspace_read_required",
-                "Every selected task input must have a committed workspace-read origin",
-            )
-        _workspace_read_reference(requested_operation)
-    operations = [
-        operation
-        for operation in eligible_operations.order_by(
-            ToolOperation.created_at, ToolOperation.id
-        ).all()
-        if _is_read_origin_capability(operation.capability_id)
-    ]
-    references_by_id: dict[uuid.UUID, list[tuple[uuid.UUID, ArtifactRef]]] = {}
-    for operation in operations:
-        reference = _workspace_read_reference(operation)
-        references_by_id.setdefault(reference.id, []).append((operation.id, reference))
-    if requested_operation_id is not None:
-        requested_origin = next(
-            (
-                origin
-                for origins in references_by_id.values()
-                for origin in origins
-                if origin[0] == requested_operation_id
-            ),
-            None,
-        )
-        if requested_origin is None:
-            raise _refused(
-                "task_input_workspace_read_required",
-                "Every selected task input must have a committed workspace-read origin",
-            )
-        requested_reference = requested_origin[1]
-        selected = tuple(references_by_id[requested_reference.id])
-        if len(selected) != 1:
-            raise _refused(
-                "task_input_workspace_read_ambiguous",
-                "A selected task input has multiple committed workspace-read origins",
-            )
-        return (selected,)
-    selected = tuple(
-        tuple(references_by_id.get(artifact_id, []))
-        for artifact_id in selected_artifact_ids
-    )
-    for candidates in selected:
-        if not candidates:
-            raise _refused(
-                "task_input_workspace_read_required",
-                "Every selected task input must have a committed workspace-read origin",
-            )
-        if len(candidates) != 1:
-            raise _refused(
-                "task_input_workspace_read_ambiguous",
-                "A selected task input has multiple committed workspace-read origins",
-            )
-    return selected
-
-
-def _require_selected_workspace_read_origin(
-    db: Session, *, claim: Claim, task_id: uuid.UUID, operation_id: uuid.UUID
-) -> ArtifactRef:
-    with _independent_session(db) as committed_db:
-        run = require_live_claim(committed_db, claim, lock=False)
-        operation = (
-            committed_db.query(ToolOperation)
-            .filter(ToolOperation.id == operation_id)
-            .one_or_none()
-        )
-        status = operation.status if operation is not None else None
-        try:
-            selected = _select_workspace_read_origins(
-                committed_db,
-                run,
-                task_id,
-                (),
-                requested_operation_id=operation_id,
-            )
-        except HTTPException as refused:
-            code = refused.detail.get("error", {}).get("code")
-            if (
-                operation is not None
-                and status != "succeeded"
-                and code == "task_input_workspace_read_required"
-            ):
-                raise _refused(
-                    "task_input_workspace_read_incomplete",
-                    "The workspace read did not commit a successful result",
-                ) from None
-            raise
-        if status != "succeeded":
-            raise _refused(
-                "task_input_workspace_read_incomplete",
-                "The workspace read did not commit a successful result",
-            )
-        return selected[0][0][1]

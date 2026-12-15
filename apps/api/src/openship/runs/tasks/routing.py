@@ -101,6 +101,13 @@ def _is_mutating_tier(risk_tier: str) -> bool:
     return risk_tier.startswith("mutating_")
 
 
+def _requires_mutating_gate(risk_tier: str, *, mode: str = "copilot") -> bool:
+    """Whether mutating steps at ``risk_tier`` require plan-gate approval in ``mode``."""
+    if mode == "auto":
+        return risk_tier == "mutating_external"
+    return _is_mutating_tier(risk_tier)
+
+
 def _step_risk_tier(step: TaskStepV2) -> str:
     """Resolve one step's CapabilityDescriptor risk_tier, defaulting read_only_local."""
     if step.capability is None:
@@ -114,7 +121,10 @@ def _step_risk_tier(step: TaskStepV2) -> str:
 
 
 def _classify_v6_revision(
-    previous: TaskPlanV2 | TaskPlanV3, proposed: TaskPlanV2 | TaskPlanV3
+    previous: TaskPlanV2 | TaskPlanV3,
+    proposed: TaskPlanV2 | TaskPlanV3,
+    *,
+    mode: str = "copilot",
 ) -> Literal["repair", "material", "expanded_scope"]:
     if type(previous) is not type(proposed):
         return "expanded_scope"
@@ -152,11 +162,11 @@ def _classify_v6_revision(
         tier = proposed_tiers[step.id]
         if _RISK_TIER_RANK.get(tier, 0) > prev_max_rank:
             return "expanded_scope"
-        if step.execution_mode == "for_each" and _is_mutating_tier(tier):
+        if step.execution_mode == "for_each" and _requires_mutating_gate(tier, mode=mode):
             return "expanded_scope"
         earlier = prior.get(step.id)
-        if _is_mutating_tier(tier) and (
-            earlier is None or not _is_mutating_tier(prior_tiers[earlier.id])
+        if _requires_mutating_gate(tier, mode=mode) and (
+            earlier is None or not _requires_mutating_gate(prior_tiers[earlier.id], mode=mode)
         ):
             return "expanded_scope"
 
@@ -170,12 +180,12 @@ def _classify_v6_revision(
         else set()
     )
     for step_id, earlier in prior.items():
-        if not _is_mutating_tier(prior_tiers[step_id]):
+        if not _requires_mutating_gate(prior_tiers[step_id], mode=mode):
             continue
         if step_id in archived_ids and step_id not in proposed_by_id:
             continue
         current = proposed_by_id.get(step_id)
-        if current is None or not _is_mutating_tier(proposed_tiers[step_id]):
+        if current is None or not _requires_mutating_gate(proposed_tiers[step_id], mode=mode):
             return "expanded_scope"
         if (
             current.runtime_params != earlier.runtime_params
@@ -214,26 +224,28 @@ def _classify_v6_revision(
 def classify_revision(
     previous: TaskPlan | TaskPlanV2 | TaskPlanV3,
     proposed: TaskPlan | TaskPlanV2 | TaskPlanV3,
+    *,
+    mode: str = "copilot",
 ) -> Literal["repair", "material", "expanded_scope"]:
     """Which revision boundary a proposed plan crosses.
 
     A repair keeps the same steps, capabilities and profile choices and changes
     only what a step works on, so it stays inside the reviewed scope. For
-    ``TaskPlanV2`` / ``TaskPlanV3``, ``expanded_scope`` triggers only when a
-    new capability ID is introduced (outside ``approved_capabilities``), a step
-    escalates risk tier (into ``mutating_*`` or above the previous maximum),
-    ``for_each`` is used on a ``mutating_*`` step, or a ``mutating_*`` step is
-    added, removed (without archival), or has its ``runtime_params`` or aliases
-    changed; refining or adding ``read_only_*`` steps within already-approved
-    capabilities classifies as ``material`` (or ``repair`` when step definitions
-    stay intact).
+    ``TaskPlanV2`` / ``TaskPlanV3``, ``expanded_scope`` triggers when a new
+    capability ID is introduced (outside ``approved_capabilities``), a step
+    escalates risk tier above the previous maximum, or a gated mutating tier
+    (``mutating_external`` in ``auto`` mode; any ``mutating_*`` in ``copilot``)
+    is used with ``for_each``, escalated into, added, removed (without
+    archival), or has its ``runtime_params`` or aliases changed; refining or
+    adding non-gated steps within already-approved capabilities classifies as
+    ``material`` (or ``repair`` when step definitions stay intact).
     """
     is_v6_prev = isinstance(previous, (TaskPlanV2, TaskPlanV3))
     is_v6_prop = isinstance(proposed, (TaskPlanV2, TaskPlanV3))
     if is_v6_prev or is_v6_prop:
         if not is_v6_prev or not is_v6_prop:
             return "expanded_scope"
-        return _classify_v6_revision(previous, proposed)
+        return _classify_v6_revision(previous, proposed, mode=mode)
 
     prior = {step.id: step for step in previous.steps}
     if {step.id for step in proposed.steps} != set(prior):

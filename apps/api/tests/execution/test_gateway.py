@@ -15,7 +15,6 @@ from sqlalchemy.orm import Session
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.artifacts.filesystem import LocalArtifactStore
 from src.openship.artifacts.models import Artifact
-from src.openship.artifacts.service import begin_artifact_delete
 from src.openship.auth.models import User
 from src.openship.capabilities.catalog import (
     list_capability_manifests,
@@ -28,12 +27,14 @@ from src.openship.capabilities.contracts import (
     ConnectorRef,
     ExecutionConfig,
     ExecutionConfigV2,
+    ProfileRequirement,
     ToolInvocationContext,
     canonical_digest,
 )
 from src.openship.capabilities.definitions import (
     TOOL_HANDLER_OVERRIDES,
     ToolDefinitionEntry,
+    get_tool_definition,
     implementation_digest_for,
     register_tool_definition,
     unregister_tool_definition,
@@ -52,12 +53,18 @@ from src.openship.execution.admission import (
 from src.openship.execution.gateway import ToolGateway
 from src.openship.execution.models import ExecutionSlot, ToolAttempt, ToolOperation
 from src.openship.execution.projections import project_operation
+from src.openship.execution.publication import (
+    ToolPublicationError,
+    validate_workspace_result,
+)
 from src.openship.providers.control import InvocationControl
 from src.openship.runs.models import Outbox, Run, RunJob
 from src.openship.runs.queue import Claim
+from src.openship.runs.worker import Worker
 from src.openship.tools.search.contracts import SearchObservation
 from src.openship.tools.search.http import SearchToolError
 from src.openship.workspace.models import Project
+from src.openship.workspace.store import ConversationWorkspaceStore
 
 MANAGED_API_KEY = "synthetic-managed-gateway-key"  # rayloc:ignore
 
@@ -89,19 +96,11 @@ def _running_tool(db, *, tool_id="brave_web_search", worker_id="gateway-worker")
     )
     db.add(conversation)
     db.flush()
-    local = manifest.effect == "read_only_local"
+    # Review C4 / plan Task 21: the gateway picks the serving branch by the
+    # definition's dispatch surface, not by the manifest effect label, so the
+    # fixture mirrors the surface too.
+    local = get_tool_definition(manifest).dispatch_surface == "local"
     refs = (ref,)
-    if local:
-        refs = (ref,) + tuple(
-            CapabilityRef(
-                id=item.id,
-                version=item.version,
-                manifest_digest=item.manifest_digest,
-            )
-            for item in list_capability_manifests()
-            if item.id in {"workspace_list_files", "workspace_read_file"}
-            and item.id != ref.id
-        )
     execution = ExecutionConfig(
         graph_kind="chat" if local else "tool",
         graph_version=2 if local else 1,
@@ -195,7 +194,11 @@ class RegistryPublicResult(BaseModel):
     result_id: uuid.UUID
 
 
-def _registry_manifest() -> CapabilityManifestV2:
+def _registry_manifest(
+    *,
+    effect: str = "read_only_local",
+    enablement_requirements: tuple[str, ...] = (),
+) -> CapabilityManifestV2:
     implementation_files = ("tests/execution/test_gateway.py",)
     fields: dict[str, Any] = {
         "schema_version": 2,
@@ -205,8 +208,8 @@ def _registry_manifest() -> CapabilityManifestV2:
         "description": "Return a safe summary for one bounded count.",
         "input_schema": RegistryArguments.model_json_schema(),
         "output_schema": RegistryPublicResult.model_json_schema(),
-        "effect": "read_only_local",
-        "enablement_requirements": (),
+        "effect": effect,
+        "enablement_requirements": enablement_requirements,
         "limits": {"max_model_result_bytes": 1024},
         "outputs": (),
         "connector_kinds": (),
@@ -272,128 +275,316 @@ async def test_registered_definition_runs_through_generic_gateway_and_projects_s
         unregister_tool_definition(manifest.id)
 
 
-def _write_workspace_artifact(db, store, project, conversation, content: bytes):
-    artifact_id = uuid.uuid4()
-    expected = ArtifactRef(
-        id=artifact_id,
-        sha256=hashlib.sha256(content).hexdigest(),
-        size_bytes=len(content),
-        media_type="text/plain",
-    )
-    staged = store.stage(
-        artifact_id,
-        (content,),
-        expected,
-        project_id=project.id,
-        conversation_id=conversation.id,
-    )
-    key = f"projects/{project.id}/conversations/{conversation.id}/artifacts/{artifact_id}/content"
-    store.publish_file(staged, key)
-    artifact = Artifact(
-        id=artifact_id,
-        project_id=project.id,
-        conversation_id=conversation.id,
-        kind="upload",
-        media_type="text/plain",
-        display_name="saved.txt",
-        size_bytes=len(content),
-        sha256=expected.sha256,
-        relative_storage_key=key,
-        status="ready",
-        mutability="immutable",
-        source="upload",
-    )
-    db.add(artifact)
-    db.commit()
-    return artifact
+class _WorkspaceTestError(Exception):
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
 
 
 @pytest.mark.asyncio
-async def test_gateway_runs_workspace_list_and_read_without_credentials_or_new_artifact(
+async def test_gateway_requires_workspace_store_when_conversation_workspace_enabled(
     monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(
-        settings,
-        "tool_enabled_ids",
-        "workspace_list_files,workspace_read_file",
+    manifest = _registry_manifest(
+        effect="read_only_local",
+        enablement_requirements=("conversation_workspace",),
     )
+    called = []
+
+    async def handler(_arguments, _invocation, _control):
+        called.append(True)
+        return RegistryHandlerResult(private_label="unused", object_id=uuid.uuid4())
+
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description="Return a safe summary for one bounded count.",
+        argument_model=RegistryArguments,
+        result_model=RegistryPublicResult,
+        handler=handler,
+        handler_result_model=RegistryHandlerResult,
+        implementation_files=("tests/execution/test_gateway.py",),
+        result_projector=lambda value: {
+            "label": value["private_label"],
+            "result_id": value["object_id"],
+        },
+    )
+    register_tool_definition(entry)
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
     db = SessionLocal()
-    _user, project, conversation, run, claim, list_ref, context = _running_tool(
-        db, tool_id="workspace_list_files"
-    )
-    store = LocalArtifactStore(tmp_path / "workspace-store", uuid.uuid4())
-    store.initialize()
-    context.artifact_store = store
-    context.credential_resolver = lambda _name: pytest.fail(
-        "local workspace tools must not resolve provider credentials"
-    )
-    artifact = _write_workspace_artifact(
-        db, store, project, conversation, "A🌙B".encode()
+    try:
+        _user, _project, _conversation, run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        store = LocalArtifactStore(tmp_path / "artifact-store", uuid.uuid4())
+        store.initialize()
+        context.artifact_store = store
+        context.workspace_store = None
+
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id="model:0:missing-workspace-store",
+            ref=ref,
+            arguments={"count": 1},
+            control=InvocationControl(),
+        )
+
+        assert result.status == "failed"
+        assert result.error.code == "workspace_unavailable"
+        assert called == []
+        assert (
+            db.query(ToolAttempt)
+            .join(ToolOperation)
+            .filter(ToolOperation.run_id == run.id)
+            .count()
+            == 0
+        )
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_code",
+    ["path_not_found", "symlink_not_allowed", "edit_conflict", "quota_exceeded"],
+)
+async def test_gateway_preserves_workspace_error_codes_from_local_tool(
+    monkeypatch, tmp_path, error_code
+):
+    manifest = _registry_manifest(
+        effect="mutating_local",
+        enablement_requirements=("conversation_workspace",),
     )
 
-    listed = await ToolGateway(SessionLocal).execute_tool(
-        claim=claim,
-        context=context,
-        logical_call_id="model:0:list",
-        ref=list_ref,
-        arguments={"limit": 5},
-        control=InvocationControl(),
-    )
+    async def handler(_arguments, _invocation, _control):
+        raise _WorkspaceTestError(error_code)
 
-    assert listed.status == "succeeded"
-    assert [item["id"] for item in listed.result["items"]] == [str(artifact.id)]
-    assert listed.artifacts == ()
-    list_operation = db.query(ToolOperation).filter_by(run_id=run.id).one()
-    assert list_operation.credential_binding_ref is None
-    assert list_operation.output_artifact_ids == "[]"
-    assert (
-        db.query(ToolAttempt).filter_by(operation_id=list_operation.id).one().outcome
-        == "succeeded"
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description="Return a safe summary for one bounded count.",
+        argument_model=RegistryArguments,
+        result_model=RegistryPublicResult,
+        handler=handler,
+        handler_result_model=RegistryHandlerResult,
+        implementation_files=("tests/execution/test_gateway.py",),
+        result_projector=lambda value: {
+            "label": value["private_label"],
+            "result_id": value["object_id"],
+        },
+        error_mapper=lambda err: (
+            err.code if isinstance(err, _WorkspaceTestError) else None
+        ),
+        safe_failure_code="workspace_unavailable",
     )
-    assert project_operation(db, list_operation).result == listed.result
+    register_tool_definition(entry)
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir()
+    db = SessionLocal()
+    try:
+        _user, _project, _conversation, _run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        context.workspace_store = ConversationWorkspaceStore(workspace_root)
 
-    read_manifest = next(
-        item for item in list_capability_manifests() if item.id == "workspace_read_file"
-    )
-    read_ref = CapabilityRef(
-        id=read_manifest.id,
-        version=read_manifest.version,
-        manifest_digest=read_manifest.manifest_digest,
-    )
-    read_arguments = {
-        "artifact_id": str(artifact.id),
-        "offset": 1,
-        "max_bytes": 4,
-    }
-    admit_operation(
-        db,
-        claim,
-        context.authorization,
-        "model:1:read",
-        read_ref,
-        read_arguments,
-        (),
-    )
-    db.commit()
-    with pytest.raises(HTTPException) as pinned:
-        begin_artifact_delete(db, context.authorization.principal_id, artifact.id)
-    assert pinned.value.detail["error"]["code"] == "artifact_is_pinned"
-    db.rollback()
-    read = await ToolGateway(SessionLocal).execute_tool(
-        claim=claim,
-        context=context,
-        logical_call_id="model:1:read",
-        ref=read_ref,
-        arguments=read_arguments,
-        control=InvocationControl(),
-    )
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id=f"model:0:{error_code}",
+            ref=ref,
+            arguments={"count": 1},
+            control=InvocationControl(),
+        )
 
-    assert read.status == "succeeded"
-    assert read.result["content"] == "🌙"
-    assert read.result["version_id"] == str(artifact.id)
-    assert db.query(Artifact).filter_by(conversation_id=conversation.id).count() == 1
-    assert db.query(ToolOperation).filter_by(run_id=run.id).count() == 2
-    db.close()
+        assert result.status == "failed"
+        assert result.error.code == error_code
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)
+
+
+@pytest.mark.parametrize(
+    "capability_id",
+    [
+        "workspace_read",
+        "workspace_fs",
+        "workspace_write_file",
+        "workspace_edit_file",
+    ],
+)
+def test_validate_workspace_result_checks_ids_size_and_conversation(
+    monkeypatch, capability_id
+):
+    db = SessionLocal()
+    try:
+        user = User(
+            username=f"ws_pub_{uuid.uuid4().hex[:12]}",
+            email=f"ws_pub_{uuid.uuid4().hex}@example.test",
+            password_hash="test-hash",
+        )
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name="Workspace pub test")
+        db.add(project)
+        db.flush()
+        conversation = Conversation(
+            user_id=user.id, project_id=project.id, title="Workspace pub test"
+        )
+        db.add(conversation)
+        db.commit()
+
+        class _FakeDefinition:
+            def validate_public_result(self, value):
+                return RegistryPublicResult.model_validate_json(
+                    json.dumps(value)
+                ).model_dump(mode="json")
+
+        monkeypatch.setattr(
+            "src.openship.execution.publication.get_tool_definition_by_id",
+            lambda _cap_id: _FakeDefinition(),
+        )
+
+        op = SimpleNamespace(
+            capability_id=capability_id,
+            conversation_id=conversation.id,
+            project_id=project.id,
+        )
+        object_id = uuid.uuid4()
+        validated = validate_workspace_result(
+            db, op, {"label": "ok", "result_id": str(object_id)}
+        )
+        assert validated == {"label": "ok", "result_id": str(object_id)}
+
+        with pytest.raises(ToolPublicationError) as unrelated:
+            validate_workspace_result(
+                db,
+                SimpleNamespace(
+                    capability_id="python_execute",
+                    conversation_id=conversation.id,
+                    project_id=project.id,
+                ),
+                {"label": "ok", "result_id": str(object_id)},
+            )
+        assert unrelated.value.code == "invalid_tool_output"
+
+        with pytest.raises(ToolPublicationError) as oversized:
+            validate_workspace_result(
+                db, op, {"label": "x" * (16 * 1024 + 1), "result_id": str(object_id)}
+            )
+        assert oversized.value.code == "output_limit_exceeded"
+
+        with pytest.raises(ToolPublicationError) as missing_conv:
+            validate_workspace_result(
+                db,
+                SimpleNamespace(
+                    capability_id=capability_id,
+                    conversation_id=uuid.uuid4(),
+                    project_id=project.id,
+                ),
+                {"label": "ok", "result_id": str(object_id)},
+            )
+        assert missing_conv.value.code == "invalid_tool_output"
+    finally:
+        db.close()
+
+
+def test_validate_workspace_result_enforces_the_manifest_declared_limit(monkeypatch):
+    """The publication size gate follows the manifest, not a second constant.
+
+    Review S2: `validate_workspace_result` re-hardcoded 16 KiB while every
+    other enforcement site reads the manifest's `max_model_result_bytes`.
+    Moving the declared limit in the catalog must move this gate with it -
+    the shared resolver in `workspace.tools` is the single source, and this
+    test changes the limit and proves the enforcement follows in BOTH
+    directions (a lowered limit rejects a result the old gate accepted; a
+    raised limit accepts one the old gate rejected).
+    """
+    from src.openship.capabilities import catalog as catalog_module
+    from src.openship.workspace.tools import manifest_result_limit
+
+    real = catalog_module.list_capability_manifests()
+
+    def with_workspace_read_limit(limit: int):
+        return tuple(
+            manifest.model_copy(
+                update={"limits": {**manifest.limits, "max_model_result_bytes": limit}}
+            )
+            if manifest.id == "workspace_read"
+            else manifest
+            for manifest in real
+        )
+
+    assert any(manifest.id == "workspace_read" for manifest in real)
+
+    class _FakeDefinition:
+        def validate_public_result(self, value):
+            return RegistryPublicResult.model_validate_json(
+                json.dumps(value)
+            ).model_dump(mode="json")
+
+    db = SessionLocal()
+    try:
+        user = User(
+            username=f"ws_limit_{uuid.uuid4().hex[:12]}",
+            email=f"ws_limit_{uuid.uuid4().hex}@example.test",
+            password_hash="test-hash",
+        )
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, name="Workspace limit test")
+        db.add(project)
+        db.flush()
+        conversation = Conversation(
+            user_id=user.id, project_id=project.id, title="Workspace limit test"
+        )
+        db.add(conversation)
+        db.commit()
+
+        op = SimpleNamespace(
+            capability_id="workspace_read",
+            conversation_id=conversation.id,
+            project_id=project.id,
+        )
+        monkeypatch.setattr(
+            "src.openship.execution.publication.get_tool_definition_by_id",
+            lambda _cap_id: _FakeDefinition(),
+        )
+
+        # Lowered to 512 bytes: a ~1 KiB result - far under the hardcoded
+        # 16 KiB - must now be rejected because the manifest says so.
+        monkeypatch.setattr(
+            catalog_module, "list_capability_manifests", lambda: with_workspace_read_limit(512)
+        )
+        manifest_result_limit.cache_clear()
+        try:
+            with pytest.raises(ToolPublicationError) as oversized:
+                validate_workspace_result(
+                    db,
+                    op,
+                    {"label": "x" * 1024, "result_id": str(uuid.uuid4())},
+                )
+            assert oversized.value.code == "output_limit_exceeded"
+        finally:
+            manifest_result_limit.cache_clear()
+
+        # Raised to 64 KiB: a 32 KiB result - over the hardcoded 16 KiB -
+        # must now validate because the manifest says so.
+        monkeypatch.setattr(
+            catalog_module,
+            "list_capability_manifests",
+            lambda: with_workspace_read_limit(64 * 1024),
+        )
+        manifest_result_limit.cache_clear()
+        try:
+            validated = validate_workspace_result(
+                db, op, {"label": "y" * (32 * 1024), "result_id": str(uuid.uuid4())}
+            )
+            assert len(validated["label"]) == 32 * 1024
+        finally:
+            manifest_result_limit.cache_clear()
+    finally:
+        db.close()
 
 
 @pytest.mark.parametrize(
@@ -1259,3 +1450,500 @@ def test_completed_legacy_metadata_result_remains_renderable_after_direct_v2():
         assert projection.result["artifact"] == legacy_result["artifact"]
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_dispatches_mutating_local_tool_with_verified_workspace_store(
+    monkeypatch, tmp_path
+):
+    manifest = _registry_manifest(
+        effect="mutating_local",
+        enablement_requirements=("conversation_workspace",),
+    )
+    object_id = uuid.uuid4()
+    seen_workspace_stores = []
+
+    async def handler(arguments, invocation, _control):
+        seen_workspace_stores.append(invocation.workspace_store)
+        return RegistryHandlerResult(
+            private_label=f"mutated-{arguments.count}", object_id=object_id
+        )
+
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description="Return a safe summary for one bounded count.",
+        argument_model=RegistryArguments,
+        result_model=RegistryPublicResult,
+        handler=handler,
+        handler_result_model=RegistryHandlerResult,
+        implementation_files=("tests/execution/test_gateway.py",),
+        result_projector=lambda value: {
+            "label": value["private_label"],
+            "result_id": value["object_id"],
+        },
+    )
+    register_tool_definition(entry)
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir()
+    workspace_store = ConversationWorkspaceStore(workspace_root)
+    db = SessionLocal()
+    try:
+        _user, _project, _conversation, _run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        context.workspace_store = workspace_store
+        context.credential_resolver = lambda _name: pytest.fail(
+            "mutating_local workspace tools must not resolve provider credentials"
+        )
+
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id="model:0:mutating-local",
+            ref=ref,
+            arguments={"count": 1},
+            control=InvocationControl(),
+        )
+
+        assert result.status == "succeeded", result.error
+        assert result.artifacts == ()
+        assert result.result == {"label": "mutated-1", "result_id": str(object_id)}
+        assert seen_workspace_stores == [workspace_store]
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)
+
+
+def _instrument_publication_paths(monkeypatch):
+    """Record which gateway publication path serves a call."""
+    local_calls: list[dict] = []
+    python_failure_calls: list[tuple] = []
+    real_local = ToolGateway._publish_local
+    real_python_failure = ToolGateway._publish_python_failure
+
+    def _local(self, **kwargs):
+        local_calls.append(kwargs)
+        return real_local(self, **kwargs)
+
+    def _python_failure(self, *args, **kwargs):
+        python_failure_calls.append((args, kwargs))
+        return real_python_failure(self, *args, **kwargs)
+
+    monkeypatch.setattr(ToolGateway, "_publish_local", _local)
+    monkeypatch.setattr(ToolGateway, "_publish_python_failure", _python_failure)
+    return local_calls, python_failure_calls
+
+
+def _python_failure_entry(manifest, failures):
+    from src.openship.sandboxes.reports import (
+        DiagnosticSummaryV1,
+        PythonExecutionReportV1,
+        PythonProcessObservationV1,
+        PythonToolFailure,
+    )
+
+    async def handler(_arguments, _invocation, _control):
+        failures.append(True)
+        raise PythonToolFailure(
+            report=PythonExecutionReportV1(
+                operation_id=uuid.uuid4(),
+                run_id=uuid.uuid4(),
+                source_artifact_id=uuid.uuid4(),
+                source_digest="b" * 64,
+                outcome="python_exception",
+                completion_observed=True,
+                exit_code=1,
+                diagnostics=DiagnosticSummaryV1(
+                    stderr="ValueError: bad column",
+                    exception_type="ValueError",
+                    exception_message="bad column",
+                ),
+            ),
+            observation=PythonProcessObservationV1(
+                completion_observed=True,
+                dispatch_possible=True,
+                exit_code=1,
+                stderr="ValueError: bad column",
+            ),
+        )
+
+    return ToolDefinitionEntry(
+        manifest=manifest,
+        description=manifest.description,
+        argument_model=RegistryArguments,
+        result_model=RegistryPublicResult,
+        handler=handler,
+        handler_result_model=RegistryHandlerResult,
+        implementation_files=("tests/execution/test_gateway.py",),
+        profile_requirement=ProfileRequirement(required=True),
+    )
+
+
+@pytest.mark.asyncio
+async def test_gateway_serves_local_effect_profile_backed_capability_on_the_dispatch_branch(
+    monkeypatch, tmp_path
+):
+    """Review C4 / plan Task 21: ``effect`` no longer selects the serving branch.
+
+    A capability that declares ``effect="mutating_local"`` AND needs a sandbox
+    profile is served by the dispatch branch, which owns the ``PythonToolFailure``
+    -> typed Python report mapping (the ``PythonObservation`` publication path).
+    Keyed on the effect label, the same call fell into the in-process local
+    branch, whose generic ``map_error`` escape has no python report mapping.
+    """
+    manifest = _registry_manifest(effect="mutating_local")
+    failures: list[bool] = []
+    entry = _python_failure_entry(manifest, failures)
+    register_tool_definition(entry)
+    local_calls, python_failure_calls = _instrument_publication_paths(monkeypatch)
+    assert entry.dispatch_surface == "dispatch"
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
+    context_store = LocalArtifactStore(tmp_path / "store", uuid.uuid4())
+    context_store.initialize()
+    db = SessionLocal()
+    try:
+        _user, _project, _conversation, _run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        context.artifact_store = context_store
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id="model:0:sandboxed-local-effect",
+            ref=ref,
+            arguments={"count": 1},
+            control=InvocationControl(),
+        )
+        assert failures == [True]
+        assert len(python_failure_calls) == 1, (
+            "the dispatch branch's PythonToolFailure mapping must serve the call"
+        )
+        assert local_calls == [], "the in-process local path must not serve it"
+        assert result.status == "failed"
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)
+
+
+@pytest.mark.asyncio
+async def test_gateway_serves_local_effect_capability_without_profile_on_the_local_path(
+    monkeypatch, tmp_path
+):
+    """Review C4 / plan Task 21: the surface, not the label, decides the branch.
+
+    The workspace family's shape - ``effect="mutating_local"`` with no sandbox
+    profile requirement - keeps the in-process local publication path:
+    ``_publish_local`` serves it, no artifact is published, and the dispatch
+    branch's python mapping is never reached.
+    """
+    manifest = _registry_manifest(
+        effect="mutating_local",
+        enablement_requirements=("conversation_workspace",),
+    )
+    object_id = uuid.uuid4()
+
+    async def handler(arguments, _invocation, _control):
+        return RegistryHandlerResult(
+            private_label=f"local-{arguments.count}", object_id=object_id
+        )
+
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description=manifest.description,
+        argument_model=RegistryArguments,
+        result_model=RegistryPublicResult,
+        handler=handler,
+        handler_result_model=RegistryHandlerResult,
+        implementation_files=("tests/execution/test_gateway.py",),
+        result_projector=lambda value: {
+            "label": value["private_label"],
+            "result_id": value["object_id"],
+        },
+    )
+    register_tool_definition(entry)
+    local_calls, python_failure_calls = _instrument_publication_paths(monkeypatch)
+    assert entry.dispatch_surface == "local"
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir()
+    db = SessionLocal()
+    try:
+        _user, _project, _conversation, _run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        context.workspace_store = ConversationWorkspaceStore(workspace_root)
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id="model:0:local-surface",
+            ref=ref,
+            arguments={"count": 1},
+            control=InvocationControl(),
+        )
+        assert result.status == "succeeded", result.error
+        assert len(local_calls) == 1, "the local publication path must serve it"
+        assert python_failure_calls == []
+        assert result.artifacts == ()
+        assert result.result == {"label": "local-1", "result_id": str(object_id)}
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)
+
+
+@pytest.mark.asyncio
+async def test_gateway_fails_before_dispatch_when_workspace_store_unverified(
+    monkeypatch, tmp_path
+):
+    manifest = _registry_manifest(
+        effect="mutating_local",
+        enablement_requirements=("conversation_workspace",),
+    )
+    called = []
+
+    async def handler(_arguments, _invocation, _control):
+        called.append(True)
+        return RegistryHandlerResult(private_label="unused", object_id=uuid.uuid4())
+
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description="Return a safe summary for one bounded count.",
+        argument_model=RegistryArguments,
+        result_model=RegistryPublicResult,
+        handler=handler,
+        handler_result_model=RegistryHandlerResult,
+        implementation_files=("tests/execution/test_gateway.py",),
+        result_projector=lambda value: {
+            "label": value["private_label"],
+            "result_id": value["object_id"],
+        },
+    )
+    register_tool_definition(entry)
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
+    db = SessionLocal()
+    try:
+        _user, _project, _conversation, run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        context.workspace_store = ConversationWorkspaceStore(
+            tmp_path / "missing-workspace-root"
+        )
+
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id="model:0:missing-ws",
+            ref=ref,
+            arguments={"count": 1},
+            control=InvocationControl(),
+        )
+
+        assert result.status == "failed"
+        assert result.error.code == "workspace_unavailable"
+        assert called == []
+        assert (
+            db.query(ToolAttempt)
+            .join(ToolOperation)
+            .filter(ToolOperation.run_id == run.id)
+            .count()
+            == 0
+        )
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)
+
+
+@pytest.mark.asyncio
+async def test_gateway_skips_workspace_store_verification_when_not_required(
+    monkeypatch, tmp_path
+):
+    manifest = _registry_manifest(effect="mutating_local", enablement_requirements=())
+    object_id = uuid.uuid4()
+
+    async def handler(arguments, _invocation, _control):
+        return RegistryHandlerResult(
+            private_label=f"local-{arguments.count}", object_id=object_id
+        )
+
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description="Return a safe summary for one bounded count.",
+        argument_model=RegistryArguments,
+        result_model=RegistryPublicResult,
+        handler=handler,
+        handler_result_model=RegistryHandlerResult,
+        implementation_files=("tests/execution/test_gateway.py",),
+        result_projector=lambda value: {
+            "label": value["private_label"],
+            "result_id": value["object_id"],
+        },
+    )
+    register_tool_definition(entry)
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
+    db = SessionLocal()
+    try:
+        _user, _project, _conversation, _run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        context.workspace_store = ConversationWorkspaceStore(
+            tmp_path / "unneeded-workspace-root"
+        )
+
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id="model:0:no-ws-req",
+            ref=ref,
+            arguments={"count": 3},
+            control=InvocationControl(),
+        )
+
+        assert result.status == "succeeded", result.error
+        assert result.result == {"label": "local-3", "result_id": str(object_id)}
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)
+
+
+def test_worker_tool_context_injects_verified_workspace_store(monkeypatch, tmp_path):
+    workspace_root = tmp_path / "worker-workspaces"
+    workspace_root.mkdir()
+    monkeypatch.setattr(settings, "workspace_root", workspace_root)
+    monkeypatch.setattr(settings, "workspace_max_bytes", 12345)
+    monkeypatch.setattr(settings, "workspace_max_files", 67)
+    monkeypatch.setattr(settings, "workspace_max_file_bytes", 890)
+    monkeypatch.setattr(settings, "workspace_grep_max_files", 45)
+    monkeypatch.setattr(settings, "workspace_grep_max_bytes", 6789)
+    monkeypatch.setattr(settings, "workspace_grep_timeout_seconds", 1.5)
+
+    worker_stub = SimpleNamespace(Session=SessionLocal)
+    conversation = SimpleNamespace(id=uuid.uuid4(), user_id=uuid.uuid4())
+    run = SimpleNamespace(id=uuid.uuid4(), project_id=uuid.uuid4())
+    execution = ExecutionConfig(graph_kind="chat", graph_version=2)
+
+    ctx = Worker._tool_context(worker_stub, None, run, conversation, execution)
+    assert isinstance(ctx.workspace_store, ConversationWorkspaceStore)
+    assert ctx.workspace_store.root == workspace_root
+    assert ctx.workspace_store.max_bytes == 12345
+    assert ctx.workspace_store.max_files == 67
+    assert ctx.workspace_store.max_file_bytes == 890
+    assert ctx.workspace_store.grep_max_files == 45
+    assert ctx.workspace_store.grep_max_bytes == 6789
+    assert ctx.workspace_store.grep_timeout_seconds == 1.5
+
+    monkeypatch.setattr(settings, "workspace_root", tmp_path / "missing-workspaces")
+    missing_ctx = Worker._tool_context(worker_stub, None, run, conversation, execution)
+    assert missing_ctx.workspace_store is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_code",
+    ["project_archived", "conversation_archived", "invalid_arguments"],
+)
+async def test_gateway_preserves_workspace_tool_error_codes(
+    monkeypatch, tmp_path, error_code
+):
+    from src.openship.execution.gateway import _PRE_DISPATCH_MESSAGES
+    from src.openship.execution.publication import _ERROR_MESSAGES
+    from src.openship.workspace.tools import WorkspaceToolError
+
+    assert set(WorkspaceToolError._MESSAGES) <= set(_PRE_DISPATCH_MESSAGES)
+    assert set(WorkspaceToolError._MESSAGES) <= set(_ERROR_MESSAGES)
+
+    manifest = _registry_manifest(
+        effect="mutating_local",
+        enablement_requirements=("conversation_workspace",),
+    )
+
+    async def handler(_arguments, _invocation, _control):
+        raise WorkspaceToolError(error_code)
+
+    entry = ToolDefinitionEntry(
+        manifest=manifest,
+        description="Return a safe summary for one bounded count.",
+        argument_model=RegistryArguments,
+        result_model=RegistryPublicResult,
+        handler=handler,
+        handler_result_model=RegistryHandlerResult,
+        implementation_files=("tests/execution/test_gateway.py",),
+        result_projector=lambda value: {
+            "label": value["private_label"],
+            "result_id": value["object_id"],
+        },
+        error_mapper=lambda error: (
+            error.code if isinstance(error, WorkspaceToolError) else None
+        ),
+    )
+    register_tool_definition(entry)
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
+    workspace_root = tmp_path / "workspaces"
+    workspace_root.mkdir()
+    db = SessionLocal()
+    try:
+        _user, _project, _conversation, _run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        context.workspace_store = ConversationWorkspaceStore(workspace_root)
+
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id=f"model:0:ws-err:{error_code}",
+            ref=ref,
+            arguments={"count": 1},
+            control=InvocationControl(),
+        )
+
+        assert result.status == "failed"
+        assert result.error is not None
+        assert result.error.code == error_code
+        assert result.error.message == _ERROR_MESSAGES[error_code]
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)
+
+
+@pytest.mark.asyncio
+async def test_publish_python_failure_settles_operation_on_precommit_validation_error(
+    monkeypatch, tmp_path
+):
+    from src.openship.execution import gateway as gateway_module
+
+    manifest = _registry_manifest(effect="mutating_local")
+    failures: list[bool] = []
+    entry = _python_failure_entry(manifest, failures)
+    register_tool_definition(entry)
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
+
+    def broken_publish(*_args, **_kwargs):
+        raise ValueError("synthetic pre-commit validation error")
+
+    monkeypatch.setattr(gateway_module, "publish_python_report", broken_publish)
+    context_store = LocalArtifactStore(tmp_path / "store", uuid.uuid4())
+    context_store.initialize()
+    db = SessionLocal()
+    try:
+        _user, _project, _conversation, _run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        context.artifact_store = context_store
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id="model:0:python-precommit-val",
+            ref=ref,
+            arguments={"count": 1},
+            control=InvocationControl(),
+        )
+        assert result.status == "failed"
+        assert result.error is not None
+        assert result.error.code == "invalid_tool_output"
+
+        db.expire_all()
+        operation = db.get(ToolOperation, result.operation_id)
+        assert operation.status == "failed"
+        assert operation.error_code == "invalid_tool_output"
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)

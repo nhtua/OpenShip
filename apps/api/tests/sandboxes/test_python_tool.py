@@ -436,3 +436,31 @@ async def test_lost_python_command_reply_does_not_redispatch(monkeypatch, tmp_pa
         assert len(provider.commands) == 1
     finally:
         lane.db.close()
+
+
+def test_output_media_schema_exposes_closed_media_enum():
+    from src.openship.capabilities.definitions import get_tool_definition
+    from src.openship.sandboxes.python_tool import PythonArguments
+
+    expected_media = [
+        "text/plain",
+        "text/csv",
+        "application/json",
+        "image/png",
+        "image/jpeg",
+    ]
+    schema = PythonArguments.model_json_schema()
+    output_media_schema = schema["properties"]["output_media"]
+    assert output_media_schema["additionalProperties"] == {
+        "type": "string",
+        "enum": expected_media,
+    }
+    py_manifest = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    descriptor_schema = get_tool_definition(py_manifest).to_descriptor().input_schema
+    assert descriptor_schema["properties"]["output_media"]["additionalProperties"] == {
+        "type": "string",
+        "enum": expected_media,
+    }
+

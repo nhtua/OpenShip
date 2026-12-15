@@ -17,14 +17,15 @@ HOST_FILES = ROOT / "scripts/bootstrap/roles/rootless_podman/files"
 
 def prepare_sandbox_files(root):
     """Give the simulated Compose command the files its preflight requires."""
-    for name in (
-        "deploy/sandbox/config.local.toml",
-        "secrets/opensandbox-auth.map",
-        "secrets/openship-sandbox-key",
-    ):
+    contents = {
+        "deploy/sandbox/config.local.toml": '[storage]\nallowed_host_paths = ["/tmp/openship-workspaces"]\n',
+        "secrets/opensandbox-auth.map": '"~^test$" 1;\n',
+        "secrets/openship-sandbox-key": "test-only\n",
+    }
+    for name, body in contents.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("test-only\n")
+        path.write_text(body)
 
 
 def prepare_profile_source(root):
@@ -130,6 +131,118 @@ def test_stack_selects_sandbox_profile_only_when_requested(tmp_path, engine):
     assert "docker-compose.sandbox.yml" not in log.read_text()
     assert "--profile sandbox" in log.read_text()
     assert ("docker-compose.sandbox.rootless.yml" in log.read_text()) == (engine == "podman")
+
+
+def test_sandbox_preflight_rejects_empty_allowed_host_paths_and_exports_workspace_root(
+    tmp_path,
+):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    stack = scripts / "openship-stack"
+    stack.write_text((ROOT / "scripts/openship-stack").read_text())
+    stack.chmod(0o755)
+    shutil.copy(ROOT / "scripts/init_sandbox.py", scripts / "init_sandbox.py")
+    (tmp_path / ".env").write_text("WORKSPACE_HOST_ROOT=\n")
+    prepare_profile_source(tmp_path)
+    prepare_sandbox_files(tmp_path)
+    docker = tmp_path / "docker"
+    docker.write_text(
+        '#!/bin/sh\nif [ "$2" = version ]; then echo 2.30.0; '
+        'else printf "%s\\n" "$WORKSPACE_HOST_ROOT" >> "$OPENSHIP_TEST_LOG"; fi\n'
+    )
+    docker.chmod(0o755)
+    log = tmp_path / "ws-root.log"
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "CONTAINER_ENGINE": "docker",
+        "OPENSHIP_TEST_LOG": str(log),
+    }
+
+    for bad_toml in (
+        "[storage]\nallowed_host_paths = []\n",
+        '[storage]\nallowed_host_paths = ["REPLACE_WITH_WORKSPACE_HOST_ROOT"]\n',
+        "[other]\nallowed_host_paths = [\"/tmp/ws\"]\n",
+    ):
+        (tmp_path / "deploy/sandbox/config.local.toml").write_text(bad_toml)
+        failed = subprocess.run(
+            [str(stack), "-e", "dev", "--sandbox", "status"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert failed.returncode != 0
+        assert "allowed_host_paths" in failed.stderr
+
+        init_failed = subprocess.run(
+            [
+                "python3",
+                str(scripts / "init_sandbox.py"),
+                "--config-template",
+                str(ROOT / "deploy/sandbox/config.example.toml"),
+                "--config-output",
+                str(tmp_path / "deploy/sandbox/config.local.toml"),
+                "--images-json",
+                str(ROOT / "deploy/sandbox/images.json"),
+                "--key-file",
+                str(tmp_path / "secrets/openship-sandbox-key"),
+                "--auth-map-file",
+                str(tmp_path / "secrets/opensandbox-auth.map"),
+                "--workspace-host-root",
+                str(tmp_path / ".openship/workspaces"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert init_failed.returncode != 0
+        assert "allowed_host_paths" in init_failed.stdout
+
+    # A pre-existing config counts as prepared only when its allowlist is exactly
+    # this install's workspaces subtree: an over-broad host path must fail preflight.
+    host_root = (tmp_path / ".openship/workspaces").resolve()
+    (host_root / "workspaces").mkdir(parents=True, exist_ok=True)
+    (host_root / "artifacts").mkdir(parents=True, exist_ok=True)
+    canonical = str(host_root / "workspaces")
+    init_args = [
+        "python3",
+        str(scripts / "init_sandbox.py"),
+        "--config-template",
+        str(ROOT / "deploy/sandbox/config.example.toml"),
+        "--config-output",
+        str(tmp_path / "deploy/sandbox/config.local.toml"),
+        "--images-json",
+        str(ROOT / "deploy/sandbox/images.json"),
+        "--key-file",
+        str(tmp_path / "secrets/openship-sandbox-key"),
+        "--auth-map-file",
+        str(tmp_path / "secrets/opensandbox-auth.map"),
+        "--workspace-host-root",
+        str(host_root),
+    ]
+    for over_broad in (
+        '[storage]\nallowed_host_paths = ["/"]\n',
+        '[storage]\nallowed_host_paths = ["/tmp/other-install/workspaces"]\n',
+        f'[storage]\nallowed_host_paths = ["{canonical}", "/tmp/other-install/workspaces"]\n',
+    ):
+        (tmp_path / "deploy/sandbox/config.local.toml").write_text(over_broad)
+        broad = subprocess.run(init_args, capture_output=True, text=True, check=False)
+        assert broad.returncode != 0, over_broad
+        assert "allowed_host_paths" in broad.stdout, over_broad
+
+    # The canonical allowlist is accepted and left untouched.
+    (tmp_path / "deploy/sandbox/config.local.toml").write_text(
+        f'[storage]\nallowed_host_paths = ["{canonical}"]\n'
+    )
+    accepted = subprocess.run(init_args, capture_output=True, text=True, check=False)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert "already prepared" in accepted.stdout
+
+    prepare_sandbox_files(tmp_path)
+    subprocess.run([str(stack), "-e", "dev", "--sandbox", "status"], env=env, check=True)
+    expected = str((tmp_path / ".openship/workspaces").resolve())
+    assert log.read_text().splitlines() == [expected]
 
 
 def test_stack_defaults_to_docker_when_both_engines_exist(tmp_path):

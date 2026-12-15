@@ -966,7 +966,40 @@ def _save_plan(
         # artifact store; a new step that names a dropped step's output is
         # refused by the plan contract instead of silently re-pointing at it.
         new_step_ids = {step.id for step in plan.steps}
-        unresolved = (live_bindings - verified) | skipped
+        settled_failed_steps: set[str] = set()
+        if isinstance(plan, TaskPlanV3):
+            failed_limit = 1 + TaskLimits().max_repairs_per_step
+            attempts_by_step: dict[str, dict[int, object]] = {}
+            for attempt_row in progress.attempts:
+                attempts_by_step.setdefault(attempt_row.step_id, {})[attempt_row.attempt] = (
+                    attempt_row
+                )
+            for bound_step_id in live_bindings - verified:
+                if bound_step_id in skipped:
+                    continue
+                step_bindings = [
+                    binding
+                    for binding in progress.call_bindings
+                    if binding.plan_revision == task.current_revision
+                    and binding.step_id == bound_step_id
+                ]
+                step_attempts = attempts_by_step.get(bound_step_id, {})
+                if (
+                    step_bindings
+                    and all(
+                        b.attempt in step_attempts
+                        and step_attempts[b.attempt].status == "failed"
+                        for b in step_bindings
+                    )
+                    and not any(
+                        a.status in ("running", "uncertain")
+                        for a in step_attempts.values()
+                    )
+                    and sum(1 for a in step_attempts.values() if a.status == "failed")
+                    < failed_limit
+                ):
+                    settled_failed_steps.add(bound_step_id)
+        unresolved = ((live_bindings - verified) - settled_failed_steps) | skipped
         dropped = referenced - (new_step_ids | archived_step_ids)
         if (not new_turn_plan and (dropped & unresolved)) or (
             progress.pending_decision is not None and (referenced - new_step_ids)

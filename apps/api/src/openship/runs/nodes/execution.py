@@ -45,7 +45,7 @@ from ...capabilities.policy import (
 from ...execution.errors import CapabilityError
 from ...execution.models import ToolOperation
 from ...providers.contracts import ChatMessage, ModelRequest, ToolCall, ToolDefinition
-from ...providers.errors import SAFE_MESSAGES, ProviderError
+from ...providers.errors import SAFE_MESSAGES, ProviderError, describe_validation
 from ...sandboxes.profiles import (
     MANAGED_PROFILE_IDS,
     TaskProfileError,
@@ -80,7 +80,7 @@ from ..tasks.allowances import (
     settle_dispatch_reservations,
 )
 from ..tasks.contracts import TaskCallBinding
-from ..tasks.inputs import bind_task_input, bind_workspace_reads_for_step
+from ..tasks.inputs import bind_task_input, bind_task_inputs_for_step
 from ..tasks.memory import (
     MemoryErrorV1,
     MemoryFindingV1,
@@ -185,6 +185,21 @@ def _policy_enabled_ids(session_factory, *, run_id, execution) -> frozenset[str]
         return policy.effective_ids - changed
 
 
+_SANDBOX_ARTIFACT_INPUT_CAPABILITIES = frozenset(
+    {"python_execute", "sandbox_analysis"}
+)
+
+
+def _should_bind_selected_task_inputs(
+    capability_id: str,
+    entry: ToolDefinitionEntry | None,
+) -> bool:
+    """Return True when the capability consumes verified artifact bytes as task inputs."""
+    if capability_id in _SANDBOX_ARTIFACT_INPUT_CAPABILITIES:
+        return True
+    return bool(getattr(entry, "requires_prior_read", False))
+
+
 def _selected_task_input_ids(
     arguments: dict,
     *,
@@ -200,33 +215,20 @@ def _selected_task_input_ids(
     return ()
 
 
-def _bind_workspace_inputs_for_step(
+def _bind_step_task_inputs(
     db,
     *,
     claim,
     task_id,
     plan_revision: int,
     step_id: str,
-    capability_id: str,
     selected_artifact_ids: tuple[UUID, ...],
-    requires_prior_read: bool | None = None,
 ):
-    """Bind committed read-origin inputs when the active capability requires prior reads."""
+    """Bind owned ready artifact inputs selected by a consuming step call."""
     if task_id is None or not selected_artifact_ids:
         return ()
-    if requires_prior_read is None:
-        try:
-            requires_prior_read = bool(
-                get_tool_definition_by_id(capability_id)
-                .to_descriptor()
-                .io_traits.requires_prior_read
-            )
-        except LookupError:
-            requires_prior_read = False
-    if not requires_prior_read:
-        return ()
     try:
-        return bind_workspace_reads_for_step(
+        return bind_task_inputs_for_step(
             db,
             claim=claim,
             task_id=task_id,
@@ -412,6 +414,20 @@ def _build_step_tool_definition(
     )
 
 
+def _effective_runtime_params(
+    step: Any,
+    *,
+    capability_id: str,
+    is_repair: bool,
+) -> dict[str, Any]:
+    """Return step runtime_params, allowing python_execute repair calls to update source."""
+    params = dict(getattr(step, "runtime_params", None) or {})
+    if is_repair and capability_id == "python_execute":
+        params.pop("source", None)
+        params.pop("source_id", None)
+    return params
+
+
 def _step_instruction(
     plan: TaskPlanV2,
     step: TaskStepV2,
@@ -421,6 +437,7 @@ def _step_instruction(
     excerpts: dict[str, tuple[bytes, int]] | None = None,
     repair_diagnosis: str | None = None,
     descriptor: CapabilityDescriptor | None = None,
+    is_repair: bool = False,
 ) -> str:
     artifact_names = {ref.id: ref.display_name or str(ref.id) for ref in catalog.artifact_refs}
     declared_inputs: list[str] = []
@@ -444,7 +461,16 @@ def _step_instruction(
         )
     if step.intent:
         lines.append(f"Intent: {step.intent}")
-    runtime_params = getattr(step, "runtime_params", None)
+    capability_id = (
+        step.capability.id
+        if getattr(step, "capability", None) is not None
+        else (descriptor.id if descriptor is not None else "")
+    )
+    runtime_params = _effective_runtime_params(
+        step,
+        capability_id=capability_id,
+        is_repair=is_repair or bool(repair_diagnosis),
+    )
     if runtime_params:
         lines.append(
             f"Pre-bound runtime parameters (fixed constraints): {json.dumps(runtime_params, sort_keys=True, separators=(',', ':'))}"
@@ -753,11 +779,40 @@ def _extract_failure_detail(
     return final_code, final_summary
 
 
+def _format_argument_validation_error(invalid: Exception) -> str:
+    if isinstance(invalid, ValidationError):
+        return describe_validation(invalid)
+    return str(invalid).strip() or invalid.__class__.__name__
+
+
+def _runtime_params_caused_validation_error(
+    runtime_params: dict[str, Any], invalid: Exception
+) -> bool:
+    if not runtime_params or not isinstance(invalid, ValidationError):
+        return False
+    errors = invalid.errors()
+    return bool(errors) and all(
+        bool(err.get("loc")) and str(err["loc"][0]) in runtime_params
+        for err in errors
+    )
+
+
+def _tool_argument_correction_prompt(tool_name: str, detail: str) -> str:
+    return (
+        f"Your previous tool call for {tool_name} was rejected because its arguments "
+        f"failed schema validation: {detail} Call {tool_name} again with valid arguments "
+        "matching the schema."
+    )
+
+
 def build_nodes(
     *,
     runtime_factory: Callable[[], SessionRuntime],
+    corrections: int = 0,
 ) -> dict[str, Callable]:
     """The named stage nodes this module owns, over one live runtime factory."""
+    if not isinstance(corrections, int) or isinstance(corrections, bool) or corrections < 0:
+        raise ValueError("corrections must not be negative")
 
     def task_step(state: dict) -> dict:
         runtime = runtime_factory()
@@ -997,26 +1052,34 @@ def build_nodes(
             and (cursor.get("repair_step_id") in (None, step_now.id))
             else None
         )
-        request = ModelRequest(
-            messages=base.messages
-            + (
-                ChatMessage(
-                    role="user",
-                    content=_step_instruction(
-                        plan,
-                        step_now,
-                        catalog=catalog,
-                        execution=runtime.execution,
-                        excerpts=excerpts,
-                        repair_diagnosis=repair_diagnosis,
-                        descriptor=descriptor,
-                    ),
-                ),
-            ),
-            tools=(tool_definition,),
-            tool_choice="auto",
-            max_output_tokens=runtime.model_config.limits.max_output_tokens,
+        instruction_content = _step_instruction(
+            plan,
+            step_now,
+            catalog=catalog,
+            execution=runtime.execution,
+            excerpts=excerpts,
+            repair_diagnosis=repair_diagnosis,
+            descriptor=descriptor,
+            is_repair=attempt > 1 or bool(repair_diagnosis),
         )
+        runtime_params = _effective_runtime_params(
+            step_now,
+            capability_id=ref.id,
+            is_repair=attempt > 1 or bool(repair_diagnosis),
+        )
+        correction_messages: list[ChatMessage] = []
+
+        def build_request() -> ModelRequest:
+            return ModelRequest(
+                messages=base.messages
+                + (ChatMessage(role="user", content=instruction_content),)
+                + tuple(correction_messages),
+                tools=(tool_definition,),
+                tool_choice="auto",
+                max_output_tokens=runtime.model_config.limits.max_output_tokens,
+            )
+
+        request = build_request()
 
         stage_key = StageKey(
             session_id=runtime.execution.session_id,
@@ -1100,6 +1163,12 @@ def build_nodes(
             reservation_replayed = reservation.replayed
             admitted = True
 
+        class _InvalidToolArguments(Exception):
+            def __init__(self, detail: str, cause: Exception) -> None:
+                self.detail = detail
+                self.cause = cause
+                super().__init__(detail)
+
         def parse(generated):
             attempt_id = getattr(runtime.clients, "last_attempt_id", None)
             turn_ordinal = None
@@ -1123,6 +1192,32 @@ def build_nodes(
                     "unsupported_capability",
                     safe_message="the model asked for a tool this plan step does not own.",
                 )
+            if serialized_calls:
+                raw_args = serialized_calls[0]["arguments"]
+                if not isinstance(raw_args, dict):
+                    raise _InvalidToolArguments(
+                        "tool call arguments must be a JSON object.",
+                        ValueError("expected JSON object"),
+                    )
+                merged_args = (
+                    {**raw_args, **runtime_params}
+                    if runtime_params
+                    else dict(raw_args)
+                )
+                try:
+                    definition.validate_arguments(merged_args)
+                except (ValidationError, TypeError, ValueError) as invalid:
+                    detail = _format_argument_validation_error(invalid)
+                    if _runtime_params_caused_validation_error(runtime_params, invalid):
+                        raise ProviderError(
+                            "invalid_request",
+                            safe_message=(
+                                "tool call arguments failed validation against the "
+                                f"capability schema: {detail}"
+                            ),
+                            cause=invalid,
+                        ) from invalid
+                    raise _InvalidToolArguments(detail, invalid) from invalid
             return {
                 "text": _text_of(generated),
                 "tool_calls": serialized_calls,
@@ -1170,13 +1265,33 @@ def build_nodes(
                     pass
 
         try:
-            generated = runtime.run_stage(
-                "step_turn",
-                lambda: request,
-                key=stage_key,
-                parse=parse,
-                before=admit,
-            )
+            generated = None
+            for correction_attempt in range(corrections + 1):
+                try:
+                    generated = runtime.run_stage(
+                        "step_turn",
+                        build_request,
+                        key=stage_key,
+                        parse=parse,
+                        before=admit,
+                    )
+                    break
+                except _InvalidToolArguments as invalid:
+                    if correction_attempt >= corrections:
+                        raise ProviderError(
+                            "invalid_request",
+                            safe_message=(
+                                "tool call arguments failed validation against the "
+                                f"capability schema: {invalid.detail}"
+                            ),
+                            cause=invalid.cause,
+                        ) from invalid.cause
+                    correction_messages.append(
+                        ChatMessage(
+                            role="user",
+                            content=_tool_argument_correction_prompt(ref.id, invalid.detail),
+                        )
+                    )
             stage_returned = True
             tool_calls = generated.get("tool_calls") or ()
             if not tool_calls:
@@ -1208,21 +1323,23 @@ def build_nodes(
                     "invalid_request",
                     safe_message="tool call arguments must be a JSON object.",
                 )
-            runtime_params = getattr(step_now, "runtime_params", None) or {}
             arguments = (
                 {**raw_arguments, **runtime_params}
                 if runtime_params
                 else dict(raw_arguments)
             )
-            if runtime_params:
-                try:
-                    definition.validate_arguments(arguments)
-                except (ValidationError, TypeError, ValueError) as invalid:
-                    raise ProviderError(
-                        "invalid_request",
-                        safe_message="tool call arguments failed validation against the capability schema.",
-                        cause=invalid,
-                    ) from invalid
+            try:
+                definition.validate_arguments(arguments)
+            except (ValidationError, TypeError, ValueError) as invalid:
+                detail = _format_argument_validation_error(invalid)
+                raise ProviderError(
+                    "invalid_request",
+                    safe_message=(
+                        "tool call arguments failed validation against the "
+                        f"capability schema: {detail}"
+                    ),
+                    cause=invalid,
+                ) from invalid
             turn_ordinal = int(generated["model_turn_ordinal"])
             logical_call_id = f"model:{turn_ordinal}:call:0"
             provider_call_id = f"run:{runtime.run_id}:{logical_call_id}"
@@ -1512,28 +1629,26 @@ def build_nodes(
 
                 item_inputs = list(base_inputs)
                 already_bound = {item.id for item in item_inputs}
-                call_selected = tuple(
-                    item
-                    for item in _selected_task_input_ids(
-                        item_arguments, entry=definition
+                call_selected = (
+                    tuple(
+                        item
+                        for item in _selected_task_input_ids(
+                            item_arguments, entry=definition
+                        )
+                        if item not in already_bound
                     )
-                    if item not in already_bound
+                    if _should_bind_selected_task_inputs(capability_id, definition)
+                    else ()
                 )
                 if call_selected:
                     with session_factory() as db:
-                        for bound in _bind_workspace_inputs_for_step(
+                        for bound in _bind_step_task_inputs(
                             db,
                             claim=runtime.claim,
                             task_id=plan.task_id,
                             plan_revision=plan.revision,
                             step_id=step_id,
-                            capability_id=capability_id,
                             selected_artifact_ids=call_selected,
-                            requires_prior_read=(
-                                descriptor.io_traits.requires_prior_read
-                                if descriptor is not None
-                                else None
-                            ),
                         ):
                             if bound.artifact is not None and bound.artifact.id not in {
                                 r.id for r in item_inputs
@@ -1879,41 +1994,42 @@ def build_nodes(
             # an admitted upload would refuse the step that legitimately names it.
             try:
                 definition = get_tool_definition_by_id(capability_id)
-                descriptor = definition.to_descriptor()
             except LookupError:
                 definition = None
-                descriptor = None
             raw_arguments = json.loads(cursor.get("arguments_json") or "{}")
             if not isinstance(raw_arguments, dict):
                 raise ProviderError(
                     "invalid_request",
                     safe_message="tool call arguments must be a JSON object.",
                 )
-            runtime_params = getattr(step, "runtime_params", None) or {}
+            runtime_params = _effective_runtime_params(
+                step,
+                capability_id=capability_id,
+                is_repair=int(cursor.get("attempt") or 1) > 1
+                or bool(cursor.get("repair_diagnosis")),
+            )
             call_arguments = (
                 {**raw_arguments, **runtime_params}
                 if runtime_params
                 else raw_arguments
             )
             already_bound = {item.id for item in inputs}
-            call_selected = tuple(
-                item
-                for item in _selected_task_input_ids(call_arguments, entry=definition)
-                if item not in already_bound
+            call_selected = (
+                tuple(
+                    item
+                    for item in _selected_task_input_ids(call_arguments, entry=definition)
+                    if item not in already_bound
+                )
+                if _should_bind_selected_task_inputs(capability_id, definition)
+                else ()
             )
-            for bound in _bind_workspace_inputs_for_step(
+            for bound in _bind_step_task_inputs(
                 db,
                 claim=runtime.claim,
                 task_id=plan.task_id,
                 plan_revision=plan.revision,
                 step_id=step_id,
-                capability_id=capability_id,
                 selected_artifact_ids=call_selected,
-                requires_prior_read=(
-                    descriptor.io_traits.requires_prior_read
-                    if descriptor is not None
-                    else None
-                ),
             ):
                 if bound.artifact is not None and bound.artifact.id not in {
                     ref.id for ref in inputs

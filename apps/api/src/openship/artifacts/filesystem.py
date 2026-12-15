@@ -15,40 +15,35 @@ from typing import BinaryIO
 
 from src.openship.artifacts.contracts import ArtifactRef, StagedArtifact
 from src.openship.config import settings
+from src.openship.workspace.posix import (
+    _NOFOLLOW,
+    PosixStorageError,
+    open_dir_rel,
+    open_regular_file,
+    open_root_fd,
+    read_storage_id,
+    safe_rel_parts,
+    write_all,
+    write_storage_id,
+)
 
 
 class ArtifactStorageError(RuntimeError):
     """A storage operation could not prove the configured bytes are safe."""
 
 
-_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_FILE_FLAGS = os.O_RDONLY | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
-
-
 def _safe_parts(key: str) -> tuple[str, ...]:
-    if (
-        not isinstance(key, str)
-        or not key
-        or len(key.encode("utf-8", "strict")) > 1024
-        or key.startswith("/")
-        or "\\" in key
-        or any(ord(char) < 32 or ord(char) == 127 for char in key)
-    ):
-        raise ArtifactStorageError("artifact storage key is invalid")
-    parts = tuple(key.split("/"))
-    if any(part in ("", ".", "..") for part in parts):
-        raise ArtifactStorageError("artifact storage key is invalid")
-    return parts
+    try:
+        return safe_rel_parts(key, allow_root=False)
+    except PosixStorageError as exc:
+        raise ArtifactStorageError("artifact storage key is invalid") from exc
 
 
-def _write_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    while view:
-        written = os.write(fd, view)
-        if written <= 0:
-            raise ArtifactStorageError("artifact storage write was incomplete")
-        view = view[written:]
+def _write_bytes(fd: int, data: bytes) -> None:
+    try:
+        write_all(fd, data)
+    except PosixStorageError as exc:
+        raise ArtifactStorageError("artifact storage write was incomplete") from exc
 
 
 def _strict_object_pairs(pairs):
@@ -79,35 +74,37 @@ def _validate_json_depth(value) -> None:
 class LocalArtifactStore:
     """A POSIX directory tree anchored by an operator-controlled storage ID."""
 
-    def __init__(self, root: Path, storage_id: uuid.UUID):
+    def __init__(
+        self,
+        root: Path,
+        storage_id: uuid.UUID,
+        *,
+        anchor_root: Path | None = None,
+    ):
         self.root = Path(root)
         self.storage_id = storage_id
+        self.anchor_root = Path(anchor_root) if anchor_root is not None else self.root
+
+    @staticmethod
+    def _open_root_path(path: Path, label: str) -> int:
+        try:
+            return open_root_fd(path, label=label)
+        except PosixStorageError as exc:
+            raise ArtifactStorageError(str(exc)) from exc
 
     def _open_root(self) -> int:
-        if os.name != "posix":
-            raise ArtifactStorageError("artifact storage requires a local POSIX filesystem")
-        try:
-            before = os.lstat(self.root)
-        except OSError as exc:
-            raise ArtifactStorageError("artifact storage root is unavailable") from exc
-        if stat.S_ISLNK(before.st_mode) or not stat.S_ISDIR(before.st_mode):
-            raise ArtifactStorageError("artifact storage root is not a real directory")
-        try:
-            fd = os.open(self.root, _DIRECTORY_FLAGS | _NOFOLLOW)
-        except OSError as exc:
-            raise ArtifactStorageError("artifact storage root is unavailable") from exc
-        after = os.fstat(fd)
-        if not stat.S_ISDIR(after.st_mode) or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-            os.close(fd)
-            raise ArtifactStorageError("artifact storage root changed during access")
-        return fd
+        return self._open_root_path(self.root, "artifact storage root")
 
     def open_staged_verified(self, staged: StagedArtifact) -> BinaryIO:
         """Open only the caller's verified staging file for content validation."""
         self.verify()
         parent_fd, leaf = self._open_parent(staged.relative_staging_key, create=False)
+        assert parent_fd is not None
         try:
-            fd = os.open(leaf, _FILE_FLAGS, dir_fd=parent_fd)
+            try:
+                fd, _ = open_regular_file(parent_fd, leaf)
+            except PosixStorageError as exc:
+                raise ArtifactStorageError("artifact staging file is unavailable") from exc
         finally:
             os.close(parent_fd)
         try:
@@ -155,7 +152,7 @@ class LocalArtifactStore:
                     raise ArtifactStorageError("artifact text must be valid UTF-8") from None
                 if "\x00" in decoded:
                     raise ArtifactStorageError("artifact text must not contain NUL")
-                _write_all(fd, data)
+                _write_bytes(fd, data)
                 digest.update(data)
 
             await receive(write)
@@ -188,126 +185,163 @@ class LocalArtifactStore:
             os.close(parent_fd)
 
     @staticmethod
-    def _read_marker(root_fd: int) -> uuid.UUID:
+    def _read_marker(anchor_fd: int) -> uuid.UUID:
         try:
-            fd = os.open(".storage-id", _FILE_FLAGS, dir_fd=root_fd)
-        except OSError as exc:
+            return read_storage_id(anchor_fd)
+        except PosixStorageError as exc:
             raise ArtifactStorageError("artifact storage identity marker is unavailable") from exc
+
+    @staticmethod
+    def _ensure_empty_unmarked_subdir(anchor_fd: int, name: str) -> None:
         try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 64:
-                raise ArtifactStorageError("artifact storage identity marker is invalid")
-            data = os.read(fd, 65)
-            if len(data) > 64:
-                raise ArtifactStorageError("artifact storage identity marker is invalid")
-            try:
-                return uuid.UUID(data.decode("ascii").strip())
-            except (UnicodeDecodeError, ValueError) as exc:
-                raise ArtifactStorageError("artifact storage identity marker is invalid") from exc
+            sub_fd = open_dir_rel(anchor_fd, (name,), create=False)
+        except PosixStorageError as exc:
+            raise ArtifactStorageError(
+                "refusing to initialize a non-empty artifact root without its identity marker"
+            ) from exc
+        assert sub_fd is not None
+        try:
+            if os.listdir(sub_fd):
+                raise ArtifactStorageError(
+                    "refusing to initialize a non-empty artifact root without its identity marker"
+                )
         finally:
-            os.close(fd)
+            os.close(sub_fd)
 
     def initialize(self) -> None:
-        """Create the root and marker only when the operator explicitly initializes it."""
+        """Create the anchor/root layout and `.storage-id` when explicitly initialized."""
+        unified = self.anchor_root != self.root
         try:
-            self.root.mkdir(parents=True, exist_ok=True)
+            self.anchor_root.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise ArtifactStorageError("artifact storage root could not be initialized") from exc
-        root_fd = self._open_root()
+
+        anchor_fd = self._open_root_path(self.anchor_root, "artifact storage anchor")
         try:
             try:
-                existing = self._read_marker(root_fd)
-            except ArtifactStorageError:
-                if os.listdir(root_fd):
+                existing = read_storage_id(anchor_fd)
+            except PosixStorageError as exc:
+                if exc.code != "path_not_found":
                     raise ArtifactStorageError(
-                        "refusing to initialize a non-empty artifact root without its identity marker"
-                    )
+                        "artifact storage identity marker is invalid"
+                    ) from exc
+
+                entries = os.listdir(anchor_fd)
+                if not unified:
+                    if entries:
+                        raise ArtifactStorageError(
+                            "refusing to initialize a non-empty artifact root without its identity marker"
+                        )
+                else:
+                    allowed = {"workspaces"}
+                    if self.root.parent == self.anchor_root:
+                        allowed.add(self.root.name)
+                    for name in entries:
+                        if name not in allowed:
+                            raise ArtifactStorageError(
+                                "refusing to initialize a non-empty artifact root without its identity marker"
+                            )
+                        self._ensure_empty_unmarked_subdir(anchor_fd, name)
+                    if self.root.parent != self.anchor_root and os.path.lexists(self.root):
+                        extra_fd = self._open_root()
+                        try:
+                            if os.listdir(extra_fd):
+                                raise ArtifactStorageError(
+                                    "refusing to initialize a non-empty artifact root without its identity marker"
+                                )
+                        finally:
+                            os.close(extra_fd)
                 try:
-                    marker_fd = os.open(
-                        ".storage-id",
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-                        0o600,
-                        dir_fd=root_fd,
-                    )
-                except OSError as exc:
-                    raise ArtifactStorageError("artifact storage identity marker could not be created") from exc
-                try:
-                    _write_all(marker_fd, (str(self.storage_id) + "\n").encode("ascii"))
-                    os.fsync(marker_fd)
-                finally:
-                    os.close(marker_fd)
-                os.fsync(root_fd)
+                    write_storage_id(anchor_fd, self.storage_id, exclusive=True)
+                except PosixStorageError as write_exc:
+                    raise ArtifactStorageError(
+                        "artifact storage identity marker could not be created"
+                    ) from write_exc
             else:
                 if existing != self.storage_id:
-                    raise ArtifactStorageError("artifact storage identity does not match configuration")
+                    raise ArtifactStorageError(
+                        "artifact storage identity does not match configuration"
+                    )
+
+            if unified:
+                try:
+                    ws_fd = open_dir_rel(
+                        anchor_fd, ("workspaces",), create=True, mode=0o755, fsync_created=True
+                    )
+                    assert ws_fd is not None
+                    os.close(ws_fd)
+                    if self.root.parent == self.anchor_root:
+                        art_fd = open_dir_rel(
+                            anchor_fd,
+                            (self.root.name,),
+                            create=True,
+                            mode=0o755,
+                            fsync_created=True,
+                        )
+                        assert art_fd is not None
+                        os.close(art_fd)
+                    else:
+                        self.root.mkdir(parents=True, exist_ok=True)
+                except (OSError, PosixStorageError) as exc:
+                    raise ArtifactStorageError(
+                        "artifact storage root could not be initialized"
+                    ) from exc
         finally:
-            os.close(root_fd)
+            os.close(anchor_fd)
         self.verify()
 
     def verify(self) -> None:
-        """Check that the existing root is still the configured storage volume."""
-        root_fd = self._open_root()
+        """Check that the existing anchor and artifact root match configuration."""
+        anchor_fd = self._open_root_path(self.anchor_root, "artifact storage anchor")
         try:
-            if self._read_marker(root_fd) != self.storage_id:
-                raise ArtifactStorageError("artifact storage identity does not match configuration")
+            if self._read_marker(anchor_fd) != self.storage_id:
+                raise ArtifactStorageError(
+                    "artifact storage identity does not match configuration"
+                )
         finally:
+            os.close(anchor_fd)
+        if self.anchor_root != self.root:
+            root_fd = self._open_root()
             os.close(root_fd)
 
-    @staticmethod
-    def _open_directory(parent_fd: int, name: str, *, create: bool) -> int:
-        if name in ("", ".", "..") or "/" in name or "\\" in name:
-            raise ArtifactStorageError("artifact storage path component is invalid")
-        if create:
-            try:
-                os.mkdir(name, 0o700, dir_fd=parent_fd)
-                os.fsync(parent_fd)
-            except FileExistsError:
-                pass
-            except OSError as exc:
-                raise ArtifactStorageError("artifact storage directory could not be created") from exc
+    def _open_directory_chain(
+        self, root_fd: int, parts: tuple[str, ...], *, create: bool
+    ) -> int:
         try:
-            fd = os.open(name, _DIRECTORY_FLAGS | _NOFOLLOW, dir_fd=parent_fd)
-        except OSError as exc:
-            raise ArtifactStorageError("artifact storage path contains a non-directory or link") from exc
-        if not stat.S_ISDIR(os.fstat(fd).st_mode):
-            os.close(fd)
-            raise ArtifactStorageError("artifact storage path contains a non-directory")
-        return fd
+            fd = open_dir_rel(
+                root_fd, parts, create=create, mode=0o700, fsync_created=create
+            )
+            assert fd is not None
+            return fd
+        except PosixStorageError as exc:
+            raise ArtifactStorageError(
+                "artifact storage path contains a non-directory or link"
+            ) from exc
 
-    def _open_directory_chain(self, root_fd: int, parts: tuple[str, ...], *, create: bool) -> int:
-        current = os.dup(root_fd)
-        try:
-            for part in parts:
-                next_fd = self._open_directory(current, part, create=create)
-                os.close(current)
-                current = next_fd
-            return current
-        except Exception:
-            os.close(current)
-            raise
-
-    def _open_parent(self, key: str, *, create: bool, missing_ok: bool = False) -> tuple[int | None, str]:
+    def _open_parent(
+        self, key: str, *, create: bool, missing_ok: bool = False
+    ) -> tuple[int | None, str]:
         parts = _safe_parts(key)
         if len(parts) < 2:
             raise ArtifactStorageError("artifact storage key must include a directory")
         root_fd = self._open_root()
-        current = os.dup(root_fd)
         try:
-            for part in parts[:-1]:
-                try:
-                    next_fd = self._open_directory(current, part, create=create)
-                except ArtifactStorageError as exc:
-                    if missing_ok and isinstance(exc.__cause__, FileNotFoundError):
-                        return None, parts[-1]
-                    raise
-                os.close(current)
-                current = next_fd
-            parent_fd = current
-            current = -1
+            parent_fd = open_dir_rel(
+                root_fd,
+                parts[:-1],
+                create=create,
+                mode=0o700,
+                missing_ok=missing_ok,
+                fsync_created=create,
+            )
+        except PosixStorageError as exc:
+            raise ArtifactStorageError(
+                "artifact storage path contains a non-directory or link"
+            ) from exc
         finally:
-            if current >= 0:
-                os.close(current)
             os.close(root_fd)
+        if parent_fd is None:
+            return None, parts[-1]
         return parent_fd, parts[-1]
 
     def _staging_key(self, artifact_id: uuid.UUID, project_id=None, conversation_id=None) -> str:
@@ -367,7 +401,7 @@ class LocalArtifactStore:
                             raise ArtifactStorageError("artifact text must be valid UTF-8") from exc
                         if "\x00" in decoded:
                             raise ArtifactStorageError("artifact text must not contain NUL")
-                    _write_all(fd, data)
+                    _write_bytes(fd, data)
                     digest.update(data)
                 if not is_image:
                     try:
@@ -460,7 +494,10 @@ class LocalArtifactStore:
                 raise ArtifactStorageError("artifact destination key is invalid")
             root_fd = self._open_root()
             target_fd = self._open_directory_chain(root_fd, target_parts[:-1], create=True)
-            file_fd = os.open(source_name, _FILE_FLAGS, dir_fd=source_fd)
+            try:
+                file_fd, source_info = open_regular_file(source_fd, source_name)
+            except PosixStorageError as exc:
+                raise ArtifactStorageError("artifact staging file is unavailable") from exc
             self._verify_open_file(file_fd, staged.observed)
             try:
                 os.link(
@@ -473,7 +510,6 @@ class LocalArtifactStore:
             except OSError as exc:
                 raise ArtifactStorageError("artifact destination already exists or cannot be published") from exc
             target_info = os.stat(target_parts[-1], dir_fd=target_fd, follow_symlinks=False)
-            source_info = os.fstat(file_fd)
             if (target_info.st_dev, target_info.st_ino) != (source_info.st_dev, source_info.st_ino):
                 os.unlink(target_parts[-1], dir_fd=target_fd)
                 raise ArtifactStorageError("artifact staging file changed during publication")
@@ -521,10 +557,11 @@ class LocalArtifactStore:
         """Return an open descriptor only after its regular-file bytes and digest verify."""
         self.verify()
         parent_fd, leaf = self._open_parent(artifact.relative_storage_key, create=False)
+        assert parent_fd is not None
         try:
             try:
-                fd = os.open(leaf, _FILE_FLAGS, dir_fd=parent_fd)
-            except OSError as exc:
+                fd, _ = open_regular_file(parent_fd, leaf)
+            except PosixStorageError as exc:
                 raise ArtifactStorageError("artifact file is unavailable") from exc
         finally:
             os.close(parent_fd)
@@ -545,14 +582,13 @@ class LocalArtifactStore:
             return False
         try:
             try:
-                fd = os.open(leaf, _FILE_FLAGS, dir_fd=parent_fd)
-            except FileNotFoundError:
-                return False
-            except OSError as exc:
+                fd, opened = open_regular_file(parent_fd, leaf)
+            except PosixStorageError as exc:
+                if exc.code == "path_not_found":
+                    return False
                 raise ArtifactStorageError("artifact file is not safe to remove") from exc
             try:
                 self._verify_open_file(fd, artifact)
-                opened = os.fstat(fd)
                 current = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
                 if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
                     raise ArtifactStorageError("artifact file changed before removal")
@@ -573,15 +609,12 @@ class LocalArtifactStore:
             return False
         try:
             try:
-                fd = os.open(leaf, _FILE_FLAGS, dir_fd=parent_fd)
-            except FileNotFoundError:
-                return False
-            except OSError as exc:
+                fd, info = open_regular_file(parent_fd, leaf)
+            except PosixStorageError as exc:
+                if exc.code == "path_not_found":
+                    return False
                 raise ArtifactStorageError("staging file is not safe to remove") from exc
             try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise ArtifactStorageError("staging file is not a private regular file")
                 current = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
                 if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
                     raise ArtifactStorageError("staging file changed before removal")
@@ -608,15 +641,12 @@ class LocalArtifactStore:
             return False
         try:
             try:
-                fd = os.open(leaf, _FILE_FLAGS, dir_fd=parent_fd)
-            except FileNotFoundError:
-                return False
-            except OSError as exc:
+                fd, opened = open_regular_file(parent_fd, leaf)
+            except PosixStorageError as exc:
+                if exc.code == "path_not_found":
+                    return False
                 raise ArtifactStorageError("unpublished artifact is not safe to remove") from exc
             try:
-                opened = os.fstat(fd)
-                if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
-                    raise ArtifactStorageError("unpublished artifact is not a private regular file")
                 if expected_size is not None and opened.st_size != expected_size:
                     raise ArtifactStorageError("unpublished artifact size changed")
                 if expected_sha256 is not None:

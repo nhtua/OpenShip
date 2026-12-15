@@ -467,6 +467,12 @@ class NativeJourney:
         monkeypatch.setattr(
             "src.openship.artifacts.routes.configured_store", lambda: store
         )
+        from src.openship.workspace.store import ConversationWorkspaceStore
+
+        self.workspace_root = self.tmp_path / "workspaces"
+        self.workspace_root.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(settings, "workspace_root", self.workspace_root)
+        self.workspace_store = ConversationWorkspaceStore(self.workspace_root)
         self.conversation_id: str | None = None
         self.worker_restarts = 0
         #: Manual outcomes this journey asks the maintained import door to
@@ -1106,7 +1112,14 @@ class NativeJourney:
 
     def enable_workspace(self) -> None:
         """Enable the maintained workspace abilities over the real store."""
-        self.enable_capabilities("workspace_list_files", "workspace_read_file")
+        self.enable_capabilities("workspace_read")
+
+    def seed_workspace_file(self, path: str, content: str) -> dict:
+        """Seed one UTF-8 file in the current conversation's real workspace."""
+        assert self.conversation_id is not None, "no conversation to seed workspace for"
+        return self.workspace_store.write_file(
+            uuid.UUID(self.conversation_id), path, content
+        )
 
     @property
     def requests(self) -> int:

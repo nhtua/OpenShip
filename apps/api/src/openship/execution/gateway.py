@@ -47,6 +47,7 @@ from src.openship.runs.models import Run
 from src.openship.runs.queue import Claim
 from src.openship.sandboxes.reports import PythonToolFailure
 from src.openship.tools.search.contracts import SearchEnvelope
+from src.openship.workspace.store import WorkspaceStoreError
 
 from .admission import (
     acquire_execution_slot,
@@ -131,8 +132,32 @@ _PRE_DISPATCH_MESSAGES = {
     "artifact_storage_unavailable": "Conversation artifact storage is unavailable.",
     "artifact_quota_exceeded": "Conversation artifact storage quota is full.",
     "artifact_publication_failed": "The search result could not be retained safely.",
+    "artifact_too_large": "The workspace file exceeds the maximum allowed artifact size.",
+    "unsupported_artifact_type": "The workspace file type or content is not supported as an artifact.",
+    "artifact_request_conflict": "The artifact registration request conflicts with an earlier request.",
     "invalid_tool_output": "The maintained tool returned an invalid result.",
     "workspace_unavailable": "The conversation workspace is unavailable.",
+    "invalid_conversation_id": "The conversation workspace identifier is invalid.",
+    "invalid_path": "The requested workspace path is invalid.",
+    "symlink_not_allowed": "Symbolic links are not allowed in the conversation workspace.",
+    "not_regular_file": "The requested workspace path is not a regular file.",
+    "path_not_found": "The requested workspace path was not found.",
+    "already_exists": "The target workspace path already exists.",
+    "not_a_directory": "The requested workspace path is not a directory.",
+    "is_a_directory": "The requested workspace path is a directory.",
+    "directory_not_empty": "The target workspace directory is not empty.",
+    "binary_file": "The requested workspace file is binary and cannot be read as text.",
+    "quota_exceeded": "The conversation workspace quota has been exceeded.",
+    "file_too_large": "The workspace file exceeds the allowed size limit.",
+    "edit_conflict": "The workspace file changed since it was last read.",
+    "edit_not_found": "The target text to edit was not found in the workspace file.",
+    "edit_ambiguous": "The target text to edit matched multiple locations in the workspace file.",
+    "invalid_pattern": "The requested search pattern is invalid.",
+    "search_timeout": "The workspace search exceeded its time limit.",
+    "workspace_io_error": "The conversation workspace encountered an I/O error.",
+    "project_archived": "Restore this project before modifying its workspace.",
+    "conversation_archived": "Restore this conversation before modifying its workspace.",
+    "invalid_arguments": "The workspace tool arguments are invalid.",
     "artifact_not_found": "The requested file is not available in this conversation.",
     "invalid_cursor": "The pagination cursor is invalid.",
     "invalid_offset": "The requested byte offset is invalid.",
@@ -144,6 +169,8 @@ _PRE_DISPATCH_MESSAGES = {
     "python_exception": "The Python program ended with an unhandled exception.",
     "python_process_failed": "The Python program exited with a failure status.",
     "python_output_invalid": "The Python program completed but its declared outputs were invalid.",
+    "python_source_identical_retry": "The Python source code is identical to a previous failed attempt; modify the code before retrying.",
+    "python_source_lineage_invalid": "The Python source code does not match the authorized task step lineage.",
 }
 _PRE_DISPATCH_MESSAGES.update(
     {
@@ -227,13 +254,25 @@ class ToolGateway:
             raise
 
         store = context.artifact_store
+        workspace_store = context.workspace_store
         needs_workspace = "conversation_workspace" in manifest.enablement_requirements
-        needs_store = needs_workspace or bool(manifest.outputs)
-        store_error_code = (
-            "workspace_unavailable"
-            if needs_workspace
-            else "artifact_storage_unavailable"
-        )
+        if needs_workspace:
+            if workspace_store is None:
+                return self._finish_before_dispatch(
+                    claim,
+                    operation_id,
+                    "workspace_unavailable",
+                )
+            try:
+                workspace_store.verify()
+            except WorkspaceStoreError:
+                return self._finish_before_dispatch(
+                    claim,
+                    operation_id,
+                    "workspace_unavailable",
+                )
+        needs_store = bool(manifest.outputs) or manifest.id == "workspace_register_artifact"
+        store_error_code = "artifact_storage_unavailable"
         if needs_store and store is None:
             return self._finish_before_dispatch(
                 claim,
@@ -356,7 +395,12 @@ class ToolGateway:
                     64 * 1024,
                 )
             ),
-            reserve_output=bool(manifest.outputs),
+            # Review C5: register declares a manifest output alias, but it
+            # reserves its own artifact inside the handler under the
+            # alias-scoped request key; the gateway's generic pre-reservation
+            # shapes (search/upload/analysis) do not fit it.
+            reserve_output=bool(manifest.outputs)
+            and manifest.id != "workspace_register_artifact",
             artifact_kind=definition.artifact_kind or "search_result",
             artifact_name=definition.artifact_name,
         )
@@ -413,6 +457,7 @@ class ToolGateway:
                 if aws_broker is not None
                 else None
             ),
+            workspace_store=workspace_store,
         )
         runtime_context._aws_accesses = runtime_accesses
         slot_lost = asyncio.Event()
@@ -420,7 +465,14 @@ class ToolGateway:
         renewal = asyncio.create_task(
             self._renew_slot(claim, slot_id, slot_lost, control)
         )
-        if manifest.effect == "read_only_local":
+        # Review C4 / plan Task 21: the serving branch is the definition's
+        # dispatch surface, derived from the runtime facts this call needs (the
+        # sandbox profile) - not the manifest's `effect` label. `effect` states
+        # what the call may do to the world and drives the mutation gates;
+        # keying the branch on it forced a profile-backed local mutation onto the
+        # in-process path, which cannot publish an observation, stage output
+        # files, or map a typed Python failure.
+        if definition.dispatch_surface == "local":
             local_result = None
             local_failure = None
             try:
@@ -930,6 +982,16 @@ class ToolGateway:
             error=ToolFailure(code=code, message=_PRE_DISPATCH_MESSAGES[code]),
         )
 
+    def _release_staged_diagnostic(self, staged) -> None:
+        if staged is None:
+            return
+        with self._session_factory() as cleanup_db:
+            try:
+                release_artifact_reservation(cleanup_db, staged.id)
+                cleanup_db.commit()
+            except Exception:  # noqa: BLE001 - reservation cleanup is best-effort.
+                cleanup_db.rollback()
+
     def _publish_python_failure(self, claim, operation_id, attempt_id, failure, store, context):
         """Publish a typed failed Python report as durable evidence."""
         staged = None
@@ -956,17 +1018,19 @@ class ToolGateway:
             return result
         except ToolPublicationError as refused:
             db.rollback()
-            if staged is not None:
-                with self._session_factory() as cleanup_db:
-                    try:
-                        release_artifact_reservation(cleanup_db, staged.id)
-                        cleanup_db.commit()
-                    except Exception:  # noqa: BLE001 - reservation cleanup is best-effort.
-                        cleanup_db.rollback()
+            self._release_staged_diagnostic(staged)
             if refused.code == "lease_lost":
                 return self._interrupted(operation_id, refused.code)
             return self._finish_failure(
                 claim, operation_id, attempt_id, refused.code
+            )
+        except ValueError:
+            # Validation failures occur before db.commit(), so settle the operation
+            # as failed instead of stranding it as an uncertain commit.
+            db.rollback()
+            self._release_staged_diagnostic(staged)
+            return self._finish_failure(
+                claim, operation_id, attempt_id, "invalid_tool_output"
             )
         except Exception:  # noqa: BLE001 - never redispatch after uncertain state.
             db.rollback()

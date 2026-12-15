@@ -53,12 +53,13 @@ from tests.test_task_continuation_handoff import (
 pytestmark = pytest.mark.postgres
 
 #: The installed Alembic head and the revision-file count of the installed
-#: chain (planning049, the single-run-per-conversation revision over Task 1's
-#: additive planning048 over planning047): the same pin as
-#: ``test_planning_v2_migration_postgres.py``. The chain and settled-stop
+#: chain (planning051, the workspace artifact path addition over the
+#: workspace-layout drop planning050 over the single-run
+#: planning049 over Task 1's additive planning048 over planning047): the same pin
+#: as ``test_planning_v2_migration_postgres.py``. The chain and settled-stop
 #: claims below are about behavior at head, not about these literals.
-INSTALLED_HEAD_REVISION = "planning049"
-INSTALLED_REVISION_COUNT = 49
+INSTALLED_HEAD_REVISION = "planning051"
+INSTALLED_REVISION_COUNT = 51
 
 
 def _run_alembic(api_root: Path, tmp_path: Path, url: str, *args: str):
@@ -84,8 +85,8 @@ def test_fresh_chain_to_046_settles_a_resolved_stop_on_pg(owned_schema, tmp_path
     live session authority, with no grant and no successor minted."""
     _, url, _ = owned_schema
     api_root = Path(__file__).parents[2]
-    #: Chain-file count and head tie to the INSTALLED chain (planning049, the
-    #: single-run-per-conversation revision): the claims below are about the
+    #: Chain-file count and head tie to the INSTALLED chain (planning051, the
+    #: workspace artifact path addition): the claims below are about the
     #: chain landing head and the settled-stop disposition, not about the
     #: revision count itself. Same pin as
     #: ``test_planning_v2_migration_postgres.py``.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from datetime import UTC, datetime
 
@@ -39,11 +40,13 @@ from src.openship.tools.search.contracts import (
     SearchToolResult,
 )
 from src.openship.tools.search.naming import search_artifact_filename
-from src.openship.workspace.models import ConversationWorkspace
-from src.openship.workspace.schemas import WorkspaceListResult, WorkspaceReadResult
+from src.openship.workspace.factory import build_workspace_store
+from src.openship.workspace.tools import manifest_result_limit
 
 from .admission import release_execution_slot, require_live_claim
 from .models import ExecutionSlot, ToolAttempt, ToolOperation
+
+logger = logging.getLogger(__name__)
 
 _ERROR_MESSAGES = {
     "missing_credentials": "The selected search tool is missing its operator credential.",
@@ -64,6 +67,8 @@ _ERROR_MESSAGES = {
     "python_exception": "The Python program ended with an unhandled exception.",
     "python_process_failed": "The Python program exited with a failure status.",
     "python_output_invalid": "The Python program completed but its declared outputs were invalid.",
+    "python_source_identical_retry": "The Python source code is identical to a previous failed attempt; modify the code before retrying.",
+    "python_source_lineage_invalid": "The Python source code does not match the authorized task step lineage.",
     "aws_unavailable": "The AWS service is temporarily unavailable.",
     "aws_account_mismatch": "The AWS role belongs to a different account than the Connector.",
     "aws_identity_mismatch": "The AWS role identity does not match the Connector.",
@@ -98,8 +103,32 @@ _ERROR_MESSAGES = {
     "artifact_storage_unavailable": "Conversation artifact storage is unavailable.",
     "artifact_publication_failed": "The search result could not be retained safely.",
     "artifact_quota_exceeded": "Conversation artifact storage quota is full.",
+    "artifact_too_large": "The workspace file exceeds the maximum allowed artifact size.",
+    "unsupported_artifact_type": "The workspace file type or content is not supported as an artifact.",
+    "artifact_request_conflict": "The artifact registration request conflicts with an earlier request.",
     "invalid_tool_output": "The maintained tool returned an invalid result.",
     "workspace_unavailable": "The conversation workspace is unavailable.",
+    "invalid_conversation_id": "The conversation workspace identifier is invalid.",
+    "invalid_path": "The requested workspace path is invalid.",
+    "symlink_not_allowed": "Symbolic links are not allowed in the conversation workspace.",
+    "not_regular_file": "The requested workspace path is not a regular file.",
+    "path_not_found": "The requested workspace path was not found.",
+    "already_exists": "The target workspace path already exists.",
+    "not_a_directory": "The requested workspace path is not a directory.",
+    "is_a_directory": "The requested workspace path is a directory.",
+    "directory_not_empty": "The target workspace directory is not empty.",
+    "binary_file": "The requested workspace file is binary and cannot be read as text.",
+    "quota_exceeded": "The conversation workspace quota has been exceeded.",
+    "file_too_large": "The workspace file exceeds the allowed size limit.",
+    "edit_conflict": "The workspace file changed since it was last read.",
+    "edit_not_found": "The target text to edit was not found in the workspace file.",
+    "edit_ambiguous": "The target text to edit matched multiple locations in the workspace file.",
+    "invalid_pattern": "The requested search pattern is invalid.",
+    "search_timeout": "The workspace search exceeded its time limit.",
+    "workspace_io_error": "The conversation workspace encountered an I/O error.",
+    "project_archived": "Restore this project before modifying its workspace.",
+    "conversation_archived": "Restore this conversation before modifying its workspace.",
+    "invalid_arguments": "The workspace tool arguments are invalid.",
     "artifact_not_found": "The requested file is not available in this conversation.",
     "invalid_cursor": "The workspace file cursor is invalid.",
     "invalid_offset": "The requested byte offset is invalid.",
@@ -1223,13 +1252,31 @@ def publish_local_tool_result(
     except (ValidationError, TypeError, ValueError) as exc:
         raise ToolPublicationError("invalid_tool_output") from exc
 
+    artifact_ids = (
+        [str(result_data["artifact_id"])]
+        if operation.capability_id == "workspace_register_artifact"
+        else []
+    )
+    published_artifacts = (
+        (
+            ArtifactRef(
+                id=uuid.UUID(str(result_data["artifact_id"])),
+                sha256=result_data["sha256"],
+                size_bytes=result_data["size_bytes"],
+                media_type=result_data["media_type"],
+            ),
+        )
+        if artifact_ids
+        else ()
+    )
+
     slot_id = _slot_id_for_operation(db, operation.id, claim)
     now = _utc_now()
     operation.status = "succeeded"
     operation.error_code = None
     operation.result_json = result_bytes.decode("utf-8")
     operation.result_digest = hashlib.sha256(result_bytes).hexdigest()
-    operation.output_artifact_ids = "[]"
+    operation.output_artifact_ids = json.dumps(artifact_ids, separators=(",", ":"))
     operation.finished_at = now
     operation.updated_at = now
     attempt.outcome = "succeeded"
@@ -1249,7 +1296,7 @@ def publish_local_tool_result(
             "attempt_id": str(attempt.id),
             "capability_id": operation.capability_id,
             "status": "succeeded",
-            "artifact_ids": [],
+            "artifact_ids": artifact_ids,
             "result_digest": operation.result_digest,
         },
     )
@@ -1258,74 +1305,88 @@ def publish_local_tool_result(
         operation_id=operation.id,
         status="succeeded",
         result=result_data,
+        artifacts=published_artifacts,
     )
 
 
-def validate_workspace_result(db: Session, operation: ToolOperation, result):
-    """Check workspace results still point to artifacts in the active conversation."""
+_WORKSPACE_TOOL_IDS = frozenset(
+    {
+        "workspace_read",
+        "workspace_fs",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_register_artifact",
+    }
+)
+
+
+def _log_workspace_quota_overrun(operation: ToolOperation) -> None:
+    """Make workspace bytes that crossed the conversation quota visible.
+
+    Sandbox writes land on the bind-mounted conversation directory without
+    passing the store's quota door (review C4), so publication measures the
+    real usage once per workspace tool result. Enforcement stays with the
+    store: the next worker write raises ``quota_exceeded``. A failed
+    measurement never changes the published result.
+    """
     try:
-        if operation.capability_id == "workspace_list_files":
-            normalized = WorkspaceListResult.model_validate(result)
-            expected_workspace = (
-                db.query(ConversationWorkspace)
-                .filter(
-                    ConversationWorkspace.conversation_id == operation.conversation_id
-                )
-                .first()
-            )
-            if (
-                expected_workspace is None
-                or normalized.workspace_id != expected_workspace.id
-                or any(
-                    db.query(Artifact.id)
-                    .filter(
-                        Artifact.id == item.id,
-                        Artifact.conversation_id == operation.conversation_id,
-                        Artifact.project_id == operation.project_id,
-                        Artifact.status == "ready",
-                        Artifact.sha256 == item.sha256,
-                        Artifact.size_bytes == item.size_bytes,
-                    )
-                    .first()
-                    is None
-                    for item in normalized.items
-                )
-            ):
-                raise ValueError("workspace list result changed its pinned scope")
-            return normalized
-        if operation.capability_id == "workspace_read_file":
-            normalized = WorkspaceReadResult.model_validate(result)
-            expected_workspace = (
-                db.query(ConversationWorkspace)
-                .filter(
-                    ConversationWorkspace.conversation_id == operation.conversation_id
-                )
-                .first()
-            )
-            artifact = (
-                db.query(Artifact)
-                .filter(
-                    Artifact.id == normalized.artifact_id,
-                    Artifact.conversation_id == operation.conversation_id,
-                    Artifact.project_id == operation.project_id,
-                    Artifact.status == "ready",
-                )
-                .first()
-            )
-            if (
-                expected_workspace is None
-                or normalized.workspace_id != expected_workspace.id
-                or normalized.version_id != normalized.artifact_id
-                or artifact is None
-                or normalized.sha256 != artifact.sha256
-                or normalized.size_bytes != artifact.size_bytes
-                or len(normalized.content.encode("utf-8")) > 16 * 1024
-            ):
-                raise ValueError("workspace read result changed its pinned scope")
-            return normalized
-        raise ValueError("workspace publication hook received an unrelated operation")
-    except (ValidationError, TypeError, ValueError) as exc:
+        store = build_workspace_store()
+        store.verify()  # a missing root is not a quota problem
+        used_bytes, used_files = store.conversation_usage(operation.conversation_id)
+    except Exception:
+        logger.debug("workspace quota measurement failed", exc_info=True)
+        return
+    if (
+        used_bytes > settings.workspace_max_bytes
+        or used_files > settings.workspace_max_files
+    ):
+        logger.warning(
+            "workspace quota exceeded after tool %s: conversation %s "
+            "used %dB/%d of %dB/%d",
+            operation.capability_id,
+            operation.conversation_id,
+            used_bytes,
+            used_files,
+            settings.workspace_max_bytes,
+            settings.workspace_max_files,
+        )
+
+
+def validate_workspace_result(db: Session, operation: ToolOperation, result):
+    """Validate workspace tool output schema, size limit, and active conversation."""
+    if operation.capability_id not in _WORKSPACE_TOOL_IDS:
+        raise ToolPublicationError("invalid_tool_output")
+    try:
+        payload = (
+            result.model_dump(mode="json") if hasattr(result, "model_dump") else result
+        )
+        data = get_tool_definition_by_id(
+            operation.capability_id
+        ).validate_public_result(payload)
+    except (LookupError, ValidationError, TypeError, ValueError) as exc:
         raise ToolPublicationError("invalid_tool_output") from exc
+    # Review S2: the manifest is the single declared source of the limit. This
+    # gate and the workspace trim are its two resolver call sites; the gateway
+    # local-result door and the generic publish_* gates read the same declared
+    # value from their in-scope definition manifest, deliberately not resolver
+    # call sites. The literal default only covers a workspace id the catalog
+    # does not declare - it keeps this gate exactly as strict as before.
+    if len(canonical_json(data)) > manifest_result_limit(
+        operation.capability_id, 16 * 1024
+    ):
+        raise ToolPublicationError("output_limit_exceeded")
+    conversation = (
+        db.query(Conversation.id)
+        .filter(
+            Conversation.id == operation.conversation_id,
+            Conversation.project_id == operation.project_id,
+        )
+        .first()
+    )
+    if conversation is None:
+        raise ToolPublicationError("invalid_tool_output")
+    _log_workspace_quota_overrun(operation)
+    return data
 
 
 def _slot_id_for_operation(

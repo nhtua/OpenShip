@@ -2151,7 +2151,7 @@ def test_registered_dummy_tool_plans_and_validates_with_runtime_params_and_zero_
 
         assert len(captured_prompts) == 1
         prompt = captured_prompts[0]
-        for forbidden in ("download_file", "workspace_read_file", "python_execute"):
+        for forbidden in ("download_file", "workspace_read", "python_execute"):
             assert forbidden not in prompt
         assert tool_id in prompt
         assert "exposes_iterable_path=$.items[*].url" in prompt
@@ -2365,3 +2365,442 @@ def test_descriptor_driven_prior_read_and_profile_requirements(monkeypatch, tmp_
     finally:
         for tid in (non_art_id, art_id, cons_id):
             unregister_tool_definition(tid)
+
+
+def test_publish_plan_a2_approval_contract_auto_vs_copilot(monkeypatch, tmp_path):
+    """A2 approval contract: auto admits mutating_local (incl. for_each), copilot & mutating_external for_each gate."""
+    from types import SimpleNamespace
+
+    from pydantic import BaseModel, ConfigDict
+
+    from src.openship.capabilities.contracts import (
+        CapabilityIOTraits,
+        CapabilityManifestV2,
+        ProfileRequirement,
+        canonical_digest,
+    )
+    from src.openship.capabilities.definitions import (
+        ToolDefinitionEntry,
+        implementation_digest_for,
+        register_tool_definition,
+        unregister_tool_definition,
+    )
+    from src.openship.providers.contracts import RunLimits, RunModelConfig
+    from src.openship.runs.nodes.planning import build_nodes as build_planning_nodes
+    from src.openship.runs.sessions.runtime import SessionRuntime
+    from src.openship.runs.tasks.v6_contracts import (
+        ForEachSpec,
+        MilestoneV3,
+        TaskPlanV3,
+        TaskStepV2,
+    )
+
+    class _MutArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        target: str = "staging"
+
+    class _MutResult(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        ok: bool = True
+
+    def _register(tool_id: str, risk_tier: str) -> CapabilityRef:
+        impl_files = ("tests/test_v6_native_plan.py",)
+        fields = {
+            "schema_version": 2,
+            "id": tool_id,
+            "version": "1.0.0",
+            "implementation_digest": implementation_digest_for(impl_files),
+            "description": f"Synthetic {risk_tier} capability.",
+            "input_schema": _MutArgs.model_json_schema(),
+            "output_schema": _MutResult.model_json_schema(),
+            "effect": "read_only_local",
+            "enablement_requirements": ("operator_enabled",),
+            "limits": {"timeout_seconds": 10},
+            "outputs": (),
+            "connector_kinds": ("dummy",),
+            "operations": ("write",),
+            "target_kinds": (),
+            "execution_kind": "maintained",
+        }
+        manifest = CapabilityManifestV2(**fields, manifest_digest=canonical_digest(fields))
+        register_tool_definition(
+            ToolDefinitionEntry(
+                manifest=manifest,
+                description=manifest.description,
+                argument_model=_MutArgs,
+                result_model=_MutResult,
+                handler=lambda _a, _c, _ctrl: {"ok": True},
+                implementation_files=impl_files,
+                summary=f"Synthetic {risk_tier}",
+                risk_tier=risk_tier,
+                profile_requirement=ProfileRequirement(required=False),
+                io_traits=CapabilityIOTraits(),
+                verification_mode="execution_outcome",
+            )
+        )
+        return CapabilityRef(
+            id=manifest.id, version=manifest.version, manifest_digest=manifest.manifest_digest
+        )
+
+    local_id = "dummy_a2_mutating_local"
+    ext_id = "dummy_a2_mutating_external"
+    local_ref = _register(local_id, "mutating_local")
+    ext_ref = _register(ext_id, "mutating_external")
+    try:
+        lane = _lane(monkeypatch, tmp_path, with_upload=True, content=_GOAL)
+        py_ref = _python_ref()
+        execution_auto = lane["execution"].model_copy(
+            update={"allowed_capabilities": (py_ref, local_ref, ext_ref)}
+        )
+        with TestSessionLocal() as db:
+            run_row = db.get(Run, lane["run_id"])
+            assert run_row is not None
+            run_row.execution_configuration = execution_auto.model_dump_json()
+            db.commit()
+
+        task_id = uuid.uuid5(lane["session_id"], f"task:{lane['message_id']}")
+        catalog = _stage_catalog({**lane, "execution": execution_auto})
+        drafted = validate_plan_draft(
+            {
+                "goal": _GOAL,
+                "summary": "Initial python plan in auto mode",
+                "constraints": [],
+                "milestones": [
+                    {"id": "m1", "title": "Compute", "phase": "act", "status": "active"}
+                ],
+                "steps": [{**_compute_step(), "milestone_id": "m1"}],
+            },
+            task_id=task_id,
+            revision=1,
+            execution=execution_auto,
+            catalog=catalog,
+        )
+        assert isinstance(drafted, TaskPlanV3)
+        assert local_id in drafted.approved_capabilities
+        assert ext_id not in drafted.approved_capabilities
+        assert drafted.max_risk_tier == "mutating_local"
+
+        model_config = RunModelConfig.model_construct(
+            schema_version=1,
+            primary=SimpleNamespace(id="primary", profile_revision="r" * 64, model="fixture"),
+            fallbacks=(),
+            limits=RunLimits(),
+        )
+
+        def _publish_initial(mode: str, step_builder) -> dict:
+            case_lane = _lane(monkeypatch, tmp_path, with_upload=True, content=_GOAL)
+            exec_cfg = case_lane["execution"].model_copy(
+                update={
+                    "allowed_capabilities": (py_ref, local_ref, ext_ref),
+                    "task_context": case_lane["execution"].task_context.model_copy(
+                        update={"mode": mode}
+                    ),
+                }
+            )
+            with TestSessionLocal() as db:
+                row = db.get(Run, case_lane["run_id"])
+                assert row is not None
+                row.execution_configuration = exec_cfg.model_dump_json()
+                db.commit()
+            case_task_id = uuid.uuid5(case_lane["session_id"], f"task:{case_lane['message_id']}")
+            plan = step_builder(case_task_id)
+            runtime = SessionRuntime(
+                owner=None,
+                claim=case_lane["claim"],
+                execution=exec_cfg,
+                model_config=model_config,
+                session_factory=TestSessionLocal,
+                clients=SimpleNamespace(),
+                run_id=case_lane["run_id"],
+            )
+            nodes = build_planning_nodes(runtime_factory=lambda: runtime)
+            return nodes["publish_plan"](
+                {
+                    "task_id": str(case_task_id),
+                    "plan": plan.model_dump(mode="json"),
+                    "cursor": {"new_turn_plan": False},
+                }
+            )
+
+        s1 = TaskStepV2(
+            id="s1",
+            title="Compute",
+            milestone_id="m1",
+            capability=py_ref,
+            output_aliases=("result.json",),
+        )
+        m1 = (MilestoneV3(id="m1", title="Run", phase="act", status="active"),)
+        for_each_spec = ForEachSpec(
+            source_step_id="s1",
+            items_path="$.items[*]",
+            item_binding={"target": "$item"},
+            max_items=5,
+            on_item_error="fail",
+        )
+
+        # 1) Auto mode accepts mutating_local for_each without plan_confirmation.
+        pub_auto_local = _publish_initial(
+            "auto",
+            lambda tid: TaskPlanV3(
+                task_id=tid,
+                revision=1,
+                goal=_GOAL,
+                summary="Auto mutating_local for_each",
+                approved_capabilities=("python_execute", local_id),
+                max_risk_tier="mutating_local",
+                milestones=m1,
+                steps=(
+                    s1,
+                    TaskStepV2(
+                        id="s2",
+                        title="Mutate local each",
+                        milestone_id="m1",
+                        dependencies=("s1",),
+                        capability=local_ref,
+                        execution_mode="for_each",
+                        for_each=for_each_spec,
+                    ),
+                ),
+            ),
+        )
+        assert pub_auto_local["cursor"]["stage"] == "task_step"
+        assert "wait_kind" not in pub_auto_local["cursor"]
+
+        # 2) Copilot mode still gates on initial plan even for non-for_each mutating_local.
+        pub_copilot = _publish_initial(
+            "copilot",
+            lambda tid: TaskPlanV3(
+                task_id=tid,
+                revision=1,
+                goal=_GOAL,
+                summary="Copilot mutating_local",
+                approved_capabilities=("python_execute", local_id),
+                max_risk_tier="mutating_local",
+                milestones=m1,
+                steps=(
+                    s1,
+                    TaskStepV2(
+                        id="s2",
+                        title="Mutate local",
+                        milestone_id="m1",
+                        dependencies=("s1",),
+                        capability=local_ref,
+                    ),
+                ),
+            ),
+        )
+        assert pub_copilot["cursor"]["stage"] == "plan_gate"
+        assert pub_copilot["cursor"]["wait_kind"] == "plan_confirmation"
+
+        # 3) Auto mode still gates on mutating_external for_each.
+        pub_auto_ext = _publish_initial(
+            "auto",
+            lambda tid: TaskPlanV3(
+                task_id=tid,
+                revision=1,
+                goal=_GOAL,
+                summary="Auto mutating_external for_each",
+                approved_capabilities=("python_execute", ext_id),
+                max_risk_tier="mutating_external",
+                milestones=m1,
+                steps=(
+                    s1,
+                    TaskStepV2(
+                        id="s2",
+                        title="Mutate external each",
+                        milestone_id="m1",
+                        dependencies=("s1",),
+                        capability=ext_ref,
+                        execution_mode="for_each",
+                        for_each=for_each_spec,
+                    ),
+                ),
+            ),
+        )
+        assert pub_auto_ext["cursor"]["stage"] == "plan_gate"
+        assert pub_auto_ext["cursor"]["wait_kind"] == "plan_confirmation"
+
+        # 4) Auto mode also gates on non-for_each (single) mutating_external steps.
+        pub_auto_ext_single = _publish_initial(
+            "auto",
+            lambda tid: TaskPlanV3(
+                task_id=tid,
+                revision=1,
+                goal=_GOAL,
+                summary="Auto mutating_external single",
+                approved_capabilities=("python_execute", ext_id),
+                max_risk_tier="mutating_external",
+                milestones=m1,
+                steps=(
+                    s1,
+                    TaskStepV2(
+                        id="s2",
+                        title="Mutate external single",
+                        milestone_id="m1",
+                        dependencies=("s1",),
+                        capability=ext_ref,
+                    ),
+                ),
+            ),
+        )
+        assert pub_auto_ext_single["cursor"]["stage"] == "plan_gate"
+        assert pub_auto_ext_single["cursor"]["wait_kind"] == "plan_confirmation"
+
+        # 5) Auto mode permits non-for_each mutating_local steps without plan_confirmation.
+        pub_auto_local_single = _publish_initial(
+            "auto",
+            lambda tid: TaskPlanV3(
+                task_id=tid,
+                revision=1,
+                goal=_GOAL,
+                summary="Auto mutating_local single",
+                approved_capabilities=("python_execute", local_id),
+                max_risk_tier="mutating_local",
+                milestones=m1,
+                steps=(
+                    s1,
+                    TaskStepV2(
+                        id="s2",
+                        title="Mutate local single",
+                        milestone_id="m1",
+                        dependencies=("s1",),
+                        capability=local_ref,
+                    ),
+                ),
+            ),
+        )
+        assert pub_auto_local_single["cursor"]["stage"] == "task_step"
+        assert "wait_kind" not in pub_auto_local_single["cursor"]
+    finally:
+        for tid in (local_id, ext_id):
+            unregister_tool_definition(tid)
+
+
+def test_python_execute_rejects_unsupported_output_media_at_plan_validation(
+    monkeypatch, tmp_path
+):
+    """Plan validation must reject unsupported python_execute output_media MIME values."""
+    from src.openship.capabilities.catalog import list_capability_manifests
+
+    goal = "Generate candlestick chart"
+    lane = _lane(monkeypatch, tmp_path, content=goal)
+    py_manifest = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    py_ref = CapabilityRef(
+        id=py_manifest.id,
+        version=py_manifest.version,
+        manifest_digest=py_manifest.manifest_digest,
+    )
+    execution = lane["execution"].model_copy(update={"allowed_capabilities": (py_ref,)})
+    catalog = _stage_catalog({**lane, "execution": execution})
+    task_id = uuid.uuid5(lane["session_id"], f"task:{lane['message_id']}")
+
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            {
+                "goal": goal,
+                "summary": "Reject invalid output_media at plan time",
+                "constraints": [],
+                "steps": [
+                    {
+                        "id": "make_chart",
+                        "title": "Render weekly chart",
+                        "capability": "python_execute",
+                        "runtime_params": {
+                            "output_media": {
+                                "weekly_py": "text/x-python",
+                                "weekly_png": "image/png",
+                            }
+                        },
+                        "output_aliases": ["weekly_py", "weekly_png"],
+                    }
+                ],
+            },
+            task_id=task_id,
+            revision=1,
+            execution=execution,
+            catalog=catalog,
+        )
+    assert refused.value.code == "invalid_response"
+    assert "output_media" in refused.value.safe_message
+
+    accepted = validate_plan_draft(
+        {
+            "goal": goal,
+            "summary": "Accept valid output_media at plan time",
+            "constraints": [],
+            "steps": [
+                {
+                    "id": "make_chart",
+                    "title": "Render weekly chart",
+                    "capability": "python_execute",
+                    "runtime_params": {
+                        "output_media": {
+                            "weekly_png": "image/png",
+                        }
+                    },
+                    "output_aliases": ["weekly_png"],
+                }
+            ],
+        },
+        task_id=task_id,
+        revision=1,
+        execution=execution,
+        catalog=catalog,
+    )
+    assert accepted.steps[0].runtime_params == {
+        "output_media": {"weekly_png": "image/png"}
+    }
+
+
+def test_workspace_register_artifact_rejects_python_media_type_at_plan_validation(
+    monkeypatch, tmp_path
+):
+    """Regression for c0cf54f5: workspace_register_artifact must reject media_type='text/x-python'
+    during plan validation instead of dispatching unsupported_artifact_type repeatedly."""
+    from src.openship.capabilities.catalog import list_capability_manifests
+
+    goal = "Register output summary"
+    lane = _lane(monkeypatch, tmp_path, content=goal)
+    reg_manifest = next(
+        item for item in list_capability_manifests() if item.id == "workspace_register_artifact"
+    )
+    reg_ref = CapabilityRef(
+        id=reg_manifest.id,
+        version=reg_manifest.version,
+        manifest_digest=reg_manifest.manifest_digest,
+    )
+    execution = lane["execution"].model_copy(update={"allowed_capabilities": (reg_ref,)})
+    catalog = _stage_catalog({**lane, "execution": execution})
+    task_id = uuid.uuid5(lane["session_id"], f"task:{lane['message_id']}")
+
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            {
+                "goal": goal,
+                "summary": "Reject unsupported media_type at plan validation",
+                "constraints": [],
+                "steps": [
+                    {
+                        "id": "register_script",
+                        "title": "Register script",
+                        "capability": "workspace_register_artifact",
+                        "runtime_params": {
+                            "path": "chart.py",
+                            "display_name": "chart.py",
+                            "media_type": "text/x-python",
+                        },
+                        "output_aliases": ["script"],
+                    }
+                ],
+            },
+            task_id=task_id,
+            revision=1,
+            execution=execution,
+            catalog=catalog,
+        )
+    assert refused.value.code == "invalid_response"
+    assert "media_type" in refused.value.safe_message
+
+

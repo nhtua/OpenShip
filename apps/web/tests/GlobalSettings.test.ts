@@ -206,4 +206,136 @@ describe('GlobalSettings tool availability', () => {
     expect(policyRequests.get).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
+
+  it('groups workspace read and write tools into read-only and write policy toggles', async () => {
+    const readIds = ['workspace_read']
+    const writeIds = ['workspace_fs', 'workspace_write_file', 'workspace_edit_file', 'workspace_register_artifact']
+    const makeTools = (enabledReads: boolean, enabledWrites: boolean) => [
+      ...response().tools,
+      ...readIds.map((id) => ({
+        id,
+        description: `Read tool ${id}`,
+        enabled: enabledReads,
+        permitted: true,
+        deployment_restricted: false,
+        unavailable_reason: enabledReads ? null : 'disabled_by_operator',
+      })),
+      ...writeIds.map((id) => ({
+        id,
+        description: `Write tool ${id}`,
+        enabled: enabledWrites,
+        permitted: true,
+        deployment_restricted: false,
+        unavailable_reason: enabledWrites ? null : 'disabled_by_operator',
+      })),
+    ]
+
+    policyRequests.get.mockResolvedValue({
+      data: response(20, {
+        tools: makeTools(true, false),
+        effective_ids: ['brave_web_search', ...readIds],
+        deployment_ceiling_active: true,
+        deployment_ceiling_ids: ['brave_web_search', ...readIds],
+      }),
+    } as never)
+
+    let rev = 20
+    let readEnabled = true
+    let writeEnabled = false
+    policyRequests.set.mockImplementation(async (id, payload) => {
+      rev += 1
+      if (readIds.includes(id)) readEnabled = payload.enabled
+      if (writeIds.includes(id)) writeEnabled = payload.enabled
+      return { data: response(rev, { tools: makeTools(readEnabled, writeEnabled) }) } as never
+    })
+
+    const { wrapper } = await mountSettings()
+    expect(wrapper.findAll('[data-testid="workspace-read-policy-group"]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-testid="workspace-write-policy-group"]')).toHaveLength(1)
+    for (const id of [...readIds, ...writeIds]) {
+      // Grouped tools never render an individual toggle. The read group's own
+      // toggle testid (tool-policy-toggle-workspace_read) now coincides with
+      // the merged workspace_read capability id, so that one id legitimately
+      // matches the GROUP toggle and nothing else.
+      const toggles = wrapper.findAll(`[data-testid="tool-policy-toggle-${id}"]`)
+      expect(toggles).toHaveLength(id === 'workspace_read' ? 1 : 0)
+      if (toggles.length === 1) {
+        expect(toggles[0].element.closest('li')?.getAttribute('data-testid')).toBe(
+          'workspace-read-policy-group',
+        )
+      }
+    }
+
+    const readToggle = wrapper.get('[data-testid="tool-policy-toggle-workspace_read"]')
+    const writeToggle = wrapper.get('[data-testid="tool-policy-toggle-workspace_write"]')
+    expect((readToggle.element as HTMLInputElement).checked).toBe(true)
+    expect((writeToggle.element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.text()).toContain('Workspace read-only access')
+    expect(wrapper.text()).toContain('Workspace write access')
+    // The deployment ceiling lists the merged read capability by its label.
+    expect(wrapper.text()).toContain('Workspace read tools')
+
+    await writeToggle.setValue(true)
+    await flushPromises()
+    expect(policyRequests.set).toHaveBeenCalledTimes(writeIds.length)
+    writeIds.forEach((id, idx) => {
+      expect(policyRequests.set).toHaveBeenNthCalledWith(idx + 1, id, {
+        enabled: true,
+        expected_revision: 20 + idx,
+      })
+    })
+
+    policyRequests.set.mockClear()
+    await readToggle.setValue(false)
+    await flushPromises()
+    expect(policyRequests.set).toHaveBeenCalledTimes(readIds.length)
+    readIds.forEach((id, idx) => {
+      expect(policyRequests.set).toHaveBeenNthCalledWith(idx + 1, id, {
+        enabled: false,
+        expected_revision: 20 + writeIds.length + idx,
+      })
+    })
+  })
+
+  it('applies every tool in a group when one write fails', async () => {
+    const writeIds = [
+      'workspace_fs',
+      'workspace_write_file',
+      'workspace_edit_file',
+      'workspace_register_artifact',
+    ]
+    const writeTools = writeIds.map((id) => ({
+      id,
+      description: `Write tool ${id}`,
+      enabled: true,
+      permitted: true,
+      deployment_restricted: false,
+      unavailable_reason: null,
+    }))
+    policyRequests.get.mockResolvedValue({
+      data: response(30, { tools: [...response().tools, ...writeTools] }) as never,
+    } as never)
+    let revision = 30
+    policyRequests.set.mockImplementation(async (id: string) => {
+      if (id === 'workspace_write_file') return Promise.reject({ response: { status: 503 } })
+      revision += 1
+      return { data: response(revision) } as never
+    })
+
+    const { wrapper } = await mountSettings()
+    await wrapper.get('[data-testid="tool-policy-toggle-workspace_write"]').setValue(false)
+    await flushPromises()
+
+    // The failed write must not cut the group short: every tool gets its request,
+    // and the context reload still runs so the panel reflects what the API stored.
+    expect(policyRequests.set).toHaveBeenCalledTimes(writeIds.length)
+    const expectedRevisions = [30, 31, 31, 32]
+    writeIds.forEach((id, idx) => {
+      expect(policyRequests.set).toHaveBeenNthCalledWith(idx + 1, id, {
+        enabled: false,
+        expected_revision: expectedRevisions[idx],
+      })
+    })
+    expect(connectorRequests.getProjectCapabilities).toHaveBeenCalledWith('project-a')
+  })
 })

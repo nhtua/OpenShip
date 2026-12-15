@@ -111,8 +111,8 @@ describe('ToolAttachmentMenu', () => {
   })
 
   it('keeps local workspace tools automatic-only while leaving them available to chat', async () => {
-    const workspace: CapabilitySummary = {
-      id: 'workspace_list_files',
+    const workspaceRead: CapabilitySummary = {
+      id: 'workspace_read',
       version: '1.0.0',
       manifest_digest: 'c'.repeat(64),
       input_schema: {},
@@ -122,9 +122,20 @@ describe('ToolAttachmentMenu', () => {
       available: true,
       unavailable_reason: null,
     }
+    const workspaceWrite: CapabilitySummary = {
+      id: 'workspace_write_file',
+      version: '1.0.0',
+      manifest_digest: 'd'.repeat(64),
+      input_schema: {},
+      output_schema: {},
+      effect: 'mutating_local',
+      enabled: true,
+      available: true,
+      unavailable_reason: null,
+    }
     const wrapper = mount(ToolAttachmentMenu, {
       props: {
-        capabilities: [...capabilities, workspace],
+        capabilities: [...capabilities, workspaceRead, workspaceWrite],
         selectedCapabilityId: null,
         disabled: false,
       },
@@ -133,7 +144,8 @@ describe('ToolAttachmentMenu', () => {
     await wrapper.get('button[aria-label="Add tool"]').trigger('click')
     expect(wrapper.findAll('[data-testid="tool-choice"]')).toHaveLength(2)
     expect(wrapper.get('[data-testid="automatic-tool-mode"]').attributes('disabled')).toBeUndefined()
-    expect(wrapper.text()).not.toContain('workspace_list_files')
+    expect(wrapper.text()).not.toContain('workspace_read')
+    expect(wrapper.text()).not.toContain('workspace_write_file')
     wrapper.unmount()
   })
 

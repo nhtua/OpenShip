@@ -44,6 +44,10 @@ class Artifact(Base):
     mutability = Column(String(16), nullable=False, server_default="immutable")
     source = Column(String(32), nullable=False)
     provenance = Column(String(2048), nullable=True)
+    # Normalized workspace-relative path of the file this artifact snapshotted,
+    # filled ONLY by the workspace registration door; null for every other
+    # producer (provenance is prompt-derived text and never rides a payload).
+    workspace_path = Column(String(1024), nullable=True)
     request_key = Column(String(255), nullable=True)
     reserved_bytes = Column(Integer, nullable=False, server_default="0")
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())

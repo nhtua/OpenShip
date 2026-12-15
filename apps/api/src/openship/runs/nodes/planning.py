@@ -51,7 +51,8 @@ from ..tasks.inference import (
 )
 from ..tasks.memory import read_working_memory, render_working_memory_prompt
 from ..tasks.models import TaskPlanRecord
-from ..tasks.routing import _is_mutating_tier, _step_risk_tier, classify_revision
+from ..tasks.routing import _requires_mutating_gate, _step_risk_tier, classify_revision
+from ..tasks.state import _project as project_task_progress
 from ..tasks.state import save_plan
 from ..tasks.task_context import TaskExecutionContext
 from ..tasks.v6_contracts import (
@@ -431,6 +432,7 @@ def _draft_prompt(
     working_memory_prompt: str = "",
     existing_plan: TaskPlanV2 | TaskPlanV3 | None = None,
     revision_reason: str | None = None,
+    verified_archive_ids: tuple[str, ...] = (),
 ) -> str:
     """The one question the planning stage asks, in the conversation shape."""
     capabilities, tier1_lines = _tier1_capability_catalog(runtime.execution)
@@ -460,7 +462,12 @@ def _draft_prompt(
     if isinstance(existing_plan, TaskPlanV3):
         lines.append(
             "Existing rolling-horizon milestones (preserve milestone IDs, mark completed "
-            "milestones as completed, and list settled prior step IDs in archived_step_ids):"
+            "milestones as completed, and list ONLY verified prior step IDs in archived_step_ids; "
+            "never put failed or unverified step IDs in archived_step_ids—drop or replace them in steps):"
+        )
+        lines.append(
+            "Verified archivable step IDs (allowed in archived_step_ids): "
+            + (", ".join(verified_archive_ids) if verified_archive_ids else "none")
         )
         for milestone in existing_plan.milestones:
             archived = (
@@ -518,6 +525,8 @@ def build_nodes(
         )
         existing_plan: TaskPlanV2 | TaskPlanV3 | None = None
         working_memory_prompt = ""
+        eligible_archive_ids: frozenset[str] = frozenset()
+        verified_archive_ids: tuple[str, ...] = ()
         with ledger as db:
             existing_task = task_for_run(db, runtime.run_id)
             if existing_task is not None and existing_task.current_revision >= 1:
@@ -537,6 +546,12 @@ def build_nodes(
                     .one_or_none()
                 )
                 existing_plan = read_canonical_plan(prior_row)
+                progress = project_task_progress(db, existing_task)
+                eligible_archive_ids = frozenset(
+                    (set(progress.verified_steps) - set(progress.skipped_steps))
+                    | set(progress.archived_step_ids)
+                )
+                verified_archive_ids = tuple(sorted(eligible_archive_ids))
                 working_memory_prompt = render_working_memory_prompt(
                     read_working_memory(existing_task)
                 )
@@ -579,6 +594,7 @@ def build_nodes(
             revision_reason=(
                 str(revision_reason) if isinstance(revision_reason, str) else None
             ),
+            verified_archive_ids=verified_archive_ids,
         )
         # A post-task replanning turn (revision > 1) owes the task's cumulative
         # allowance beside the run budget the stage door pays; a pre-task rev-1
@@ -631,6 +647,25 @@ def build_nodes(
                     catalog=catalog,
                     require_v3=True,
                 )
+                if isinstance(plan, TaskPlanV3):
+                    invalid_archived = sorted(
+                        {
+                            archived_id
+                            for milestone in plan.milestones
+                            for archived_id in milestone.archived_step_ids
+                        }
+                        - eligible_archive_ids
+                    )
+                    if invalid_archived:
+                        allowed = ", ".join(verified_archive_ids) or "none"
+                        raise ProviderError(
+                            "invalid_response",
+                            safe_message=(
+                                "archived_step_ids may list only verified prior steps "
+                                f"({allowed}); remove unverified step(s): "
+                                f"{', '.join(invalid_archived)}."
+                            ),
+                        )
             except (ProviderError, EvidenceReferenceError) as refused:
                 error = (
                     refused
@@ -813,24 +848,23 @@ def build_nodes(
                 new_turn_plan=new_turn_plan,
             )
             db.commit()
+        mode = runtime.execution.task_context.mode
         revision_class = (
             None
             if new_turn_plan
             else (
-                classify_revision(previous_plan, plan)
+                classify_revision(previous_plan, plan, mode=mode)
                 if previous_plan is not None
                 else None
             )
         )
-        has_mutating_for_each = any(
-            step.execution_mode == "for_each"
-            and _is_mutating_tier(_step_risk_tier(step))
+        has_mutating_gate = any(
+            _requires_mutating_gate(_step_risk_tier(step), mode=mode)
             for step in plan.steps
         )
-        mode = runtime.execution.task_context.mode
         requires_gate = (
             revision_class == "expanded_scope"
-            or has_mutating_for_each
+            or has_mutating_gate
             or (revision_class == "material" and mode == "copilot")
             or (revision_class is None and mode == "copilot")
         )

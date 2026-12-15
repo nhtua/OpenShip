@@ -61,12 +61,20 @@ for retained evidence and storage setup.
 | `TOOL_ENABLED_IDS` | (unset) | Optional deployment ceiling; explicitly empty permits no tools |
 | `BRAVE_SEARCH_API_KEY` | (unset) | Legacy worker binding for persisted Brave runs |
 | `TAVILY_API_KEY` | (unset) | Legacy worker binding for persisted Tavily runs |
-| `ARTIFACT_ROOT` | `var/artifacts` | Shared persistent POSIX directory for immutable artifact bytes |
+| `WORKSPACE_ROOT` | `var/workspaces` | Shared persistent storage root; holds `.storage-id`, the `workspaces/` tree and `artifacts/` |
+| `WORKSPACE_HOST_ROOT` | (unset) | Host directory for the storage root; Compose bind-mounts it `:rw` into api and worker, falling back to `./.openship/workspaces` when empty |
+| `ARTIFACT_ROOT` | (unset) | Optional artifact directory override; defaults to `<workspace_root>/artifacts` |
 | `ARTIFACT_STORAGE_ID` | (required for artifacts) | Stable UUID identifying the mounted artifact store |
 | `ARTIFACT_CONVERSATION_QUOTA_BYTES` | `134217728` | Maximum artifact bytes per conversation |
 | `ARTIFACT_CONVERSATION_QUOTA_COUNT` | `100` | Maximum retained artifacts per conversation |
 | `ARTIFACT_PROJECT_QUOTA_BYTES` | `1073741824` | Maximum artifact bytes per project |
 | `ARTIFACT_PROJECT_QUOTA_COUNT` | `1000` | Maximum retained artifacts per project |
+| `WORKSPACE_MAX_BYTES` | `268435456` | Maximum total bytes per conversation workspace |
+| `WORKSPACE_MAX_FILES` | `10000` | Maximum files per conversation workspace |
+| `WORKSPACE_MAX_FILE_BYTES` | `16777216` | Maximum size of one workspace file in bytes |
+| `WORKSPACE_GREP_MAX_FILES` | `2000` | Maximum files scanned per workspace grep |
+| `WORKSPACE_GREP_MAX_BYTES` | `16777216` | Maximum bytes scanned per workspace grep |
+| `WORKSPACE_GREP_TIMEOUT_SECONDS` | `2.0` | Workspace grep timeout in seconds |
 | `MODEL_MAX_TOKENS` | `4000` | Default output token limit when a profile does not declare one |
 | `WORKFLOW_RUN_TIMEOUT_SECONDS` | `1800` | Overall execution deadline in seconds, including model requests, retries and tools; supported range 1–3600 |
 | `MODEL_CONTEXT_TOKENS` | `128000` | Default declared context window; explicit smaller provider declarations still apply |
@@ -171,9 +179,14 @@ operator-run recovery and is not routed through JetStream.
 
 ### Artifact Storage
 
-The API and runtime worker must share the same persistent artifact directory and
-`ARTIFACT_STORAGE_ID`. Initialize the root explicitly, verify retained bytes, or
-recover stale staging/deleting operations with:
+The API and runtime worker must share the same persistent storage root and
+`ARTIFACT_STORAGE_ID`. The root holds the `.storage-id` anchor, the mutable
+per-conversation `workspaces/` tree, and the immutable `artifacts/` registry.
+The optional `ARTIFACT_ROOT` override only relocates that root; every store
+operation re-verifies the `.storage-id` marker, so the override never accepts
+a directory that is not this installation's marked store.
+Initialize the root explicitly, verify retained bytes, or recover stale
+staging/deleting operations with:
 
 ```bash
 uv run python -m src.openship.artifacts.maintenance init
@@ -184,8 +197,9 @@ uv run python -m src.openship.artifacts.maintenance purge <workspace-id> --dry-r
 uv run python -m src.openship.artifacts.maintenance verify-restored
 ```
 
-The `init` command creates a marker only in an empty root. Keep the marker,
-database, and artifact volume together in backups and restores. See the
+The `init` command creates the marker and the `workspaces/` and `artifacts/`
+directories only in an empty root. Keep the marker, database, and storage root
+together in backups and restores. See the
 [artifact storage runbook](../../docs/operations/artifact-storage.md) for
 drain, upgrade, recovery, and future Phase 5 Connector guidance. The chat
 client shows files owned by the current conversation and reads or deletes a

@@ -170,7 +170,7 @@ on the Connectors page, and enable the relevant tools in Global Settings.
 
 - **Compose application settings:** copy the root `.env.example` to `.env`.
   PostgreSQL/NATS service addresses, role credential mounts, and the shared
-  artifact root are wired by Compose. Do not copy native host paths into them.
+  storage root are wired by Compose. Do not copy native host paths into them.
 - **Native application settings:** copy `apps/api/.env.example` to `apps/api/.env`.
   It is read from the API working directory, not from the repository root.
 - **Model configuration:** declare profiles and their credential bindings using
@@ -190,7 +190,7 @@ on the Connectors page, and enable the relevant tools in Global Settings.
 - **Operations:** use the [messaging runbook](operations/messaging.md) for startup
   confirmations, NATS NUI (dev port 31312, local port 31311), queue migration,
   recovery, and production requirements. Use the [artifact storage
-  runbook](operations/artifact-storage.md) for volume identities and restores.
+  runbook](operations/artifact-storage.md) for storage identities and restores.
 
 Do not run separate worktrees against the same stack/database/volumes without
 an explicit decision to share them. Preserve installation IDs and keys; never
@@ -231,7 +231,7 @@ cp .env.example .env
 
 Edit `apps/api/.env`: set `DATABASE_URL` to your PostgreSQL connection, replace
 `JWT_SECRET`, choose a new `ARTIFACT_STORAGE_ID` UUID, and configure model
-profiles/keys. Keep `ARTIFACT_ROOT` persistent and shared by the API and worker.
+profiles/keys. Keep `WORKSPACE_ROOT` persistent and shared by the API and worker.
 Configure Connectors separately if needed. The native sandbox endpoint/key paths
 must refer to a provider reachable from the host; the example's Compose service
 DNS and `/run/secrets` paths do not work unchanged for native processes.

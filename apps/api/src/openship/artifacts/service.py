@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import re
 import uuid
 from urllib.parse import unquote_to_bytes
@@ -16,12 +17,17 @@ from src.openship.artifacts.models import Artifact, ArtifactQuota
 from src.openship.chat.models import Conversation
 from src.openship.config import settings
 from src.openship.runs.models import ACTIVE_RUN_STATUSES, Run
+from src.openship.workspace.factory import build_workspace_store
 from src.openship.workspace.lifecycle import (
     ArchiveStateError,
     archive_http_error,
     assert_active_conversation,
 )
 from src.openship.workspace.models import Project
+from src.openship.workspace.service import remove_synced_copy
+from src.openship.workspace.store import WorkspaceStoreError
+
+logger = logging.getLogger(__name__)
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SEARCH_KIND = "search_result"
@@ -160,6 +166,7 @@ def reserve_artifact(
     originating_run_id: uuid.UUID | None = None,
     originating_operation_id: uuid.UUID | None = None,
     provenance: str | None = None,
+    workspace_path: str | None = None,
 ) -> Artifact:
     """Reserve per-conversation and project quota without committing the caller's transaction."""
     if kind not in (
@@ -270,6 +277,7 @@ def reserve_artifact(
         mutability="immutable",
         source=source or kind,
         provenance=provenance,
+        workspace_path=workspace_path,
         request_key=normalized_key,
         reserved_bytes=max_bytes,
     )
@@ -398,6 +406,39 @@ def require_artifact_not_pinned(db: Session, artifact: Artifact) -> None:
             raise _error(409, "artifact_is_pinned", "Artifact is selected by an active run")
 
 
+def _release_synced_copy(artifact: Artifact) -> None:
+    """Drop the conversation workspace's copy of this artifact's bytes, best effort.
+
+    Review E3. The leaf under `uploads/` is a copy the sync consumer made, so
+    releasing it is the last step of a delete that has already recorded its
+    tombstone: `remove_synced_copy` takes the conversation write lock and
+    unlinks only an exact sha256 match.
+
+    What is dropped here is the environmental and domain set this door can
+    actually hit: the volume is down or a syscall fails (`OSError`), the leaf
+    name cannot be encoded or the bytes decoded (`UnicodeDecodeError`), a value
+    the store validates is out of range (`ValueError`), and every store domain
+    code (`WorkspaceStoreError`, whose `invalid_path` is the bad-leaf-name case).
+    The delete's authorization, quota transfer, tombstone and event publishing
+    must never depend on the workspace volume, so those stay invisible at debug.
+
+    `TypeError` and `AttributeError` are not in the set. They mean the release
+    door itself is broken - a typo'd attribute on the artifact row, a
+    `display_name` that is not a string - and swallowing them hides the defect
+    while leaving the copy behind forever. A programming error is raised, not
+    logged.
+    """
+    try:
+        remove_synced_copy(build_workspace_store(), artifact)
+    except (OSError, UnicodeDecodeError, ValueError, WorkspaceStoreError) as exc:
+        logger.debug(
+            "artifact_workspace_copy_release_failed artifact_id=%s type=%s code=%s",
+            artifact.id,
+            type(exc).__name__,
+            getattr(exc, "code", ""),
+        )
+
+
 def finish_artifact_delete(db: Session, artifact_id: uuid.UUID) -> Artifact:
     artifact = _lock_artifact_and_scopes(db, artifact_id)
     if artifact.status == "deleted":
@@ -412,6 +453,7 @@ def finish_artifact_delete(db: Session, artifact_id: uuid.UUID) -> Artifact:
         quota.committed_count = max(0, quota.committed_count - 1)
     artifact.status = "deleted"
     db.flush()
+    _release_synced_copy(artifact)
     return artifact
 
 

@@ -43,15 +43,30 @@ class SyntheticToolChatAdapter:
         )
         selected = None
         arguments = None
+        # The merged workspace_read capability serves both the listing and
+        # the exact-file read: the adapter tells the two phases apart by the
+        # prior tool RESULT's shape (entries vs. sha256/content), never by a
+        # tool name, because one name now carries both operations.
+        prior_result = None
+        if prior_results:
+            try:
+                prior_result = json.loads(prior_results[-1].content)["result"]
+            except (KeyError, TypeError, ValueError):
+                prior_result = None
         if request.tools and "read the saved artifact" in latest_user.lower() and not prior_results:
-            selected = next((item for item in request.tools if item.name == "workspace_list_files"), None)
-            arguments = {"limit": 20}
-        elif prior_results and prior_results[-1].name == "workspace_list_files":
-            listing = json.loads(prior_results[-1].content)["result"]
-            items = listing.get("items", [])
-            if items:
-                selected = next((item for item in request.tools if item.name == "workspace_read_file"), None)
-                arguments = {"artifact_id": items[0]["id"], "offset": 0, "max_bytes": 16384}
+            selected = next((item for item in request.tools if item.name == "workspace_read"), None)
+            arguments = {"operation": "list_dir", "path": ".", "limit": 20}
+        elif isinstance(prior_result, dict) and "entries" in prior_result:
+            files = [item for item in prior_result.get("entries", []) if item.get("type") == "file"]
+            if files:
+                selected = next((item for item in request.tools if item.name == "workspace_read"), None)
+                arguments = {
+                    "operation": "read_file",
+                    "path": files[0]["path"],
+                    "start_line": 1,
+                    "max_lines": 200,
+                    "max_bytes": 16384,
+                }
             else:
                 _record_model_turn(config, request, None)
                 yield ProviderEvent(
@@ -85,10 +100,11 @@ class SyntheticToolChatAdapter:
             return
 
         _record_model_turn(config, request, None)
-        if prior_results and prior_results[-1].name == "workspace_read_file":
-            read_result = json.loads(prior_results[-1].content)["result"]
+        if isinstance(prior_result, dict) and "sha256" in prior_result:
+            read_result = prior_result
             text = (
-                f"Read exact saved version {read_result['version_id']} with "
+                f"Read exact workspace file {read_result['path']} lines "
+                f"{read_result['start_line']}-{read_result['end_line']} with "
                 f"SHA-256 {read_result['sha256']}: {read_result['content']}"
             )
         else:

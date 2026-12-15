@@ -45,29 +45,11 @@ SAFE_MESSAGES: Mapping[str, str] = {
         "The Connector wait expired before the run was resumed. Submit a new run after restoring its Connector."
     ),
     "connector_dismissed": "The Connector wait was dismissed.",
-    "task_input_workspace_read_required": (
-        "Select a completed workspace read before using its result."
-    ),
-    "task_input_workspace_read_ambiguous": (
-        "Select one saved workspace-read result for this step."
-    ),
-    "task_input_workspace_read_changed": (
-        "The selected workspace-read result changed. Select a current result before continuing."
-    ),
-    "task_input_workspace_read_incomplete": (
-        "Complete the selected workspace-read step before using its result."
-    ),
     "task_input_authority_changed": (
         "Task input authority changed; refresh the task before continuing."
     ),
     "task_input_session_changed": (
         "The task session changed; refresh the task before continuing."
-    ),
-    "task_input_workspace_read_invalid": (
-        "The saved workspace read is invalid; run the read again and select its current result."
-    ),
-    "task_input_workspace_read_not_found": (
-        "The workspace-read operation is unavailable; run it again and select its current result."
     ),
     "task_input_authority_unavailable": (
         "Task input authority is unavailable for this execution."

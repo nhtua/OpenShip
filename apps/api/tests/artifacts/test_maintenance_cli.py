@@ -14,6 +14,44 @@ from src.openship.runs.sessions.models import ConversationSession
 from src.openship.workspace.models import Project
 
 
+def test_artifact_root_override_stays_identity_anchored(tmp_path, monkeypatch):
+    """``ARTIFACT_ROOT`` relocates the store; it never disables the ``.storage-id`` anchor.
+
+    Every store operation re-verifies the marker, so the override cannot be
+    aimed at an arbitrary tree, and a populated unmarked directory is refused.
+    """
+    import pytest
+
+    from src.openship.artifacts.filesystem import ArtifactStorageError
+    from src.openship.artifacts.maintenance import configured_store
+
+    storage_id = uuid.uuid4()
+
+    # A populated directory that is not this store: refused, and every
+    # operation on it fails the identity check.
+    foreign = tmp_path / "not-this-store"
+    foreign.mkdir()
+    (foreign / "stranger.bin").write_bytes(b"do not touch me\n")
+    monkeypatch.setattr(settings, "artifact_root", foreign)
+    monkeypatch.setattr(settings, "artifact_storage_id", storage_id)
+
+    store = configured_store()
+    assert store.root == foreign
+    with pytest.raises(ArtifactStorageError):
+        store.verify()
+    with pytest.raises(ArtifactStorageError):
+        store.initialize()
+    assert (foreign / "stranger.bin").read_bytes() == b"do not touch me\n"
+    assert not (foreign / ".storage-id").exists()
+
+    # The override works once it carries this store's own identity.
+    override = tmp_path / "override-root"
+    monkeypatch.setattr(settings, "artifact_root", override)
+    configured_store().initialize()
+    assert configured_store().verify() is None
+    assert (override / ".storage-id").read_text().strip() == str(storage_id)
+
+
 def test_artifact_init_cli_explicitly_creates_configured_storage(tmp_path, monkeypatch, capsys):
     root = tmp_path / "artifact-volume"
     storage_id = uuid.uuid4()

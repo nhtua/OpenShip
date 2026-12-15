@@ -160,7 +160,7 @@ test('preserves conversation identity and file bytes through archive and restore
   expect(upload.status()).toBe(201)
   const artifact = await upload.json() as { id: string; sha256: string }
   expect(artifact.sha256).toBe(createHash('sha256').update(fileBytes).digest('hex'))
-  const workspaceBefore = await json<{ workspace: { relative_root: string }; files: { items: Array<{ id: string; sha256: string }> } }>(
+  const workspaceBefore = await json<{ workspace: { id: string }; files: { items: Array<{ id: string; sha256: string }> } }>(
     request, `/conversations/${conversation.id}/workspace`, token,
   )
   const snapshotBefore = await json<{ messages: Array<{ id: string }>; runs: Array<{ id: string }> }>(
@@ -209,10 +209,10 @@ test('preserves conversation identity and file bytes through archive and restore
   )
   expect(restoredSnapshot.messages.map((item) => item.id)).toEqual(snapshotBefore.messages.map((item) => item.id))
   expect(restoredSnapshot.runs.map((item) => item.id)).toEqual(snapshotBefore.runs.map((item) => item.id))
-  const workspaceAfter = await json<{ workspace: { relative_root: string }; files: { items: Array<{ id: string; sha256: string }> } }>(
+  const workspaceAfter = await json<{ workspace: { id: string }; files: { items: Array<{ id: string; sha256: string }> } }>(
     request, `/conversations/${conversation.id}/workspace`, token,
   )
-  expect(workspaceAfter.workspace.relative_root).toBe(workspaceBefore.workspace.relative_root)
+  expect(workspaceAfter.workspace.id).toBe(workspaceBefore.workspace.id)
   expect(workspaceAfter.files.items.map((item) => item.id)).toContain(artifact.id)
   expect(workspaceBefore.files.items.map((item) => item.id)).toContain(artifact.id)
   expect(workspaceAfter.files.items.find((item) => item.id === artifact.id)?.sha256).toBe(artifact.sha256)
@@ -231,7 +231,7 @@ test('preserves conversation identity and file bytes through archive and restore
   expect(continuedSnapshot.runs.length).toBeGreaterThan(snapshotBefore.runs.length)
   expect(continuedSnapshot.runs.at(-1)?.status).toBe('completed')
 
-  const childWorkspaceBefore = await json<{ workspace: { relative_root: string } }>(
+  const childWorkspaceBefore = await json<{ workspace: { id: string } }>(
     request, `/conversations/${childConversation.id}/workspace`, token,
   )
   await json(request, `/conversations/${childConversation.id}/archive`, token, 'POST')
@@ -245,8 +245,8 @@ test('preserves conversation identity and file bytes through archive and restore
   const childAfterRestore = archivedAfterParentRestore.find((item) => item.id === childConversation.id)
   expect(childAfterRestore?.archived_at).not.toBeNull()
   expect(childAfterRestore?.project_archived_at).toBeNull()
-  const childWorkspaceAfter = await json<{ workspace: { relative_root: string } }>(
+  const childWorkspaceAfter = await json<{ workspace: { id: string } }>(
     request, `/conversations/${childConversation.id}/workspace`, token,
   )
-  expect(childWorkspaceAfter.workspace.relative_root).toBe(childWorkspaceBefore.workspace.relative_root)
+  expect(childWorkspaceAfter.workspace.id).toBe(childWorkspaceBefore.workspace.id)
 })

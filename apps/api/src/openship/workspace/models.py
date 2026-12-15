@@ -53,7 +53,6 @@ class ConversationWorkspace(Base):
         nullable=False,
     )
     schema_version = Column(Integer, nullable=False, server_default="1")
-    relative_root = Column(String(255), nullable=False)
     storage_id = Column(UUID(as_uuid=True), nullable=False)
     status = Column(String(16), nullable=False, server_default="available")
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())

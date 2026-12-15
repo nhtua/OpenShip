@@ -25,6 +25,7 @@ class RuntimeRequirements(Contract):
     dependency_identity: str = Field(min_length=1, max_length=128)
     cpu: str = "1"
     memory: str = "512Mi"
+    workspace_conversation_id: UUID | None = None
 
     @property
     def key(self) -> str:
@@ -48,9 +49,18 @@ class InputFile(Contract):
         return _alias(value)
 
 
+OutputMediaType = Literal[
+    "text/plain",
+    "text/csv",
+    "application/json",
+    "image/png",
+    "image/jpeg",
+]
+
+
 class OutputSpec(Contract):
     alias: str
-    media_type: Literal["text/plain", "text/csv", "application/json", "image/png", "image/jpeg"]
+    media_type: OutputMediaType
     kind: Literal["data", "source"]
     expectation: str | None = None
 

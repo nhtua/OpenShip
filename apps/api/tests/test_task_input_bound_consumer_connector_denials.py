@@ -91,9 +91,16 @@ async def test_bound_workspace_read_is_not_a_connector_broker_dispatch(
         lane.db.commit()
         assert lane.db.get(TaskInputBinding, binding.id) is not None
 
+        from src.openship.workspace.store import ConversationWorkspaceStore
+
+        workspace_root = tmp_path / "workspaces"
+        workspace_root.mkdir()
+        monkeypatch.setattr(settings, "workspace_root", workspace_root)
+        workspace_store = ConversationWorkspaceStore(workspace_root)
+
         # The local workspace-read reference exactly matches the pinned capability.
-        workspace_ref = _manifest_ref("workspace_read_file")
-        assert workspace_ref.id == "workspace_read_file"
+        workspace_ref = _manifest_ref("workspace_read")
+        assert workspace_ref.id == "workspace_read"
         workspace_manifest = next(
             item for item in list_capability_manifests() if item.id == workspace_ref.id
         )
@@ -108,6 +115,7 @@ async def test_bound_workspace_read_is_not_a_connector_broker_dispatch(
         lane.db.commit()
         context = lane.context()
         context.execution = execution
+        context.workspace_store = workspace_store
         context.authorization = context.authorization.model_copy(
             update={"target_id": str(lane.run.id)}
         )
@@ -125,11 +133,13 @@ async def test_bound_workspace_read_is_not_a_connector_broker_dispatch(
         result = await ToolGateway(context.session_factory).execute_tool(
             claim=lane.claim,
             context=context,
-            logical_call_id="consumer:workspace-read-unavailable-artifact",
+            logical_call_id="consumer:workspace-read-unavailable-path",
             ref=workspace_ref,
             arguments={
-                "artifact_id": str(uuid.uuid4()),
-                "offset": 0,
+                "operation": "read_file",
+                "path": "missing.txt",
+                "start_line": 1,
+                "max_lines": 50,
                 "max_bytes": 4096,
             },
             task_step_context={
@@ -140,7 +150,7 @@ async def test_bound_workspace_read_is_not_a_connector_broker_dispatch(
             control=InvocationControl(),
         )
         assert result.status == "failed"
-        assert result.error.code == "artifact_not_found"
+        assert result.error.code == "path_not_found"
         with context.session_factory() as after:
             counts_after = (
                 after.query(ToolOperation).filter_by(run_id=producer_id).count(),
@@ -180,7 +190,10 @@ async def test_bound_workspace_read_is_not_a_connector_broker_dispatch(
         assert broker_constructions == []
         connector_kinds = getattr(workspace_manifest, "connector_kinds", ())
         assert not connector_kinds
-        assert workspace_manifest.schema_version == 1
+        # The merged workspace_read manifest is schema 2 (the only version that
+        # carries ``operations``), but broker dispatch additionally requires
+        # connector_kinds — a local capability never has any, so no broker.
+        assert workspace_manifest.schema_version == 2
         # Broker dispatch is guarded by schema 2/3 plus connector_kinds.
         assert not (workspace_manifest.schema_version in (2, 3) and connector_kinds)
         assert broker_constructions == []

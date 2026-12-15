@@ -726,3 +726,43 @@ async def test_v6_zero_exit_missing_chart_is_output_invalid(monkeypatch):
     assert any("chart.png" in finding for finding in failure.report.findings)
     assert failure.report.evidence_refs == ()
     assert result.outputs == {}, "failed outputs are never accepted deliverables"
+
+
+@pytest.mark.asyncio
+async def test_bare_assertion_error_without_message_retains_exception_type():
+    event = {
+        "type": "stderr",
+        "text": (
+            "Traceback (most recent call last):\n"
+            '  File "main.py", line 79, in <module>\n'
+            "    assert len(w) == 261\n"
+            "           ^^^^^^^^^^^^^\n"
+            "AssertionError\n"
+        ),
+    }
+    result, report = await _execute_report(
+        (json.dumps(event) + '\n{"type":"execution_complete","exit_code":1}\n').encode()
+    )
+    assert result.completion_observed and report.exit_code == 1
+    assert report.outcome == "python_exception"
+    assert report.diagnostics.exception_type == "AssertionError"
+    assert report.diagnostics.exception_message == ""
+    assert report.diagnostics.source_line == 79
+
+
+@pytest.mark.asyncio
+async def test_traceback_without_exception_line_falls_back_to_process_failed():
+    event = {
+        "type": "stderr",
+        "text": (
+            "Traceback (most recent call last):\n"
+            '  File "main.py", line 10, in <module>\n'
+            "    main()\n"
+        ),
+    }
+    result, report = await _execute_report(
+        (json.dumps(event) + '\n{"type":"execution_complete","exit_code":1}\n').encode()
+    )
+    assert result.completion_observed and report.exit_code == 1
+    assert report.outcome == "process_failed"
+    assert report.diagnostics.exception_type is None

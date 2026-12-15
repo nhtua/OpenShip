@@ -46,33 +46,37 @@ The NATS server's own TLS private key must remain readable by the NATS server
 identity; verify that separately when provisioning or rotating messaging
 material.
 
-## Artifact volume when upgrading an existing installation
+## Storage root when upgrading an existing installation
 
-The image prepares `/var/lib/openship/artifacts` as UID/GID 1000. A **new empty
-named volume** inherits that directory ownership on first mount. Docker does
-not change ownership in an existing non-empty volume when the image changes.
+The unified storage root is a host directory, bind-mounted read-write into the
+`api` and `worker` containers at `/var/lib/openship/workspaces`; the named
+`artifactdata` volume is gone. Rootful Compose bind mounts keep numeric
+ownership and the application containers run as UID/GID `1000`, so the host
+directory must be owned by `1000:1000` for the application to write to it. The
+initialization scripts create it as the invoking host user.
 
 Before switching an installation with an existing artifact volume to the new
 images:
 
-1. Back up the artifact volume and record its exact name (`openship-dev_artifactdata`
-   for the default development project, or `openship_artifactdata` in the
-   production Compose file; a custom project name changes the development name).
+1. Back up the old artifact volume and record its exact name
+   (`openship-dev_artifactdata` for the default development project, or
+   `openship_artifactdata` in production; a custom project name changes the
+   development name). This is a clean start: old artifact
+   bytes are not migrated automatically and stay in the old volume until an
+   operator copies them deliberately.
 2. Stop every API/worker process that can write artifacts.
-3. In a maintenance window, run a one-off root-owned maintenance container
-   against the verified volume, using the new API image:
+3. Point `WORKSPACE_HOST_ROOT` at the storage host directory and make it owned
+   by UID/GID `1000` before the first mount, for example:
 
    ```sh
-   docker run --rm --user 0:0 \
-     --volume <verified-artifact-volume>:/var/lib/openship/artifacts \
-     --entrypoint chown <new-api-image> \
-     -R 1000:1000 /var/lib/openship/artifacts
+   mkdir -p <storage-host-directory>
+   chown -R 1000:1000 <storage-host-directory>
    ```
 
-4. Verify the volume contents remain present and owned by `1000:1000`, then
-   recreate the API and worker with the new images.
+4. Verify the directory ownership and contents, then recreate the API and
+   worker with the new images and run `init-artifacts`.
 
-Do not run the example with an unverified volume name, against a live writer, or
-without a recoverable backup. This ownership migration changes metadata
-recursively but does not rewrite artifact contents. The repository change does
-not modify or migrate any running container or volume automatically.
+Do not run the example against a directory another live writer is using, or
+without a recoverable backup. Changing ownership alters metadata only and does
+not rewrite artifact contents. The repository change does not modify or migrate
+any running container or volume automatically.

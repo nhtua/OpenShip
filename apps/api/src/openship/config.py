@@ -111,9 +111,12 @@ class Settings(BaseSettings):
     sandbox_profile_id: str = "python311"
     sandbox_dependency_identity: str = "stdlib"
 
-    # Shared persistent local artifact storage. Initialization is an explicit
-    # operator action; API requests never create or replace an empty root.
-    artifact_root: Path = Path("var/artifacts")
+    # Shared persistent local artifact storage. Defaults to
+    # `<workspace_root>/artifacts` anchored at `<workspace_root>/.storage-id`;
+    # `artifact_root` is an optional override (for tests or isolated layouts).
+    # Initialization is an explicit operator action; API requests never create
+    # or replace an empty root.
+    artifact_root: Path | None = None
     artifact_storage_id: UUID | None = None
     artifact_conversation_quota_bytes: int = Field(default=128 * 1024 * 1024, ge=1)
     artifact_conversation_quota_count: int = Field(default=100, ge=1)
@@ -126,6 +129,16 @@ class Settings(BaseSettings):
     artifact_upload_max_bytes: int = Field(default=8 * 1024 * 1024, ge=1, le=8 * 1024 * 1024)
     artifact_incomplete_uploads_per_conversation: int = Field(default=2, ge=1, le=2)
     artifact_staging_retention_seconds: int = Field(default=600, ge=60)
+
+    # Persistent per-conversation workspace root and execution bounds.
+    workspace_root: Path = Path("var/workspaces")
+    workspace_host_root: str = ""
+    workspace_max_bytes: int = Field(default=256 * 1024 * 1024, ge=1)
+    workspace_max_files: int = Field(default=10_000, ge=1)
+    workspace_max_file_bytes: int = Field(default=16 * 1024 * 1024, ge=1)
+    workspace_grep_max_files: int = Field(default=2_000, ge=1)
+    workspace_grep_max_bytes: int = Field(default=16 * 1024 * 1024, ge=1)
+    workspace_grep_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
 
     # Database
     database_url: str = "postgresql+psycopg2://postgres:change_me@localhost:5432/openship"

@@ -8,6 +8,8 @@ from sqlalchemy.orm import Session
 from ..chat.models import Conversation
 from ..runs.models import Run, RunJob
 from ..runs.queue import Claim
+from ..workspace.factory import build_workspace_store
+from ..workspace.store import ConversationWorkspaceStore, WorkspaceStoreError
 from .contracts import RuntimeRequirements, SandboxHandle
 from .models import WorkflowSandbox
 
@@ -115,6 +117,21 @@ def _pointer(db: Session, run: Run):
     )
 
 
+def _prepare_workspace_for_create(
+    conversation_id: uuid.UUID,
+    workspace_store: ConversationWorkspaceStore | None,
+) -> None:
+    """Ensure the conversation directory exists and is under soft quota."""
+    store = workspace_store or build_workspace_store()
+    store.ensure_conversation_dir(conversation_id)
+    used_bytes, used_files = store.conversation_usage(conversation_id)
+    if used_bytes >= store.max_bytes or used_files >= store.max_files:
+        raise WorkspaceStoreError(
+            "quota_exceeded",
+            "conversation workspace quota exceeded",
+        )
+
+
 async def get_or_create_sandbox(
     session_factory,
     client,
@@ -122,6 +139,7 @@ async def get_or_create_sandbox(
     claim: Claim,
     root_run_id: uuid.UUID,
     requirements: RuntimeRequirements,
+    workspace_store: ConversationWorkspaceStore | None = None,
 ) -> SandboxHandle:
     """Select or create the reusable sandbox for the current conversation scope.
 
@@ -136,13 +154,17 @@ async def get_or_create_sandbox(
 
     probe = None
     intent_id = None
+    has_workspace = requirements.workspace_conversation_id is not None
     with session_factory() as db:
         run = _current_claim(db, claim, reject_pending_request=True)
         if run is None:
             raise SandboxClaimUncertain("the run claim is no longer current")
         row = _pointer(db, run)
         if row is not None and row.status == "requested":
-            intent_id = _record_request_intent(db, run, claim, requirements, row)
+            if not has_workspace:
+                intent_id = _record_request_intent(db, run, claim, requirements, row)
+            else:
+                db.rollback()
         elif (
             row is not None
             and row.status == "active"
@@ -153,9 +175,7 @@ async def get_or_create_sandbox(
             raise SandboxCommandUncertain(
                 "a command may still be running in the saved sandbox"
             )
-        if (
-            intent_id is None
-            and
+        elif (
             row is not None
             and row.status == "active"
             and row.requirements_key == requirements.key
@@ -169,8 +189,11 @@ async def get_or_create_sandbox(
                 requirements_key=row.requirements_key,
                 expires_at=_utc(row.expires_at),
             )
-        elif intent_id is None:
+            db.rollback()
+        elif not has_workspace:
             intent_id = _record_request_intent(db, run, claim, requirements, row)
+        else:
+            db.rollback()
 
     if intent_id is None and probe is not None:
         probed = await client.inspect(probe)
@@ -194,6 +217,19 @@ async def get_or_create_sandbox(
                 row.expires_at = probed.expires_at
                 db.commit()
             return probed
+        if has_workspace:
+            with session_factory() as db:
+                run = _current_claim(db, claim)
+                row = _pointer(db, run) if run is not None else None
+                if run is None:
+                    raise SandboxClaimUncertain("the run claim is no longer current")
+                if row is None or row.status != "active" or row.sandbox_id != probe.sandbox_id:
+                    db.rollback()
+                    raise SandboxClaimUncertain("the sandbox absence acknowledgement is uncertain")
+                db.rollback()
+            _prepare_workspace_for_create(
+                requirements.workspace_conversation_id, workspace_store
+            )
         with session_factory() as db:
             run = _current_claim(db, claim)
             row = _pointer(db, run) if run is not None else None
@@ -205,11 +241,25 @@ async def get_or_create_sandbox(
             intent_id = _record_request_intent(db, run, claim, requirements, row)
 
     if intent_id is None:
+        if has_workspace:
+            _prepare_workspace_for_create(
+                requirements.workspace_conversation_id, workspace_store
+            )
         with session_factory() as db:
-            run = _current_claim(db, claim)
+            run = _current_claim(db, claim, reject_pending_request=True)
             if run is None:
                 raise SandboxClaimUncertain("the run claim is no longer current")
             row = _pointer(db, run)
+            if (
+                row is not None
+                and row.status == "active"
+                and row.command_uncertain_until is not None
+                and _utc(row.command_uncertain_until) > _now()
+            ):
+                db.rollback()
+                raise SandboxCommandUncertain(
+                    "a command may still be running in the saved sandbox"
+                )
             intent_id = _record_request_intent(db, run, claim, requirements, row)
 
     created = await client.create(requirements)

@@ -689,13 +689,13 @@ def test_chat_v3_uses_a_persisted_execution_deadline():
 
 
 def test_chat_v2_can_choose_a_workspace_read_tool_without_search_credentials(monkeypatch):
-    arguments = {"limit": 10}
+    arguments = {"operation": "list_dir", "limit": 10}
     local_turn = sdk_tool_chunk(
         fragments=[
             {
                 "index": 0,
                 "id": "workspace-call-1",
-                "name": "workspace_list_files",
+                "name": "workspace_read",
                 "arguments": json.dumps(arguments),
             }
         ],
@@ -706,7 +706,7 @@ def test_chat_v2_can_choose_a_workspace_read_tool_without_search_credentials(mon
         result=PublishedToolResult(
             operation_id=uuid.uuid4(),
             status="succeeded",
-            result={"workspace_id": str(uuid.uuid4()), "items": [], "next_cursor": None},
+            result={"path": ".", "entries": [], "truncated": False, "next_cursor": None},
         )
     )
     graph, state, transport, gateway, run_id = _agent_case(
@@ -716,7 +716,7 @@ def test_chat_v2_can_choose_a_workspace_read_tool_without_search_credentials(mon
             {"chunks": [sdk_chunk(content="There are no saved files yet.", finish_reason="stop")]},
         ],
         gateway=gateway,
-        enabled_tools="workspace_list_files,workspace_read_file",
+        enabled_tools="workspace_read",
     )
 
     result = graph.invoke(state, config={"configurable": {"thread_id": str(run_id)}})
@@ -724,15 +724,33 @@ def test_chat_v2_can_choose_a_workspace_read_tool_without_search_credentials(mon
     assert result["assistant_response"] == "There are no saved files yet."
     assert transport.requests == 2
     assert {tool["function"]["name"] for tool in transport.seen[0]["tools"]} == {
-        "workspace_list_files",
-        "workspace_read_file",
+        "workspace_read",
     }
     assert len(gateway.calls) == 1
-    assert gateway.calls[0]["ref"].id == "workspace_list_files"
-    assert gateway.calls[0]["arguments"] == {"limit": 10, "cursor": None}
+    assert gateway.calls[0]["ref"].id == "workspace_read"
+    # The provider normalizer restores every declared default, so the
+    # merged door receives the full argument dump with the model's
+    # operation and limit intact.
+    assert gateway.calls[0]["arguments"] == {
+        "operation": "list_dir",
+        "path": None,
+        "depth": 1,
+        "limit": 10,
+        "cursor": None,
+        "start_line": 1,
+        "max_lines": 200,
+        "max_bytes": 12288,
+        "pattern": None,
+        "base_path": ".",
+        "max_results": 200,
+        "file_glob": None,
+        "fixed_string": True,
+        "case_sensitive": True,
+        "context_lines": 0,
+        "max_matches": 50,
+    }
     assert {tool["function"]["name"] for tool in transport.seen[1]["tools"]} == {
-        "workspace_list_files",
-        "workspace_read_file",
+        "workspace_read",
     }
 
 
@@ -948,7 +966,7 @@ def test_partial_tool_json_disconnect_is_never_dispatched_or_saved(monkeypatch):
 def test_model_cannot_dispatch_a_tool_outside_the_current_allowlist(monkeypatch):
     graph, state, transport, gateway, run_id = _agent_case(
         monkeypatch,
-        [{"chunks": [_tool_turn("call-1", "unauthorized", name="workspace_read_file")]}],
+        [{"chunks": [_tool_turn("call-1", "unauthorized", name="workspace_read")]}],
     )
 
     with pytest.raises(Exception) as refused:
@@ -973,7 +991,7 @@ def test_gateway_admission_rejects_capability_outside_chat_snapshot():
         target_id=str(run_id),
     )
     outside = CapabilityRef(
-        id="workspace_read_file",
+        id="workspace_read",
         version="1.0.0",
         manifest_digest="0" * 64,
     )

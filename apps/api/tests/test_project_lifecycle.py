@@ -210,7 +210,6 @@ def test_project_archive_preserves_populated_scope(project_owner, monkeypatch):
             conversation_id=conversation.id,
             project_id=project.id,
             schema_version=1,
-            relative_root="projects/retained/conversations/existing",
             storage_id=uuid.uuid4(),
             status="available",
         )
@@ -249,7 +248,7 @@ def test_project_archive_preserves_populated_scope(project_owner, monkeypatch):
         assert retained_artifact.status == "ready"
         assert db.get(ArtifactQuota, quota_id).committed_bytes == 4
         retained_workspace = db.get(ConversationWorkspace, workspace_id)
-        assert retained_workspace.relative_root == "projects/retained/conversations/existing"
+        assert retained_workspace.conversation_id == conversation_id
         assert retained_workspace.storage_id == workspace_storage_id
         retained_default = db.get(ProjectConnectorDefault, default_id)
         assert retained_default.project_id == project_id

@@ -126,11 +126,20 @@ def _seed_scope(engine):
             ),
             {"id": ids["quota"], "project": ids["project"]},
         )
+        # The seed runs on two surfaces: at phase5a009e for the upgrade leg and
+        # at head for the downgrade leg. relative_root is NOT NULL on the first
+        # and gone by planning050 on the second, so only fill it where it exists.
+        layout = (
+            ", relative_root"
+            if "relative_root" in {column["name"] for column in inspect(engine).get_columns("conversation_workspaces")}
+            else ""
+        )
+        layout_value = ", 'workspaces/existing'" if layout else ""
         connection.execute(
             text(
                 "INSERT INTO conversation_workspaces "
-                "(id, conversation_id, project_id, relative_root, storage_id, status) "
-                "VALUES (:id, :conversation, :project, 'workspaces/existing', :storage, 'available')"
+                f"(id, conversation_id, project_id{layout}, storage_id, status) "
+                f"VALUES (:id, :conversation, :project{layout_value}, :storage, 'available')"
             ),
             {
                 "id": ids["workspace"],
@@ -191,7 +200,7 @@ def test_upgrade_preserves_existing_archive_scope_records(tmp_path):
             {"id": ids["quota"]},
         ).one()
         workspace = connection.execute(
-            text("SELECT id, project_id, conversation_id, relative_root, storage_id FROM conversation_workspaces WHERE id=:id"),
+            text("SELECT id, project_id, conversation_id, storage_id FROM conversation_workspaces WHERE id=:id"),
             {"id": ids["workspace"]},
         ).one()
         default = connection.execute(
@@ -213,7 +222,7 @@ def test_upgrade_preserves_existing_archive_scope_records(tmp_path):
     assert quota.committed_bytes == 4 and quota.committed_count == 1
     assert workspace.id == ids["workspace"] and workspace.project_id == ids["project"]
     assert workspace.conversation_id == ids["conversation"]
-    assert workspace.relative_root == "workspaces/existing" and workspace.storage_id == ids["storage"]
+    assert workspace.storage_id == ids["storage"]
     assert default.id == ids["default"] and default.project_id == ids["project"]
     assert default.service == "brave" and default.connector_id is None
     assert default.settings_revision == 2

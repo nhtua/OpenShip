@@ -255,6 +255,12 @@ class PlanningJourney:
         #: synthetic credential binding; a sentinel value, never a real key
         monkeypatch.setenv("FIXTURE_KEY", "sentinel-credential-value")  # rayloc:ignore
         self.store = _store(monkeypatch, tmp_path)
+        from src.openship.workspace.store import ConversationWorkspaceStore
+
+        self.workspace_root = tmp_path / "workspaces"
+        self.workspace_root.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(settings, "workspace_root", self.workspace_root)
+        self.workspace_store = ConversationWorkspaceStore(self.workspace_root)
         # the sandbox edge the maintained gateway builds its client over:
         # profile opt-in first, then the lane pins its own endpoint and
         # capability so the python_execute dispatch reads this installation.
@@ -287,7 +293,7 @@ class PlanningJourney:
         # capability the plan's first step names is enabled alongside python
         # here, before the run pinned its policy revision, so the read step
         # carries the same pinned-policy authority the python step does.
-        monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute,workspace_read_file")
+        monkeypatch.setattr(settings, "tool_enabled_ids", "python_execute,workspace_read")
         # deployment sizing stays the deployment's OWN default here: the
         # attempt ceiling every ceiling test below pins is the settings row
         # unread (planning_v2_total_attempts_per_cycle = 3, ``config.py:34``),
@@ -335,6 +341,10 @@ class PlanningJourney:
         # over the committed workspace-read origin - input bytes only, never
         # an operation outcome.
         self.input_ref = self._task_input_authority()
+        self.seed_workspace_file(
+            "observations.csv",
+            fixture_stages.OBSERVATION_CSV_BYTES.decode("utf-8"),
+        )
         self._save_plan_with_read_step()
         if widen_loop_limits:
             from tests.test_python_repair_loop_v6 import _widen_v6_loop_limits
@@ -342,16 +352,22 @@ class PlanningJourney:
             _widen_v6_loop_limits(self.lane)
         self.script = load_script(scenario)
         # the pre-generated script's tool legs name the lane's pinned input
-        # artifact: the fixture composes the scripted call with the lane
-        # identity; the maintained doors still resolve and authorize it.
+        # artifact or workspace file: the fixture composes the scripted call
+        # with the lane identity; the maintained doors still resolve and
+        # authorize it.
         for entry in self.script:
             call = entry.get("answer", {}).get("tool_call")
             if call is None:
                 continue
             if call.get("name") == "python_execute":
                 call["arguments"]["input_ids"] = {"observations.csv": str(self.input_ref.id)}
-            elif call.get("name") == "workspace_read_file":
-                call["arguments"]["artifact_id"] = str(self.input_ref.id)
+            elif call.get("name") == "workspace_read":
+                max_bytes = call.get("arguments", {}).get("max_bytes", 4096)
+                call["arguments"] = {
+                    "operation": "read_file",
+                    "path": "observations.csv",
+                    "max_bytes": max_bytes,
+                }
         self.transport = StrictScriptTransport(
             self.script, record_path=tmp_path / "model-transport-calls.jsonl"
         )
@@ -386,6 +402,12 @@ class PlanningJourney:
         self.thread_id = str(self.lane["session_id"])
         self.graph_config = {"configurable": {"thread_id": self.thread_id}}
 
+    def seed_workspace_file(self, path: str, content: str) -> dict:
+        """Seed one UTF-8 file in this lane's real conversation workspace."""
+        return self.workspace_store.write_file(
+            self.lane["conversation_id"], path, content
+        )
+
     def _lane_context(self) -> ToolInvocationContext:
         return ToolInvocationContext(
             authorization=AuthorizationContext(
@@ -400,6 +422,7 @@ class PlanningJourney:
             artifact_store=self.store,
             session_factory=TestSessionLocal,
             claim=self.lane["claim"],
+            workspace_store=self.workspace_store,
         )
 
     def _admitted_lane(self, *, episode_limits: dict | None):
@@ -611,7 +634,7 @@ class PlanningJourney:
         selection plus the read capability the plan's first step names. The
         durable task binding is NOT written here: at the consuming step the
         maintained step-level selector writes it from the committed
-        workspace-read origin (``bind_workspace_reads_for_step``), so this
+        workspace-read origin (``bind_task_inputs_for_step``), so this
         setup only creates input bytes and the run's own selection.
         """
         import hashlib
@@ -734,7 +757,7 @@ class PlanningJourney:
         from src.openship.capabilities.contracts import CapabilityRef
 
         manifest = next(
-            item for item in list_capability_manifests() if item.id == "workspace_read_file"
+            item for item in list_capability_manifests() if item.id == "workspace_read"
         )
         return CapabilityRef(
             id=manifest.id,
@@ -970,6 +993,7 @@ class PlanningJourney:
             artifact_store=self.store,
             session_factory=TestSessionLocal,
             claim=claim,
+            workspace_store=self.workspace_store,
         )
 
     def effect_counts(self) -> dict:

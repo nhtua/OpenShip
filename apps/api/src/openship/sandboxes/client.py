@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import posixpath
 from datetime import datetime
 from typing import Literal
 from uuid import uuid4
@@ -11,6 +12,7 @@ import httpx
 
 from src.openship.artifacts.contracts import ArtifactRef
 from src.openship.capabilities.contracts import canonical_json
+from src.openship.config import settings
 from src.openship.providers.control import InvocationControl
 from src.openship.providers.errors import ProviderError
 
@@ -106,16 +108,32 @@ class OpenSandboxClient:
             await self._http.aclose()
 
     async def create(self, requirements: RuntimeRequirements) -> SandboxHandle:
-        body = {
+        body: dict[str, object] = {
             "image": {"uri": requirements.image},
             "entrypoint": ["/bin/sleep", "infinity"],
             "timeout": 1800,
             "resourceLimits": {"cpu": requirements.cpu, "memory": requirements.memory},
         }
+        host_root = settings.workspace_host_root.strip()
+        if requirements.workspace_conversation_id is not None and host_root:
+            body["volumes"] = [
+                {
+                    "name": "workspace",
+                    "host": {
+                        "path": posixpath.join(host_root.rstrip("/") or "/", "workspaces")
+                    },
+                    "subPath": str(requirements.workspace_conversation_id),
+                    "mountPath": "/workspace",
+                    "readOnly": False,
+                }
+            ]
         try:
             response = await self._http.post(
                 f"{self.base_url}/v1/sandboxes", json=body, headers=self._headers,
-                follow_redirects=False, timeout=30,
+                # A cold create (execd-cache build plus container start) measured ~37 s
+                # on the dev gateway; a 30 s window turned healthy creates into
+                # ``provider_unavailable`` and the model stopped calling the sandbox.
+                follow_redirects=False, timeout=60,
             )
             response.raise_for_status()
             data = response.json()
@@ -305,9 +323,23 @@ class OpenSandboxClient:
                 )
                 response.raise_for_status()
             control.raise_if_stopped()
-            body = {"argv": ["python", source_path], "timeout": 30000, "uid": 1000, "gid": 1000,
-                    "cwd": directory, "envs": {"OPENSHIP_INPUT_DIR": inputs_dir,
-                    "OPENSHIP_OUTPUT_DIR": outputs_dir, "OPENSHIP_PARAMETERS": f"{directory}/parameters.json"}}
+            envs = {
+                "OPENSHIP_INPUT_DIR": inputs_dir,
+                "OPENSHIP_OUTPUT_DIR": outputs_dir,
+                "OPENSHIP_PARAMETERS": f"{directory}/parameters.json",
+            }
+            cwd = directory
+            if request.requirements.workspace_conversation_id is not None:
+                envs["OPENSHIP_WORKSPACE_DIR"] = "/workspace"
+                cwd = "/workspace"
+            body = {
+                "argv": ["python", source_path],
+                "timeout": 30000,
+                "uid": 1000,
+                "gid": 1000,
+                "cwd": cwd,
+                "envs": envs,
+            }
             diagnostics = DiagnosticCapture()
             completed = False
             exit_code = None

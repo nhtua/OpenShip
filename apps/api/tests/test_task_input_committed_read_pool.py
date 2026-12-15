@@ -19,7 +19,7 @@ from src.openship.config import settings
 from src.openship.execution.models import ToolOperation
 from src.openship.runs.tasks.inputs import (
     _independent_session,
-    bind_workspace_read_input,
+    bind_task_inputs_for_step,
 )
 from src.openship.runs.tasks.models import TaskInputBinding, TaskStepAttempt
 from tests.integration.postgres import bounded_postgres_url
@@ -45,16 +45,15 @@ def _persist_workspace_read(lane, artifact, operation_id):
     from src.openship.artifacts.contracts import ArtifactRef
 
     content = b"qualified public saturated binding"
+    digest = hashlib.sha256(content).hexdigest()
     result = {
-        "workspace_id": str(uuid.uuid4()),
-        "artifact_id": str(artifact.id),
-        "version_id": str(artifact.id),
-        "sha256": hashlib.sha256(content).hexdigest(),
-        "media_type": "text/plain",
-        "size_bytes": len(content),
-        "offset": 0,
+        "path": "binding.txt",
+        "start_line": 1,
+        "end_line": 1,
+        "total_lines": 1,
+        "truncated": False,
+        "sha256": digest,
         "content": content.decode(),
-        "next_offset": None,
     }
     operation = ToolOperation(
         id=operation_id,
@@ -63,10 +62,12 @@ def _persist_workspace_read(lane, artifact, operation_id):
         conversation_id=lane.conversation.id,
         principal_id=lane.user.id,
         logical_call_id="q2-workspace-read",
-        capability_id="workspace_read_file",
-        capability_version="1",
+        capability_id="workspace_read",
+        capability_version="1.0.0",
         manifest_digest="a" * 64,
-        arguments_json=json.dumps({"artifact_id": str(artifact.id), "offset": 0}),
+        arguments_json=json.dumps(
+            {"operation": "read_file", "path": "binding.txt", "start_line": 1}
+        ),
         arguments_digest="b" * 64,
         request_digest="c" * 64,
         configuration_revision="q2",
@@ -320,13 +321,13 @@ def test_public_binding_refuses_saturation_before_storage_or_owned_transaction(
             pytest.fail("the saturated pool unexpectedly supplied a connection")
         started = time.monotonic()
         with pytest.raises(HTTPException) as refused:
-            bind_workspace_read_input(
+            bind_task_inputs_for_step(
                 lane.db,
                 claim=lane.claim,
                 task_id=task_id,
                 plan_revision=1,
                 step_id="analyze",
-                operation_id=operation_id,
+                selected_artifact_ids=(artifact.id,),
             )
         assert time.monotonic() - started < 10
         assert refused.value.detail == source_refusal.value.detail

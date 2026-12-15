@@ -169,7 +169,9 @@ def analysis_error(error: Exception) -> str | None:
     return None
 
 
-def runtime_requirements() -> RuntimeRequirements:
+def runtime_requirements(
+    *, workspace_conversation_id: UUID | None = None
+) -> RuntimeRequirements:
     """Derive the legacy sandbox runtime identity from installation settings.
 
     Only execution versions 1-4 use this operator-selected single profile.
@@ -188,11 +190,28 @@ def runtime_requirements() -> RuntimeRequirements:
         profile_id=settings.sandbox_profile_id,
         image=settings.sandbox_image,
         dependency_identity=settings.sandbox_dependency_identity,
+        workspace_conversation_id=workspace_conversation_id,
     )
 
 
+def workspace_conversation_id_for_invocation(invocation) -> UUID | None:
+    """Return conversation ID for /workspace mounting when host root is configured."""
+    if not settings.workspace_host_root.strip():
+        return None
+    authorization = getattr(invocation, "authorization", None)
+    return getattr(authorization, "conversation_id", None)
+
+
 def sandbox_client_factory() -> OpenSandboxClient:
-    """Build one client from the opt-in profile; refuse an empty key."""
+    """Build one client from the opt-in profile; refuse an empty key.
+
+    A mounted sandbox is a product guarantee, not an optimization: a degraded
+    mount silently changes what ``python_execute`` can do, so the deployment
+    must fail loudly here when no workspace host root is configured — before
+    any credential is read.
+    """
+    if not settings.workspace_host_root.strip():
+        raise SandboxUnavailable("sandbox workspace host root is not configured")
     if not settings.sandbox_enabled or not settings.sandbox_endpoint:
         raise SandboxUnavailable("sandbox profile is not configured")
     key_file = settings.sandbox_key_file
@@ -221,7 +240,12 @@ def analysis_capability_ref() -> CapabilityRef:
 
 
 def _execution_request(
-    db, claim, operation_id: UUID, arguments: AnalysisArguments
+    db,
+    claim,
+    operation_id: UUID,
+    arguments: AnalysisArguments,
+    *,
+    workspace_conversation_id: UUID | None = None,
 ) -> ExecutionRequest:
     """Resolve one execution request against current, scope-checked artifact rows."""
     run = db.query(Run).filter(Run.id == claim.run_id).first()
@@ -247,7 +271,9 @@ def _execution_request(
     return ExecutionRequest(
         root_run_id=claim.run_id,
         operation_id=operation_id,
-        requirements=runtime_requirements(),
+        requirements=runtime_requirements(
+            workspace_conversation_id=workspace_conversation_id
+        ),
         source=current(arguments.source_id),
         inputs=tuple(
             InputFile(alias=alias, artifact=current(artifact_id))
@@ -563,7 +589,15 @@ async def analysis_execute(arguments, invocation, control):
     if arguments.source_id is None:
         raise ToolPublicationError("invalid_tool_arguments")
     with invocation.session_factory() as db:
-        request = _execution_request(db, claim, invocation.operation_id, arguments)
+        request = _execution_request(
+            db,
+            claim,
+            invocation.operation_id,
+            arguments,
+            workspace_conversation_id=workspace_conversation_id_for_invocation(
+                invocation
+            ),
+        )
         files = prepare_execution(
             db, claim=claim, request=request, store=invocation.artifact_store
         )
@@ -579,6 +613,7 @@ async def analysis_execute(arguments, invocation, control):
             claim=claim,
             root_run_id=claim.run_id,
             requirements=request.requirements,
+            workspace_store=getattr(invocation, "workspace_store", None),
         )
         # Reserve the shared handle before the single command request. A worker
         # crash after dispatch is then fail-closed even if its exception handler

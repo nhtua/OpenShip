@@ -100,10 +100,13 @@ async def test_all_streams_present_is_not_ready_until_consumers_are_provisioned(
     )
     assert checked.ready is False
     assert not js.consumers
-    assert [item.status for item in checked.consumers] == [
-        "missing",
-        "missing",
-        "missing",
+    assert [
+        (item.stream, item.name, item.status) for item in checked.consumers
+    ] == [
+        ("OS_RUNS", "run-v1", "missing"),
+        ("OS_MAINTENANCE", "maintenance-v1", "missing"),
+        ("OS_ADVISORIES", "exhaustion-v1", "missing"),
+        ("OS_EVENTS", "workspace-sync-v1", "missing"),
     ]
     applied = await topology.ensure_topology(
         apply=True, js=js, installation_id=installation_id
@@ -122,6 +125,13 @@ async def test_all_streams_present_is_not_ready_until_consumers_are_provisioned(
     assert exhaustion.config.filter_subject == topology.EXHAUSTION_ADVISORY_SUBJECT
     assert exhaustion.config.max_deliver == -1
     assert exhaustion.config.max_ack_pending == exhaustion.config.max_waiting == 4
+    workspace_sync = js.consumers["OS_EVENTS", "workspace-sync-v1"]
+    assert workspace_sync.config.filter_subject == (
+        f"openship.{installation_id.hex}.v1.event.>"
+    )
+    assert workspace_sync.config.max_ack_pending == (
+        workspace_sync.config.max_waiting
+    ) == maintenance.config.max_ack_pending
     run.config.pause_until = "2100-01-01T00:00:00Z"
     run.paused = True
     reapplied = await topology.ensure_topology(

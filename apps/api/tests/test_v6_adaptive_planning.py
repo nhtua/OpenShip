@@ -2366,7 +2366,7 @@ def test_draft_plan_requires_v3_and_conversation_graph_sets_three_corrections(
             goal=goal,
             draft_responses=[],
             search_urls=[],
-            fetch_impl=_unused_fetch,
+            fetch_impl=lambda *_args, **_kwargs: None,
         )
         runtime_factory = lambda: SessionRuntime(
             owner=SimpleNamespace(stop=lambda: False),
@@ -2403,4 +2403,359 @@ def test_draft_plan_requires_v3_and_conversation_graph_sets_three_corrections(
         assert len(out["plan"]["milestones"]) == 1
     finally:
         TOOL_HANDLER_OVERRIDES.clear()
+
+
+def test_draft_plan_v3_guides_and_retries_unverified_archived_step_ids(
+    monkeypatch, tmp_path
+):
+    """Turn-2 TaskPlanV3 replanning must tell the planner which prior steps are
+    verified vs unverified and reject unverified archived_step_ids inside draft_plan."""
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.tasks.models import TaskRecord, TaskStepAttempt
+
+    search_ref = _cap_ref("brave_web_search")
+    try:
+        ctx = _setup_dell_e2e_harness(
+            monkeypatch,
+            tmp_path,
+            goal="Search laptops",
+            draft_responses=[],
+            search_urls=[],
+            fetch_impl=lambda *_args, **_kwargs: None,
+        )
+        lane = ctx["lane"]
+        task_id = uuid.uuid5(lane["session_id"], f"task:{lane['message_id']}")
+        rev1 = TaskPlanV3(
+            task_id=task_id,
+            revision=1,
+            goal="Search laptops",
+            summary="Explore then verify",
+            approved_capabilities=("brave_web_search", "web_fetch"),
+            max_risk_tier="read_only_external",
+            milestones=(
+                MilestoneV3(id="m1", title="Explore", phase="explore", status="active"),
+                MilestoneV3(id="m2", title="Act", phase="act", status="pending"),
+            ),
+            steps=(
+                TaskStepV2(
+                    id="s_ok",
+                    title="Initial search",
+                    milestone_id="m1",
+                    capability=search_ref,
+                    runtime_params={"query": "dell"},
+                ),
+                TaskStepV2(
+                    id="s_failed",
+                    title="Failed step",
+                    milestone_id="m2",
+                    capability=search_ref,
+                    runtime_params={"query": "dell"},
+                ),
+            ),
+        )
+        with TestSessionLocal() as db:
+            save_plan(
+                db,
+                lane["claim"],
+                rev1,
+                expected_revision=0,
+                context=TaskExecutionContext.from_admitted(
+                    run_id=lane["run_id"],
+                    execution=ctx["execution"],
+                    task_id=None,
+                    plan_revision=0,
+                ),
+            )
+            task_row = db.get(TaskRecord, task_id)
+            assert task_row is not None
+            failed_op = ToolOperation(
+                run_id=lane["run_id"],
+                project_id=lane["project_id"],
+                conversation_id=lane["conversation_id"],
+                principal_id=lane["user_id"],
+                logical_call_id="model:0:call:0",
+                capability_id="brave_web_search",
+                capability_version=search_ref.version,
+                manifest_digest=search_ref.manifest_digest,
+                arguments_json=json.dumps({"query": "dell"}),
+                arguments_digest="a" * 64,
+                request_digest="b" * 64,
+                configuration_revision="1",
+                execution_bundle_digest="c" * 64,
+                status="failed",
+                error_code="invalid_arguments",
+            )
+            db.add(failed_op)
+            db.flush()
+            db.add(
+                TaskStepAttempt(
+                    task_id=task_id,
+                    run_id=lane["run_id"],
+                    plan_revision=1,
+                    step_id="s_failed",
+                    ordinal=1,
+                    graph_version=6,
+                    status="failed",
+                    operation_id=failed_op.id,
+                )
+            )
+            task_row.verified_steps_json = json.dumps(["s_ok"])
+            db.commit()
+
+        seen_prompts: list[list[str]] = []
+        draft_attempts = 0
+
+        def _draft_with_bad_archive(request):
+            nonlocal draft_attempts
+            draft_attempts += 1
+            seen_prompts.append([m.content for m in request.messages])
+            archived = ["s_ok", "s_failed"] if draft_attempts == 1 else ["s_ok"]
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "plan": {
+                            "goal": "Search laptops",
+                            "summary": "Continue without s_failed",
+                            "constraints": [],
+                            "milestones": [
+                                {
+                                    "id": "m1",
+                                    "title": "Explore",
+                                    "phase": "explore",
+                                    "status": "completed",
+                                    "archived_step_ids": archived,
+                                },
+                                {
+                                    "id": "m2",
+                                    "title": "Act",
+                                    "phase": "act",
+                                    "status": "active",
+                                    "archived_step_ids": [],
+                                },
+                            ],
+                            "steps": [
+                                {
+                                    "id": "s_retry_alt",
+                                    "title": "Alternative search",
+                                    "milestone_id": "m2",
+                                    "capability": "brave_web_search",
+                                    "runtime_params": {"query": "latitude"},
+                                    "input_names": [],
+                                    "input_selectors": [],
+                                    "output_aliases": [],
+                                    "reviewed_checks": [],
+                                }
+                            ],
+                        }
+                    }
+                )
+            )
+
+        runtime_factory = lambda: SessionRuntime(
+            owner=SimpleNamespace(stop=lambda: False),
+            claim=lane["claim"],
+            execution=ctx["execution"],
+            model_config=_model_config(),
+            session_factory=TestSessionLocal,
+            clients=SimpleNamespace(draft_plan=_draft_with_bad_archive),
+            run_id=lane["run_id"],
+        )
+        plan_nodes = build_planning_nodes(runtime_factory=runtime_factory, corrections=3)
+        drafted = plan_nodes["draft_plan"](
+            {
+                "entries": ctx["entries"],
+                "task_cursor": {"revision_reason": "replace failed step"},
+                "cursor": {"new_turn_plan": True},
+            }
+        )
+        assert draft_attempts == 2
+        initial_prompt = "\n".join(seen_prompts[0])
+        assert "Verified archivable step IDs" in initial_prompt
+        assert "s_ok" in initial_prompt
+        assert "s_failed" in seen_prompts[1][-1]
+        assert drafted["cursor"]["stage"] == "publish_plan"
+        pub = plan_nodes["publish_plan"](drafted)
+        assert pub["cursor"]["stage"] == "task_step"
+    finally:
+        TOOL_HANDLER_OVERRIDES.clear()
+
+
+def test_save_plan_v3_allows_mid_turn_revision_dropping_settled_failed_step_within_threshold(
+    monkeypatch, tmp_path
+):
+    from src.openship.execution.models import ToolOperation
+    from src.openship.runs.tasks.contracts import TaskLimits
+    from src.openship.runs.tasks.models import TaskRecord, TaskStepAttempt
+
+    search_ref = _cap_ref("brave_web_search")
+    lane = _lane(monkeypatch, tmp_path, with_upload=False, content="Pivot failed step")
+    task_id = uuid.uuid5(lane["session_id"], f"task:{lane['message_id']}")
+    p1 = TaskPlanV3(
+        task_id=task_id,
+        revision=1,
+        goal="Find laptops",
+        summary="Rev 1",
+        approved_capabilities=("brave_web_search",),
+        max_risk_tier="read_only_external",
+        milestones=(
+            MilestoneV3(id="m1", title="Explore", phase="explore", status="active"),
+        ),
+        steps=(
+            TaskStepV2(
+                id="s1",
+                title="Try step",
+                milestone_id="m1",
+                capability=search_ref,
+                runtime_params={"query": "dell"},
+            ),
+        ),
+    )
+    p2 = TaskPlanV3(
+        task_id=task_id,
+        revision=2,
+        goal="Find laptops",
+        summary="Rev 2",
+        approved_capabilities=("brave_web_search",),
+        max_risk_tier="read_only_external",
+        milestones=(
+            MilestoneV3(id="m1", title="Explore", phase="explore", status="active"),
+        ),
+        steps=(
+            TaskStepV2(
+                id="s2",
+                title="Alternate step",
+                milestone_id="m1",
+                capability=search_ref,
+                runtime_params={"query": "lenovo"},
+            ),
+        ),
+    )
+    with TestSessionLocal() as db:
+        ctx_1 = TaskExecutionContext.from_admitted(
+            run_id=lane["run_id"],
+            execution=lane["execution"],
+            task_id=None,
+            plan_revision=0,
+        )
+        save_plan(db, lane["claim"], p1, expected_revision=0, context=ctx_1)
+        task_row = db.get(TaskRecord, task_id)
+        assert task_row is not None
+        op1 = ToolOperation(
+            run_id=lane["run_id"],
+            project_id=lane["project_id"],
+            conversation_id=lane["conversation_id"],
+            principal_id=lane["user_id"],
+            logical_call_id="model:0:call:0",
+            capability_id="brave_web_search",
+            capability_version=search_ref.version,
+            manifest_digest=search_ref.manifest_digest,
+            arguments_json=json.dumps({"query": "dell"}),
+            arguments_digest="a" * 64,
+            request_digest="b" * 64,
+            configuration_revision="1",
+            execution_bundle_digest="c" * 64,
+            status="failed",
+            error_code="invalid_arguments",
+        )
+        db.add(op1)
+        db.flush()
+        db.add(
+            TaskStepAttempt(
+                task_id=task_id,
+                run_id=lane["run_id"],
+                plan_revision=1,
+                step_id="s1",
+                ordinal=1,
+                graph_version=6,
+                status="failed",
+                operation_id=op1.id,
+            )
+        )
+        task_row.call_bindings_json = json.dumps(
+            [
+                {
+                    "schema_version": 1,
+                    "run_id": str(lane["run_id"]),
+                    "plan_revision": 1,
+                    "step_id": "s1",
+                    "attempt": 1,
+                    "logical_call_id": "model:0:call:0",
+                }
+            ]
+        )
+        db.commit()
+
+        # Once a step exceeds the continuous failure threshold mid-turn, dropping
+        # it mid-turn stays refused, while within the threshold it is allowed.
+        max_attempts = 1 + TaskLimits().max_repairs_per_step
+        bindings = json.loads(task_row.call_bindings_json)
+        for ordinal in range(2, max_attempts + 1):
+            extra_op = ToolOperation(
+                run_id=lane["run_id"],
+                project_id=lane["project_id"],
+                conversation_id=lane["conversation_id"],
+                principal_id=lane["user_id"],
+                logical_call_id=f"model:{ordinal}:call:0",
+                capability_id="brave_web_search",
+                capability_version=search_ref.version,
+                manifest_digest=search_ref.manifest_digest,
+                arguments_json=json.dumps({"query": "dell"}),
+                arguments_digest="a" * 64,
+                request_digest="b" * 64,
+                configuration_revision="1",
+                execution_bundle_digest="c" * 64,
+                status="failed",
+                error_code="invalid_arguments",
+            )
+            db.add(extra_op)
+            db.flush()
+            db.add(
+                TaskStepAttempt(
+                    task_id=task_id,
+                    run_id=lane["run_id"],
+                    plan_revision=1,
+                    step_id="s1",
+                    ordinal=ordinal,
+                    graph_version=6,
+                    status="failed",
+                    operation_id=extra_op.id,
+                )
+            )
+            bindings.append(
+                {
+                    "schema_version": 1,
+                    "run_id": str(lane["run_id"]),
+                    "plan_revision": 1,
+                    "step_id": "s1",
+                    "attempt": ordinal,
+                    "logical_call_id": f"model:{ordinal}:call:0",
+                }
+            )
+        task_row.call_bindings_json = json.dumps(bindings)
+        db.commit()
+
+        ctx_2 = TaskExecutionContext.from_admitted(
+            run_id=lane["run_id"],
+            execution=lane["execution"],
+            task_id=task_id,
+            plan_revision=1,
+            plan_digest=task_row.digest,
+        )
+        with pytest.raises(TaskStateError) as blocked:
+            save_plan(db, lane["claim"], p2, expected_revision=1, context=ctx_2)
+        assert blocked.value.code == "recovery_history_conflict"
+        db.rollback()
+
+        # Trim back to 1 failed attempt (within threshold) -> mid-turn revision succeeds.
+        db.query(TaskStepAttempt).filter(
+            TaskStepAttempt.task_id == task_id,
+            TaskStepAttempt.ordinal > 1,
+        ).delete()
+        task_row = db.get(TaskRecord, task_id)
+        task_row.call_bindings_json = json.dumps(bindings[:1])
+        db.commit()
+
+        proj = save_plan(db, lane["claim"], p2, expected_revision=1, context=ctx_2)
+        assert proj.current_revision == 2
+        assert proj.step_ids == ("s2",)
 

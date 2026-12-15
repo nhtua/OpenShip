@@ -15,7 +15,7 @@ async function prepareArchivePage(page: import('@playwright/test').Page): Promis
     body: JSON.stringify({
       workspace: {
         id: 'workspace-c1', conversation_id: 'c1', project_id: 'project-e2e', schema_version: 1,
-        relative_root: 'projects/project-e2e/conversations/c1', storage_id: 'storage-e2e',
+        storage_id: 'storage-e2e',
         status: 'available', created_at: '2026-01-01T00:00:00Z',
         quota: { committed_bytes: savedText.length, committed_count: 1, reserved_bytes: 0, reserved_count: 0, max_bytes: 10000, max_count: 20 },
       },

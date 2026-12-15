@@ -13,12 +13,18 @@ from src.openship.capabilities.catalog import (
     resolve_capability,
 )
 from src.openship.capabilities.contracts import (
+    AuthorizationContext,
     CapabilityManifest,
+    CapabilityManifestV2,
     CapabilityManifestV3,
     CapabilityRef,
+    CapabilitySummary,
+    ExecutionConfig,
     ExecutionConfigV3,
     ExecutionConfigV4,
     OutputPolicy,
+    ProjectCapabilitySummary,
+    ToolInvocationContext,
     canonical_digest,
     decode_capability_manifest,
     decode_execution_config,
@@ -42,8 +48,11 @@ def test_tool_ids_and_connector_kinds_are_independent():
     assert set(manifests) == {
         "brave_web_search",
         "tavily_web_search",
-        "workspace_list_files",
-        "workspace_read_file",
+        "workspace_read",
+        "workspace_fs",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_register_artifact",
         "aws_check_connection",
         "aws_s3_bucket_storage",
         "aws_s3_bucket_metadata",
@@ -67,12 +76,36 @@ def test_tool_ids_and_connector_kinds_are_independent():
     assert manifests["brave_web_search"].id != manifests["tavily_web_search"].id
     assert "provider" not in manifests["brave_web_search"].input_schema["properties"]
     assert "provider" not in manifests["tavily_web_search"].input_schema["properties"]
-    for capability_id in ("workspace_list_files", "workspace_read_file"):
+    # Review S1: the merged read capability declares its four operations and
+    # keeps every bound of the capabilities it replaced.
+    read = manifests["workspace_read"]
+    assert read.effect == "read_only_local"
+    assert set(read.operations) == {"list_dir", "read_file", "glob", "grep"}
+    assert getattr(read, "credential_binding_ref", None) is None
+    assert read.outputs == ()
+    assert "conversation_id" not in read.input_schema["properties"]
+    for capability_id in (
+        "workspace_fs",
+        "workspace_write_file",
+        "workspace_edit_file",
+    ):
         manifest = manifests[capability_id]
-        assert manifest.effect == "read_only_local"
-        assert manifest.credential_binding_ref is None
+        assert manifest.effect == "mutating_local"
+        assert getattr(manifest, "credential_binding_ref", None) is None
         assert manifest.outputs == ()
-        assert "path" not in manifest.input_schema["properties"]
+        assert "conversation_id" not in manifest.input_schema["properties"]
+    fs = manifests["workspace_fs"]
+    assert set(fs.operations) == {"mkdir", "move", "delete"}
+    # Review C5: the register capability alone declares one immutable output
+    # alias - the deliverable a plan step names - while every other workspace
+    # capability stays output-free.
+    register = manifests["workspace_register_artifact"]
+    assert register.effect == "mutating_local"
+    assert register.credential_binding_ref is None
+    assert len(register.outputs) == 1
+    assert register.outputs[0].name == "workspace-file"
+    assert register.outputs[0].mutability == "immutable"
+    assert "conversation_id" not in register.input_schema["properties"]
 
     assert "aws_s3_list_bound_buckets" not in manifests
 
@@ -383,3 +416,205 @@ def test_aws_read_contracts_bind_targets_to_connector_and_bound_evidence():
         region="us-east-1",
     )
     assert direct_arguments.region == "us-east-1"
+
+
+def test_mutating_local_effect_is_accepted_across_manifest_and_summary_contracts():
+    v1_unsigned = {
+        "schema_version": 1,
+        "id": "workspace_write_file",
+        "version": "1.0.0",
+        "implementation_digest": "a" * 64,
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+        "effect": "mutating_local",
+        "enablement_requirements": ("conversation_workspace",),
+        "limits": {"max_model_result_bytes": 1024},
+        "outputs": (),
+        "execution_kind": "maintained",
+        "credential_binding_ref": None,
+    }
+    v1 = CapabilityManifest(
+        **v1_unsigned, manifest_digest=canonical_digest(v1_unsigned)
+    )
+    assert v1.effect == "mutating_local"
+
+    v2_unsigned = {
+        "schema_version": 2,
+        "id": "workspace_write_file",
+        "version": "1.0.0",
+        "implementation_digest": "a" * 64,
+        "description": "Write a file in the conversation workspace.",
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+        "effect": "mutating_local",
+        "enablement_requirements": ("conversation_workspace",),
+        "limits": {"max_model_result_bytes": 1024},
+        "outputs": (),
+        "connector_kinds": (),
+        "operations": (),
+        "target_kinds": (),
+        "execution_kind": "maintained",
+    }
+    v2 = CapabilityManifestV2(
+        **v2_unsigned, manifest_digest=canonical_digest(v2_unsigned)
+    )
+    assert isinstance(
+        decode_capability_manifest(v2.model_dump(mode="json")), CapabilityManifestV2
+    )
+
+    v3_unsigned = {**v2_unsigned, "schema_version": 3, "aws_read_catalog_digest": None}
+    v3 = CapabilityManifestV3(
+        **v3_unsigned, manifest_digest=canonical_digest(v3_unsigned)
+    )
+    assert v3.effect == "mutating_local"
+
+    summary = CapabilitySummary(
+        id="workspace_write_file",
+        version="1.0.0",
+        manifest_digest=v2.manifest_digest,
+        input_schema={"type": "object"},
+        output_schema={"type": "object"},
+        effect="mutating_local",
+        enabled=True,
+        available=True,
+    )
+    project_summary = ProjectCapabilitySummary(
+        id="workspace_write_file",
+        version="1.0.0",
+        manifest_digest=v2.manifest_digest,
+        input_schema={"type": "object"},
+        output_schema={"type": "object"},
+        effect="mutating_local",
+        permitted=True,
+    )
+    assert summary.effect == "mutating_local"
+    assert project_summary.effect == "mutating_local"
+
+
+def _v2_external_fields(**overrides):
+    fields = {
+        "schema_version": 2,
+        "id": "bound_connector_tool",
+        "version": "1.0.0",
+        "implementation_digest": "a" * 64,
+        "description": "Read from a connector-bound external service.",
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"},
+        "effect": "read_only_external",
+        "enablement_requirements": ("operator_enabled",),
+        "limits": {"timeout_seconds": 5},
+        "outputs": (),
+        "connector_kinds": (),
+        "operations": (),
+        "target_kinds": (),
+        "execution_kind": "maintained",
+    }
+    fields.update(overrides)
+    return fields
+
+
+def test_external_v2_capability_without_a_connector_kind_is_refused():
+    """Review C4 / plan Task 21: the connector-kind door stays exactly as written.
+
+    An external v2 capability with no connector kind has nothing to authorize
+    against, so the validator refuses it. Task 21 only moves ``python_execute``
+    off the ``read_only_external`` side of this rule; it does not widen it.
+    """
+    unsigned = _v2_external_fields()
+    with pytest.raises(ValidationError) as refused:
+        CapabilityManifestV2(**unsigned, manifest_digest=canonical_digest(unsigned))
+    assert "external v2 capabilities require a connector kind" in str(refused.value)
+
+
+def test_external_v2_capability_with_a_connector_kind_is_accepted():
+    unsigned = _v2_external_fields(connector_kinds=("brave",))
+    manifest = CapabilityManifestV2(
+        **unsigned, manifest_digest=canonical_digest(unsigned)
+    )
+    assert manifest.effect == "read_only_external"
+    assert manifest.connector_kinds == ("brave",)
+
+
+def test_local_effect_v2_capability_without_a_connector_kind_is_accepted():
+    """The connector door keys on ``read_only_external`` only.
+
+    A ``mutating_local`` capability with no connector kind is a local mutation
+    with no external dependency to bind: it validates. This is the side
+    ``python_execute`` moves onto in Task 21.
+    """
+    unsigned = _v2_external_fields(id="workspace_local_tool", effect="mutating_local")
+    manifest = CapabilityManifestV2(
+        **unsigned, manifest_digest=canonical_digest(unsigned)
+    )
+    assert manifest.effect == "mutating_local"
+    assert manifest.connector_kinds == ()
+
+
+def test_python_execute_manifest_digest_moves_by_recomputation():
+    """Review C4 / plan Task 21: no pinned literal digest for python_execute.
+
+    The shipped digest is the canonical digest over the manifest's own fields,
+    so declaring ``mutating_local`` moves the digest by recomputation. A copy
+    that flips the label while keeping the old digest is refused: ``effect`` is
+    inside the digest, so a stale pin cannot survive the relabel.
+    """
+    shipped = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    # Python-mode dump: the manifest's tuple fields must stay tuples, because
+    # the shipped digest is taken over the Python values the catalog built.
+    fields = shipped.model_dump(exclude={"manifest_digest"})
+    assert (
+        CapabilityManifest(**fields, manifest_digest=canonical_digest(fields))
+    ).manifest_digest == shipped.manifest_digest
+
+    relabelled = {**fields, "effect": "read_only_external"}
+    relabelled_digest = canonical_digest(relabelled)
+    assert relabelled_digest != shipped.manifest_digest
+    assert (
+        CapabilityManifest(**relabelled, manifest_digest=relabelled_digest).effect
+        == "read_only_external"
+    )
+
+    with pytest.raises(ValidationError) as refused:
+        CapabilityManifest(**relabelled, manifest_digest=shipped.manifest_digest)
+    assert "manifest_digest does not match the canonical manifest" in str(refused.value)
+
+
+def test_tool_invocation_context_preserves_args_and_accepts_workspace_store():
+    from uuid import uuid4
+
+    auth = AuthorizationContext(
+        principal_id=uuid4(),
+        project_id=uuid4(),
+        conversation_id=uuid4(),
+        action="execute_tool",
+        target_id="run-1",
+    )
+    execution = ExecutionConfig(graph_kind="chat", graph_version=2)
+    sentinel_workspace = object()
+
+    legacy = ToolInvocationContext(auth, execution, lambda _name: None)
+    assert legacy.workspace_store is None
+
+    by_kw = ToolInvocationContext(
+        authorization=auth,
+        execution=execution,
+        credential_resolver=lambda _name: None,
+        workspace_store=sentinel_workspace,
+    )
+    assert by_kw.workspace_store is sentinel_workspace
+
+    by_pos = ToolInvocationContext(
+        auth,
+        execution,
+        lambda _name: None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        sentinel_workspace,
+    )
+    assert by_pos.workspace_store is sentinel_workspace

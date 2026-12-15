@@ -1103,7 +1103,7 @@ def test_manual_tool_outcome_imported_once_under_owner():
                 conversation_id=conversation.id,
                 principal_id=_user.id,
                 logical_call_id="manual:0:call:0",
-                capability_id="workspace_list_files",
+                capability_id="workspace_read",
                 capability_version="1.0.0",
                 manifest_digest="b" * 64,
                 arguments_json="{}",

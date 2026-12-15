@@ -30,8 +30,8 @@ def test_each_search_tool_availability_depends_only_on_its_own_binding(monkeypat
     actual = {item.capability_id: (item.available, item.reason) for item in observations}
     assert actual["brave_web_search"] == (True, None)
     assert actual["tavily_web_search"] == (False, "missing_credentials")
-    assert actual["workspace_list_files"] == (False, "disabled")
-    assert actual["workspace_read_file"] == (False, "disabled")
+    assert actual["workspace_read"] == (False, "disabled")
+    assert actual["workspace_fs"] == (False, "disabled")
     assert all(test_value not in repr(item) for item in observations)
 
 
@@ -53,15 +53,18 @@ def test_runtime_availability_upserts_safe_observations_and_expires_them(monkeyp
     db.commit()
 
     rows = db.query(ToolAvailability).all()
-    assert len(rows) == 13
+    assert len(rows) == 16
     assert all(row.worker_id == "availability-worker" for row in rows)
     assert all(not hasattr(row, "credential_binding_ref") for row in rows)
     fresh = read_tool_availability(db, now=now)
     assert fresh == {
         "brave_web_search": (True, None),
         "tavily_web_search": (False, "missing_credentials"),
-        "workspace_list_files": (False, "disabled"),
-        "workspace_read_file": (False, "disabled"),
+        "workspace_read": (False, "disabled"),
+        "workspace_fs": (False, "disabled"),
+        "workspace_write_file": (False, "disabled"),
+        "workspace_edit_file": (False, "disabled"),
+        "workspace_register_artifact": (False, "disabled"),
         "aws_check_connection": (False, "disabled"),
         "aws_s3_bucket_storage": (False, "disabled"),
         "aws_s3_bucket_metadata": (False, "disabled"),
@@ -76,8 +79,11 @@ def test_runtime_availability_upserts_safe_observations_and_expires_them(monkeyp
     assert expired == {
         "brave_web_search": (False, "runtime_unavailable"),
         "tavily_web_search": (False, "runtime_unavailable"),
-        "workspace_list_files": (False, "runtime_unavailable"),
-        "workspace_read_file": (False, "runtime_unavailable"),
+        "workspace_read": (False, "runtime_unavailable"),
+        "workspace_fs": (False, "runtime_unavailable"),
+        "workspace_write_file": (False, "runtime_unavailable"),
+        "workspace_edit_file": (False, "runtime_unavailable"),
+        "workspace_register_artifact": (False, "runtime_unavailable"),
         "aws_check_connection": (False, "runtime_unavailable"),
         "aws_s3_bucket_storage": (False, "runtime_unavailable"),
         "aws_s3_bucket_metadata": (False, "runtime_unavailable"),

@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import secrets
+import tomllib
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -20,11 +21,56 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--images-json", required=True)
     parser.add_argument("--key-file", required=True)
     parser.add_argument("--auth-map-file", required=True)
+    parser.add_argument("--workspace-host-root", required=True)
     parser.add_argument("--key-bytes", type=int, default=32)
     arguments = parser.parse_args()
     if arguments.key_bytes < 16:
         parser.error("--key-bytes must be at least 16")
+    if not arguments.workspace_host_root.strip():
+        parser.error("--workspace-host-root must not be empty")
     return arguments
+
+
+def _ensure_real_dir(raw_path: str, label: str) -> str | None:
+    normalized = raw_path.rstrip(os.sep) or os.sep
+    if os.path.islink(normalized):
+        print(f"{label} must not be a symlink: {raw_path}")
+        return None
+    if os.path.exists(normalized):
+        if not os.path.isdir(normalized):
+            print(f"{label} is not a directory: {raw_path}")
+            return None
+    else:
+        try:
+            os.makedirs(normalized, mode=0o755, exist_ok=True)
+        except OSError as exc:
+            print(f"failed to create {label} {raw_path}: {exc}")
+            return None
+    canonical = os.path.realpath(normalized)
+    if not os.path.isdir(canonical) or os.path.islink(canonical):
+        print(f"{label} is not a real directory: {raw_path}")
+        return None
+    return canonical
+
+
+def ensure_workspace_host_root(raw_path: str) -> tuple[str, str] | None:
+    cleaned = raw_path.strip()
+    if not cleaned:
+        print("workspace host root must not be empty")
+        return None
+    canonical_root = _ensure_real_dir(cleaned, "workspace host root")
+    if canonical_root is None:
+        return None
+    canonical_workspaces = _ensure_real_dir(
+        os.path.join(canonical_root, "workspaces"), "workspace host workspaces dir"
+    )
+    if canonical_workspaces is None:
+        return None
+    if _ensure_real_dir(
+        os.path.join(canonical_root, "artifacts"), "workspace host artifacts dir"
+    ) is None:
+        return None
+    return canonical_root, canonical_workspaces
 
 
 def private_regular_file(path: str, label: str) -> bool:
@@ -47,6 +93,10 @@ def create_private_file(path: str, content: str) -> None:
 
 def main() -> int:
     arguments = parse_arguments()
+    resolved = ensure_workspace_host_root(arguments.workspace_host_root)
+    if resolved is None:
+        return 2
+    _, abs_workspaces_subdir = resolved
     key_path = arguments.key_file
     map_path = arguments.auth_map_file
     created: list[str] = []
@@ -77,18 +127,45 @@ def main() -> int:
         created.append(f"gateway key {key_path} and map {map_path}")
 
     output_path = arguments.config_output
+    workspace_placeholder = "REPLACE_WITH_WORKSPACE_HOST_ROOT"
     if os.path.exists(output_path) or os.path.islink(output_path):
         if not os.path.isfile(output_path):
             print(f"installation config is not a regular file: {output_path}")
             return 2
+        try:
+            with open(output_path, "rb") as handle:
+                parsed = tomllib.load(handle)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            print(f"installation config is invalid TOML ({output_path}): {exc}")
+            return 2
+        storage = parsed.get("storage")
+        allowed = storage.get("allowed_host_paths") if isinstance(storage, dict) else None
+        # The sandbox may mount only this installation's workspaces subtree: an
+        # existing config with a broader path must fail preflight, not pass.
+        if allowed != [abs_workspaces_subdir]:
+            print(
+                "installation config [storage] allowed_host_paths must be exactly "
+                f"{json.dumps([abs_workspaces_subdir])}: {output_path}"
+            )
+            return 2
     else:
-        images = json.load(open(arguments.images_json, encoding="utf-8"))
+        with open(arguments.images_json, encoding="utf-8") as handle:
+            images = json.load(handle)
         placeholder = "REPLACE_WITH_PINNED_EXECD_IMAGE"
-        rendered = open(
-            arguments.config_template, encoding="utf-8"
-        ).read().replace(placeholder, images["execd_image"])
-        if placeholder in rendered:
+        with open(arguments.config_template, encoding="utf-8") as handle:
+            template = handle.read()
+        if template.count(placeholder) != 1:
             print("the config template must name the execd placeholder exactly once")
+            return 2
+        quoted_workspace_placeholder = f'"{workspace_placeholder}"'
+        if template.count(quoted_workspace_placeholder) != 1:
+            print("the config template must name the workspace host root placeholder exactly once")
+            return 2
+        rendered = template.replace(placeholder, images["execd_image"]).replace(
+            quoted_workspace_placeholder, json.dumps(abs_workspaces_subdir)
+        )
+        if placeholder in rendered or workspace_placeholder in rendered:
+            print("rendered config must not retain template placeholders")
             return 2
         parent = os.path.dirname(output_path)
         if parent and not os.path.isdir(parent):

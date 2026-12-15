@@ -171,7 +171,7 @@ export interface ProjectCapabilitySummary {
   manifest_digest: string
   input_schema: Record<string, unknown>
   output_schema: Record<string, unknown>
-  effect: 'read_only_external' | 'read_only_local'
+  effect: 'read_only_external' | 'read_only_local' | 'mutating_local'
   permitted: boolean
   required_connector_kinds: ManagedConnectorKind[]
   connector_readiness: Partial<Record<ManagedConnectorKind, 'ready' | 'required' | 'ambiguous' | 'unavailable'>>
@@ -695,7 +695,7 @@ export interface CapabilityRef {
 export interface CapabilitySummary extends CapabilityRef {
   input_schema: Record<string, unknown>
   output_schema: Record<string, unknown>
-  effect: 'read_only_external' | 'read_only_local'
+  effect: 'read_only_external' | 'read_only_local' | 'mutating_local'
   enabled: boolean
   available: boolean
   unavailable_reason:
@@ -829,6 +829,9 @@ export interface ArtifactSummary {
   status: 'staging' | 'ready' | 'deleting' | 'deleted' | 'unavailable'
   created_at: string
   mutability: 'immutable' | 'mutable'
+  // Normalized workspace-relative path of the snapshotted file, filled only
+  // by the workspace registration door; null for every other artifact.
+  workspace_path?: string | null
 }
 
 export interface SearchResultItem {
@@ -942,6 +945,19 @@ export interface ToolOperationSummary {
     coverage?: Record<string, unknown>
     artifact?: { id: string; sha256: string; size_bytes: number; media_type: string }
     status?: 'ready'
+    // The workspace file a register operated on, and the artifact it published:
+    // the durable artifact id -> path link (WorkspaceRegisterArtifactResult).
+    path?: string
+    artifact_id?: string
+    // The endpoints of a workspace move (WorkspaceMoveResult): the path an
+    // artifact row carries follows them. `moved` is false only when src and
+    // dst are the same path — a no-op that changes nothing.
+    src_path?: string
+    dst_path?: string
+    moved?: boolean
+    // The path a workspace delete removed (WorkspaceDeleteResult): every
+    // mapping at that path, and under it when a directory, leaves the map.
+    deleted?: boolean
     // Added with the general Python execution result; absent elsewhere.
     source?: { id: string; sha256: string; size_bytes: number; media_type: string }
     outputs?: Record<string, { id: string; sha256: string; size_bytes: number; media_type: string }>
@@ -987,7 +1003,6 @@ export interface ConversationWorkspaceSummary {
   conversation_id: string
   project_id: string
   schema_version: 1
-  relative_root: string
   storage_id: string
   status: 'available' | 'unavailable' | 'deleted'
   created_at: string
@@ -999,6 +1014,10 @@ export interface ConversationWorkspaceSummary {
     max_bytes: number
     max_count: number
   }
+  // The tree's own bytes and file count, beside the artifact door's quota
+  // ledger: the numbers a workspace write is checked against (review E7).
+  fs_bytes: number
+  fs_files: number
 }
 
 export interface ConversationWorkspacePage {
@@ -1016,4 +1035,39 @@ export interface WorkspaceFileRead {
   offset: number
   content: string
   next_offset: number | null
+}
+
+export interface WorkspaceTreeEntry {
+  path: string
+  name: string
+  type: 'dir' | 'file' | 'symlink'
+  size: number
+}
+
+export interface WorkspaceTreePage {
+  path: string
+  entries: WorkspaceTreeEntry[]
+  truncated: boolean
+  next_cursor: string | null
+  // Entries the store's reserved-name and symlink filters skipped (review E7).
+  hidden_entries: number
+}
+
+export interface WorkspaceFileSlice {
+  path: string
+  start_line: number
+  end_line: number
+  total_lines: number
+  truncated: boolean
+  sha256: string
+  content: string
+}
+
+export interface WorkspaceRegisterArtifactRequest {
+  path: string
+  name?: string
+  display_name?: string
+  media_type?: string
+  idempotency_key?: string
+  request_key?: string
 }

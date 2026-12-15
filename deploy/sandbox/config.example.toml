@@ -27,3 +27,6 @@ pids_limit = 128
 
 [proxy]
 resolve_internal = true
+
+[storage]
+allowed_host_paths = ["REPLACE_WITH_WORKSPACE_HOST_ROOT"]

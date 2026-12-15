@@ -1528,7 +1528,7 @@ def _seed_download_plan_lane(
     declared_aliases: tuple[str, ...],
     bound_alias: str,
 ):
-    """Seed a download_file -> workspace_read_file v6 lane for step_output alias tests."""
+    """Seed a download_file -> workspace_read v6 lane for step_output alias tests."""
     suffix = uuid.uuid4().hex[:8]
     user = User(
         username=f"v6dl_{suffix}",
@@ -1580,7 +1580,7 @@ def _seed_download_plan_lane(
         db,
         run,
         user.id,
-        capability_id="workspace_read_file",
+        capability_id="workspace_read",
         logical_call_id="model:0:call:read",
         result_json={"name": artifacts[0][0], "rows": 2},
     )
@@ -1624,7 +1624,7 @@ def _seed_download_plan_lane(
                 id="read_cars",
                 title="Read cars.csv",
                 capability=CapabilityRef(
-                    id="workspace_read_file",
+                    id="workspace_read",
                     version="1.0.0",
                     manifest_digest="b" * 64,
                 ),

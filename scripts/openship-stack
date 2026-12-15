@@ -48,7 +48,7 @@ Example: scripts/openship-stack -e dev start
 Commands:
   init-messaging [--tls-cert FILE --tls-key FILE --tls-ca FILE]
   init-artifacts
-  init-sandbox
+  init-sandbox [--workspace-host-root PATH]
   up-dependencies [--only SERVICE[,SERVICE...]]  local only
     SERVICES: postgres, nats, nats-nui
   bootstrap --check|--apply
@@ -238,6 +238,7 @@ compose() {
       export OPENSHIP_SANDBOX_CONFIG="$ROOT/deploy/sandbox/config.local.toml"
       export OPENSHIP_SANDBOX_AUTH_MAP="$ROOT/secrets/opensandbox-auth.map"
       export OPENSHIP_SANDBOX_API_KEY="$(< "$ROOT/secrets/openship-sandbox-key")"
+      export WORKSPACE_HOST_ROOT="$(resolve_compose_workspace_host_root)"
     fi
     OPENSHIP_MESSAGING_DIR="$(compose_secret_dir)" \
       "$CONTAINER_ENGINE" compose "${args[@]}" "$@"
@@ -313,6 +314,9 @@ initialize_dev_messaging_if_missing() {
 }
 
 initialize_dev_artifacts() {
+  local workspace_host_root
+  workspace_host_root="$(resolve_compose_workspace_host_root)"
+  mkdir -p "$workspace_host_root/workspaces" "$workspace_host_root/artifacts"
   compose run --build --rm --no-deps --entrypoint uv worker \
     run python -m src.openship.artifacts.maintenance init
 }
@@ -328,16 +332,101 @@ ensure_sandbox_files() {
       return 2
     }
   done
+  if ! python3 -c '
+import sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as handle:
+        parsed = tomllib.load(handle)
+except (OSError, tomllib.TOMLDecodeError):
+    sys.exit(1)
+storage = parsed.get("storage")
+allowed = storage.get("allowed_host_paths") if isinstance(storage, dict) else None
+ok = (
+    isinstance(allowed, list)
+    and bool(allowed)
+    and all(
+        isinstance(entry, str)
+        and entry.strip()
+        and "REPLACE_WITH_WORKSPACE_HOST_ROOT" not in entry
+        for entry in allowed
+    )
+)
+sys.exit(0 if ok else 1)
+' "$ROOT/deploy/sandbox/config.local.toml"; then
+    echo "sandbox config missing non-empty [storage] allowed_host_paths: $ROOT/deploy/sandbox/config.local.toml (run init-sandbox first)" >&2
+    return 2
+  fi
+}
+
+read_dotenv_var() {
+  local name="$1"
+  local dotenv_file="$ROOT/.env"
+  local value="" line
+  if [[ -f "$dotenv_file" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?${name}[[:space:]]*=(.*)$ ]]; then
+        value="${BASH_REMATCH[2]}"
+      fi
+    done < "$dotenv_file"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ "$value" =~ ^\"(.*)\"$ ]] || [[ "$value" =~ ^\'(.*)\'$ ]]; then
+      value="${BASH_REMATCH[1]}"
+    fi
+  fi
+  printf '%s\n' "$value"
+}
+
+canonicalize_host_path() {
+  local value="$1"
+  if [[ "$value" != /* ]]; then
+    value="$ROOT/$value"
+  fi
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$value"
+}
+
+resolve_workspace_host_root() {
+  local explicit="${1:-}"
+  local value=""
+  if [[ -n "$explicit" ]]; then
+    value="$explicit"
+  elif [[ -n "${WORKSPACE_HOST_ROOT:-}" ]]; then
+    value="$WORKSPACE_HOST_ROOT"
+  else
+    value="$(read_dotenv_var WORKSPACE_HOST_ROOT)"
+  fi
+  if [[ -z "$value" ]]; then
+    echo "missing WORKSPACE_HOST_ROOT; pass --workspace-host-root PATH or set it in .env" >&2
+    return 2
+  fi
+  canonicalize_host_path "$value"
+}
+
+resolve_compose_workspace_host_root() {
+  local value=""
+  if [[ -n "${WORKSPACE_HOST_ROOT:-}" ]]; then
+    value="$WORKSPACE_HOST_ROOT"
+  else
+    value="$(read_dotenv_var WORKSPACE_HOST_ROOT)"
+  fi
+  if [[ -z "$value" ]]; then
+    value="./.openship/workspaces"
+  fi
+  canonicalize_host_path "$value"
 }
 
 initialize_dev_sandbox() {
+  local workspace_host_root
+  workspace_host_root="$(resolve_workspace_host_root "${1:-}")" || return $?
   ensure_messaging_files
   python3 "$ROOT/scripts/init_sandbox.py" \
     --config-template "$ROOT/deploy/sandbox/config.example.toml" \
     --config-output "$ROOT/deploy/sandbox/config.local.toml" \
     --images-json "$ROOT/deploy/sandbox/images.json" \
     --key-file "$ROOT/secrets/openship-sandbox-key" \
-    --auth-map-file "$ROOT/secrets/opensandbox-auth.map"
+    --auth-map-file "$ROOT/secrets/opensandbox-auth.map" \
+    --workspace-host-root "$workspace_host_root"
 }
 
 prepare_nui_context() {
@@ -760,8 +849,26 @@ case "$COMMAND" in
     ;;
   init-sandbox)
     [[ "$ENVIRONMENT" == dev ]] || { echo "init-sandbox is supported only for the dev stack" >&2; exit 2; }
-    (($# == 0)) || { echo "usage: init-sandbox" >&2; exit 2; }
-    initialize_dev_sandbox
+    workspace_host_root=""
+    while (($#)); do
+      case "$1" in
+        --workspace-host-root)
+          [[ $# -ge 2 && -n "${2//[[:space:]]/}" ]] || { echo "--workspace-host-root requires a non-empty value" >&2; exit 2; }
+          workspace_host_root="$2"
+          shift 2
+          ;;
+        --workspace-host-root=*)
+          workspace_host_root="${1#*=}"
+          [[ -n "${workspace_host_root//[[:space:]]/}" ]] || { echo "--workspace-host-root requires a non-empty value" >&2; exit 2; }
+          shift
+          ;;
+        *)
+          echo "usage: init-sandbox [--workspace-host-root PATH]" >&2
+          exit 2
+          ;;
+      esac
+    done
+    initialize_dev_sandbox "$workspace_host_root"
     ;;
   up-dependencies)
     [[ "$ENVIRONMENT" == local ]] || { echo "up-dependencies is local-only" >&2; exit 2; }

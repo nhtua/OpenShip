@@ -66,7 +66,7 @@ class CapabilityManifest(FrozenModel):
     manifest_digest: str = Field(pattern=SHA256_PATTERN)
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
-    effect: Literal["read_only_external", "read_only_local"]
+    effect: Literal["read_only_external", "read_only_local", "mutating_local"]
     enablement_requirements: tuple[str, ...] = ()
     limits: dict[str, int | float | str]
     outputs: tuple[OutputPolicy, ...]
@@ -94,7 +94,7 @@ class CapabilityManifestV2(FrozenModel):
     description: str = Field(min_length=1, max_length=1024)
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
-    effect: Literal["read_only_external", "read_only_local"]
+    effect: Literal["read_only_external", "read_only_local", "mutating_local"]
     enablement_requirements: tuple[str, ...] = ()
     limits: dict[str, int | float | str]
     outputs: tuple[OutputPolicy, ...]
@@ -191,7 +191,7 @@ class CapabilitySummary(FrozenModel):
     manifest_digest: str = Field(pattern=SHA256_PATTERN)
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
-    effect: Literal["read_only_external", "read_only_local"]
+    effect: Literal["read_only_external", "read_only_local", "mutating_local"]
     enabled: StrictBool
     deployment_restricted: StrictBool = False
     available: StrictBool
@@ -214,7 +214,7 @@ class ProjectCapabilitySummary(FrozenModel):
     manifest_digest: str = Field(pattern=SHA256_PATTERN)
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
-    effect: Literal["read_only_external", "read_only_local"]
+    effect: Literal["read_only_external", "read_only_local", "mutating_local"]
     permitted: StrictBool
     policy_enabled: StrictBool = True
     deployment_restricted: StrictBool = False
@@ -456,6 +456,7 @@ class ToolInvocationContext:
         "operation_id",
         "reserved_artifact_id",
         "session_factory",
+        "workspace_store",
     )
 
     def __init__(
@@ -469,6 +470,7 @@ class ToolInvocationContext:
         aws_access_factory=None,
         claim=None,
         reserved_artifact_id=None,
+        workspace_store=None,
     ):
         self.authorization = authorization
         self.execution = execution
@@ -479,6 +481,7 @@ class ToolInvocationContext:
         self.aws_access_factory = aws_access_factory
         self.claim = claim
         self.reserved_artifact_id = reserved_artifact_id
+        self.workspace_store = workspace_store
         self._aws_accesses = []
 
     async def close_runtime_accesses(self) -> None:
@@ -519,6 +522,41 @@ class ProfileRequirement(FrozenModel):
     default_profile_id: str | None = None
 
 
+#: Which branch of the execution gateway serves one capability call.
+#:
+#: ``local`` is the in-process path: it validates and publishes a plain model
+#: result and nothing else. ``dispatch`` is the observation path: it publishes
+#: observations, stages output files, and maps typed tool failures.
+DispatchSurface: TypeAlias = Literal["local", "dispatch"]
+
+#: The effect labels whose calls CAN be served in process. They are security
+#: semantics: they drive the mutation gates, not the serving branch.
+_LOCAL_EFFECTS = frozenset({"read_only_local", "mutating_local"})
+
+
+def resolve_dispatch_surface(
+    effect: str, profile_requirement: ProfileRequirement
+) -> DispatchSurface:
+    """Choose the gateway branch that serves a call, from runtime facts.
+
+    Review C4 / plan Task 21: ``manifest.effect`` states what a call is allowed
+    to do to the world; it never said which gateway branch runs it, and using it
+    as the routing key forced a false choice on any capability that mutates the
+    conversation locally AND needs a sandbox profile. The serving branch is
+    decided by the runtime fact that only the dispatch branch provides - the
+    sandbox profile - so a profile-backed call stays on the dispatch branch no
+    matter which effect label declares its security semantics.
+
+    A call needs the dispatch branch when it requires a sandbox profile, and
+    otherwise runs in process when its effect is a local one. Every other
+    combination dispatches, so a definition that does not declare itself
+    in-process served never lands on the narrower local path.
+    """
+    if profile_requirement.required:
+        return "dispatch"
+    return "local" if effect in _LOCAL_EFFECTS else "dispatch"
+
+
 class CapabilityDescriptor(FrozenModel):
     id: str = Field(min_length=1)
     version: str = Field(min_length=1)
@@ -532,6 +570,10 @@ class CapabilityDescriptor(FrozenModel):
     output_schema: dict[str, Any] | None = None
     io_traits: CapabilityIOTraits = Field(default_factory=CapabilityIOTraits)
     verification_mode: VerificationMode = "execution_outcome"
+    #: The gateway branch that serves this capability. Defaults to the dispatch
+    #: branch: a descriptor that does not declare itself in-process served gets
+    #: the branch that can publish observations, never the narrower local path.
+    dispatch_surface: DispatchSurface = "dispatch"
 
 
 class SkillDescriptor(FrozenModel):

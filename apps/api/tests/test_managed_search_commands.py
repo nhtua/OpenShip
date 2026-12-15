@@ -217,7 +217,7 @@ def test_tool_chat_pins_selected_connector_and_plain_chat_needs_no_connector_key
     primary["adapter_options"]["adapter"] = "openai"
     configure_profiles(monkeypatch, [primary], "managed-primary")
     monkeypatch.setattr(
-        settings, "tool_enabled_ids", "brave_web_search,workspace_list_files"
+        settings, "tool_enabled_ids", "brave_web_search,workspace_read"
     )
     db = SessionLocal()
     try:
@@ -238,7 +238,7 @@ def test_tool_chat_pins_selected_connector_and_plain_chat_needs_no_connector_key
         assert run.kind == "chat" and run.graph_version == 3
         assert [ref.id for ref in execution.allowed_capabilities] == [
             "brave_web_search",
-            "workspace_list_files",
+            "workspace_read",
         ]
         assert execution.connector_refs[0].id == connector_id
         assert API_KEY not in run.execution_configuration

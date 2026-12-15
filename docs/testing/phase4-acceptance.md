@@ -73,8 +73,10 @@ process restart, or persistent filesystem proof.
 
 - Plain chat remains available when search is disabled and unrelated search
   credentials are absent. Brave and Tavily availability are independent.
-- Compose gives the API and worker the same persistent artifact volume,
-  `ARTIFACT_ROOT`, and stable storage ID. Host ports bind to loopback.
+- Compose gives the API and worker the same persistent storage root
+  (`WORKSPACE_HOST_ROOT`, bind-mounted read-write at
+  `/var/lib/openship/workspaces` in both services) and stable storage ID.
+  Host ports bind to loopback.
 - Compose passes Brave and Tavily keys to the runtime worker only. Public
   capability summaries, operation reads, logs, and browser state contain no
   credential values.

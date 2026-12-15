@@ -26,6 +26,7 @@ from src.openship.capabilities.contracts import (
     canonical_digest,
     decode_capability_manifest,
     decode_execution_config,
+    resolve_dispatch_surface,
 )
 from src.openship.capabilities.definitions import (
     ToolDefinitionEntry,
@@ -262,19 +263,263 @@ def test_builtin_descriptors_match_declarative_traits():
     assert download.risk_tier == "read_only_external"
     assert download.verification_mode == "execution_outcome"
 
-    ws_read = descriptors["workspace_read_file"]
-    assert ws_read.io_traits.produces_artifact is True
-    assert ws_read.io_traits.max_output_aliases == 1
+    assert "workspace_list_files" not in descriptors
+
+    # Review S1: the ten workspace capabilities collapsed to five; the read
+    # family is one read_only_local capability, the filesystem family one
+    # mutating_local capability.
+    ws_read = descriptors["workspace_read"]
+    assert ws_read.io_traits.produces_artifact is False
+    assert ws_read.io_traits.max_output_aliases == 0
     assert ws_read.risk_tier == "read_only_local"
     assert ws_read.verification_mode == "execution_outcome"
+
+    for rw_id in (
+        "workspace_fs",
+        "workspace_write_file",
+        "workspace_edit_file",
+    ):
+        ws_rw = descriptors[rw_id]
+        assert ws_rw.io_traits.produces_artifact is False
+        assert ws_rw.io_traits.max_output_aliases == 0
+        assert ws_rw.risk_tier == "mutating_local"
+        assert ws_rw.verification_mode == "execution_outcome"
 
     py = descriptors["python_execute"]
     assert py.io_traits.produces_artifact is True
     assert py.io_traits.max_output_aliases == 16
-    assert py.io_traits.requires_prior_read is True
+    assert py.io_traits.requires_prior_read is False
     assert py.profile_requirement == ProfileRequirement(required=True)
-    assert py.risk_tier == "read_only_local"
+    assert py.risk_tier == "mutating_local"
     assert py.verification_mode == "artifact_criteria"
+
+
+def test_workspace_capabilities_collapse_to_five():
+    """Review S1: the ten workspace capabilities are exactly five.
+
+    The four read operations fold into ``workspace_read``, the three
+    filesystem operations into ``workspace_fs``; write, edit, and register
+    keep their own capabilities. No legacy id survives as an alias.
+    """
+    ids = {
+        item.id
+        for item in list_capability_manifests()
+        if item.id.startswith("workspace_")
+    }
+    assert ids == {
+        "workspace_read",
+        "workspace_fs",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_register_artifact",
+    }
+
+
+def test_merged_read_manifest_declares_its_four_operations():
+    manifests = {item.id: item for item in list_capability_manifests()}
+    read = manifests["workspace_read"]
+    assert set(read.operations) == {"list_dir", "read_file", "glob", "grep"}
+    assert read.effect == "read_only_local"
+    definition = get_tool_definition(read)
+    assert definition.risk_tier == "read_only_local"
+    assert definition.io_traits.produces_artifact is False
+    assert definition.io_traits.max_output_aliases == 0
+
+
+def test_merged_fs_manifest_declares_its_operations_and_mutating_tier():
+    manifests = {item.id: item for item in list_capability_manifests()}
+    fs = manifests["workspace_fs"]
+    assert set(fs.operations) == {"mkdir", "move", "delete"}
+    assert fs.effect == "mutating_local"
+    definition = get_tool_definition(fs)
+    assert definition.risk_tier == "mutating_local"
+    assert definition.io_traits.produces_artifact is False
+
+
+def test_merged_manifests_keep_the_union_of_their_limits():
+    """The merge loosens no cap: every merged operation's limit keys survive.
+
+    ``max_model_result_bytes`` collides across the read family at the same
+    value; the union keeps each named key at the strictest (max) value any
+    merged operation declared, so ``_fit_under_limit`` trims as before.
+    """
+    manifests = {item.id: item for item in list_capability_manifests()}
+    read = manifests["workspace_read"]
+    assert read.limits["max_model_result_bytes"] == 16 * 1024
+    assert read.limits["max_page_size"] == 500
+    assert read.limits["default_read_bytes"] == 12 * 1024
+    assert read.limits["max_read_bytes"] == 16 * 1024
+    assert read.limits["max_results"] == 500
+    assert read.limits["max_matches"] == 200
+    fs = manifests["workspace_fs"]
+    assert fs.limits["max_model_result_bytes"] == 16 * 1024
+
+
+def test_write_and_edit_capabilities_keep_their_tiers():
+    manifests = {item.id: item for item in list_capability_manifests()}
+    for capability_id in ("workspace_write_file", "workspace_edit_file"):
+        definition = get_tool_definition(manifests[capability_id])
+        assert definition.risk_tier == "mutating_local"
+        assert definition.io_traits.produces_artifact is False
+        assert definition.io_traits.max_output_aliases == 0
+
+
+def test_register_keeps_its_output_alias_and_io_traits():
+    """Review C5 survives the merge exactly: register stays the only
+    workspace capability with a manifest output alias and artifact traits."""
+    manifests = {item.id: item for item in list_capability_manifests()}
+    register = get_tool_definition(manifests["workspace_register_artifact"])
+    assert register.manifest.outputs[0].name == "workspace-file"
+    assert register.manifest.outputs[0].mutability == "immutable"
+    assert register.io_traits.produces_artifact is True
+    assert register.io_traits.max_output_aliases == 1
+    assert register.risk_tier == "mutating_local"
+
+
+def test_only_register_declares_an_output_alias():
+    """Review C5: only the register capability declares an output alias.
+
+    A plan step whose product is a workspace file is verified by the
+    registered artifact, so ``workspace_register_artifact`` produces an
+    artifact under one immutable output policy; every other workspace
+    capability keeps zero aliases and no outputs, so a bare write can never
+    declare a deliverable.
+    """
+    manifests = {item.id: item for item in list_capability_manifests()}
+    register = get_tool_definition(manifests["workspace_register_artifact"])
+    read = get_tool_definition(manifests["workspace_read"])
+    write = get_tool_definition(manifests["workspace_write_file"])
+    assert register.io_traits.produces_artifact is True
+    assert register.io_traits.max_output_aliases == 1
+    assert register.manifest.outputs[0].name == "workspace-file"
+    assert register.manifest.outputs[0].mutability == "immutable"
+    assert read.io_traits.produces_artifact is False
+    assert read.io_traits.max_output_aliases == 0
+    assert read.manifest.outputs == ()
+    assert write.io_traits.produces_artifact is False
+    assert write.io_traits.max_output_aliases == 0
+    assert write.manifest.outputs == ()
+
+
+def test_python_execute_is_tiered_as_a_local_mutation():
+    """Review C4: the mounted Python capability is a conversation-local mutation.
+
+    The sandbox bind mount gives Python the conversation's read-write
+    /workspace tree, so arbitrary code inside that mount is never an ad-hoc
+    read-only call: the manifest effect and the definition risk_tier both
+    declare ``mutating_local``.
+    """
+    manifest = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    definition = get_tool_definition(manifest)
+    descriptor = definition.to_descriptor()
+
+    assert manifest.effect == "mutating_local"
+    assert descriptor.risk_tier == "mutating_local"
+    assert descriptor.io_traits.produces_artifact is True
+
+
+def test_python_execute_declares_local_effect_yet_keeps_the_sandbox_dispatch_surface():
+    """Review C4 / plan Task 21: ``effect`` is a security label, not the routing key.
+
+    ``python_execute`` runs arbitrary code against the conversation's RW
+    /workspace mount, so it declares ``effect="mutating_local"``. It is still
+    served by the gateway's sandbox/dispatch branch, because the branch is
+    chosen by ``dispatch_surface`` - derived from the profile requirement the
+    call needs - and not by the effect label. The local path cannot publish a
+    ``PythonObservation``, stage python output files, or map
+    ``PythonToolFailure``; the dispatch branch does all three.
+    """
+    definition = get_tool_definition_by_id("python_execute")
+    descriptor = definition.to_descriptor()
+
+    assert definition.manifest.effect == "mutating_local"
+    assert definition.profile_requirement.required is True
+    assert definition.dispatch_surface == "dispatch"
+    assert descriptor.dispatch_surface == "dispatch"
+
+
+def test_dispatch_surface_keeps_the_five_workspace_capabilities_on_the_local_path():
+    """Behavior is unchanged for the merged workspace family: local effect plus no
+    sandbox profile requirement keeps the in-process local publication path.
+    """
+    manifests = {item.id: item for item in list_capability_manifests()}
+    for capability_id in (
+        "workspace_read",
+        "workspace_fs",
+        "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_register_artifact",
+    ):
+        definition = get_tool_definition(manifests[capability_id])
+        assert definition.manifest.effect in {"read_only_local", "mutating_local"}
+        assert definition.profile_requirement.required is False
+        assert definition.dispatch_surface == "local", capability_id
+        assert definition.to_descriptor().dispatch_surface == "local", capability_id
+
+
+def test_dispatch_surface_keeps_sandbox_and_external_capabilities_on_dispatch():
+    """Every capability the dispatch branch serves today stays there.
+
+    ``sandbox_analysis`` is the proof the discriminator is the profile
+    requirement and not the ``sandbox_runtime`` enablement string: it needs the
+    sandbox runtime, declares no profile requirement, and reaches the dispatch
+    branch through its ``read_only_external`` effect exactly as before.
+    """
+    for capability_id in (
+        "python_execute",
+        "sandbox_analysis",
+        "download_file",
+        "web_fetch",
+        "brave_web_search",
+        "tavily_web_search",
+        "aws_check_connection",
+        "aws_read",
+        "aws_s3_bucket_storage",
+        "aws_s3_bucket_metadata",
+    ):
+        definition = get_tool_definition_by_id(capability_id)
+        assert definition.dispatch_surface == "dispatch", capability_id
+
+
+def test_dispatch_surface_reproduces_the_effect_rule_for_every_other_capability():
+    """Task 21 changes routing for exactly one capability.
+
+    For every capability that declares no sandbox profile, the dispatch surface
+    equals what the pre-Task-21 effect rule chose, so nothing else moves branch.
+    ``aws_read_catalog`` is the non-workspace capability that proves the local
+    path was never a workspace-only path: it is ``read_only_local`` and stays
+    served in process.
+    """
+    moved = []
+    for manifest in list_capability_manifests():
+        definition = get_tool_definition(manifest)
+        served_locally_before = manifest.effect in {"read_only_local", "mutating_local"}
+        if (definition.dispatch_surface == "local") is not served_locally_before:
+            moved.append(manifest.id)
+        if manifest.id == "python_execute":
+            assert definition.profile_requirement.required is True
+    assert moved == ["python_execute"], moved
+
+
+def test_mutating_local_effect_without_a_profile_requirement_is_a_local_surface():
+    """The surface, not the label, decides the branch.
+
+    A definition that declares ``mutating_local`` and needs no sandbox profile
+    keeps the in-process local path; the same effect plus a required profile
+    moves to the dispatch branch.
+    """
+    local_effect = resolve_dispatch_surface(
+        "mutating_local", ProfileRequirement(required=False)
+    )
+    sandboxed = resolve_dispatch_surface("mutating_local", ProfileRequirement(required=True))
+    assert local_effect == "local"
+    assert sandboxed == "dispatch"
+    assert (
+        resolve_dispatch_surface("read_only_external", ProfileRequirement(required=False))
+        == "dispatch"
+    )
 
 
 def test_python_execute_projects_execution_reports_and_exceptions():
@@ -359,3 +604,16 @@ def test_skill_descriptor_placeholder_is_strict_and_validatable():
                 "extra": "forbidden",
             }
         )
+
+
+def test_workspace_register_artifact_definition_avoids_plan_verification_noise():
+    manifests = {item.id: item for item in list_capability_manifests()}
+    register = get_tool_definition(manifests["workspace_register_artifact"])
+    for text in (register.description, register.summary, register.prompt_hints):
+        lower = text.lower()
+        assert "plan step" not in lower
+        assert "output alias" not in lower
+        assert "never by the write itself" not in lower
+    assert "immutable" in register.description.lower()
+    assert "mutable" in register.description.lower()
+    assert "text/plain" in register.prompt_hints

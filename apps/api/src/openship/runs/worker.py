@@ -47,6 +47,8 @@ from ..providers.runner import authorize_current_profile
 from ..runs.schemas import _model_projection
 from ..runs.service import bind_run_model_config
 from ..sandboxes.profiles import startup_catalog
+from ..workspace.factory import build_workspace_store
+from ..workspace.store import WorkspaceStoreError
 from .dispatch import UnsupportedGraphVersion, resolve_graph
 from .graph import ModelResult
 from .models import ACTIVE_RUN_STATUSES, ProviderAttempt, Run, RunJob
@@ -1037,6 +1039,12 @@ class Worker:
         except ArtifactStorageError as exc:
             logger.warning("Conversation artifact storage is unavailable: %s", exc)
             store = None
+        try:
+            workspace_store = build_workspace_store()
+            workspace_store.verify()
+        except WorkspaceStoreError as exc:
+            logger.warning("Conversation workspace storage is unavailable: %s", exc)
+            workspace_store = None
         return ToolInvocationContext(
             authorization=AuthorizationContext(
                 principal_id=conversation.user_id,
@@ -1049,6 +1057,7 @@ class Worker:
             credential_resolver=credential_value,
             artifact_store=store,
             session_factory=self.Session,
+            workspace_store=workspace_store,
         )
 
     def _finalize_tool_run(

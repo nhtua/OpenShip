@@ -450,10 +450,10 @@ def test_discuss_repair_restart_and_exact_artifact_followup(monkeypatch, tmp_pat
         ).one()
         read_op = db.get(ToolOperation, read_attempt.operation_id)
     assert read_attempt.status == "succeeded" and read_attempt.finished_at is not None
-    assert read_op.capability_id == "workspace_read_file"
-    assert str(journey.input_ref.id) in read_op.input_artifact_refs, (
-        "the committed read origin names the observations artifact the "
-        "consuming step will select: no fixture wrote this row"
+    assert read_op.capability_id == "workspace_read"
+    assert json.loads(read_op.arguments_json)["path"] == "observations.csv"
+    assert json.loads(read_op.result_json)["sha256"] == journey.input_ref.sha256, (
+        "the committed workspace read matches the seeded observations bytes"
     )
 
     # --- the analyze beats run through the SAME compiled nodes ---------------
@@ -1324,7 +1324,7 @@ def test_manual_tool_import_serializes_once(monkeypatch, tmp_path):
                 conversation_id=journey.conversation_id,
                 principal_id=journey.lane["user_id"],
                 logical_call_id="manual:0:call:0",
-                capability_id="workspace_list_files",
+                capability_id="workspace_read",
                 capability_version="1.0.0",
                 manifest_digest="b" * 64,
                 arguments_json="{}",

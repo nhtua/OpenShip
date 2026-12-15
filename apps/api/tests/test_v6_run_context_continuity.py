@@ -379,7 +379,7 @@ def test_turn2_followup_history_in_assess_next_and_synthesize(
             {"step1_stats.json": "application/json"},
         ),
         _text_entry("Stage: synthesize final verified answer", "Turn 1 stats ready."),
-        # Turn 2 (task, artifact_ids=()): exploratory workspace_list_files -> assess_next -> finish -> synthesize
+        # Turn 2 (task, artifact_ids=()): exploratory workspace_read -> assess_next -> finish -> synthesize
         _interpret_entry("task", "Inspect Turn 1 outputs in Turn 2."),
         _plan_entry(
             "Inspect the Turn 1 stats saved in the workspace",
@@ -387,12 +387,12 @@ def test_turn2_followup_history_in_assess_next_and_synthesize(
                 {
                     "id": "step1",
                     "title": "List saved files",
-                    "capability": "workspace_list_files",
+                    "capability": "workspace_read",
                     "output_aliases": ["workspace-list.json"],
                 }
             ],
         ),
-        _tool_entry("workspace_list_files", {"limit": 20}),
+        _tool_entry("workspace_read", {"operation": "list_dir", "path": ".", "limit": 20}),
         {
             "expects": {"contains": ["Stage: assess next step outcome."]},
             "answer": {
@@ -414,6 +414,7 @@ def test_turn2_followup_history_in_assess_next_and_synthesize(
     journey.enable_workspace()
     journey.set_agent_mode("auto", expected_revision=1)
     conv_id = journey.create_conversation(title="Turn 2 history in assess_next/synthesize")
+    journey.seed_workspace_file("wages.csv", "city,wage\nAustin,100\nBoston,120\n")
     wages_id = journey.upload_csv("wages.csv", "city,wage\nAustin,100\nBoston,120\n")
 
     # Turn 1
