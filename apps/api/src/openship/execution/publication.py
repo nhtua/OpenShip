@@ -67,6 +67,8 @@ _ERROR_MESSAGES = {
     "python_exception": "The Python program ended with an unhandled exception.",
     "python_process_failed": "The Python program exited with a failure status.",
     "python_output_invalid": "The Python program completed but its declared outputs were invalid.",
+    "python_source_identical_retry": "The Python source code is identical to a previous failed attempt; modify the code before retrying.",
+    "python_source_lineage_invalid": "The Python source code does not match the authorized task step lineage.",
     "aws_unavailable": "The AWS service is temporarily unavailable.",
     "aws_account_mismatch": "The AWS role belongs to a different account than the Connector.",
     "aws_identity_mismatch": "The AWS role identity does not match the Connector.",

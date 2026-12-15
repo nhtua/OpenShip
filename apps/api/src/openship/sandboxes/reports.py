@@ -12,6 +12,7 @@ from .source_versions import SourceVersionRef
 
 _TRACE_FILE = re.compile(r'File "[^"\n]+", line (\d+)')
 _EXCEPTION = re.compile(r"^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*:\s*(.*)$")
+_BARE_EXCEPTION = re.compile(r"^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)$")
 
 
 class PythonProcessObservationV1(Contract):
@@ -257,11 +258,20 @@ def bind_python_execution_report(
             match = _EXCEPTION.match(line.strip())
             if match:
                 exception_type, exception_message = match.groups()
+            elif line and not line[0].isspace() and line.rstrip() != "Traceback":
+                bare = _BARE_EXCEPTION.match(line.rstrip())
+                if bare:
+                    exception_type, exception_message = bare.group(1), ""
+            if exception_type is not None:
                 exception_type_truncated = len(exception_type) > 128
                 exception_type = exception_type[:128]
                 exception_message_truncated = len(exception_message) > 4096
                 exception_message = exception_message[:4096]
                 break
+        if exception_type is None:
+            # FailedPythonReportV1 requires an exception_type for python_exception;
+            # fall back to process_failed when stderr mentions Traceback without one.
+            outcome = "process_failed"
         for line in reversed(lines):
             match = _TRACE_FILE.search(line)
             if match and len(match.group(1)) <= 10:

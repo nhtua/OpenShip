@@ -16,6 +16,8 @@ from pydantic import (
     model_validator,
 )
 
+from src.openship.sandboxes.contracts import OutputMediaType
+
 
 class WorkspaceContract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -336,7 +338,7 @@ class WorkspaceRegisterArtifactRequest(WorkspaceContract):
 class WorkspaceRegisterArtifactArguments(WorkspaceContract):
     path: str = Field(min_length=1, max_length=1024)
     display_name: str | None = Field(default=None, min_length=1, max_length=255)
-    media_type: str | None = Field(default=None, min_length=1, max_length=127)
+    media_type: OutputMediaType | None = None
 
 
 class WorkspaceRegisterArtifactResult(WorkspaceContract):

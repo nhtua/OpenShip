@@ -193,14 +193,29 @@ def _csv_expected(check, data: bytes) -> tuple[float | None, str]:
     return max(values), ""
 
 
+_PNG_PRE_IDAT_ANCILLARY = frozenset({
+    b"sRGB",
+    b"gAMA",
+    b"cHRM",
+    b"iCCP",
+    b"pHYs",
+    b"bKGD",
+    b"sBIT",
+    b"tRNS",
+})
+_PNG_ANYWHERE_ANCILLARY = frozenset({b"tEXt", b"zTXt", b"iTXt", b"tIME"})
+_PNG_SINGLE_CHUNKS = _PNG_PRE_IDAT_ANCILLARY | {b"tIME"}
+_PNG_FIXED_LENGTHS = {b"sRGB": 1, b"gAMA": 4, b"cHRM": 32, b"pHYs": 9, b"tIME": 7}
+
+
 def _strict_png_dimensions(data: bytes) -> tuple[int, int] | None:
     """Validate a bounded non-interlaced 8-bit PNG stream.
 
     Pillow's decoder is still used for pixel decoding, but it can tolerate some
     truncated zlib trailers. This small, byte-bounded gate verifies chunk CRCs
     and requires a complete zlib stream with exactly the scanline byte count.
-    Other formats and PNG variants outside this deliberately narrow subset are
-    unsupported and must not pass this structural criterion.
+    Standard ancillary metadata/color chunks are allowed in spec order; APNG
+    and unsupported PNG variants remain rejected.
     """
     if not data.startswith(PNG_SIGNATURE):
         return None
@@ -208,8 +223,10 @@ def _strict_png_dimensions(data: bytes) -> tuple[int, int] | None:
     offset = len(PNG_SIGNATURE)
     dimensions = None
     channels = None
+    color = None
     idat_started = False
     idat_chunks: list[bytes] = []
+    seen_chunks: set[bytes] = set()
     ended = False
     chunk_count = 0
 
@@ -224,7 +241,11 @@ def _strict_png_dimensions(data: bytes) -> tuple[int, int] | None:
         payload_start = offset + 8
         payload_end = payload_start + length
         chunk_end = payload_end + 4
-        if chunk_end > len(data) or not kind.isalpha():
+        if (
+            chunk_end > len(data)
+            or not (kind.isascii() and kind.isalpha())
+            or (kind[2] & 0x20)
+        ):
             raise ValueError("invalid PNG chunk boundary or type")
         payload = data[payload_start:payload_end]
         expected_crc = int.from_bytes(data[payload_end:chunk_end], "big")
@@ -270,6 +291,21 @@ def _strict_png_dimensions(data: bytes) -> tuple[int, int] | None:
             if offset != len(data):
                 raise ValueError("trailing bytes after PNG IEND")
             break
+        elif (
+            not ended
+            and (
+                (kind in _PNG_PRE_IDAT_ANCILLARY and not idat_started)
+                or kind in _PNG_ANYWHERE_ANCILLARY
+            )
+        ):
+            if kind in _PNG_SINGLE_CHUNKS and kind in seen_chunks:
+                raise ValueError("duplicate PNG ancillary chunk")
+            if kind == b"tRNS" and color in (4, 6):
+                raise ValueError("tRNS chunk is invalid for alpha PNG")
+            expected_len = _PNG_FIXED_LENGTHS.get(kind)
+            if expected_len is not None and length != expected_len:
+                raise ValueError("invalid PNG ancillary chunk length")
+            seen_chunks.add(kind)
         else:
             raise ValueError("unsupported or ancillary PNG chunk")
 

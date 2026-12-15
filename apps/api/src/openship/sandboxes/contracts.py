@@ -49,9 +49,18 @@ class InputFile(Contract):
         return _alias(value)
 
 
+OutputMediaType = Literal[
+    "text/plain",
+    "text/csv",
+    "application/json",
+    "image/png",
+    "image/jpeg",
+]
+
+
 class OutputSpec(Contract):
     alias: str
-    media_type: Literal["text/plain", "text/csv", "application/json", "image/png", "image/jpeg"]
+    media_type: OutputMediaType
     kind: Literal["data", "source"]
     expectation: str | None = None
 

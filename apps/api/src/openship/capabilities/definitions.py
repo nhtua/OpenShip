@@ -979,9 +979,9 @@ _WORKSPACE_TOOL_SPECS: dict[
         WorkspaceRegisterArtifactResult,
         workspace_register_artifact,
         "mutating_local",
-        "Register a regular file from this conversation's workspace as an immutable conversation artifact. A plan step is verified by the registered artifact, never by the write itself.",
-        "Register a workspace file as an immutable artifact.",
-        "Pass relative path and optional display_name and media_type (text/plain, text/csv, application/json, image/png, image/jpeg). Declare one output alias naming the file you register, and pass `display_name` equal to that alias. A plan step is verified by the registered artifact, never by the write itself.",
+        "Register a regular file from this conversation's workspace into the immutable artifact store. Intended for immutable deliverable/output files rather than mutable working or ephemeral workspace files.",
+        "Register an immutable workspace output file (text/plain, text/csv, application/json, image/png, image/jpeg) as an artifact; not for working scripts or temporary files.",
+        "Pass relative path and optional display_name and media_type (text/plain, text/csv, application/json, image/png, image/jpeg); use for immutable output files, not mutable working scripts or temporary files.",
     ),
 }
 
@@ -1229,7 +1229,10 @@ def _builtin_definition(manifest: CapabilityManifestLike) -> ToolDefinitionEntry
             ),
             artifact_kind="analysis_output", safe_failure_code="provider_unavailable",
             error_mapper=_python_error,
-            summary="Execute Python in an isolated sandbox over staged input files.",
+            summary=(
+                "Execute Python in an isolated sandbox using inline source over staged "
+                "input files (no script artifact registration required)."
+            ),
             prompt_hints=(
                 "Read staged inputs from os.environ['OPENSHIP_INPUT_DIR'], read JSON "
                 "params from OPENSHIP_PARAMETERS, and write declared output_media "

@@ -1902,3 +1902,48 @@ async def test_gateway_preserves_workspace_tool_error_codes(
     finally:
         db.close()
         unregister_tool_definition(manifest.id)
+
+
+@pytest.mark.asyncio
+async def test_publish_python_failure_settles_operation_on_precommit_validation_error(
+    monkeypatch, tmp_path
+):
+    from src.openship.execution import gateway as gateway_module
+
+    manifest = _registry_manifest(effect="mutating_local")
+    failures: list[bool] = []
+    entry = _python_failure_entry(manifest, failures)
+    register_tool_definition(entry)
+    monkeypatch.setattr(settings, "tool_enabled_ids", manifest.id)
+
+    def broken_publish(*_args, **_kwargs):
+        raise ValueError("synthetic pre-commit validation error")
+
+    monkeypatch.setattr(gateway_module, "publish_python_report", broken_publish)
+    context_store = LocalArtifactStore(tmp_path / "store", uuid.uuid4())
+    context_store.initialize()
+    db = SessionLocal()
+    try:
+        _user, _project, _conversation, _run, claim, ref, context = _running_tool(
+            db, tool_id=manifest.id
+        )
+        context.artifact_store = context_store
+        result = await ToolGateway(SessionLocal).execute_tool(
+            claim=claim,
+            context=context,
+            logical_call_id="model:0:python-precommit-val",
+            ref=ref,
+            arguments={"count": 1},
+            control=InvocationControl(),
+        )
+        assert result.status == "failed"
+        assert result.error is not None
+        assert result.error.code == "invalid_tool_output"
+
+        db.expire_all()
+        operation = db.get(ToolOperation, result.operation_id)
+        assert operation.status == "failed"
+        assert operation.error_code == "invalid_tool_output"
+    finally:
+        db.close()
+        unregister_tool_definition(manifest.id)

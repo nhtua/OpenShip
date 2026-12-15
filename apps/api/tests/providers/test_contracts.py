@@ -79,6 +79,8 @@ def test_response_continuation_rejects_nested_untrusted_fields():
     {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "python_execute", "arguments": {}},
     {"type": "message", "id": "m1", "role": "user", "content": []},
     {"type": "reasoning", "id": "rs_1", "encrypted_content": {"secret": "x"}},
+    {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "raw"}]},
+    {"type": "reasoning", "id": "rs_1", "content": [{"type": "reasoning_text", "text": "raw"}]},
 ])
 def test_response_continuation_rejects_malformed_replay_items(item):
     from pydantic import ValidationError
@@ -98,7 +100,7 @@ def test_assistant_message_roundtrips_private_continuation():
     continuation = ResponsesContinuation(
         version=1, protocol="openai.responses", profile_revision="a" * 64,
         model="gpt-6.1-sol", destination="api.openai.com/v1",
-        items=[{"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque-value"}],
+        items=[{"type": "reasoning", "id": "rs_1", "summary": [], "content": [], "encrypted_content": "opaque-value"}],
     )
     message = ChatMessage(role="assistant", content="", continuation=continuation)
     assert ChatMessage.model_validate_json(message.model_dump_json()).continuation == continuation

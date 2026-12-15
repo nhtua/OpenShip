@@ -915,3 +915,20 @@ def test_workspace_register_artifact_is_classified_mutating_local():
         item for item in manifests if item.id == "workspace_register_artifact"
     )
     assert manifest.effect == "mutating_local"
+
+
+def test_workspace_register_artifact_schema_exposes_closed_media_enum():
+    from src.openship.capabilities.definitions import get_tool_definition
+
+    schema = WorkspaceRegisterArtifactArguments.model_json_schema()
+    media_schema = schema["properties"]["media_type"]
+    expected = ["text/plain", "text/csv", "application/json", "image/png", "image/jpeg"]
+    assert any(branch.get("enum") == expected for branch in media_schema.get("anyOf", ()))
+
+    manifest = next(
+        item for item in list_capability_manifests() if item.id == "workspace_register_artifact"
+    )
+    entry = get_tool_definition(manifest)
+    summary_lower = entry.summary.lower()
+    assert "script" in summary_lower
+    assert "text/plain" in summary_lower

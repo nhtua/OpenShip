@@ -135,7 +135,7 @@ class ResponsesContinuation(BaseModel):
         allowed = {
             "function_call": {"type", "id", "call_id", "name", "arguments", "status"},
             "message": {"type", "id", "role", "status", "content", "phase"},
-            "reasoning": {"type", "id", "summary", "encrypted_content", "status"},
+            "reasoning": {"type", "id", "summary", "content", "encrypted_content", "status"},
         }
         for item in items:
             fields = allowed.get(item.get("type"))
@@ -150,6 +150,8 @@ class ResponsesContinuation(BaseModel):
                 raise ValueError("invalid Responses function call")
             if item.get("type") == "reasoning" and item.get("summary") not in (None, []):
                 raise ValueError("reasoning summaries are not retained")
+            if item.get("type") == "reasoning" and item.get("content") not in (None, []):
+                raise ValueError("reasoning content is not retained")
             if (item.get("type") == "reasoning" and item.get("encrypted_content") is not None
                     and not isinstance(item["encrypted_content"], str)):
                 raise ValueError("invalid encrypted reasoning")

@@ -2264,7 +2264,7 @@ def test_all_v6_stages_enforce_run_budget_and_post_prompt_context_limits(
                     ToolCall(
                         provider_call_id="call_step_0",
                         name="python_execute",
-                        arguments={"code": "print('ok')"},
+                        arguments={"source": "print('ok')"},
                     ),
                 ),
                 selected_profile_id="v6-stage-limits",

@@ -169,6 +169,8 @@ _PRE_DISPATCH_MESSAGES = {
     "python_exception": "The Python program ended with an unhandled exception.",
     "python_process_failed": "The Python program exited with a failure status.",
     "python_output_invalid": "The Python program completed but its declared outputs were invalid.",
+    "python_source_identical_retry": "The Python source code is identical to a previous failed attempt; modify the code before retrying.",
+    "python_source_lineage_invalid": "The Python source code does not match the authorized task step lineage.",
 }
 _PRE_DISPATCH_MESSAGES.update(
     {
@@ -980,6 +982,16 @@ class ToolGateway:
             error=ToolFailure(code=code, message=_PRE_DISPATCH_MESSAGES[code]),
         )
 
+    def _release_staged_diagnostic(self, staged) -> None:
+        if staged is None:
+            return
+        with self._session_factory() as cleanup_db:
+            try:
+                release_artifact_reservation(cleanup_db, staged.id)
+                cleanup_db.commit()
+            except Exception:  # noqa: BLE001 - reservation cleanup is best-effort.
+                cleanup_db.rollback()
+
     def _publish_python_failure(self, claim, operation_id, attempt_id, failure, store, context):
         """Publish a typed failed Python report as durable evidence."""
         staged = None
@@ -1006,17 +1018,19 @@ class ToolGateway:
             return result
         except ToolPublicationError as refused:
             db.rollback()
-            if staged is not None:
-                with self._session_factory() as cleanup_db:
-                    try:
-                        release_artifact_reservation(cleanup_db, staged.id)
-                        cleanup_db.commit()
-                    except Exception:  # noqa: BLE001 - reservation cleanup is best-effort.
-                        cleanup_db.rollback()
+            self._release_staged_diagnostic(staged)
             if refused.code == "lease_lost":
                 return self._interrupted(operation_id, refused.code)
             return self._finish_failure(
                 claim, operation_id, attempt_id, refused.code
+            )
+        except ValueError:
+            # Validation failures occur before db.commit(), so settle the operation
+            # as failed instead of stranding it as an uncertain commit.
+            db.rollback()
+            self._release_staged_diagnostic(staged)
+            return self._finish_failure(
+                claim, operation_id, attempt_id, "invalid_tool_output"
             )
         except Exception:  # noqa: BLE001 - never redispatch after uncertain state.
             db.rollback()

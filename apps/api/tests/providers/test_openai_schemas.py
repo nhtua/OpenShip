@@ -12,7 +12,16 @@ def test_python_dynamic_maps_are_not_closed_on_the_wire():
     schema = PythonArguments.model_json_schema()
     wire, strict = wire_schema(schema)
     assert strict is False
-    assert wire["properties"]["output_media"]["additionalProperties"] == {"type": "string"}
+    assert wire["properties"]["output_media"]["additionalProperties"] == {
+        "type": "string",
+        "enum": [
+            "text/plain",
+            "text/csv",
+            "application/json",
+            "image/png",
+            "image/jpeg",
+        ],
+    }
 
 
 def test_python_dynamic_output_alias_survives_normalization():

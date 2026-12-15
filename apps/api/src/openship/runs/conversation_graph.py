@@ -499,7 +499,9 @@ def build_conversation_graph(
     planning_nodes = build_planning_nodes(
         runtime_factory=runtime_factory, corrections=3
     )
-    execution_nodes = build_execution_nodes(runtime_factory=runtime_factory)
+    execution_nodes = build_execution_nodes(
+        runtime_factory=runtime_factory, corrections=2
+    )
     reasoning_nodes = build_reasoning_nodes(
         runtime_factory=runtime_factory, corrections=1
     )

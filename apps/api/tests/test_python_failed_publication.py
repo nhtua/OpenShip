@@ -476,3 +476,94 @@ async def test_long_exception_messages_keep_tool_message_bounded(monkeypatch, tm
         assert len(reloaded.error.message) <= 512
     finally:
         lane.db.close()
+
+
+@pytest.mark.asyncio
+async def test_bare_assertion_error_publishes_typed_failure_and_completes_operation(
+    monkeypatch, tmp_path
+):
+    from src.openship.execution.models import ToolOperation
+    from src.openship.execution.python_publication import decode_failed_python_result
+
+    stderr = (
+        "Traceback (most recent call last):\n"
+        '  File "main.py", line 79, in <module>\n'
+        "    assert len(w) == 261\n"
+        "           ^^^^^^^^^^^^^\n"
+        "AssertionError\n"
+    )
+    lane, _provider, published, _task, _python_ref, _arguments = await _v6_publish_failure(
+        monkeypatch, tmp_path, stderr=stderr
+    )
+    try:
+        assert published.status == "failed", published.error
+        assert published.error is not None
+        assert published.error.code == "python_exception"
+        assert "AssertionError" in published.error.message
+        assert "None" not in published.error.message
+        assert published.result["outcome"] == "python_exception"
+        assert published.result["exception_type"] == "AssertionError"
+
+        lane.db.expire_all()
+        operation = lane.db.get(ToolOperation, published.operation_id)
+        assert operation.status == "failed"
+        assert operation.error_code == "python_exception"
+        ledger = decode_failed_python_result(operation.result_json)
+        assert ledger["exception_type"] == "AssertionError"
+    finally:
+        lane.db.close()
+
+
+@pytest.mark.parametrize(
+    "finding",
+    [
+        "missing:chart_png",
+        "oversized:chart_png",
+        "invalid:chart_png:image_invalid",
+        "invalid:*:output_set_mismatch",
+        "unexpected output file",
+    ],
+)
+def test_output_invalid_structured_findings_roundtrip_encode_and_decode(finding):
+    report = PythonExecutionReportV1(
+        operation_id=uuid4(),
+        run_id=uuid4(),
+        source_artifact_id=uuid4(),
+        source_digest="a" * 64,
+        outcome="output_invalid",
+        completion_observed=True,
+        exit_code=0,
+        findings=(finding,),
+        diagnostics=DiagnosticSummaryV1(diagnostics_available=True),
+    )
+    encoded = encode_python_report(report)
+    restored = decode_python_report(encoded)
+    assert restored.findings == (finding,)
+
+
+@pytest.mark.parametrize(
+    "bad_finding",
+    [
+        "missing:../etc/passwd",
+        "missing:",
+        "oversized:a/b",
+        "invalid:chart_png:RAW_SECRET",
+        "invalid:chart_png",
+        "RAW_SECRET=synthetic-secret",
+    ],
+)
+def test_malformed_parameterized_findings_are_rejected(bad_finding):
+    report = PythonExecutionReportV1(
+        operation_id=uuid4(),
+        run_id=uuid4(),
+        source_artifact_id=uuid4(),
+        source_digest="a" * 64,
+        outcome="output_invalid",
+        completion_observed=True,
+        exit_code=0,
+        findings=(bad_finding,),
+        diagnostics=DiagnosticSummaryV1(diagnostics_available=True),
+    )
+    with pytest.raises(ValueError, match="invalid Python execution report"):
+        encode_python_report(report)
+

@@ -281,6 +281,20 @@ def test_png_unsupported_chunk_sequences_are_unverified(before_idat, after_idat)
     assert evaluate_criterion(check, evidence=evidence).status == "needs_input"
 
 
+def test_png_with_standard_ancillary_chunks_passes():
+    before_idat = (
+        (b"sRGB", b"\x00"),
+        (b"gAMA", struct.pack(">I", 45455)),
+        (b"pHYs", struct.pack(">IIB", 5906, 5906, 1)),
+        (b"tEXt", b"Software\x00Matplotlib version3.11.2"),
+    )
+    after_idat = ((b"tEXt", b"Comment\x00rendered chart"),)
+    ref, evidence = binding(png_with_chunks(before_idat, after_idat))
+    check = criterion(ImageStructureCriterion, ref, minimum_width=1, minimum_height=1)
+    result = evaluate_criterion(check, evidence=evidence)
+    assert result.status == "passed"
+
+
 def test_image_over_pixel_limit_is_unverified_before_decode(monkeypatch):
     def chunk(kind: bytes, payload: bytes) -> bytes:
         body = kind + payload

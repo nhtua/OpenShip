@@ -534,6 +534,17 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
                         "cursor": {"stage": "prepare_repair", "run_id": str(runtime.run_id)},
                     }
             if action == "revise":
+                same_step_failed = sum(
+                    1
+                    for a in progress.attempts
+                    if a.step_id == step_id and a.status == "failed"
+                )
+                if same_step_failed >= 1 + TaskLimits().max_repairs_per_step:
+                    _emit_repair_exhausted(runtime, task_id)
+                    return {
+                        "task_cursor": {**cursor, "stopped": "repair_exhausted"},
+                        "cursor": {"stage": "repair_stop", "run_id": str(runtime.run_id)},
+                    }
                 return {
                     "task_cursor": {
                         **cursor,

@@ -30,6 +30,7 @@ from src.openship.sandboxes.contracts import (
     ExecutionRequest,
     ExecutionResult,
     InputFile,
+    OutputMediaType,
     OutputSpec,
     _alias,
 )
@@ -86,7 +87,7 @@ class PythonArguments(BaseModel):
         description="JSON parameters available to the program at the file path "
         "named by the OPENSHIP_PARAMETERS environment variable.",
     )
-    output_media: dict[str, str] = Field(
+    output_media: dict[str, OutputMediaType] = Field(
         default_factory=dict,
         description="Alias -> media type for every file this run must return "
         "(text/plain, text/csv, application/json, image/png, image/jpeg). To return a "
@@ -122,11 +123,6 @@ class PythonArguments(BaseModel):
             raise ValueError("too many files")
         for alias in (*self.input_ids, *self.output_media):
             _alias(alias)
-        if any(
-            media not in ("text/plain", "text/csv", "application/json", "image/png", "image/jpeg")
-            for media in self.output_media.values()
-        ):
-            raise ValueError("unsupported output media")
         if len(canonical_json(self.parameters)) > 16 * 1024:
             raise ValueError("parameters exceed limit")
         return self
@@ -532,11 +528,15 @@ def capture_v6_python_source(
             ),
             reason_digest=_source_lineage_reason_digest(identity),
         )
-    except ValueError:
-        raise ProviderError(
-            "invalid_response",
-            safe_message="Python source lineage does not match this task call.",
-        ) from None
+    except ValueError as error:
+        from src.openship.execution.publication import ToolPublicationError
+
+        code = (
+            "python_source_identical_retry"
+            if str(error).startswith("identical source")
+            else "python_source_lineage_invalid"
+        )
+        raise ToolPublicationError(code) from None
 
 
 async def python_execute(

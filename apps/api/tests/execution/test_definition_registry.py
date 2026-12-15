@@ -604,3 +604,16 @@ def test_skill_descriptor_placeholder_is_strict_and_validatable():
                 "extra": "forbidden",
             }
         )
+
+
+def test_workspace_register_artifact_definition_avoids_plan_verification_noise():
+    manifests = {item.id: item for item in list_capability_manifests()}
+    register = get_tool_definition(manifests["workspace_register_artifact"])
+    for text in (register.description, register.summary, register.prompt_hints):
+        lower = text.lower()
+        assert "plan step" not in lower
+        assert "output alias" not in lower
+        assert "never by the write itself" not in lower
+    assert "immutable" in register.description.lower()
+    assert "mutable" in register.description.lower()
+    assert "text/plain" in register.prompt_hints

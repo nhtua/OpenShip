@@ -449,9 +449,18 @@ async def test_response_sends_nonstrict_wire_schema_only_for_dynamic_maps():
 
 @pytest.mark.asyncio
 async def test_response_keeps_ordered_reasoning_out_of_published_text():
+    from openai.types.responses import ResponseReasoningItem
+
     from src.openship.providers.openai_responses import OpenAIResponsesAdapter
 
-    reasoning = {"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque-token", "status": "completed"}
+    reasoning = ResponseReasoningItem(
+        id="rs_1",
+        summary=[],
+        type="reasoning",
+        content=[],
+        encrypted_content="opaque-token",
+        status="completed",
+    )
     final = {"type": "message", "id": "m2", "role": "assistant", "phase": "final_answer",
              "status": "completed", "content": [{"type": "output_text", "text": "answer", "annotations": []}]}
     response = SimpleNamespace(status="completed", output=[reasoning, final], model="fixture-model", usage=None)
@@ -460,7 +469,7 @@ async def test_response_keeps_ordered_reasoning_out_of_published_text():
     events = [event async for event in OpenAIResponsesAdapter(client_factory=lambda _: client).stream(
         conversation(("user", "hi")), response_profile(), control())]
     state = next(event.continuation for event in events if event.type == "continuation")
-    assert state.items == (reasoning, final)
+    assert state.items == (reasoning.model_dump(mode="json", exclude_none=True), final)
     assert "".join(event.text for event in events if event.type == "text_delta") == "answer"
     assert "opaque-token" not in repr(events)
 

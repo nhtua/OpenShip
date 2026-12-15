@@ -2674,3 +2674,133 @@ def test_publish_plan_a2_approval_contract_auto_vs_copilot(monkeypatch, tmp_path
     finally:
         for tid in (local_id, ext_id):
             unregister_tool_definition(tid)
+
+
+def test_python_execute_rejects_unsupported_output_media_at_plan_validation(
+    monkeypatch, tmp_path
+):
+    """Plan validation must reject unsupported python_execute output_media MIME values."""
+    from src.openship.capabilities.catalog import list_capability_manifests
+
+    goal = "Generate candlestick chart"
+    lane = _lane(monkeypatch, tmp_path, content=goal)
+    py_manifest = next(
+        item for item in list_capability_manifests() if item.id == "python_execute"
+    )
+    py_ref = CapabilityRef(
+        id=py_manifest.id,
+        version=py_manifest.version,
+        manifest_digest=py_manifest.manifest_digest,
+    )
+    execution = lane["execution"].model_copy(update={"allowed_capabilities": (py_ref,)})
+    catalog = _stage_catalog({**lane, "execution": execution})
+    task_id = uuid.uuid5(lane["session_id"], f"task:{lane['message_id']}")
+
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            {
+                "goal": goal,
+                "summary": "Reject invalid output_media at plan time",
+                "constraints": [],
+                "steps": [
+                    {
+                        "id": "make_chart",
+                        "title": "Render weekly chart",
+                        "capability": "python_execute",
+                        "runtime_params": {
+                            "output_media": {
+                                "weekly_py": "text/x-python",
+                                "weekly_png": "image/png",
+                            }
+                        },
+                        "output_aliases": ["weekly_py", "weekly_png"],
+                    }
+                ],
+            },
+            task_id=task_id,
+            revision=1,
+            execution=execution,
+            catalog=catalog,
+        )
+    assert refused.value.code == "invalid_response"
+    assert "output_media" in refused.value.safe_message
+
+    accepted = validate_plan_draft(
+        {
+            "goal": goal,
+            "summary": "Accept valid output_media at plan time",
+            "constraints": [],
+            "steps": [
+                {
+                    "id": "make_chart",
+                    "title": "Render weekly chart",
+                    "capability": "python_execute",
+                    "runtime_params": {
+                        "output_media": {
+                            "weekly_png": "image/png",
+                        }
+                    },
+                    "output_aliases": ["weekly_png"],
+                }
+            ],
+        },
+        task_id=task_id,
+        revision=1,
+        execution=execution,
+        catalog=catalog,
+    )
+    assert accepted.steps[0].runtime_params == {
+        "output_media": {"weekly_png": "image/png"}
+    }
+
+
+def test_workspace_register_artifact_rejects_python_media_type_at_plan_validation(
+    monkeypatch, tmp_path
+):
+    """Regression for c0cf54f5: workspace_register_artifact must reject media_type='text/x-python'
+    during plan validation instead of dispatching unsupported_artifact_type repeatedly."""
+    from src.openship.capabilities.catalog import list_capability_manifests
+
+    goal = "Register output summary"
+    lane = _lane(monkeypatch, tmp_path, content=goal)
+    reg_manifest = next(
+        item for item in list_capability_manifests() if item.id == "workspace_register_artifact"
+    )
+    reg_ref = CapabilityRef(
+        id=reg_manifest.id,
+        version=reg_manifest.version,
+        manifest_digest=reg_manifest.manifest_digest,
+    )
+    execution = lane["execution"].model_copy(update={"allowed_capabilities": (reg_ref,)})
+    catalog = _stage_catalog({**lane, "execution": execution})
+    task_id = uuid.uuid5(lane["session_id"], f"task:{lane['message_id']}")
+
+    with pytest.raises(ProviderError) as refused:
+        validate_plan_draft(
+            {
+                "goal": goal,
+                "summary": "Reject unsupported media_type at plan validation",
+                "constraints": [],
+                "steps": [
+                    {
+                        "id": "register_script",
+                        "title": "Register script",
+                        "capability": "workspace_register_artifact",
+                        "runtime_params": {
+                            "path": "chart.py",
+                            "display_name": "chart.py",
+                            "media_type": "text/x-python",
+                        },
+                        "output_aliases": ["script"],
+                    }
+                ],
+            },
+            task_id=task_id,
+            revision=1,
+            execution=execution,
+            catalog=catalog,
+        )
+    assert refused.value.code == "invalid_response"
+    assert "media_type" in refused.value.safe_message
+
+

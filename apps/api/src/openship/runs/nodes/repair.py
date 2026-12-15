@@ -351,6 +351,8 @@ def _format_retained_diagnostic_stop(
             )
         elif report.diagnostics.stderr:
             detail = report.diagnostics.stderr[:240].strip()
+        elif report.findings:
+            detail = ", ".join(report.findings)[:240]
         parts.append(
             f"Retained report for step {step_id} (attempt {report.attempt}, "
             f"outcome={report.outcome}, exit_code={report.exit_code}): {detail}."
@@ -520,12 +522,24 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
                 purpose="diagnose the settled step failure over the published diagnostic report",
                 excerpts=inspected,
             ).prompt
+            findings_line = (
+                f"Findings: {', '.join(report.findings)}\n"
+                if report.findings
+                else ""
+            )
+            stdout_line = (
+                f"Stdout: {report.diagnostics.stdout[:1000]}\n"
+                if report.diagnostics.stdout
+                else ""
+            )
             failure_summary = (
                 f"Stage: diagnose settled failure on step {step_id} (attempt {attempt_ordinal}).\n"
                 f"Outcome: {report.outcome}; exit_code={report.exit_code}; "
                 f"fingerprint={fp}.\n"
+                f"{findings_line}"
                 f"Exception: {report.diagnostics.exception_type}: "
                 f"{report.diagnostics.exception_message}\n"
+                f"{stdout_line}"
                 f"Stderr: {report.diagnostics.stderr[:2000]}\n"
                 f"{citations}\n"
                 "Respond with JSON containing keys `diagnosis`, `corrected_approach`, and "

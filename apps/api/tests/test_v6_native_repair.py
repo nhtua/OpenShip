@@ -3140,3 +3140,286 @@ def test_diagnose_failure_missing_diagnostic_report_guard(monkeypatch, tmp_path)
     assert out["cursor"]["stage"] == "repair_stop"
 
 
+def test_python_output_invalid_triggers_assess_next_and_diagnose_failure(
+    monkeypatch, tmp_path
+):
+    """Regression for cf9f6d83: python_output_invalid with missing:<alias> findings must
+    decode cleanly, trigger auto-repair instead of missing_diagnostic_report, and
+    surface findings + stdout to diagnose_failure."""
+    from src.openship.artifacts.filesystem import LocalArtifactStore
+    from src.openship.config import settings
+    from src.openship.execution.models import ToolOperation
+    from src.openship.execution.python_publication import _diagnostic_body
+    from src.openship.runs.nodes.reasoning import build_nodes as build_reasoning_nodes
+    from src.openship.runs.nodes.repair import build_nodes as build_repair_nodes
+    from src.openship.runs.tasks.allowances import TaskAllowanceRecord
+    from src.openship.runs.tasks.models import TaskPlanRecord
+    from src.openship.runs.tasks.v6_contracts import canonical_plan_bytes
+
+    store_root = tmp_path / "artifact-store"
+    storage_id = uuid.uuid4()
+    LocalArtifactStore(store_root, storage_id).initialize()
+    monkeypatch.setattr(settings, "artifact_root", str(store_root))
+    monkeypatch.setattr(settings, "artifact_storage_id", storage_id)
+    goal = "Plot AAPL weekly chart"
+    lane = _lane(monkeypatch, tmp_path, with_upload=False, content=goal)
+    task_id = uuid.uuid4()
+    op_id = uuid.uuid4()
+    plan_rev_id = uuid.uuid4()
+    diag_id = uuid.uuid4()
+    py_ref = _cap_ref("python_execute")
+    plan = _v2_plan(
+        task_id=task_id,
+        goal=goal,
+        steps=(
+            TaskStepV2(
+                id="chart",
+                title="Generate weekly chart",
+                capability=py_ref,
+                dependencies=(),
+                output_aliases=("chart_png",),
+                completion_criteria=(),
+            ),
+        ),
+    )
+    plan_bytes = canonical_plan_bytes(plan)
+    plan_digest = hashlib.sha256(plan_bytes).hexdigest()
+    report = PythonExecutionReportV1(
+        schema_version=1,
+        operation_id=op_id,
+        run_id=lane["run_id"],
+        task_id=task_id,
+        plan_revision_id=plan_rev_id,
+        step_id="chart",
+        attempt=1,
+        source_artifact_id=uuid.uuid4(),
+        source_digest="a" * 64,
+        outcome="output_invalid",
+        completion_observed=True,
+        exit_code=0,
+        findings=("missing:chart_png", "unexpected output file"),
+        diagnostics=DiagnosticSummaryV1(
+            stdout="261 weekly candles written",
+            stderr="",
+            diagnostics_available=True,
+        ),
+    )
+    body = _diagnostic_body(report)
+    report_digest = hashlib.sha256(body).hexdigest()
+    result_envelope = {
+        "schema_version": 1,
+        "operation_id": str(op_id),
+        "run_id": str(lane["run_id"]),
+        "task_id": str(task_id),
+        "plan_revision_id": str(plan_rev_id),
+        "step_id": "chart",
+        "attempt": 1,
+        "source_artifact_id": str(report.source_artifact_id),
+        "source_digest": report.source_digest,
+        "outcome": "output_invalid",
+        "error_code": "python_output_invalid",
+        "completion_observed": True,
+        "exit_code": 0,
+        "findings": ["missing:chart_png", "unexpected output file"],
+        "diagnostic_artifact_id": str(diag_id),
+        "diagnostic_digest": report_digest,
+        "report_digest": report_digest,
+        "diagnostics_available": True,
+        "diagnostic_excerpt": "",
+        "evidence_refs": [f"artifact:{diag_id}:{report_digest}"],
+    }
+
+    with TestSessionLocal() as db:
+        db.add(
+            TaskRecord(
+                id=task_id,
+                run_id=lane["run_id"],
+                conversation_id=lane["conversation_id"],
+                project_id=lane["project_id"],
+                initiator_id=lane["user_id"],
+                scope="conversation",
+                mode="auto",
+                graph_version=6,
+                current_revision=1,
+                status="running",
+                digest=plan_digest,
+            )
+        )
+        db.add(
+            TaskPlanRecord(
+                id=plan_rev_id,
+                task_id=task_id,
+                run_id=lane["run_id"],
+                revision=1,
+                digest=plan_digest,
+                status="validated",
+                plan_json=plan_bytes.decode("utf-8"),
+            )
+        )
+        db.add(
+            TaskAllowanceRecord(
+                task_id=task_id,
+                base_json=json.dumps(
+                    {
+                        "steps": 16,
+                        "model_turns": 32,
+                        "generation_attempts": 64,
+                        "output_tokens": 48000,
+                        "tool_calls": 16,
+                        "active_ms": 600000,
+                    }
+                ),
+                consumed_json="{}",
+                reserved_json="{}",
+                usage_json="{}",
+            )
+        )
+        db.add(
+            TaskRepairCycle(
+                id=uuid.uuid4(),
+                task_id=task_id,
+                ordinal=1,
+                total_attempts=3,
+                status="active",
+            )
+        )
+        db.add(
+            ToolOperation(
+                id=op_id,
+                run_id=lane["run_id"],
+                conversation_id=lane["conversation_id"],
+                project_id=lane["project_id"],
+                principal_id=lane["user_id"],
+                logical_call_id="chart:1:1",
+                capability_id="python_execute",
+                capability_version=py_ref.version,
+                manifest_digest=py_ref.manifest_digest,
+                arguments_json="{}",
+                arguments_digest=_digest("args"),
+                request_digest=_digest("req"),
+                configuration_revision="rev-1",
+                execution_bundle_digest=_digest("bundle"),
+                status="failed",
+                error_code="python_output_invalid",
+                result_json=json.dumps(result_envelope),
+                result_digest=hashlib.sha256(
+                    json.dumps(result_envelope).encode("utf-8")
+                ).hexdigest(),
+            )
+        )
+        diag_key = (
+            f"projects/{lane['project_id']}/conversations/{lane['conversation_id']}"
+            f"/artifacts/{diag_id}/content"
+        )
+        diag_row = Artifact(
+            id=diag_id,
+            project_id=lane["project_id"],
+            conversation_id=lane["conversation_id"],
+            originating_run_id=lane["run_id"],
+            originating_operation_id=op_id,
+            kind="upload",
+            media_type="application/json",
+            display_name=f"python-report-{op_id}.json",
+            sha256=report_digest,
+            size_bytes=len(body),
+            relative_storage_key=diag_key,
+            status="ready",
+            mutability="immutable",
+            source="generated",
+        )
+        db.add(diag_row)
+        target = store_root / diag_key
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+        db.flush()
+        db.add(
+            TaskStepAttempt(
+                task_id=task_id,
+                run_id=lane["run_id"],
+                plan_revision=1,
+                step_id="chart",
+                ordinal=1,
+                graph_version=6,
+                operation_id=op_id,
+                status="failed",
+                diagnostic_artifact_id=diag_id,
+                diagnostic_digest=report_digest,
+                input_digest=_digest("chart-in"),
+                result_digest=_digest("chart-res"),
+                finished_at=datetime.now(UTC),
+            )
+        )
+        db.commit()
+
+    captured_requests = []
+
+    class Clients:
+        last_attempt_id = None
+
+        @staticmethod
+        def diagnose_failure(req):
+            captured_requests.append(req)
+            return ProviderTurnResult(
+                text=json.dumps(
+                    {
+                        "diagnosis": "Matplotlib appended .png so chart_png was missing.",
+                        "corrected_approach": "Save directly to OPENSHIP_OUTPUT_DIR/chart_png using format='png'.",
+                    }
+                ),
+                selected_profile_id="primary",
+                finish_reason="stop",
+            )
+
+    runtime = SessionRuntime(
+        owner=None,
+        claim=lane["claim"],
+        execution=lane["execution"],
+        model_config=RunModelConfig.model_construct(
+            schema_version=1,
+            primary=SimpleNamespace(id="primary", profile_revision="r" * 64, model="fixture"),
+            fallbacks=(),
+            limits=RunLimits(),
+        ),
+        session_factory=TestSessionLocal,
+        clients=Clients(),
+        run_id=lane["run_id"],
+    )
+    entries = [
+        ConversationEntry(
+            id=uuid.uuid4(),
+            sequence=0,
+            provenance=EntryProvenance(
+                kind="message", record_id=lane["message_id"], run_id=lane["run_id"]
+            ),
+            message={"role": "user", "content": goal},
+        ).model_dump(mode="json")
+    ]
+    reasoning_nodes = build_reasoning_nodes(runtime_factory=lambda: runtime)
+    repair_nodes = build_repair_nodes(runtime_factory=lambda: runtime)
+    state = {
+        "task_id": str(task_id),
+        "plan": json.loads(plan.model_dump_json()),
+        "entries": entries,
+        "task_cursor": {
+            "step_id": "chart",
+            "attempt": 1,
+            "operation_id": str(op_id),
+            "verification_passed": False,
+        },
+    }
+    assess_out = reasoning_nodes["assess_next"](state)
+    assert assess_out["cursor"]["stage"] == "diagnose_failure"
+
+    diag_out = repair_nodes["diagnose_failure"](
+        {**state, "task_cursor": assess_out["task_cursor"]}
+    )
+    assert diag_out["cursor"]["stage"] == "prepare_repair", diag_out
+    assert diag_out["task_cursor"]["repair_step_id"] == "chart"
+    assert "format='png'" in diag_out["task_cursor"]["repair_diagnosis"]
+    prompt_text = captured_requests[0].messages[-1].content
+    assert "missing:chart_png" in prompt_text
+    assert "unexpected output file" in prompt_text
+    assert "261 weekly candles written" in prompt_text
+
+
+
