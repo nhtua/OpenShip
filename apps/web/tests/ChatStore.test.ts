@@ -2891,4 +2891,43 @@ describe('chat store', () => {
       wrapper.unmount()
     }
   })
+
+  it('forwards artifact_ids and enable_tools in submitMessage and keeps them on retry', async () => {
+    const chat = useChatStore()
+    chat.conversations = [{
+      id: 'c1', project_id: 'p1', project_name: 'Project 1', project_archived_at: null,
+      title: 'Test', created_at: '2026-12-16T00:00:00Z', updated_at: '2026-12-16T00:00:00Z',
+      archived_at: null,
+    }]
+    chat.currentConversation = chat.conversations[0]
+    mockRunsApi.submitMessage.mockRejectedValueOnce(new Error('network blip')).mockResolvedValueOnce({
+      data: { message_id: 'm1', disposition: 'queued', status: 'queued', run_id: 'r1', request_id: 'req-1' },
+    } as never)
+
+    await chat.submitMessage('read attached file', 'c1', {
+      enableTools: true,
+      artifactIds: ['art-1', 'art-2'],
+      attachments: [
+        { id: 'art-1', name: 'one.md', size_bytes: 10, status: 'ready' },
+        { id: 'art-2', name: 'two.json', size_bytes: 20, status: 'ready' },
+      ],
+    })
+
+    const firstPayload = mockRunsApi.submitMessage.mock.calls[0][1]
+    expect(firstPayload).toMatchObject({
+      content: 'read attached file',
+      enable_tools: true,
+      artifact_ids: ['art-1', 'art-2'],
+    })
+    expect((firstPayload as unknown as Record<string, unknown>).attachments).toBeUndefined()
+
+    const reqId = firstPayload.client_request_id
+    await chat.retrySubmission(reqId)
+    expect(mockRunsApi.submitMessage).toHaveBeenCalledTimes(2)
+    expect(mockRunsApi.submitMessage.mock.calls[1][1]).toEqual(firstPayload)
+    expect(chat.messages.at(-1)?.attachments).toEqual([
+      { id: 'art-1', name: 'one.md', size_bytes: 10, status: 'ready' },
+      { id: 'art-2', name: 'two.json', size_bytes: 20, status: 'ready' },
+    ])
+  })
 })

@@ -38,6 +38,14 @@ export interface AgentPreferencesUpdate {
   expected_revision: number
 }
 
+export interface MessageAttachment {
+  id: string
+  name: string
+  media_type?: string
+  size_bytes?: number
+  status?: ArtifactSummary['status']
+}
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
@@ -46,6 +54,7 @@ export interface ChatMessage {
   created_at: string
   /** Durable run that created the message; absent on older conversation history. */
   run_id?: string | null
+  attachments?: MessageAttachment[]
 }
 
 export interface Conversation {
@@ -115,6 +124,15 @@ export interface ConnectorBlockerSummary {
   connector_id: string
 }
 
+export interface ComposerAttachment {
+  key: string
+  name: string
+  size: number
+  state: 'uploading' | 'ready' | 'failed'
+  artifactId?: string
+  error?: string
+}
+
 export interface TurnSubmitRequest {
   content: string
   client_request_id: string
@@ -133,6 +151,7 @@ export interface TurnSubmitRequest {
   // the account's current preference exactly once.
   agent_mode?: AgentMode | null
   agent_mode_revision?: number | null
+  artifact_ids?: string[]
   connector_selections?: ConnectorSelections
 }
 
@@ -561,6 +580,8 @@ export interface TaskDecisionRequestV2 {
   plan_revision: number
   expected_digest: string
   expires_at: string
+  prompt?: string | null
+  diagnosis?: string | null
 }
 
 // The authenticated snapshot's decision BINDING for one v6 task (19D): the

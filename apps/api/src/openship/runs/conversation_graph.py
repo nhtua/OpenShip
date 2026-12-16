@@ -39,6 +39,7 @@ from .sessions.eligibility import STATE_VERSION
 from .sessions.evidence import (
     EvidenceCatalog,
     EvidenceReferenceError,
+    format_selected_attachments,
     read_projected_bytes,
     render_stage_prompt,
     resolve_inspected_projection,
@@ -454,15 +455,21 @@ def build_conversation_graph(
                 purpose="answer from the admitted evidence",
                 excerpts=excerpts,
             )
+            attached = format_selected_attachments(
+                answer_catalog, runtime.execution.selected_artifacts
+            )
+            answer_prompt = (
+                "Answer only from the admitted conversation and cite "
+                "only these admitted records:\n" + citations.prompt
+            )
+            if attached:
+                answer_prompt += "\n" + attached
             request = ModelRequest(
                 messages=request.messages
                 + (
                     ChatMessage(
                         role="user",
-                        content=(
-                            "Answer only from the admitted conversation and cite "
-                            "only these admitted records:\n" + citations.prompt
-                        ),
+                        content=answer_prompt,
                     ),
                 ),
                 max_output_tokens=request.max_output_tokens,

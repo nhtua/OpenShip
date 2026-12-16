@@ -883,8 +883,13 @@ def render_stage_prompt(
 
     tokens: list[str] = [ref.token for ref in catalog.refs]
     lines: list[str] = []
+    include_names = excerpts is not None or purpose != "interpret the admitted conversation turn"
     for ref in catalog.refs:
         read = (excerpts or {}).get(ref.token)
+        if include_names and ref.kind in ("artifact", "report") and ref.display_name:
+            lines.append(
+                f"Name {ref.token}: name={json.dumps(ref.display_name, ensure_ascii=False)}"
+            )
         if read is None:
             # A record-kind ref whose bytes this call never carried is named, not
             # read; admitted message refs preserve [inspected] from DB text.
@@ -913,6 +918,29 @@ def render_stage_prompt(
         )
     )
     return StagePrompt(purpose=purpose, citation_tokens=tuple(tokens), prompt=surface)
+
+
+def format_selected_attachments(
+    catalog: EvidenceCatalog,
+    selected_artifacts,
+) -> str | None:
+    """Name the artifacts explicitly attached to the current turn, if any."""
+    selected_ids = {ref.id for ref in selected_artifacts or ()}
+    if not selected_ids:
+        return None
+    by_id = {ref.id: ref for ref in catalog.artifact_refs}
+    labels: list[str] = []
+    for artifact_ref in selected_artifacts:
+        ev = by_id.get(artifact_ref.id)
+        if ev is None:
+            labels.append(f"artifact:{artifact_ref.id}:{artifact_ref.sha256}")
+        elif ev.display_name:
+            labels.append(
+                f"{ev.token} ({json.dumps(ev.display_name, ensure_ascii=False)})"
+            )
+        else:
+            labels.append(ev.token)
+    return "Files attached to this turn: " + ", ".join(labels)
 
 
 def answer_basis(text: str) -> Literal["conversational", "artifact"] | None:

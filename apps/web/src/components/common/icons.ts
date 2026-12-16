@@ -32,6 +32,8 @@ export const PRIME_ICON_NAMES = [
   'sitemap',
   'wrench',
   'book',
+  'github',
+  'paperclip',
   'box',
   'link',
   'server',

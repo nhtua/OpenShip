@@ -30,6 +30,7 @@ from ..sessions.eligibility import STATE_VERSION
 from ..sessions.evidence import (
     EvidenceCatalog,
     EvidenceReferenceError,
+    format_selected_attachments,
     render_stage_prompt,
 )
 from ..sessions.runtime import SessionRuntime
@@ -441,9 +442,13 @@ def _draft_prompt(
     """The one question the planning stage asks, in the conversation shape."""
     capabilities, tier1_lines = _tier1_capability_catalog(runtime.execution)
     citations = render_stage_prompt(catalog, purpose="draft_plan")
+    attached = format_selected_attachments(
+        catalog, getattr(runtime.execution, "selected_artifacts", ()) or ()
+    )
     lines = [
         "Stage: draft the executable plan for the admitted turn.",
         citations.prompt,
+        *((attached,) if attached else ()),
         (
             "You are the planning stage of one continuing conversation run. "
             "Answer with text only, exactly one JSON object and no prose around it."

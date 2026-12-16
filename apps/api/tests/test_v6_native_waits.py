@@ -513,11 +513,11 @@ def test_every_wait_kind_roundtrips_through_one_native_request_projection():
             assert binding.request.expires_at.replace(
                 tzinfo=UTC
             ) == request.expires_at
-            assert binding.request.prompt is None
-            assert binding.request.diagnosis is None
-            # The display text the wait shows crosses only the allocation door's
-            # own view and the row's persisted payload - the public binding read
-            # carries none of it, so no raw transcript can leak through it.
+            # The bounded prompt/diagnosis summaries the person reads round-trip
+            # cleanly from the persisted payload without exposing private ledger
+            # fields.
+            assert binding.request.prompt == prompt
+            assert binding.request.diagnosis == diagnosis
             assert request.prompt == prompt
             assert request.diagnosis == diagnosis
             carried = json.loads(
@@ -1029,3 +1029,54 @@ def test_quiescence_bound_repeat_closes_dangling_tool_call_and_skip_stays_unveri
         assert json.loads(db.get(TaskRecord, task.id).verified_steps_json) == []
         assert db.query(TaskStepAttempt).filter_by(task_id=task.id).count() == 0
         assert db.query(TaskGrantRecord).filter_by(task_id=task.id).count() == 0
+
+
+def test_plan_confirmation_after_settled_allowance_revision_bump():
+    """A plan_confirmation parked after allowance revision bumped keeps the live revision."""
+    from src.openship.runs.tasks.v6_projections import project_task_decision_binding_v2
+    from tests.test_task_decisions_v6 import _displayed_command, _seed_v6_lane
+
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    with TestSessionLocal() as db:
+        task = _seed_v6_lane(db)
+        allowance = db.query(TaskAllowanceRecord).filter_by(task_id=task.id).one()
+        allowance.revision = 2
+        origin_run = db.get(Run, task.run_id)
+        origin_session = db.get(ConversationSession, origin_run.session_id)
+        origin_run.status = "waiting_plan"
+        origin_session.status = "waiting"
+        if db.query(RunJob).filter_by(run_id=origin_run.id).one_or_none() is None:
+            db.add(RunJob(run_id=origin_run.id, fence=origin_run.fence))
+        db.commit()
+
+        request = prepare_continuation_request(
+            db,
+            task_id=task.id,
+            originating_run_id=task.run_id,
+            kind="plan_confirmation",
+            now=now,
+            prompt="Approve plan revision 2?",
+        )
+        db.commit()
+
+        binding = project_task_decision_binding_v2(db, task_id=task.id)
+        assert binding is not None
+        assert binding.allowance_revision == 2
+
+        confirmed = apply_task_decision_v2(
+            db,
+            principal_id=task.initiator_id,
+            task_id=task.id,
+            command=_displayed_command(
+                db,
+                task,
+                request,
+                "confirm",
+                allowance_revision=binding.allowance_revision,
+            ),
+            now=now,
+        )
+        db.commit()
+        assert confirmed.allowance_revision == 2
+        assert confirmed.resuming_run_id == task.run_id
+

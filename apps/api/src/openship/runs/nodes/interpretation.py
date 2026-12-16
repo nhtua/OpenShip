@@ -26,6 +26,7 @@ from ..sessions.eligibility import STATE_VERSION
 from ..sessions.evidence import (
     EvidenceCatalog,
     EvidenceReferenceError,
+    format_selected_attachments,
     render_stage_prompt,
     require_citations,
 )
@@ -141,6 +142,9 @@ def _interpretation_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) ->
     citations = render_stage_prompt(
         catalog, purpose="interpret the admitted conversation turn"
     )
+    attached = format_selected_attachments(
+        catalog, getattr(runtime.execution, "selected_artifacts", ()) or ()
+    )
     return "\n".join(
         (
             (
@@ -149,6 +153,7 @@ def _interpretation_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) ->
                 "no prose around it."
             ),
             citations.prompt,
+            *((attached,) if attached else ()),
             (
                 "classification is one of informational|clarification|task|blocked; "
                 "failure is one of none|known|material|uncertain|denied|policy|budget. "

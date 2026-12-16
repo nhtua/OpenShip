@@ -1,10 +1,14 @@
-import type { ChatMessage, TaskCardState, ToolOperationSummary } from '@/types'
+import type { ChatMessage, TaskCardState, TaskCardStateV2, ToolOperationSummary } from '@/types'
 import { compareInstants, timestampInstant, type TimestampInstant } from '@/lib/timestamp'
 
 export type ConversationEntry =
   | { kind: 'message'; id: string; runId: string | null; createdAt: string | null; message: ChatMessage }
   | { kind: 'tool'; id: string; runId: string | null; createdAt: string | null; operation: ToolOperationSummary }
   | { kind: 'task'; id: string; runId: string | null; createdAt: string | null; card: TaskCardState; planRevision: number | null }
+
+export type TimelineEntry =
+  | ConversationEntry
+  | { kind: 'task-v6'; id: string; cardV2: TaskCardStateV2 }
 
 type TimelineGapItem = Extract<ConversationEntry, { kind: 'tool' | 'task' }>
 
@@ -248,4 +252,60 @@ function compareGapItems(left: TimelineGapItem, right: TimelineGapItem): number 
     if (revDiff !== 0) return revDiff
   }
   return left.id.localeCompare(right.id)
+}
+
+/** Place each v6 task card in chronological timeline order after its matching plan, tool call, or user turn. */
+export function insertTaskV2Entries(
+  timeline: ConversationEntry[],
+  tasksV2: TaskCardStateV2[],
+): TimelineEntry[] {
+  const result: TimelineEntry[] = [...timeline]
+  for (const card of tasksV2) {
+    const matchesRun = (runId: string | null) =>
+      runId !== null && (runId === card.current_run_id || runId === card.origin_run_id)
+    let anchor = -1
+    for (let i = result.length - 1; i >= 0; i--) {
+      const entry = result[i]
+      if (
+        entry.kind === 'task' &&
+        matchesRun(entry.runId) &&
+        (!card.progress.plan_revision || entry.planRevision === card.progress.plan_revision)
+      ) {
+        anchor = i
+        break
+      }
+    }
+    if (anchor < 0) {
+      for (let i = result.length - 1; i >= 0; i--) {
+        const entry = result[i]
+        if (entry.kind === 'task' && matchesRun(entry.runId)) {
+          anchor = i
+          break
+        }
+      }
+    }
+    if (anchor >= 0) {
+      while (anchor + 1 < result.length) {
+        const nextEntry = result[anchor + 1]
+        if (nextEntry.kind !== 'tool' || !matchesRun(nextEntry.runId)) break
+        anchor += 1
+      }
+    } else {
+      for (let i = result.length - 1; i >= 0; i--) {
+        const entry = result[i]
+        if (
+          entry.kind !== 'task-v6' &&
+          matchesRun(entry.runId) &&
+          (entry.kind === 'tool' || (entry.kind === 'message' && entry.message.role === 'user'))
+        ) {
+          anchor = i
+          break
+        }
+      }
+    }
+    const item: TimelineEntry = { kind: 'task-v6', id: card.task_id, cardV2: card }
+    if (anchor >= 0) result.splice(anchor + 1, 0, item)
+    else result.push(item)
+  }
+  return result
 }

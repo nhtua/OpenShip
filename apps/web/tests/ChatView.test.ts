@@ -8,10 +8,11 @@ import { mountWithRouter } from './helpers/mountWithRouter'
 import ChatView from '@/views/ChatView.vue'
 import ProfileView from '@/views/ProfileView.vue'
 import { useAuthStore } from '@/stores/auth'
+import { useAgentModeStore } from '@/stores/agentMode'
 import { useChatStore } from '@/stores/chat'
 import { useTaskProgressStore } from '@/stores/taskProgress'
 import { useConnectorsStore } from '@/stores/connectors'
-import api, { connectorsApi, conversationsApi, projectsApi, runsApi, taskDecisionApi, workspaceApi } from '@/services/api'
+import api, { artifactsApi, connectorsApi, conversationsApi, projectsApi, runsApi, taskDecisionApi, workspaceApi } from '@/services/api'
 import type { ArtifactSummary, Conversation, RunCard as RunCardType, ToolOperationSummary } from '@/types'
 import { useProjectsStore } from '@/stores/projects'
 import {
@@ -54,7 +55,7 @@ vi.mock('@/services/api', () => ({
     getRun: vi.fn(),
   },
   taskDecisionApi: { submit: vi.fn() },
-  artifactsApi: { list: vi.fn(), download: vi.fn(), delete: vi.fn() },
+  artifactsApi: { upload: vi.fn(), list: vi.fn(), download: vi.fn(), delete: vi.fn() },
   workspaceApi: {
     get: vi.fn().mockResolvedValue({
       data: {
@@ -81,6 +82,7 @@ const mockConversationsApi = vi.mocked(conversationsApi)
 const mockConnectorsApi = vi.mocked(connectorsApi)
 const mockRunsApi = vi.mocked(runsApi)
 const mockWorkspaceApi = vi.mocked(workspaceApi)
+const mockArtifactsApi = vi.mocked(artifactsApi)
 const mockDecisionApi = vi.mocked(taskDecisionApi)
 
 const wait = 3000
@@ -421,6 +423,8 @@ describe('ChatView', () => {
   it('keeps the active decision in the timeline and the expandable run status, with one submission path', async () => {
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(wrapper.text()).toContain('Staging deployed successfully.'), { timeout: wait })
+    useAgentModeStore().reset()
+    await nextTick()
     const chat = useChatStore()
     chat.messages = [
       { id: 'ask', role: 'user', content: 'Make a chart', conversation_id: 'c1', run_id: 'run-1', created_at: '2026-11-01T00:00:00Z' },
@@ -483,6 +487,8 @@ describe('ChatView', () => {
   it('answers a parked clarification through the composer while the run stream is still open', async () => {
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(wrapper.text()).toContain('Staging deployed successfully.'), { timeout: wait })
+    useAgentModeStore().reset()
+    await nextTick()
     const chat = useChatStore()
     const tasks = useTaskProgressStore()
     chat.messages = [
@@ -2613,6 +2619,117 @@ describe('ChatView', () => {
     expect(wrapper.element.querySelector('[data-artifact-id="artifact-reg-k12"]')).toBeTruthy()
     expect(entryBadge(wrapper, 'out/a')).toBe(false)
     expect(entryBadge(wrapper, 'ship/notes/deep.md')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('uploads selected files, renders attachment chips, sends artifact_ids, and clears chips after send', async () => {
+    mockConnectorsApi.getProjectCapabilities.mockResolvedValue({
+      data: [{
+        id: 'workspace_read', version: '1.0.0', manifest_digest: 'w'.repeat(64),
+        input_schema: {}, output_schema: {}, effect: 'read_only_local',
+        permitted: true, enabled: true, available: true, unavailable_reason: null,
+        required_connector_kinds: [], connector_readiness: {},
+      }],
+    } as never)
+    const uploadedSummary = {
+      id: 'art-upload-1',
+      sha256: 'a'.repeat(64),
+      size_bytes: 11,
+      media_type: 'text/plain',
+      conversation_id: 'c1',
+      project_id: 'project-1',
+      name: 'readme.md',
+      source: 'upload',
+      status: 'ready',
+      created_at: '2026-12-16T00:00:00Z',
+      expires_at: null,
+    }
+    mockArtifactsApi.upload.mockResolvedValue({ data: uploadedSummary } as never)
+    mockWorkspaceApi.get.mockResolvedValue({
+      data: {
+        workspace: {
+          id: 'workspace-c1', conversation_id: 'c1', project_id: 'project-1',
+          schema_version: 1, storage_id: 'storage-1', status: 'available', created_at: '',
+          quota: { committed_bytes: 11, committed_count: 1, reserved_bytes: 0, reserved_count: 0, max_bytes: 1000, max_count: 10 },
+        },
+        files: { items: [uploadedSummary], next_cursor: null },
+      },
+    } as never)
+
+    const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Staging deployed successfully.'), { timeout: wait })
+    useAgentModeStore().reset()
+    const chat = useChatStore()
+    chat.profileError = null
+    chat.selectedFallbackIds = []
+    chat.modelProfiles = {
+      default_profile_id: 'primary-fixture',
+      profiles: [{
+        profile_id: 'primary-fixture',
+        label: 'Fixture primary',
+        adapter: 'openai',
+        model: 'gpt-6-luna',
+        destination_label: 'fixture.provider.test',
+        capabilities: { context_tokens: 8192, tool_calling: false, tool_calls: true },
+        available: true,
+        reason: null,
+        explanation: '',
+        allowed_fallback_profile_ids: [],
+      }],
+    }
+    await nextTick()
+    const input = wrapper.get('[data-testid="file-upload-input"]').element as HTMLInputElement
+    const file = new File(['hello world'], 'readme.md', { type: 'text/markdown' })
+    Object.defineProperty(input, 'files', { configurable: true, value: [file] })
+    await wrapper.get('[data-testid="file-upload-input"]').trigger('change')
+
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="attachment-chip"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="attachment-chip"]').text()).toContain('readme.md')
+    }, { timeout: wait })
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="attachment-chip"] i.pi-check').exists()).toBe(true)
+    }, { timeout: wait })
+
+    await wrapper.get('[data-testid="composer"] textarea').setValue('summarize readme')
+    expect(wrapper.find('[data-testid="composer"] span.text-destructive').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="composer"] button[type="submit"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="composer"]').trigger('submit')
+
+    await vi.waitFor(() => expect(mockRunsApi.submitMessage).toHaveBeenCalledTimes(1), { timeout: wait })
+    expect(mockRunsApi.submitMessage.mock.calls[0][1]).toMatchObject({
+      content: 'summarize readme',
+      enable_tools: true,
+      artifact_ids: ['art-upload-1'],
+    })
+    await vi.waitFor(() => {
+      expect(wrapper.findAll('[data-testid="attachment-chip"]')).toHaveLength(0)
+    }, { timeout: wait })
+    const userBubble = wrapper.findAll('[data-testid="bubble-user"]').at(-1)!
+    expect(userBubble.get('[data-testid="message-attachment"]').text()).toContain('readme.md')
+
+    mockWorkspaceApi.readFile.mockResolvedValue({
+      data: {
+        artifact_id: 'art-upload-1',
+        sha256: 'a'.repeat(64),
+        content: '# Hello from readme',
+        offset: 0,
+        next_offset: null,
+      },
+    } as never)
+    expect(wrapper.find('[data-testid="conversation-files-panel"]').exists()).toBe(false)
+    await userBubble.get('[data-testid="message-attachment"]').trigger('click')
+
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="conversation-files-panel"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="selected-file-content"]').text()).toContain('# Hello from readme')
+    }, { timeout: wait })
+    expect(mockWorkspaceApi.readFile).toHaveBeenCalledWith('c1', 'art-upload-1', { max_bytes: 16 * 1024 })
+
+    // Clicking the file tag again keeps the preview open rather than toggling it closed.
+    await userBubble.get('[data-testid="message-attachment"]').trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-testid="selected-file-content"]').text()).toContain('# Hello from readme')
     wrapper.unmount()
   })
 })

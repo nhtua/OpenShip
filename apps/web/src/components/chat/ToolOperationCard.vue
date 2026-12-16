@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Badge, Button, Icon } from '@/components/ui'
+import { decisionButtonClass } from '@/lib/decisionStyles'
 import { useOperationDuration } from '@/lib/operationDuration'
 import type { Run, SearchResultItem, ToolOperationSummary } from '@/types'
 import S3StorageObservation from './S3StorageObservation.vue'
@@ -174,7 +175,7 @@ function toggleSnippets() {
         type="button"
         size="sm"
         variant="outline"
-        class="h-7 shrink-0 px-2 text-xs"
+        :class="['h-7 shrink-0 px-2', decisionButtonClass('cancel')]"
         :aria-label="`Cancel ${toolLabel(operation.capability_id)}`"
         @click.stop="emit('cancel', operation.run_id)"
       >

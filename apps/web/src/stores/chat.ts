@@ -13,6 +13,7 @@ import type {
   ErrorSummary,
   InboxMessageSummary,
   MessageAdmissionResponse,
+  MessageAttachment,
   ModelProfileCatalog,
   PythonReportSummaryV2,
   Run,
@@ -50,7 +51,7 @@ export const useChatStore = defineStore('chat', () => {
   const toolOperationsByConversation = ref<Map<string, Map<string, ToolOperationSummary>>>(new Map())
   // Pending requests: request_id -> the exact payload that was sent. A retry
   // replays this payload, so the provider it named travels with it.
-  const pendingRequests = ref<Map<string, { conversation_id: string; payload: TurnSubmitRequest }>>(
+  const pendingRequests = ref<Map<string, { conversation_id: string; payload: TurnSubmitRequest; attachments?: MessageAttachment[] }>>(
     new Map(),
   )
   const pendingToolRequests = ref<Map<string, { conversation_id: string; payload: ToolCommandRequest }>>(
@@ -435,28 +436,7 @@ export const useChatStore = defineStore('chat', () => {
         const cursor = cursors.value.get(conversationId) ?? -1
         // Subscribe in background (don't block loadConversation)
         subscribeToEvents(conversationId, cursor, (event) => {
-          processDurableEvent(event)
-          // Use live cursor value, not captured
-          const currentCursor = cursors.value.get(conversationId) ?? -1
-          if (event.sequence > currentCursor) {
-            cursors.value.set(conversationId, event.sequence)
-          }
-          // Reload messages when run completes
-          if (
-            event.type === 'run.succeeded' ||
-            event.type === 'run.failed' ||
-            event.type === 'run_cancelled'
-          ) {
-            void hydrateRunCard(conversationId, event.run_id ?? '')
-            api
-              .get(`/conversations/${conversationId}/messages`)
-              .then((res) => {
-                if (currentConversation.value?.id === conversationId) {
-                  messages.value = res.data as unknown as ChatMessage[]
-                }
-              })
-              .catch((e) => console.error('Failed to reload messages', e))
-          }
+          handleConversationEvent(conversationId, event)
         }).catch((e) => console.warn('Event subscription failed', e))
       }
     } catch (err: unknown) {
@@ -468,6 +448,56 @@ export const useChatStore = defineStore('chat', () => {
       error.value =
         axiosErr.response?.data?.detail ?? 'Failed to load conversation'
     }
+  }
+
+  function handleConversationEvent(
+    conversationId: string,
+    event: DurableEvent,
+    fallbackRunId = '',
+  ): void {
+    processDurableEvent(event)
+    const currentCursor = cursors.value.get(conversationId) ?? -1
+    if (event.sequence > currentCursor) {
+      cursors.value.set(conversationId, event.sequence)
+    }
+    if (
+      event.type === 'run.succeeded' ||
+      event.type === 'run.failed' ||
+      event.type === 'run_cancelled'
+    ) {
+      void hydrateRunCard(conversationId, event.run_id ?? fallbackRunId)
+      void api
+        .get(`/conversations/${conversationId}/messages`)
+        .then((res) => {
+          if (currentConversation.value?.id === conversationId) {
+            messages.value = res.data as unknown as ChatMessage[]
+          }
+        })
+        .catch((e) => console.error('Failed to reload messages', e))
+    }
+  }
+
+  function resumeConversationStream(conversationId: string, runId?: string | null): void {
+    const card = runCards.value.get(conversationId)
+    if (card && (!runId || card.run_id === runId)) {
+      card.status = 'queued'
+      card.ended_at = null
+      runCards.value.set(conversationId, card)
+    }
+    if (inboxStreams.has(conversationId)) return
+    inboxStreams.add(conversationId)
+    isStreaming.value = true
+    const cursor = cursors.value.get(conversationId) ?? -1
+    void subscribeToEvents(conversationId, cursor, (event) => {
+      handleConversationEvent(conversationId, event, runId ?? '')
+    })
+      .catch((e) => console.warn('Event subscription failed', e))
+      .finally(() => {
+        inboxStreams.delete(conversationId)
+        if (currentConversation.value?.id === conversationId) {
+          isStreaming.value = false
+        }
+      })
   }
 
   // 19D fix 2 (Important 1): freshness AUTHORITY is the authenticated READ,
@@ -1804,9 +1834,30 @@ export const useChatStore = defineStore('chat', () => {
         // must still land the binding the authenticated read states, so the
         // decision stays submittable instead of stranded.
         foldSnapshotV2Surfaces(conversationId, snapshot)
+        for (const run of snapshot.runs ?? []) {
+          const existing = runCards.value.get(conversationId)
+          if (existing && existing.run_id === run.id) {
+            runCards.value.set(conversationId, {
+              ...existing,
+              status: cardStatus(run.status),
+              started_at: run.started_at,
+              ended_at: run.ended_at,
+            })
+          } else {
+            runCards.value.set(conversationId, runSummaryCard(run))
+          }
+        }
         lastSeenSequence = Math.max(lastSeenSequence, snapshot.sequence)
         cursors.value.set(conversationId, lastSeenSequence)
-        const activeRunStatuses = ['created', 'queued', 'running', 'waiting_connector']
+        const activeRunStatuses = [
+          'created',
+          'queued',
+          'running',
+          'waiting_connector',
+          'waiting_plan',
+          'waiting_input',
+          'waiting_config',
+        ]
         const hasActiveRun = snapshot.runs?.some((run) =>
           activeRunStatuses.includes(run.status),
         ) ?? false
@@ -1830,6 +1881,7 @@ export const useChatStore = defineStore('chat', () => {
     options: {
       enableTools?: boolean
       connectorSelections?: TurnSubmitRequest['connector_selections']
+      artifactIds?: string[]
     } = {},
   ) {
     error.value = null
@@ -1868,6 +1920,9 @@ export const useChatStore = defineStore('chat', () => {
           : {}),
         ...(options.connectorSelections
           ? { connector_selections: { ...options.connectorSelections } }
+          : {}),
+        ...(options.artifactIds?.length
+          ? { artifact_ids: [...options.artifactIds] }
           : {}),
       }
 
@@ -1949,12 +2004,16 @@ export const useChatStore = defineStore('chat', () => {
     options: {
       enableTools?: boolean
       connectorSelections?: TurnSubmitRequest['connector_selections']
+      artifactIds?: string[]
+      attachments?: MessageAttachment[]
     } = {},
     retryId?: string,
   ): Promise<void> {
     error.value = null
     const requestId = retryId ?? generateRequestId()
-    const payload: TurnSubmitRequest = pendingRequests.value.get(requestId)?.payload ?? {
+    const existingPending = pendingRequests.value.get(requestId)
+    const attachments = existingPending?.attachments ?? options.attachments
+    const payload: TurnSubmitRequest = existingPending?.payload ?? {
       content,
       client_request_id: requestId,
       provider_profile_id: selectedProfileId.value,
@@ -1963,14 +2022,25 @@ export const useChatStore = defineStore('chat', () => {
       ...(options.connectorSelections
         ? { connector_selections: { ...options.connectorSelections } }
         : {}),
+      ...(options.artifactIds?.length
+        ? { artifact_ids: [...options.artifactIds] }
+        : {}),
     }
     pendingRequests.value.set(requestId, {
       conversation_id: conversationId,
       payload,
+      ...(attachments?.length ? { attachments } : {}),
     })
     inboxPending.add(requestId)
     if (currentConversation.value?.id === conversationId) {
-      messages.value.push({ id: `temp-${requestId}`, role: 'user', content, conversation_id: conversationId, created_at: new Date().toISOString() })
+      messages.value.push({
+        id: `temp-${requestId}`,
+        role: 'user',
+        content,
+        conversation_id: conversationId,
+        created_at: new Date().toISOString(),
+        ...(attachments?.length ? { attachments } : {}),
+      })
     }
     try {
       const response = await runsApi.submitMessage(conversationId, payload)
@@ -1990,6 +2060,7 @@ export const useChatStore = defineStore('chat', () => {
           conversation_id: conversationId,
           run_id: admission.run_id ?? null,
           created_at: new Date().toISOString(),
+          ...(attachments?.length ? { attachments } : {}),
         })
       }
       pendingRequests.value.delete(requestId)
@@ -1998,14 +2069,7 @@ export const useChatStore = defineStore('chat', () => {
         inboxStreams.add(conversationId)
         isStreaming.value = true
         void subscribeToEvents(conversationId, cursors.value.get(conversationId) ?? -1, (event) => {
-          processDurableEvent(event)
-          if (event.sequence > (cursors.value.get(conversationId) ?? -1)) cursors.value.set(conversationId, event.sequence)
-          if (['run.succeeded', 'run.failed', 'run_cancelled'].includes(event.type)) {
-            void hydrateRunCard(conversationId, event.run_id ?? '')
-            void api.get(`/conversations/${conversationId}/messages`).then((res) => {
-              if (currentConversation.value?.id === conversationId) messages.value = res.data as unknown as ChatMessage[]
-            }).catch((e) => console.error('Failed to reload messages', e))
-          }
+          handleConversationEvent(conversationId, event)
         }).catch((e) => console.warn('Event subscription failed', e)).finally(() => {
           inboxStreams.delete(conversationId)
           if (currentConversation.value?.id === conversationId) isStreaming.value = false
@@ -2045,17 +2109,7 @@ export const useChatStore = defineStore('chat', () => {
       const cursor = cursors.value.get(convId) ?? -1
       try {
         await subscribeToEvents(convId, cursor, (event) => {
-          processDurableEvent(event)
-          const currentCursor = cursors.value.get(convId) ?? -1
-          if (event.sequence > currentCursor) cursors.value.set(convId, event.sequence)
-          if (['run.succeeded', 'run.failed', 'run_cancelled'].includes(event.type)) {
-            void hydrateRunCard(convId, event.run_id ?? runId)
-            api.get(`/conversations/${convId}/messages`).then((res) => {
-              if (currentConversation.value?.id === convId) {
-                messages.value = res.data as unknown as ChatMessage[]
-              }
-            }).catch((e) => console.error('Failed to reload messages', e))
-          }
+          handleConversationEvent(convId, event, runId)
         })
       } catch (err) {
         console.error('Event stream error', err)
@@ -2296,6 +2350,7 @@ export const useChatStore = defineStore('chat', () => {
     loadCapabilities,
     selectProfile,
     loadConversation,
+    resumeConversationStream,
     retrySubmission,
     submitToolSearch,
     retryToolSubmission,

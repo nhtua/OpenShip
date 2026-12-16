@@ -301,6 +301,14 @@ def project_task_decision_binding_v2(db: Session, *, task_id: UUID) -> TaskDecis
     allowance_revision = payload.get("allowance_revision")
     if type(epoch) is not int or type(allowance_revision) is not int:
         return None
+    raw_prompt = payload.get("prompt")
+    raw_diagnosis = payload.get("diagnosis")
+    prompt = raw_prompt.strip() if isinstance(raw_prompt, str) and raw_prompt.strip() else None
+    diagnosis = (
+        raw_diagnosis.strip()
+        if isinstance(raw_diagnosis, str) and raw_diagnosis.strip()
+        else None
+    )
     try:
         return TaskDecisionBindingV2(
             request=TaskDecisionRequestV2(
@@ -313,6 +321,8 @@ def project_task_decision_binding_v2(db: Session, *, task_id: UUID) -> TaskDecis
                 plan_revision=row.plan_revision,
                 expected_digest=row.expected_digest,
                 expires_at=row.expires_at,
+                prompt=prompt,
+                diagnosis=diagnosis,
             ),
             session_id=_as_uuid(payload.get("session_id")),
             epoch=epoch,

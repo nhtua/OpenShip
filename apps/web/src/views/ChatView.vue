@@ -9,8 +9,9 @@ import { useTaskProgressStore } from '@/stores/taskProgress'
 import { useConnectorsStore } from '@/stores/connectors'
 import { useProjectsStore } from '@/stores/projects'
 import { runsApi } from '@/services/api'
+import { generateRequestId } from '@/lib/requestId'
 import { compareTimestamps, timestampInstant } from '@/lib/timestamp'
-import type { AgentMode, ConnectorSelections, DurableEvent } from '@/types'
+import type { AgentMode, ComposerAttachment, ConnectorSelections, DurableEvent, MessageAttachment } from '@/types'
 import AppLayout from '@/layouts/AppLayout.vue'
 import ChatStream from '@/components/chat/ChatStream.vue'
 import ChatInput from '@/components/chat/ChatInput.vue'
@@ -40,7 +41,6 @@ const taskProgress = useTaskProgressStore()
 const isLoadingConversations = ref(false)
 const isCreatingConversation = ref(false)
 const isLoadingConversation = ref(false)
-const isToolSubmitting = ref(false)
 const conversationFilesOpen = ref(false)
 const archivedConversationsOpen = ref(false)
 const archivedConversationsLoading = ref(false)
@@ -48,6 +48,8 @@ const restoringConversationId = ref<string | null>(null)
 const archiveDialogError = ref<string | null>(null)
 const connectorActionBusy = ref(false)
 const composerDraft = ref<string | null>(null)
+const attachmentsByConversation = ref<Map<string, ComposerAttachment[]>>(new Map())
+const pendingFilesByKey = new Map<string, File>()
 const homePromptText = ref('')
 const chatInputRef = ref<InstanceType<typeof ChatInput> | null>(null)
 // Driven from the resulting store error, never inferred from an empty list.
@@ -86,9 +88,6 @@ const navigationBusy = computed(
     isCreatingConversation.value ||
     isLoadingConversation.value ||
     (route.name === 'conversation' && !chat.conversationMetadataReady),
-)
-const conversationBusy = computed(
-  () => navigationBusy.value || chat.isStreaming || chat.currentConversationReadOnly,
 )
 
 const title = computed(
@@ -502,9 +501,95 @@ async function handleSelectConversation(id: string) {
   }
 }
 
+const activeAttachments = computed(() => {
+  const conversationId = chat.currentConversation?.id
+  return conversationId ? attachmentsByConversation.value.get(conversationId) ?? [] : []
+})
+
+function updateAttachment(
+  conversationId: string,
+  key: string,
+  patch: Partial<ComposerAttachment>,
+) {
+  const list = attachmentsByConversation.value.get(conversationId)
+  if (!list) return
+  attachmentsByConversation.value.set(
+    conversationId,
+    list.map((item) => (item.key === key ? { ...item, ...patch } : item)),
+  )
+}
+
+async function uploadSingleAttachment(conversationId: string, key: string, file: File) {
+  try {
+    const created = await artifacts.uploadFile(conversationId, file, key)
+    updateAttachment(conversationId, key, {
+      state: 'ready',
+      artifactId: created.id,
+      error: undefined,
+    })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to upload file.'
+    updateAttachment(conversationId, key, {
+      state: 'failed',
+      error: message,
+    })
+  }
+}
+
+async function handleUploadFiles(files: File[]) {
+  if (navigationBusy.value || chat.currentConversationReadOnly || !files.length) return
+  const conversationId = chat.currentConversation?.id
+    ?? await createAndOpenConversation('New Conversation')
+  if (!conversationId) return
+
+  const existing = attachmentsByConversation.value.get(conversationId) ?? []
+  const entries: Array<{ key: string; file: File; chip: ComposerAttachment }> = files.map((file) => {
+    const key = generateRequestId()
+    pendingFilesByKey.set(key, file)
+    return {
+      key,
+      file,
+      chip: {
+        key,
+        name: file.name,
+        size: file.size,
+        state: 'uploading',
+      },
+    }
+  })
+  attachmentsByConversation.value.set(
+    conversationId,
+    [...existing, ...entries.map((entry) => entry.chip)],
+  )
+  for (const entry of entries) {
+    void uploadSingleAttachment(conversationId, entry.key, entry.file)
+  }
+}
+
+function handleRemoveAttachment(key: string) {
+  const conversationId = chat.currentConversation?.id
+  pendingFilesByKey.delete(key)
+  if (!conversationId) return
+  const list = attachmentsByConversation.value.get(conversationId)
+  if (!list) return
+  attachmentsByConversation.value.set(
+    conversationId,
+    list.filter((item) => item.key !== key),
+  )
+}
+
+function handleRetryAttachment(key: string) {
+  const conversationId = chat.currentConversation?.id
+  const file = pendingFilesByKey.get(key)
+  if (!conversationId || !file) return
+  updateAttachment(conversationId, key, { state: 'uploading', error: undefined })
+  void uploadSingleAttachment(conversationId, key, file)
+}
+
 async function handleSend(content: string, options?: {
   enableTools: boolean
   connectorSelections?: ConnectorSelections
+  artifactIds?: string[]
 }) {
   // Every composer send travels through one durable admission path. The server
   // decides whether the text answers an open clarification or queues a new
@@ -516,7 +601,35 @@ async function handleSend(content: string, options?: {
   const conversationId = chat.currentConversation?.id
     ?? await createAndOpenConversation('New Conversation')
   if (conversationId) {
-    await chat.submitMessage(content, conversationId, options)
+    const sentIds = new Set(options?.artifactIds ?? [])
+    const chipList = attachmentsByConversation.value.get(conversationId) ?? []
+    const messageAttachments: MessageAttachment[] = sentIds.size > 0
+      ? chipList
+          .filter((item) => item.artifactId && sentIds.has(item.artifactId))
+          .map((item) => ({
+            id: item.artifactId as string,
+            name: item.name,
+            size_bytes: item.size,
+            status: 'ready',
+          }))
+      : []
+    await chat.submitMessage(content, conversationId, {
+      ...options,
+      ...(messageAttachments.length ? { attachments: messageAttachments } : {}),
+    })
+    if (!chat.error) {
+      if (sentIds.size > 0) {
+        const list = attachmentsByConversation.value.get(conversationId) ?? []
+        const remaining = list.filter((item) => !item.artifactId || !sentIds.has(item.artifactId))
+        for (const item of list) {
+          if (item.artifactId && sentIds.has(item.artifactId)) {
+            pendingFilesByKey.delete(item.key)
+          }
+        }
+        attachmentsByConversation.value.set(conversationId, remaining)
+        void artifacts.loadConversation(conversationId)
+      }
+    }
   }
 }
 
@@ -557,7 +670,10 @@ const taskCard = computed(() => {
 // current run; the server binds it to that request. Explicit buttons keep
 // their own request-bound path.
 const clarificationReplyContext = computed(
-  () => Boolean(taskCard.value) && taskCard.value?.pendingDecision?.kind === 'clarification',
+  () =>
+    (Boolean(taskCard.value) && taskCard.value?.pendingDecision?.kind === 'clarification') ||
+    (Boolean(laneV6Card.value?.progress?.pending_decision_id) &&
+      laneV6Card.value?.decisionBinding?.request?.kind === 'clarification'),
 )
 const conversationTaskCards = computed(() => {
   const runIds = new Set([
@@ -633,6 +749,11 @@ async function handleTimelineDecisionRespondV6(taskId: string, action: string, a
   const command = taskProgress.v6CommandFor(taskId, action, answer)
   if (!command) return
   await taskProgress.submitTaskDecisionV2(taskId, command)
+  const conversationId = chat.currentConversation?.id
+  const updated = taskProgress.cardsV2.get(taskId)
+  if (conversationId && updated?.lastResult?.resuming_run_id) {
+    chat.resumeConversationStream?.(conversationId, updated.lastResult.resuming_run_id)
+  }
 }
 
 async function handleResumeConnector(): Promise<void> {
@@ -729,24 +850,19 @@ async function handleRetrySubmission() {
   else await chat.retryToolSubmission(requestId)
 }
 
-async function handleSearch(command: { capability: { id: string; version: string; manifest_digest: string }; arguments: Record<string, unknown>; connector_selections?: ConnectorSelections }) {
-  if (conversationBusy.value || hasActiveRun.value) return
-  isToolSubmitting.value = true
-  try {
-    const conversationId = chat.currentConversation?.id
-      ?? await createAndOpenConversation('New Conversation')
-    if (conversationId) await chat.submitToolSearch(conversationId, command)
-  } finally {
-    isToolSubmitting.value = false
-  }
-}
-
 function handleDownloadArtifact(artifactId: string, name: string) {
   void artifacts.download(artifactId, name)
 }
 
 function handleSelectFile(conversationId: string, artifactId: string) {
   void artifacts.selectFile(conversationId, artifactId)
+}
+
+function handleOpenAttachment(artifactId: string) {
+  const conversationId = chat.currentConversation?.id
+  if (!conversationId) return
+  conversationFilesOpen.value = true
+  void artifacts.selectFile(conversationId, artifactId, { toggle: false })
 }
 
 function handleReadMoreFile(conversationId: string, artifactId: string) {
@@ -935,6 +1051,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   unsubscribeChatActions()
+  pendingFilesByKey.clear()
   disposed = true
   routeReady.value = false
   routeLoadGeneration += 1
@@ -945,7 +1062,7 @@ onBeforeUnmount(() => {
 <template>
   <AppLayout
     :title="title"
-    :is-streaming="chat.isStreaming && !isToolSubmitting"
+    :is-streaming="chat.isStreaming"
     :username="auth.user?.username ?? null"
     :conversations="projectConversations"
     :current-conversation-id="chat.currentConversation?.id ?? null"
@@ -1084,6 +1201,7 @@ onBeforeUnmount(() => {
         :is-home="route.name === 'chat' && !chat.currentConversation"
         :home-prompt="homePromptText"
         @download="handleDownloadArtifact"
+        @select-attachment="handleOpenAttachment"
         @cancel="handleCancelOperation"
         @resumed="run => { if (chat.currentConversation?.id === run.conversation_id) void chat.loadConversation(run.conversation_id) }"
         @respond="handleTimelineDecisionRespond"
@@ -1111,8 +1229,11 @@ onBeforeUnmount(() => {
         }"
         :tool-submission-disabled="hasActiveRun"
         :submission-error="chat.error"
+        :attachments="activeAttachments"
         @send="handleSend"
-        @search="handleSearch"
+        @upload="handleUploadFiles"
+        @remove-attachment="handleRemoveAttachment"
+        @retry-attachment="handleRetryAttachment"
         @select="handleSelectProfile"
         @draft-consumed="handleComposerDraftConsumed"
       >

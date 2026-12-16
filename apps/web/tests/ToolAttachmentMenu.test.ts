@@ -2,58 +2,70 @@ import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import ToolAttachmentMenu from '@/components/chat/ToolAttachmentMenu.vue'
-import type { CapabilitySummary } from '@/types'
-
-const capabilities: CapabilitySummary[] = [
-  {
-    id: 'brave_web_search',
-    version: '1.0.0',
-    manifest_digest: 'a'.repeat(64),
-    input_schema: {},
-    output_schema: {},
-    effect: 'read_only_external',
-    enabled: true,
-    available: true,
-    unavailable_reason: null,
-  },
-  {
-    id: 'tavily_web_search',
-    version: '1.0.0',
-    manifest_digest: 'b'.repeat(64),
-    input_schema: {},
-    output_schema: {},
-    effect: 'read_only_external',
-    enabled: true,
-    available: false,
-    unavailable_reason: 'missing_credentials',
-  },
-]
 
 describe('ToolAttachmentMenu', () => {
-  it('offers available tools, explains unavailable tools, and only attaches on selection', async () => {
+  it('shows automatic tools toggle plus Upload Files, Skills, and GitHub Repo with icons', async () => {
     const wrapper = mount(ToolAttachmentMenu, {
-      props: { capabilities, selectedCapabilityId: null, disabled: false },
+      props: { disabled: false },
     })
 
     await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    expect(wrapper.text()).toContain('Brave Search')
-    expect(wrapper.text()).toContain('Tavily Search')
-    expect(wrapper.text()).toContain('Add a tool to this message')
-    expect(wrapper.emitted('attach')).toBeFalsy()
+    expect(wrapper.text()).toContain('Add to this message')
+    expect(wrapper.text()).toContain('Let the model use tools automatically')
+    expect(wrapper.text()).not.toContain('Attach one tool to run it directly')
+    expect(wrapper.text()).not.toContain('Brave Search')
+    expect(wrapper.findAll('[data-testid="tool-choice"]')).toHaveLength(0)
 
-    const tavily = wrapper.findAll('[data-testid="tool-choice"]').find((item) => item.text().includes('Tavily'))!
-    expect(tavily.attributes('disabled')).toBeDefined()
-    expect(tavily.text()).toContain('Add a search provider connection')
+    const items = wrapper.findAll('[role="menuitem"]')
+    expect(items).toHaveLength(3)
 
-    await wrapper.findAll('[data-testid="tool-choice"]')[0].trigger('click')
-    expect(wrapper.emitted('attach')?.[0]).toEqual([
-      { id: 'brave_web_search', version: '1.0.0', manifest_digest: 'a'.repeat(64) },
-    ])
+    const upload = wrapper.get('[data-testid="upload-files-item"]')
+    expect(upload.text()).toContain('Upload Files')
+    expect(upload.find('i.pi-cloud-upload').exists()).toBe(true)
+    expect(upload.attributes('disabled')).toBeUndefined()
+
+    const skills = wrapper.get('[data-testid="skills-item"]')
+    expect(skills.text()).toContain('Skills')
+    expect(skills.text()).toContain('Coming soon')
+    expect(skills.find('i.pi-book').exists()).toBe(true)
+    expect(skills.attributes('disabled')).toBeDefined()
+
+    const github = wrapper.get('[data-testid="github-repo-item"]')
+    expect(github.text()).toContain('GitHub Repo')
+    expect(github.text()).toContain('Coming soon')
+    expect(github.find('i.pi-github').exists()).toBe(true)
+    expect(github.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('emits upload-files and closes the menu when Upload Files is clicked', async () => {
+    const wrapper = mount(ToolAttachmentMenu, {
+      props: { disabled: false },
+    })
+
+    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
+    await wrapper.get('[data-testid="upload-files-item"]').trigger('click')
+
+    expect(wrapper.emitted('upload-files')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="tool-menu"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('hides Upload Files when hideUpload is true', async () => {
+    const wrapper = mount(ToolAttachmentMenu, {
+      props: { disabled: false, hideUpload: true },
+    })
+
+    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
+    expect(wrapper.find('[data-testid="upload-files-item"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="skills-item"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="github-repo-item"]').exists()).toBe(true)
+    wrapper.unmount()
   })
 
   it('closes with Escape and returns focus to the add button', async () => {
     const wrapper = mount(ToolAttachmentMenu, {
-      props: { capabilities, selectedCapabilityId: null, disabled: false },
+      props: { disabled: false },
       attachTo: document.body,
     })
     const trigger = wrapper.get('button[aria-label="Add tool"]')
@@ -64,9 +76,9 @@ describe('ToolAttachmentMenu', () => {
     wrapper.unmount()
   })
 
-  it('closes when the user clicks outside the tool menu', async () => {
+  it('closes when the user clicks outside the menu', async () => {
     const wrapper = mount(ToolAttachmentMenu, {
-      props: { capabilities, selectedCapabilityId: null, disabled: false },
+      props: { disabled: false },
       attachTo: document.body,
     })
     const outside = document.createElement('button')
@@ -86,152 +98,36 @@ describe('ToolAttachmentMenu', () => {
     }
   })
 
-  it('moves between enabled tool choices with arrow keys', async () => {
+  it('moves between enabled items with arrow keys and skips disabled items', async () => {
     const wrapper = mount(ToolAttachmentMenu, {
       attachTo: document.body,
-      props: {
-        capabilities: capabilities.map((item) => ({
-          ...item,
-          available: true,
-          unavailable_reason: null,
-        })),
-        selectedCapabilityId: null,
-        disabled: false,
-      },
+      props: { disabled: false },
     })
     await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    const choices = wrapper.findAll('[data-testid="tool-choice"]')
     const automaticToggle = wrapper.get('[data-testid="automatic-tool-mode"]')
+    const uploadItem = wrapper.get('[data-testid="upload-files-item"]')
     expect(document.activeElement).toBe(automaticToggle.element)
+
     await automaticToggle.trigger('keydown', { key: 'ArrowDown' })
-    expect(document.activeElement).toBe(choices[0].element)
-    await choices[0].trigger('keydown', { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(uploadItem.element)
+
+    await uploadItem.trigger('keydown', { key: 'ArrowDown' })
     expect(document.activeElement).toBe(automaticToggle.element)
+
+    await automaticToggle.trigger('keydown', { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(uploadItem.element)
     wrapper.unmount()
   })
 
-  it('keeps local workspace tools automatic-only while leaving them available to chat', async () => {
-    const workspaceRead: CapabilitySummary = {
-      id: 'workspace_read',
-      version: '1.0.0',
-      manifest_digest: 'c'.repeat(64),
-      input_schema: {},
-      output_schema: {},
-      effect: 'read_only_local',
-      enabled: true,
-      available: true,
-      unavailable_reason: null,
-    }
-    const workspaceWrite: CapabilitySummary = {
-      id: 'workspace_write_file',
-      version: '1.0.0',
-      manifest_digest: 'd'.repeat(64),
-      input_schema: {},
-      output_schema: {},
-      effect: 'mutating_local',
-      enabled: true,
-      available: true,
-      unavailable_reason: null,
-    }
+  it('emits toggle-automatic when the automatic tool option is clicked', async () => {
     const wrapper = mount(ToolAttachmentMenu, {
-      props: {
-        capabilities: [...capabilities, workspaceRead, workspaceWrite],
-        selectedCapabilityId: null,
-        disabled: false,
-      },
+      props: { disabled: false, automaticToolMode: true },
     })
-
     await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    expect(wrapper.findAll('[data-testid="tool-choice"]')).toHaveLength(2)
-    expect(wrapper.get('[data-testid="automatic-tool-mode"]').attributes('disabled')).toBeUndefined()
-    expect(wrapper.text()).not.toContain('workspace_read')
-    expect(wrapper.text()).not.toContain('workspace_write_file')
-    wrapper.unmount()
-  })
-
-  it('offers S3 storage as a direct maintained tool but keeps identity checks out of the model menu', async () => {
-    const awsStorage: CapabilitySummary = {
-      id: 'aws_s3_bucket_storage', version: '1.0.0', manifest_digest: 'd'.repeat(64),
-      input_schema: {}, output_schema: {}, effect: 'read_only_external', enabled: true,
-      available: true, unavailable_reason: null,
-    }
-    const identityCheck: CapabilitySummary = { ...awsStorage, id: 'aws_check_connection' }
-    const wrapper = mount(ToolAttachmentMenu, {
-      props: {
-        capabilities: [...capabilities, awsStorage, identityCheck],
-        selectedCapabilityId: null,
-        disabled: false,
-      },
-    })
-
-    await wrapper.get('[aria-label="Add tool"]').trigger('click')
-    expect(wrapper.text()).toContain('S3 bucket storage')
-    expect(wrapper.text()).not.toContain('aws_check_connection')
-    const storage = wrapper.findAll('[data-testid="tool-choice"]').find((item) => item.text().includes('S3'))!
-    await storage.trigger('click')
-    expect(wrapper.emitted('attach')?.[0]).toEqual([{
-      id: 'aws_s3_bucket_storage', version: '1.0.0', manifest_digest: 'd'.repeat(64),
-    }])
-    wrapper.unmount()
-  })
-
-  it('shows disabled and deployment-restricted tools with a useful reason', async () => {
-    const restricted = {
-      ...capabilities[0],
-      id: 'tavily_web_search',
-      enabled: false,
-      available: false,
-      permitted: false,
-      deployment_restricted: true,
-      unavailable_reason: 'deployment_restricted' as const,
-      policy_enabled: true,
-      required_connector_kinds: ['tavily'] as const,
-      connector_readiness: { tavily: 'ready' as const },
-    }
-    const wrapper = mount(ToolAttachmentMenu, {
-      props: { capabilities: [restricted], selectedCapabilityId: null, disabled: false },
-    })
-
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-
-    const choice = wrapper.get('[data-testid="tool-choice"]')
-    expect((choice.element as HTMLButtonElement).disabled).toBe(true)
-    expect(choice.text()).toContain('Restricted by TOOL_ENABLED_IDS')
-    expect(wrapper.emitted('attach')).toBeFalsy()
-    wrapper.unmount()
-  })
-
-  it('offers direct AWS read helpers without requiring a saved bucket binding', async () => {
-    const metadata: CapabilitySummary = {
-      id: 'aws_s3_bucket_metadata',
-      version: '1.0.0',
-      manifest_digest: 'd'.repeat(64),
-      input_schema: {},
-      output_schema: {},
-      effect: 'read_only_external',
-      enabled: true,
-      available: true,
-      unavailable_reason: null,
-      required_connector_kinds: ['aws'],
-      connector_readiness: { aws: 'ready' },
-    }
-    const wrapper = mount(ToolAttachmentMenu, {
-      props: {
-        capabilities: [...capabilities, metadata],
-        selectedCapabilityId: null,
-        disabled: false,
-      },
-    })
-
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    const choice = wrapper.findAll('[data-testid="tool-choice"]')
-      .find((item) => item.text().includes('S3 bucket metadata'))!
-    expect(choice.attributes('disabled')).toBeUndefined()
-    await choice.trigger('click')
-    expect(wrapper.emitted('attach')?.[0]).toEqual([{
-      id: 'aws_s3_bucket_metadata', version: '1.0.0', manifest_digest: 'd'.repeat(64),
-    }])
-
+    const toggle = wrapper.get('[data-testid="automatic-tool-mode"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await toggle.trigger('click')
+    expect(wrapper.emitted('toggle-automatic')).toHaveLength(1)
     wrapper.unmount()
   })
 })
