@@ -4,14 +4,15 @@ import { nextTick } from 'vue'
 import ToolAttachmentMenu from '@/components/chat/ToolAttachmentMenu.vue'
 
 describe('ToolAttachmentMenu', () => {
-  it('shows automatic tools toggle plus Upload Files, Skills, and GitHub Repo with icons', async () => {
+  it('shows Upload Files, Skills, and GitHub Repo without automatic-tool toggle', async () => {
     const wrapper = mount(ToolAttachmentMenu, {
       props: { disabled: false },
     })
 
     await wrapper.get('button[aria-label="Add tool"]').trigger('click')
     expect(wrapper.text()).toContain('Add to this message')
-    expect(wrapper.text()).toContain('Let the model use tools automatically')
+    expect(wrapper.text()).not.toContain('Let the model use tools automatically')
+    expect(wrapper.find('[data-testid="automatic-tool-mode"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Attach one tool to run it directly')
     expect(wrapper.text()).not.toContain('Brave Search')
     expect(wrapper.findAll('[data-testid="tool-choice"]')).toHaveLength(0)
@@ -98,36 +99,20 @@ describe('ToolAttachmentMenu', () => {
     }
   })
 
-  it('moves between enabled items with arrow keys and skips disabled items', async () => {
+  it('focuses Upload Files when opened and keeps arrow navigation on enabled items', async () => {
     const wrapper = mount(ToolAttachmentMenu, {
       attachTo: document.body,
       props: { disabled: false },
     })
     await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    const automaticToggle = wrapper.get('[data-testid="automatic-tool-mode"]')
     const uploadItem = wrapper.get('[data-testid="upload-files-item"]')
-    expect(document.activeElement).toBe(automaticToggle.element)
-
-    await automaticToggle.trigger('keydown', { key: 'ArrowDown' })
     expect(document.activeElement).toBe(uploadItem.element)
 
     await uploadItem.trigger('keydown', { key: 'ArrowDown' })
-    expect(document.activeElement).toBe(automaticToggle.element)
-
-    await automaticToggle.trigger('keydown', { key: 'ArrowUp' })
     expect(document.activeElement).toBe(uploadItem.element)
-    wrapper.unmount()
-  })
 
-  it('emits toggle-automatic when the automatic tool option is clicked', async () => {
-    const wrapper = mount(ToolAttachmentMenu, {
-      props: { disabled: false, automaticToolMode: true },
-    })
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    const toggle = wrapper.get('[data-testid="automatic-tool-mode"]')
-    expect(toggle.attributes('aria-checked')).toBe('true')
-    await toggle.trigger('click')
-    expect(wrapper.emitted('toggle-automatic')).toHaveLength(1)
+    await uploadItem.trigger('keydown', { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(uploadItem.element)
     wrapper.unmount()
   })
 })

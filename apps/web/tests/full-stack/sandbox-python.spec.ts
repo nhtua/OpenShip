@@ -10,12 +10,11 @@ test('lets a chat turn download a CSV, chart it with sandbox Python, and preview
   await page.getByRole('button', { name: 'Create Account' }).click()
 
   await page.waitForURL(/\/$/)
+  await expect(page.getByTestId('composer')).toHaveCount(0)
+  await page.getByPlaceholder('What are you doing today?').click()
+  await page.waitForURL(/\/conversation\//)
   await expect(page.getByTestId('composer')).toBeVisible()
-
-  await page.getByRole('button', { name: 'Add tool' }).click()
-  const automaticTools = page.getByTestId('automatic-tool-mode')
-  await expect(automaticTools).toBeEnabled()
-  await expect(automaticTools).toHaveAttribute('aria-checked', 'true')
+  await expect(page.getByTestId('automatic-tool-chip')).toHaveCount(0)
 
   await page.getByLabel('Message').fill('Chart the CSV at https://data.example.com/reports/sales.csv as a bar chart.')
   await page.getByRole('button', { name: 'Send', exact: true }).click()

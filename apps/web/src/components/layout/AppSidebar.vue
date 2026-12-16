@@ -379,10 +379,14 @@ watch(() => props.conversations.map((conversation) => conversation.id), (ids) =>
                 </SidebarMenuButton>
                 <button
                   type="button"
+                  :data-active="String(conv.id === props.currentConversationId)"
                   :disabled="props.busy"
                   :title="`Archive conversation ${conv.title}`"
                   :aria-label="`Archive conversation ${conv.title}`"
-                  class="conversation-archive-trigger inline-flex size-6 shrink-0 items-center justify-center rounded-md text-destructive/80 opacity-100 transition-opacity hover:bg-destructive/10 hover:text-destructive focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40 md:opacity-0 md:group-hover/conv:opacity-100 md:group-focus-within/conv:opacity-100"
+                  :class="[
+                    'conversation-archive-trigger size-6 shrink-0 items-center justify-center rounded-md text-destructive/80 transition-opacity hover:bg-destructive/10 hover:text-destructive focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40 md:opacity-0 md:group-hover/conv:opacity-100 md:group-focus-within/conv:opacity-100',
+                    conv.id === props.currentConversationId ? 'inline-flex opacity-100' : 'hidden md:inline-flex',
+                  ]"
                   @click.stop="archiveConversation(conv.id)"
                 >
                   <svg
@@ -579,8 +583,17 @@ watch(() => props.conversations.map((conversation) => conversation.id), (ids) =>
 
 <style scoped>
 @media (pointer: coarse) {
-  .conversation-archive-trigger {
+  .conversation-archive-trigger[data-active='true'] {
+    display: inline-flex;
     opacity: 1;
+  }
+
+  .conversation-archive-trigger[data-active='true']:disabled {
+    opacity: 0.4;
+  }
+
+  .conversation-archive-trigger[data-active='false'] {
+    display: none;
   }
 }
 </style>

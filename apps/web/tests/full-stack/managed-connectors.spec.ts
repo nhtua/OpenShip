@@ -453,11 +453,7 @@ test('AWS connector reads use direct targets and automatic discovery without res
   expect(queued.submittedTools[1].payload.connector_selections).toEqual({ aws: awsConnector.id })
 
   await page.goto('/conversation/c1')
-  const automaticTools = page.getByTestId('automatic-tool-mode')
-  await page.getByRole('button', { name: 'Add tool' }).click()
-  await expect(automaticTools).toBeEnabled()
-  await expect(automaticTools).toHaveAttribute('aria-checked', 'true')
-  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('automatic-tool-chip')).toHaveCount(0)
   await page.getByLabel('Message').fill('Discover S3 buckets and report which ones this role can inspect.')
   await page.getByRole('button', { name: 'Send' }).click()
   await expect.poll(() => queued.submitted.length).toBe(1)

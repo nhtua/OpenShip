@@ -165,31 +165,45 @@ test('connector cards open by keyboard and return focus when the responsive dial
   await expect(card).toBeFocused()
 })
 
-test('direct search submits a selected legacy Project connector under its original visibility', async ({ page }) => {
+test('chat submission uses a selected legacy Project connector under its original visibility', async ({ page }) => {
   await clearApiRoutes(page)
   await mockApi(page)
   await page.route('**/api/projects/project-e2e/connectors', (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify([
-      { id: 'global-brave', kind: 'brave', visibility: 'global', name: 'Shared Brave', status: 'configured', revision: 1, is_default: true },
-      { id: 'project-brave', kind: 'brave', visibility: 'project', name: 'Project Brave', status: 'configured', revision: 1, is_default: false },
-      { id: 'project-tavily', kind: 'tavily', visibility: 'project', name: 'Project Tavily', status: 'configured', revision: 1, is_default: true },
+      { id: 'global-aws', kind: 'aws', visibility: 'global', name: 'Shared AWS', status: 'configured', revision: 1, is_default: true },
+      { id: 'project-aws', kind: 'aws', visibility: 'project', name: 'Project AWS', status: 'configured', revision: 1, is_default: false },
     ]),
   }))
-  const asked = await mockDurableApi(page, {
-    toolsStatus: 202,
-    submittedToolRun: { id: 'run-selected-connector', conversation_id: 'c1', status: 'queued', created_at: '', attempt: 0, kind: 'tool', graph_version: 2 },
-  })
+  const asked = await mockDurableApi(page)
+  await page.route('**/api/projects/project-e2e/capabilities', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify([
+      {
+        id: 'aws_read',
+        version: '1.0.0',
+        manifest_digest: 'a'.repeat(64),
+        input_schema: {},
+        output_schema: {},
+        effect: 'read_only_external',
+        enabled: true,
+        available: true,
+        unavailable_reason: null,
+        permitted: true,
+        required_connector_kinds: ['aws'],
+        connector_readiness: { aws: 'ambiguous' },
+      },
+    ]),
+  }))
   await setAuthToken(page)
   await page.goto('/')
   await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).click()
-  await page.getByRole('button', { name: 'Add tool' }).click()
-  await page.getByTestId('tool-choice').filter({ hasText: 'Brave Search' }).click()
-  await page.getByTestId('connector-selection').selectOption('project-brave')
-  await page.getByLabel('Message').fill('search using the project connector')
-  await page.getByRole('button', { name: 'Search', exact: true }).click()
+  await page.getByRole('combobox', { name: 'AWS connector for automatic tools' }).selectOption('project-aws')
+  await page.getByLabel('Message').fill('list S3 buckets using the project connector')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
 
-  await expect.poll(() => asked.submittedTools.length).toBe(1)
-  expect(asked.submittedTools[0].payload.connector_selections).toEqual({ brave: 'project-brave' })
+  await expect.poll(() => asked.submitted.length).toBe(1)
+  expect(asked.submitted[0].payload.connector_selections).toEqual({ aws: 'project-aws' })
 })

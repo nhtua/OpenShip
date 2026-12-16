@@ -11,6 +11,9 @@ test('registers, runs each configured search tool, and downloads retained bytes'
   await page.getByRole('button', { name: 'Create Account' }).click()
 
   await page.waitForURL(/\/$/)
+  await expect(page.getByTestId('composer')).toHaveCount(0)
+  await page.getByPlaceholder('What are you doing today?').click()
+  await page.waitForURL(/\/conversation\//)
   await expect(page.getByTestId('composer')).toBeVisible()
 
   for (const [toolId, label] of [

@@ -148,6 +148,10 @@ test.describe('responsive layout (7.4)', () => {
       await setAuthToken(page)
       await page.setViewportSize({ width: view.width, height: view.height })
       await page.goto('/')
+      await page.getByPlaceholder('What are you doing today?').waitFor()
+      await noPageOverflow(page)
+
+      await page.goto('/conversation/c1')
       await page.getByLabel('Message').waitFor()
       await noPageOverflow(page)
 
@@ -376,7 +380,7 @@ test.describe('responsive layout (7.4)', () => {
     await mockApi(page)
     await setAuthToken(page)
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.goto('/')
+    await page.goto('/conversation/c1')
 
     const textarea = page.getByLabel('Message')
     await textarea.waitFor()

@@ -306,7 +306,7 @@ test('a completed turn leaves exactly one answer', async ({ page }) => {
   // The journey is only meaningful if the record was actually asked: a URL
   // pattern that misses the stream's query leaves the browser on a 404, and
   // every assertion below would still hold.
-  expect(asked.stream).toHaveLength(1)
+  await expect.poll(() => asked.stream.length).toBe(1)
   // One answer, from the messages endpoint — the stream never invents one.
   await expect(page.getByText('Answered by the fixture.')).toBeVisible()
   expect(await page.getByText('Answered by the fixture.').count()).toBe(1)

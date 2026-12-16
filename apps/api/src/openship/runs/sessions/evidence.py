@@ -45,13 +45,42 @@ _ZERO_SHA256 = "0" * 64
 #: The only token shapes this catalog can name, as they appear inside prose.
 #: A stage's answer is free text, so what it cited is decided by these shapes:
 #: a capability name, a bare UUID or a truncated digest matches nothing here.
+_MESSAGE_UUID_PATTERN = r"message:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 _TOKEN_PATTERNS = (
-    re.compile(r"message:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),
+    re.compile(_MESSAGE_UUID_PATTERN),
     re.compile(
         r"(?:artifact|operation|report):[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
         r":[0-9a-f]{64}"
     ),
 )
+_MESSAGE_CITATION_RE = re.compile(
+    rf"[ \t]*(?:(?:【|\[|\()[ \t]*{_MESSAGE_UUID_PATTERN}"
+    rf"(?:[ \t]*[,;、][ \t]*{_MESSAGE_UUID_PATTERN})*[ \t]*(?:】|\]|\))"
+    rf"|{_MESSAGE_UUID_PATTERN})[ \t]*",
+    re.IGNORECASE,
+)
+
+
+def strip_message_citations(text: str) -> str:
+    """Remove internal ``message:<uuid>`` citation tags from user-facing prose."""
+    if "message:" not in text.lower():
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        start, end = match.span()
+        before = text[start - 1] if start > 0 else ""
+        after = text[end] if end < len(text) else ""
+        if (
+            before
+            and after
+            and not before.isspace()
+            and not after.isspace()
+            and after not in ".,!?;:)]}）】"
+        ):
+            return " "
+        return ""
+
+    return _MESSAGE_CITATION_RE.sub(_replace, text).strip()
 
 
 class EvidenceRef(FrozenModel):
@@ -864,6 +893,7 @@ def render_stage_prompt(
     *,
     purpose: str,
     excerpts: dict[str, tuple[bytes, int]] | None = None,
+    include_messages: bool = True,
 ) -> StagePrompt:
     """One catalog renders one citation surface: the same tokens every stage sees.
 
@@ -881,10 +911,15 @@ def render_stage_prompt(
     could have shown.
     """
 
-    tokens: list[str] = [ref.token for ref in catalog.refs]
+    refs = (
+        catalog.refs
+        if include_messages
+        else tuple(ref for ref in catalog.refs if ref.kind != "message")
+    )
+    tokens: list[str] = [ref.token for ref in refs]
     lines: list[str] = []
     include_names = excerpts is not None or purpose != "interpret the admitted conversation turn"
-    for ref in catalog.refs:
+    for ref in refs:
         read = (excerpts or {}).get(ref.token)
         if include_names and ref.kind in ("artifact", "report") and ref.display_name:
             lines.append(
@@ -907,6 +942,8 @@ def render_stage_prompt(
         lines.append(line)
     instruction = _STAGE_INSTRUCTIONS.get(purpose)
     header = (f"Stage: {purpose}.", instruction) if instruction else (f"Stage: {purpose}.",)
+    if not lines:
+        return StagePrompt(purpose=purpose, citation_tokens=(), prompt="\n".join(header))
     surface = "\n".join(
         (
             *header,

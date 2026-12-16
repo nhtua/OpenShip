@@ -19,6 +19,9 @@ test('the browser drives one durable task across a reload and an explicit recove
   await page.getByRole('button', { name: 'Sign In' }).click()
 
   await page.waitForURL(/\/$/)
+  await expect(page.getByTestId('composer')).toHaveCount(0)
+  await page.getByPlaceholder('What are you doing today?').click()
+  await page.waitForURL(/\/conversation\//)
   await expect(page.getByTestId('composer')).toBeVisible()
 
   // The account's execution mode is its own durable setting: it starts in

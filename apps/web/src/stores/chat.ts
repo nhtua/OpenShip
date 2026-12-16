@@ -1909,7 +1909,7 @@ export const useChatStore = defineStore('chat', () => {
         client_request_id: requestId,
         provider_profile_id: selectedProfileId.value,
         fallback_profile_ids: [...selectedFallbackIds.value],
-        enable_tools: options.enableTools ?? false,
+        enable_tools: options.enableTools ?? true,
         // The mode is captured once, with this turn: a retry replays it rather
         // than re-reading an account preference that may have changed since.
         ...(modeSelection
@@ -2018,7 +2018,7 @@ export const useChatStore = defineStore('chat', () => {
       client_request_id: requestId,
       provider_profile_id: selectedProfileId.value,
       fallback_profile_ids: [...selectedFallbackIds.value],
-      enable_tools: options.enableTools ?? false,
+      enable_tools: options.enableTools ?? true,
       ...(options.connectorSelections
         ? { connector_selections: { ...options.connectorSelections } }
         : {}),

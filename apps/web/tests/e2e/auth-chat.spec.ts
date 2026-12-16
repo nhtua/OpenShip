@@ -23,7 +23,8 @@ test('register with confirmation enters the workspace', async ({ page }) => {
 
   await page.waitForURL((url) => url.pathname === '/')
   await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).waitFor()
-  expect(await page.getByText('testuser').count()).toBeGreaterThan(0)
+  expect(await page.evaluate(() => localStorage.getItem('access_token'))).toBe(E2E_TOKEN)
+  await expect(page.getByTestId('home-prompt-input')).toBeVisible()
 })
 
 test('registration with mismatched confirmation stays on the form', async ({
@@ -136,7 +137,8 @@ test('create a conversation, select another, send with Enter, and render the moc
 }) => {
   await setAuthToken(page)
   await page.goto('/')
-  await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).waitFor()
+  await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).click()
+  await page.getByText('Staging deployed successfully.').waitFor()
 
   // Create a conversation through the sidebar button (immediate creation).
   await page.getByRole('button', { name: 'New Conversation', exact: true }).click()
@@ -165,7 +167,7 @@ test('create a conversation, select another, send with Enter, and render the moc
   await expect(page.getByRole('button', { name: 'Send' })).toBeVisible()
 })
 
-test('composer is disabled while streaming and re-enabled after completion', async ({
+test('shows streaming status while responding and returns to idle after completion', async ({
   page,
 }) => {
   await clearApiRoutes(page)
@@ -179,7 +181,7 @@ test('composer is disabled while streaming and re-enabled after completion', asy
   await composer.fill('Stream check')
   await composer.press('Enter')
 
-  await expect(page.getByRole('button', { name: /Streaming/ })).toBeDisabled()
+  await expect(composer).toBeEnabled()
   // "Responding" text only appears in the header (the stream's status says "Agent").
   await expect(page.getByText('Responding')).toBeVisible()
   await page.getByText('Hello world').waitFor()
@@ -187,8 +189,7 @@ test('composer is disabled while streaming and re-enabled after completion', asy
   // Wait for the status badge to return to "Idle" (proves the SSE cycle completed).
   await expect(page.getByText('Idle')).toBeVisible()
 
-  // Button label returns to "Send" after completion (content cleared so enabled
-  // check is unreliable; label is a better signal).
+  // Button label remains "Send" after completion.
   await expect(page.getByRole('button', { name: 'Send' })).toBeVisible()
 })
 
@@ -200,7 +201,8 @@ test('Shift+Enter inserts a newline without sending', async ({ page }) => {
   })
   await setAuthToken(page)
   await page.goto('/')
-  await page.locator('[data-testid="stream"]').waitFor()
+  await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).click()
+  await page.getByText('Staging deployed successfully.').waitFor()
 
   const composer = page.getByLabel('Message')
   await composer.pressSequentially('line1', { delay: 10 })
@@ -218,7 +220,8 @@ test('mocked chat failure shows an actionable alert with Dismiss', async ({
   await mockApi(page, { turnsStatus: 500 })
   await setAuthToken(page)
   await page.goto('/')
-  await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).waitFor()
+  await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).click()
+  await page.getByText('Staging deployed successfully.').waitFor()
 
   const composer = page.getByLabel('Message')
   await composer.fill('Trigger failure')
@@ -226,7 +229,7 @@ test('mocked chat failure shows an actionable alert with Dismiss', async ({
 
   const alert = page.getByRole('alert')
   await expect(alert).toBeVisible()
-  await expect(alert).toContainText('Turn could not be submitted')
+  await expect(alert).toContainText('Message could not be submitted')
 
   await page.getByRole('button', { name: 'Dismiss' }).click()
   await expect(alert).toBeHidden()
@@ -237,7 +240,8 @@ test('no fake workspaces, sessions, export, or stop controls', async ({
 }) => {
   await setAuthToken(page)
   await page.goto('/')
-  await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).waitFor()
+  await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).click()
+  await page.getByText('Staging deployed successfully.').waitFor()
 
   const text = await page.locator('body').innerText()
   for (const forbidden of [
@@ -272,6 +276,17 @@ test('reconnect after page reload shows eventual run completion', async ({ page 
     body: JSON.stringify(body),
   })
 
+  await page.route('**/api/runs/c1/messages', (route) => {
+    submitted = true
+    const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>
+    return json(route, 202, {
+      message_id: `msg-user-${body.client_request_id ?? '1'}`,
+      disposition: 'queued',
+      status: 'promoted',
+      run_id: E2E_RUN_QUEUED.id,
+      request_id: null,
+    })
+  })
   await page.route('**/api/runs/c1/turns', (route) => {
     submitted = true
     return json(route, 202, E2E_RUN_QUEUED)

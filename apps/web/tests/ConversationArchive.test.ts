@@ -83,6 +83,28 @@ describe('conversation archive controls', () => {
     expect(wrapper.emitted('selectConversation')).toBeUndefined()
   })
 
+  it('shows the mobile archive button only on the selected conversation', async () => {
+    const { wrapper } = await mountWithRouter(AppLayout, '/', {
+      conversations: [
+        { ...archivedConversation, id: 'c1', title: 'Selected chat', archived_at: null },
+        { ...archivedConversation, id: 'c2', title: 'Other chat', archived_at: null },
+      ],
+      currentConversationId: 'c1',
+    })
+
+    const selectedTrigger = wrapper.get('button[aria-label="Archive conversation Selected chat"]')
+    const unselectedTrigger = wrapper.get('button[aria-label="Archive conversation Other chat"]')
+
+    expect(selectedTrigger.attributes('data-active')).toBe('true')
+    expect(selectedTrigger.classes()).toContain('inline-flex')
+    expect(selectedTrigger.classes()).toContain('opacity-100')
+    expect(selectedTrigger.classes()).not.toContain('hidden')
+
+    expect(unselectedTrigger.attributes('data-active')).toBe('false')
+    expect(unselectedTrigger.classes()).toContain('hidden')
+    expect(unselectedTrigger.classes()).toContain('md:inline-flex')
+  })
+
   it('asks for parent project restoration before conversation restoration', async () => {
     const wrapper = mount(ArchivedConversationsDialog, {
       props: {

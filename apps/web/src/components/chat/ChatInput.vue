@@ -32,7 +32,6 @@ interface Props {
   selectionDisabled: boolean
   capabilities: Array<CapabilitySummary | ProjectCapabilitySummary>
   capabilityError?: string | null
-  toolSubmissionDisabled?: boolean
   submissionError?: string | null
   connectors?: ConnectorUsage[]
   defaultConnectorIds?: Partial<Record<ManagedConnectorKind, string>>
@@ -56,7 +55,6 @@ const props = withDefaults(defineProps<Props>(), {
   selectionDisabled: false,
   capabilities: () => [],
   capabilityError: null,
-  toolSubmissionDisabled: false,
   submissionError: null,
   defaultConnectorIds: () => ({}),
   draftContent: null,
@@ -82,13 +80,9 @@ const desktopViewportQuery =
     ? window.matchMedia('(min-width: 40rem)')
     : null
 const showKeyboardHint = ref(desktopViewportQuery?.matches ?? false)
-const automaticToolMode = ref(false)
-const automaticToolModeTouched = ref(false)
 const textareaRef = ref<InstanceType<typeof Textarea> | null>(null)
-const activeRunToolDisabledReason = 'Wait for the current run to finish before using tools.'
 let pendingDraft: {
   content: string
-  automaticToolMode: boolean
   awsConnectorId: string | null
 } | null = null
 const selectedAwsConnectorId = ref<string | null>(null)
@@ -113,72 +107,6 @@ const inputPlaceholder = computed(() => {
     : `${base}...`
 })
 
-const effectiveProfile = computed(() =>
-  props.profiles.find((profile) => profile.profile_id === props.selectedProfileId) ??
-  props.profiles.find((profile) => profile.profile_id === props.defaultProfileId) ??
-  null,
-)
-const automaticToolDisabledReason = computed(() => {
-  if (props.modeSubmissionDisabled) return 'Confirm the agent execution mode before a task send.'
-  if (props.capabilityError) return 'The search tool catalog is unavailable.'
-  if (props.catalogError) return 'The model profile catalog is unavailable.'
-  if (!props.capabilities.some((capability) =>
-    capability.permitted !== false && capability.enabled !== false && capability.available !== false,
-  )) {
-    const deploymentRestricted = props.capabilities.some((capability) =>
-      capability.unavailable_reason === 'deployment_restricted' || capability.deployment_restricted === true,
-    )
-    const disabledByOperator = props.capabilities.some((capability) =>
-      capability.unavailable_reason === 'disabled_by_operator',
-    )
-    if (props.capabilities.some((capability) => capability.unavailable_reason === 'policy_unavailable')) {
-      return 'Tool availability could not be confirmed. Ask the installation operator to check Global Settings.'
-    }
-    if (deploymentRestricted && disabledByOperator) {
-      return 'Enable at least one tool in Global Settings and include it in TOOL_ENABLED_IDS.'
-    }
-    if (deploymentRestricted) {
-      return 'Tools are restricted by TOOL_ENABLED_IDS. Ask the installation operator to update the deployment ceiling.'
-    }
-    if (disabledByOperator) return 'Enable at least one tool in Global Settings.'
-    return props.capabilities.length
-      ? 'Configure an eligible Connector for this project to enable tools.'
-      : 'No tools are configured.'
-  }
-  const hasReadyCapability = props.capabilities.some((capability) =>
-    capability.permitted !== false && capability.enabled !== false && capability.available !== false &&
-    (capability.required_connector_kinds ?? []).every((kind) =>
-      capability.connector_readiness?.[kind] === 'ready' ||
-      (kind === 'aws' && awsSelectionRequired.value),
-    ),
-  )
-  if (!hasReadyCapability) {
-    if (props.capabilities.some((capability) =>
-      (capability.required_connector_kinds ?? []).some((kind) =>
-        (kind === 'brave' || kind === 'tavily') && capability.connector_readiness?.[kind] === 'ambiguous',
-      ),
-    )) {
-      return 'Select a project Connector when more than one is eligible.'
-    }
-    return 'Choose a ready Connector for this project.'
-  }
-  if (
-    !effectiveProfile.value?.available ||
-    (effectiveProfile.value.adapter !== 'openai' && effectiveProfile.value.adapter !== 'openai_compatible') ||
-    effectiveProfile.value.capabilities.tool_calls !== true ||
-    effectiveProfile.value.capabilities.parallel_tool_calls === true
-  ) return 'Choose a model with sequential tool-call support.'
-  if (props.fallbackIds.length) return 'Turn off model fallbacks to use tools automatically.'
-  if (props.toolSubmissionDisabled) return activeRunToolDisabledReason
-  return null
-})
-const automaticToolWarning = computed(() =>
-  automaticToolDisabledReason.value === activeRunToolDisabledReason
-    ? null
-    : automaticToolDisabledReason.value,
-)
-const automaticToolDisabled = computed(() => Boolean(automaticToolDisabledReason.value))
-
 const hasUploadingAttachment = computed(() =>
   props.attachments.some((item) => item.state === 'uploading'),
 )
@@ -187,23 +115,6 @@ const readyArtifactIds = computed(() =>
     .filter((item) => item.state === 'ready' && item.artifactId)
     .map((item) => item.artifactId as string),
 )
-const hasReadyAttachments = computed(() => readyArtifactIds.value.length > 0)
-const effectiveToolsOn = computed(() =>
-  !props.replyContext && (automaticToolMode.value || hasReadyAttachments.value),
-)
-
-// Start with automatic tools enabled when this installation has a compatible
-// model and an available capability. Keep the choice stable after user changes.
-watch(automaticToolDisabled, (disabled) => {
-  if (!disabled && !automaticToolModeTouched.value) automaticToolMode.value = true
-}, { immediate: true })
-
-// Turning on tools is required by the server whenever files are attached.
-watch(hasReadyAttachments, (hasReady) => {
-  if (hasReady && !props.replyContext && !automaticToolDisabled.value) {
-    automaticToolMode.value = true
-  }
-}, { immediate: true })
 
 watch(awsConnectorChoices, (choices) => {
   if (!choices.some((connector) => connector.id === selectedAwsConnectorId.value)) {
@@ -218,8 +129,7 @@ const submitDisabled = computed(() =>
   props.disabled ||
   hasUploadingAttachment.value ||
   !content.value.trim() ||
-  (effectiveToolsOn.value && awsSelectionRequired.value && !awsSelectionValid.value) ||
-  (effectiveToolsOn.value && automaticToolDisabled.value),
+  (!props.replyContext && awsSelectionRequired.value && !awsSelectionValid.value),
 )
 
 function forwardSelect(profileId: string | null, fallbackIds: string[]) {
@@ -271,17 +181,6 @@ async function onFilesSelected(event: Event) {
   if (accepted.length) emit('upload', accepted)
 }
 
-function toggleAutomaticToolMode() {
-  if (automaticToolDisabled.value) return
-  automaticToolModeTouched.value = true
-  automaticToolMode.value = !automaticToolMode.value
-}
-
-function disableAutomaticToolMode() {
-  automaticToolModeTouched.value = true
-  automaticToolMode.value = false
-}
-
 function grow() {
   const el = textareaRef.value?.$el as HTMLElement | undefined
   if (!el) return
@@ -309,7 +208,6 @@ async function handleSubmit() {
 
   pendingDraft = {
     content: content.value,
-    automaticToolMode: automaticToolMode.value,
     awsConnectorId: selectedAwsConnectorId.value,
   }
   // A parked decision's context turns text into a reply: the run is
@@ -317,7 +215,7 @@ async function handleSubmit() {
   // Text always travels through `send` through `runsApi.submitMessage`;
   // explicit decision buttons stay on `taskProgress.submitTaskDecision`.
   if (props.replyContext) emit('send', text)
-  else if (effectiveToolsOn.value) {
+  else {
     const connectorSelections: ConnectorSelections = {}
     if (awsSelectionRequired.value && selectedAwsConnectorId.value) {
       connectorSelections.aws = selectedAwsConnectorId.value
@@ -327,7 +225,7 @@ async function handleSubmit() {
       ...(Object.keys(connectorSelections).length ? { connectorSelections } : {}),
       ...(readyArtifactIds.value.length ? { artifactIds: readyArtifactIds.value } : {}),
     })
-  } else emit('send', text)
+  }
   uploadRejectionErrors.value = []
   content.value = ''
   await nextTick()
@@ -339,7 +237,6 @@ watch(
   (submissionError) => {
     if (!submissionError || !pendingDraft) return
     content.value = pendingDraft.content
-    automaticToolMode.value = pendingDraft.automaticToolMode
     selectedAwsConnectorId.value = pendingDraft.awsConnectorId
     pendingDraft = null
     void nextTick(grow)
@@ -491,31 +388,13 @@ onBeforeUnmount(() => {
     <div class="mt-2 flex min-w-0 flex-wrap items-center gap-2">
       <ToolAttachmentMenu
         :catalog-error="props.capabilityError"
-        :automatic-tool-mode="automaticToolMode"
-        :automatic-tool-disabled="automaticToolDisabled"
-        :automatic-tool-disabled-reason="automaticToolDisabledReason"
         :hide-upload="props.replyContext"
         :disabled="props.disabled"
-        @toggle-automatic="toggleAutomaticToolMode"
         @upload-files="openFilePicker"
       />
 
-      <button
-        v-if="automaticToolMode"
-        type="button"
-        data-testid="automatic-tool-chip"
-        aria-label="Disable automatic tool use"
-        :title="automaticToolDisabledReason || 'The model may use available tools for this message.'"
-        class="inline-flex h-8 items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-3 text-xs text-foreground hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        @click="disableAutomaticToolMode"
-      >
-        <Icon name="wrench" aria-hidden="true" />
-        <span>ON</span>
-        <span aria-hidden="true">×</span>
-      </button>
-
       <label
-        v-if="automaticToolMode && awsSelectionRequired"
+        v-if="!props.replyContext && awsSelectionRequired"
         class="inline-flex h-8 items-center gap-1 rounded-full border border-border px-2 text-xs text-muted-foreground"
       >
         <span>AWS</span>
@@ -533,11 +412,8 @@ onBeforeUnmount(() => {
         </select>
       </label>
 
-      <span v-if="effectiveToolsOn && automaticToolWarning" class="text-xs text-destructive">
-        {{ automaticToolWarning }}
-      </span>
       <span
-        v-else-if="effectiveToolsOn && awsSelectionRequired && !awsSelectionValid"
+        v-if="!props.replyContext && awsSelectionRequired && !awsSelectionValid"
         class="text-xs text-destructive"
       >
         Choose an AWS Connector for this conversation.

@@ -8,7 +8,7 @@ import {
   setAuthToken,
 } from './fixtures/api'
 
-test('submits a manual search, renders its retained result, and downloads the snapshot', async ({ page }) => {
+test('submits a search turn, renders its retained result, and downloads the snapshot', async ({ page }) => {
   await clearApiRoutes(page)
   await mockApi(page)
   const artifact = {
@@ -70,12 +70,11 @@ test('submits a manual search, renders its retained result, and downloads the sn
   }
   const capture = await mockDurableApi(page, {
     capabilities,
-    toolsStatus: 202,
-    submittedToolRun: {
+    submittedRun: {
       ...E2E_RUN_QUEUED,
       id: 'run-search-1',
-      kind: 'tool',
-      graph_version: 1,
+      kind: 'chat',
+      graph_version: 2,
     },
     operations: [operation],
     streamEvents: [
@@ -88,10 +87,8 @@ test('submits a manual search, renders its retained result, and downloads the sn
   await page.goto('/')
   await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).click()
 
-  await page.getByRole('button', { name: 'Add tool' }).click()
-  await page.getByTestId('tool-choice').filter({ hasText: 'Tavily Search' }).click()
   await page.getByLabel('Message').fill('terraform module registry')
-  await page.getByRole('button', { name: 'Search', exact: true }).click()
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
 
   const operationCard = page.getByTestId('tool-operation-card')
   await expect(operationCard).toContainText('Tavily Search')
@@ -103,17 +100,13 @@ test('submits a manual search, renders its retained result, and downloads the sn
     'href',
     'https://docs.example.test/registry',
   )
-  expect(capture.submittedTools).toHaveLength(1)
-  expect(capture.submittedTools[0].conversation_id).toBe('c1')
-  expect(capture.submittedTools[0].payload).toMatchObject({
-    capability: {
-      id: 'tavily_web_search',
-      version: '1.0.0',
-      manifest_digest: 'b'.repeat(64),
-    },
-    arguments: { query: 'terraform module registry', max_results: 5 },
+  expect(capture.submitted).toHaveLength(1)
+  expect(capture.submitted[0].conversation_id).toBe('c1')
+  expect(capture.submitted[0].payload).toMatchObject({
+    content: 'terraform module registry',
+    enable_tools: true,
   })
-  expect(capture.submittedTools[0].payload).toHaveProperty('client_request_id')
+  expect(capture.submitted[0].payload).toHaveProperty('client_request_id')
 
   const download = page.waitForEvent('download')
   await operationCard.getByRole('button', { name: 'Download search-results.json' }).click()

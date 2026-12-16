@@ -1293,3 +1293,140 @@ def test_a_served_alias_is_reported_as_the_model_that_answered(
 def raise_if_unbalanced() -> None:
     """A publication step that fails after the status was written."""
     raise ValueError("the command failed after recording")
+
+
+def test_v6_first_turn_auto_titles_from_interpretation_and_strips_message_id(
+    client, authorized_client, monkeypatch
+):
+    """A v6 first turn titles in 0 extra LLM calls and never leaks 【message:...】."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from src.openship.config import settings
+    from src.openship.messaging.models import MessageTransportState
+    from src.openship.runs.inbox.admission import submit_message
+    from src.openship.runs.inbox.contracts import MessageAdmissionRequest
+    from src.openship.runs.models import Outbox
+    from src.openship.runs.queue import claim_run
+    from tests.fixtures.planning_v2.model_transport import StrictScriptTransport
+
+    monkeypatch.setattr(settings, "planning_v2_enabled", True)
+    _two_destinations(monkeypatch)
+    conversation_id = uuid.UUID(
+        client.post(
+            "/api/conversations",
+            json={"title": "New Conversation"},
+            headers=authorized_client,
+        ).json()["id"]
+    )
+    with TestSessionLocal() as db:
+        transport_state = db.get(MessageTransportState, 1)
+        if transport_state is None:
+            transport_state = MessageTransportState(
+                id=1, active=True, execution_open=True
+            )
+            db.add(transport_state)
+        else:
+            transport_state.active = True
+            transport_state.execution_open = True
+        conv = db.get(Conversation, conversation_id)
+        submit_message(
+            db,
+            user_id=conv.user_id,
+            conversation_id=conversation_id,
+            request=MessageAdmissionRequest(
+                content="hello",
+                client_request_id=str(uuid.uuid4()),
+                provider_profile_id="primary-fixture",
+            ),
+        )
+        db.commit()
+
+    transport = StrictScriptTransport(
+        [
+            {
+                "expects": {
+                    "contains": [
+                        "Stage: interpret the admitted conversation turn",
+                    ]
+                },
+                "answer": {
+                    "text": json.dumps(
+                        {
+                            "assessment": {
+                                "classification": "informational",
+                                "explanation": "reasoning: single-hop — greeting",
+                                "evidence_refs": [],
+                                "missing_information": [],
+                                "failure": "none",
+                                "title": "Friendly greeting",
+                            }
+                        }
+                    ),
+                },
+            },
+            {
+                "expects": {
+                    "contains": [
+                        "Stage: answer from the admitted evidence.",
+                    ]
+                },
+                "answer": {
+                    "text": f"Hello! 【message:{uuid.uuid4()}】",
+                },
+            },
+        ]
+    )
+    monkeypatch.setitem(
+        _adapter_factories, "openai", lambda _profile: make_adapter("openai", transport)
+    )
+
+    with TestSessionLocal() as db:
+        command = (
+            db.query(Outbox)
+            .filter(
+                Outbox.conversation_id == conversation_id,
+                Outbox.destination == "command",
+                Outbox.type == "run.execute",
+            )
+            .one()
+        )
+        decision = claim_run(
+            db,
+            run_id=command.run_id,
+            generation=command.dispatch_generation,
+            epoch=command.transport_epoch,
+            worker_id="v6-title-worker",
+            lease_seconds=600,
+        )
+    assert decision.kind == "claimed"
+
+    worker = Worker(
+        worker_id="v6-title-worker",
+        session_factory=lambda: TestSessionLocal(),
+        checkpointer=InMemorySaver(),
+    )
+    try:
+        assert worker.process_job(decision.claim) is True
+    finally:
+        worker.engine.dispose()
+
+    assert len(transport.seen) == 2
+    with TestSessionLocal() as db:
+        conv = db.get(Conversation, conversation_id)
+        assert conv.title == "Friendly greeting"
+        assistant_msgs = (
+            db.query(Message)
+            .filter_by(conversation_id=conversation_id, role="assistant")
+            .all()
+        )
+        assert [m.content for m in assistant_msgs] == ["Hello!"]
+        title_events = (
+            db.query(Event)
+            .filter_by(conversation_id=conversation_id, type="title_updated")
+            .all()
+        )
+        assert len(title_events) == 1
+        assert json.loads(title_events[0].payload) == {
+            "conversation_id": str(conversation_id),
+            "title": "Friendly greeting",
+        }

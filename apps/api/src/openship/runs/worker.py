@@ -12,7 +12,6 @@ based optimistic concurrency control.
 import asyncio
 import json
 import logging
-import re
 import threading
 import time
 import uuid
@@ -61,6 +60,13 @@ from .queue import (
     renew,
 )
 from .sessions.reconcile import DispatchReconciliation
+from .titles import (
+    TITLE_PROMPT_SUFFIX,
+    clean_title,
+    extract_title_from_response,
+    fallback_title,
+    remove_title_from_response,
+)
 
 logger = logging.getLogger("worker")
 
@@ -155,7 +161,7 @@ def _chat_system_prompt(
         f"{search_guidance}"
     )
     if is_first:
-        system_content += "\n\nAfter your response, include a short 50-character summary on a new line prefixed with '## Title: '. This will be used as the conversation title. Do not include any other content after the title."
+        system_content += TITLE_PROMPT_SUFFIX
     return system_content
 
 
@@ -749,7 +755,9 @@ class Worker:
                 )
             return decision.expected_digest == task.digest
 
-    def _park_v6_interrupt(self, db, *, claim, run, session) -> None:
+    def _park_v6_interrupt(
+        self, db, *, claim, run, session, conversation=None, new_title: str | None = None
+    ) -> None:
         """Durably park the interrupted episode and release its session writer."""
         from sqlalchemy import func
 
@@ -817,6 +825,21 @@ class Worker:
         job.owner_id = None
         job.lease_until = None
         job.available_at = datetime.now(UTC)
+        if conversation is not None and new_title:
+            from ..events.service import append_event
+
+            conversation.title = new_title
+            append_event(
+                db=db,
+                conversation_id=conversation.id,
+                run_id=run.id,
+                event_type="title_updated",
+                payload={
+                    "conversation_id": str(conversation.id),
+                    "title": new_title,
+                },
+                actor_id=None,
+            )
         db.commit()
 
     def _release_v6_session_writer(self, db, *, claim, run) -> None:
@@ -1351,23 +1374,15 @@ class Worker:
 
     def _generate_title(self, user_content):
         """Generate a conversation title from the first user message (fallback)."""
-        title = user_content.strip()
-        if len(title) > 50:
-            title = title[:50] + "..."
-        return title
+        return fallback_title(user_content)
 
     def _extract_title_from_response(self, response):
         """Extract a standalone, at-most-50-character title line."""
-        match = re.search(r"(?m)^## Title:[ \t]*(.*)$", response)
-        if match:
-            title = match.group(1).strip()
-            return title[:50] or None
-        return None
+        return extract_title_from_response(response)
 
     def _remove_title_from_response(self, response):
         """Remove complete standalone title lines from the visible answer."""
-        cleaned = re.sub(r"(?m)^## Title:[^\r\n]*(?:\r?\n|$)", "", response)
-        return cleaned.strip() if cleaned != response else response
+        return remove_title_from_response(response)
 
     def process_job(self, claim, *, supervision: Supervision | None = None):
         """Process a single claimed job: supervise one model turn, then publish it."""
@@ -1770,6 +1785,7 @@ class Worker:
 
             # Invoke the graph with checkpointing via thread_id
             failure = None
+            v6_user_msg = None
             try:
                 if run.graph_version == 6:
                     from ..providers.contracts import ChatMessage
@@ -1877,6 +1893,8 @@ class Worker:
                         }
                         saved = graph.get_state(graph_config)
                         disposition = self._v6_checkpoint_disposition(saved)
+                        if v6_user_msg is not None and disposition == "new_input":
+                            is_first = self._is_first_message(job, conv, v6_user_msg)
                         logger.info(f"[DEBUG] run={run_id} disposition={disposition} graph_version={run.graph_version} run_status={run.status} session_id={session.id}")
                         if disposition == "interrupt":
                             # A resumed waiting/successor run re-enters with its
@@ -1989,8 +2007,25 @@ class Worker:
                 and run.graph_version == 6
                 and graph_state.get("__interrupt__")
             ):
+                parked_title = (
+                    (
+                        clean_title((graph_state.get("interpretation") or {}).get("title"))
+                        or (
+                            self._generate_title(v6_user_msg.content)
+                            if v6_user_msg is not None
+                            else None
+                        )
+                    )
+                    if is_first
+                    else None
+                )
                 self._park_v6_interrupt(
-                    job, claim=claim, run=run, session=session
+                    job,
+                    claim=claim,
+                    run=run,
+                    session=session,
+                    conversation=conv,
+                    new_title=parked_title,
                 )
                 logger.info(
                     "[%s] Run %s reached a durable v6 wait interrupt; no answer is published",
@@ -2073,16 +2108,31 @@ class Worker:
             # Auto-title the conversation if this is the first message
             new_title = None
             cleaned_response = result.assistant_response
-            if is_first and failure is None and run.graph_version != 6:
-                new_title = self._extract_title_from_response(result.assistant_response)
-                # A blank title still needs to stay out of the visible answer;
-                # when no standalone marker exists, this leaves the response intact.
-                cleaned_response = self._remove_title_from_response(
-                    result.assistant_response
-                )
-                if not new_title:
-                    # Fallback: generate title from user message
-                    new_title = self._generate_title(user_msg.content)
+            if is_first and failure is None:
+                if run.graph_version == 6:
+                    new_title = (
+                        clean_title(graph_state.get("generated_title"))
+                        or clean_title(
+                            (graph_state.get("interpretation") or {}).get("title")
+                        )
+                        or (
+                            self._generate_title(v6_user_msg.content)
+                            if v6_user_msg is not None
+                            else None
+                        )
+                    )
+                else:
+                    new_title = self._extract_title_from_response(
+                        result.assistant_response
+                    )
+                    # A blank title still needs to stay out of the visible answer;
+                    # when no standalone marker exists, this leaves the response intact.
+                    cleaned_response = self._remove_title_from_response(
+                        result.assistant_response
+                    )
+                    if not new_title:
+                        # Fallback: generate title from user message
+                        new_title = self._generate_title(user_msg.content)
 
             if failure is not None:
                 status = _run_outcome(failure.code)

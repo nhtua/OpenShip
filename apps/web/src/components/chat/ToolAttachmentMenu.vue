@@ -5,21 +5,14 @@ import { Icon } from '@/components/ui'
 interface Props {
   disabled: boolean
   catalogError?: string | null
-  automaticToolMode?: boolean
-  automaticToolDisabled?: boolean
-  automaticToolDisabledReason?: string | null
   hideUpload?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   catalogError: null,
-  automaticToolMode: false,
-  automaticToolDisabled: false,
-  automaticToolDisabledReason: null,
   hideUpload: false,
 })
 const emit = defineEmits<{
-  'toggle-automatic': []
   'upload-files': []
 }>()
 
@@ -110,27 +103,6 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
       <p v-if="props.catalogError" class="px-2 pb-2 text-xs text-destructive" role="alert">
         {{ props.catalogError }}
       </p>
-      <button
-        type="button"
-        role="menuitemcheckbox"
-        aria-label="Let the model use available tools automatically"
-        :aria-checked="props.automaticToolMode"
-        :disabled="props.disabled || props.automaticToolDisabled"
-        data-testid="automatic-tool-mode"
-        class="flex w-full items-start gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
-        @click="emit('toggle-automatic')"
-      >
-        <span aria-hidden="true" class="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded border border-input text-xs">
-          {{ props.automaticToolMode ? '✓' : '' }}
-        </span>
-        <span class="min-w-0">
-          <span class="block font-medium">Let the model use tools automatically</span>
-          <span class="mt-0.5 block text-xs text-muted-foreground">
-            {{ props.automaticToolDisabledReason || 'The model can choose among enabled tools in this conversation.' }}
-          </span>
-        </span>
-      </button>
-      <div class="my-1 border-t border-border" />
       <button
         v-if="!props.hideUpload"
         type="button"

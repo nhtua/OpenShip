@@ -515,6 +515,8 @@ def _chat_tool_authority(
     project_id: uuid.UUID,
     model_config: RunModelConfig,
     connector_selections: dict[str, uuid.UUID],
+    *,
+    require_tools: bool = True,
 ):
     """Resolve the capability, connector and credential authority a chat
     submission may hold, without pinning any execution snapshot.
@@ -527,7 +529,11 @@ def _chat_tool_authority(
     agent) writer branch pins an older execution shape, and it pins it from this
     same resolution.
     """
+    from .tasks.contracts import TaskLimits
+
     if model_config.fallbacks:
+        if not require_tools:
+            return ((), (), (), None, None, TaskLimits(), None)
         raise HTTPException(
             status_code=422,
             detail={
@@ -540,6 +546,8 @@ def _chat_tool_authority(
     profiles = (model_config.primary,)
     for profile in profiles:
         if profile.adapter not in ("openai", "openai_compatible") or not profile.capabilities.tool_calls:
+            if not require_tools:
+                return ((), (), (), None, None, TaskLimits(), None)
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -550,6 +558,8 @@ def _chat_tool_authority(
                 },
             )
         if profile.capabilities.parallel_tool_calls:
+            if not require_tools:
+                return ((), (), (), None, None, TaskLimits(), None)
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -562,6 +572,8 @@ def _chat_tool_authority(
 
     policy = read_effective_tool_policy(db, lock=True)
     if not policy.state_available:
+        if not require_tools:
+            return ((), (), (), None, None, TaskLimits(), None)
         raise HTTPException(
             status_code=503,
             detail={
@@ -589,10 +601,12 @@ def _chat_tool_authority(
                 selected_id=connector_selections.get("aws"),
             )
         except ConnectorSelectionError as refused:
-            if (
-                "aws" in explicit_services
-                or refused.code != "connector_required"
-                or _connector_rows_for_project(db, project_id, "aws") > 0
+            if "aws" in explicit_services or (
+                require_tools
+                and (
+                    refused.code != "connector_required"
+                    or _connector_rows_for_project(db, project_id, "aws") > 0
+                )
             ):
                 raise HTTPException(
                     status_code=422,
@@ -709,6 +723,8 @@ def _chat_tool_authority(
         if credential_binding_ref:
             binding_refs.append(credential_binding_ref)
     if not refs:
+        if not require_tools:
+            return ((), (), (), None, policy.revision, TaskLimits(), None)
         raise HTTPException(
             status_code=422,
             detail={
