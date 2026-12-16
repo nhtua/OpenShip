@@ -19,7 +19,9 @@ const props = withDefaults(defineProps<{
   isStreaming: boolean
   canResume?: boolean
   readOnly?: boolean
-}>(), { operations: () => [], tasks: () => [], tasksV2: () => [], canResume: false, readOnly: false })
+  isHome?: boolean
+  homePrompt?: string
+}>(), { operations: () => [], tasks: () => [], tasksV2: () => [], canResume: false, readOnly: false, isHome: false, homePrompt: '' })
 const emit = defineEmits<{
   download: [artifactId: string, name: string]
   cancel: [runId: string]
@@ -28,7 +30,26 @@ const emit = defineEmits<{
   // 19D: the v6 lane's own respond — it carries the TASK id, and the view
   // routes it through the maintained task-scoped door (never a second one).
   'respond-v6': [taskId: string, action: string, answer: string | null]
+  'update:homePrompt': [value: string]
+  startConversation: []
 }>()
+
+const SHIP_ASCII_ART = [
+  ' ______ ______ ______',
+  '|______|______|______|                    |',
+  '|______|______|______|______             _|_',
+  '|______|______|______|______|___________/   \\__',
+  '                                              /',
+  '   O P E N S H I P                        o  /',
+  '____________________________________________/',
+  '~~~~~~^~~~~~~~~~^~~~~~~~~~~^~~~~~~~~~~^~~~~~~~~~',
+  '  ~~    ~-~   ~~   ~-~   ~~    ~-~   ~~    ~-~',
+].join('\n')
+
+const homePromptValue = computed({
+  get: () => props.homePrompt,
+  set: (value: string) => emit('update:homePrompt', value),
+})
 
 /**
  * Single scroll owner (plan Task 6.4). Auto-follows streaming content only
@@ -41,17 +62,16 @@ const SCROLL_THRESHOLD = 48
 const scrollRef = ref<HTMLElement | null>(null)
 const nearBottom = ref(true)
 const initialLoad = ref(true)
-const timeline = computed(() => buildConversationTimeline(props.messages, props.operations))
+const timeline = computed(() => buildConversationTimeline(
+  props.messages,
+  props.operations,
+  props.tasks,
+  props.activeTaskRunId,
+))
 const entries = computed(() => {
   const result: Array<
-    (typeof timeline.value)[number] | { kind: 'task'; id: string; card: TaskCardState } | { kind: 'task-v6'; id: string; cardV2: TaskCardStateV2 }
+    (typeof timeline.value)[number] | { kind: 'task-v6'; id: string; cardV2: TaskCardStateV2 }
   > = [...timeline.value]
-  for (const card of props.tasks) {
-    if (!card.planRevisions.length && !card.pendingDecision && !card.resolvedDecisions.length) continue
-    const anchor = result.findIndex((entry) => entry.kind === 'message' && entry.runId === card.runId && entry.message.role === 'user')
-    if (anchor >= 0) result.splice(anchor + 1, 0, { kind: 'task', id: card.runId, card })
-    else if (card.runId === props.activeTaskRunId) result.push({ kind: 'task', id: card.runId, card })
-  }
   // The v6 sibling lane, keyed by TASK. The entry anchors on the user message
   // the projection NAMED as its origin run — durable ids, never run-guesswork
   // — and falls back to the end of the stream, like the active legacy card.
@@ -139,6 +159,7 @@ onBeforeUnmount(() => {
         />
         <ToolOperationCard
           v-else-if="entry.kind === 'tool'"
+          class="ml-12"
           :operation="entry.operation"
           :can-resume="canResume"
           @download="(artifactId, name) => emit('download', artifactId, name)"
@@ -149,6 +170,7 @@ onBeforeUnmount(() => {
         <TaskTimelineEntry
           v-else-if="entry.kind === 'task'"
           :card="entry.card"
+          :plan-revision="entry.planRevision"
           :read-only="readOnly || (activeTaskRunId != null && entry.card.runId !== activeTaskRunId)"
           @respond="(action, answer) => emit('respond', entry.card.runId, action, answer)"
         />
@@ -164,18 +186,10 @@ onBeforeUnmount(() => {
         />
       </template>
 
-      <details v-if="isStreaming && awaitingAssistant" data-testid="typing-indicator"
-        class="text-xs text-muted-foreground">
-        <summary class="cursor-pointer rounded-md py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" role="status">
-          Thinking <span data-testid="thinking-dots" aria-hidden="true">…</span>
-        </summary>
-        <p class="pl-4">The agent is working.</p>
-      </details>
-
-      <!-- One standalone status when streaming with no messages at all:
-           never a second placeholder. -->
+      <!-- Show the agent's avatar and bouncing loading dots whenever a
+           response is pending (including at empty stream start or after tools). -->
       <AgentMessage
-        v-if="isStreaming && entries.length === 0"
+        v-if="isStreaming && (awaitingAssistant || entries.length === 0)"
         :message="standaloneStatus"
         :is-streaming="true"
       />
@@ -185,7 +199,31 @@ onBeforeUnmount(() => {
         class="flex min-h-full items-center justify-center"
         data-testid="empty-state"
       >
-        <p class="text-sm text-muted-foreground">
+        <div
+          v-if="props.isHome"
+          data-testid="home-hero"
+          class="flex w-full max-w-xl flex-col items-center gap-6 px-4 text-center"
+        >
+          <pre
+            data-testid="home-ship-art"
+            aria-hidden="true"
+            class="select-none overflow-hidden text-left font-mono text-[10px] leading-tight text-muted-foreground sm:text-xs"
+          >{{ SHIP_ASCII_ART }}</pre>
+
+          <div class="w-full max-w-lg">
+            <label for="home-prompt-input" class="sr-only">What are you doing today?</label>
+            <input
+              id="home-prompt-input"
+              v-model="homePromptValue"
+              type="text"
+              data-testid="home-prompt-input"
+              placeholder="What are you doing today?"
+              class="h-12 w-full rounded-full border border-border bg-card px-5 text-sm text-foreground shadow-sm transition-colors placeholder:text-muted-foreground hover:border-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              @focus="emit('startConversation')"
+            >
+          </div>
+        </div>
+        <p v-else class="text-sm text-muted-foreground">
           No messages yet. Start a conversation!
         </p>
       </div>

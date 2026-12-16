@@ -6,6 +6,7 @@ import { describe, test, expect, beforeEach, vi } from 'vitest'
 import LoginView from '@/views/LoginView.vue'
 import RegisterView from '@/views/RegisterView.vue'
 import ChatView from '@/views/ChatView.vue'
+import ProfileView from '@/views/ProfileView.vue'
 import { useAuthStore } from '@/stores/auth'
 import api from '@/services/api'
 import { mountWithRouter } from './helpers/mountWithRouter'
@@ -182,6 +183,7 @@ describe('RegisterView', () => {
 describe('ChatView', () => {
   beforeEach(() => {
     document.body.innerHTML = ''
+    localStorage.clear()
     vi.clearAllMocks()
     mockApi.get.mockImplementation(
       (async (url: string) => healthyChatApiGet(url)) as never,
@@ -194,28 +196,34 @@ describe('ChatView', () => {
     expect(wrapper.text()).toContain('New Conversation')
   })
 
-  test('shows logout button when user is logged in', async () => {
+  test('shows Profile in the expanded feature menu and Sign Out inside ProfileView', async () => {
     const { wrapper } = await mountWithRouter(ChatView, '/')
     const auth = useAuthStore()
     auth.user = { id: '1', username: 'testuser', email: 'test@example.com' }
     auth.token = 'test-token'
     await nextTick()
-    expect(wrapper.text()).toContain('testuser')
-    // Sign Out lives in the sidebar user-menu dropdown; open it by clicking the
-    // user profile button (first button containing the username text).
-    const allButtons = wrapper.findAll('button')
-    const userBtnIdx = allButtons.findIndex((b) => b.text().includes('testuser'))
-    expect(userBtnIdx).toBeGreaterThanOrEqual(0)
-    await allButtons[userBtnIdx].trigger('click')
+
+    expect(wrapper.text()).not.toContain('Sign Out')
+    await wrapper.get('[data-testid="feature-menu-toggle"]').trigger('click')
+    expect(wrapper.get('a[aria-label="Profile"]').attributes('href')).toBe('/profile')
+    expect(wrapper.text()).not.toContain('Sign Out')
+
+    const { wrapper: profileWrapper } = await mountWithRouter(ProfileView, '/profile')
+    const profileAuth = useAuthStore()
+    profileAuth.user = { id: '1', username: 'testuser', email: 'test@example.com' }
+    profileAuth.token = 'test-token'
     await nextTick()
-    // Now the dropdown should reveal Sign Out.
-    expect(wrapper.text()).toContain('Sign Out')
+
+    expect(profileWrapper.text()).toContain('testuser')
+    expect(profileWrapper.text()).toContain('test@example.com')
+    expect(profileWrapper.text()).toContain('Sign Out')
   })
 
-  test('renders chat stream area', async () => {
+  test('renders homepage empty hero in chat stream area', async () => {
     const { wrapper } = await mountWithRouter(ChatView, '/')
     await nextTick()
-    expect(wrapper.text()).toContain('Start a conversation')
+    expect(wrapper.find('[data-testid="home-ship-art"]').exists()).toBe(true)
+    expect(wrapper.find('input[placeholder="What are you doing today?"]').exists()).toBe(true)
   })
 })
 

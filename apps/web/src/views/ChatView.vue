@@ -9,6 +9,7 @@ import { useTaskProgressStore } from '@/stores/taskProgress'
 import { useConnectorsStore } from '@/stores/connectors'
 import { useProjectsStore } from '@/stores/projects'
 import { runsApi } from '@/services/api'
+import { compareTimestamps, timestampInstant } from '@/lib/timestamp'
 import type { AgentMode, ConnectorSelections, DurableEvent } from '@/types'
 import AppLayout from '@/layouts/AppLayout.vue'
 import ChatStream from '@/components/chat/ChatStream.vue'
@@ -16,7 +17,6 @@ import ChatInput from '@/components/chat/ChatInput.vue'
 import AgentModeSelector from '@/components/chat/AgentModeSelector.vue'
 import RunCard from '@/components/chat/RunCard.vue'
 import ConversationFiles from '@/components/chat/ConversationFiles.vue'
-import SessionStatus from '@/components/chat/SessionStatus.vue'
 import ArchivedConversationsDialog from '@/components/chat/ArchivedConversationsDialog.vue'
 import Icon from '@/components/common/Icon.vue'
 import {
@@ -24,11 +24,6 @@ import {
   AlertDescription,
   AlertTitle,
   Button,
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
 } from '@/components/ui'
 
 const router = useRouter()
@@ -53,6 +48,8 @@ const restoringConversationId = ref<string | null>(null)
 const archiveDialogError = ref<string | null>(null)
 const connectorActionBusy = ref(false)
 const composerDraft = ref<string | null>(null)
+const homePromptText = ref('')
+const chatInputRef = ref<InstanceType<typeof ChatInput> | null>(null)
 // Driven from the resulting store error, never inferred from an empty list.
 const historyLoadFailed = ref(false)
 const projectCreationError = ref<string | null>(null)
@@ -136,39 +133,6 @@ const syncedWorkspacePaths = computed(() => {
 // mapping carries WHEN it became true. An operation that ran before that instant
 // describes a world the mapping is not part of and must not touch it.
 type ArtifactPathMapping = { path: string; since: string }
-
-const TIMESTAMP_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d{1,9}))?(?:(Z|z)|([+-])(\d{2}):?(\d{2}))?$/
-
-// A `created_at` as a comparable instant: epoch seconds plus a microsecond
-// fraction. A trailing `Z` is the same as `+00:00`, the numeric offset is
-// subtracted, and 0-9 fractional digits are read as the decimal fraction they
-// name. A lexicographic string compare is wrong the moment the formats differ
-// ('.2' names a LATER instant than '.199999'; '05:00:00-08:00' is 13:00Z, after
-// '12:00:00Z'), and `Date.parse` collapses the sub-millisecond digits the API's
-// `(created_at, id)` order in `execution/reads.py` depends on.
-function timestampInstant(value: string | null | undefined): [number, number] | null {
-  const match = value ? TIMESTAMP_PATTERN.exec(value) : null
-  if (!match) return null
-  const epochMs = Date.UTC(
-    Number(match[1]), Number(match[2]) - 1, Number(match[3]),
-    Number(match[4]), Number(match[5]), Number(match[6] ?? '0'),
-  )
-  const offsetSign = match[9] === '-' ? -1 : 1
-  const offsetSeconds = match[9] ? offsetSign * (Number(match[10]) * 3600 + Number(match[11]) * 60) : 0
-  return [Math.floor(epochMs / 1000) - offsetSeconds, Number((match[7] ?? '0').padEnd(6, '0').slice(0, 6))]
-}
-
-// The API's own read order: the instant, then the id on equality. An
-// unparseable timestamp sorts first, the way the empty string did before.
-function compareTimestamps(left: string | null | undefined, right: string | null | undefined): number {
-  const leftInstant = timestampInstant(left)
-  const rightInstant = timestampInstant(right)
-  if (!leftInstant || !rightInstant) return leftInstant ? 1 : rightInstant ? -1 : 0
-  if (leftInstant[0] !== rightInstant[0]) return leftInstant[0] < rightInstant[0] ? -1 : 1
-  if (leftInstant[1] !== rightInstant[1]) return leftInstant[1] < rightInstant[1] ? -1 : 1
-  return 0
-}
 
 // The replay cutoff, stated as two contracts. (a) The baseline is INCLUSIVE: an
 // operation at exactly the instant the mapping became true applies to it.
@@ -603,15 +567,10 @@ const conversationTaskCards = computed(() => {
   ])
   return [...taskProgress.cards.values()].filter((card) => runIds.has(card.runId))
 })
-// 19D: the folded v6 surfaces, read from the stores' NAMED linkage — the
-// session card is the conversation's own folded session, and a v6 task card
-// belongs to this conversation only when the chat store's lane linkage NAMES
-// that run→task pair (durable ids the snapshot read and the event envelopes
-// carried; nothing here guesses an association).
-const sessionCard = computed(() => {
-  const conversationId = chat.currentConversation?.id
-  return conversationId ? chat.sessionCardFor(conversationId) : null
-})
+// 19D: the folded v6 surfaces, read from the stores' NAMED linkage — a v6
+// task card belongs to this conversation only when the chat store's lane
+// linkage NAMES that run→task pair (durable ids the snapshot read and the
+// event envelopes carried; nothing here guesses an association).
 const laneTaskId = computed(() => {
   const conversationId = chat.currentConversation?.id
   const runCard = conversationId ? chat.runCards.get(conversationId) : null
@@ -738,6 +697,19 @@ async function handleResubmitConnector(): Promise<void> {
   } finally {
     connectorActionBusy.value = false
   }
+}
+
+async function handleHomePromptFocus(): Promise<void> {
+  if (navigationBusy.value || chat.currentConversation) return
+  const conversationId = await createAndOpenConversation('New Conversation')
+  const typed = homePromptText.value
+  homePromptText.value = ''
+  if (!conversationId) return
+  if (typed) {
+    composerDraft.value = typed
+  }
+  await nextTick()
+  await chatInputRef.value?.focusInput()
 }
 
 function handleComposerDraftConsumed(): void {
@@ -908,20 +880,6 @@ async function handleChooseMode(mode: AgentMode) {
   await agentMode.save(mode)
 }
 
-async function handleSignOut() {
-  auth.logout()
-  chat.clearMessages()
-  artifacts.clear()
-  connectors.clear()
-  projects.clear()
-  chat.conversations = []
-  chat.error = null
-  historyLoadFailed.value = false
-  conversationFilesOpen.value = false
-  archivedConversationsOpen.value = false
-  await router.replace({ name: 'login' })
-}
-
 async function handleSelectProject(projectId: string) {
   if (
     !routeReady.value ||
@@ -1005,31 +963,35 @@ onBeforeUnmount(() => {
     @show-archived-conversations="handleShowArchivedConversations"
     @select-project="handleSelectProject"
     @create-project="handleCreateProject"
-    @sign-out="handleSignOut"
     @toggle-conversation-files="toggleConversationFiles"
   >
-    <!-- Error banner lives outside the stream's scrolling content so a
-         failure never disappears below the history. -->
-    <div v-if="chat.error" class="shrink-0 px-4 pt-4 md:px-6">
-      <Alert variant="destructive">
-        <AlertTitle>Something went wrong</AlertTitle>
-        <AlertDescription>{{ chat.error }}</AlertDescription>
-        <div class="mt-3 flex gap-2">
-          <Button
-            v-if="historyLoadFailed"
-            size="sm"
-            @click="loadHistory"
-          >
-            Retry
-          </Button>
-          <Button size="sm" variant="outline" @click="dismissError">
-            Dismiss
-          </Button>
+    <div class="flex min-h-0 min-w-0 flex-1 flex-row">
+      <div
+        class="min-h-0 min-w-0 flex-1 flex-col"
+        :class="conversationFilesOpen && chat.currentConversation ? 'hidden md:flex' : 'flex'"
+      >
+        <!-- Error banner lives outside the stream's scrolling content so a
+             failure never disappears below the history. -->
+        <div v-if="chat.error" class="shrink-0 px-4 pt-4 md:px-6">
+          <Alert variant="destructive">
+            <AlertTitle>Something went wrong</AlertTitle>
+            <AlertDescription>{{ chat.error }}</AlertDescription>
+            <div class="mt-3 flex gap-2">
+              <Button
+                v-if="historyLoadFailed"
+                size="sm"
+                @click="loadHistory"
+              >
+                Retry
+              </Button>
+              <Button size="sm" variant="outline" @click="dismissError">
+                Dismiss
+              </Button>
+            </div>
+          </Alert>
         </div>
-      </Alert>
-    </div>
 
-    <div class="flex min-h-0 flex-1 flex-col" data-testid="chat-main">
+        <div class="flex min-h-0 flex-1 flex-col" data-testid="chat-main">
       <section
         v-if="chat.currentConversation && chat.currentConversationReadOnly"
         class="mx-4 mt-4 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card p-3 md:mx-6"
@@ -1109,15 +1071,6 @@ onBeforeUnmount(() => {
           </Button>
         </RunCard>
       </div>
-      <!-- 19D: the session card mounts from the folded session read, in the
-           record's OWN words — `idle` is not a completion and renders no
-           completion affordance (P8). Nothing here infers a status from
-           deliveries; a conversation with no folded session renders nothing. -->
-      <SessionStatus
-        v-if="sessionCard"
-        :session="sessionCard"
-        :lane-task-id="laneTaskId"
-      />
       <!-- The stream/composer components own their data-testid hooks. -->
       <ChatStream
         :messages="chat.messages"
@@ -1128,13 +1081,18 @@ onBeforeUnmount(() => {
         :read-only="chat.currentConversationReadOnly"
         :is-streaming="chat.isStreaming"
         :can-resume="Boolean(chat.currentConversation) && !chat.isStreaming && !activeRunId && !pendingSubmissionId"
+        :is-home="route.name === 'chat' && !chat.currentConversation"
+        :home-prompt="homePromptText"
         @download="handleDownloadArtifact"
         @cancel="handleCancelOperation"
         @resumed="run => { if (chat.currentConversation?.id === run.conversation_id) void chat.loadConversation(run.conversation_id) }"
         @respond="handleTimelineDecisionRespond"
         @respond-v6="handleTimelineDecisionRespondV6"
+        @update:home-prompt="homePromptText = $event"
+        @start-conversation="handleHomePromptFocus"
       />
       <ChatInput
+        ref="chatInputRef"
         :disabled="composerBlocked"
         :selection-disabled="chat.isSubmitting"
         :mode-submission-disabled="agentMode.submissionBlocked"
@@ -1165,25 +1123,35 @@ onBeforeUnmount(() => {
             @choose="handleChooseMode" />
         </template>
       </ChatInput>
-    </div>
+        </div>
+      </div>
 
-    <Sheet
-      :open="conversationFilesOpen"
-      @update:open="conversationFilesOpen = $event"
-    >
-      <SheetContent
+      <aside
+        v-if="conversationFilesOpen && chat.currentConversation"
         id="conversation-files-panel"
         data-testid="conversation-files-panel"
-        class="w-[min(28rem,92vw)] gap-0 p-0 sm:max-w-md"
+        aria-label="Conversation files"
+        class="flex min-h-0 w-full min-w-0 shrink-0 flex-col bg-background md:w-[min(28rem,45%)] md:border-l md:border-border"
       >
-        <SheetHeader class="shrink-0 border-b border-border px-5 py-4 pr-14 text-left">
-          <SheetTitle>Conversation files</SheetTitle>
-          <SheetDescription>
-            Files saved during this conversation.
-          </SheetDescription>
-        </SheetHeader>
+        <div class="flex shrink-0 items-start justify-between gap-3 border-b border-border px-5 py-4 text-left">
+          <div class="min-w-0">
+            <h2 class="font-semibold text-foreground">Conversation files</h2>
+            <p class="mt-1 text-sm text-muted-foreground">
+              Files saved during this conversation.
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            class="shrink-0 text-muted-foreground hover:text-foreground"
+            aria-label="Close"
+            @click="conversationFilesOpen = false"
+          >
+            <Icon name="times" />
+          </Button>
+        </div>
         <ConversationFiles
-          v-if="chat.currentConversation"
           :conversation-id="chat.currentConversation.id"
           :read-only="chat.currentConversationReadOnly"
           :workspace="conversationWorkspace"
@@ -1221,8 +1189,8 @@ onBeforeUnmount(() => {
           @download-tree-file="handleDownloadTreeFile"
           @register-tree-file="registerTreeFile"
         />
-      </SheetContent>
-    </Sheet>
+      </aside>
+    </div>
 
     <ArchivedConversationsDialog
       v-if="archivedConversationsOpen"

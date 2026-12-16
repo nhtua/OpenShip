@@ -186,14 +186,6 @@ async function createProject(name: string): Promise<void> {
   }
 }
 
-async function signOut(): Promise<void> {
-  auth.logout()
-  chat.clearMessages()
-  connectors.clear()
-  projects.clear()
-  await router.replace({ name: 'login' })
-}
-
 watch(() => projects.currentProjectId, (next, previous) => {
   if (next !== previous) {
     selectedDialog.value = null
@@ -222,7 +214,6 @@ onMounted(async () => {
     @create-project="createProject"
     @select-conversation="goToConversation"
     @create-conversation="createConversation"
-    @sign-out="signOut"
   >
     <main class="min-h-0 flex-1 overflow-y-auto px-4 py-6 md:px-8">
       <div class="mx-auto grid w-full max-w-5xl gap-6">

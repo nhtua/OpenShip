@@ -4,7 +4,6 @@ import { RouterLink, useRoute, useRouter } from 'vue-router'
 import ProjectSettings from '@/components/settings/ProjectSettings.vue'
 import GlobalSettings from '@/components/settings/GlobalSettings.vue'
 import AppLayout from '@/layouts/AppLayout.vue'
-import { useArtifactsStore } from '@/stores/artifacts'
 import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
 import { useConnectorsStore } from '@/stores/connectors'
@@ -14,7 +13,6 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const chat = useChatStore()
-const artifacts = useArtifactsStore()
 const projects = useProjectsStore()
 const connectors = useConnectorsStore()
 const projectCreating = ref(false)
@@ -92,16 +90,6 @@ async function createConversation(title: string): Promise<void> {
 async function selectConversation(id: string): Promise<void> {
   await router.push({ name: 'conversation', params: { conversationId: id } })
 }
-
-async function signOut(): Promise<void> {
-  auth.logout()
-  chat.clearMessages()
-  chat.conversations = []
-  artifacts.clear()
-  connectors.clear()
-  projects.clear()
-  await router.replace({ name: 'login' })
-}
 </script>
 
 <template>
@@ -119,7 +107,6 @@ async function signOut(): Promise<void> {
     @select-conversation="selectConversation"
     @select-project="selectProject"
     @create-project="createProject"
-    @sign-out="signOut"
   >
     <div class="min-h-0 flex-1 overflow-y-auto px-4 py-6 md:px-8">
       <div class="mx-auto grid w-full max-w-5xl gap-6">

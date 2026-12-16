@@ -1,13 +1,150 @@
-import type { ChatMessage, ToolOperationSummary } from '@/types'
+import type { ChatMessage, TaskCardState, ToolOperationSummary } from '@/types'
+import { compareInstants, timestampInstant, type TimestampInstant } from '@/lib/timestamp'
 
 export type ConversationEntry =
   | { kind: 'message'; id: string; runId: string | null; createdAt: string | null; message: ChatMessage }
   | { kind: 'tool'; id: string; runId: string | null; createdAt: string | null; operation: ToolOperationSummary }
+  | { kind: 'task'; id: string; runId: string | null; createdAt: string | null; card: TaskCardState; planRevision: number | null }
 
-/** Preserve the store's message order, inserting operations for presentation only. */
+type TimelineGapItem = Extract<ConversationEntry, { kind: 'tool' | 'task' }>
+
+interface RunSegment {
+  startUser: number | null
+  lastUser: number | null
+  answer: number | null
+}
+
+function buildRunSegments(messages: ChatMessage[]): Map<string, RunSegment[]> {
+  const segmentsByRun = new Map<string, RunSegment[]>()
+  messages.forEach((message, index) => {
+    if (!message.run_id) return
+    let segments = segmentsByRun.get(message.run_id)
+    if (!segments) {
+      segments = []
+      segmentsByRun.set(message.run_id, segments)
+    }
+    if (message.role === 'user') {
+      const current = segments.at(-1)
+      if (!current || current.answer !== null) {
+        segments.push({ startUser: index, lastUser: index, answer: null })
+      } else {
+        current.lastUser = index
+      }
+    } else if (message.role === 'assistant') {
+      const current = segments.at(-1)
+      if (current && current.answer === null) {
+        current.answer = index
+      } else {
+        segments.push({ startUser: null, lastUser: null, answer: index })
+      }
+    }
+  })
+  return segmentsByRun
+}
+
+function anchorOperationPosition(
+  instant: TimestampInstant | null,
+  rawPosition: number,
+  segments: RunSegment[] | undefined,
+  messageInstants: Array<TimestampInstant | null>,
+  messages: ChatMessage[],
+): number {
+  if (!segments?.length) return rawPosition
+  // Extending sessions reuse one run_id across turns; pick the first turn
+  // segment whose assistant answer is not strictly before this operation.
+  const segment = segments.find((candidate) => {
+    if (candidate.answer === null) return true
+    if (!instant) return false
+    const answerInstant = messageInstants[candidate.answer]
+    return !answerInstant || compareInstants(instant, answerInstant) <= 0
+  }) ?? segments.at(-1)!
+
+  if (
+    segment === segments.at(-1) &&
+    segment.answer !== null &&
+    segment.answer < messages.length - 1
+  ) {
+    const answerInstant = messageInstants[segment.answer]
+    const hasLaterUnlinkedUser = messages
+      .slice(segment.answer + 1)
+      .some((message) => message.role === 'user' && !message.run_id)
+    const afterAnswer = instant
+      ? answerInstant !== null && compareInstants(instant, answerInstant) > 0
+      : hasLaterUnlinkedUser
+    if (afterAnswer && hasLaterUnlinkedUser) {
+      return Math.max(segment.answer + 1, rawPosition)
+    }
+  }
+
+  if (segment.startUser !== null) {
+    const end = segment.answer ?? segment.lastUser! + 1
+    return Math.max(segment.startUser + 1, Math.min(rawPosition, end))
+  }
+  return segment.answer !== null ? Math.min(rawPosition, segment.answer) : rawPosition
+}
+
+function findTaskFallbackPosition(
+  messages: ChatMessage[],
+  runId: string,
+  isActive: boolean,
+): number {
+  let currentTurnStart = -1
+  let lastTurnStart = -1
+  let sawAnswer = false
+  let unlinkedUserAfterAnswer = -1
+  messages.forEach((message, index) => {
+    if (message.run_id === runId) {
+      if (message.role === 'user') {
+        if (currentTurnStart < 0 || sawAnswer) {
+          currentTurnStart = index
+          sawAnswer = false
+        }
+        lastTurnStart = currentTurnStart
+      } else if (message.role === 'assistant') {
+        sawAnswer = true
+      }
+    } else if (
+      isActive &&
+      sawAnswer &&
+      !message.run_id &&
+      message.role === 'user' &&
+      unlinkedUserAfterAnswer < 0
+    ) {
+      unlinkedUserAfterAnswer = index
+    }
+  })
+  const anchor = sawAnswer && unlinkedUserAfterAnswer >= 0 ? unlinkedUserAfterAnswer : lastTurnStart
+  if (anchor >= 0) return anchor + 1
+  return isActive ? messages.length : -1
+}
+
+function positionForTimestamp(
+  createdAt: string | null | undefined,
+  runId: string | null | undefined,
+  segmentsByRun: Map<string, RunSegment[]>,
+  messageInstants: Array<TimestampInstant | null>,
+  messages: ChatMessage[],
+): number {
+  const instant = timestampInstant(createdAt)
+  const nextMessage = instant
+    ? messageInstants.findIndex((messageInstant) => messageInstant !== null && compareInstants(messageInstant, instant) > 0)
+    : -1
+  const rawPosition = nextMessage < 0 ? messages.length : nextMessage
+  return anchorOperationPosition(
+    instant,
+    rawPosition,
+    runId ? segmentsByRun.get(runId) : undefined,
+    messageInstants,
+    messages,
+  )
+}
+
+/** Preserve the store's message order, inserting tools and task plan revisions for presentation only. */
 export function buildConversationTimeline(
   messages: ChatMessage[],
   operations: ToolOperationSummary[],
+  tasks: TaskCardState[] = [],
+  activeTaskRunId: string | null = null,
 ): ConversationEntry[] {
   const messageEntries: ConversationEntry[] = messages.map((message) => ({
     kind: 'message',
@@ -16,47 +153,27 @@ export function buildConversationTimeline(
     createdAt: message.created_at || null,
     message,
   }))
-  const messageTimes = messages.map((message) => Date.parse(message.created_at))
-  const userAnchors = new Map<string, number>()
-  const lastUserAnchors = new Map<string, number>()
-  const answerAnchors = new Map<string, number>()
-  messages.forEach((message, index) => {
-    if (!message.run_id) return
-    if (message.role === 'user') {
-      if (!userAnchors.has(message.run_id)) userAnchors.set(message.run_id, index)
-      lastUserAnchors.set(message.run_id, index)
-    }
-    if (message.role === 'assistant' && !answerAnchors.has(message.run_id)) {
-      answerAnchors.set(message.run_id, index)
-    }
-  })
+  const messageInstants = messages.map((message) => timestampInstant(message.created_at))
+  const segmentsByRun = buildRunSegments(messages)
 
   // History is already ordered by the server, and local sends are appended by
   // the store. Never re-sort these messages against the browser clock: an
   // optimistic send (even after its ID is acknowledged) can otherwise jump
   // above history until completion replaces its timestamp with the server's.
-  const toolsByPosition: ConversationEntry[][] = Array.from(
+  const itemsByPosition: TimelineGapItem[][] = Array.from(
     { length: messages.length + 1 }, () => [],
   )
-  const sortedOperations = [...operations].sort((left, right) => (
-    compareKnownTime(Date.parse(left.created_at ?? ''), Date.parse(right.created_at ?? ''))
-    || left.id.localeCompare(right.id)
-  ))
-  for (const operation of sortedOperations) {
-    const userAnchor = userAnchors.get(operation.run_id)
-    const answerAnchor = answerAnchors.get(operation.run_id)
+  for (const operation of operations) {
     // Timestamps choose a gap (including between clarification replies), never
-    // reorder messages. Run anchors keep skewed worker clocks inside the turn.
-    const time = Date.parse(operation.created_at ?? '')
-    const nextMessage = messageTimes.findIndex((messageTime) => messageTime > time)
-    let position = nextMessage < 0 ? messages.length : nextMessage
-    if (userAnchor !== undefined) {
-      const end = answerAnchor ?? lastUserAnchors.get(operation.run_id)! + 1
-      position = Math.max(userAnchor + 1, Math.min(position, end))
-    } else if (answerAnchor !== undefined) {
-      position = Math.min(position, answerAnchor)
-    }
-    toolsByPosition[position].push({
+    // reorder messages. Run segments keep skewed worker clocks inside the turn.
+    const position = positionForTimestamp(
+      operation.created_at,
+      operation.run_id,
+      segmentsByRun,
+      messageInstants,
+      messages,
+    )
+    itemsByPosition[position].push({
       kind: 'tool',
       id: operation.id,
       runId: operation.run_id || null,
@@ -65,16 +182,70 @@ export function buildConversationTimeline(
     })
   }
 
+  for (const card of tasks) {
+    if (!card.planRevisions.length && !card.pendingDecision && !card.resolvedDecisions.length) continue
+    const fallbackPosition = findTaskFallbackPosition(
+      messages,
+      card.runId,
+      card.runId === activeTaskRunId,
+    )
+    if (card.planRevisions.length) {
+      for (const plan of card.planRevisions) {
+        const createdAt = plan.created_at || null
+        const hasTimestamp = timestampInstant(createdAt) !== null
+        const position = hasTimestamp
+          ? positionForTimestamp(createdAt, card.runId, segmentsByRun, messageInstants, messages)
+          : fallbackPosition
+        if (position < 0) continue
+        itemsByPosition[position].push({
+          kind: 'task',
+          id: `${card.runId}:rev:${plan.revision}`,
+          runId: card.runId,
+          createdAt,
+          card,
+          planRevision: plan.revision,
+        })
+      }
+    } else if (fallbackPosition >= 0) {
+      itemsByPosition[fallbackPosition].push({
+        kind: 'task',
+        id: card.runId,
+        runId: card.runId,
+        createdAt: null,
+        card,
+        planRevision: null,
+      })
+    }
+  }
+
   const entries: ConversationEntry[] = []
-  messageEntries.forEach((entry, index) => entries.push(...toolsByPosition[index], entry))
-  entries.push(...toolsByPosition[messages.length])
+  messageEntries.forEach((entry, index) => {
+    itemsByPosition[index].sort(compareGapItems)
+    entries.push(...itemsByPosition[index], entry)
+  })
+  itemsByPosition[messages.length].sort(compareGapItems)
+  entries.push(...itemsByPosition[messages.length])
   return entries
 }
 
-function compareKnownTime(left: number, right: number): number {
-  const leftKnown = Number.isFinite(left)
-  const rightKnown = Number.isFinite(right)
-  if (leftKnown && rightKnown && left !== right) return left - right
-  if (leftKnown !== rightKnown) return leftKnown ? -1 : 1
-  return 0
+function compareGapItems(left: TimelineGapItem, right: TimelineGapItem): number {
+  const leftInstant = timestampInstant(left.createdAt)
+  const rightInstant = timestampInstant(right.createdAt)
+  if (leftInstant && rightInstant) {
+    const byInstant = compareInstants(leftInstant, rightInstant)
+    if (byInstant !== 0) return byInstant
+  }
+  // An undated plan card anchors at the start of its turn before tools;
+  // undated tools stay after dated items in the same gap.
+  if (Boolean(leftInstant) !== Boolean(rightInstant)) {
+    if (left.kind === 'task' && !leftInstant) return -1
+    if (right.kind === 'task' && !rightInstant) return 1
+    return leftInstant ? -1 : 1
+  }
+  if (left.kind !== right.kind) return left.kind === 'task' ? -1 : 1
+  if (left.kind === 'task' && right.kind === 'task') {
+    const revDiff = (left.planRevision ?? 0) - (right.planRevision ?? 0)
+    if (revDiff !== 0) return revDiff
+  }
+  return left.id.localeCompare(right.id)
 }

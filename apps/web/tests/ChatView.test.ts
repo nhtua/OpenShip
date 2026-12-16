@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { mountWithRouter } from './helpers/mountWithRouter'
 import ChatView from '@/views/ChatView.vue'
+import ProfileView from '@/views/ProfileView.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
 import { useTaskProgressStore } from '@/stores/taskProgress'
@@ -313,16 +314,16 @@ function panelTree(entries: Array<{ path: string; name: string; size: number }>)
 
 // The artifact row shows its workspace path as an attribute; a row with no
 // mapping shows no such element.
-function mappedPath(artifactId: string): string | null {
-  const element = document.body.querySelector(
+function mappedPath(wrapper: { element: ParentNode }, artifactId: string): string | null {
+  const element = wrapper.element.querySelector(
     `[data-artifact-id="${artifactId}"] [data-testid="conversation-file-path"]`,
   )
   return element ? element.textContent : null
 }
 
-function entryBadge(path: string): boolean {
+function entryBadge(wrapper: { element: ParentNode }, path: string): boolean {
   return Boolean(
-    document.body.querySelector(`[data-entry-path="${path}"] [data-testid="workspace-entry-artifact-badge"]`),
+    wrapper.element.querySelector(`[data-entry-path="${path}"] [data-testid="workspace-entry-artifact-badge"]`),
   )
 }
 
@@ -349,12 +350,12 @@ async function settle(): Promise<void> {
 }
 
 async function openAllFilesTab(
-  wrapper: { find: (selector: string) => { exists: () => boolean }; get: (selector: string) => { trigger: (event: string) => Promise<void> } },
+  wrapper: { element: ParentNode; find: (selector: string) => { exists: () => boolean }; get: (selector: string) => { trigger: (event: string) => Promise<void> } },
 ): Promise<void> {
   await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
   await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-  document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
-  await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+  wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+  await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
 }
 
 describe('ChatView', () => {
@@ -724,7 +725,7 @@ describe('ChatView', () => {
     await wrapper.get('a[href="/"]').trigger('click')
     await vi.waitFor(() => {
       expect(router.currentRoute.value.path).toBe('/')
-      expect(wrapper.text()).toContain('Start a conversation')
+      expect(wrapper.find('[data-testid="home-prompt-input"]').exists()).toBe(true)
       expect(useChatStore().currentConversation).toBeNull()
       expect(wrapper.text()).not.toContain('Scaled web to 3 replicas.')
     })
@@ -740,8 +741,47 @@ describe('ChatView', () => {
     await nextTick()
 
     expect(router.currentRoute.value.path).toBe('/')
-    expect(wrapper.text()).toContain('Start a conversation')
+    expect(wrapper.find('[data-testid="home-ship-art"]').exists()).toBe(true)
+    expect(wrapper.find('input[placeholder="What are you doing today?"]').exists()).toBe(true)
     expect(mockApi.post).not.toHaveBeenCalled()
+  })
+
+  it('focusing the homepage prompt creates a New Conversation and focuses the chat input', async () => {
+    const createdConversation = {
+      id: 'conv-home-1',
+      title: 'New Conversation',
+      project_id: 'project-1',
+      project_name: 'Production',
+      project_archived_at: null,
+      created_at: '2026-10-20T12:00:00Z',
+      updated_at: '2026-10-20T12:00:00Z',
+      archived_at: null,
+    }
+    mockConversationsApi.list.mockResolvedValue({ data: [] } as never)
+    mockConversationsApi.get.mockResolvedValue({ data: createdConversation } as never)
+    mockRunsApi.getSnapshot.mockResolvedValue({
+      data: { conversation_id: 'conv-home-1', sequence: 0, events: [], runs: [] },
+    } as never)
+    mockApi.get.mockImplementation((async (url: string) => {
+      if (url === '/conversations/conv-home-1/messages') return { data: [] }
+      return healthyChatApiGet(url)
+    }) as never)
+    mockApi.post.mockResolvedValue({ data: createdConversation } as never)
+    const { wrapper, router } = await mountWithRouter(ChatView, '/')
+    await vi.waitFor(() => expect(mockConversationsApi.list).toHaveBeenCalledWith('active'))
+    await nextTick()
+
+    document.body.appendChild(wrapper.element)
+
+    const homePrompt = wrapper.get('[data-testid="home-prompt-input"]')
+    await homePrompt.trigger('focus')
+
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/conversation/conv-home-1')
+      expect(document.activeElement?.id).toBe('message')
+    }, { timeout: wait })
+    expect(wrapper.text()).toContain('No messages yet. Start a conversation!')
+    wrapper.element.remove()
   })
 
   it('shows a conversation link error without retaining the previous conversation content', async () => {
@@ -788,7 +828,7 @@ describe('ChatView', () => {
 
     expect(useChatStore().currentConversation).toBeNull()
     expect(wrapper.text()).not.toContain('Old content')
-    expect(wrapper.text()).toContain('Start a conversation')
+    expect(wrapper.find('[data-testid="home-prompt-input"]').exists()).toBe(true)
   })
 
   it('shows a generated conversation title in the active chat header', async () => {
@@ -875,17 +915,31 @@ describe('ChatView', () => {
     expect(content.lastIndexOf('Brave Search')).toBeLessThan(content.indexOf('Second answer'))
   })
 
-  it('opens conversation files from the header in a right-side panel', async () => {
+  it('opens conversation files from the header in a side-by-side right pane without closing on chat interaction', async () => {
     const { wrapper } = await mountWithRouter(ChatView, '/')
     await vi.waitFor(() => expect(wrapper.text()).toContain('Deploy pipeline'), { timeout: wait })
     await findByText(wrapper, 'Deploy pipeline')!.trigger('click')
     await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
 
-    const panel = document.body.querySelector('[data-testid="conversation-files-panel"]')
-    expect(panel).toBeTruthy()
-    expect(panel?.textContent).toContain('No saved files')
+    const panel = wrapper.find('[data-testid="conversation-files-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.element.tagName).toBe('ASIDE')
+    expect(panel.attributes('role')).not.toBe('dialog')
+    expect(panel.text()).toContain('No saved files')
+    expect(wrapper.find('[data-testid="chat-main"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="conversation-files-toggle"]').exists()).toBe(false)
+
+    // Interacting with the chat area keeps the side pane open.
+    await wrapper.get('[data-testid="chat-main"]').trigger('click')
+    const composer = wrapper.get('textarea')
+    await composer.setValue('Working alongside files')
+    expect(wrapper.find('[data-testid="conversation-files-panel"]').exists()).toBe(true)
+    expect((composer.element as HTMLTextAreaElement).value).toBe('Working alongside files')
+
+    // The panel's own Close button closes it.
+    await panel.get('[aria-label="Close"]').trigger('click')
+    expect(wrapper.find('[data-testid="conversation-files-panel"]').exists()).toBe(false)
   })
 
   it('loads and reads retained conversation files by exact snapshot ID', async () => {
@@ -919,14 +973,14 @@ describe('ChatView', () => {
     await vi.waitFor(() => expect(mockWorkspaceApi.get).toHaveBeenCalledWith('c1', { limit: 50, cursor: undefined }), { timeout: wait })
 
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-    const readFile = document.body.querySelector<HTMLButtonElement>(
+    const readFile = wrapper.element.querySelector<HTMLButtonElement>(
       '[aria-label="Preview search-results.json"]',
     )
     expect(readFile).toBeTruthy()
     readFile!.click()
     await nextTick()
-    await vi.waitFor(() => expect(document.body.textContent).toContain('<script>kept as text</script>'), { timeout: wait })
-    expect(document.body.querySelector('[data-testid="selected-file-content"] script')).toBeNull()
+    await vi.waitFor(() => expect(wrapper.text()).toContain('<script>kept as text</script>'), { timeout: wait })
+    expect(wrapper.element.querySelector('[data-testid="selected-file-content"] script')).toBeNull()
     expect(mockWorkspaceApi.readFile).toHaveBeenCalledWith('c1', 'snapshot-1', { max_bytes: 16 * 1024 })
     expect(wrapper.text()).not.toContain('/home/')
   })
@@ -968,7 +1022,7 @@ describe('ChatView', () => {
 
     await vi.waitFor(() => expect(mockWorkspaceApi.get).toHaveBeenCalledTimes(2), { timeout: wait })
     await vi.waitFor(() => {
-      expect(document.body.querySelector('[data-artifact-id="search-artifact-1"]')).toBeTruthy()
+      expect(wrapper.element.querySelector('[data-artifact-id="search-artifact-1"]')).toBeTruthy()
     }, { timeout: wait })
   })
 
@@ -1109,12 +1163,20 @@ describe('ChatView', () => {
     expect(mockApi.get.mock.calls.length).toBe(getBefore + 1)
   })
 
-  it('logout clears chat state and returns to login', async () => {
-    const { wrapper, router } = await mountWithRouter(ChatView, '/')
+  it('logout from Profile page clears chat state and returns to login', async () => {
+    localStorage.removeItem('openship-feature-menu-open')
+    const { wrapper: chatWrapper } = await mountWithRouter(ChatView, '/')
+    expect(chatWrapper.text()).not.toContain('Sign Out')
+    await chatWrapper.get('[data-testid="feature-menu-toggle"]').trigger('click')
+    expect(chatWrapper.get('a[aria-label="Profile"]').attributes('href')).toBe('/profile')
+
+    const { wrapper, router } = await mountWithRouter(ProfileView, '/profile')
     const auth = useAuthStore()
     const connectorState = useConnectorsStore()
+    const chat = useChatStore()
     auth.token = 'test-token'
     auth.user = fixtureUser
+    chat.conversations = [...fixtureConversations]
     connectorState.connectors = [{
       id: 'global-brave', kind: 'brave', visibility: 'global', name: 'Shared Brave',
       status: 'configured', revision: 1, is_default: true,
@@ -1130,25 +1192,13 @@ describe('ChatView', () => {
       { timeout: wait },
     )
 
-    const allButtons = wrapper.findAll('button')
-    const userBtnIdx = allButtons.findIndex((b) => b.text().includes('testuser'))
-    await allButtons[userBtnIdx].trigger('click')
-    await nextTick()
-    const signOutBtn = allButtons.find((b) => b.text().includes('Sign Out'))
-    if (!signOutBtn) {
-      // Re-query since the dropdown adds new buttons.
-      const freshButtons = wrapper.findAll('button')
-      const freshIdx = freshButtons.findIndex((b) => b.text().includes('Sign Out'))
-      expect(freshIdx).toBeGreaterThanOrEqual(0)
-      await freshButtons[freshIdx].trigger('click')
-    } else {
-      await signOutBtn.trigger('click')
-    }
+    const signOutBtn = wrapper.findAll('button').find((b) => b.text().includes('Sign Out'))
+    expect(signOutBtn).toBeTruthy()
+    await signOutBtn!.trigger('click')
 
     expect(auth.token).toBeNull()
     expect(auth.user).toBeNull()
     expect(localStorage.getItem('access_token')).toBeNull()
-    const chat = useChatStore()
     expect(chat.messages).toEqual([])
     expect(chat.conversations).toEqual([])
     expect(chat.error).toBeNull()
@@ -1353,16 +1403,15 @@ describe('ChatView', () => {
       },
       { timeout: wait },
     )
-    expect(wrapper.text()).toContain('Start a conversation')
+    expect(wrapper.find('[data-testid="home-ship-art"]').exists()).toBe(true)
     expect(fixtureConversations).toHaveLength(2)
   })
 
-  // 19D: the folded v6 surfaces mount in the REAL ChatView tree — the
-  // session card from `sessionCards` and the task-group labels from the
-  // store's NAMED linkage. Audit run cards stay their own entries; the
-  // origin/successor lineage shares ONE task group without any run
-  // identity being rewritten.
-  it('mounts the folded session card and task-group labels on a v6 reload', async () => {
+  // 19D: the folded v6 task-group labels mount in the REAL ChatView tree
+  // from the store's NAMED linkage. Audit run cards stay their own entries;
+  // the origin/successor lineage shares ONE task group without any run
+  // identity being rewritten. The redundant SessionStatus box stays hidden.
+  it('mounts task-group labels on a v6 reload without rendering the session-status banner', async () => {
     const taskUuid = (n: string) => `${n}1111111-1111-1111-1111-111111111111`
     const taskId = taskUuid('1')
     const originRun = taskUuid('2')
@@ -1416,14 +1465,14 @@ describe('ChatView', () => {
     )
     await vi.waitFor(
       () => {
-        expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="run-lane-task"]').exists()).toBe(true)
       },
       { timeout: wait },
     )
 
-    // `idle` renders its WORD with NO completion affordance (P8 mirror).
-    expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="session-status-word"]').text()).toBe('Idle')
+    // The standalone session-status banner is removed; task-group labels and
+    // completion state remain clean (no false Completed label).
+    expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(false)
     expect(wrapper.text().includes('Completed')).toBe(false)
 
     // One task group across the lineage: the successor's audit card names
@@ -1474,20 +1523,20 @@ describe('ChatView', () => {
       await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
       await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
 
-      const workspaceTab = document.body.querySelector<HTMLButtonElement>('[data-testid="tab-workspace-files"]')!
+      const workspaceTab = wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-workspace-files"]')!
       expect(workspaceTab).toBeTruthy()
       workspaceTab.click()
       await vi.waitFor(() => expect(mockWorkspaceApi.getTree).toHaveBeenCalledWith('c1', { path: '.', depth: 1, limit: 100, cursor: undefined }), { timeout: wait })
 
-      await vi.waitFor(() => expect(document.body.querySelector('[aria-label="Open directory src"]')).toBeTruthy(), { timeout: wait })
-      document.body.querySelector<HTMLButtonElement>('[aria-label="Open directory src"]')!.click()
+      await vi.waitFor(() => expect(wrapper.element.querySelector('[aria-label="Open directory src"]')).toBeTruthy(), { timeout: wait })
+      wrapper.element.querySelector<HTMLButtonElement>('[aria-label="Open directory src"]')!.click()
       await vi.waitFor(() => expect(mockWorkspaceApi.getTree).toHaveBeenCalledWith('c1', { path: 'src', depth: 1, limit: 100, cursor: undefined }), { timeout: wait })
 
-      await vi.waitFor(() => expect(document.body.querySelector('[aria-label="Preview main.py"]')).toBeTruthy(), { timeout: wait })
-      document.body.querySelector<HTMLButtonElement>('[aria-label="Preview main.py"]')!.click()
-      await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-file-preview"]')?.textContent).toContain('1: print("ok")'), { timeout: wait })
+      await vi.waitFor(() => expect(wrapper.element.querySelector('[aria-label="Preview main.py"]')).toBeTruthy(), { timeout: wait })
+      wrapper.element.querySelector<HTMLButtonElement>('[aria-label="Preview main.py"]')!.click()
+      await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-file-preview"]')?.textContent).toContain('1: print("ok")'), { timeout: wait })
 
-      document.body.querySelector<HTMLButtonElement>('[aria-label="Download main.py"]')!.click()
+      wrapper.element.querySelector<HTMLButtonElement>('[aria-label="Download main.py"]')!.click()
       await vi.waitFor(() => expect(mockWorkspaceApi.downloadPath).toHaveBeenCalledWith('c1', 'src/main.py'), { timeout: wait })
       expect(click).toHaveBeenCalledTimes(1)
     } finally {
@@ -1560,12 +1609,12 @@ describe('ChatView', () => {
     await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
 
-    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-workspace-files"]')!.click()
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="register-workspace-file-button"]')).toBeTruthy(), { timeout: wait })
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-workspace-files"]')!.click()
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="register-workspace-file-button"]')).toBeTruthy(), { timeout: wait })
 
-    document.body.querySelector<HTMLButtonElement>('[data-testid="register-workspace-file-button"]')!.click()
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="register-workspace-file-button"]')!.click()
     await vi.waitFor(() => expect(mockWorkspaceApi.registerArtifact).toHaveBeenCalledWith('c1', { path: 'src/main.py' }), { timeout: wait })
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-entry-artifact-badge"]')).toBeTruthy(), { timeout: wait })
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-entry-artifact-badge"]')).toBeTruthy(), { timeout: wait })
 
     useChatStore().processDurableEvent({
       id: 'evt-file-synced-1',
@@ -1578,7 +1627,7 @@ describe('ChatView', () => {
     } as never)
 
     await vi.waitFor(() => expect(mockWorkspaceApi.getTree).toHaveBeenCalledTimes(2), { timeout: wait })
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-entry-synced-badge"]')).toBeTruthy(), { timeout: wait })
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-entry-synced-badge"]')).toBeTruthy(), { timeout: wait })
     wrapper.unmount()
   })
 
@@ -1642,8 +1691,8 @@ describe('ChatView', () => {
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
 
     // A run registers the file. The event it publishes names the artifact and
     // carries NO workspace path, and the artifact list carries no path either:
@@ -1679,13 +1728,13 @@ describe('ChatView', () => {
     } as never)
 
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('out/report.md'), { timeout: wait })
 
     // Badge correlation is the exact path, never the basename: the sibling file
     // named report.md at an unregistered path stays unbadged.
-    expect(document.body.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
-    expect(document.body.querySelector('[data-entry-path="notes/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    expect(wrapper.element.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-entry-path="notes/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
     wrapper.unmount()
   })
 
@@ -1714,8 +1763,8 @@ describe('ChatView', () => {
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
 
     const register = registerOperation('op-register-w14b', 'run-1', '2026-10-20T12:00:00Z', 'out/report.md', 'artifact-run-1')
     useChatStore().toolOperationsByConversation.set('c1', new Map([[register.id, register]]))
@@ -1729,7 +1778,7 @@ describe('ChatView', () => {
       created_at: '',
     } as never)
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('out/report.md'), { timeout: wait })
 
     // The run moves the file and reaches its terminal event: the panel reloads
@@ -1750,15 +1799,15 @@ describe('ChatView', () => {
     } as never)
 
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('final/report.md'), { timeout: wait })
 
-    const rows = document.body.querySelectorAll('[data-artifact-id="artifact-run-1"]')
+    const rows = wrapper.element.querySelectorAll('[data-artifact-id="artifact-run-1"]')
     expect(rows).toHaveLength(1)
-    const panel = document.body.querySelector('[data-testid="conversation-files-panel"]')
+    const panel = wrapper.element.querySelector('[data-testid="conversation-files-panel"]')
     expect(panel?.textContent).not.toContain('out/report.md')
-    expect(document.body.querySelector('[data-entry-path="final/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
-    expect(document.body.querySelector('[data-entry-path="out/report.md"]')).toBeNull()
+    expect(wrapper.element.querySelector('[data-entry-path="final/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-entry-path="out/report.md"]')).toBeNull()
     wrapper.unmount()
   })
 
@@ -1777,8 +1826,8 @@ describe('ChatView', () => {
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
 
     // The move lands in the store first while it happened second: the map
     // replays the register at 12:00:00, then the 12:00:05 move of its directory.
@@ -1799,9 +1848,9 @@ describe('ChatView', () => {
     } as never)
 
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('ship/report.md'), { timeout: wait })
-    expect(document.body.querySelector('[data-entry-path="ship/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-entry-path="ship/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
     wrapper.unmount()
   })
 
@@ -1822,8 +1871,8 @@ describe('ChatView', () => {
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
 
     const register = registerOperation('op-register-w12a', 'run-1', '2026-10-20T12:00:00Z', 'out/report.md', 'artifact-run-1')
     useChatStore().toolOperationsByConversation.set('c1', new Map([[register.id, register]]))
@@ -1837,9 +1886,9 @@ describe('ChatView', () => {
       created_at: '',
     } as never)
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('out/report.md'), { timeout: wait })
-    expect(document.body.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
 
     // The run deletes the file and reaches its terminal event: the row stays
     // (the artifact survives the unlink), but the mapping to the gone path
@@ -1860,10 +1909,10 @@ describe('ChatView', () => {
     } as never)
 
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]'),
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]'),
     ).toBeNull(), { timeout: wait })
-    expect(document.body.querySelector('[data-artifact-id="artifact-run-1"]')).toBeTruthy()
-    expect(document.body.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-run-1"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
     wrapper.unmount()
   })
 
@@ -1891,8 +1940,8 @@ describe('ChatView', () => {
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
 
     const registerReport = registerOperation('op-register-w12b1', 'run-1', '2026-10-20T12:00:00Z', 'out/report.md', 'artifact-run-1', [report])
     const registerNotes = registerOperation('op-register-w12b2', 'run-1', '2026-10-20T12:00:01Z', 'out/notes.md', 'artifact-run-2', [notes])
@@ -1912,13 +1961,13 @@ describe('ChatView', () => {
       created_at: '',
     } as never)
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('out/report.md'), { timeout: wait })
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('out/notes.md'), { timeout: wait })
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-3"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-3"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('keep/other.md'), { timeout: wait })
 
     // The run deletes the directory and reaches its terminal event: every
@@ -1942,18 +1991,18 @@ describe('ChatView', () => {
     } as never)
 
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]'),
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]'),
     ).toBeNull(), { timeout: wait })
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]'),
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]'),
     ).toBeNull(), { timeout: wait })
-    expect(document.body.querySelector('[data-artifact-id="artifact-run-1"]')).toBeTruthy()
-    expect(document.body.querySelector('[data-artifact-id="artifact-run-2"]')).toBeTruthy()
-    expect(document.body.querySelector('[data-artifact-id="artifact-run-3"]')).toBeTruthy()
-    expect(document.body.querySelector('[data-artifact-id="artifact-run-3"] [data-testid="conversation-file-path"]')?.textContent).toBe('keep/other.md')
-    expect(document.body.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
-    expect(document.body.querySelector('[data-entry-path="out/notes.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
-    expect(document.body.querySelector('[data-entry-path="keep/other.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-run-1"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-run-2"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-run-3"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-run-3"] [data-testid="conversation-file-path"]')?.textContent).toBe('keep/other.md')
+    expect(wrapper.element.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    expect(wrapper.element.querySelector('[data-entry-path="out/notes.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    expect(wrapper.element.querySelector('[data-entry-path="keep/other.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
     wrapper.unmount()
   })
 
@@ -2041,8 +2090,8 @@ describe('ChatView', () => {
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
 
     const registerReport = registerOperation('op-register-w12c1', 'run-1', '2026-10-20T12:00:00Z', 'out/report.md', 'artifact-run-1', [report])
     const registerDraft = registerOperation('op-register-w12c2', 'run-1', '2026-10-20T12:00:01Z', 'draft/report.md', 'artifact-run-2', [draft])
@@ -2060,10 +2109,10 @@ describe('ChatView', () => {
       created_at: '',
     } as never)
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('out/report.md'), { timeout: wait })
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('draft/report.md'), { timeout: wait })
 
     // An overwrite move replaces the bytes at dst_path. The moving artifact
@@ -2088,14 +2137,14 @@ describe('ChatView', () => {
     } as never)
 
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-2"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('out/report.md'), { timeout: wait })
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]'),
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]'),
     ).toBeNull(), { timeout: wait })
-    expect(document.body.querySelector('[data-artifact-id="artifact-run-1"]')).toBeTruthy()
-    expect(document.body.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
-    expect(document.body.querySelector('[data-entry-path="draft/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-run-1"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-entry-path="out/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-entry-path="draft/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeNull()
     wrapper.unmount()
   })
 
@@ -2114,8 +2163,8 @@ describe('ChatView', () => {
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
 
     // Two operations 0.4 ms apart: both truncate to the SAME millisecond under
     // Date.parse (.100000 and .100500 seconds -> 100 ms), and the API orders
@@ -2141,9 +2190,9 @@ describe('ChatView', () => {
     } as never)
 
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-run-1"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('ship/report.md'), { timeout: wait })
-    expect(document.body.querySelector('[data-entry-path="ship/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-entry-path="ship/report.md"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
     wrapper.unmount()
   })
 
@@ -2180,25 +2229,25 @@ describe('ChatView', () => {
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="register-workspace-file-button"]')).toBeTruthy(), { timeout: wait })
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="register-workspace-file-button"]')).toBeTruthy(), { timeout: wait })
 
-    document.body.querySelector<HTMLButtonElement>('[data-testid="register-workspace-file-button"]')!.click()
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="register-workspace-file-button"]')!.click()
     await vi.waitFor(() => expect(mockWorkspaceApi.registerArtifact).toHaveBeenCalledWith('c1', { path: 'src/main.py' }), { timeout: wait })
-    await vi.waitFor(() => expect(document.body.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy(), { timeout: wait })
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy(), { timeout: wait })
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-reg-w12"] [data-testid="conversation-file-path"]')?.textContent,
+      wrapper.element.querySelector('[data-artifact-id="artifact-reg-w12"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('src/main.py'), { timeout: wait })
 
     // A panel refresh (close and reopen): the view stays mounted, so the
     // pairing made from the register RESPONSE survives.
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
     await wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="tab-all-files"]')).toBeTruthy(), { timeout: wait })
-    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
-    expect(document.body.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
-    expect(document.body.querySelector('[data-artifact-id="artifact-reg-w12"] [data-testid="conversation-file-path"]')?.textContent).toBe('src/main.py')
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="tab-all-files"]')).toBeTruthy(), { timeout: wait })
+    wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(wrapper.element.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+    expect(wrapper.element.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-reg-w12"] [data-testid="conversation-file-path"]')?.textContent).toBe('src/main.py')
 
     wrapper.unmount()
 
@@ -2209,13 +2258,13 @@ describe('ChatView', () => {
     const reload = await mountWithRouter(ChatView, '/conversation/c1')
     await vi.waitFor(() => expect(reload.wrapper.find('[data-testid="conversation-files-trigger"]').exists()).toBe(true), { timeout: wait })
     await reload.wrapper.get('[data-testid="conversation-files-trigger"]').trigger('click')
-    document.body.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
-    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
-    await vi.waitFor(() => expect(document.body.querySelector('[data-artifact-id="artifact-reg-w12"]')).toBeTruthy(), { timeout: wait })
+    reload.wrapper.element.querySelector<HTMLButtonElement>('[data-testid="tab-all-files"]')!.click()
+    await vi.waitFor(() => expect(reload.wrapper.element.querySelector('[data-testid="workspace-tree-list"]')).toBeTruthy(), { timeout: wait })
+    await vi.waitFor(() => expect(reload.wrapper.element.querySelector('[data-artifact-id="artifact-reg-w12"]')).toBeTruthy(), { timeout: wait })
     await vi.waitFor(() => expect(
-      document.body.querySelector('[data-artifact-id="artifact-reg-w12"] [data-testid="conversation-file-path"]')?.textContent,
+      reload.wrapper.element.querySelector('[data-artifact-id="artifact-reg-w12"] [data-testid="conversation-file-path"]')?.textContent,
     ).toBe('src/main.py'), { timeout: wait })
-    expect(document.body.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
+    expect(reload.wrapper.element.querySelector('[data-entry-path="src/main.py"] [data-testid="workspace-entry-artifact-badge"]')).toBeTruthy()
     reload.wrapper.unmount()
   })
 
@@ -2233,15 +2282,15 @@ describe('ChatView', () => {
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await openAllFilesTab(wrapper)
     // The reload seeds the mapping from the durable row.
-    expect(mappedPath('artifact-reg-k1')).toBe('out/a')
+    expect(mappedPath(wrapper, 'artifact-reg-k1')).toBe('out/a')
 
     const del = deleteOperation('op-delete-k1', 'run-1', '2026-10-20T12:00:00Z', 'out/a')
     useChatStore().toolOperationsByConversation.set('c1', new Map([[del.id, del]]))
     terminalRunEvent('evt-run-succeeded-k1', 1)
     await settle()
 
-    expect(mappedPath('artifact-reg-k1')).toBe('out/a')
-    expect(entryBadge('out/a')).toBe(true)
+    expect(mappedPath(wrapper, 'artifact-reg-k1')).toBe('out/a')
+    expect(entryBadge(wrapper, 'out/a')).toBe(true)
     wrapper.unmount()
   })
 
@@ -2259,16 +2308,16 @@ describe('ChatView', () => {
 
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await openAllFilesTab(wrapper)
-    expect(mappedPath('artifact-reg-k2')).toBe('out/a')
+    expect(mappedPath(wrapper, 'artifact-reg-k2')).toBe('out/a')
 
     const move = moveOperation('op-move-k2', 'run-1', '2026-10-20T12:00:00Z', 'out/a', 'out/b')
     useChatStore().toolOperationsByConversation.set('c1', new Map([[move.id, move]]))
     terminalRunEvent('evt-run-succeeded-k2', 1)
     await settle()
 
-    expect(mappedPath('artifact-reg-k2')).toBe('out/a')
-    expect(entryBadge('out/a')).toBe(true)
-    expect(entryBadge('out/b')).toBe(false)
+    expect(mappedPath(wrapper, 'artifact-reg-k2')).toBe('out/a')
+    expect(entryBadge(wrapper, 'out/a')).toBe(true)
+    expect(entryBadge(wrapper, 'out/b')).toBe(false)
     wrapper.unmount()
   })
 
@@ -2298,10 +2347,10 @@ describe('ChatView', () => {
 
     // The moving artifact of the t0 move owns the destination; the t1
     // registration is not cleared by it.
-    expect(mappedPath('artifact-run-k3')).toBe('out/a')
-    expect(mappedPath('artifact-reg-k3')).toBe('out/a')
-    expect(document.body.querySelector('[data-artifact-id="artifact-reg-k3"]')).toBeTruthy()
-    expect(entryBadge('out/a')).toBe(true)
+    expect(mappedPath(wrapper, 'artifact-run-k3')).toBe('out/a')
+    expect(mappedPath(wrapper, 'artifact-reg-k3')).toBe('out/a')
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-reg-k3"]')).toBeTruthy()
+    expect(entryBadge(wrapper, 'out/a')).toBe(true)
     wrapper.unmount()
   })
 
@@ -2322,22 +2371,22 @@ describe('ChatView', () => {
 
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await openAllFilesTab(wrapper)
-    expect(mappedPath('artifact-reg-k4')).toBe('out/report.md')
-    expect(mappedPath('artifact-reg-k4b')).toBe('out/notes/deep.md')
+    expect(mappedPath(wrapper, 'artifact-reg-k4')).toBe('out/report.md')
+    expect(mappedPath(wrapper, 'artifact-reg-k4b')).toBe('out/notes/deep.md')
 
     const del = deleteOperation('op-delete-k4', 'run-1', '2026-10-20T12:00:20Z', 'out')
     useChatStore().toolOperationsByConversation.set('c1', new Map([[del.id, del]]))
     terminalRunEvent('evt-run-succeeded-k4', 1)
     await settle()
 
-    expect(mappedPath('artifact-reg-k4')).toBeNull()
-    expect(mappedPath('artifact-reg-k4b')).toBeNull()
-    expect(mappedPath('artifact-reg-k4c')).toBe('keep/other.md')
-    expect(document.body.querySelector('[data-artifact-id="artifact-reg-k4"]')).toBeTruthy()
-    expect(document.body.querySelector('[data-artifact-id="artifact-reg-k4b"]')).toBeTruthy()
-    expect(entryBadge('out/report.md')).toBe(false)
-    expect(entryBadge('out/notes/deep.md')).toBe(false)
-    expect(entryBadge('keep/other.md')).toBe(true)
+    expect(mappedPath(wrapper, 'artifact-reg-k4')).toBeNull()
+    expect(mappedPath(wrapper, 'artifact-reg-k4b')).toBeNull()
+    expect(mappedPath(wrapper, 'artifact-reg-k4c')).toBe('keep/other.md')
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-reg-k4"]')).toBeTruthy()
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-reg-k4b"]')).toBeTruthy()
+    expect(entryBadge(wrapper, 'out/report.md')).toBe(false)
+    expect(entryBadge(wrapper, 'out/notes/deep.md')).toBe(false)
+    expect(entryBadge(wrapper, 'keep/other.md')).toBe(true)
     wrapper.unmount()
   })
 
@@ -2357,8 +2406,8 @@ describe('ChatView', () => {
     terminalRunEvent('evt-run-succeeded-k5', 1)
     await settle()
 
-    expect(mappedPath('artifact-run-1')).toBe('ship/report.md')
-    expect(entryBadge('ship/report.md')).toBe(true)
+    expect(mappedPath(wrapper, 'artifact-run-1')).toBe('ship/report.md')
+    expect(entryBadge(wrapper, 'ship/report.md')).toBe(true)
     wrapper.unmount()
   })
 
@@ -2372,16 +2421,16 @@ describe('ChatView', () => {
 
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await openAllFilesTab(wrapper)
-    expect(mappedPath('artifact-reg-k6')).toBe('out/a')
+    expect(mappedPath(wrapper, 'artifact-reg-k6')).toBe('out/a')
 
     const del = deleteOperation('op-delete-k6', 'run-1', '2026-10-20T12:00:00Z', 'out/a')
     useChatStore().toolOperationsByConversation.set('c1', new Map([[del.id, del]]))
     terminalRunEvent('evt-run-succeeded-k6', 1)
     await settle()
 
-    expect(mappedPath('artifact-reg-k6')).toBeNull()
-    expect(document.body.querySelector('[data-artifact-id="artifact-reg-k6"]')).toBeTruthy()
-    expect(entryBadge('out/a')).toBe(false)
+    expect(mappedPath(wrapper, 'artifact-reg-k6')).toBeNull()
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-reg-k6"]')).toBeTruthy()
+    expect(entryBadge(wrapper, 'out/a')).toBe(false)
     wrapper.unmount()
   })
 
@@ -2402,8 +2451,8 @@ describe('ChatView', () => {
     terminalRunEvent('evt-run-succeeded-k7', 1)
     await settle()
 
-    expect(mappedPath('artifact-run-1')).toBe('ship/report.md')
-    expect(entryBadge('ship/report.md')).toBe(true)
+    expect(mappedPath(wrapper, 'artifact-run-1')).toBe('ship/report.md')
+    expect(entryBadge(wrapper, 'ship/report.md')).toBe(true)
     wrapper.unmount()
   })
 
@@ -2424,8 +2473,8 @@ describe('ChatView', () => {
 
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await openAllFilesTab(wrapper)
-    expect(mappedPath('artifact-reg-k8a')).toBe('out/a')
-    expect(mappedPath('artifact-reg-k8b')).toBe('out/b')
+    expect(mappedPath(wrapper, 'artifact-reg-k8a')).toBe('out/a')
+    expect(mappedPath(wrapper, 'artifact-reg-k8b')).toBe('out/b')
 
     const delA = deleteOperation('op-delete-k8a', 'run-1', '2026-10-20T07:00:00.100000-05:00', 'out/a')
     const delB = deleteOperation('op-delete-k8b', 'run-1', '2026-10-20T12:00:00.199999Z', 'out/b')
@@ -2433,10 +2482,10 @@ describe('ChatView', () => {
     terminalRunEvent('evt-run-succeeded-k8', 1)
     await settle()
 
-    expect(mappedPath('artifact-reg-k8a')).toBeNull()
-    expect(mappedPath('artifact-reg-k8b')).toBe('out/b')
-    expect(entryBadge('out/a')).toBe(false)
-    expect(entryBadge('out/b')).toBe(true)
+    expect(mappedPath(wrapper, 'artifact-reg-k8a')).toBeNull()
+    expect(mappedPath(wrapper, 'artifact-reg-k8b')).toBe('out/b')
+    expect(entryBadge(wrapper, 'out/a')).toBe(false)
+    expect(entryBadge(wrapper, 'out/b')).toBe(true)
     wrapper.unmount()
   })
 
@@ -2460,9 +2509,9 @@ describe('ChatView', () => {
     terminalRunEvent('evt-run-succeeded-k9', 1)
     await settle()
 
-    expect(mappedPath('artifact-run-1')).toBe('out/report.md')
-    expect(entryBadge('out/report.md')).toBe(true)
-    expect(entryBadge('ship/report.md')).toBe(false)
+    expect(mappedPath(wrapper, 'artifact-run-1')).toBe('out/report.md')
+    expect(entryBadge(wrapper, 'out/report.md')).toBe(true)
+    expect(entryBadge(wrapper, 'ship/report.md')).toBe(false)
     wrapper.unmount()
   })
 
@@ -2481,16 +2530,16 @@ describe('ChatView', () => {
 
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await openAllFilesTab(wrapper)
-    expect(mappedPath('artifact-reg-k10')).toBe('out/b')
+    expect(mappedPath(wrapper, 'artifact-reg-k10')).toBe('out/b')
 
     const register = registerOperation('op-register-k10', 'run-1', '2026-10-20T12:00:00Z', 'out/a', 'artifact-reg-k10')
     useChatStore().toolOperationsByConversation.set('c1', new Map([[register.id, register]]))
     terminalRunEvent('evt-run-succeeded-k10', 1)
     await settle()
 
-    expect(mappedPath('artifact-reg-k10')).toBe('out/b')
-    expect(entryBadge('out/b')).toBe(true)
-    expect(entryBadge('out/a')).toBe(false)
+    expect(mappedPath(wrapper, 'artifact-reg-k10')).toBe('out/b')
+    expect(entryBadge(wrapper, 'out/b')).toBe(true)
+    expect(entryBadge(wrapper, 'out/a')).toBe(false)
     wrapper.unmount()
   })
 
@@ -2511,8 +2560,8 @@ describe('ChatView', () => {
 
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await openAllFilesTab(wrapper)
-    expect(mappedPath('artifact-reg-k11')).toBe('out/old.md')
-    expect(mappedPath('artifact-seed-k11')).toBe('out/a')
+    expect(mappedPath(wrapper, 'artifact-reg-k11')).toBe('out/old.md')
+    expect(mappedPath(wrapper, 'artifact-seed-k11')).toBe('out/a')
 
     const register = registerOperation('op-register-k11', 'run-1', instant, 'out/a', 'artifact-reg-k11', [
       artifactSummary('artifact-reg-k11', 'main.py', instant),
@@ -2523,11 +2572,11 @@ describe('ChatView', () => {
 
     // The register at the mapping's OWN instant applies (inclusive baseline):
     // the registered artifact carries the operation's path...
-    expect(mappedPath('artifact-reg-k11')).toBe('out/a')
+    expect(mappedPath(wrapper, 'artifact-reg-k11')).toBe('out/a')
     // ...and the seeded mapping of the different artifact on that path stands.
-    expect(mappedPath('artifact-seed-k11')).toBe('out/a')
-    expect(entryBadge('out/a')).toBe(true)
-    expect(entryBadge('out/old.md')).toBe(false)
+    expect(mappedPath(wrapper, 'artifact-seed-k11')).toBe('out/a')
+    expect(entryBadge(wrapper, 'out/a')).toBe(true)
+    expect(entryBadge(wrapper, 'out/old.md')).toBe(false)
     wrapper.unmount()
   })
 
@@ -2549,8 +2598,8 @@ describe('ChatView', () => {
 
     const { wrapper } = await mountWithRouter(ChatView, '/conversation/c1')
     await openAllFilesTab(wrapper)
-    expect(mappedPath('artifact-reg-k12')).toBe('out/a')
-    expect(mappedPath('artifact-reg-k12b')).toBe('out/notes/deep.md')
+    expect(mappedPath(wrapper, 'artifact-reg-k12')).toBe('out/a')
+    expect(mappedPath(wrapper, 'artifact-reg-k12b')).toBe('out/notes/deep.md')
 
     const del = deleteOperation('op-delete-k12', 'run-1', '2026-10-20T12:00:00Z', 'out/a')
     const move = moveOperation('op-move-k12', 'run-1', '2026-10-20T12:00:05Z', 'out', 'ship')
@@ -2558,12 +2607,12 @@ describe('ChatView', () => {
     terminalRunEvent('evt-run-succeeded-k12', 1)
     await settle()
 
-    expect(mappedPath('artifact-reg-k12')).toBeNull()
-    expect(mappedPath('artifact-reg-k12b')).toBe('ship/notes/deep.md')
+    expect(mappedPath(wrapper, 'artifact-reg-k12')).toBeNull()
+    expect(mappedPath(wrapper, 'artifact-reg-k12b')).toBe('ship/notes/deep.md')
     // The artifact rows outlive the files: the dropped mapping leaves the row.
-    expect(document.body.querySelector('[data-artifact-id="artifact-reg-k12"]')).toBeTruthy()
-    expect(entryBadge('out/a')).toBe(false)
-    expect(entryBadge('ship/notes/deep.md')).toBe(true)
+    expect(wrapper.element.querySelector('[data-artifact-id="artifact-reg-k12"]')).toBeTruthy()
+    expect(entryBadge(wrapper, 'out/a')).toBe(false)
+    expect(entryBadge(wrapper, 'ship/notes/deep.md')).toBe(true)
     wrapper.unmount()
   })
 })

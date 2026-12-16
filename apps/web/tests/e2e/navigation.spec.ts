@@ -23,10 +23,17 @@ test('a bookmarked conversation survives refresh and browser history navigation'
   await page.goForward()
   await expect(page.getByText('Staging deployed successfully.', { exact: true })).toBeVisible()
 
-  await page.getByRole('link', { name: 'Agent Workspace' }).click()
+  await page.getByRole('link', { name: 'OpenShip' }).click()
   await expect(page).toHaveURL(/\/$/)
   await expect(page.getByTestId('empty-state')).toBeVisible()
+  await expect(page.getByTestId('home-ship-art')).toBeVisible()
   await expect(page.getByText('Staging deployed successfully.', { exact: true })).toHaveCount(0)
+
+  const homePrompt = page.getByPlaceholder('What are you doing today?')
+  await expect(homePrompt).toBeVisible()
+  await homePrompt.click()
+  await expect(page).toHaveURL(/\/conversation\//)
+  await expect(page.getByLabel('Message')).toBeFocused()
 })
 
 test('signing in returns to the bookmarked conversation', async ({ page }) => {

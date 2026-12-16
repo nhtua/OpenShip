@@ -171,9 +171,7 @@ test('preserves conversation identity and file bytes through archive and restore
   await proxyApiToDisposableStack(page)
   await page.goto('/')
   await page.getByRole('button', { name: `Open conversation ${conversation.title}` }).click()
-  const actions = page.getByRole('button', { name: `Conversation actions for ${conversation.title}` })
-  await actions.click()
-  await page.getByRole('menuitem', { name: 'Archive' }).click()
+  await page.getByRole('button', { name: `Archive conversation ${conversation.title}` }).click()
   await expect(page.getByTestId('archived-conversation-banner')).toContainText('saved resources are unchanged')
 
   const activeAfterArchive = await json<Array<{ id: string }>>(request, '/workspace/conversations?state=active', token)
@@ -200,8 +198,8 @@ test('preserves conversation identity and file bytes through archive and restore
   const download = await downloadReady
   expect(await readFile((await download.path())!)).toEqual(fileBytes)
 
-  await page.keyboard.press('Escape')
-  await expect(page.getByRole('dialog', { name: 'Conversation files' })).toHaveCount(0)
+  await page.getByTestId('conversation-files-panel').getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(page.getByTestId('conversation-files-panel')).toHaveCount(0)
   await page.getByRole('button', { name: 'Restore conversation' }).click()
   await expect(page.getByTestId('archived-conversation-banner')).toHaveCount(0)
   const restoredSnapshot = await json<{ messages: Array<{ id: string }>; runs: Array<{ id: string }> }>(

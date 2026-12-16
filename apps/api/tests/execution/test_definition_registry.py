@@ -252,10 +252,22 @@ def test_builtin_descriptors_match_declarative_traits():
         ("tavily_web_search", "tavily"),
     ):
         search = descriptors[search_id]
-        assert search.io_traits.exposes_iterable_path == "$.results[*].url"
+        assert search.io_traits.exposes_iterable_path == "$.items[*].url"
         assert search.risk_tier == "read_only_external"
         assert search.verification_mode == "execution_outcome"
         assert search.connector_kinds == (connector_kind,)
+
+    from src.openship.runs.nodes.execution import _extract_jsonpath
+
+    sample_search_payload = {
+        "items": [
+            {"rank": 1, "title": "Primary", "url": "https://example.org/primary", "snippet": "a"},
+            {"rank": 2, "title": "Secondary", "url": "https://example.org/secondary", "snippet": "b"},
+        ]
+    }
+    assert _extract_jsonpath(
+        sample_search_payload, descriptors["tavily_web_search"].io_traits.exposes_iterable_path
+    ) == ["https://example.org/primary", "https://example.org/secondary"]
 
     download = descriptors["download_file"]
     assert download.io_traits.produces_artifact is True

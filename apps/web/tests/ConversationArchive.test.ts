@@ -69,19 +69,16 @@ describe('conversation archive controls', () => {
     expect(document.body.textContent).toContain('Archived conversations')
   })
 
-  it('archives a row without opening it or adding a persistent toolbar control', async () => {
+  it('archives a row directly via the hover close button without opening the conversation or context menu', async () => {
     const { wrapper } = await mountWithRouter(AppLayout, '/', {
       conversations: [{ ...archivedConversation, archived_at: null }],
     })
     document.body.appendChild(wrapper.element)
-    expect(wrapper.find('button[aria-label="Archive conversation"]').exists()).toBe(false)
-    await wrapper.get('button[aria-label="Conversation actions for Apply infrastructure changes"]').trigger('click')
-    await flushPromises()
-    const archiveItem = wrapper.find('[role="menuitem"]')
-    expect(archiveItem.text()).toContain('Archive')
-    await archiveItem.trigger('click')
+    expect(wrapper.find('button[aria-label="Conversation actions for Apply infrastructure changes"]').exists()).toBe(false)
+    await wrapper.get('button[aria-label="Archive conversation Apply infrastructure changes"]').trigger('click')
     await flushPromises()
 
+    expect(wrapper.find('[role="menuitem"]').exists()).toBe(false)
     expect(wrapper.emitted('archiveConversation')).toEqual([['conversation-1']])
     expect(wrapper.emitted('selectConversation')).toBeUndefined()
   })

@@ -177,3 +177,37 @@ test('keeps preview pagination controls visible in a narrow drawer with a long f
   expect(box).not.toBeNull()
   expect(box!.y + box!.height).toBeLessThanOrEqual(page.viewportSize()!.height)
 })
+
+test('opens conversation files side by side with chat so users can read files and chat together', async ({ page }) => {
+  await clearApiRoutes(page)
+  await mockApi(page)
+  await page.route('**/api/conversations/c1/workspace*', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ workspace, files: { items: [file('snapshot-1')], next_cursor: null } }),
+    })
+  })
+  await setAuthToken(page)
+  await page.setViewportSize({ width: 1280, height: 720 })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).click()
+
+  await page.getByTestId('conversation-files-trigger').click()
+  const chatMain = page.getByTestId('chat-main')
+  const panel = page.getByTestId('conversation-files-panel')
+  await expect(chatMain).toBeVisible()
+  await expect(panel).toBeVisible()
+
+  const chatBox = await chatMain.boundingBox()
+  const panelBox = await panel.boundingBox()
+  expect(chatBox).not.toBeNull()
+  expect(panelBox).not.toBeNull()
+  expect(panelBox!.x).toBeGreaterThanOrEqual(chatBox!.x + chatBox!.width - 1)
+
+  const composer = page.getByLabel('Message')
+  await composer.click()
+  await composer.fill('Checking file while chatting')
+  await expect(panel).toBeVisible()
+  await expect(composer).toHaveValue('Checking file while chatting')
+})

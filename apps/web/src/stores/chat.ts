@@ -2028,6 +2028,8 @@ export const useChatStore = defineStore('chat', () => {
     try {
       const runRes = await runsApi.submitTurn(convId, pending.payload)
       const runId = runRes.data.id
+      const optimistic = messages.value.find((m) => m.id === `temp-${requestId}`)
+      if (optimistic && !optimistic.run_id) optimistic.run_id = runId
       const prior = priorCardsByRequest.get(requestId)
       if (prior) priorCardsByRequest.delete(requestId)
       const card = runCards.value.get(convId)

@@ -172,7 +172,6 @@ test.describe('responsive layout (7.4)', () => {
     await setAuthToken(page)
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/')
-    await page.getByRole('button', { name: 'Show 42 more' }).click()
     await page.getByRole('button', { name: 'Open conversation Conversation 50' }).waitFor()
 
     // Open the long-title conversation to load 100 messages.
@@ -283,11 +282,53 @@ test.describe('responsive layout (7.4)', () => {
 
     const expand = page.getByRole('button', { name: 'Expand sidebar' })
     await expect(expand).toBeVisible()
-    await expand.click()
+    await page.reload()
+    await expect.poll(async () => {
+      const box = await page.locator('[data-slot="sidebar"]').first().boundingBox()
+      return box?.width
+    }).toBe(48)
+    await expect(page.getByRole('button', { name: 'Expand sidebar' })).toBeVisible()
+    await page.getByRole('button', { name: 'Expand sidebar' }).click()
     await expect.poll(async () => {
       const box = await page.locator('[data-slot="sidebar"]').first().boundingBox()
       return box?.width
     }).toBe(256)
+  })
+
+  test('feature menu expansion persists across reload and shrinks conversation region cleanly', async ({
+    page,
+  }) => {
+    await clearApiRoutes(page)
+    await mockApi(page, { conversations: makeConversations(30) })
+    await setAuthToken(page)
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Open conversation Conversation 30' }).waitFor()
+
+    const sidebarContent = page.locator('[data-slot="sidebar-content"]')
+    const collapsedContentHeight = await sidebarContent.evaluate((el) => el.clientHeight)
+
+    const toggle = page.getByTestId('feature-menu-toggle')
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await expect(toggle).toContainText('Setting')
+    await toggle.click()
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    await expect(toggle).toContainText('Setting')
+    await expect(page.getByRole('link', { name: 'Profile' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Workflows' })).toBeVisible()
+
+    const expandedContentHeight = await sidebarContent.evaluate((el) => el.clientHeight)
+    expect(expandedContentHeight).toBeLessThan(collapsedContentHeight)
+
+    await page.reload()
+    await expect(page.getByTestId('feature-menu-toggle')).toHaveAttribute('aria-expanded', 'true')
+    await expect(page.getByRole('link', { name: 'Profile' })).toBeVisible()
+
+    await page.getByTestId('feature-menu-toggle').click()
+    await expect(page.getByTestId('feature-menu-toggle')).toHaveAttribute('aria-expanded', 'false')
+    await page.reload()
+    await expect(page.getByTestId('feature-menu-toggle')).toHaveAttribute('aria-expanded', 'false')
+    await expect(page.getByRole('link', { name: 'Profile' })).toHaveCount(0)
   })
 
   test('mobile drawer opens, closes on Escape, and returns focus to the trigger', async ({

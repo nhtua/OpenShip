@@ -85,9 +85,14 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
 
   function planRevisionsFor(card: TaskCardState, revision: number, plan: TaskPlanView | null): TaskPlanView[] {
     const revisions = [...card.planRevisions]
-    if (plan && !revisions.some((entry) => entry.revision === plan.revision)) {
-      revisions.push(plan)
-      revisions.sort((left, right) => left.revision - right.revision)
+    if (plan) {
+      const existingIndex = revisions.findIndex((entry) => entry.revision === plan.revision)
+      if (existingIndex < 0) {
+        revisions.push(plan)
+        revisions.sort((left, right) => left.revision - right.revision)
+      } else if (plan.created_at && !revisions[existingIndex].created_at) {
+        revisions[existingIndex] = { ...revisions[existingIndex], created_at: plan.created_at }
+      }
     }
     void revision
     return revisions
@@ -143,6 +148,7 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
           revision: Number(payload.revision ?? 0),
           review_digest: String(payload.review_digest ?? ''),
           steps: (payload.steps as unknown as TaskPlanView['steps']) ?? [],
+          ...(event.created_at ? { created_at: event.created_at } : {}),
         }
         next.progress = { ...card.progress, revision: plan.revision, mode: (payload.mode ?? card.progress.mode) as TaskSummary['mode'], status: (payload.status ?? card.progress.status ?? 'planned') as TaskStatus }
         next.currentRevision = Math.max(card.currentRevision, plan.revision)

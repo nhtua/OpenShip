@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { ChatMessage, ToolOperationSummary } from '@/types'
+import type { ChatMessage, TaskCardState, ToolOperationSummary } from '@/types'
 import { buildConversationTimeline } from '@/lib/chatTimeline'
 
 function message(id: string, created_at: string): ChatMessage {
@@ -142,6 +142,163 @@ describe('buildConversationTimeline', () => {
     ])
     expect(timeline.map((entry) => entry.id)).toEqual([
       'request', 'before-reply', 'clarification', 'after-reply', 'answer',
+    ])
+  })
+
+  it('places later-turn tools after the later user message on an extending run_id', () => {
+    const timeline = buildConversationTimeline(
+      [
+        runMessage('user-1', 'user', 'run-extending', '2026-10-20T12:00:00Z'),
+        runMessage('assistant-1', 'assistant', 'run-extending', '2026-10-20T12:00:20Z'),
+        runMessage('user-2', 'user', 'run-extending', '2026-10-20T12:01:00Z'),
+      ],
+      [
+        { ...operation('search-1', '2026-10-20T12:00:05Z'), run_id: 'run-extending' },
+        { ...operation('search-2', '2026-10-20T12:01:05Z'), run_id: 'run-extending' },
+      ],
+    )
+
+    expect(timeline.map((entry) => `${entry.kind}:${entry.id}`)).toEqual([
+      'message:user-1',
+      'tool:search-1',
+      'message:assistant-1',
+      'message:user-2',
+      'tool:search-2',
+    ])
+  })
+
+  it('keeps extending-run tools after an unlinked follow-up message when created after the prior answer', () => {
+    const timeline = buildConversationTimeline(
+      [
+        runMessage('user-1', 'user', 'run-extending', '2026-10-20T12:00:00Z'),
+        runMessage('assistant-1', 'assistant', 'run-extending', '2026-10-20T12:00:20Z'),
+        message('user-2-optimistic', '2026-10-20T12:01:00Z'),
+      ],
+      [
+        { ...operation('search-1', '2026-10-20T12:00:05Z'), run_id: 'run-extending' },
+        { ...operation('search-2', '2026-10-20T12:01:05Z'), run_id: 'run-extending' },
+      ],
+    )
+
+    expect(timeline.map((entry) => `${entry.kind}:${entry.id}`)).toEqual([
+      'message:user-1',
+      'tool:search-1',
+      'message:assistant-1',
+      'message:user-2-optimistic',
+      'tool:search-2',
+    ])
+  })
+
+  it('places each plan revision in chronological order across turns and within a repair turn', () => {
+    const taskCard: TaskCardState = {
+      runId: 'run-extending',
+      sequence: 5,
+      currentRevision: 3,
+      planRevisions: [
+        {
+          revision: 1,
+          review_digest: 'a'.repeat(64),
+          steps: [{ id: 's1', intent: 'Search MacBook' }],
+          created_at: '2026-10-20T12:00:01Z',
+        },
+        {
+          revision: 2,
+          review_digest: 'b'.repeat(64),
+          steps: [{ id: 's2', intent: 'Search Lenovo' }],
+          created_at: '2026-10-20T12:01:01Z',
+        },
+        {
+          revision: 3,
+          review_digest: 'c'.repeat(64),
+          steps: [{ id: 's3', intent: 'Retry Lenovo' }],
+          created_at: '2026-10-20T12:01:10Z',
+        },
+      ],
+      progress: { schema_version: 1, run_id: 'run-extending', revision: 3, mode: 'auto' },
+      dispositions: [],
+      pendingDecision: null,
+      resolvedDecisions: [],
+      decisionError: null,
+      readOnly: false,
+    }
+    const timeline = buildConversationTimeline(
+      [
+        runMessage('user-1', 'user', 'run-extending', '2026-10-20T12:00:00Z'),
+        runMessage('assistant-1', 'assistant', 'run-extending', '2026-10-20T12:00:20Z'),
+        runMessage('user-2', 'user', 'run-extending', '2026-10-20T12:01:00Z'),
+      ],
+      [
+        { ...operation('search-1', '2026-10-20T12:00:05Z'), run_id: 'run-extending' },
+        { ...operation('search-2', '2026-10-20T12:01:05Z'), run_id: 'run-extending' },
+        { ...operation('search-3', '2026-10-20T12:01:15Z'), run_id: 'run-extending' },
+      ],
+      [taskCard],
+      'run-extending',
+    )
+
+    expect(timeline.map((entry) => `${entry.kind}:${entry.id}`)).toEqual([
+      'message:user-1',
+      'task:run-extending:rev:1',
+      'tool:search-1',
+      'message:assistant-1',
+      'message:user-2',
+      'task:run-extending:rev:2',
+      'tool:search-2',
+      'task:run-extending:rev:3',
+      'tool:search-3',
+    ])
+  })
+
+  it('orders naive UTC message/event timestamps consistently with Z-suffixed tool operations', () => {
+    const taskCard: TaskCardState = {
+      runId: 'run-extending',
+      sequence: 4,
+      currentRevision: 2,
+      planRevisions: [
+        {
+          revision: 1,
+          review_digest: 'a'.repeat(64),
+          steps: [{ id: 's1', intent: 'Search Dell laptops' }],
+          created_at: '2026-12-16T01:40:02.100000',
+        },
+        {
+          revision: 2,
+          review_digest: 'b'.repeat(64),
+          steps: [{ id: 's2', intent: 'Search iPad prices' }],
+          created_at: '2026-12-16T01:41:02.100000',
+        },
+      ],
+      progress: { schema_version: 1, run_id: 'run-extending', revision: 2, mode: 'auto' },
+      dispositions: [],
+      pendingDecision: null,
+      resolvedDecisions: [],
+      decisionError: null,
+      readOnly: false,
+    }
+    const timeline = buildConversationTimeline(
+      [
+        runMessage('user-1', 'user', 'run-extending', '2026-12-16T01:40:00.100000'),
+        runMessage('assistant-1', 'assistant', 'run-extending', '2026-12-16T01:40:20.100000'),
+        runMessage('user-2', 'user', 'run-extending', '2026-12-16T01:41:00.100000'),
+        runMessage('assistant-2', 'assistant', 'run-extending', '2026-12-16T01:41:20.100000'),
+      ],
+      [
+        { ...operation('search-dell', '2026-12-16T01:40:05.100000Z'), run_id: 'run-extending' },
+        { ...operation('search-ipad', '2026-12-16T01:41:05.100000Z'), run_id: 'run-extending' },
+      ],
+      [taskCard],
+      'run-extending',
+    )
+
+    expect(timeline.map((entry) => `${entry.kind}:${entry.id}`)).toEqual([
+      'message:user-1',
+      'task:run-extending:rev:1',
+      'tool:search-dell',
+      'message:assistant-1',
+      'message:user-2',
+      'task:run-extending:rev:2',
+      'tool:search-ipad',
+      'message:assistant-2',
     ])
   })
 })

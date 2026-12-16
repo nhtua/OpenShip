@@ -194,6 +194,10 @@ _DRAFT_ENVELOPE_LINES = (
         "an earlier step whose exposes_iterable_path is not none, where item_binding is a JSON "
         'object mapping a target capability parameter key to "$item" or "$item.<field>" '
         '(e.g., {{"<param>": "$item"}}). '
+        "For web research tasks, do not blindly for_each-fetch every search result; prefer a "
+        "rolling-horizon search frontier first so follow-up single web_fetch steps pick at most "
+        "the 2 most relevant and trustworthy source URLs after reviewing search snippets (or "
+        "cap for_each max_items to 2 when direct fan-out is required). "
         "When verification_mode is execution_outcome or observation_schema, leave "
         "reviewed_checks empty ([]) unless explicit output criteria are required; reserve "
         "reviewed_checks for explicit checks such as json_shape, required_keys, "
