@@ -21,6 +21,8 @@ const conversations: Conversation[] = [
 describe('AppLayout', () => {
   beforeEach(() => {
     document.body.innerHTML = ''
+    localStorage.clear()
+    document.cookie = 'sidebar_state=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/'
   })
 
   it('renders named navigation, header, and main landmarks', async () => {
@@ -104,14 +106,82 @@ describe('AppLayout', () => {
     expect(wrapper.get('input[aria-label="New project name"]').exists()).toBe(true)
   })
 
-  it('links Settings to the currently selected project', async () => {
+  it('collapses the feature menu by default and expands to show Profile and Settings without Sign Out', async () => {
     const { wrapper } = await mountWithRouter(AppLayout, '/', {
       projects: [{ id: 'project-1', name: 'Production' }],
       currentProjectId: 'project-1',
+      username: 'testuser',
     })
 
-    expect(wrapper.get('a[aria-label="Project Settings"]').attributes('href'))
+    expect(wrapper.text()).not.toContain('Agent Workspace')
+    expect(wrapper.get('a[aria-label="OpenShip"]').attributes('href')).toBe('/')
+
+    const toggle = wrapper.get('[data-testid="feature-menu-toggle"]')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(toggle.find('i.pi-cog').exists()).toBe(true)
+    expect(toggle.find('i.pi-chevron-up').exists()).toBe(true)
+    expect(toggle.text()).toContain('Setting')
+    expect(wrapper.find('#sidebar-feature-menu').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Workflows')
+    expect(wrapper.text()).not.toContain('Profile')
+    expect(wrapper.text()).not.toContain('Sign Out')
+
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(toggle.find('i.pi-cog').exists()).toBe(true)
+    expect(toggle.find('i.pi-chevron-down').exists()).toBe(true)
+    expect(toggle.text()).toContain('Setting')
+    const featureMenu = wrapper.get('#sidebar-feature-menu')
+    expect(featureMenu.text()).toContain('Workflows')
+    expect(featureMenu.text()).toContain('Connectors')
+    expect(featureMenu.text()).toContain('Settings')
+    expect(featureMenu.text()).toContain('Profile')
+    expect(featureMenu.get('a[aria-label="Project Settings"]').attributes('href'))
       .toBe('/projects/project-1/settings')
+    expect(featureMenu.get('a[aria-label="Profile"]').attributes('href'))
+      .toBe('/profile')
+    expect(wrapper.text()).not.toContain('Sign Out')
+
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('#sidebar-feature-menu').exists()).toBe(false)
+  })
+
+  it('persists feature menu expansion across remounts and renders all conversations without truncation', async () => {
+    const manyConversations: Conversation[] = Array.from({ length: 12 }, (_, idx) => ({
+      id: `conv-${idx + 1}`,
+      title: `Conversation ${idx + 1}`,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    }))
+
+    const firstMount = await mountWithRouter(AppLayout, '/', {
+      conversations: manyConversations,
+    })
+    expect(firstMount.wrapper.text()).not.toContain('Show')
+    for (const conv of manyConversations) {
+      expect(firstMount.wrapper.text()).toContain(conv.title)
+    }
+
+    await firstMount.wrapper.get('[data-testid="feature-menu-toggle"]').trigger('click')
+    expect(localStorage.getItem('openship-feature-menu-open')).toBe('true')
+    firstMount.wrapper.unmount()
+
+    const secondMount = await mountWithRouter(AppLayout, '/', {
+      conversations: manyConversations,
+    })
+    expect(secondMount.wrapper.get('[data-testid="feature-menu-toggle"]').attributes('aria-expanded')).toBe('true')
+    expect(secondMount.wrapper.find('#sidebar-feature-menu').exists()).toBe(true)
+
+    await secondMount.wrapper.get('[data-testid="feature-menu-toggle"]').trigger('click')
+    expect(localStorage.getItem('openship-feature-menu-open')).toBe('false')
+    secondMount.wrapper.unmount()
+
+    const thirdMount = await mountWithRouter(AppLayout, '/', {
+      conversations: manyConversations,
+    })
+    expect(thirdMount.wrapper.get('[data-testid="feature-menu-toggle"]').attributes('aria-expanded')).toBe('false')
+    expect(thirdMount.wrapper.find('#sidebar-feature-menu').exists()).toBe(false)
   })
 
   it('closes the project dropdown on outside click and Escape', async () => {

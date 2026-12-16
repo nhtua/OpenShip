@@ -28,6 +28,7 @@ withDefaults(
       <div
         v-if="isStreaming"
         class="flex items-center gap-2 text-xs font-medium text-muted-foreground"
+        :data-testid="!message.content ? 'typing-indicator' : undefined"
         role="status"
       >
         <span>Agent</span>

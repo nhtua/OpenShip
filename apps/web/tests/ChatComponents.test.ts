@@ -104,6 +104,25 @@ describe('ChatStream', () => {
     expect(empty.classes().join(' ')).toContain('justify-center')
   })
 
+  it('shows ASCII container ship and rounded prompt on homepage and emits startConversation on focus', async () => {
+    const wrapper = mount(ChatStream, {
+      props: {
+        messages: [],
+        isStreaming: false,
+        isHome: true,
+      },
+    })
+    expect(wrapper.text()).not.toContain('No messages yet')
+    const shipArt = wrapper.get('[data-testid="home-ship-art"]')
+    expect(shipArt.text()).toContain('O P E N S H I P')
+    expect(shipArt.text()).toContain('~')
+
+    const promptInput = wrapper.get('[data-testid="home-prompt-input"]')
+    expect(promptInput.attributes('placeholder')).toBe('What are you doing today?')
+    await promptInput.trigger('focus')
+    expect(wrapper.emitted('startConversation')).toEqual([[]])
+  })
+
   it('shows streaming indicator on assistant message when streaming', () => {
     const wrapper = mount(ChatStream, {
       props: {

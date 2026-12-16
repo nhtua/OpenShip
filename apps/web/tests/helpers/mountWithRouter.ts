@@ -51,6 +51,12 @@ export async function mountWithRouter(
       component: { template: '<div>Global Settings</div>' },
       meta: { requiresAuth: true },
     },
+    {
+      path: '/profile',
+      name: 'profile',
+      component: { template: '<div>Profile</div>' },
+      meta: { requiresAuth: true },
+    },
     { path: '/login', name: 'login', component: { template: '<div>Login</div>' } },
     {
       path: '/register',

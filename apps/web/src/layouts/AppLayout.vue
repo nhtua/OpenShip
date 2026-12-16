@@ -50,7 +50,6 @@ const emit = defineEmits<{
   selectConversation: [id: string]
   archiveConversation: [id: string]
   showArchivedConversations: []
-  signOut: []
   toggleConversationFiles: []
   selectProject: [id: string]
   createProject: [name: string]
@@ -59,7 +58,7 @@ const emit = defineEmits<{
 
 <template>
   <div class="h-dvh min-h-0 w-full overflow-hidden bg-background text-foreground">
-    <SidebarProvider default-open class="h-full min-h-0">
+    <SidebarProvider class="h-full min-h-0">
       <AppSidebar
         :conversations="props.conversations"
         :current-conversation-id="props.currentConversationId"
@@ -73,7 +72,6 @@ const emit = defineEmits<{
         @select-conversation="emit('selectConversation', $event)"
         @archive-conversation="emit('archiveConversation', $event)"
         @show-archived-conversations="emit('showArchivedConversations')"
-        @sign-out="emit('signOut')"
         @select-project="emit('selectProject', $event)"
         @create-project="emit('createProject', $event)"
       />

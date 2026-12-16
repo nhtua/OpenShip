@@ -108,17 +108,22 @@ test('logout leaves the workspace, clears the token, and lands on login', async 
   await page.waitForURL((url) => url.pathname === '/')
   await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).waitFor()
 
-  // Expand the sidebar if collapsed (user menu is only visible in expanded mode)
+  // Expand the sidebar if collapsed (feature menu toggle is only in expanded mode)
   const expandBtn = page.getByRole('button', { name: 'Expand sidebar' })
   if (await expandBtn.isVisible()) {
     await expandBtn.click()
   }
 
-  // Open the user menu by clicking the user button in the sidebar footer
-  const userBtn = page.getByRole('button', { name: 'testuser' })
-  await userBtn.click()
+  // Sign Out should not be in the navigator; expand feature menu to reach Profile
+  await expect(page.getByRole('button', { name: 'Sign Out' })).toHaveCount(0)
+  const featureToggle = page.getByRole('button', { name: 'Expand feature menu' })
+  await featureToggle.click()
+  const profileLink = page.getByRole('link', { name: 'Profile' })
+  await expect(profileLink).toBeVisible()
+  await profileLink.click()
+  await expect(page).toHaveURL(/\/profile$/)
 
-  // Wait for the Sign Out button to appear in the dropdown
+  // Sign Out inside the Profile page
   const signOutBtn = page.getByRole('button', { name: 'Sign Out' })
   await expect(signOutBtn).toBeVisible()
   await signOutBtn.click()

@@ -20,7 +20,6 @@ import {
   DropdownMenuRoot,
   DropdownMenuTrigger,
 } from 'reka-ui'
-import ConversationActionsMenu from '@/components/chat/ConversationActionsMenu.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -50,15 +49,31 @@ const emit = defineEmits<{
   selectConversation: [id: string]
   archiveConversation: [id: string]
   showArchivedConversations: []
-  signOut: []
   selectProject: [id: string]
   createProject: [name: string]
 }>()
 
 const { setOpen, state } = useSidebar()
 
-const showUserMenu = ref(false)
-const showAllConversations = ref(false)
+const FEATURE_MENU_STORAGE_KEY = 'openship-feature-menu-open'
+
+function readFeatureMenuOpen(): boolean {
+  try {
+    return localStorage.getItem(FEATURE_MENU_STORAGE_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
+function persistFeatureMenuOpen(open: boolean): void {
+  try {
+    localStorage.setItem(FEATURE_MENU_STORAGE_KEY, String(open))
+  } catch {
+    // Storage unavailable: menu state still applies for this session.
+  }
+}
+
+const featureMenuOpen = ref(readFeatureMenuOpen())
 const conversationHistoryTrigger = ref<HTMLButtonElement | null>(null)
 const focusHistoryAfterArchiveId = ref<string | null>(null)
 const showProjectMenu = ref(false)
@@ -77,12 +92,9 @@ function expandSidebar() {
   setOpen(true)
 }
 
-function toggleUserMenu() {
-  showUserMenu.value = !showUserMenu.value
-}
-
-function toggleConversations() {
-  showAllConversations.value = !showAllConversations.value
+function toggleFeatureMenu() {
+  featureMenuOpen.value = !featureMenuOpen.value
+  persistFeatureMenuOpen(featureMenuOpen.value)
 }
 
 function archiveConversation(id: string): void {
@@ -166,22 +178,6 @@ watch(() => props.conversations.map((conversation) => conversation.id), (ids) =>
   focusHistoryAfterArchiveId.value = null
   void nextTick(() => conversationHistoryTrigger.value?.focus())
 }, { flush: 'post' })
-
-/** Max conversations shown before expand is needed. */
-const COLLAPSED_CONVERSATION_LIMIT = 8
-
-const visibleConversations = computed(() => {
-  const all = props.conversations
-  if (showAllConversations.value || all.length <= COLLAPSED_CONVERSATION_LIMIT) {
-    return all
-  }
-  return all.slice(0, COLLAPSED_CONVERSATION_LIMIT)
-})
-
-const extraCount = computed(() => {
-  if (showAllConversations.value) return 0
-  return props.conversations.length - COLLAPSED_CONVERSATION_LIMIT
-})
 </script>
 
 <template>
@@ -189,15 +185,21 @@ const extraCount = computed(() => {
     <SidebarHeader
       class="h-14 shrink-0 flex-row items-center justify-start gap-2 border-b border-sidebar-border px-3 py-0 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
     >
-      <span
-        class="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-xs font-bold text-primary-foreground"
-        aria-hidden="true"
+      <RouterLink
+        :to="{ name: 'chat' }"
+        aria-label="OpenShip"
+        class="flex items-center gap-2 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring group-data-[collapsible=icon]:justify-center"
       >
-        OS
-      </span>
-      <span class="text-base font-semibold tracking-tight group-data-[collapsible=icon]:hidden">
-        OpenShip
-      </span>
+        <span
+          class="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-xs font-bold text-primary-foreground"
+          aria-hidden="true"
+        >
+          OS
+        </span>
+        <span class="text-base font-semibold tracking-tight group-data-[collapsible=icon]:hidden">
+          OpenShip
+        </span>
+      </RouterLink>
     </SidebarHeader>
 
     <div
@@ -295,7 +297,7 @@ const extraCount = computed(() => {
 
     <SidebarContent>
       <!-- New conversation control: immediately create, no title input. -->
-      <div class="shrink-0 px-2 pt-1 group-data-[collapsible=icon]:px-0">
+      <div class="mt-2 shrink-0 px-2 pt-1 group-data-[collapsible=icon]:px-0">
         <Button
           class="w-full justify-start"
           :disabled="props.busy"
@@ -307,24 +309,11 @@ const extraCount = computed(() => {
         </Button>
       </div>
 
-      <!-- Agent Workspace: conversation history -->
+      <!-- Conversation history -->
       <nav aria-label="Conversations" class="flex min-h-0 flex-1 flex-col">
-        <!-- Primary workspace link (expanded mode only) -->
-        <SidebarMenu class="mt-1 group-data-[collapsible=icon]:hidden">
-          <SidebarMenuItem>
-            <RouterLink
-              :to="{ name: 'chat' }"
-              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 [&.router-link-exact-active]:bg-sidebar-accent [&.router-link-exact-active]:font-medium [&.router-link-exact-active]:text-sidebar-accent-foreground"
-            >
-              <Icon name="bolt" />
-              <span>Agent Workspace</span>
-            </RouterLink>
-          </SidebarMenuItem>
-        </SidebarMenu>
-
         <!-- Conversation history (expanded mode only) -->
-        <div class="mt-1 px-2 group-data-[collapsible=icon]:px-0">
-          <div class="flex items-center justify-between px-3 py-1 group-data-[collapsible=icon]:hidden">
+        <div class="mt-1 flex min-h-0 flex-1 flex-col px-2 group-data-[collapsible=icon]:px-0">
+          <div class="flex shrink-0 items-center justify-between px-3 py-1 group-data-[collapsible=icon]:hidden">
             <span class="text-xs font-medium text-sidebar-foreground/60">Conversations</span>
             <DropdownMenuRoot>
               <DropdownMenuTrigger as-child>
@@ -370,7 +359,7 @@ const extraCount = computed(() => {
           <template v-else>
             <SidebarMenu class="group-data-[collapsible=icon]:hidden">
               <SidebarMenuItem
-                v-for="conv in visibleConversations"
+                v-for="conv in props.conversations"
                 :key="conv.id"
                 class="group/conv flex items-center gap-1"
               >
@@ -388,29 +377,28 @@ const extraCount = computed(() => {
                     :class="conv.id === props.currentConversationId ? 'font-semibold text-primary' : ''"
                   >{{ conv.title }}</span>
                 </SidebarMenuButton>
-                <ConversationActionsMenu
-                  :conversation-id="conv.id"
-                  :title="conv.title"
+                <button
+                  type="button"
                   :disabled="props.busy"
-                  @archive="archiveConversation"
-                />
+                  :title="`Archive conversation ${conv.title}`"
+                  :aria-label="`Archive conversation ${conv.title}`"
+                  class="conversation-archive-trigger inline-flex size-6 shrink-0 items-center justify-center rounded-md text-destructive/80 opacity-100 transition-opacity hover:bg-destructive/10 hover:text-destructive focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40 md:opacity-0 md:group-hover/conv:opacity-100 md:group-focus-within/conv:opacity-100"
+                  @click.stop="archiveConversation(conv.id)"
+                >
+                  <svg
+                    class="size-3.5"
+                    viewBox="0 0 12 12"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linecap="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M3 3l6 6M9 3l-6 6" />
+                  </svg>
+                </button>
               </SidebarMenuItem>
             </SidebarMenu>
-
-            <!-- Expand / collapse toggle for conversation list -->
-            <template v-if="extraCount > 0">
-              <Button
-                variant="ghost"
-                size="sm"
-                class="w-full text-xs text-sidebar-foreground/60 hover:text-sidebar-foreground group-data-[collapsible=icon]:hidden"
-                @click="toggleConversations"
-              >
-                <Icon :name="showAllConversations ? 'chevron-up' : 'chevron-down'" />
-                <span>
-                  {{ showAllConversations ? 'Show less' : `Show ${extraCount} more` }}
-                </span>
-              </Button>
-            </template>
           </template>
         </div>
       </nav>
@@ -433,167 +421,166 @@ const extraCount = computed(() => {
       </Button>
     </SidebarFooter>
 
-    <!-- Footer: expanded-mode user profile + bottom navigation -->
+    <!-- Footer: expanded-mode collapsible feature menu -->
     <SidebarFooter
       v-if="state !== 'collapsed'"
-      class="shrink-0"
+      class="max-h-[calc(100dvh-8rem)] shrink-0 overflow-y-auto"
     >
-      <!-- Bottom navigation: roadmap features -->
-      <SidebarMenu class="mb-2">
-        <SidebarMenuItem>
-          <button
-            type="button"
-            disabled
-            class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <Icon name="sitemap" />
-            <span>Workflows</span>
-          </button>
-        </SidebarMenuItem>
-        <SidebarMenuItem>
-          <button
-            type="button"
-            disabled
-            class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <Icon name="wrench" />
-            <span>Tools</span>
-          </button>
-        </SidebarMenuItem>
-        <SidebarMenuItem>
-          <button
-            type="button"
-            disabled
-            class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <Icon name="book" />
-            <span>Skills</span>
-          </button>
-        </SidebarMenuItem>
-        <SidebarMenuItem>
-          <button
-            type="button"
-            disabled
-            class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <Icon name="box" />
-            <span>Artifacts</span>
-          </button>
-        </SidebarMenuItem>
-        <SidebarMenuItem>
-          <RouterLink
-            to="/connectors"
-            class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <Icon name="link" />
-            <span>Connectors</span>
-          </RouterLink>
-        </SidebarMenuItem>
-        <SidebarMenuItem>
-          <button
-            type="button"
-            disabled
-            class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <Icon name="server" />
-            <span>Resources</span>
-          </button>
-        </SidebarMenuItem>
-        <SidebarMenuItem>
-          <button
-            type="button"
-            disabled
-            class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <Icon name="code" />
-            <span>Git</span>
-          </button>
-        </SidebarMenuItem>
-        <SidebarMenuItem>
-          <button
-            type="button"
-            disabled
-            class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <Icon name="cloud-upload" />
-            <span>Terraform</span>
-          </button>
-        </SidebarMenuItem>
-        <SidebarMenuItem>
-          <button
-            type="button"
-            disabled
-            class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <Icon name="bell" />
-            <span>Alarms</span>
-          </button>
-        </SidebarMenuItem>
-        <SidebarMenuItem>
-          <RouterLink
-            v-if="props.currentProjectId"
-            :to="{ name: 'project-settings', params: { projectId: props.currentProjectId } }"
-            aria-label="Project Settings"
-            class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <Icon name="cog" />
-            <span>Settings</span>
-          </RouterLink>
-          <RouterLink
-            v-else
-            to="/settings/global"
-            aria-label="Global Settings"
-            class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0"
-          >
-            <Icon name="cog" />
-            <span>Settings</span>
-          </RouterLink>
-        </SidebarMenuItem>
-      </SidebarMenu>
-
-      <!-- User profile with dropdown -->
-      <div class="relative border-t border-sidebar-border">
-        <Button
-          variant="ghost"
-          size="sm"
-          class="w-full justify-between"
-          @click="toggleUserMenu"
+      <div class="border-t border-sidebar-border pt-2">
+        <SidebarMenu
+          v-if="featureMenuOpen"
+          id="sidebar-feature-menu"
+          class="mb-2"
         >
-          <span class="flex items-center gap-2">
-            <Icon name="user" class="size-4 shrink-0" />
-            <span class="truncate">{{ username }}</span>
+          <SidebarMenuItem>
+            <button
+              type="button"
+              disabled
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Icon name="sitemap" />
+              <span>Workflows</span>
+            </button>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <button
+              type="button"
+              disabled
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Icon name="wrench" />
+              <span>Tools</span>
+            </button>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <button
+              type="button"
+              disabled
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Icon name="book" />
+              <span>Skills</span>
+            </button>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <button
+              type="button"
+              disabled
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Icon name="box" />
+              <span>Artifacts</span>
+            </button>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <RouterLink
+              to="/connectors"
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Icon name="link" />
+              <span>Connectors</span>
+            </RouterLink>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <button
+              type="button"
+              disabled
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Icon name="server" />
+              <span>Resources</span>
+            </button>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <button
+              type="button"
+              disabled
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Icon name="code" />
+              <span>Git</span>
+            </button>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <button
+              type="button"
+              disabled
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Icon name="cloud-upload" />
+              <span>Terraform</span>
+            </button>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <button
+              type="button"
+              disabled
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Icon name="bell" />
+              <span>Alarms</span>
+            </button>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <RouterLink
+              v-if="props.currentProjectId"
+              :to="{ name: 'project-settings', params: { projectId: props.currentProjectId } }"
+              aria-label="Project Settings"
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Icon name="cog" />
+              <span>Settings</span>
+            </RouterLink>
+            <RouterLink
+              v-else
+              to="/settings/global"
+              aria-label="Global Settings"
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0"
+            >
+              <Icon name="cog" />
+              <span>Settings</span>
+            </RouterLink>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <RouterLink
+              :to="{ name: 'profile' }"
+              aria-label="Profile"
+              class="flex w-full items-center gap-3 rounded-md border-1 border-transparent px-3 py-2 text-sm outline-hidden transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>i]:shrink-0 [&.router-link-exact-active]:bg-sidebar-accent [&.router-link-exact-active]:font-medium [&.router-link-exact-active]:text-sidebar-accent-foreground"
+            >
+              <Icon name="user" />
+              <span>Profile</span>
+            </RouterLink>
+          </SidebarMenuItem>
+        </SidebarMenu>
+
+        <button
+          type="button"
+          data-testid="feature-menu-toggle"
+          aria-controls="sidebar-feature-menu"
+          :aria-expanded="featureMenuOpen"
+          :aria-label="featureMenuOpen ? 'Collapse feature menu' : 'Expand feature menu'"
+          :title="featureMenuOpen ? 'Collapse feature menu' : 'Expand feature menu'"
+          class="flex w-full items-center justify-between rounded-md px-3 py-2 text-sm text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+          @click="toggleFeatureMenu"
+        >
+          <span class="flex items-center gap-3">
+            <Icon name="cog" class="size-4 shrink-0" />
+            <span>Setting</span>
           </span>
           <Icon
-            :name="showUserMenu ? 'chevron-up' : 'chevron-down'"
+            :name="featureMenuOpen ? 'chevron-down' : 'chevron-up'"
             class="size-3 shrink-0 text-sidebar-foreground/60"
           />
-        </Button>
-        <div
-          v-if="showUserMenu"
-          class="absolute bottom-full left-0 right-0 mb-1 overflow-hidden rounded-md border border-border bg-card shadow-lg"
-        >
-          <div class="px-3 py-2 text-xs text-muted-foreground border-b border-border">
-            Signed in as {{ username }}
-          </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            class="w-full justify-start gap-2"
-          >
-            <Icon name="user" />
-            Profile
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            class="w-full justify-start gap-2 text-destructive hover:bg-destructive/10 hover:text-destructive"
-            @click="emit('signOut'); showUserMenu = false"
-          >
-            <Icon name="sign-out" />
-            Sign Out
-          </Button>
-        </div>
+        </button>
       </div>
     </SidebarFooter>
   </Sidebar>
 </template>
+
+<style scoped>
+@media (pointer: coarse) {
+  .conversation-archive-trigger {
+    opacity: 1;
+  }
+}
+</style>

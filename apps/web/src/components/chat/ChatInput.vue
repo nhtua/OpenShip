@@ -304,8 +304,15 @@ function grow() {
 async function focusInput() {
   await nextTick()
   const el = textareaRef.value?.$el as HTMLElement | undefined
-  el?.focus()
+  if (!el) return
+  el.focus()
+  if (el instanceof HTMLTextAreaElement) {
+    const len = el.value.length
+    el.setSelectionRange(len, len)
+  }
 }
+
+defineExpose({ focusInput })
 
 async function handleSubmit() {
   if (submitDisabled.value) return

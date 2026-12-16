@@ -192,7 +192,7 @@ def test_draft_prompt_renders_tier1_catalog_without_hardcoded_tools() -> None:
     assert "produces_artifact=false" in prompt
     assert "max_output_aliases=0" in prompt
     assert "requires_prior_read=false" in prompt
-    assert "exposes_iterable_path=$.results[*].url" in prompt
+    assert "exposes_iterable_path=$.items[*].url" in prompt
     assert "verification_mode=execution_outcome" in prompt
     assert "profile_required=false" in prompt
     assert "Returns up to 10 ranked web search results" not in prompt
@@ -317,6 +317,7 @@ def test_envelope_requires_milestones_and_clarifies_for_each_item_binding() -> N
     assert "item_binding keys such as $item" not in filled
     assert 'item_binding is a JSON object mapping a target capability parameter key to "$item" or "$item.<field>"' in filled
     assert '{"<param>": "$item"}' in filled
+    assert "at most the 2 most relevant and trustworthy source URLs" in filled
 
 
 def test_tier1_catalog_renders_compact_input_schema_params_without_descriptions() -> None:

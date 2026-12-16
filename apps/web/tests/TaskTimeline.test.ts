@@ -27,15 +27,92 @@ function task(pending = true): TaskCardState {
 }
 
 describe('task entries in the conversation', () => {
-  it('shows streaming activity as a compact thinking row', () => {
+  it('shows agent avatar and bouncing dots while waiting for a response', () => {
     const wrapper = mount(ChatStream, { props: { messages, isStreaming: true } })
-    expect(wrapper.get('[data-testid="typing-indicator"]').text()).toContain('Thinking')
-    expect(wrapper.get('[data-testid="typing-indicator"]').element.tagName).toBe('DETAILS')
+    const indicatorRow = wrapper.get('[data-testid="bubble-agent"]')
+    expect(indicatorRow.text()).toContain('OS')
+    expect(indicatorRow.find('[data-testid="typing-indicator"]').exists()).toBe(true)
+    expect(indicatorRow.find('[data-testid="thinking-dots"] .animate-bounce').exists()).toBe(true)
+    expect(wrapper.find('details[data-testid="typing-indicator"]').exists()).toBe(false)
   })
   it('keeps the processing indicator visible after a tool operation', () => {
     const operation = { id: 'tool-1', run_id: 'run-1', conversation_id: 'c1', capability_id: 'download_file', status: 'running', created_at: '2026-11-01T00:02:00Z', result: null, artifacts: [], attempts: [] } as unknown as import('@/types').ToolOperationSummary
     const wrapper = mount(ChatStream, { props: { messages, operations: [operation], isStreaming: true } })
     expect(wrapper.find('[data-testid="typing-indicator"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="thinking-dots"] .animate-bounce').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="tool-operation-card"]').classes()).toContain('ml-12')
+  })
+  it('anchors the latest task plan under the latest turn on an extending run_id', () => {
+    const multiTurnMessages: ChatMessage[] = [
+      { id: 'u1', role: 'user', content: 'First question', conversation_id: 'c1', run_id: 'run-1', created_at: '2026-11-01T00:00:00Z' },
+      { id: 'a1', role: 'assistant', content: 'First answer', conversation_id: 'c1', run_id: 'run-1', created_at: '2026-11-01T00:00:30Z' },
+      { id: 'u2', role: 'user', content: 'Second question', conversation_id: 'c1', run_id: 'run-1', created_at: '2026-11-01T00:01:00Z' },
+    ]
+    const operations = [
+      { id: 'tool-1', run_id: 'run-1', conversation_id: 'c1', capability_id: 'tavily_web_search', status: 'succeeded', created_at: '2026-11-01T00:00:10Z', result: { query: 'first', items: [] }, artifacts: [], attempts: [] },
+      { id: 'tool-2', run_id: 'run-1', conversation_id: 'c1', capability_id: 'tavily_web_search', status: 'succeeded', created_at: '2026-11-01T00:01:10Z', result: { query: 'second', items: [] }, artifacts: [], attempts: [] },
+    ] as unknown as import('@/types').ToolOperationSummary[]
+    const wrapper = mount(ChatStream, {
+      props: { messages: multiTurnMessages, operations, tasks: [task()], activeTaskRunId: 'run-1', isStreaming: false },
+    })
+    const text = wrapper.get('[data-testid="stream"]').text()
+    expect(text.indexOf('First question')).toBeLessThan(text.indexOf('first'))
+    expect(text.indexOf('first')).toBeLessThan(text.indexOf('First answer'))
+    expect(text.indexOf('First answer')).toBeLessThan(text.indexOf('Second question'))
+    expect(text.indexOf('Second question')).toBeLessThan(text.indexOf('Chart the temperatures'))
+    expect(text.indexOf('Chart the temperatures')).toBeLessThan(text.indexOf('second'))
+  })
+  it('renders a separate card for each plan revision at its own timeline position', () => {
+    const multiTurnMessages: ChatMessage[] = [
+      { id: 'u1', role: 'user', content: 'Find MacBook price', conversation_id: 'c1', run_id: 'run-1', created_at: '2026-11-01T00:00:00Z' },
+      { id: 'a1', role: 'assistant', content: 'MacBook summary', conversation_id: 'c1', run_id: 'run-1', created_at: '2026-11-01T00:00:30Z' },
+      { id: 'u2', role: 'user', content: 'Find Lenovo price', conversation_id: 'c1', run_id: 'run-1', created_at: '2026-11-01T00:01:00Z' },
+    ]
+    const operations = [
+      { id: 'tool-1', run_id: 'run-1', conversation_id: 'c1', capability_id: 'tavily_web_search', status: 'succeeded', created_at: '2026-11-01T00:00:10Z', result: { query: 'macbook search', items: [] }, artifacts: [], attempts: [] },
+      { id: 'tool-2', run_id: 'run-1', conversation_id: 'c1', capability_id: 'tavily_web_search', status: 'succeeded', created_at: '2026-11-01T00:01:10Z', result: { query: 'lenovo search', items: [] }, artifacts: [], attempts: [] },
+    ] as unknown as import('@/types').ToolOperationSummary[]
+    const multiPlanCard: TaskCardState = {
+      runId: 'run-1',
+      sequence: 4,
+      currentRevision: 2,
+      planRevisions: [
+        { revision: 1, review_digest: 'a'.repeat(64), steps: [{ id: 's1', intent: 'Search MacBook listings' }], created_at: '2026-11-01T00:00:05Z' },
+        { revision: 2, review_digest: 'b'.repeat(64), steps: [{ id: 's2', intent: 'Search Lenovo listings' }], created_at: '2026-11-01T00:01:05Z' },
+      ],
+      progress: { schema_version: 1, run_id: 'run-1', status: 'waiting', revision: 2, mode: 'copilot' },
+      dispositions: [],
+      pendingDecision: {
+        request_id: 'decision-2',
+        kind: 'plan_confirmation',
+        plan_revision: 2,
+        expected_digest: 'b'.repeat(64),
+        prompt: 'Approve Lenovo plan?',
+      },
+      resolvedDecisions: [{ request_id: 'decision-1', kind: 'plan_confirmation', plan_revision: 1, state: 'confirmed' }],
+      decisionError: null,
+      readOnly: false,
+    }
+    const wrapper = mount(ChatStream, {
+      props: { messages: multiTurnMessages, operations, tasks: [multiPlanCard], activeTaskRunId: 'run-1', isStreaming: false },
+    })
+
+    const cards = wrapper.findAll('[data-testid="task-timeline-entry"]')
+    expect(cards).toHaveLength(2)
+    expect(cards[0].text()).toContain('Plan revision 1')
+    expect(cards[0].text()).toContain('Confirmed')
+    expect(cards[0].find('[data-testid="task-decision"]').exists()).toBe(false)
+    expect(cards[1].text()).toContain('Plan revision 2')
+    expect(cards[1].text()).toContain('Search Lenovo listings')
+    expect(cards[1].find('[data-testid="task-decision"]').exists()).toBe(true)
+
+    const text = wrapper.get('[data-testid="stream"]').text()
+    expect(text.indexOf('Find MacBook price')).toBeLessThan(text.indexOf('Plan revision 1'))
+    expect(text.indexOf('Plan revision 1')).toBeLessThan(text.indexOf('macbook search'))
+    expect(text.indexOf('macbook search')).toBeLessThan(text.indexOf('MacBook summary'))
+    expect(text.indexOf('MacBook summary')).toBeLessThan(text.indexOf('Find Lenovo price'))
+    expect(text.indexOf('Find Lenovo price')).toBeLessThan(text.indexOf('Plan revision 2'))
+    expect(text.indexOf('Plan revision 2')).toBeLessThan(text.indexOf('lenovo search'))
   })
   it('places the plan before tools from the same run', () => {
     const operation = { id: 'tool-1', run_id: 'run-1', conversation_id: 'c1', capability_id: 'download_file', status: 'succeeded', created_at: '2026-11-01T00:02:00Z', result: null, artifacts: [], attempts: [] } as unknown as import('@/types').ToolOperationSummary

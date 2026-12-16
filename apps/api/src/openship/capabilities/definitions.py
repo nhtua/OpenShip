@@ -1013,11 +1013,12 @@ def _builtin_definition(manifest: CapabilityManifestLike) -> ToolDefinitionEntry
             summary=summary,
             prompt_hints=(
                 "Returns up to 10 ranked web search results with title, url, and snippet. "
-                "Use for discovery; inspect result URLs or fetch pages to verify details."
+                "Use for discovery; fetch only the 1-2 most relevant and trustworthy URLs "
+                "when snippet details need verification."
             ),
             risk_tier="read_only_external",
             profile_requirement=ProfileRequirement(),
-            io_traits=CapabilityIOTraits(exposes_iterable_path="$.results[*].url"),
+            io_traits=CapabilityIOTraits(exposes_iterable_path="$.items[*].url"),
             verification_mode="execution_outcome",
             diagnostic_projector=_make_diagnostic_projector(
                 manifest.id, _search_error, "provider_unavailable"

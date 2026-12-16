@@ -6,6 +6,7 @@ const LoginView = () => import('./views/LoginView.vue')
 const RegisterView = () => import('./views/RegisterView.vue')
 const ChatView = () => import('./views/ChatView.vue')
 const ConnectorSettingsView = () => import('./views/ConnectorSettingsView.vue')
+const ProfileView = () => import('./views/ProfileView.vue')
 const SettingsView = () => import('./views/SettingsView.vue')
 
 export const router = createRouter({
@@ -53,6 +54,12 @@ export const router = createRouter({
       path: '/settings/global',
       name: 'global-settings',
       component: SettingsView,
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/profile',
+      name: 'profile',
+      component: ProfileView,
       meta: { requiresAuth: true },
     },
   ],

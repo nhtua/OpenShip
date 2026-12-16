@@ -199,16 +199,12 @@ describe('PlanningV2Mount', () => {
     )
     await vi.waitFor(
       () => {
-        expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="task-lane-v6"]').exists()).toBe(true)
       },
       { timeout: wait },
     )
 
-    // The session is visible in the ACTUAL ChatView tree, in the record's
-    // own words — never an inferred status.
-    expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="session-status-word"]').text()).toBe('Waiting')
-    expect(wrapper.get('[data-testid="session-blocker-reason"]').text()).toContain('connector needs a search')
+    expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(false)
 
     // One task group: BOTH the origin-anchored timeline entry and the
     // successor run's audit card name the SAME task group from the store's
@@ -261,7 +257,7 @@ describe('PlanningV2Mount', () => {
     )
     await vi.waitFor(
       () => {
-        expect(wrapper.find('[data-testid="session-status"]').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="task-lane-v6"]').exists()).toBe(true)
       },
       { timeout: wait },
     )

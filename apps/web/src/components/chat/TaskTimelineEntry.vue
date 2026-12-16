@@ -3,19 +3,40 @@ import { computed } from 'vue'
 import type { TaskCardState, TaskCardStateV2 } from '@/types'
 import TaskDecision from './TaskDecision.vue'
 
-const props = defineProps<{ card?: TaskCardState | null; readOnly?: boolean; v6?: TaskCardStateV2 | null }>()
+const props = defineProps<{
+  card?: TaskCardState | null
+  planRevision?: number | null
+  readOnly?: boolean
+  v6?: TaskCardStateV2 | null
+}>()
 const emit = defineEmits<{
   respond: [action: string, answer: string | null]
   // 19D: the v6 lane's own respond, naming the TASK (the view routes it to
   // the maintained task-scoped door, POST /tasks/{task_id}/decisions).
   'respond-v6': [action: string, answer: string | null]
 }>()
+const targetRevision = computed(() => props.planRevision ?? props.card?.currentRevision ?? null)
 const plan = computed(() => {
   const card = props.card
-  if (!card) return null
-  return card.planRevisions.find((item) => item.revision === card.currentRevision)
+  if (!card || targetRevision.value === null) return null
+  return card.planRevisions.find((item) => item.revision === targetRevision.value) ?? null
 })
-const outcome = computed(() => props.card?.resolvedDecisions.at(-1))
+const pendingForRevision = computed(() => {
+  const card = props.card
+  const pending = card?.pendingDecision
+  if (!card || !pending) return null
+  if (targetRevision.value === null) return pending
+  if (pending.plan_revision === targetRevision.value) return pending
+  // If a pending decision names a revision that has no dedicated plan card
+  // (e.g. revision 0 clarification/recovery), keep it on the latest card.
+  const hasDedicatedCard = card.planRevisions.some((item) => item.revision === pending.plan_revision)
+  return !hasDedicatedCard && targetRevision.value === card.currentRevision ? pending : null
+})
+const outcome = computed(() => {
+  const resolved = props.card?.resolvedDecisions ?? []
+  if (targetRevision.value === null) return resolved.at(-1)
+  return [...resolved].reverse().find((entry) => entry.plan_revision === targetRevision.value)
+})
 const outcomeLabel = computed(() => outcome.value?.state === 'confirmed' ? 'Confirmed' : outcome.value?.state)
 // What the run was pinned to. A Copilot plan is gated by a decision request;
 // an Auto plan is not, so a plan with nothing under review says so rather than
@@ -30,14 +51,14 @@ const heading = computed(() => ['Task', modeWord.value, plan.value ? `Plan revis
 const confirmationNote = computed(() => {
   const card = props.card
   if (!card) return null
-  return card.progress.mode === 'auto' && !card.pendingDecision && !card.resolvedDecisions.length
+  return card.progress.mode === 'auto' && !pendingForRevision.value && !outcome.value
     ? 'No confirmation was asked'
     : null
 })
 
 // 19D: does this entry carry a legacy pending decision at all? (The card is
 // optional now: a v6-only entry has none.)
-const legacyPending = computed(() => Boolean(props.card?.pendingDecision))
+const legacyPending = computed(() => Boolean(pendingForRevision.value))
 // And does the durable v6 read name an OPEN request? That alone decides whether
 // the v6 decision surface mounts — a pending id in an event never hydrates a
 // binding, and the choice only becomes a command once the card carries one

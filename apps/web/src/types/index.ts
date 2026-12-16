@@ -322,6 +322,7 @@ export interface TaskPlanView {
   revision: number
   review_digest: string
   steps: TaskPlanStepView[]
+  created_at?: string | null
 }
 
 export interface TaskArtifactLink {
