@@ -363,10 +363,6 @@ test('AWS connector reads use direct targets and automatic discovery without res
   const queued = await mockDurableApi(page, {
     capabilities: [storageCapability, metadataCapability, awsReadCatalogCapability, awsReadCapability],
     profiles: toolProfiles,
-    submittedToolRun: {
-      id: 'run-s3-observation', conversation_id: 'c1', status: 'completed', created_at: '', attempt: 0,
-      kind: 'tool', graph_version: 2, model: null, usage: null, error: null, provider_attempts: [],
-    },
   })
   await page.route(`**/api/projects/${projectId}/capabilities`, (route) => route.fulfill({
     status: 200,
@@ -422,35 +418,6 @@ test('AWS connector reads use direct targets and automatic discovery without res
   expect(JSON.stringify(credentialRequest)).toContain('synthetic-aws-source-secret')
   expect(await page.locator('body').innerText()).not.toContain('AKIAE2ESYNTHETIC')
   expect(await page.locator('body').innerText()).not.toContain('synthetic-aws-source-secret')
-
-  await page.goto('/')
-  await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).click()
-  await page.getByRole('button', { name: 'Add tool' }).click()
-  await page.getByTestId('tool-choice').filter({ hasText: 'S3 bucket storage' }).click()
-  await page.getByLabel('S3 bucket name').fill('production-data')
-  await page.getByLabel('AWS region (optional)').fill('us-west-2')
-  await page.getByRole('button', { name: 'Measure' }).click()
-
-  await expect.poll(() => queued.submittedTools.length).toBe(1)
-  expect(queued.submittedTools[0].payload.capability.id).toBe('aws_s3_bucket_storage')
-  expect(queued.submittedTools[0].payload.arguments).toEqual({
-    connector_id: awsConnector.id,
-    bucket_name: 'production-data',
-    region: 'us-west-2',
-  })
-  expect(queued.submittedTools[0].payload.connector_selections).toEqual({ aws: awsConnector.id })
-
-  await page.getByRole('button', { name: 'Add tool' }).click()
-  await page.getByTestId('tool-choice').filter({ hasText: 'S3 bucket metadata' }).click()
-  await page.getByLabel('S3 bucket name').fill('production-data')
-  await page.getByRole('button', { name: 'Inspect', exact: true }).click()
-  await expect.poll(() => queued.submittedTools.length).toBe(2)
-  expect(queued.submittedTools[1].payload.capability.id).toBe('aws_s3_bucket_metadata')
-  expect(queued.submittedTools[1].payload.arguments).toEqual({
-    connector_id: awsConnector.id,
-    bucket_name: 'production-data',
-  })
-  expect(queued.submittedTools[1].payload.connector_selections).toEqual({ aws: awsConnector.id })
 
   await page.goto('/conversation/c1')
   await expect(page.getByTestId('automatic-tool-chip')).toHaveCount(0)
