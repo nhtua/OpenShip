@@ -656,13 +656,89 @@ describe('TaskDecision', () => {
     store.handleSnapshotTaskDecisionV2(planBinding, 5)
     const wrapper = mount(TaskDecision, { props: { v6: store.cardsV2.get(taskUuidV6('c'))! } })
     expect(wrapper.find('[data-testid="task-decision-v6-plan-actions"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="task-decision-v6-choices"]').exists()).toBe(false)
+    const confirmBtn = wrapper.get('[data-testid="task-decision-v6-choice-confirm"]')
+    const rejectBtn = wrapper.get('[data-testid="task-decision-v6-choice-reject"]')
+    expect(confirmBtn.classes()).toContain('bg-emerald-500/10')
+    expect(rejectBtn.classes()).toContain('bg-destructive/10')
     expect(wrapper.get('[data-testid="task-decision-v6-label-confirm"]').text()).toBe('Approve plan')
     expect(wrapper.get('[data-testid="task-decision-v6-label-reject"]').text()).toBe('Reject plan')
-    await wrapper.get('[data-testid="task-decision-v6-choice-confirm"]').trigger('click')
+    await confirmBtn.trigger('click')
     expect(wrapper.emitted('respond')).toEqual([['confirm', null]])
     expect(store.v6CommandFor(taskUuidV6('c'), 'confirm', null)).toEqual(
       expect.objectContaining({ action: 'confirm' }),
     )
+    wrapper.unmount()
+  })
+
+  it('surfaces v6 submitting state and decision errors visibly', () => {
+    const busyWrapper = mount(TaskDecision, {
+      props: { v6: { ...v6CardOpen(), submitting: true } },
+    })
+    expect(busyWrapper.get('[data-testid="task-decision-v6-submitting"]').text()).toBe('Sending choice…')
+    busyWrapper.unmount()
+
+    const errWrapper = mount(TaskDecision, {
+      props: { v6: { ...v6CardOpen(), decisionError: 'Allowance revision mismatch' } },
+    })
+    expect(errWrapper.get('[data-testid="task-decision-v6-error"]').text()).toBe('Allowance revision mismatch')
+    errWrapper.unmount()
+  })
+
+  it('scopes configuration and recovery v6 waits and allows inline guidance', async () => {
+    const configBinding: TaskDecisionBindingV2 = {
+      ...OPEN_BINDING,
+      request: { ...OPEN_BINDING.request, kind: 'configuration' },
+    }
+    const configWrapper = mount(TaskDecision, { props: { v6: v6CardOpen(configBinding) } })
+    expect(configWrapper.find('[data-testid="task-decision-v6-config-actions"]').exists()).toBe(true)
+    expect(configWrapper.find('[data-testid="task-decision-v6-choices"]').exists()).toBe(false)
+    expect(configWrapper.get('[data-testid="task-decision-v6-choice-resume_configuration"]').classes()).toContain('bg-emerald-500/10')
+    expect(configWrapper.get('[data-testid="task-decision-v6-choice-stop_task"]').classes()).toContain('bg-destructive/10')
+    configWrapper.unmount()
+
+    const recoveryBinding: TaskDecisionBindingV2 = {
+      ...OPEN_BINDING,
+      request: { ...OPEN_BINDING.request, kind: 'recovery' },
+    }
+    const recoveryWrapper = mount(TaskDecision, { props: { v6: v6CardOpen(recoveryBinding) } })
+    expect(recoveryWrapper.find('[data-testid="task-decision-v6-recovery-actions"]').exists()).toBe(true)
+    expect(recoveryWrapper.find('[data-testid="task-decision-v6-choices"]').exists()).toBe(false)
+    expect(recoveryWrapper.get('[data-testid="task-decision-v6-choice-continue_next"]').classes()).toContain('bg-emerald-500/10')
+    expect(recoveryWrapper.get('[data-testid="task-decision-v6-choice-stop_task"]').classes()).toContain('bg-destructive/10')
+    recoveryWrapper.unmount()
+
+    const contWrapper = mount(TaskDecision, { props: { v6: v6CardOpen() } })
+    await contWrapper.get('[data-testid="task-decision-v6-choice-provide_guidance"]').trigger('click')
+    await contWrapper.get('[data-testid="task-decision-v6-guidance-input"]').setValue('  Use city pairs  ')
+    await contWrapper.get('[data-testid="task-decision-v6-guidance-form"]').trigger('submit')
+    expect(contWrapper.emitted('respond')).toEqual([['provide_guidance', 'Use city pairs']])
+    contWrapper.unmount()
+  })
+
+  it('displays the clarification question and diagnosis context without exposing request UUIDs', () => {
+    const clarificationBinding: TaskDecisionBindingV2 = {
+      ...OPEN_BINDING,
+      request: {
+        ...OPEN_BINDING.request,
+        kind: 'clarification',
+        prompt: 'Which column represents trip cost: fare_amount or total_amount?',
+        diagnosis: 'Both columns contain non-null currency values in taxis.csv.',
+      },
+    }
+    const wrapper = mount(TaskDecision, { props: { v6: v6CardOpen(clarificationBinding) } })
+    expect(wrapper.get('[data-testid="task-decision-v6-heading"]').text()).toContain('Clarification needed')
+    expect(wrapper.get('[data-testid="task-decision-v6-prompt"]').text()).toBe(
+      'Which column represents trip cost: fare_amount or total_amount?',
+    )
+    expect(wrapper.get('[data-testid="task-decision-v6-diagnosis"]').text()).toBe(
+      'Both columns contain non-null currency values in taxis.csv.',
+    )
+    expect(wrapper.get('[data-testid="task-decision-v6-answer-in-composer"]').text()).toBe(
+      'Answer in the composer below.',
+    )
+    expect(wrapper.find('[data-testid="task-decision-v6-choices"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain(OPEN_REQUEST)
     wrapper.unmount()
   })
 })

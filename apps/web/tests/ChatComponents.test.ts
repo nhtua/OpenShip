@@ -450,6 +450,32 @@ describe('UserMessage', () => {
     expect(wrapper.find('b').exists()).toBe(false)
     expect(wrapper.text()).toContain('<b>raw HTML</b>')
   })
+
+  it('renders attached file tags and emits select-attachment for ready attachments', async () => {
+    const wrapper = mount(UserMessage, {
+      props: {
+        message: {
+          ...createMessages()[0],
+          attachments: [
+            { id: 'art-1', name: 'readme.md', size_bytes: 512, status: 'ready' },
+            { id: 'art-2', name: 'old.txt', size_bytes: 120, status: 'deleted' },
+          ],
+        },
+      },
+    })
+
+    const tags = wrapper.findAll('[data-testid="message-attachment"]')
+    expect(tags).toHaveLength(2)
+    expect(tags[0].element.tagName).toBe('BUTTON')
+    expect(tags[0].attributes('aria-label')).toBe('Preview readme.md')
+    expect(tags[0].text()).toContain('readme.md')
+    expect(tags[0].text()).toContain('512 B')
+    expect(tags[1].element.tagName).toBe('SPAN')
+    expect(tags[1].text()).toContain('old.txt')
+
+    await tags[0].trigger('click')
+    expect(wrapper.emitted('select-attachment')).toEqual([['art-1']])
+  })
 })
 
 describe('AgentMessage', () => {

@@ -1,3 +1,4 @@
+import json
 import logging
 import uuid
 from typing import Literal
@@ -7,6 +8,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..artifacts.filesystem import ArtifactStorageError
+from ..artifacts.models import Artifact
 from ..artifacts.routes import configured_store
 from ..auth.models import User
 from ..auth.routes import require_jwt
@@ -21,6 +23,7 @@ from ..chat.lifecycle import (
 from ..chat.models import Conversation, Message
 from ..chat.schemas import ConversationResponse, conversation_response
 from ..database.session import get_db
+from ..runs.inbox.models import ConversationInboxEntry
 from ..runs.sessions.eligibility import RUNTIME_GENERATION
 from ..workspace.lifecycle import ArchiveStateError, archive_http_error
 from ..workspace.projects import ProjectLifecycleError, select_project_for_conversation
@@ -231,6 +234,60 @@ async def delete_conversation_route(
         ) from None
 
 
+def _message_attachments(
+    db: Session, conversation_id: uuid.UUID
+) -> dict[uuid.UUID, list[dict]]:
+    inbox_rows = (
+        db.query(ConversationInboxEntry.message_id, ConversationInboxEntry.request_json)
+        .filter(ConversationInboxEntry.conversation_id == conversation_id)
+        .all()
+    )
+    by_message: dict[uuid.UUID, list[uuid.UUID]] = {}
+    all_ids: set[uuid.UUID] = set()
+    for message_id, request_json in inbox_rows:
+        try:
+            parsed = json.loads(request_json or "{}")
+            raw_ids = parsed.get("artifact_ids") or ()
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            continue
+        ids: list[uuid.UUID] = []
+        for raw in raw_ids:
+            try:
+                parsed_id = uuid.UUID(str(raw))
+            except (TypeError, ValueError):
+                continue
+            if parsed_id not in ids:
+                ids.append(parsed_id)
+                all_ids.add(parsed_id)
+        if ids:
+            by_message[message_id] = ids
+    if not all_ids:
+        return {}
+    artifacts = {
+        row.id: row
+        for row in db.query(Artifact)
+        .filter(
+            Artifact.conversation_id == conversation_id,
+            Artifact.id.in_(all_ids),
+        )
+        .all()
+    }
+    return {
+        message_id: [
+            {
+                "id": str(art.id),
+                "name": art.display_name,
+                "media_type": art.media_type,
+                "size_bytes": art.size_bytes,
+                "status": art.status,
+            }
+            for art_id in ids
+            if (art := artifacts.get(art_id)) is not None
+        ]
+        for message_id, ids in by_message.items()
+    }
+
+
 @router.get("/conversations/{conversation_id}/messages")
 async def get_conversation_messages(
     conversation_id: uuid.UUID,
@@ -250,6 +307,7 @@ async def get_conversation_messages(
         .order_by(Message.created_at.asc())
         .all()
     )
+    attachments_by_msg = _message_attachments(db, conversation_id)
 
     return [
         {
@@ -258,6 +316,11 @@ async def get_conversation_messages(
             "role": msg.role,
             "content": msg.content,
             "created_at": msg.created_at.isoformat(),
+            **(
+                {"attachments": attachments_by_msg[msg.id]}
+                if attachments_by_msg.get(msg.id)
+                else {}
+            ),
         }
         for msg in messages
     ]

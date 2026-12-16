@@ -72,6 +72,12 @@ watch(() => props.conversationId, () => {
   activeTab.value = 'artifacts'
 })
 
+watch(() => props.selectedArtifactId, (artifactId) => {
+  if (artifactId && activeTab.value === 'workspace') {
+    activeTab.value = 'artifacts'
+  }
+})
+
 function switchTab(tab: FilesFilterTab): void {
   activeTab.value = tab
   if (tab === 'workspace' || tab === 'all') {

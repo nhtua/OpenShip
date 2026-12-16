@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { ChatMessage, TaskCardState, ToolOperationSummary } from '@/types'
-import { buildConversationTimeline } from '@/lib/chatTimeline'
+import type { ChatMessage, TaskCardState, TaskCardStateV2, ToolOperationSummary } from '@/types'
+import { buildConversationTimeline, insertTaskV2Entries } from '@/lib/chatTimeline'
 
 function message(id: string, created_at: string): ChatMessage {
   return { id, role: 'user', content: id, conversation_id: 'c1', created_at }
@@ -299,6 +299,94 @@ describe('buildConversationTimeline', () => {
       'task:run-extending:rev:2',
       'tool:search-ipad',
       'message:assistant-2',
+    ])
+  })
+
+  it('places task-v6 decisions chronologically after the matching plan revision or tool call', () => {
+    const taskCard: TaskCardState = {
+      runId: 'run-1',
+      sequence: 10,
+      currentRevision: 2,
+      planRevisions: [
+        {
+          revision: 1,
+          review_digest: 'a'.repeat(64),
+          steps: [{ id: 's1', intent: 'Inspect schema' }],
+          created_at: '2026-12-16T01:40:02Z',
+        },
+        {
+          revision: 2,
+          review_digest: 'b'.repeat(64),
+          steps: [{ id: 's2', intent: 'Compute costs' }],
+          created_at: '2026-12-16T01:40:10Z',
+        },
+      ],
+      progress: { schema_version: 1, run_id: 'run-1', revision: 2, mode: 'copilot' },
+      dispositions: [],
+      pendingDecision: null,
+      resolvedDecisions: [],
+      decisionError: null,
+      readOnly: false,
+    }
+    const baseTimeline = buildConversationTimeline(
+      [runMessage('user-1', 'user', 'run-1', '2026-12-16T01:40:00Z')],
+      [{ ...operation('python-1', '2026-12-16T01:40:05Z'), run_id: 'run-1' }],
+      [taskCard],
+      'run-1',
+    )
+    const v6PlanCard: TaskCardStateV2 = {
+      task_id: 'task-1',
+      origin_run_id: 'run-1',
+      current_run_id: 'run-1',
+      sequence: 10,
+      currentRevision: 2,
+      progress: {
+        schema_version: 2,
+        task_id: 'task-1',
+        origin_run_id: 'run-1',
+        current_run_id: 'run-1',
+        plan_revision: 2,
+        disposition: 'pending',
+        step_count: 1,
+        attempt_count: 1,
+        cycle_count: 1,
+        source_links: [],
+        report_links: [],
+        verified_outputs: [],
+        allowance_lines: [],
+        pending_decision_id: 'req-2',
+      },
+      pendingDecision: null,
+      decisionError: null,
+      readOnly: false,
+      submitting: false,
+      decisionBinding: null,
+      lastResult: null,
+    }
+
+    const withPlanDecision = insertTaskV2Entries(baseTimeline, [v6PlanCard])
+    expect(withPlanDecision.map((entry) => `${entry.kind}:${entry.id}`)).toEqual([
+      'message:user-1',
+      'task:run-1:rev:1',
+      'tool:python-1',
+      'task:run-1:rev:2',
+      'task-v6:task-1',
+    ])
+
+    const rev1Timeline = buildConversationTimeline(
+      [runMessage('user-1', 'user', 'run-1', '2026-12-16T01:40:00Z')],
+      [{ ...operation('python-1', '2026-12-16T01:40:05Z'), run_id: 'run-1' }],
+      [{ ...taskCard, currentRevision: 1, planRevisions: [taskCard.planRevisions[0]] }],
+      'run-1',
+    )
+    const withToolDecision = insertTaskV2Entries(rev1Timeline, [
+      { ...v6PlanCard, currentRevision: 1, progress: { ...v6PlanCard.progress, plan_revision: 1 } },
+    ])
+    expect(withToolDecision.map((entry) => `${entry.kind}:${entry.id}`)).toEqual([
+      'message:user-1',
+      'task:run-1:rev:1',
+      'tool:python-1',
+      'task-v6:task-1',
     ])
   })
 })

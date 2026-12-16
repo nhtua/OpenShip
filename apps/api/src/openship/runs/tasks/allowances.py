@@ -480,22 +480,30 @@ def _episode_reservations(
     return used
 
 
-def allowance_snapshot(
-    db: Session, *, task_id: uuid.UUID, run: Run
+def _snapshot_from_row(
+    db: Session, *, row: TaskAllowanceRecord, task_id: uuid.UUID, run: Run
 ) -> AllowanceSnapshot:
-    """The durable ledger as one read-back snapshot: settled, reserved, limits."""
-    row = allowance_row(db, task_id)
+    """Build an AllowanceSnapshot from a persisted allowance row and run."""
     _, granted = execution_grant_authority(db, task_id)
     return AllowanceSnapshot(
         base=_base_from_json(row.base_json),
         consumed=_json(row.consumed_json),
         reserved=_json(row.reserved_json),
+        revision=int(row.revision),
         count=int(row.count),
         episode_limits=_episode_limits(run),
         episode_used=run_consumed(_json(row.usage_json), run.id),
         episode_reserved=_episode_reservations(db, task_id=task_id, run_id=run.id),
         granted=granted,
     )
+
+
+def allowance_snapshot(
+    db: Session, *, task_id: uuid.UUID, run: Run
+) -> AllowanceSnapshot:
+    """The durable ledger as one read-back snapshot: settled, reserved, limits."""
+    row = allowance_row(db, task_id)
+    return _snapshot_from_row(db, row=row, task_id=task_id, run=run)
 
 
 def assess_work_admission(
@@ -535,7 +543,7 @@ def reserve_task_work(
     values = charge.values()
     row = allowance_row(db, task_id)
     require_live_claim_at_db_clock(db, claim)
-    grants, granted = execution_grant_authority(db, task_id)
+    grants, _ = execution_grant_authority(db, task_id)
     if int(row.count) > 1 + grants:
         raise ValueError(
             "continuation grant authority is not integrated; the persisted "
@@ -550,16 +558,7 @@ def reserve_task_work(
         if _json(existing.charge_json) != values:
             raise ValueError("reservation key was reused with a different charge")
         return WorkReservation(reservation_key, values, replayed=True)
-    snapshot = AllowanceSnapshot(
-        base=_base_from_json(row.base_json),
-        consumed=_json(row.consumed_json),
-        reserved=_json(row.reserved_json),
-        count=int(row.count),
-        episode_limits=_episode_limits(run),
-        episode_used=run_consumed(_json(row.usage_json), run.id),
-        episode_reserved=_episode_reservations(db, task_id=task_id, run_id=run.id),
-        granted=granted,
-    )
+    snapshot = _snapshot_from_row(db, row=row, task_id=task_id, run=run)
     admission = evaluate_allowance(snapshot, charge)
     if not admission.allowed:
         raise ValueError(

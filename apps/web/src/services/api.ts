@@ -1,5 +1,6 @@
 import axios from 'axios'
 import { generateRequestId } from '@/lib/requestId'
+import { encodeArtifactName, type UploadMediaType } from '@/lib/uploadFiles'
 import type {
   ArtifactPage,
   ArtifactSummary,
@@ -365,6 +366,25 @@ export const connectorsApi = {
 }
 
 export const artifactsApi = {
+  upload: (
+    conversationId: string,
+    body: Blob | ArrayBuffer,
+    options: {
+      mediaType: UploadMediaType
+      digest: string
+      idempotencyKey: string
+      name: string
+    },
+  ): Promise<{ data: ArtifactSummary }> =>
+    api.post(`/conversations/${encodeURIComponent(conversationId)}/artifacts`, body, {
+      headers: {
+        'Content-Type': options.mediaType,
+        Digest: options.digest,
+        'Idempotency-Key': options.idempotencyKey,
+        'X-Artifact-Name': encodeArtifactName(options.name),
+      },
+    }),
+
   list: (
     conversationId: string,
     params: { limit?: number; cursor?: string } = {},

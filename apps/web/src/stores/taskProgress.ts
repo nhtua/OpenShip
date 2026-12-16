@@ -762,6 +762,16 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
     } catch (failure: unknown) {
       const current = cardsV2.value.get(taskId)
       if (!current) return
+      const axiosErr = failure as {
+        response?: { data?: { detail?: { error?: { message?: string } } | string } }
+      }
+      const detail = axiosErr?.response?.data?.detail
+      const serverMsg =
+        typeof detail === 'string'
+          ? detail
+          : typeof detail?.error?.message === 'string'
+            ? detail.error.message
+            : null
       // The choice is the same request again: completed work stays exactly
       // where it was, and the caller retries the SAME ids (see above).
       writeV6Card(
@@ -769,7 +779,7 @@ export const useTaskProgressStore = defineStore('taskProgress', () => {
         {
           ...current,
           submitting: false,
-          decisionError: 'The choice could not be sent. The same request will be asked again.',
+          decisionError: serverMsg || 'The choice could not be sent. The same request will be asked again.',
         },
       )
     }

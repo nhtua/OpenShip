@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { lifecycleConflictCode } from '@/lib/lifecycleErrors'
+import { classifyUpload, sha256Digest } from '@/lib/uploadFiles'
 import { artifactsApi, workspaceApi } from '@/services/api'
 import { useChatStore } from '@/stores/chat'
 import type {
@@ -37,6 +38,72 @@ export const useArtifactsStore = defineStore('artifacts', () => {
   let readGeneration = 0
   let treeRequestGeneration = 0
   let treeReadGeneration = 0
+  const MAX_CONCURRENT_UPLOADS = 2
+  const uploadActiveCount = new Map<string, number>()
+  const uploadWaiters = new Map<string, Array<() => void>>()
+
+  async function acquireUploadSlot(conversationId: string): Promise<void> {
+    const active = uploadActiveCount.get(conversationId) ?? 0
+    if (active < MAX_CONCURRENT_UPLOADS) {
+      uploadActiveCount.set(conversationId, active + 1)
+      return
+    }
+    await new Promise<void>((resolve) => {
+      const queue = uploadWaiters.get(conversationId) ?? []
+      queue.push(resolve)
+      uploadWaiters.set(conversationId, queue)
+    })
+  }
+
+  function releaseUploadSlot(conversationId: string): void {
+    const queue = uploadWaiters.get(conversationId)
+    const next = queue?.shift()
+    if (next) {
+      if (!queue?.length) uploadWaiters.delete(conversationId)
+      next()
+      return
+    }
+    const active = uploadActiveCount.get(conversationId) ?? 0
+    if (active <= 1) uploadActiveCount.delete(conversationId)
+    else uploadActiveCount.set(conversationId, active - 1)
+  }
+
+  function uploadErrorMessage(err: unknown): string {
+    const detail = err as {
+      response?: {
+        status?: number
+        data?: {
+          detail?: string | { error?: { code?: string; message?: string } }
+          error?: { code?: string; message?: string }
+        }
+      }
+    }
+    const status = detail.response?.status
+    const body = detail.response?.data
+    const nested = typeof body?.detail === 'object' ? body.detail.error : undefined
+    const code = nested?.code ?? body?.error?.code
+    if (code === 'artifact_too_large' || (status === 413 && code !== 'artifact_quota_exceeded')) {
+      return 'File exceeds the 8 MiB upload limit.'
+    }
+    if (code === 'artifact_quota_exceeded') {
+      return 'Artifact storage quota is full for this conversation or project.'
+    }
+    if (code === 'unsupported_artifact_type' || status === 415) {
+      return 'Only plain text and JSON files can be uploaded.'
+    }
+    if (code === 'conversation_archived' || code === 'project_archived' || status === 409) {
+      return code === 'conversation_archived' || code === 'project_archived'
+        ? 'Cannot upload files to an archived conversation or project.'
+        : requestMessage(err, 'Upload conflicted with an existing request.')
+    }
+    if (code === 'artifact_storage_unavailable' || status === 503) {
+      return 'Artifact storage is temporarily unavailable.'
+    }
+    if (code === 'too_many_incomplete_uploads' || status === 429) {
+      return 'Too many uploads are already in progress. Please retry.'
+    }
+    return requestMessage(err, 'Failed to upload file.')
+  }
 
   function triggerBlobDownload(blob: Blob, filename: string): void {
     const objectUrl = URL.createObjectURL(blob)
@@ -107,14 +174,26 @@ export const useArtifactsStore = defineStore('artifacts', () => {
     if (cursor) await loadConversation(conversationId, cursor)
   }
 
-  async function selectFile(conversationId: string, artifactId: string): Promise<void> {
-    const artifact = byConversation.value.get(conversationId)?.find((item) => item.id === artifactId)
+  async function selectFile(
+    conversationId: string,
+    artifactId: string,
+    options: { toggle?: boolean } = {},
+  ): Promise<void> {
+    const toggle = options.toggle ?? true
+    let artifact = byConversation.value.get(conversationId)?.find((item) => item.id === artifactId)
+    if (!artifact && !byConversation.value.has(conversationId)) {
+      await loadConversation(conversationId)
+      artifact = byConversation.value.get(conversationId)?.find((item) => item.id === artifactId)
+    }
     if (!artifact || artifact.conversation_id !== conversationId || artifact.status !== 'ready') return
     if (selectedByConversation.value.get(conversationId) === artifactId) {
-      selectedByConversation.value.set(conversationId, null)
-      readGeneration += 1
-      readingArtifactId.value = null
-      return
+      if (toggle) {
+        selectedByConversation.value.set(conversationId, null)
+        readGeneration += 1
+        readingArtifactId.value = null
+        return
+      }
+      if (contentByArtifact.value.has(artifactId)) return
     }
     selectedByConversation.value.set(conversationId, artifactId)
     if (contentByArtifact.value.has(artifactId)) return
@@ -217,6 +296,40 @@ export const useArtifactsStore = defineStore('artifacts', () => {
       }
     } finally {
       if (deletingArtifactId.value === artifactId) deletingArtifactId.value = null
+    }
+  }
+
+  async function uploadFile(
+    conversationId: string,
+    file: File,
+    idempotencyKey: string,
+  ): Promise<ArtifactSummary> {
+    const mediaType = classifyUpload(file)
+    if (!mediaType) {
+      throw new Error('Only plain text and JSON files can be uploaded.')
+    }
+    const bytes = await file.arrayBuffer()
+    const digest = await sha256Digest(bytes)
+    await acquireUploadSlot(conversationId)
+    try {
+      const response = await artifactsApi.upload(conversationId, bytes, {
+        mediaType,
+        digest,
+        idempotencyKey,
+        name: file.name,
+      })
+      const created = response.data
+      const existing = byConversation.value.get(conversationId) ?? []
+      const withoutDup = existing.filter((item) => item.id !== created.id)
+      byConversation.value.set(conversationId, [created, ...withoutDup])
+      return created
+    } catch (err) {
+      if (lifecycleConflictCode(err)) {
+        await useChatStore().refreshLifecycleAfterConflict(conversationId)
+      }
+      throw new Error(uploadErrorMessage(err))
+    } finally {
+      releaseUploadSlot(conversationId)
     }
   }
 
@@ -494,6 +607,7 @@ export const useArtifactsStore = defineStore('artifacts', () => {
     selectFile,
     readMore,
     download,
+    uploadFile,
     deleteArtifact,
     loadTree,
     loadMoreTree,

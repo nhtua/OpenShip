@@ -1,19 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import type {
-  CapabilityRef,
-  CapabilitySummary,
-  ProjectCapabilitySummary,
-} from '@/types'
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { Icon } from '@/components/ui'
 
 interface Props {
-  capabilities: Array<CapabilitySummary | ProjectCapabilitySummary>
-  selectedCapabilityId: string | null
   disabled: boolean
   catalogError?: string | null
   automaticToolMode?: boolean
   automaticToolDisabled?: boolean
   automaticToolDisabledReason?: string | null
+  hideUpload?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -21,44 +16,16 @@ const props = withDefaults(defineProps<Props>(), {
   automaticToolMode: false,
   automaticToolDisabled: false,
   automaticToolDisabledReason: null,
+  hideUpload: false,
 })
 const emit = defineEmits<{
-  attach: [capability: CapabilityRef]
   'toggle-automatic': []
+  'upload-files': []
 }>()
 
 const open = ref(false)
 const trigger = ref<HTMLButtonElement | null>(null)
 const menu = ref<HTMLElement | null>(null)
-const directCapabilities = computed(() => props.capabilities.filter((capability) =>
-  capability.effect === 'read_only_external' &&
-  ['brave_web_search', 'tavily_web_search', 'aws_s3_bucket_storage', 'aws_s3_bucket_metadata'].includes(capability.id),
-))
-
-function label(id: string): string {
-  if (id === 'brave_web_search') return 'Brave Search'
-  if (id === 'tavily_web_search') return 'Tavily Search'
-  if (id === 'aws_s3_bucket_storage') return 'S3 bucket storage'
-  if (id === 'aws_s3_bucket_metadata') return 'S3 bucket metadata'
-  return id
-}
-
-function unavailableReason(capability: CapabilitySummary | ProjectCapabilitySummary): string {
-  if (capability.unavailable_reason === 'deployment_restricted') {
-    return 'Restricted by TOOL_ENABLED_IDS'
-  }
-  if (capability.unavailable_reason === 'disabled_by_operator') {
-    return 'Disabled in Global Settings'
-  }
-  if (capability.unavailable_reason === 'policy_unavailable') {
-    return 'Tool availability could not be confirmed'
-  }
-  if (capability.permitted === false) return 'Not enabled for this installation'
-  if (capability.enabled === false || capability.unavailable_reason === 'disabled') return 'Disabled in tool settings'
-  if (capability.unavailable_reason === 'missing_credentials') return 'Add a search provider connection'
-  if (capability.unavailable_reason === 'runtime_unavailable') return 'Search service is not configured'
-  return 'Unavailable in this installation'
-}
 
 function close(returnFocus = false) {
   open.value = false
@@ -74,17 +41,10 @@ async function toggle() {
   }
 }
 
-function attach(capability: CapabilitySummary | ProjectCapabilitySummary) {
-  if (
-    props.disabled || capability.permitted === false ||
-    capability.enabled === false || capability.available === false
-  ) return
-  emit('attach', {
-    id: capability.id,
-    version: capability.version,
-    manifest_digest: capability.manifest_digest,
-  })
-  close(true)
+function chooseUploadFiles() {
+  if (props.disabled || props.hideUpload) return
+  close()
+  emit('upload-files')
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -140,12 +100,12 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
       v-if="open"
       ref="menu"
       role="menu"
-      aria-label="Available tools"
+      aria-label="Add to this message"
       data-testid="tool-menu"
       class="absolute bottom-11 left-0 z-30 w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-popover p-2 text-popover-foreground shadow-lg"
     >
       <p class="px-2 pb-2 pt-1 text-xs font-medium text-muted-foreground">
-        Add a tool to this message
+        Add to this message
       </p>
       <p v-if="props.catalogError" class="px-2 pb-2 text-xs text-destructive" role="alert">
         {{ props.catalogError }}
@@ -171,33 +131,42 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
         </span>
       </button>
       <div class="my-1 border-t border-border" />
-      <p class="px-2 pb-2 pt-1 text-xs font-medium text-muted-foreground">
-        Attach one tool to run it directly
-      </p>
-      <p v-if="!directCapabilities.length" class="px-2 pb-2 text-xs text-muted-foreground">
-        No directly attachable tools are configured.
-      </p>
       <button
-        v-for="capability in directCapabilities"
-        :key="capability.id"
+        v-if="!props.hideUpload"
         type="button"
         role="menuitem"
-        data-testid="tool-choice"
-        class="flex w-full items-start justify-between gap-3 rounded-md px-2 py-2 text-left text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
-        :disabled="props.disabled || capability.permitted === false || capability.available === false || capability.enabled === false"
-        @click="attach(capability)"
+        data-testid="upload-files-item"
+        class="flex w-full items-center gap-2.5 rounded-md px-2 py-2 text-left text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+        :disabled="props.disabled"
+        @click="chooseUploadFiles"
       >
+        <Icon name="cloud-upload" aria-hidden="true" class="shrink-0 text-muted-foreground" />
+        <span class="font-medium">Upload Files</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        data-testid="skills-item"
+        disabled
+        class="flex w-full items-start gap-2.5 rounded-md px-2 py-2 text-left text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        <Icon name="book" aria-hidden="true" class="mt-0.5 shrink-0 text-muted-foreground" />
         <span class="min-w-0">
-          <span class="block font-medium">{{ label(capability.id) }}</span>
-        <span v-if="capability.permitted === false || capability.available === false || capability.enabled === false" class="mt-0.5 block text-xs text-muted-foreground">
-            {{ unavailableReason(capability) }}
-          </span>
+          <span class="block font-medium">Skills</span>
+          <span class="mt-0.5 block text-xs text-muted-foreground">Coming soon</span>
         </span>
-        <span
-          v-if="props.selectedCapabilityId === capability.id"
-          class="shrink-0 text-xs text-muted-foreground"
-        >
-          Attached
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        data-testid="github-repo-item"
+        disabled
+        class="flex w-full items-start gap-2.5 rounded-md px-2 py-2 text-left text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        <Icon name="github" aria-hidden="true" class="mt-0.5 shrink-0 text-muted-foreground" />
+        <span class="min-w-0">
+          <span class="block font-medium">GitHub Repo</span>
+          <span class="mt-0.5 block text-xs text-muted-foreground">Coming soon</span>
         </span>
       </button>
     </div>

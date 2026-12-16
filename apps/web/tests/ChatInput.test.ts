@@ -86,16 +86,15 @@ describe('ChatInput', () => {
     }
   })
 
-  it('sends ordinary chat when no tool is attached', async () => {
+  it('sends ordinary chat when automatic tools are off', async () => {
     const wrapper = mountInput()
     await wrapper.get('textarea').setValue('hello agent')
     await wrapper.get('form').trigger('submit')
 
     expect(wrapper.emitted('send')?.[0]).toEqual(['hello agent'])
-    expect(wrapper.emitted('search')).toBeFalsy()
   })
 
-  it('lets a supported model use available tools automatically without an attached tool', async () => {
+  it('lets a supported model use available tools automatically', async () => {
     const wrapper = mount(ChatInput, {
       props: {
         profiles: toolCapableProfiles,
@@ -115,9 +114,7 @@ describe('ChatInput', () => {
     await wrapper.get('textarea').setValue('nearest star system')
     await wrapper.get('form').trigger('submit')
 
-    expect(wrapper.find('[data-testid="attached-tool"]').exists()).toBe(false)
     expect(wrapper.emitted('send')?.[0]).toEqual(['nearest star system', { enableTools: true }])
-    expect(wrapper.emitted('search')).toBeFalsy()
   })
 
   it('requires and submits an AWS connector choice when the project has multiple roles', async () => {
@@ -162,7 +159,7 @@ describe('ChatInput', () => {
     ])
   })
 
-  it('explains an installation ceiling and keeps restricted manual choices disabled', async () => {
+  it('explains an installation ceiling in the automatic tool option', async () => {
     const restricted = {
       ...capabilities[0],
       enabled: false,
@@ -191,9 +188,6 @@ describe('ChatInput', () => {
     const automaticMode = wrapper.get('[data-testid="automatic-tool-mode"]')
     expect((automaticMode.element as HTMLButtonElement).disabled).toBe(true)
     expect(automaticMode.text()).toContain('TOOL_ENABLED_IDS')
-    const manualChoice = wrapper.get('[data-testid="tool-choice"]')
-    expect((manualChoice.element as HTMLButtonElement).disabled).toBe(true)
-    expect(manualChoice.text()).toContain('Restricted by TOOL_ENABLED_IDS')
     wrapper.unmount()
   })
 
@@ -219,10 +213,9 @@ describe('ChatInput', () => {
     expect(wrapper.find('span.text-destructive').exists()).toBe(false)
     await wrapper.get('form').trigger('submit')
     expect(wrapper.emitted('send')).toBeFalsy()
-    expect(wrapper.emitted('search')).toBeFalsy()
   })
 
-  it('explains when automatic tools need a supported model while keeping manual search model-independent', async () => {
+  it('explains when automatic tools need a supported model', async () => {
     const wrapper = mount(ChatInput, {
       props: {
         profiles: toolCapableProfiles,
@@ -239,43 +232,6 @@ describe('ChatInput', () => {
     const automaticMode = wrapper.get('[data-testid="automatic-tool-mode"]')
     expect(automaticMode.attributes('disabled')).toBeDefined()
     expect(wrapper.text()).toContain('Choose a model with sequential tool-call support')
-
-    await wrapper.get('button[data-testid="tool-choice"]').trigger('click')
-    await wrapper.get('textarea').setValue('manual query')
-    await wrapper.get('form').trigger('submit')
-    expect(wrapper.emitted('search')?.[0]?.[0]).toMatchObject({
-      capability: { id: 'brave_web_search', version: '1.0.0' },
-      arguments: { query: 'manual query' },
-    })
-  })
-
-  it('keeps each unavailable search service independent from the available one', async () => {
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: toolCapableProfiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities: [
-          { ...capabilities[0], available: false, unavailable_reason: 'missing_credentials' },
-          { ...capabilities[0], id: 'tavily_web_search', available: true, unavailable_reason: null },
-        ],
-        submissionError: null,
-      },
-    })
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    const choices = wrapper.findAll('[data-testid="tool-choice"]')
-    expect((choices[0].element as HTMLButtonElement).disabled).toBe(true)
-    expect((choices[1].element as HTMLButtonElement).disabled).toBe(false)
-    expect(wrapper.get('[data-testid="automatic-tool-mode"]').attributes('disabled')).toBeUndefined()
-    await choices[1].trigger('click')
-    await wrapper.get('textarea').setValue('manual Tavily query')
-    await wrapper.get('form').trigger('submit')
-    expect(wrapper.emitted('search')?.[0]?.[0]).toMatchObject({
-      capability: { id: 'tavily_web_search', version: '1.0.0' },
-    })
   })
 
   it('allows automatic mode when one enabled search service is available', async () => {
@@ -295,46 +251,15 @@ describe('ChatInput', () => {
         submissionError: null,
       },
     })
+    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
+    expect(wrapper.get('[data-testid="automatic-tool-mode"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.get('[data-testid="automatic-tool-chip"]').text()).toContain('ON')
     await wrapper.get('textarea').setValue('search without attaching either service')
     await wrapper.get('form').trigger('submit')
 
-    expect(wrapper.find('[data-testid="attached-tool"]').exists()).toBe(false)
     expect(wrapper.emitted('send')?.[0]).toEqual([
       'search without attaching either service', { enableTools: true },
     ])
-  })
-
-  it('keeps manual connector selection explicit when it differs from the project default', async () => {
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: toolCapableProfiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities,
-        connectors: [
-          { id: 'brave-one', kind: 'brave', visibility: 'global', name: 'Brave One', status: 'configured', revision: 1, is_default: false },
-          { id: 'brave-two', kind: 'brave', visibility: 'global', name: 'Brave Two', status: 'configured', revision: 1, is_default: false },
-          { id: 'tavily-default', kind: 'tavily', visibility: 'global', name: 'Tavily Default', status: 'configured', revision: 1, is_default: true },
-        ],
-        defaultConnectorIds: { tavily: 'tavily-default' },
-        submissionError: null,
-      },
-    })
-
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    await wrapper.get('button[data-testid="tool-choice"]').trigger('click')
-    await wrapper.get('select[aria-label="Search connector"]').setValue('brave-two')
-    await wrapper.get('textarea').setValue('use my selected Brave connector')
-    await wrapper.get('form').trigger('submit')
-
-    expect(wrapper.emitted('search')?.[0]?.[0]).toMatchObject({
-      capability: { id: 'brave_web_search', version: '1.0.0' },
-      connector_selections: { brave: 'brave-two' },
-    })
   })
 
   it('allows automatic mode for a sole ready Connector without requiring a project default', async () => {
@@ -506,37 +431,6 @@ describe('ChatInput', () => {
     expect(wrapper.get('[data-testid="automatic-tool-mode"]').attributes('aria-checked')).toBe('true')
   })
 
-  it('attaches one tool, preserves the draft when removed, and submits a direct search', async () => {
-    const wrapper = mountInput()
-    await wrapper.get('textarea').setValue('terraform modules')
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    await wrapper.findAll('[data-testid="tool-choice"]')[0].trigger('click')
-
-    expect(wrapper.get('[data-testid="attached-tool"]').text()).toContain('Brave Search')
-    const count = wrapper.get('select[aria-label="Number of results"]')
-    expect((count.element as HTMLSelectElement).value).toBe('5')
-    expect(count.findAll('option')).toHaveLength(10)
-    await count.setValue('8')
-    await wrapper.get('button[aria-label="Remove Brave Search"]').trigger('click')
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('terraform modules')
-    await wrapper.get('form').trigger('submit')
-    expect(wrapper.emitted('send')?.[0]).toEqual(['terraform modules'])
-
-    await wrapper.get('textarea').setValue('terraform modules')
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    await wrapper.findAll('[data-testid="tool-choice"]')[0].trigger('click')
-    const reattachedCount = wrapper.get('select[aria-label="Number of results"]')
-    expect((reattachedCount.element as HTMLSelectElement).value).toBe('5')
-    await reattachedCount.setValue('8')
-    await wrapper.get('form').trigger('submit')
-
-    expect(wrapper.emitted('search')?.[0]).toEqual([{
-      capability: { id: capabilities[0].id, version: capabilities[0].version, manifest_digest: capabilities[0].manifest_digest },
-      arguments: { query: 'terraform modules', max_results: 8 },
-    }])
-    expect(wrapper.emitted('send')).toHaveLength(1)
-  })
-
   it('restores a draft when submission fails and never submits an IME confirmation', async () => {
     const wrapper = mountInput()
     await wrapper.get('textarea').setValue('keep this draft')
@@ -547,69 +441,6 @@ describe('ChatInput', () => {
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('')
     await wrapper.setProps({ submissionError: 'Failed to submit message. Please try again.' })
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('keep this draft')
-  })
-
-  it('attaches S3 storage to a direct bucket target through the selected AWS connector', async () => {
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: modelProfileCatalog.profiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities: [awsStorage],
-        connectors: [awsConnector],
-      },
-    })
-
-    await wrapper.get('[aria-label="Add tool"]').trigger('click')
-    const storageChoice = wrapper.findAll('[data-testid="tool-choice"]').find((item) => item.text().includes('S3'))!
-    await storageChoice.trigger('click')
-    expect(wrapper.find('textarea').exists()).toBe(false)
-    await wrapper.get('[data-testid="aws-bucket-name"]').setValue('example-bucket')
-    await wrapper.get('[data-testid="aws-bucket-region"]').setValue('us-east-1')
-    await wrapper.get('form').trigger('submit')
-
-    expect(wrapper.emitted('search')?.[0]?.[0]).toMatchObject({
-      capability: { id: 'aws_s3_bucket_storage', version: '1.0.0' },
-      arguments: { connector_id: 'aws-1', bucket_name: 'example-bucket', region: 'us-east-1' },
-      connector_selections: { aws: 'aws-1' },
-    })
-    wrapper.unmount()
-  })
-
-  it('attaches bucket metadata to a direct bucket target without a message field', async () => {
-    const secondAwsConnector = { ...awsConnector, id: 'aws-2', name: 'Audit role' }
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: modelProfileCatalog.profiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities: [awsMetadata],
-        connectors: [awsConnector, secondAwsConnector],
-      },
-    })
-
-    await wrapper.get('[aria-label="Add tool"]').trigger('click')
-    const metadataChoice = wrapper.findAll('[data-testid="tool-choice"]')
-      .find((item) => item.text().includes('S3 bucket metadata'))!
-    await metadataChoice.trigger('click')
-    expect(wrapper.find('textarea').exists()).toBe(false)
-    expect((wrapper.get('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true)
-    await wrapper.get('[aria-label="AWS connector"]').setValue('aws-2')
-    await wrapper.get('[data-testid="aws-bucket-name"]').setValue('example-bucket')
-    await wrapper.get('form').trigger('submit')
-
-    expect(wrapper.emitted('search')?.[0]?.[0]).toMatchObject({
-      capability: { id: 'aws_s3_bucket_metadata', version: '1.0.0' },
-      arguments: { connector_id: 'aws-2', bucket_name: 'example-bucket' },
-      connector_selections: { aws: 'aws-2' },
-    })
-    wrapper.unmount()
   })
 
   it('requires an explicit AWS connector in automatic mode when several roles are eligible', async () => {
@@ -703,6 +534,135 @@ describe('ChatInput', () => {
     const automaticMode = wrapper.get('[data-testid="automatic-tool-mode"]')
     expect(automaticMode.attributes('disabled')).toBeUndefined()
     expect(wrapper.get('[data-testid="automatic-tool-chip"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('validates selected files and emits upload only for valid text or JSON files', async () => {
+    const wrapper = mountInput()
+    const input = wrapper.get('[data-testid="file-upload-input"]').element as HTMLInputElement
+
+    const md = new File(['# hello'], 'notes.md', { type: 'text/markdown' })
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'img.png', { type: 'image/png' })
+    const tooBig = new File(['x'], 'huge.txt', { type: 'text/plain' })
+    Object.defineProperty(tooBig, 'size', { value: 8 * 1024 * 1024 + 1 })
+    const badUtf8 = new File([new Uint8Array([0xff, 0xfe, 0x80])], 'bad.txt', { type: 'text/plain' })
+
+    Object.defineProperty(input, 'files', {
+      configurable: true,
+      value: [md, png, tooBig, badUtf8],
+    })
+    await wrapper.get('[data-testid="file-upload-input"]').trigger('change')
+
+    await vi.waitFor(() => expect(wrapper.emitted('upload')).toEqual([[[md]]]))
+    const alerts = wrapper.get('[data-testid="upload-rejection-error"]').text()
+    expect(alerts).toContain('img.png')
+    expect(alerts).toContain('huge.txt')
+    expect(alerts).toContain('bad.txt')
+    wrapper.unmount()
+  })
+
+  it('rejects a 21st file when 20 attachments already exist', async () => {
+    const twenty = Array.from({ length: 20 }, (_, i) => ({
+      key: `k-${i}`,
+      name: `f-${i}.txt`,
+      size: 10,
+      state: 'ready' as const,
+      artifactId: `a-${i}`,
+    }))
+    const wrapper = mount(ChatInput, {
+      props: {
+        profiles: toolCapableProfiles,
+        defaultProfileId: 'primary-fixture',
+        selectedProfileId: null,
+        fallbackIds: [],
+        catalogError: null,
+        selectionDisabled: false,
+        capabilities,
+        attachments: twenty,
+      },
+    })
+    const input = wrapper.get('[data-testid="file-upload-input"]').element as HTMLInputElement
+    const extra = new File(['hi'], 'twentyone.txt', { type: 'text/plain' })
+    Object.defineProperty(input, 'files', { configurable: true, value: [extra] })
+    await wrapper.get('[data-testid="file-upload-input"]').trigger('change')
+
+    expect(wrapper.emitted('upload')).toBeFalsy()
+    expect(wrapper.get('[data-testid="upload-rejection-error"]').text()).toContain('at most 20 files')
+    wrapper.unmount()
+  })
+
+  it('renders chip states, disables send while uploading, and sends ready artifactIds with tools enabled', async () => {
+    const wrapper = mount(ChatInput, {
+      props: {
+        profiles: toolCapableProfiles,
+        defaultProfileId: 'primary-fixture',
+        selectedProfileId: null,
+        fallbackIds: [],
+        catalogError: null,
+        selectionDisabled: false,
+        capabilities,
+        attachments: [
+          { key: 'k1', name: 'one.md', size: 120, state: 'uploading' },
+          { key: 'k2', name: 'two.json', size: 2048, state: 'failed', error: 'Upload failed' },
+        ],
+      },
+    })
+
+    const submit = wrapper.get('button[type="submit"]')
+    expect((submit.element as HTMLButtonElement).disabled).toBe(true)
+    expect(submit.attributes('title')).toBe('Waiting for uploads')
+
+    await wrapper.get('[data-testid="retry-attachment"]').trigger('click')
+    expect(wrapper.emitted('retry-attachment')).toEqual([['k2']])
+
+    await wrapper.findAll('[data-testid="remove-attachment"]')[1].trigger('click')
+    expect(wrapper.emitted('remove-attachment')).toEqual([['k2']])
+
+    // Turn off auto tools first, then attach ready artifacts -> turns ON automatically on send
+    await wrapper.get('[data-testid="automatic-tool-chip"]').trigger('click')
+    expect(wrapper.find('[data-testid="automatic-tool-chip"]').exists()).toBe(false)
+
+    await wrapper.setProps({
+      attachments: [
+        { key: 'k1', name: 'one.md', size: 120, state: 'ready', artifactId: 'art-1' },
+        { key: 'k3', name: 'three.txt', size: 50, state: 'ready', artifactId: 'art-3' },
+      ],
+    })
+    expect(wrapper.get('[data-testid="automatic-tool-chip"]').exists()).toBe(true)
+
+    await wrapper.get('textarea').setValue('summarize these files')
+    await wrapper.get('form').trigger('submit')
+
+    expect(wrapper.emitted('send')?.[0]).toEqual([
+      'summarize these files',
+      { enableTools: true, artifactIds: ['art-1', 'art-3'] },
+    ])
+    wrapper.unmount()
+  })
+
+  it('hides Upload Files and omits artifactIds during clarification replies', async () => {
+    const wrapper = mount(ChatInput, {
+      props: {
+        profiles: toolCapableProfiles,
+        defaultProfileId: 'primary-fixture',
+        selectedProfileId: null,
+        fallbackIds: [],
+        catalogError: null,
+        selectionDisabled: false,
+        capabilities,
+        replyContext: true,
+        attachments: [
+          { key: 'k1', name: 'one.md', size: 120, state: 'ready', artifactId: 'art-1' },
+        ],
+      },
+    })
+
+    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
+    expect(wrapper.find('[data-testid="upload-files-item"]').exists()).toBe(false)
+
+    await wrapper.get('textarea').setValue('yes, proceed')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.emitted('send')?.[0]).toEqual(['yes, proceed'])
     wrapper.unmount()
   })
 })

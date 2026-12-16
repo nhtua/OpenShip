@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Badge, Icon } from '@/components/ui'
+import { decisionButtonClass } from '@/lib/decisionStyles'
 import RunResume from './RunResume.vue'
 import TaskPlan from './TaskPlan.vue'
 import TaskDecision from './TaskDecision.vue'
@@ -345,7 +346,7 @@ onBeforeUnmount(() => {
           v-if="canResumeConnector"
           type="button"
           data-testid="resume-connector"
-          class="rounded-md border border-input px-2.5 py-1.5 text-xs font-medium hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          :class="decisionButtonClass('resume-connector')"
           :disabled="connectorActionBusy"
           @click="emit('resume-connector')"
         >
@@ -354,7 +355,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           data-testid="setup-connector"
-          class="rounded-md border border-input px-2.5 py-1.5 text-xs font-medium hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          :class="decisionButtonClass('setup-connector')"
           :disabled="connectorActionBusy"
           @click="emit('setup-connector')"
         >
@@ -363,7 +364,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           data-testid="resubmit-connector"
-          class="rounded-md border border-input px-2.5 py-1.5 text-xs font-medium hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          :class="decisionButtonClass('resubmit-connector')"
           :disabled="connectorActionBusy"
           @click="emit('resubmit-connector')"
         >
@@ -372,7 +373,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           data-testid="dismiss-connector"
-          class="rounded-md border border-input px-2.5 py-1.5 text-xs font-medium text-destructive hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          :class="decisionButtonClass('dismiss-connector')"
           :disabled="connectorActionBusy"
           @click="emit('dismiss-connector')"
         >

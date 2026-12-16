@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ChatMessage, Run, TaskCardState, TaskCardStateV2, ToolOperationSummary } from '@/types'
-import { buildConversationTimeline } from '@/lib/chatTimeline'
+import { buildConversationTimeline, insertTaskV2Entries } from '@/lib/chatTimeline'
 import AgentMessage from './AgentMessage.vue'
 import UserMessage from './UserMessage.vue'
 import ToolOperationCard from './ToolOperationCard.vue'
@@ -24,6 +24,7 @@ const props = withDefaults(defineProps<{
 }>(), { operations: () => [], tasks: () => [], tasksV2: () => [], canResume: false, readOnly: false, isHome: false, homePrompt: '' })
 const emit = defineEmits<{
   download: [artifactId: string, name: string]
+  'select-attachment': [artifactId: string]
   cancel: [runId: string]
   resumed: [run: Run]
   respond: [runId: string, action: string, answer: string | null]
@@ -68,25 +69,7 @@ const timeline = computed(() => buildConversationTimeline(
   props.tasks,
   props.activeTaskRunId,
 ))
-const entries = computed(() => {
-  const result: Array<
-    (typeof timeline.value)[number] | { kind: 'task-v6'; id: string; cardV2: TaskCardStateV2 }
-  > = [...timeline.value]
-  // The v6 sibling lane, keyed by TASK. The entry anchors on the user message
-  // the projection NAMED as its origin run — durable ids, never run-guesswork
-  // — and falls back to the end of the stream, like the active legacy card.
-  for (const card of props.tasksV2) {
-    const anchor = result.findIndex(
-      (entry) =>
-        entry.kind === 'message' &&
-        entry.message.role === 'user' &&
-        (entry.runId === card.origin_run_id || entry.runId === card.current_run_id),
-    )
-    if (anchor >= 0) result.splice(anchor + 1, 0, { kind: 'task-v6', id: card.task_id, cardV2: card })
-    else result.push({ kind: 'task-v6', id: card.task_id, cardV2: card })
-  }
-  return result
-})
+const entries = computed(() => insertTaskV2Entries(timeline.value, props.tasksV2))
 const awaitingAssistant = computed(() => {
   return props.messages.at(-1)?.role === 'user'
 })
@@ -149,7 +132,11 @@ onBeforeUnmount(() => {
       data-testid="stream"
     >
       <template v-for="entry in entries" :key="`${entry.kind}:${entry.id}`">
-        <UserMessage v-if="entry.kind === 'message' && entry.message.role === 'user'" :message="entry.message" />
+        <UserMessage
+          v-if="entry.kind === 'message' && entry.message.role === 'user'"
+          :message="entry.message"
+          @select-attachment="(artifactId) => emit('select-attachment', artifactId)"
+        />
         <AgentMessage
           v-else-if="entry.kind === 'message' && entry.message.role === 'assistant'"
           :message="entry.message"

@@ -1,62 +1,64 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import ChatInput from '@/components/chat/ChatInput.vue'
 import { modelProfileCatalog } from './helpers/chatFixtures'
-import type { CapabilitySummary, ConnectorUsage } from '@/types'
+import type { CapabilitySummary, ConnectorUsage, ModelProfileItem } from '@/types'
+
+const profiles: ModelProfileItem[] = modelProfileCatalog.profiles.map((profile) => ({
+  ...profile,
+  capabilities: { ...profile.capabilities, tool_calls: profile.profile_id === 'primary-fixture' },
+}))
 
 const capability: CapabilitySummary = {
-  id: 'brave_web_search', version: '2.0.0', manifest_digest: 'a'.repeat(64),
+  id: 'aws_read', version: '1.0.0', manifest_digest: 'a'.repeat(64),
   input_schema: {}, output_schema: {}, effect: 'read_only_external', enabled: true,
   available: true, unavailable_reason: null, permitted: true,
-  required_connector_kinds: ['brave'], connector_readiness: { brave: 'ready' },
+  required_connector_kinds: ['aws'], connector_readiness: { aws: 'ambiguous' },
 }
 
 const connectors: ConnectorUsage[] = [
-  { id: 'global-brave', kind: 'brave', visibility: 'global', name: 'Shared Brave', status: 'configured', revision: 2, is_default: true },
-  { id: 'project-brave', kind: 'brave', visibility: 'project', name: 'Project Brave', status: 'configured', revision: 1, is_default: false },
+  { id: 'global-aws', kind: 'aws', visibility: 'global', name: 'Shared AWS', status: 'configured', revision: 2, is_default: true },
+  { id: 'project-aws', kind: 'aws', visibility: 'project', name: 'Project AWS', status: 'configured', revision: 1, is_default: false },
 ]
 
 describe('connector selection', () => {
-  it('shows connector scope and submits the explicitly selected connector identity', async () => {
+  it('submits the explicitly selected AWS connector identity', async () => {
     const wrapper = mount(ChatInput, {
       props: {
-        profiles: modelProfileCatalog.profiles,
+        profiles,
         defaultProfileId: 'primary-fixture', selectedProfileId: null, fallbackIds: [],
         catalogError: null, selectionDisabled: false, capabilities: [capability],
-        connectors, defaultConnectorIds: { brave: 'global-brave' },
+        connectors, defaultConnectorIds: { aws: 'global-aws' },
       },
     })
 
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    await wrapper.get('[data-testid="tool-choice"]').trigger('click')
-    const selector = wrapper.get('[data-testid="connector-selection"]')
-    expect(selector.text()).toContain('Global')
-    expect(selector.text()).toContain('Project')
-    await selector.setValue('project-brave')
-    await wrapper.get('textarea').setValue('search for managed connector docs')
+    const selector = wrapper.get('[data-testid="automatic-aws-connector-selection"]')
+    expect(selector.text()).toContain('Shared AWS')
+    expect(selector.text()).toContain('Project AWS')
+    await selector.setValue('project-aws')
+    await wrapper.get('textarea').setValue('list S3 buckets')
     await wrapper.get('form').trigger('submit')
 
-    expect(wrapper.emitted('search')?.[0]?.[0]).toMatchObject({
-      connector_selections: { brave: 'project-brave' },
+    expect(wrapper.emitted('send')?.[0]?.[1]).toMatchObject({
+      enableTools: true,
+      connectorSelections: { aws: 'project-aws' },
     })
     wrapper.unmount()
   })
 
-  it('keeps connector selection disabled when choices are ambiguous and no default exists', async () => {
+  it('keeps submit disabled when AWS choices are ambiguous and no default is selected', async () => {
     const wrapper = mount(ChatInput, {
       props: {
-        profiles: modelProfileCatalog.profiles,
+        profiles,
         defaultProfileId: 'primary-fixture', selectedProfileId: null, fallbackIds: [],
         catalogError: null, selectionDisabled: false, capabilities: [capability], connectors,
         defaultConnectorIds: {},
       },
     })
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    await wrapper.get('[data-testid="tool-choice"]').trigger('click')
-    await wrapper.get('textarea').setValue('search')
+    await wrapper.get('textarea').setValue('list S3 buckets')
 
     expect((wrapper.get('button[type="submit"]').element as HTMLButtonElement).disabled).toBe(true)
-    expect(wrapper.text()).toContain('Choose a connector')
+    expect(wrapper.text()).toContain('Choose an AWS Connector')
     wrapper.unmount()
   })
 })
