@@ -461,35 +461,28 @@ def admit_session_input(
         graph_version=6,
         original_intent=message.content,
     )
-    allowed_capabilities = ()
-    selected_artifacts = ()
-    connector_refs = ()
-    credential_binding_refs = ()
-    preferred_search_kind = None
-    policy_revision = None
-    declared_ceilings = TaskLimits()
-    resolved_loop_limits = None
-    if request_data.get("enable_tools"):
-        # The authority the episode may use resolves through the same door the
-        # manual writer branch uses; the snapshot itself is pinned as v6 below.
-        artifact_refs = _owned_artifact_refs(
-            db, conversation, request_data.get("artifact_ids") or ()
-        )
-        (
-            allowed_capabilities,
-            connector_refs,
-            credential_binding_refs,
-            preferred_search_kind,
-            policy_revision,
-            declared_ceilings,
-            resolved_loop_limits,
-        ) = _chat_tool_authority(
-            db,
-            project.id,
-            model_config,
-            request_data.get("connector_selections") or {},
-        )
-        selected_artifacts = artifact_refs
+    connector_selections = request_data.get("connector_selections") or {}
+    # Always resolve every available tool for the session regardless of any
+    # legacy ``enable_tools`` flag; models and installations without sequential
+    # tool-call support or configured tools still chat with empty capabilities.
+    selected_artifacts = _owned_artifact_refs(
+        db, conversation, request_data.get("artifact_ids") or ()
+    )
+    (
+        allowed_capabilities,
+        connector_refs,
+        credential_binding_refs,
+        preferred_search_kind,
+        policy_revision,
+        declared_ceilings,
+        resolved_loop_limits,
+    ) = _chat_tool_authority(
+        db,
+        project.id,
+        model_config,
+        connector_selections,
+        require_tools=bool(connector_selections),
+    )
     catalog = runtime_catalog()
     from ..tasks.clock import task_ceilings
 
@@ -581,7 +574,7 @@ def admit_session_input(
         )
     ceilings = (
         task_ceilings(declared_ceilings, profile_limits=model_config.limits)
-        if request_data.get("enable_tools")
+        if resolved_loop_limits is not None
         else TaskLimits()
     )
     resolved_deadline = (

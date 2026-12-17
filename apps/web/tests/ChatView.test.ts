@@ -732,12 +732,13 @@ describe('ChatView', () => {
     await vi.waitFor(() => {
       expect(router.currentRoute.value.path).toBe('/')
       expect(wrapper.find('[data-testid="home-prompt-input"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="composer"]').exists()).toBe(false)
       expect(useChatStore().currentConversation).toBeNull()
       expect(wrapper.text()).not.toContain('Scaled web to 3 replicas.')
     })
   })
 
-  it('keeps home empty until the first conversation is created', async () => {
+  it('keeps home empty without composer until the first conversation is created', async () => {
     mockApi.post.mockResolvedValue({ data: {
       id: 'unexpected', title: 'New Conversation', created_at: '', updated_at: '',
     } })
@@ -749,10 +750,11 @@ describe('ChatView', () => {
     expect(router.currentRoute.value.path).toBe('/')
     expect(wrapper.find('[data-testid="home-ship-art"]').exists()).toBe(true)
     expect(wrapper.find('input[placeholder="What are you doing today?"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="composer"]').exists()).toBe(false)
     expect(mockApi.post).not.toHaveBeenCalled()
   })
 
-  it('focusing the homepage prompt creates a New Conversation and focuses the chat input', async () => {
+  it('clicking or focusing the homepage prompt creates a New Conversation and focuses the chat input', async () => {
     const createdConversation = {
       id: 'conv-home-1',
       title: 'New Conversation',
@@ -778,14 +780,17 @@ describe('ChatView', () => {
     await nextTick()
 
     document.body.appendChild(wrapper.element)
+    expect(wrapper.find('[data-testid="composer"]').exists()).toBe(false)
 
     const homePrompt = wrapper.get('[data-testid="home-prompt-input"]')
-    await homePrompt.trigger('focus')
+    await homePrompt.trigger('click')
 
     await vi.waitFor(() => {
       expect(router.currentRoute.value.path).toBe('/conversation/conv-home-1')
+      expect(wrapper.find('[data-testid="composer"]').exists()).toBe(true)
       expect(document.activeElement?.id).toBe('message')
     }, { timeout: wait })
+    expect(mockApi.post).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('No messages yet. Start a conversation!')
     wrapper.element.remove()
   })
@@ -1236,10 +1241,6 @@ describe('ChatView', () => {
     expect((newButton.element as HTMLButtonElement).disabled).toBe(false)
     const row = findByText(wrapper, 'Deploy pipeline')!
     expect((row.element as HTMLButtonElement).disabled).toBe(false)
-    // During streaming the composer stays open: a plain-text send is admitted
-    // and routed by the server (clarification reply or queued turn), never
-    // blocked by an open stream or an in-flight submission flag.
-    expect((wrapper.get('#message').element as HTMLTextAreaElement).disabled).toBe(false)
 
     await row.trigger('click')
     await vi.waitFor(
@@ -1247,6 +1248,10 @@ describe('ChatView', () => {
       { timeout: wait },
     )
     await vi.waitFor(() => expect(chat.currentConversation?.id).toBe('c1'), { timeout: wait })
+    // During streaming the composer stays open: a plain-text send is admitted
+    // and routed by the server (clarification reply or queued turn), never
+    // blocked by an open stream or an in-flight submission flag.
+    expect((wrapper.get('#message').element as HTMLTextAreaElement).disabled).toBe(false)
 
     chat.currentConversation!.archived_at = '2026-01-01T00:00:00Z'
     await nextTick()

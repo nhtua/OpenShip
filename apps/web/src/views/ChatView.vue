@@ -52,22 +52,23 @@ const attachmentsByConversation = ref<Map<string, ComposerAttachment[]>>(new Map
 const pendingFilesByKey = new Map<string, File>()
 const homePromptText = ref('')
 const chatInputRef = ref<InstanceType<typeof ChatInput> | null>(null)
+const isHome = computed(() => route.name === 'chat' && !chat.currentConversation)
 // Driven from the resulting store error, never inferred from an empty list.
 const historyLoadFailed = ref(false)
 const projectCreationError = ref<string | null>(null)
 const projectCreating = ref(false)
 const routeReady = ref(false)
+let resolveRouteReady: (() => void) | null = null
+const routeReadyPromise = new Promise<void>((resolve) => {
+  resolveRouteReady = resolve
+})
+let pendingHomeStart = false
 let disposed = false
 let routeLoadGeneration = 0
 let routeLoad: Promise<void> = Promise.resolve()
 
 chat.deselectConversation()
 
-const hasActiveRun = computed(() => {
-  const conversationId = chat.currentConversation?.id
-  const status = conversationId ? chat.runCards.get(conversationId)?.status : null
-  return status ? ['queued', 'running', 'paused'].includes(status) : false
-})
 const canResumeConnector = computed(() => {
   const conversationId = chat.currentConversation?.id
   const blocker = conversationId ? chat.runCards.get(conversationId)?.connector_blocker : null
@@ -821,7 +822,21 @@ async function handleResubmitConnector(): Promise<void> {
 }
 
 async function handleHomePromptFocus(): Promise<void> {
-  if (navigationBusy.value || chat.currentConversation) return
+  if (
+    pendingHomeStart ||
+    isCreatingConversation.value ||
+    isLoadingConversation.value ||
+    chat.currentConversation
+  ) return
+  if (!routeReady.value) {
+    pendingHomeStart = true
+    try {
+      await routeReadyPromise
+    } finally {
+      pendingHomeStart = false
+    }
+  }
+  if (disposed || navigationBusy.value || chat.currentConversation || route.name !== 'chat') return
   const conversationId = await createAndOpenConversation('New Conversation')
   const typed = homePromptText.value
   homePromptText.value = ''
@@ -1030,22 +1045,26 @@ async function handleCreateProject(name: string) {
 }
 
 onMounted(async () => {
-  // What this installation offers is part of being able to answer at all, so
-  // it is loaded when the page is. A missing catalog is stated by the store
-  // rather than guessed at here, and the next turn simply names no profile.
-  await chat.loadModelProfiles()
-  // The account's execution mode belongs to whoever is signed in, and a page
-  // reload can carry a token without an in-memory user: the preference is read
-  // again from the account rather than kept in the browser.
-  if (auth.token) await agentMode.load()
-  await projects.initialize()
-  await connectors.initialize(projects.currentProjectId)
-  await loadHistory()
-  if (disposed) return
-  routeReady.value = true
-  if (route.name === 'conversation') {
-    routeLoad = loadConversationFromRoute()
-    await routeLoad
+  try {
+    // What this installation offers is part of being able to answer at all, so
+    // it is loaded when the page is. A missing catalog is stated by the store
+    // rather than guessed at here, and the next turn simply names no profile.
+    await chat.loadModelProfiles()
+    // The account's execution mode belongs to whoever is signed in, and a page
+    // reload can carry a token without an in-memory user: the preference is read
+    // again from the account rather than kept in the browser.
+    if (auth.token) await agentMode.load()
+    await projects.initialize()
+    await connectors.initialize(projects.currentProjectId)
+    await loadHistory()
+    if (disposed) return
+    routeReady.value = true
+    if (route.name === 'conversation') {
+      routeLoad = loadConversationFromRoute()
+      await routeLoad
+    }
+  } finally {
+    resolveRouteReady?.()
   }
 })
 
@@ -1054,6 +1073,7 @@ onBeforeUnmount(() => {
   pendingFilesByKey.clear()
   disposed = true
   routeReady.value = false
+  resolveRouteReady?.()
   routeLoadGeneration += 1
   chat.deselectConversation()
 })
@@ -1198,7 +1218,7 @@ onBeforeUnmount(() => {
         :read-only="chat.currentConversationReadOnly"
         :is-streaming="chat.isStreaming"
         :can-resume="Boolean(chat.currentConversation) && !chat.isStreaming && !activeRunId && !pendingSubmissionId"
-        :is-home="route.name === 'chat' && !chat.currentConversation"
+        :is-home="isHome"
         :home-prompt="homePromptText"
         @download="handleDownloadArtifact"
         @select-attachment="handleOpenAttachment"
@@ -1210,6 +1230,7 @@ onBeforeUnmount(() => {
         @start-conversation="handleHomePromptFocus"
       />
       <ChatInput
+        v-if="!isHome"
         ref="chatInputRef"
         :disabled="composerBlocked"
         :selection-disabled="chat.isSubmitting"
@@ -1227,7 +1248,6 @@ onBeforeUnmount(() => {
           brave: connectors.defaults.brave?.connector_id ?? undefined,
           tavily: connectors.defaults.tavily?.connector_id ?? undefined,
         }"
-        :tool-submission-disabled="hasActiveRun"
         :submission-error="chat.error"
         :attachments="activeAttachments"
         @send="handleSend"

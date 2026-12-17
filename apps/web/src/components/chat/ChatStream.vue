@@ -206,6 +206,7 @@ onBeforeUnmount(() => {
               data-testid="home-prompt-input"
               placeholder="What are you doing today?"
               class="h-12 w-full rounded-full border border-border bg-card px-5 text-sm text-foreground shadow-sm transition-colors placeholder:text-muted-foreground hover:border-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              @click="emit('startConversation')"
               @focus="emit('startConversation')"
             >
           </div>

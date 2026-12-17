@@ -1357,3 +1357,129 @@ def test_pinned_episode_is_admitted_before_claim_without_run_rewrite(monkeypatch
         assert run.execution_configuration == execution.model_dump_json()
         assert TaskLimits().max_model_turns == 20
         assert execution.episode_limits.max_model_turns != TaskLimits().max_model_turns
+
+
+def test_v6_admission_always_includes_available_tools_when_enable_tools_false(
+    monkeypatch,
+):
+    import json
+
+    from src.openship.config import settings
+    from src.openship.runs import service
+    from src.openship.runs.inbox.models import ConversationInboxEntry
+    from src.openship.runs.sessions.admission import admit_session_input
+    from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+    from tests.conftest import TestSessionLocal, profile_spec
+
+    profile = profile_spec("admission_always_tools")
+    profile["adapter"] = "openai"
+    profile["adapter_options"]["adapter"] = "openai"
+    profile["capabilities"]["tool_calls"] = True
+    profile["capabilities"]["parallel_tool_calls"] = False
+    selected_model = _task_pinned_snapshot(profile)
+    monkeypatch.setattr(service, "_resolve_task_selection", lambda *_args: selected_model)
+    monkeypatch.setattr(settings, "tool_enabled_ids", "web_fetch,python_execute")
+
+    with TestSessionLocal() as db:
+        user, _, conversation, prior_run, _, _session = _v6_identity(db)
+        prior_run.status = "completed"
+        message = Message(
+            conversation_id=conversation.id, role="user", content="Run with tools."
+        )
+        db.add(message)
+        db.flush()
+        db.add(
+            ConversationInboxEntry(
+                conversation_id=conversation.id,
+                message_id=message.id,
+                client_request_id=f"always-tools-{uuid.uuid4()}",
+                request_digest="c" * 64,
+                sequence=1,
+                disposition="queued",
+                status="queued",
+                request_json=json.dumps(
+                    {
+                        "enable_tools": False,
+                        "agent_mode": "auto",
+                        "artifact_ids": [],
+                        "connector_selections": {},
+                    }
+                ),
+            )
+        )
+        db.commit()
+
+        run = admit_session_input(
+            db,
+            user_id=user.id,
+            conversation_id=conversation.id,
+            message_id=message.id,
+            through_sequence=1,
+        )
+        db.commit()
+        execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
+        assert sorted(cap.id for cap in execution.allowed_capabilities) == [
+            "python_execute",
+            "web_fetch",
+        ]
+
+
+def test_v6_admission_allows_chat_without_tools_when_profile_disallows_tools(
+    monkeypatch,
+):
+    import json
+
+    from src.openship.config import settings
+    from src.openship.runs import service
+    from src.openship.runs.inbox.models import ConversationInboxEntry
+    from src.openship.runs.sessions.admission import admit_session_input
+    from src.openship.runs.tasks.v6_contracts import ExecutionConfigV6
+    from tests.conftest import TestSessionLocal, profile_spec
+
+    profile = profile_spec("admission_no_tools")
+    profile["adapter"] = "openai"
+    profile["adapter_options"]["adapter"] = "openai"
+    profile["capabilities"]["tool_calls"] = False
+    selected_model = _task_pinned_snapshot(profile)
+    monkeypatch.setattr(service, "_resolve_task_selection", lambda *_args: selected_model)
+    monkeypatch.setattr(settings, "tool_enabled_ids", "web_fetch,python_execute")
+
+    with TestSessionLocal() as db:
+        user, _, conversation, prior_run, _, _session = _v6_identity(db)
+        prior_run.status = "completed"
+        message = Message(
+            conversation_id=conversation.id, role="user", content="Plain hello."
+        )
+        db.add(message)
+        db.flush()
+        db.add(
+            ConversationInboxEntry(
+                conversation_id=conversation.id,
+                message_id=message.id,
+                client_request_id=f"no-tools-{uuid.uuid4()}",
+                request_digest="d" * 64,
+                sequence=1,
+                disposition="queued",
+                status="queued",
+                request_json=json.dumps(
+                    {
+                        "enable_tools": True,
+                        "agent_mode": "auto",
+                        "artifact_ids": [],
+                        "connector_selections": {},
+                    }
+                ),
+            )
+        )
+        db.commit()
+
+        run = admit_session_input(
+            db,
+            user_id=user.id,
+            conversation_id=conversation.id,
+            message_id=message.id,
+            through_sequence=1,
+        )
+        db.commit()
+        execution = ExecutionConfigV6.model_validate_json(run.execution_configuration)
+        assert execution.allowed_capabilities == ()

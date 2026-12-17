@@ -119,8 +119,9 @@ describe('ChatStream', () => {
 
     const promptInput = wrapper.get('[data-testid="home-prompt-input"]')
     expect(promptInput.attributes('placeholder')).toBe('What are you doing today?')
+    await promptInput.trigger('click')
     await promptInput.trigger('focus')
-    expect(wrapper.emitted('startConversation')).toEqual([[]])
+    expect(wrapper.emitted('startConversation')).toEqual([[], []])
   })
 
   it('shows streaming indicator on assistant message when streaming', () => {
@@ -304,7 +305,7 @@ describe('ChatInput', () => {
     await wrapper.get('textarea[name="message"]').setValue('Hello!')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.emitted('send')).toBeTruthy()
-    expect(wrapper.emitted('send')?.[0]).toEqual(['Hello!'])
+    expect(wrapper.emitted('send')?.[0]).toEqual(['Hello!', { enableTools: true }])
   })
 
   it('emits send event on Enter key', async () => {
@@ -313,7 +314,7 @@ describe('ChatInput', () => {
     await textarea.setValue('Hello!')
     await textarea.trigger('keydown', { key: 'Enter' })
     expect(wrapper.emitted('send')).toBeTruthy()
-    expect(wrapper.emitted('send')?.[0]).toEqual(['Hello!'])
+    expect(wrapper.emitted('send')?.[0]).toEqual(['Hello!', { enableTools: true }])
   })
 
   it('shiftEnterDoesNotSend', async () => {
@@ -355,7 +356,7 @@ describe('ChatInput', () => {
     const wrapper = mount(ChatInput)
     await wrapper.get('textarea[name="message"]').setValue('  hello  ')
     await wrapper.get('form').trigger('submit')
-    expect(wrapper.emitted('send')).toEqual([['hello']])
+    expect(wrapper.emitted('send')).toEqual([['hello', { enableTools: true }]])
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe(
       '',
     )

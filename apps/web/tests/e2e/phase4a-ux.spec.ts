@@ -109,13 +109,13 @@ test('captures the revised composer and compact tool timeline for visual review'
 
   await page.getByRole('button', { name: 'Add tool' }).click()
   await capture('task9a-desktop-tool-menu.png', page)
-  await page.getByTestId('tool-choice').filter({ hasText: 'Brave Search' }).click()
+  await page.keyboard.press('Escape')
   await page.setViewportSize({ width: 375, height: 812 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
   await capture('task9a-mobile-attached-tool.png', page)
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.getByLabel('Message').fill('terraform module registry')
-  await page.getByRole('button', { name: 'Search', exact: true }).click()
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
 
   const firstCard = page.getByTestId('tool-operation-card').first()
   await expect(firstCard).toContainText('2 results')

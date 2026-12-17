@@ -47,11 +47,13 @@ from ..tasks.inference import (
 from ..tasks.state import TaskStateError
 from ..tasks.v6_decisions import PROMPT_LIMIT
 from ..tasks.v6_state import task_for_run
+from ..titles import clean_title, is_first_user_turn
 
 #: The one contract this stage answers with. ``classification`` is the whole
 # vocabulary: an unreadable envelope is a refusal, never a defaulted task.
 INTERPRETATION_PURPOSE = "interpretation"
 _CLASSIFICATIONS = frozenset({"informational", "clarification", "task", "blocked"})
+_INTERPRETATION_KEYS = _ASSESSMENT_KEYS | {"title"}
 
 
 class Interpretation(FrozenModel):
@@ -59,6 +61,7 @@ class Interpretation(FrozenModel):
     explanation: str = ""
     citation_tokens: tuple[str, ...] = ()
     missing_information: tuple[str, ...] = ()
+    title: str | None = None
 
 
 def _interpretation_stage_key(
@@ -106,6 +109,8 @@ def _request_interpretation(
     runtime: SessionRuntime,
     catalog: EvidenceCatalog,
     extra_messages: tuple[ChatMessage, ...] = (),
+    *,
+    is_first_turn: bool = False,
 ) -> ModelRequest:
     """The bounded question this stage asks over the admitted history."""
     context = build_session_context(
@@ -115,7 +120,10 @@ def _request_interpretation(
         active_run_id=runtime.run_id,
         episode_run_ids=getattr(runtime, "episode_run_ids", ()),
     )
-    instruction = ChatMessage(role="user", content=_interpretation_prompt(runtime, catalog))
+    instruction = ChatMessage(
+        role="user",
+        content=_interpretation_prompt(runtime, catalog, is_first_turn=is_first_turn),
+    )
     return ModelRequest(
         messages=context.messages + (instruction,) + extra_messages,
         max_output_tokens=min(
@@ -128,7 +136,12 @@ def _request_interpretation(
     )
 
 
-def _interpretation_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) -> str:
+def _interpretation_prompt(
+    runtime: SessionRuntime,
+    catalog: EvidenceCatalog,
+    *,
+    is_first_turn: bool = False,
+) -> str:
     """The one question the interpretation stage asks, over the shared receipt.
 
     The citation surface is the same one the planning stage renders: both
@@ -144,6 +157,11 @@ def _interpretation_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) ->
     )
     attached = format_selected_attachments(
         catalog, getattr(runtime.execution, "selected_artifacts", ()) or ()
+    )
+    title_field = (
+        ", optional title (a short, at-most-50-character conversation title summarizing the request)"
+        if is_first_turn
+        else ""
     )
     return "\n".join(
         (
@@ -169,7 +187,7 @@ def _interpretation_prompt(runtime: SessionRuntime, catalog: EvidenceCatalog) ->
                 "Only top-level key: assessment, wrapping the fields below: "
                 "classification, failure, optional explanation, "
                 "optional evidence_refs (the citation tokens above it cites) and "
-                "optional missing_information; nothing outside these keys is accepted. "
+                f"optional missing_information{title_field}; nothing outside these keys is accepted. "
                 "Never capabilities, never source, never task."
             ),
         )
@@ -220,7 +238,7 @@ def _assessment_of(envelope: dict) -> Interpretation:
     defaulted, so a missing, unreadable or foreign shape is a refusal.
     """
     data = _unwrap(envelope.get("assessment"), "assessment")
-    if not isinstance(data, dict) or not set(data) <= _ASSESSMENT_KEYS:
+    if not isinstance(data, dict) or not set(data) <= _INTERPRETATION_KEYS:
         raise ProviderError(
             "invalid_response",
             safe_message=(
@@ -245,6 +263,7 @@ def _assessment_of(envelope: dict) -> Interpretation:
             missing_information=tuple(
                 str(item) for item in (data.get("missing_information") or ())
             ),
+            title=clean_title(data.get("title")),
         )
     except ValidationError as invalid:
         raise ProviderError("invalid_response", cause=invalid) from invalid
@@ -344,6 +363,7 @@ def build_nodes(
                 raise Unreadable("evidence_reference_invalid", error, text) from refused
             return interpretation.model_dump(mode="json")
 
+        first_turn = is_first_user_turn(conversation_state.entries)
         payload = None
         refusal_code = "interpretation_invalid"
         for attempt in range(corrections + 1):
@@ -351,7 +371,11 @@ def build_nodes(
                 payload = runtime.run_stage(
                     "interpret",
                     lambda: _request_interpretation(
-                        conversation_state, runtime, catalog, tuple(correction_messages)
+                        conversation_state,
+                        runtime,
+                        catalog,
+                        tuple(correction_messages),
+                        is_first_turn=first_turn,
                     ),
                     key=stage_key,
                     parse=parse,

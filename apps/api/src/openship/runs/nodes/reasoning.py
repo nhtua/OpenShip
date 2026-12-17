@@ -20,6 +20,7 @@ from ..sessions.evidence import (
     read_projected_bytes,
     render_stage_prompt,
     resolve_inspected_projection,
+    strip_message_citations,
 )
 from ..sessions.stages import StageKey, commit_stage_input
 from ..tasks.allowances import (
@@ -47,6 +48,13 @@ from ..tasks.v6_contracts import (
     parse_canonical_plan,
 )
 from ..tasks.v6_state import task_for_run
+from ..titles import (
+    TITLE_PROMPT_SUFFIX,
+    clean_title,
+    extract_title_from_response,
+    is_first_user_turn,
+    remove_title_from_response,
+)
 from .execution import _allowance_refusal
 from .repair import (
     build_conversation_state,
@@ -866,7 +874,12 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
             stamped,
             purpose="synthesize a concise final answer strictly from committed evidence",
             excerpts=inspected,
+            include_messages=False,
         ).prompt
+        is_first_turn = is_first_user_turn(state.get("entries") or ())
+        interpretation_title = clean_title(
+            (state.get("interpretation") or {}).get("title")
+        )
 
         def build_request() -> ModelRequest:
             user_sections = [
@@ -877,6 +890,11 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
                 user_sections.append(memory_prompt)
             if citations:
                 user_sections.append(citations)
+            user_sections.append(
+                "Do not include internal message IDs or citation tags in your reply."
+            )
+            if is_first_turn and not interpretation_title:
+                user_sections.append(TITLE_PROMPT_SUFFIX.strip())
             return ModelRequest(
                 messages=_stage_messages(
                     system_prompt=(
@@ -895,13 +913,16 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
 
         def parse(generated) -> dict:
             text = str(generated.text or "").strip()
-            if not text:
+            extracted_title = extract_title_from_response(text) if is_first_turn else None
+            cleaned = remove_title_from_response(text) if is_first_turn else text
+            cleaned = strip_message_citations(cleaned)
+            if not cleaned.strip():
                 raise ProviderError(
                     "invalid_response",
                     safe_message="synthesize_answer produced empty response",
                 )
-            validate_optional_citations(stamped, text)
-            return {"text": text}
+            validate_optional_citations(stamped, cleaned)
+            return {"text": cleaned, "generated_title": extracted_title or interpretation_title}
 
         try:
             payload = runtime.run_stage(
@@ -911,13 +932,16 @@ def build_nodes(*, runtime_factory, corrections: int = 1) -> dict:
                 parse=parse,
             )
             synthesized = str(payload["text"])
+            generated_title = payload.get("generated_title")
         except ProviderError as err:
             if err.code in ("lease_lost", "cancelled"):
                 raise
             synthesized = fallback_summary
+            generated_title = interpretation_title
 
         return {
             "assistant_response": synthesized,
+            "generated_title": generated_title,
             "finish_reason": "verified",
             "usage": None,
             "cursor": None,

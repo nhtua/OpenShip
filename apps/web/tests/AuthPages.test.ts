@@ -219,11 +219,12 @@ describe('ChatView', () => {
     expect(profileWrapper.text()).toContain('Sign Out')
   })
 
-  test('renders homepage empty hero in chat stream area', async () => {
+  test('renders homepage empty hero in chat stream area without composer', async () => {
     const { wrapper } = await mountWithRouter(ChatView, '/')
     await nextTick()
     expect(wrapper.find('[data-testid="home-ship-art"]').exists()).toBe(true)
     expect(wrapper.find('input[placeholder="What are you doing today?"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="composer"]').exists()).toBe(false)
   })
 })
 

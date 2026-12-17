@@ -86,15 +86,20 @@ describe('ChatInput', () => {
     }
   })
 
-  it('sends ordinary chat when automatic tools are off', async () => {
+  it('always enables tools in the send payload without rendering an auto-tool toggle or chip', async () => {
     const wrapper = mountInput()
+    expect(wrapper.find('[data-testid="automatic-tool-chip"]').exists()).toBe(false)
+    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
+    expect(wrapper.find('[data-testid="automatic-tool-mode"]').exists()).toBe(false)
+
     await wrapper.get('textarea').setValue('hello agent')
     await wrapper.get('form').trigger('submit')
 
-    expect(wrapper.emitted('send')?.[0]).toEqual(['hello agent'])
+    expect(wrapper.emitted('send')?.[0]).toEqual(['hello agent', { enableTools: true }])
+    wrapper.unmount()
   })
 
-  it('lets a supported model use available tools automatically', async () => {
+  it('sends with tools enabled for a supported model without an auto-tool chip', async () => {
     const wrapper = mount(ChatInput, {
       props: {
         profiles: toolCapableProfiles,
@@ -110,11 +115,12 @@ describe('ChatInput', () => {
         submissionError: null,
       },
     })
-    expect(wrapper.get('[data-testid="automatic-tool-chip"]').text()).toContain('ON')
+    expect(wrapper.find('[data-testid="automatic-tool-chip"]').exists()).toBe(false)
     await wrapper.get('textarea').setValue('nearest star system')
     await wrapper.get('form').trigger('submit')
 
     expect(wrapper.emitted('send')?.[0]).toEqual(['nearest star system', { enableTools: true }])
+    wrapper.unmount()
   })
 
   it('requires and submits an AWS connector choice when the project has multiple roles', async () => {
@@ -145,7 +151,7 @@ describe('ChatInput', () => {
       },
     })
 
-    expect(wrapper.get('[data-testid="automatic-tool-chip"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="automatic-tool-chip"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="automatic-aws-connector-selection"]').exists()).toBe(true)
     await wrapper.get('textarea').setValue('List buckets I can read.')
     expect(wrapper.get('button[type="submit"]').attributes('disabled')).toBeDefined()
@@ -157,278 +163,35 @@ describe('ChatInput', () => {
       'List buckets I can read.',
       { enableTools: true, connectorSelections: { aws: 'aws-two' } },
     ])
-  })
-
-  it('explains an installation ceiling in the automatic tool option', async () => {
-    const restricted = {
-      ...capabilities[0],
-      enabled: false,
-      available: false,
-      permitted: false,
-      deployment_restricted: true,
-      unavailable_reason: 'deployment_restricted' as const,
-      policy_enabled: true,
-      required_connector_kinds: ['brave'] as const,
-      connector_readiness: { brave: 'ready' as const },
-    }
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: toolCapableProfiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities: [restricted],
-        submissionError: null,
-      },
-    })
-
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    const automaticMode = wrapper.get('[data-testid="automatic-tool-mode"]')
-    expect((automaticMode.element as HTMLButtonElement).disabled).toBe(true)
-    expect(automaticMode.text()).toContain('TOOL_ENABLED_IDS')
     wrapper.unmount()
   })
 
-  it('hides the active-run warning but still blocks tool submission', async () => {
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: toolCapableProfiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities,
-        submissionError: null,
-        toolSubmissionDisabled: false,
-      },
-    })
-
-    expect(wrapper.get('[data-testid="automatic-tool-chip"]').exists()).toBe(true)
-    await wrapper.setProps({ toolSubmissionDisabled: true })
-    await wrapper.get('textarea').setValue('search while another run is active')
-
-    expect(wrapper.find('span.text-destructive').exists()).toBe(false)
-    await wrapper.get('form').trigger('submit')
-    expect(wrapper.emitted('send')).toBeFalsy()
-  })
-
-  it('explains when automatic tools need a supported model', async () => {
+  it('does not block sending when tools are restricted, fallbacks exist, or model lacks tool support', async () => {
     const wrapper = mount(ChatInput, {
       props: {
         profiles: toolCapableProfiles,
         defaultProfileId: 'primary-fixture',
         selectedProfileId: 'secondary-fixture',
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities,
-        submissionError: null,
-      },
-    })
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    const automaticMode = wrapper.get('[data-testid="automatic-tool-mode"]')
-    expect(automaticMode.attributes('disabled')).toBeDefined()
-    expect(wrapper.text()).toContain('Choose a model with sequential tool-call support')
-  })
-
-  it('allows automatic mode when one enabled search service is available', async () => {
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: toolCapableProfiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        capabilityError: null,
-        selectionDisabled: false,
-        capabilities: [
-          { ...capabilities[0], available: false, unavailable_reason: 'missing_credentials' },
-          { ...capabilities[0], id: 'tavily_web_search', available: true, unavailable_reason: null },
-        ],
-        submissionError: null,
-      },
-    })
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    expect(wrapper.get('[data-testid="automatic-tool-mode"]').attributes('disabled')).toBeUndefined()
-    expect(wrapper.get('[data-testid="automatic-tool-chip"]').text()).toContain('ON')
-    await wrapper.get('textarea').setValue('search without attaching either service')
-    await wrapper.get('form').trigger('submit')
-
-    expect(wrapper.emitted('send')?.[0]).toEqual([
-      'search without attaching either service', { enableTools: true },
-    ])
-  })
-
-  it('allows automatic mode for a sole ready Connector without requiring a project default', async () => {
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: toolCapableProfiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
+        fallbackIds: ['primary-fixture'],
         catalogError: null,
         selectionDisabled: false,
         capabilities: [{
-          id: 'tavily_web_search', version: '2.0.0', manifest_digest: 'b'.repeat(64),
-          input_schema: {}, output_schema: {}, effect: 'read_only_external', permitted: true,
-          required_connector_kinds: ['tavily'], connector_readiness: { tavily: 'ready' },
+          ...capabilities[0],
+          enabled: false,
+          available: false,
+          permitted: false,
+          deployment_restricted: true,
+          unavailable_reason: 'deployment_restricted',
         }],
-        connectors: [{
-          id: 'tavily-global', kind: 'tavily', visibility: 'global', name: 'Tavily',
-          status: 'configured', revision: 1, is_default: false,
-        }],
-        defaultConnectorIds: {},
         submissionError: null,
       },
     })
 
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    expect(wrapper.get('[data-testid="automatic-tool-mode"]').attributes('disabled')).toBeUndefined()
-    await wrapper.get('textarea').setValue('search with the configured Tavily connector')
+    expect(wrapper.find('span.text-destructive').exists()).toBe(false)
+    await wrapper.get('textarea').setValue('hello even without tools')
     await wrapper.get('form').trigger('submit')
-
-    expect(wrapper.emitted('send')?.[0]).toEqual([
-      'search with the configured Tavily connector',
-      { enableTools: true },
-    ])
-  })
-
-  it('keeps automatic mode disabled when multiple Connectors need a project default', async () => {
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: toolCapableProfiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities: [{
-          id: 'tavily_web_search', version: '2.0.0', manifest_digest: 'b'.repeat(64),
-          input_schema: {}, output_schema: {}, effect: 'read_only_external', permitted: true,
-          required_connector_kinds: ['tavily'], connector_readiness: { tavily: 'ambiguous' },
-        }],
-        connectors: [
-          {
-            id: 'tavily-global-one', kind: 'tavily', visibility: 'global', name: 'Tavily One',
-            status: 'configured', revision: 1, is_default: false,
-          },
-          {
-            id: 'tavily-global-two', kind: 'tavily', visibility: 'global', name: 'Tavily Two',
-            status: 'configured', revision: 1, is_default: false,
-          },
-        ],
-        defaultConnectorIds: {},
-        submissionError: null,
-      },
-    })
-
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    expect(wrapper.get('[data-testid="automatic-tool-mode"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.text()).toContain('Select a project Connector when more than one is eligible.')
-  })
-
-  it('keeps automatic mode available when one permitted provider is ready and another is not', async () => {
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: toolCapableProfiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities: [
-          {
-            id: 'brave_web_search', version: '2.0.0', manifest_digest: 'a'.repeat(64),
-            input_schema: {}, output_schema: {}, effect: 'read_only_external', permitted: true,
-            required_connector_kinds: ['brave'], connector_readiness: { brave: 'required' },
-          },
-          {
-            id: 'tavily_web_search', version: '2.0.0', manifest_digest: 'b'.repeat(64),
-            input_schema: {}, output_schema: {}, effect: 'read_only_external', permitted: true,
-            required_connector_kinds: ['tavily'], connector_readiness: { tavily: 'ready' },
-          },
-        ],
-        connectors: [{
-          id: 'tavily-global', kind: 'tavily', visibility: 'global', name: 'Tavily',
-          status: 'configured', revision: 1, is_default: false,
-        }],
-        defaultConnectorIds: {},
-        submissionError: null,
-      },
-    })
-
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    expect(wrapper.get('[data-testid="automatic-tool-mode"]').attributes('disabled')).toBeUndefined()
-  })
-
-  it('lets the user turn off default automatic tool use for subsequent messages', async () => {
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: toolCapableProfiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities: [{ ...capabilities[0], id: 'brave_web_search' }],
-        submissionError: null,
-      },
-    })
-    await wrapper.get('[data-testid="automatic-tool-chip"]').trigger('click')
-    await wrapper.get('textarea').setValue('hello without search')
-    await wrapper.get('form').trigger('submit')
-
-    expect(wrapper.emitted('send')?.[0]).toEqual(['hello without search'])
-    expect(wrapper.find('[data-testid="automatic-tool-chip"]').exists()).toBe(false)
-  })
-
-  it('keeps automatic mode with the unsent draft and blocks it if the selected model changes', async () => {
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: toolCapableProfiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities,
-        submissionError: null,
-      },
-    })
-    await wrapper.get('textarea').setValue('draft for a capable model')
-    await wrapper.setProps({ selectedProfileId: 'secondary-fixture' })
-
-    expect(wrapper.text()).toContain('Choose a model with sequential tool-call support')
-    await wrapper.get('form').trigger('submit')
-    expect(wrapper.emitted('send')).toBeFalsy()
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('draft for a capable model')
-  })
-
-  it('restores automatic tool mode together with a draft when submission fails', async () => {
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: toolCapableProfiles,
-        defaultProfileId: 'primary-fixture',
-        selectedProfileId: null,
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities,
-        submissionError: null,
-      },
-    })
-    await wrapper.get('textarea').setValue('retry this with tools enabled')
-    await wrapper.get('form').trigger('submit')
-    await wrapper.setProps({ submissionError: 'Failed to submit message. Please try again.' })
-
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('retry this with tools enabled')
-    if (wrapper.get('button[aria-label="Add tool"]').attributes('aria-expanded') === 'false') {
-      await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    }
-    expect(wrapper.get('[data-testid="automatic-tool-mode"]').attributes('aria-checked')).toBe('true')
+    expect(wrapper.emitted('send')?.[0]).toEqual(['hello even without tools', { enableTools: true }])
+    wrapper.unmount()
   })
 
   it('restores a draft when submission fails and never submits an IME confirmation', async () => {
@@ -441,9 +204,10 @@ describe('ChatInput', () => {
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('')
     await wrapper.setProps({ submissionError: 'Failed to submit message. Please try again.' })
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('keep this draft')
+    wrapper.unmount()
   })
 
-  it('requires an explicit AWS connector in automatic mode when several roles are eligible', async () => {
+  it('requires an explicit AWS connector when several roles are eligible', async () => {
     const secondAwsConnector = { ...awsConnector, id: 'aws-2', name: 'Audit role' }
     const wrapper = mount(ChatInput, {
       props: {
@@ -462,7 +226,7 @@ describe('ChatInput', () => {
       },
     })
 
-    expect(wrapper.get('[data-testid="automatic-tool-chip"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="automatic-tool-chip"]').exists()).toBe(false)
     await wrapper.get('[aria-label="AWS connector for automatic tools"]').setValue('aws-2')
     await wrapper.get('textarea').setValue('What is the storage usage?')
     await wrapper.get('form').trigger('submit')
@@ -474,7 +238,7 @@ describe('ChatInput', () => {
     wrapper.unmount()
   })
 
-  it('keeps direct AWS reads available to automatic mode without registered buckets', async () => {
+  it('keeps direct AWS reads available without registered buckets', async () => {
     const wrapper = mount(ChatInput, {
       props: {
         profiles: toolCapableProfiles,
@@ -493,7 +257,7 @@ describe('ChatInput', () => {
       },
     })
 
-    expect(wrapper.get('[data-testid="automatic-tool-chip"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="automatic-tool-chip"]').exists()).toBe(false)
     await wrapper.get('textarea').setValue('Check this bucket versioning configuration.')
     await wrapper.get('form').trigger('submit')
 
@@ -501,39 +265,6 @@ describe('ChatInput', () => {
       'Check this bucket versioning configuration.',
       { enableTools: true },
     ])
-    wrapper.unmount()
-  })
-
-  it('allows automatic tool mode for qualified openai_compatible profiles', async () => {
-    const compatibleProfiles: ModelProfileItem[] = [
-      {
-        ...toolCapableProfiles[0],
-        profile_id: 'qwen-local',
-        adapter: 'openai_compatible',
-        capabilities: {
-          ...toolCapableProfiles[0].capabilities,
-          tool_calls: true,
-          parallel_tool_calls: false,
-        },
-      },
-    ]
-    const wrapper = mount(ChatInput, {
-      props: {
-        profiles: compatibleProfiles,
-        defaultProfileId: 'qwen-local',
-        selectedProfileId: 'qwen-local',
-        fallbackIds: [],
-        catalogError: null,
-        selectionDisabled: false,
-        capabilities,
-        submissionError: null,
-      },
-    })
-
-    await wrapper.get('button[aria-label="Add tool"]').trigger('click')
-    const automaticMode = wrapper.get('[data-testid="automatic-tool-mode"]')
-    expect(automaticMode.attributes('disabled')).toBeUndefined()
-    expect(wrapper.get('[data-testid="automatic-tool-chip"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -618,19 +349,13 @@ describe('ChatInput', () => {
     await wrapper.findAll('[data-testid="remove-attachment"]')[1].trigger('click')
     expect(wrapper.emitted('remove-attachment')).toEqual([['k2']])
 
-    // Turn off auto tools first, then attach ready artifacts -> turns ON automatically on send
-    await wrapper.get('[data-testid="automatic-tool-chip"]').trigger('click')
-    expect(wrapper.find('[data-testid="automatic-tool-chip"]').exists()).toBe(false)
-
     await wrapper.setProps({
       attachments: [
         { key: 'k1', name: 'one.md', size: 120, state: 'ready', artifactId: 'art-1' },
-        { key: 'k3', name: 'three.txt', size: 50, state: 'ready', artifactId: 'art-3' },
+        { key: 'k3', name: 'three.txt', size: 64, state: 'ready', artifactId: 'art-3' },
       ],
     })
-    expect(wrapper.get('[data-testid="automatic-tool-chip"]').exists()).toBe(true)
-
-    await wrapper.get('textarea').setValue('summarize these files')
+    await wrapper.get('textarea[name="message"]').setValue('summarize these files')
     await wrapper.get('form').trigger('submit')
 
     expect(wrapper.emitted('send')?.[0]).toEqual([

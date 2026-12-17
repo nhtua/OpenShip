@@ -31,8 +31,10 @@ test('a bookmarked conversation survives refresh and browser history navigation'
 
   const homePrompt = page.getByPlaceholder('What are you doing today?')
   await expect(homePrompt).toBeVisible()
+  await expect(page.getByTestId('composer')).toHaveCount(0)
   await homePrompt.click()
   await expect(page).toHaveURL(/\/conversation\//)
+  await expect(page.getByTestId('composer')).toBeVisible()
   await expect(page.getByLabel('Message')).toBeFocused()
 })
 
@@ -64,15 +66,18 @@ test('a missing conversation shows an error at its own URL', async ({ page }) =>
 test('the first message creates a conversation URL and keeps its response there', async ({ page }) => {
   await setAuthToken(page)
   await page.goto('/')
+  await expect(page.getByTestId('composer')).toHaveCount(0)
+  await page.getByPlaceholder('What are you doing today?').click()
+  await expect(page).toHaveURL(/\/conversation\/c-new$/)
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('New conversation request')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
 
-  await expect(page).toHaveURL(/\/conversation\/c-new$/)
   await expect(page.getByText('New conversation request', { exact: true })).toBeVisible()
   await expect(page.getByText('Hello world', { exact: true })).toBeVisible()
   await page.goBack()
   await expect(page).toHaveURL(/\/$/)
   await expect(page.getByTestId('empty-state')).toBeVisible()
+  await expect(page.getByTestId('composer')).toHaveCount(0)
 })
 
 test('an encoded path in a conversation ID cannot load another conversation', async ({ page }) => {

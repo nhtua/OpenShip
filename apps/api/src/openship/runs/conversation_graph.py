@@ -43,9 +43,17 @@ from .sessions.evidence import (
     read_projected_bytes,
     render_stage_prompt,
     resolve_inspected_projection,
+    strip_message_citations,
 )
 from .sessions.runtime import SessionRuntime
 from .sessions.state import ConversationEntry, ConversationState, merge_entries
+from .titles import (
+    TITLE_PROMPT_SUFFIX,
+    clean_title,
+    extract_title_from_response,
+    is_first_user_turn,
+    remove_title_from_response,
+)
 
 InvocationMode = Literal["new_input", "resume_interrupt", "recover"]
 
@@ -66,6 +74,7 @@ class ConversationGraphState(TypedDict, total=False):
     model_binding: tuple[str, str, str]
     interpretation: dict[str, Any] | None
     assistant_response: str
+    generated_title: str | None
     finish_reason: str | None
     refusal_code: str | None
     error: str | None
@@ -207,6 +216,7 @@ def build_conversation_graph(
                 interpretation=None,
                 refusal_code=None,
                 assistant_response="",
+                generated_title=None,
                 usage=None,
                 task_id=None,
                 plan=None,
@@ -331,6 +341,10 @@ def build_conversation_graph(
         read_db = session_factory()
         answer_catalog: EvidenceCatalog | None = None
         excerpts: dict[str, tuple[bytes, int]] = {}
+        is_first_turn = is_first_user_turn(entries)
+        interpretation_title = clean_title(
+            (state.get("interpretation") or {}).get("title")
+        )
         if read_db is not None:
             try:
                 stage_context = build_stage_context(
@@ -454,14 +468,26 @@ def build_conversation_graph(
                 answer_catalog,
                 purpose="answer from the admitted evidence",
                 excerpts=excerpts,
+                include_messages=False,
             )
             attached = format_selected_attachments(
                 answer_catalog, runtime.execution.selected_artifacts
             )
-            answer_prompt = (
-                "Answer only from the admitted conversation and cite "
-                "only these admitted records:\n" + citations.prompt
+            if citations.citation_tokens:
+                answer_prompt = (
+                    "Answer only from the admitted conversation and cite "
+                    "only these admitted records:\n" + citations.prompt
+                )
+            else:
+                answer_prompt = (
+                    "Answer only from the admitted conversation.\n"
+                    + citations.prompt
+                )
+            answer_prompt += (
+                "\nDo not include internal message IDs or citation tags in your reply."
             )
+            if is_first_turn and not interpretation_title:
+                answer_prompt += TITLE_PROMPT_SUFFIX
             if attached:
                 answer_prompt += "\n" + attached
             request = ModelRequest(
@@ -480,12 +506,20 @@ def build_conversation_graph(
 
         def parse(generated):
             text, finish_reason, usage = _text_result(generated)
-            if not text.strip():
+            extracted_title = extract_title_from_response(text) if is_first_turn else None
+            cleaned = remove_title_from_response(text) if is_first_turn else text
+            cleaned = strip_message_citations(cleaned)
+            if not cleaned.strip():
                 raise ProviderError(
                     "invalid_response",
                     safe_message="The answer stage returned no prose to publish.",
                 )
-            return {"text": text, "finish_reason": finish_reason, "usage": usage}
+            return {
+                "text": cleaned,
+                "finish_reason": finish_reason,
+                "usage": usage,
+                "generated_title": extracted_title or interpretation_title,
+            }
 
         result = runtime.run_stage(
             "answer",
@@ -495,6 +529,7 @@ def build_conversation_graph(
         )
         return {
             "assistant_response": result["text"],
+            "generated_title": result.get("generated_title"),
             "finish_reason": result["finish_reason"],
             "usage": result["usage"],
         }

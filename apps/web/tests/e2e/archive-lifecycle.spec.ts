@@ -109,6 +109,9 @@ test('keyboard and touch can recover archived conversations', async ({ browser }
     await page.goto('/')
     await page.getByRole('button', { name: 'Toggle Sidebar' }).tap()
     const archiveButton = page.getByRole('button', { name: 'Archive conversation Deploy pipeline' })
+    await expect(archiveButton).toBeHidden()
+    await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).tap()
+    await expect(archiveButton).toBeVisible()
     await archiveButton.tap()
     await expect(page.getByText('No conversations yet')).toBeVisible()
 
@@ -126,7 +129,7 @@ test('keyboard and touch can recover archived conversations', async ({ browser }
   }
 })
 
-test('keeps conversation actions visible on touch devices at tablet widths', async ({ browser }) => {
+test('shows conversation actions only for selected conversation on touch devices at tablet widths', async ({ browser }) => {
   const context = await browser.newContext({
     viewport: { width: 900, height: 844 },
     hasTouch: true,
@@ -136,6 +139,9 @@ test('keeps conversation actions visible on touch devices at tablet widths', asy
     await prepareArchivePage(page)
     await page.goto('/')
     const archiveButton = page.getByRole('button', { name: 'Archive conversation Deploy pipeline' })
+    await expect(archiveButton).toBeHidden()
+    await page.getByRole('button', { name: 'Open conversation Deploy pipeline' }).tap()
+    await expect(archiveButton).toBeVisible()
     await expect(archiveButton).toHaveCSS('opacity', '1')
     await archiveButton.tap()
     await expect(page.getByText('No conversations yet')).toBeVisible()

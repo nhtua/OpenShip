@@ -583,3 +583,86 @@ def test_dispatch_keeps_planning_v2_behind_disabled_gate(monkeypatch):
 
 def test_invocation_mode_is_a_closed_literal():
     assert get_args(InvocationMode) == ("new_input", "resume_interrupt", "recover")
+
+
+def test_answer_omits_message_ids_from_prompt_and_strips_attached_message_citations():
+    clients = FakeClients(["Hello! 【message:0bcf3fad-c1dc-42c3-b8f6-2aa223300d8b】"])
+    graph = build_conversation_graph(
+        InMemorySaver(),
+        runtime_factory=_durable_runtime_factory(
+            clients, content="hello", context_bytes=_UNIT_LANE_CONTEXT_BYTES
+        ),
+    )
+
+    result = graph.invoke(
+        {"new_input": _input("hello", 0)},
+        config={"configurable": {"thread_id": str(uuid4())}},
+        durability="sync",
+    )
+
+    assert result["assistant_response"] == "Hello!"
+    answer_prompt = clients.requests[0].messages[-1].content
+    assert "message:" not in answer_prompt
+    assert "Cite only these admitted records" not in answer_prompt
+    assert "Do not include internal message IDs" in answer_prompt
+
+
+def test_first_turn_interpret_title_avoids_answer_title_prompt():
+    class TitledClients(FakeClients):
+        def __init__(self):
+            super().__init__(["Hello there!"])
+            self.interpret_requests = []
+
+        def interpret(self, request):
+            self.interpret_requests.append(request)
+            return json.dumps(
+                {
+                    "assessment": {
+                        "classification": "informational",
+                        "explanation": "reasoning: single-hop — simple greeting",
+                        "evidence_refs": [],
+                        "missing_information": [],
+                        "failure": "none",
+                        "title": "Friendly greeting",
+                    }
+                }
+            )
+
+    clients = TitledClients()
+    graph = build_conversation_graph(
+        InMemorySaver(),
+        runtime_factory=_durable_runtime_factory(
+            clients, content="hello", context_bytes=_UNIT_LANE_CONTEXT_BYTES
+        ),
+    )
+
+    result = graph.invoke(
+        {"new_input": _input("hello", 0)},
+        config={"configurable": {"thread_id": str(uuid4())}},
+        durability="sync",
+    )
+
+    assert "optional title" in clients.interpret_requests[0].messages[-1].content
+    assert "## Title:" not in clients.requests[0].messages[-1].content
+    assert result["generated_title"] == "Friendly greeting"
+    assert result["assistant_response"] == "Hello there!"
+
+
+def test_first_turn_answer_extracts_and_strips_title_when_interpret_omits_it():
+    clients = FakeClients(["Hello there!\n\n## Title: Casual greeting"])
+    graph = build_conversation_graph(
+        InMemorySaver(),
+        runtime_factory=_durable_runtime_factory(
+            clients, content="hello", context_bytes=_UNIT_LANE_CONTEXT_BYTES
+        ),
+    )
+
+    result = graph.invoke(
+        {"new_input": _input("hello", 0)},
+        config={"configurable": {"thread_id": str(uuid4())}},
+        durability="sync",
+    )
+
+    assert "## Title:" in clients.requests[0].messages[-1].content
+    assert result["generated_title"] == "Casual greeting"
+    assert result["assistant_response"] == "Hello there!"
